@@ -1,0 +1,31 @@
+# references/registry.yaml — реестр референсов (tech-spec §6.5).
+#
+# Идентичность референса — 4 ключа: (organism, assembly, source, source_release).
+# analysis.yaml ссылается на референс ровно этими 4 ключами.
+#
+# sha256 — хэш файла референса в MinIO. Значение "PLACEHOLDER" — заглушка:
+# при загрузке реестра загрузчик выдаёт явный warning, пока хэш не заполнен.
+# TODO: fill by domain expert
+- organism: Oryza_sativa
+  assembly: IRGSP-1.0
+  source: Ensembl Plants
+  source_release: "release 59"
+  source_date: "2024-03" # опционально
+  sha256: PLACEHOLDER
+  annotation_quality: high
+# TODO: fill by domain expert
+- organism: Solanum_lycopersicum
+  assembly: SL4.0
+  source: Ensembl Plants
+  source_release: "release 59"
+  sha256: PLACEHOLDER
+  annotation_quality: high
+# 16S-референс для pipelines/ampliseq-16s-soil (таксономия DADA2).
+# Для 16S нет генома: в поле organism — имя БД, в assembly — подunit (SSU).
+# TODO: fill by domain expert (source_release, sha256, annotation_quality)
+- organism: SILVA
+  assembly: SSU
+  source: SILVA
+  source_release: "PLACEHOLDER"
+  sha256: PLACEHOLDER
+  annotation_quality: high

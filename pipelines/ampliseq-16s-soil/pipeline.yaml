@@ -1,0 +1,43 @@
+# pipelines/ampliseq-16s-soil/pipeline.yaml — schema §6.1 (tech-spec-mvp.md)
+# Урезанная упаковка 16S-ампликона (уровни 0–1, product-plan §11): регистрация
+# в реестре + пин nf-core/ampliseq. Второй тип анализа для критерия выхода MVP
+# (product-plan §3.3: ≥ 2 разных типов).
+schema_version: 1
+name: ampliseq-16s-soil
+version: 1.0.0
+description: >
+  Анализ 16S-ампликона почвенного микробиома: QC, DADA2, таблица
+  abundance, таксономия. На базе nf-core/ampliseq.
+analysis_type: metagenomics_16s      # значение из централизованного enum (§6.4)
+organism_scope: []                   # 16S: организм-агностик (микробное сообщество)
+input_types: [fastq]
+reference_required: true             # SILVA SSU для таксономии (см. references/registry.yaml)
+nextflow:
+  pipeline: nf-core/ampliseq
+  revision: "2.12.0"                # пиннутая версия — TODO: подтвердить доменным экспертом
+parameters:
+  - name: paired_end
+    type: bool
+    default: true
+  - name: min_len
+    type: int
+    default: 200
+    range: [50, 300]
+    description: Минимальная длина ампликона после фильтрации DADA2
+  - name: max_len
+    type: int
+    default: 280
+    range: [100, 500]
+    description: Максимальная длина ампликона после фильтрации DADA2
+thresholds:                         # пороги вердиктов (§12), placeholder
+  genus_overlap: 0.8
+expected_outputs:
+  - name: abundance_table
+    path: results/abundance/*.tsv
+    format: tsv
+  - name: taxonomy_table
+    path: results/taxonomy/*.tsv
+    format: tsv
+resources:
+  cpus: 4
+  memory_gb: 16

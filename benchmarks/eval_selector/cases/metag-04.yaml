@@ -1,0 +1,2 @@
+task: "Analyze soil microbiome 16S amplicon sequencing data and produce taxonomy tables."
+expected_pipeline: ampliseq-16s-soil

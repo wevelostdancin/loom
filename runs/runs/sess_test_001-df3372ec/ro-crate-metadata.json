@@ -1,0 +1,59 @@
+{
+  "@context": [
+    "https://w3id.org/ro/crate/1.1/context",
+    {
+      "intervention_type": "https://w3id.org/ro/terms/loom#interventionType"
+    }
+  ],
+  "@graph": [
+    {
+      "@id": "ro-crate-metadata.json",
+      "@type": "CreativeWork",
+      "about": {
+        "@id": "./"
+      },
+      "conformsTo": [
+        {
+          "@id": "https://w3id.org/ro/crate/1.1"
+        }
+      ]
+    },
+    {
+      "@id": "./",
+      "@type": "Dataset",
+      "name": "loom run sess_test_001-df3372ec",
+      "hasPart": [],
+      "mentions": [],
+      "object": [
+        "#param-min_quality",
+        "#param-paired_end",
+        "#param-contrast"
+      ],
+      "additionalProperty": [
+        {
+          "@type": "PropertyValue",
+          "name": "verdict",
+          "value": "not_reproduced_unexplained"
+        }
+      ]
+    },
+    {
+      "@id": "#param-min_quality",
+      "@type": "PropertyValue",
+      "name": "min_quality",
+      "value": 20
+    },
+    {
+      "@id": "#param-paired_end",
+      "@type": "PropertyValue",
+      "name": "paired_end",
+      "value": true
+    },
+    {
+      "@id": "#param-contrast",
+      "@type": "PropertyValue",
+      "name": "contrast",
+      "value": "stress_vs_control"
+    }
+  ]
+}

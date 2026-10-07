@@ -1,0 +1,2 @@
+task: "Perform a GSEA enrichment after differential expression on the rice transcriptome."
+expected_pipeline: rnaseq-de-rice

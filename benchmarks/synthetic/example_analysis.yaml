@@ -1,0 +1,22 @@
+# benchmarks/synthetic/example_analysis.yaml — schema §6.2 (tech-spec-mvp.md)
+schema_version: 1
+pipeline: rnaseq-de-rice            # или null → решает selector
+session: sess_2026_10_06_001
+inputs:
+  fastq_dir: /data/lab/rice_stress/raw/
+  samplesheet: /data/lab/rice_stress/samples.csv
+reference:
+  organism: Oryza_sativa
+  assembly: IRGSP-1.0
+  source: Ensembl Plants            # 4 ключа, см. §6.5
+  source_release: "release 59"
+parameters:
+  contrast: stress_vs_control
+ground_truth:                       # заглушка для синтетического бенчмарка
+  de_genes_table: /data/lab/rice_stress/expected_de.tsv
+  source: "DOI:10.xxxx/xxxxx"
+hitl:
+  approve_plan: true
+  approve_params: true
+  approve_conclusion: true
+follow_up: null                     # pipeline chaining: MVP = null (§6.3)

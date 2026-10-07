@@ -1,0 +1,2 @@
+task: "Profile the soil bacterial community from my 16S amplicon fastq reads."
+expected_pipeline: ampliseq-16s-soil

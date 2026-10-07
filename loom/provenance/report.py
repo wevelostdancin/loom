@@ -1,0 +1,215 @@
+"""Markdown provenance report (WP5, plan §2 WP5).
+
+``generate_report`` renders the session report served by
+``GET /sessions/{id}/report`` ([loom/server/api.py](loom/server/api.py)):
+verdict, thresholds and metric evidence, the WP4 intervention log, cost
+(WP6 aggregate, pre-rendered by the caller) and artifact links (§14.2: the
+report is part of the RO-Crate ``hasPart``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from typing import Any
+
+from loom.provenance.verdict import MetricResult, VerdictResult
+
+__all__ = ["generate_report", "render_interpretation_report"]
+
+#: Cost section placeholder until WP6 lands (plan §2 WP5: «стоимость (WP6)»).
+_COST_PLACEHOLDER = "_Cost accounting is not implemented yet (WP6)._"
+
+#: Verdict → human-readable summary line (§12 table).
+_VERDICT_SUMMARY: dict[str, str] = {
+    "reproduced": "Thresholds met; interventions did not lower the verdict.",
+    "reproduced_with_interventions": (
+        "Thresholds met; parametric interventions were applied — "
+        "the result is reproduced with interventions."
+    ),
+    "requires_human_confirmation": (
+        "Structural interventions were applied — human confirmation required."
+    ),
+    "not_reproduced_explained": "Thresholds not met; the failure is explained below.",
+    "not_reproduced_unexplained": (
+        "Thresholds not met; no explanation found — diagnostic report is v1.0 (§12)."
+    ),
+}
+
+
+def _format_value(value: float | None) -> str:
+    """Metric cell: ``n/a`` when not computable, else a rounded number."""
+    return "n/a" if value is None else f"{value:.4f}".rstrip("0").rstrip(".")
+
+
+def _metrics_table(metrics: Sequence[MetricResult]) -> list[str]:
+    """Render the metrics/thresholds evidence table (§12)."""
+    if not metrics:
+        return ["_No metrics were computed (no thresholds matched or no data)._"]
+    lines = [
+        "| metric | value | threshold | met |",
+        "|---|---|---|---|",
+    ]
+    for metric in metrics:
+        lines.append(
+            f"| {metric.name} | {_format_value(metric.value)} | {metric.threshold} "
+            f"| {'yes' if metric.passed else 'no'} |"
+        )
+    return lines
+
+
+def _interventions_section(interventions: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Render the WP4 intervention log (``Intervention.as_dict()`` records)."""
+    if not interventions:
+        return ["_No self-healing interventions were applied._"]
+    lines = []
+    for index, record in enumerate(interventions, start=1):
+        lines.append(
+            f"{index}. **{record.get('strategy', 'unknown')}** "
+            f"(type: `{record.get('type', 'unknown')}`, at {record.get('timestamp', 'n/a')})"
+        )
+        before = record.get("before")
+        after = record.get("after")
+        if before is not None or after is not None:
+            lines.append(f"   - before: `{before}`")
+            lines.append(f"   - after: `{after}`")
+    return lines
+
+
+def generate_report(
+    session_id: str,
+    result: VerdictResult,
+    thresholds: Mapping[str, float],
+    interventions: Sequence[Mapping[str, Any]] | None = None,
+    artifacts: Mapping[str, str] | None = None,
+    *,
+    pipeline: str | None = None,
+    run_id: str | None = None,
+    cost: str | None = None,
+) -> str:
+    """Render the Markdown provenance report (plan §2 WP5).
+
+    Sections: verdict (§12), metrics vs thresholds, the WP4 intervention log,
+    cost (WP6 aggregate) and artifact links (§14.2).
+
+    Args:
+        session_id: Session identifier.
+        result: Verdict + metric evidence from
+            :func:`loom.provenance.verdict.compute_verdict`.
+        thresholds: ``pipeline.yaml.thresholds`` in effect (§6.1).
+        interventions: WP4 log (``Intervention.as_dict()`` records).
+        artifacts: ``kind → artifact key`` mapping (§11 ``artifacts`` rows).
+        pipeline: Pipeline name, when known.
+        run_id: Nextflow run id, when known.
+        cost: Pre-rendered cost section body (WP6 aggregate, see
+            :func:`loom.llm.cost.render_cost_summary`); ``None`` → placeholder.
+
+    Returns:
+        The full Markdown report.
+
+    """
+    verdict_value = result.verdict.value
+    lines: list[str] = [
+        "# Loom session report",
+        "",
+        f"- session: `{session_id}`",
+        f"- pipeline: {pipeline if pipeline else 'n/a'}",
+        f"- run_id: `{run_id}`" if run_id else "- run_id: n/a",
+        f"- generated: {datetime.now(UTC).isoformat(timespec='seconds')}",
+        "",
+        "## Verdict",
+        "",
+        f"**{verdict_value}** — {_VERDICT_SUMMARY.get(verdict_value, '')}",
+        "",
+    ]
+    if result.explanation is not None:
+        lines.extend(["Explanation:", "", f"> {result.explanation}", ""])
+    lines.extend(
+        [
+            "## Metrics vs thresholds",
+            "",
+            *_metrics_table(result.metrics),
+            "",
+            "## Interventions",
+            "",
+            *_interventions_section(list(interventions or [])),
+            "",
+            "## Cost",
+            "",
+            cost if cost is not None else _COST_PLACEHOLDER,
+            "",
+            "## Artifacts",
+            "",
+        ]
+    )
+    if artifacts:
+        lines.extend(f"- `{kind}`: `{key}`" for kind, key in sorted(artifacts.items()))
+    else:
+        lines.append("_No artifacts registered._")
+    if thresholds:
+        lines.extend(
+            [
+                "",
+                "## Thresholds (pipeline.yaml, §6.1)",
+                "",
+                *[f"- `{name}`: {value}" for name, value in sorted(thresholds.items())],
+            ]
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_interpretation_report(
+    interpretation: Mapping[str, Any],
+    *,
+    pipeline: str | None = None,
+    run_id: str | None = None,
+    exit_code: int | None = None,
+    resumed: bool | None = None,
+) -> str:
+    """Render the interpretation JSON into Markdown — no LLM involved (plan §3.2).
+
+    The ``interpret`` stage asks the LLM for STRICT JSON
+    ``{"verdict_hint": str, "key_findings": [str], "caveats": [str]}``; this
+    pure function is the only place that turns that payload into the human-readable report, so the LLM never produces Markdown.
+
+    Args:
+        interpretation: Parsed interpretation payload (see above); missing
+            keys render as empty sections.
+        pipeline: Pipeline name, when known.
+        run_id: Nextflow run id, when known.
+        exit_code: Runner exit code, when known.
+        resumed: Whether the run attached via ``-resume``.
+
+    Returns:
+        The Markdown session report (deterministic: same input → same output).
+
+    """
+    lines: list[str] = [
+        "# Session report",
+        "",
+        f"- pipeline: {pipeline if pipeline else 'n/a'}",
+        f"- run_id: `{run_id}`" if run_id else "- run_id: n/a",
+        "- exit_code: n/a" if exit_code is None else f"- exit_code: {exit_code}",
+        "- resumed: n/a" if resumed is None else f"- resumed: {resumed}",
+        "",
+        "## Verdict hint",
+        "",
+        str(interpretation.get("verdict_hint") or "n/a"),
+        "",
+        "## Key findings",
+        "",
+    ]
+    findings = interpretation.get("key_findings") or []
+    if findings:
+        lines.extend(f"- {finding}" for finding in findings)
+    else:
+        lines.append("_No findings reported._")
+    lines.extend(["", "## Caveats", ""])
+    caveats = interpretation.get("caveats") or []
+    if caveats:
+        lines.extend(f"- {caveat}" for caveat in caveats)
+    else:
+        lines.append("_No caveats reported._")
+    lines.append("")
+    return "\n".join(lines)

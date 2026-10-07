@@ -1,0 +1,491 @@
+"""Durable session store — sqlite with WAL (tech-spec §11, T0.11).
+
+Plain ``sqlite3`` (no ORM) with parameterized queries only — never
+f-strings/format in SQL. Schema follows §11 exactly: ``sessions``,
+``queue``, ``hitl_pending``, ``verdicts``, ``artifacts``, ``costs``,
+plus the WP3 ``events`` table (monotonic per-session ``seq`` for SSE
+replay, §8). LangGraph checkpoints are owned by ``SqliteSaver``, see
+[loom/server/checkpointer.py](loom/server/checkpointer.py)).
+
+Threading model (documented limitation): a single shared connection
+created with ``check_same_thread=False`` guarded by one ``threading.Lock``
+serializes ALL access (reads included). This is safe for the MVP
+single-process FastAPI app, but NOT for multi-process access to the same
+database file — scale-out requires one connection per process (or per
+request) and relies on WAL for reader/writer concurrency.
+
+``":memory:"`` is supported for tests; WAL does not apply to in-memory
+databases (sqlite keeps ``journal_mode=memory`` there, without error).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from datetime import UTC, datetime
+
+__all__ = ["SESSION_STATUSES", "SessionStore"]
+
+# Allowed session lifecycle statuses (§11 sessions.status)
+SESSION_STATUSES = frozenset({"pending", "running", "waiting_hitl", "done", "failed", "cancelled"})
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+  session_id TEXT,
+  seq INTEGER,          -- monotonic per session (WP3 SSE id / Last-Event-ID)
+  kind TEXT,
+  payload TEXT,         -- JSON
+  created_at TEXT,
+  PRIMARY KEY (session_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  session_id TEXT PRIMARY KEY,
+  batch_id TEXT,
+  source TEXT,
+  task_text TEXT,
+  analysis_yaml TEXT,
+  status TEXT,
+  created_at TEXT,
+  updated_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_batch ON sessions (batch_id);
+
+CREATE TABLE IF NOT EXISTS queue (
+  session_id TEXT PRIMARY KEY,
+  priority INTEGER,
+  enqueued_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS hitl_pending (
+  session_id TEXT,
+  type TEXT,
+  content TEXT,
+  created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS verdicts (
+  session_id TEXT,
+  verdict TEXT,
+  thresholds TEXT,
+  interventions_count INTEGER,
+  created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  session_id TEXT,
+  kind TEXT,
+  minio_key TEXT
+);
+
+CREATE TABLE IF NOT EXISTS costs (
+  session_id TEXT,
+  llm_provider TEXT,
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  cost_usd REAL,
+  compute_seconds REAL
+);
+"""
+
+
+def _now() -> str:
+    """Current time as an ISO-8601 UTC string."""
+    return datetime.now(UTC).isoformat()
+
+
+#: Pseudo-provider label of the costs row that carries only the session's
+#: wall-clock compute time (WP6 ``compute_seconds``, §11) — no tokens, no
+#: cost. Excluded from ``get_cost_summary().by_provider`` (T11.2); the same
+#: constant is used by the runner service when writing the row.
+COMPUTE_PROVIDER = "compute"
+
+
+class SessionStore:
+    """SQLite-backed session store (tech-spec §11).
+
+    Args:
+        db_path: Path to the sqlite database file, or ``":memory:"`` for
+            an ephemeral in-memory database (tests).
+
+    """
+
+    def __init__(self, db_path: str) -> None:
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
+        with self._lock:
+            # WAL for file databases; silently a no-op ("memory") for :memory:.
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.executescript(_SCHEMA)
+            self._conn.commit()
+
+    # -- sessions -------------------------------------------------------------
+
+    def create_session(
+        self,
+        session_id: str,
+        source: str,
+        task_text: str | None = None,
+        analysis_yaml: str | None = None,
+        batch_id: str | None = None,
+    ) -> None:
+        """Insert a new session row with ``status='pending'``."""
+        now = _now()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO sessions (session_id, batch_id, source, task_text,"
+                " analysis_yaml, status, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (session_id, batch_id, source, task_text, analysis_yaml, "pending", now, now),
+            )
+            self._conn.commit()
+
+    def get_session(self, session_id: str) -> dict | None:
+        """Return the session row as a dict, or ``None`` if unknown."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def update_task(
+        self, session_id: str, task_text: str | None = None, analysis_yaml: str | None = None
+    ) -> None:
+        """Persist the submitted task on an existing session row (WP2).
+
+        Only the provided fields are overwritten (``None`` keeps the old value).
+
+        Raises:
+            ValueError: Unknown session.
+
+        """
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE sessions SET task_text = COALESCE(?, task_text),"
+                " analysis_yaml = COALESCE(?, analysis_yaml), updated_at = ?"
+                " WHERE session_id = ?",
+                (task_text, analysis_yaml, _now(), session_id),
+            )
+            self._conn.commit()
+        if cursor.rowcount == 0:
+            raise ValueError(f"unknown session: {session_id}")
+
+    def update_status(self, session_id: str, status: str) -> None:
+        """Set ``sessions.status`` (one of SESSION_STATUSES) and bump updated_at.
+
+        Raises:
+            ValueError: If ``status`` is not an allowed lifecycle status.
+
+        """
+        if status not in SESSION_STATUSES:
+            raise ValueError(
+                f"invalid status {status!r}: expected one of {sorted(SESSION_STATUSES)}"
+            )
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE sessions SET status = ?, updated_at = ? WHERE session_id = ?",
+                (status, _now(), session_id),
+            )
+            self._conn.commit()
+        if cursor.rowcount == 0:
+            raise ValueError(f"unknown session: {session_id}")
+
+    def list_sessions(self, status: str | None = None) -> list[dict]:
+        """List sessions, optionally filtered by status (newest first)."""
+        query = "SELECT * FROM sessions"
+        params: tuple = ()
+        if status is not None:
+            query += " WHERE status = ?"
+            params = (status,)
+        query += " ORDER BY created_at DESC"
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_sessions_by_batch(self, batch_id: str) -> list[dict]:
+        """All sessions of a batch, oldest first (indexed on ``batch_id``)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM sessions WHERE batch_id = ? ORDER BY created_at ASC",
+                (batch_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # -- queue ----------------------------------------------------------------
+
+    def enqueue(self, session_id: str, priority: int) -> None:
+        """Add a session to the queue (0 = interactive, 10 = batch)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO queue (session_id, priority, enqueued_at) VALUES (?, ?, ?)",
+                (session_id, priority, _now()),
+            )
+            self._conn.commit()
+
+    def dequeue(self) -> str | None:
+        """Pop the next session_id: lowest priority number first, then FIFO.
+
+        Returns:
+            The session_id, or ``None`` when the queue is empty.
+
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT session_id FROM queue ORDER BY priority ASC, enqueued_at ASC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            self._conn.execute("DELETE FROM queue WHERE session_id = ?", (row["session_id"],))
+            self._conn.commit()
+        return row["session_id"]
+
+    def remove(self, session_id: str) -> None:
+        """Remove a session from the queue (no-op if not queued)."""
+        with self._lock:
+            self._conn.execute("DELETE FROM queue WHERE session_id = ?", (session_id,))
+            self._conn.commit()
+
+    # -- hitl_pending -----------------------------------------------------------
+
+    def set_pending(self, session_id: str, type: str, content_json: str) -> None:
+        """Record the pending HITL point, replacing any previous one.
+
+        Args:
+            session_id: Session identifier.
+            type: HITL type (``pipeline_choice|plan|params|conclusion``).
+            content_json: JSON-encoded content of what is being approved.
+
+        """
+        with self._lock:
+            self._conn.execute("DELETE FROM hitl_pending WHERE session_id = ?", (session_id,))
+            self._conn.execute(
+                "INSERT INTO hitl_pending (session_id, type, content, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (session_id, type, content_json, _now()),
+            )
+            self._conn.commit()
+
+    def get_pending(self, session_id: str) -> dict | None:
+        """Return ``{session_id, type, content, created_at}`` or ``None``."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM hitl_pending WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def clear_pending(self, session_id: str) -> None:
+        """Delete the pending HITL point (no-op if none)."""
+        with self._lock:
+            self._conn.execute("DELETE FROM hitl_pending WHERE session_id = ?", (session_id,))
+            self._conn.commit()
+
+    # -- verdicts ----------------------------------------------------------------
+
+    def save_verdict(
+        self, session_id: str, verdict: str, thresholds_json: str, interventions_count: int
+    ) -> None:
+        """Append a verdict row (audit trail, §11)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO verdicts (session_id, verdict, thresholds,"
+                " interventions_count, created_at) VALUES (?, ?, ?, ?, ?)",
+                (session_id, verdict, thresholds_json, interventions_count, _now()),
+            )
+            self._conn.commit()
+
+    def get_latest_verdict(self, session_id: str) -> dict | None:
+        """Return the most recent verdict row for a session, or ``None``.
+
+        The ``thresholds`` cell stays JSON-encoded (the caller decodes it).
+
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM verdicts WHERE session_id = ?"
+                " ORDER BY created_at DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    # -- artifacts ----------------------------------------------------------------
+
+    def add_artifact(self, session_id: str, kind: str, minio_key: str) -> None:
+        """Register an artifact reference (``kind``: report|ro_crate|trace|outputs)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO artifacts (session_id, kind, minio_key) VALUES (?, ?, ?)",
+                (session_id, kind, minio_key),
+            )
+            self._conn.commit()
+
+    def get_artifacts(self, session_id: str) -> list[dict]:
+        """List artifact references for a session."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM artifacts WHERE session_id = ?", (session_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # -- costs ---------------------------------------------------------------------
+
+    def add_cost(
+        self,
+        session_id: str,
+        llm_provider: str,
+        input_tokens: int,
+        output_tokens: int,
+        cost_usd: float,
+        compute_seconds: float,
+    ) -> None:
+        """Append a cost accounting row (§11)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO costs (session_id, llm_provider, input_tokens,"
+                " output_tokens, cost_usd, compute_seconds) VALUES (?, ?, ?, ?, ?, ?)",
+                (session_id, llm_provider, input_tokens, output_tokens, cost_usd, compute_seconds),
+            )
+            self._conn.commit()
+
+    def get_costs(self, session_id: str) -> list[dict]:
+        """List cost rows for a session."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM costs WHERE session_id = ?", (session_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_cost_summary(self, session_id: str) -> dict:
+        """Aggregate the cost rows of a session (WP6, §11 ``costs`` table).
+
+        Parameterized ``GROUP BY llm_provider`` query under the same
+        ``threading.Lock`` as every other store access.
+
+        Args:
+            session_id: Session identifier.
+
+        Returns:
+            ``{"by_provider": {provider: {"input_tokens", "output_tokens",
+            "calls"}}, "total_cost_usd": float, "total_compute_seconds":
+            float}``. A session without cost rows yields empty
+            ``by_provider`` and zero totals (not an error).
+
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT llm_provider, SUM(input_tokens), SUM(output_tokens),"
+                " COUNT(*), SUM(cost_usd), SUM(compute_seconds)"
+                " FROM costs WHERE session_id = ? GROUP BY llm_provider",
+                (session_id,),
+            ).fetchall()
+        by_provider: dict[str, dict[str, int]] = {}
+        total_cost_usd = 0.0
+        total_compute_seconds = 0.0
+        for provider, input_sum, output_sum, calls, cost_sum, compute_sum in rows:
+            if str(provider) == COMPUTE_PROVIDER:
+                # T11.2: the compute pseudo-provider is not LLM usage — it
+                # must not appear in ``by_provider``; its seconds still count
+                # toward ``total_compute_seconds``.
+                total_compute_seconds += float(compute_sum or 0.0)
+                continue
+            by_provider[str(provider)] = {
+                "input_tokens": int(input_sum or 0),
+                "output_tokens": int(output_sum or 0),
+                "calls": int(calls),
+            }
+            total_cost_usd += float(cost_sum or 0.0)
+            total_compute_seconds += float(compute_sum or 0.0)
+        return {
+            "by_provider": by_provider,
+            "total_cost_usd": total_cost_usd,
+            "total_compute_seconds": total_compute_seconds,
+        }
+    # -- events --------------------------------------------------------------------
+
+    def append_event(self, session_id: str, kind: str, payload_json: str) -> int:
+        """Append one session event and return its monotonic ``seq`` (WP3, §8).
+
+        ``seq`` starts at 1 and increments per session; the (session_id, seq)
+        pair is the primary key, so the seq doubles as the SSE ``id:`` field
+        and the ``Last-Event-ID`` replay cursor.
+
+        Args:
+            session_id: Session identifier.
+            kind: Event kind (``stage|agent_step|pipeline_progress|``
+                ``hitl_pending|verdict|error|done``).
+            payload_json: JSON-encoded event payload.
+
+        Returns:
+            The assigned ``seq``.
+
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            seq = int(row[0])
+            self._conn.execute(
+                "INSERT INTO events (session_id, seq, kind, payload, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (session_id, seq, kind, payload_json, _now()),
+            )
+            self._conn.commit()
+        return seq
+
+    def get_events(self, session_id: str, after_seq: int = 0) -> list[dict]:
+        """List session events with ``seq > after_seq`` in ascending order (WP3).
+
+        Args:
+            session_id: Session identifier.
+            after_seq: Replay cursor — only events after this seq are returned
+                (SSE ``Last-Event-ID`` semantics, §8).
+
+        Returns:
+            Event rows as dicts (``session_id, seq, kind, payload, created_at``).
+
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC",
+                (session_id, after_seq),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # -- lifecycle -------------------------------------------------------------------
+
+    def metrics_snapshot(self) -> dict:
+        """Aggregates for the ``/metrics`` endpoint (T15) — one read-only pass.
+
+        Returns:
+            dict with ``sessions`` (status → count), ``run_duration_seconds_sum``
+            and ``run_duration_count`` (``costs`` rows with ``compute_seconds``
+            > 0) and ``error_events`` (``events`` rows with ``kind='error'``).
+
+        """
+        with self._lock:
+            status_counts = {
+                row["status"]: row["n"]
+                for row in self._conn.execute(
+                    "SELECT status, COUNT(*) AS n FROM sessions GROUP BY status"
+                )
+            }
+            duration = self._conn.execute(
+                "SELECT COALESCE(SUM(compute_seconds), 0.0) AS total, COUNT(*) AS n "
+                "FROM costs WHERE compute_seconds > 0"
+            ).fetchone()
+            errors = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM events WHERE kind = 'error'"
+            ).fetchone()["n"]
+        return {
+            "sessions": status_counts,
+            "run_duration_seconds_sum": float(duration["total"]),
+            "run_duration_count": int(duration["n"]),
+            "error_events": int(errors),
+        }
+
+    def close(self) -> None:
+        """Close the underlying connection."""
+        with self._lock:
+            self._conn.close()

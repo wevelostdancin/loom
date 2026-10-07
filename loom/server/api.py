@@ -1,0 +1,654 @@
+"""FastAPI application — HTTP API (tech-spec §9.3; Этап 0 scaffold + WP2 wiring).
+
+Working endpoints: ``/health``, ``/ready``, ``/pipelines``, ``POST /sessions``
+(durable sqlite SessionStore, §11 + queue enqueue), ``POST /sessions/{id}/task``
+(real graph execution via
+[loom/server/runner_service.py](loom/server/runner_service.py)), ``GET .../pending``
+and HITL ``approve``/``reject`` (resume from checkpoint, §4).
+Working provenance: ``GET .../report`` — real Markdown report from the
+artifact store (WP5, §12/§14.2); ``GET .../cost`` — real cost aggregate from
+the ``costs`` table (WP6, §11). Working batch (WP7, §9.1): ``POST /batch``
+creates one session per analysis.yaml (batch_id container, priority 10),
+``GET /batch/{id}`` aggregates statuses, ``GET /batch/{id}/items`` lists the
+elements, ``POST /batch/{id}/cancel`` cancels the unfinished ones (running —
+via Nextflow SIGTERM). The queue worker that drains the batch lives in
+[loom/queue/worker.py](loom/queue/worker.py) and is started by ``loom serve``.
+Scaffold endpoint: SSE streaming (heartbeat stub — WP3).
+
+Error policy: unknown session/batch → 404; invalid request body → 422
+(FastAPI); HITL type mismatch / nothing pending → 409.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import os
+import time
+import uuid
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+
+import yaml
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from loom.core.config import LoomConfig
+from loom.llm.cost import detect_provider
+from loom.provenance.artifacts import ArtifactStore, LocalStore
+from loom.queue.batch import (
+    batch_items as list_batch_items,
+)
+from loom.queue.batch import (
+    batch_summary,
+    cancel_batch,
+    create_batch,
+)
+from loom.queue.worker import INTERACTIVE_PRIORITY
+from loom.registry.index import RegistryIndex
+from loom.registry.loader import AnalysisSpec
+from loom.runner.nextflow import check_nextflow
+from loom.server.events import format_sse
+from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
+from loom.server.runner_service import SessionRunnerService
+from loom.server.store import SessionStore
+
+__all__ = ["create_app"]
+
+logger = logging.getLogger(__name__)
+
+#: Request id of the in-flight HTTP request (T15): generated per request (or
+#: taken from the incoming ``X-Request-ID`` header), echoed in the response
+#: header and attached to every log record emitted while the request runs.
+request_id_var: ContextVar[str] = ContextVar("request_id", default="")
+
+
+class JsonFormatter(logging.Formatter):
+    """One-JSON-object-per-line log formatter (T15).
+
+    Emits ``timestamp`` / ``level`` / ``logger`` / ``message`` /
+    ``request_id`` (empty string outside a request) plus ``exc_info`` text
+    when the record carries an exception.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict = {
+            "timestamp": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+            "request_id": request_id_var.get(""),
+        }
+        if record.exc_info:
+            payload["exc_info"] = self.formatException(record.exc_info)
+        return json.dumps(payload, ensure_ascii=False)
+
+
+def configure_json_logging() -> None:
+    """Install the JSON formatter on the root logger (T15, idempotent).
+
+    Called by ``loom serve`` / ``loom worker``; tests keep the default
+    logging configuration. Uvicorn's own loggers do not propagate to the
+    root, so access logs stay in uvicorn's format.
+    """
+    handler = logging.StreamHandler()
+    handler.setFormatter(JsonFormatter())
+    root = logging.getLogger()
+    root.handlers = [handler]
+    root.setLevel(logging.INFO)
+
+# Provider → env variable holding the API key (config check only, §9.3 /ready:
+# the provider API itself is NOT pinged — too expensive for a readiness probe).
+_LLM_ENV_VARS: dict[str, str] = {
+    "OpenAI": "OPENAI_API_KEY",
+    "AzureOpenAI": "AZURE_OPENAI_API_KEY",
+    "Anthropic": "ANTHROPIC_API_KEY",
+    "Gemini": "GEMINI_API_KEY",
+    "Groq": "GROQ_API_KEY",
+    "Bedrock": "AWS_REGION",  # credentials via AWS chain; region as a proxy
+    "Ollama": "",  # local server, no key needed
+    "Custom": "",  # key comes from LoomConfig.api_key / base_url
+}
+
+
+# ---------------------------------------------------------------------------
+# Pydantic models
+# ---------------------------------------------------------------------------
+
+
+class HealthResponse(BaseModel):
+    """Liveness payload — always 200."""
+
+    status: str = "ok"
+
+
+class ReadyResponse(BaseModel):
+    """Readiness payload (§2.5 fail-fast)."""
+
+    status: str
+    nextflow: str | None = None
+    llm: str
+    minio: str = "not_configured"  # TODO: MinIO health check — Этап 1
+
+
+class PipelineListResponse(BaseModel):
+    """Registry listing: valid pipelines + collected loader errors."""
+
+    pipelines: list[dict]
+    errors: list[dict]
+
+
+class SessionCreated(BaseModel):
+    session_id: str
+
+
+class TaskRequest(BaseModel):
+    """Task submission: natural-language text or a full analysis.yaml."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_text: str | None = None
+    analysis_yaml: str | None = None
+
+    @model_validator(mode="after")
+    def _one_of(self) -> TaskRequest:
+        if self.task_text is None and self.analysis_yaml is None:
+            raise ValueError("either 'task_text' or 'analysis_yaml' must be provided")
+        return self
+
+
+class TaskAccepted(BaseModel):
+    status: str = "accepted"
+
+
+class ApproveRequest(BaseModel):
+    """HITL approve payload (§4): what is being approved."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: str
+    content: dict = {}
+
+
+class RejectRequest(BaseModel):
+    """HITL reject payload (§4): the comment becomes a HumanMessage."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: str
+    comment: str
+
+
+class ResumeResponse(BaseModel):
+    """Graph resumed from the checkpoint."""
+
+    status: str = "resumed"
+
+
+class ProviderCost(BaseModel):
+    """Per-provider token aggregate (WP6, §11 ``costs`` table)."""
+
+    llm_provider: str
+    input_tokens: int
+    output_tokens: int
+    calls: int
+
+
+class CostResponse(BaseModel):
+    """Session cost aggregate (WP6, plan §2 WP6)."""
+
+    session_id: str
+    by_provider: list[ProviderCost]
+    total_cost_usd: float
+    total_compute_seconds: float
+
+
+class BatchCreateRequest(BaseModel):
+    """Batch submission (§9.1): a list of raw analysis.yaml payloads."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    analysis_yamls: list[str] = Field(min_length=1)
+
+
+class BatchCreated(BaseModel):
+    """Batch accepted: container id + one session per analysis.yaml (§9.1)."""
+
+    batch_id: str
+    session_ids: list[str]
+
+
+class BatchStatusResponse(BaseModel):
+    """Batch aggregate (§9.1): counts per lifecycle status."""
+
+    batch_id: str
+    total: int
+    counts: dict[str, int]
+
+
+class BatchItemModel(BaseModel):
+    """One batch element: its session and current status (§9.1)."""
+
+    session_id: str
+    status: str
+
+
+class BatchItemsResponse(BaseModel):
+    """Batch elements in submission order (§9.1)."""
+
+    batch_id: str
+    items: list[BatchItemModel]
+
+
+class BatchCancelResponse(BaseModel):
+    """Batch cancel result (§9.1): how many elements were cancelled."""
+
+    batch_id: str
+    cancelled: int
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _llm_config_status(config: LoomConfig) -> str:
+    """Check that the LLM provider key is present in the environment.
+
+    Returns ``"ok"`` or ``"missing_env:<VAR>"``. Never contacts the provider.
+    """
+    source = config.source
+    if source is None:
+        # Single source of truth for model-name detection (llm/cost.py, T7.1).
+        source = detect_provider(config.llm)
+        if source == "Ollama" and config.base_url and not config.llm.startswith("gpt-oss"):
+            # detect_provider has no base_url context: an unknown model with an
+            # explicit base_url is served as "Custom" (mirrors llm/factory.py).
+            source = "Custom"
+    env_var = _LLM_ENV_VARS.get(source, "")
+    if env_var and not os.getenv(env_var):
+        if source == "AzureOpenAI" and os.getenv("OPENAI_API_KEY"):
+            return "ok"  # legacy OPENAI_* fallback accepted by llm/factory.py (T7.2)
+        return f"missing_env:{env_var}"
+    return "ok"
+
+
+def _get_registry(app: FastAPI) -> RegistryIndex:
+    """Lazily build the RegistryIndex on first use (app.state cache)."""
+    registry = getattr(app.state, "registry", None)
+    if registry is None:
+        registry = RegistryIndex(app.state.config.registry_path)
+        app.state.registry = registry
+    return registry
+
+
+def _get_session(app: FastAPI, session_id: str) -> dict:
+    """Fetch a session from the durable store or raise 404."""
+    session = app.state.store.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"unknown session: {session_id}")
+    return session
+
+
+def _parse_analysis_yaml(text: str) -> AnalysisSpec:
+    """Parse an analysis.yaml payload; raise 422 on invalid input."""
+    try:
+        return AnalysisSpec.model_validate(yaml.safe_load(text))
+    except (yaml.YAMLError, ValidationError) as exc:
+        raise HTTPException(status_code=422, detail=f"invalid analysis_yaml: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# App factory
+# ---------------------------------------------------------------------------
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """FastAPI lifespan: resume interrupted sessions on startup, shut down on exit.
+
+    Startup (§13.1): sessions that were running when the server died resume
+    from their checkpoints; live Nextflow runs are attached via -resume.
+    Shutdown: stop the worker pool and close the owned checkpointer
+    (``SessionRunnerService.shutdown``, audit fix №8), then close the
+    durable store connection (T10.9).
+    """
+    app.state.service.resume_running_sessions()
+    yield
+    app.state.service.shutdown()
+    app.state.store.close()
+
+
+def create_app(
+    config: LoomConfig | None = None, *, service: SessionRunnerService | None = None
+) -> FastAPI:
+    """Build the Loom FastAPI application (Этап 0 scaffold + WP2 execution).
+
+    Args:
+        config: Loom configuration; defaults to ``LoomConfig()``.
+        service: Pre-built session runner service (tests inject fakes);
+            None → built from the store and config with real defaults.
+
+    Returns:
+        Configured FastAPI instance. State: ``config``, durable
+        ``store`` (SessionStore, sqlite §11), ``service``
+        (SessionRunnerService), lazily built ``registry`` (RegistryIndex).
+
+    """
+    app = FastAPI(title="Loom", version="0.1.0", lifespan=lifespan)
+    app.state.config = config or LoomConfig()
+    app.state.store = SessionStore(app.state.config.db_path)
+    app.state.artifacts = LocalStore(app.state.config.artifact_root)
+    app.state.service = service or SessionRunnerService(app.state.store, app.state.config)
+
+    # Optional bearer-token auth (audit fix #1): the token is read once at app
+    # creation from ``LoomConfig.api_token`` (env override ``LOOM_API_TOKEN``).
+    # When set, every route except ``/health`` and ``/ready`` requires
+    # ``Authorization: Bearer <token>``; when unset → open local dev mode.
+    api_token = app.state.config.api_token
+
+    def verify_token(authorization: str | None = Header(default=None)) -> None:
+        if not api_token:
+            return
+        if not hmac.compare_digest(authorization or "", f"Bearer {api_token}"):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+    secure = [Depends(verify_token)]
+
+    # -- request-id middleware (T15) ------------------------------------------
+    # Every request gets an id (incoming ``X-Request-ID`` or a fresh uuid4
+    # hex), echoed in the response header and attached to log records via
+    # ``request_id_var`` while the request is in flight.
+
+    @app.middleware("http")
+    async def request_id_middleware(request: Request, call_next):
+        request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+        token = request_id_var.set(request_id)
+        started = time.perf_counter()
+        try:
+            response = await call_next(request)
+        finally:
+            request_id_var.reset(token)
+        response.headers["X-Request-ID"] = request_id
+        logger.info(
+            "http_request method=%s path=%s status=%s duration_ms=%.1f",
+            request.method,
+            request.url.path,
+            response.status_code,
+            (time.perf_counter() - started) * 1000.0,
+        )
+        return response
+
+    # -- liveness / readiness ------------------------------------------------
+
+    @app.get("/health", response_model=HealthResponse)
+    async def health() -> HealthResponse:
+        return HealthResponse()
+
+    @app.get("/ready", response_model=ReadyResponse)
+    async def ready() -> ReadyResponse:
+        llm_status = _llm_config_status(app.state.config)
+        try:
+            version = check_nextflow(app.state.config.nextflow)
+        except RuntimeError as exc:
+            # §2.5 fail-fast: report before the first session, not at call time.
+            raise HTTPException(
+                status_code=503,
+                detail=f"nextflow not ready: {exc}",
+            ) from exc
+        if llm_status != "ok":
+            raise HTTPException(
+                status_code=503,
+                detail=f"LLM config not ready: {llm_status}",
+            )
+        return ReadyResponse(status="ok", nextflow=version, llm=llm_status)
+
+    # -- metrics (T15) ---------------------------------------------------------
+
+    @app.get("/metrics", dependencies=secure)
+    async def metrics() -> Response:
+        """Prometheus text exposition (T15).
+
+        Aggregates are computed at scrape time from the durable store —
+        session counters by status, run durations and session error events
+        (see [loom/server/metrics.py](loom/server/metrics.py) for the metric
+        names). Protected by the bearer token like the other endpoints.
+        """
+        return Response(content=render_metrics(app.state.store), media_type=METRICS_CONTENT_TYPE)
+
+    # -- registry ------------------------------------------------------------
+
+    @app.get("/pipelines", response_model=PipelineListResponse, dependencies=secure)
+    async def pipelines() -> PipelineListResponse:
+        registry = _get_registry(app)
+        return PipelineListResponse(
+            pipelines=[e.model_dump(mode="json") for e in registry.entries()],
+            errors=[{"path": str(path), "error": message} for path, message in registry.errors()],
+        )
+
+    # -- sessions (durable store §11; graph execution — Этап 1) ----------------
+
+    @app.post("/sessions", response_model=SessionCreated, status_code=201, dependencies=secure)
+    async def create_session(request: TaskRequest) -> SessionCreated:
+        session_id = uuid.uuid4().hex
+        app.state.store.create_session(
+            session_id,
+            source="interactive",
+            task_text=request.task_text,
+            analysis_yaml=request.analysis_yaml,
+        )
+        # T9.4: do NOT enqueue here. A session created without `analysis_yaml`
+        # must stay `pending` until POST /task — enqueueing it now lets the
+        # worker dequeue a task-less session and mark it `failed` (compat: T5.1).
+        # TODO(Этап 1): launch the LangGraph run (core/graph.py).
+        return SessionCreated(session_id=session_id)
+
+    @app.post("/sessions/{session_id}/task", response_model=TaskAccepted, dependencies=secure)
+    async def submit_task(session_id: str, request: TaskRequest) -> TaskAccepted:
+        session = _get_session(app, session_id)
+        if session["status"] != "pending":
+            raise HTTPException(
+                status_code=409,
+                detail=f"session {session_id} is {session['status']!r}, expected 'pending'",
+            )
+        if request.analysis_yaml:
+            analysis = _parse_analysis_yaml(request.analysis_yaml)
+            if analysis.pipeline is None and not (
+                request.task_text or session.get("task_text")
+            ):
+                # Selector path (WP1) without any natural-language task.
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "no explicit pipeline in analysis.yaml: the selector "
+                        "(WP1) requires task_text on the session"
+                    ),
+                )
+        # T11.6: text-only submissions (and analysis.yaml with ``pipeline:
+        # null``) are accepted — the worker dispatches them through the
+        # selector path (WP1), consistent with ``create_session``, which
+        # already stores task_text-only sessions.
+        app.state.store.update_task(
+            session_id, task_text=request.task_text, analysis_yaml=request.analysis_yaml
+        )
+        # T5.1: interactive sessions go through the queue like batch ones —
+        # a direct `start_session` here would bypass the worker and ignore
+        # `nextflow.max_concurrent_runs`. The worker dispatches (it reads
+        # `analysis_yaml` from the store and starts the session), so the
+        # session stays `pending` until a slot is free.
+        # T9.4: enqueueing happens here — once `analysis_yaml` exists —
+        # instead of in `create_session`; the worker would otherwise dequeue
+        # a task-less session and mark it `failed`.
+        app.state.store.enqueue(session_id, priority=INTERACTIVE_PRIORITY)
+        return TaskAccepted()
+
+    @app.get("/sessions/{session_id}/events", dependencies=secure)
+    async def session_events(
+        session_id: str,
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    ) -> StreamingResponse:
+        """SSE stream of session events (WP3, §8).
+
+        Replay first: stored events with ``seq > Last-Event-ID`` (the header
+        carries the last ``id:`` the client saw; missing/invalid → full
+        replay). Then live events from the hybrid bus
+        ([loom/server/events.py](loom/server/events.py)); keep-alive comments
+        every ~15 s when nothing arrives. The stream ends once the session
+        reaches a terminal status (``done``/``failed``/``cancelled``) and all
+        events are delivered.
+        """
+        _get_session(app, session_id)  # 404 for unknown sessions
+        try:
+            after_seq = int(last_event_id) if last_event_id else 0
+        except ValueError:
+            after_seq = 0
+
+        def sse() -> Iterator[str]:
+            def is_terminal() -> bool:
+                session = app.state.store.get_session(session_id)
+                return (session or {}).get("status") in {"done", "failed", "cancelled"}
+
+            for event in app.state.service.events.stream(
+                session_id, after_seq=after_seq, stop=is_terminal
+            ):
+                if event is None:
+                    yield ": keep-alive\n\n"
+                else:
+                    yield format_sse(event)
+
+        return StreamingResponse(sse(), media_type="text/event-stream")
+
+    # -- HITL (Этап 1) ---------------------------------------------------------
+
+    @app.get("/sessions/{session_id}/pending", dependencies=secure)
+    async def pending(session_id: str) -> dict:
+        _get_session(app, session_id)
+        pending = app.state.store.get_pending(session_id)
+        if pending is not None:
+            # Enrich with the parsed content of what is being approved (WP2).
+            try:
+                pending["content"] = json.loads(pending["content"])
+            except (TypeError, json.JSONDecodeError):
+                pass
+        return {"pending": pending}
+
+    @app.post("/sessions/{session_id}/approve", response_model=ResumeResponse, dependencies=secure)
+    async def approve(session_id: str, request: ApproveRequest) -> ResumeResponse:
+        _get_session(app, session_id)
+        try:
+            # content may fix the human's pipeline choice (WP1 selector fallback).
+            app.state.service.approve(session_id, request.type, request.content)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return ResumeResponse()
+
+    @app.post("/sessions/{session_id}/reject", response_model=ResumeResponse, dependencies=secure)
+    async def reject(session_id: str, request: RejectRequest) -> ResumeResponse:
+        _get_session(app, session_id)
+        try:
+            app.state.service.reject(session_id, request.type, request.comment)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return ResumeResponse()
+
+    # -- report / cost (Этап 1: provenance) ------------------------------------
+
+    @app.get("/sessions/{session_id}/report", dependencies=secure)
+    async def report(session_id: str) -> Response:
+        """Markdown provenance report (WP5, §12/§14.2).
+
+        The report is read from the artifact store (``kind='report'`` row in
+        the ``artifacts`` table). Honest 404 when the session has no report
+        yet (no verdict was computed) — no fake success.
+        """
+        _get_session(app, session_id)
+        artifacts: ArtifactStore = app.state.artifacts
+        report_key = next(
+            (
+                row["minio_key"]
+                for row in app.state.store.get_artifacts(session_id)
+                if row["kind"] == "report"
+            ),
+            None,
+        )
+        if report_key is None or not artifacts.exists(report_key):
+            raise HTTPException(
+                status_code=404,
+                detail=f"report for session {session_id} is not generated yet",
+            )
+        return Response(
+            content=artifacts.read_bytes(report_key), media_type="text/markdown"
+        )
+
+    @app.get("/sessions/{session_id}/cost", response_model=CostResponse, dependencies=secure)
+    async def cost(session_id: str) -> CostResponse:
+        """Session cost aggregate (WP6, plan §2 WP6; §11 ``costs`` table).
+
+        Tokens per provider, total ``cost_usd`` and total
+        ``compute_seconds``. A session without cost rows returns zeros —
+        not an error.
+        """
+        _get_session(app, session_id)
+        summary = app.state.store.get_cost_summary(session_id)
+        return CostResponse(
+            session_id=session_id,
+            by_provider=[
+                ProviderCost(llm_provider=provider, **aggregate)
+                for provider, aggregate in sorted(summary["by_provider"].items())
+            ],
+            total_cost_usd=summary["total_cost_usd"],
+            total_compute_seconds=summary["total_compute_seconds"],
+        )
+
+    # -- batch (WP7, §9.1; queue worker — loom/queue/worker.py) ----------------
+
+    @app.post("/batch", response_model=BatchCreated, status_code=201, dependencies=secure)
+    async def post_batch(request: BatchCreateRequest) -> BatchCreated:
+        """Accept a list of analysis.yaml payloads → batch_id (§9.1).
+
+        Every payload is validated (422 on the first invalid one); sessions
+        are created with ``source='batch'`` and enqueued with the batch
+        priority (10). The queue worker
+        ([loom/queue/worker.py](loom/queue/worker.py)) drains them.
+        """
+        for analysis_yaml in request.analysis_yamls:
+            _parse_analysis_yaml(analysis_yaml)  # 422 on invalid input
+        batch = create_batch(app.state.store, request.analysis_yamls)
+        return BatchCreated(batch_id=batch.batch_id, session_ids=batch.session_ids)
+
+    @app.get("/batch/{batch_id}", response_model=BatchStatusResponse, dependencies=secure)
+    async def get_batch_status(batch_id: str) -> BatchStatusResponse:
+        """Batch aggregate: counts per lifecycle status (§9.1)."""
+        summary = batch_summary(app.state.store, batch_id)
+        if summary is None:
+            raise HTTPException(status_code=404, detail=f"unknown batch: {batch_id}")
+        return BatchStatusResponse(**summary)
+
+    @app.get("/batch/{batch_id}/items", response_model=BatchItemsResponse, dependencies=secure)
+    async def get_batch_items(batch_id: str) -> BatchItemsResponse:
+        """Batch elements with their session ids and statuses (§9.1)."""
+        items = list_batch_items(app.state.store, batch_id)
+        if items is None:
+            raise HTTPException(status_code=404, detail=f"unknown batch: {batch_id}")
+        return BatchItemsResponse(
+            batch_id=batch_id,
+            items=[BatchItemModel(session_id=i.session_id, status=i.status) for i in items],
+        )
+
+    @app.post("/batch/{batch_id}/cancel", response_model=BatchCancelResponse, dependencies=secure)
+    async def post_batch_cancel(batch_id: str) -> BatchCancelResponse:
+        """Cancel the unfinished elements of a batch (§9.1).
+
+        Pending → cancelled (dequeued); running → SIGTERM to the live
+        Nextflow process; waiting_hitl → cancelled. Terminal elements are
+        left untouched.
+        """
+        result = cancel_batch(app.state.store, app.state.service, batch_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail=f"unknown batch: {batch_id}")
+        return BatchCancelResponse(**result)
+
+    return app

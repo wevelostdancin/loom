@@ -1,0 +1,2 @@
+task: "Run nf-core/rnaseq on my rice samples for differential expression."
+expected_pipeline: rnaseq-de-rice

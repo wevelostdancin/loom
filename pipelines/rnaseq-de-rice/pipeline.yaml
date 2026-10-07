@@ -1,0 +1,40 @@
+# pipelines/rnaseq-de-rice/pipeline.yaml — schema §6.1 (tech-spec-mvp.md)
+schema_version: 1
+name: rnaseq-de-rice
+version: 1.0.0
+description: >
+  Дифференциальная экспрессия RNA-seq у риса: QC, выравнивание,
+  подсчёт, DESeq2, GSEA. На базе nf-core/rnaseq.
+analysis_type: rnaseq_de            # значение из централизованного enum (§6.4)
+organism_scope: [Oryza_sativa]
+input_types: [fastq, counts_matrix]
+reference_required: true
+nextflow:
+  pipeline: nf-core/rnaseq
+  revision: "3.14.0"                # пиннутая версия
+parameters:
+  - name: min_quality
+    type: int
+    default: 20
+    range: [0, 40]
+    description: Минимальное качество рида
+  - name: paired_end
+    type: bool
+    default: true
+  - name: contrast
+    type: str
+    required: true
+    description: Контраст для DE
+thresholds:                         # пороги вердиктов (§12), placeholder
+  overlap_de_genes: 0.8
+  log2fc_correlation: 0.9
+expected_outputs:
+  - name: de_genes_table
+    path: results/differential/*.tsv
+    format: tsv
+  - name: multiqc_report
+    path: results/multiqc/*.html
+    format: html
+resources:
+  cpus: 8
+  memory_gb: 32

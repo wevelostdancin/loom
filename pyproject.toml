@@ -1,0 +1,46 @@
+[project]
+name = "loom"
+version = "0.1.0"
+description = "Reproducible agro/biotech analysis platform with audit"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+dependencies = [
+    "langgraph>=0.2",
+    "langchain-core>=0.3",
+    "langgraph-checkpoint-sqlite",
+    "pydantic>=2",
+    "fastapi>=0.115",
+    "httpx",
+    "typer",
+    "pyyaml",
+    "mcp",
+    "uvicorn",      # loom serve (HTTP API, T0.10)
+    "matplotlib",   # нужен core/execution.py (графики из REPL)
+    # NOTE: nest-asyncio ЗАПРЕЩЁН (решение spike T0.1 — переписано на async)
+]
+
+[project.optional-dependencies]
+provenance = ["rocrate"]  # WP5: RO-Crate ETL validation (lazy import, §14.2)
+llm-openai = ["langchain-openai"]
+llm-anthropic = ["langchain-anthropic"]
+llm-ollama = ["langchain-ollama"]
+llm-bedrock = ["langchain-aws"]
+web = ["gradio>=5,<6"]
+dev = ["pytest", "pytest-asyncio", "ruff"]
+
+[project.scripts]
+loom = "loom.cli.main:app"  # typer.Typer() is callable — works as entry point
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["loom*", "web*"]  # web* — Gradio demo (WP8), imported by `loom ui`
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint.per-file-ignores]
+# typer idiom: function calls in argument defaults (official typer pattern)
+"loom/cli/*" = ["B008"]

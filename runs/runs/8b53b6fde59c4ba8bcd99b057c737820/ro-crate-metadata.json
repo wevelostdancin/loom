@@ -1,0 +1,36 @@
+{
+  "@context": [
+    "https://w3id.org/ro/crate/1.1/context",
+    {
+      "intervention_type": "https://w3id.org/ro/terms/loom#interventionType"
+    }
+  ],
+  "@graph": [
+    {
+      "@id": "ro-crate-metadata.json",
+      "@type": "CreativeWork",
+      "about": {
+        "@id": "./"
+      },
+      "conformsTo": [
+        {
+          "@id": "https://w3id.org/ro/crate/1.1"
+        }
+      ]
+    },
+    {
+      "@id": "./",
+      "@type": "Dataset",
+      "name": "loom run 8b53b6fde59c4ba8bcd99b057c737820",
+      "hasPart": [],
+      "mentions": [],
+      "additionalProperty": [
+        {
+          "@type": "PropertyValue",
+          "name": "verdict",
+          "value": "reproduced"
+        }
+      ]
+    }
+  ]
+}

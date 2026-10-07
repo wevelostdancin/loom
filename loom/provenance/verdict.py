@@ -1,0 +1,373 @@
+"""Reproducibility verdicts (WP5, tech-spec §12).
+
+``compute_verdict`` compares pipeline outputs against the ground truth from
+``analysis.yaml`` using placeholder MVP metrics and lowers the verdict
+according to the WP4 intervention log (§2.6 product-plan):
+
+- ``infrastructural`` / ``cosmetic`` interventions do not lower the verdict;
+- ``parametric`` lowers it to ``reproduced_with_interventions``;
+- ``structural`` requires human confirmation;
+- metrics below thresholds without an explanation →
+  ``not_reproduced_unexplained``, with an explanation (e.g. an LLM
+  interpretation) → ``not_reproduced_explained``.
+
+Calibration framework: the :class:`Metric` protocol + the metric registry
+(:func:`register_metric` / :func:`metrics_for`). Full calibration
+(hypergeometric test, bootstrap-CI, genomic inflation λ, UniFrac/Bray-Curtis)
+is v1.0 — NOT implemented here (§12).
+
+Placeholder MVP metrics (§12, thresholds from ``pipeline.yaml.thresholds``):
+
+- RNA-seq DE: overlap of DE genes ≥ ``overlap_de_genes`` AND Pearson
+  correlation of log2FC ≥ ``log2fc_correlation``;
+- 16S: genus-level taxon overlap ≥ ``overlap_taxa_genus``.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Protocol, runtime_checkable
+
+from loom.healing.interventions import InterventionType
+from loom.registry.enums import AnalysisType
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "Log2FcCorrelationMetric",
+    "Metric",
+    "MetricResult",
+    "OverlapDeGenesMetric",
+    "TaxonGenusOverlapMetric",
+    "Verdict",
+    "VerdictResult",
+    "compute_verdict",
+    "metrics_for",
+    "register_metric",
+]
+
+
+class Verdict(str, Enum):
+    """The five reproducibility verdicts (§12)."""
+
+    REPRODUCED = "reproduced"
+    REPRODUCED_WITH_INTERVENTIONS = "reproduced_with_interventions"
+    REQUIRES_HUMAN_CONFIRMATION = "requires_human_confirmation"
+    NOT_REPRODUCED_EXPLAINED = "not_reproduced_explained"
+    NOT_REPRODUCED_UNEXPLAINED = "not_reproduced_unexplained"
+
+
+@dataclass(frozen=True)
+class MetricResult:
+    """Outcome of one metric computation against its threshold (§12).
+
+    Attributes:
+        name: Metric name (registry key).
+        value: Computed metric value; ``None`` when the metric could not be
+            computed (missing data on either side) — reported as ``n/a``.
+        threshold: Required minimum from ``pipeline.yaml.thresholds``.
+        passed: ``value`` is not ``None`` and meets the threshold.
+
+    """
+
+    name: str
+    value: float | None
+    threshold: float
+    passed: bool
+
+
+@dataclass(frozen=True)
+class VerdictResult:
+    """Verdict plus the evidence it was derived from (§12).
+
+    Attributes:
+        verdict: One of the five §12 verdicts.
+        metrics: Per-metric results (evidence for the report, §14.2).
+        interventions_count: Number of interventions in the WP4 log.
+        explanation: Human-readable reason when the verdict is
+            ``not_reproduced_explained``; ``None`` otherwise.
+
+    """
+
+    verdict: Verdict
+    metrics: tuple[MetricResult, ...]
+    interventions_count: int
+    explanation: str | None = None
+
+
+@runtime_checkable
+class Metric(Protocol):
+    """Calibration framework contract (§12): one reproducibility metric.
+
+    A metric reads named entries from the ground truth and the outputs and
+    returns a single number, or ``None`` when it cannot be computed (missing
+    or malformed data — the verdict logic treats it as "not met").
+
+    Attributes:
+        name: Registry key (also the report row label).
+        threshold_key: Key in ``pipeline.yaml.thresholds`` holding the
+            required minimum for this metric.
+
+    """
+
+    name: str
+    threshold_key: str
+
+    def compute(self, ground_truth: Mapping[str, Any], outputs: Mapping[str, Any]) -> float | None:
+        """Compute the metric value, or ``None`` when not computable."""
+        ...  # pragma: no cover
+
+
+# --- metric registry (calibration framework, §12) -----------------------------
+
+
+_METRICS: dict[str, Metric] = {}
+_ANALYSIS_TYPE_METRICS: dict[str, tuple[str, ...]] = {}
+
+
+def register_metric(metric: Metric, analysis_types: Iterable[str | AnalysisType] = ()) -> None:
+    """Add a metric to the registry and bind it to analysis types (§12).
+
+    Args:
+        metric: The metric implementation.
+        analysis_types: :class:`~loom.registry.enums.AnalysisType` values (or
+            their string values) whose pipelines use this metric.
+
+    """
+    _METRICS[metric.name] = metric
+    for analysis_type in analysis_types:
+        key = analysis_type.value if isinstance(analysis_type, AnalysisType) else str(analysis_type)
+        bound = _ANALYSIS_TYPE_METRICS.get(key, ())
+        if metric.name not in bound:
+            _ANALYSIS_TYPE_METRICS[key] = (*bound, metric.name)
+
+
+def metrics_for(analysis_type: str | AnalysisType | None) -> list[Metric]:
+    """Metrics bound to an analysis type; all registered metrics when ``None``.
+
+    Args:
+        analysis_type: :class:`~loom.registry.enums.AnalysisType` value or its
+            string form; ``None`` → every registered metric.
+
+    Returns:
+        Metrics in registration order (deterministic for reports/tests).
+
+    """
+    if analysis_type is None:
+        return list(_METRICS.values())
+    key = analysis_type.value if isinstance(analysis_type, AnalysisType) else str(analysis_type)
+    names = _ANALYSIS_TYPE_METRICS.get(key, ())
+    return [_METRICS[name] for name in names if name in _METRICS]
+
+
+# --- placeholder MVP metrics (§12) ---------------------------------------------
+
+
+def _as_labels(value: Any) -> set[str] | None:
+    """Coerce a ground-truth/outputs entry into a label set.
+
+    Accepts a sequence of strings or one comma/newline-separated string
+    (``analysis.yaml.ground_truth`` is ``dict[str, str]``, §6.2).
+    """
+    if isinstance(value, str):
+        parts = [part.strip() for part in value.replace("\n", ",").split(",")]
+        return {part for part in parts if part}
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return {str(item) for item in value}
+    return None
+
+
+class OverlapDeGenesMetric:
+    """Fraction of ground-truth DE genes reproduced (§12: ≥ ``overlap_de_genes``).
+
+    Expects ``ground_truth["de_genes"]`` and ``outputs["de_genes"]`` — gene
+    label sets (see :func:`_as_labels`).
+    """
+
+    name = "overlap_de_genes"
+    threshold_key = "overlap_de_genes"
+
+    def compute(self, ground_truth: Mapping[str, Any], outputs: Mapping[str, Any]) -> float | None:
+        """|ground truth ∩ outputs| / |ground truth|; ``None`` without data."""
+        expected = _as_labels(ground_truth.get("de_genes"))
+        produced = _as_labels(outputs.get("de_genes"))
+        if not expected or produced is None:
+            return None
+        return len(expected & produced) / len(expected)
+
+
+class Log2FcCorrelationMetric:
+    """Pearson correlation of log2FC over common genes (§12: ≥ ``log2fc_correlation``).
+
+    Expects ``ground_truth["log2fc"]`` and ``outputs["log2fc"]`` — mappings
+    ``gene → log2FC``. Needs at least 2 common genes to be computable.
+    """
+
+    name = "log2fc_correlation"
+    threshold_key = "log2fc_correlation"
+
+    def compute(self, ground_truth: Mapping[str, Any], outputs: Mapping[str, Any]) -> float | None:
+        """Pearson r over common genes; ``None`` with fewer than 2 points."""
+        expected = ground_truth.get("log2fc")
+        produced = outputs.get("log2fc")
+        if not isinstance(expected, Mapping) or not isinstance(produced, Mapping):
+            return None
+        common = sorted(set(expected) & set(produced))
+        if len(common) < 2:
+            return None
+        xs = [float(expected[gene]) for gene in common]
+        ys = [float(produced[gene]) for gene in common]
+        return _pearson(xs, ys)
+
+
+class TaxonGenusOverlapMetric:
+    """Genus-level taxon overlap for 16S analyses (§12: ≥ ``overlap_taxa_genus``).
+
+    Expects ``ground_truth["taxa_genus"]`` and ``outputs["taxa_genus"]`` —
+    genus label sets (see :func:`_as_labels`).
+    """
+
+    name = "overlap_taxa_genus"
+    threshold_key = "overlap_taxa_genus"
+
+    def compute(self, ground_truth: Mapping[str, Any], outputs: Mapping[str, Any]) -> float | None:
+        """|ground truth ∩ outputs| / |ground truth|; ``None`` without data."""
+        expected = _as_labels(ground_truth.get("taxa_genus"))
+        produced = _as_labels(outputs.get("taxa_genus"))
+        if not expected or produced is None:
+            return None
+        return len(expected & produced) / len(expected)
+
+
+def _pearson(xs: list[float], ys: list[float]) -> float | None:
+    """Pearson correlation coefficient; ``None`` for zero variance."""
+    n = len(xs)
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    cov = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True))
+    var_x = sum((x - mean_x) ** 2 for x in xs)
+    var_y = sum((y - mean_y) ** 2 for y in ys)
+    if var_x == 0.0 or var_y == 0.0:
+        return None
+    return cov / math.sqrt(var_x * var_y)
+
+
+register_metric(OverlapDeGenesMetric(), (AnalysisType.RNASEQ_DE,))
+register_metric(Log2FcCorrelationMetric(), (AnalysisType.RNASEQ_DE,))
+register_metric(TaxonGenusOverlapMetric(), (AnalysisType.METAGENOMICS_16S,))
+
+
+# --- verdict computation (§12) ---------------------------------------------------
+
+
+def _intervention_types(interventions: Sequence[Mapping[str, Any]]) -> set[InterventionType]:
+    """Classify an intervention log (``Intervention.as_dict()`` records, WP4).
+
+    Unknown type strings are treated as ``structural`` (conservative: an
+    unclassifiable intervention must not silently keep the verdict high).
+    """
+    types: set[InterventionType] = set()
+    for record in interventions:
+        raw = record.get("type")
+        try:
+            types.add(InterventionType(raw))
+        except ValueError:
+            logger.warning("unknown intervention type %r — treated as structural", raw)
+            types.add(InterventionType.STRUCTURAL)
+    return types
+
+
+def compute_verdict(
+    ground_truth: Mapping[str, Any],
+    outputs: Mapping[str, Any],
+    thresholds: Mapping[str, float],
+    interventions: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    analysis_type: str | AnalysisType | None = None,
+    explained: str | None = None,
+) -> VerdictResult:
+    """Compute the reproducibility verdict (§12; plan §2 WP5).
+
+    Logic (in order):
+
+    1. any ``structural`` intervention → ``requires_human_confirmation``;
+    2. all metrics met (and at least one computable) → ``reproduced``, or
+       ``reproduced_with_interventions`` when a ``parametric`` intervention
+       was applied (``infrastructural``/``cosmetic`` do not lower);
+    3. otherwise → ``not_reproduced_explained`` when ``explained`` is given,
+       else ``not_reproduced_unexplained``.
+
+    Metrics whose ``threshold_key`` is absent from ``thresholds`` are skipped
+    (a pipeline declares only the thresholds it uses). If NO metric is
+    computable the thresholds count as not met (§12: honest default).
+
+    Args:
+        ground_truth: Expected results (``analysis.yaml.ground_truth``, §6.2).
+        outputs: Produced results (metric-specific entries).
+        thresholds: ``pipeline.yaml.thresholds`` (§6.1).
+        interventions: WP4 log — ``Intervention.as_dict()`` records.
+        analysis_type: Selects the metric set (§6.4); ``None`` → all
+            registered metrics.
+        explained: Explanation of a failure (e.g. an LLM interpretation);
+            non-``None`` → ``not_reproduced_explained`` on metric failure.
+
+    Returns:
+        :class:`VerdictResult` with the verdict and per-metric evidence.
+
+    Raises:
+        ValueError: ``ground_truth`` is empty — a verdict without a ground
+            truth would be meaningless (§12).
+
+    """
+    if not ground_truth:
+        raise ValueError("ground_truth is empty: a verdict requires expected results (§12)")
+
+    types = _intervention_types(interventions or [])
+    if InterventionType.STRUCTURAL in types:
+        return VerdictResult(
+            verdict=Verdict.REQUIRES_HUMAN_CONFIRMATION,
+            metrics=(),
+            interventions_count=len(interventions or []),
+        )
+
+    results: list[MetricResult] = []
+    for metric in metrics_for(analysis_type):
+        threshold = thresholds.get(metric.threshold_key)
+        if threshold is None:
+            logger.debug("metric %s skipped: no threshold %r", metric.name, metric.threshold_key)
+            continue
+        value = metric.compute(ground_truth, outputs)
+        results.append(
+            MetricResult(
+                name=metric.name,
+                value=value,
+                threshold=float(threshold),
+                passed=value is not None and value >= threshold,
+            )
+        )
+
+    all_met = bool(results) and all(result.passed for result in results)
+    count = len(interventions or [])
+    if all_met:
+        verdict = (
+            Verdict.REPRODUCED_WITH_INTERVENTIONS
+            if InterventionType.PARAMETRIC in types
+            else Verdict.REPRODUCED
+        )
+        return VerdictResult(verdict=verdict, metrics=tuple(results), interventions_count=count)
+    if explained is not None:
+        return VerdictResult(
+            verdict=Verdict.NOT_REPRODUCED_EXPLAINED,
+            metrics=tuple(results),
+            interventions_count=count,
+            explanation=explained,
+        )
+    return VerdictResult(
+        verdict=Verdict.NOT_REPRODUCED_UNEXPLAINED,
+        metrics=tuple(results),
+        interventions_count=count,
+    )

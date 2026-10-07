@@ -1,0 +1,112 @@
+"""Tests for the registry index (tech-spec §7, §17)."""
+
+from pathlib import Path
+
+import pytest
+
+from loom.registry.enums import AnalysisType
+from loom.registry.index import RegistryIndex
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PIPELINES_PATH = REPO_ROOT / "pipelines"
+RICE_PIPELINE = PIPELINES_PATH / "rnaseq-de-rice" / "pipeline.yaml"
+
+
+@pytest.fixture
+def index() -> RegistryIndex:
+    return RegistryIndex(PIPELINES_PATH)
+
+
+class TestRegistryIndexOnRealPipelines:
+    def test_entries_contains_rnaseq_de_rice(self, index: RegistryIndex) -> None:
+        entries = index.entries()
+        assert len(entries) == 2
+        entry = next(e for e in entries if e.name == "rnaseq-de-rice")
+        assert entry.version == "1.0.0"
+        assert entry.analysis_type == AnalysisType.RNASEQ_DE
+        assert entry.input_types == ["fastq", "counts_matrix"]
+        assert entry.organism_scope == ["Oryza_sativa"]
+        assert entry.reference_required is True
+
+    def test_entries_contains_ampliseq_16s_soil(self, index: RegistryIndex) -> None:
+        spec = index.get("ampliseq-16s-soil")
+        assert spec.analysis_type == AnalysisType.METAGENOMICS_16S
+        assert spec.input_types == ["fastq"]
+        assert spec.reference_required is True
+        assert spec.nextflow.pipeline == "nf-core/ampliseq"
+
+    def test_no_errors_on_valid_registry(self, index: RegistryIndex) -> None:
+        assert index.errors() == []
+
+    def test_get_returns_full_spec(self, index: RegistryIndex) -> None:
+        spec = index.get("rnaseq-de-rice")
+        assert spec.nextflow.pipeline == "nf-core/rnaseq"
+        assert spec.nextflow.revision == "3.14.0"
+
+    def test_get_unknown_name_raises_key_error(self, index: RegistryIndex) -> None:
+        with pytest.raises(KeyError, match="no-such-pipeline"):
+            index.get("no-such-pipeline")
+
+    def test_by_analysis_type(self, index: RegistryIndex) -> None:
+        assert len(index.by_analysis_type(AnalysisType.RNASEQ_DE)) == 1
+        assert index.by_analysis_type(AnalysisType.GWAS) == []
+
+    def test_summary_for_llm_contains_classification_fields(self, index: RegistryIndex) -> None:
+        summary = index.summary_for_llm()
+        assert "rnaseq-de-rice" in summary
+        assert "rnaseq_de" in summary
+        assert "Дифференциальная экспрессия" in summary
+        assert "fastq" in summary
+
+
+class TestRegistryIndexErrorPolicy:
+    def test_missing_path_raises(self, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError, match="not a directory"):
+            RegistryIndex(tmp_path / "does-not-exist")
+
+    def test_invalid_yaml_collected_not_fatal(self, tmp_path: Path) -> None:
+        broken = tmp_path / "broken"
+        broken.mkdir()
+        (broken / "pipeline.yaml").write_text("name: [unclosed", encoding="utf-8")
+
+        index = RegistryIndex(tmp_path)
+
+        assert index.entries() == []
+        errors = index.errors()
+        assert len(errors) == 1
+        error_path, message = errors[0]
+        assert error_path == broken / "pipeline.yaml"
+        assert message
+
+    def test_invalid_schema_collected_not_fatal(self, tmp_path: Path) -> None:
+        bad = tmp_path / "bad-schema"
+        bad.mkdir()
+        (bad / "pipeline.yaml").write_text("schema_version: 1\nname: BAD_NAME\n", encoding="utf-8")
+
+        index = RegistryIndex(tmp_path)
+
+        assert index.entries() == []
+        assert len(index.errors()) == 1
+
+    def test_valid_pipeline_survives_broken_sibling(self, tmp_path: Path) -> None:
+        good = tmp_path / "good"
+        good.mkdir()
+        (good / "pipeline.yaml").write_text(RICE_PIPELINE.read_text(encoding="utf-8"))
+        broken = tmp_path / "broken"
+        broken.mkdir()
+        (broken / "pipeline.yaml").write_text("{{{ not yaml", encoding="utf-8")
+
+        index = RegistryIndex(tmp_path)
+
+        assert [e.name for e in index.entries()] == ["rnaseq-de-rice"]
+        assert len(index.errors()) == 1
+
+    def test_duplicate_name_raises(self, tmp_path: Path) -> None:
+        spec_text = RICE_PIPELINE.read_text(encoding="utf-8")
+        for dirname in ("copy-a", "copy-b"):
+            directory = tmp_path / dirname
+            directory.mkdir()
+            (directory / "pipeline.yaml").write_text(spec_text, encoding="utf-8")
+
+        with pytest.raises(ValueError, match="duplicate pipeline name"):
+            RegistryIndex(tmp_path)

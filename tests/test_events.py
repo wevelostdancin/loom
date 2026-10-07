@@ -1,0 +1,467 @@
+"""Tests for WP3 SSE streaming: trace polling, events table, hybrid bus (§8)."""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
+
+import loom.server.api as api_module
+from loom.core.config import LoomConfig, NextflowConfig
+from loom.queue.worker import run_once
+from loom.runner.stream import TraceEvent, tail_trace
+from loom.server.api import create_app
+from loom.server.events import EventBus, format_sse
+from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.store import SessionStore
+from tests.conftest import FakeLLM
+
+# --- fixtures -----------------------------------------------------------------
+
+#: Nextflow trace header (nf-core style, peak_rss_mib spelling).
+HEADER = "task_id\tprocess\ttag\tstatus\t%cpu\tpeak_rss_mib\ttime\n"
+ROW_FASTQC = "1\tFASTQC\tsample_R1\tCOMPLETED\t250.0%\t512.5 MB\t12s\n"
+ROW_STAR = "2\tSTAR\tsample\tCACHED\t-\t1.2 GB\t1m 30s\n"
+
+
+@pytest.fixture()
+def store(tmp_path) -> Iterator[SessionStore]:
+    s = SessionStore(str(tmp_path / "loom.db"))
+    yield s
+    s.close()
+
+
+# --- tail_trace (loom/runner/stream.py) ----------------------------------------
+
+
+def test_tail_trace_yields_deltas(tmp_path: Path) -> None:
+    """New rows appended between polls are yielded exactly once each (§8)."""
+    trace = tmp_path / "trace.txt"
+    trace.write_text(HEADER + ROW_FASTQC, encoding="utf-8")
+    events: list[TraceEvent] = []
+
+    def stop() -> bool:
+        return len(events) >= 2
+
+    gen = tail_trace(trace, stop, interval_s=0.02)
+    first = next(gen)
+    events.append(first)
+    assert first.process == "FASTQC"
+    assert first.status == "COMPLETED"
+    assert first.percent_cpu == 250.0
+    assert first.peak_rss == 512.5
+    assert first.elapsed == "12s"
+    assert first.raw == ROW_FASTQC.rstrip("\n")
+
+    # Delta: append a second row after the first poll.
+    with trace.open("a", encoding="utf-8") as handle:
+        handle.write(ROW_STAR)
+    second = next(gen)
+    events.append(second)
+    assert second.process == "STAR"
+    assert second.status == "CACHED"
+    assert second.percent_cpu is None  # '-' cell
+    assert second.peak_rss == pytest.approx(1228.8)  # 1.2 GB → MiB (§8)
+    gen.close()
+
+
+def test_tail_trace_partial_line(tmp_path: Path) -> None:
+    """A row written without its trailing newline is held until complete (§8)."""
+    trace = tmp_path / "trace.txt"
+    trace.write_text(HEADER + ROW_FASTQC + "2\tSTAR\tsample\tCACH", encoding="utf-8")
+    events: list[TraceEvent] = []
+
+    def stop() -> bool:
+        return len(events) >= 2
+
+    gen = tail_trace(trace, stop, interval_s=0.02)
+    first = next(gen)
+    events.append(first)
+    assert first.process == "FASTQC"  # partial row not emitted
+
+    with trace.open("a", encoding="utf-8") as handle:
+        handle.write("ED\t90.0%\t100.0\t5s\n")  # complete the partial row
+    second = next(gen)
+    events.append(second)
+    assert second.process == "STAR"
+    assert second.status == "CACHED"
+    gen.close()
+
+
+def test_tail_trace_missing_file(tmp_path: Path) -> None:
+    """No trace file yet (Nextflow creates it lazily) — polling, not an error (§8)."""
+    missing = tmp_path / "absent" / "trace.txt"
+    polls = {"n": 0}
+
+    def stop() -> bool:
+        polls["n"] += 1
+        return polls["n"] > 3
+
+    assert list(tail_trace(missing, stop, interval_s=0.01)) == []
+
+
+def test_tail_trace_stops_on_condition(tmp_path: Path) -> None:
+    """stop() ends polling (run finished/cancelled) without emitting junk (§8)."""
+    trace = tmp_path / "trace.txt"
+    trace.write_text(HEADER + ROW_FASTQC, encoding="utf-8")
+    gen = tail_trace(trace, lambda: True, interval_s=0.01)
+    assert list(gen) == []
+
+
+def test_tail_trace_legacy_header(tmp_path: Path) -> None:
+    """Older Nextflow header (``peak_rss`` instead of ``peak_rss_mib``) parses."""
+    trace = tmp_path / "trace.txt"
+    legacy = "task_id\tprocess\ttag\tstatus\t%cpu\tpeak_rss\ttime\n"
+    trace.write_text(legacy + ROW_FASTQC, encoding="utf-8")
+    events: list[TraceEvent] = []
+
+    def stop() -> bool:
+        return len(events) >= 1
+
+    event = next(iter(tail_trace(trace, stop, interval_s=0.01)))
+    assert event.process == "FASTQC"
+    assert event.peak_rss == 512.5
+
+
+# --- store events table (WP3, §8) ----------------------------------------------
+
+
+def test_append_event_monotonic_seq(store: SessionStore) -> None:
+    store.create_session("s1", source="interactive")
+    assert store.append_event("s1", "stage", '{"node": "plan"}') == 1
+    assert store.append_event("s1", "done", '{"status": "done"}') == 2
+    # Per-session counters are independent.
+    store.create_session("s2", source="interactive")
+    assert store.append_event("s2", "stage", "{}") == 1
+
+
+def test_get_events_after_seq(store: SessionStore) -> None:
+    store.create_session("s1", source="interactive")
+    for kind in ("stage", "agent_step", "pipeline_progress", "done"):
+        store.append_event("s1", kind, "{}")
+    events = store.get_events("s1")
+    assert [e["seq"] for e in events] == [1, 2, 3, 4]
+    assert [e["kind"] for e in events] == ["stage", "agent_step", "pipeline_progress", "done"]
+    # Last-Event-ID replay cursor (§8).
+    tail = store.get_events("s1", after_seq=2)
+    assert [e["seq"] for e in tail] == [3, 4]
+    assert store.get_events("s1", after_seq=99) == []
+
+
+def test_events_survive_restart(tmp_path: Path) -> None:
+    """A new store on the same sqlite file serves the full history (§8, §13.1)."""
+    db_path = str(tmp_path / "loom.db")
+    first = SessionStore(db_path)
+    first.create_session("s1", source="interactive")
+    first.append_event("s1", "stage", '{"node": "plan"}')
+    first.append_event("s1", "done", '{"status": "done"}')
+    first.close()
+
+    second = SessionStore(db_path)
+    try:
+        events = second.get_events("s1")
+        assert [e["kind"] for e in events] == ["stage", "done"]
+        # seq continues monotonically after the restart.
+        assert second.append_event("s1", "stage", "{}") == 3
+    finally:
+        second.close()
+
+
+# --- EventBus (hybrid bus, WP3 §8) ----------------------------------------------
+
+
+def test_eventbus_publish_and_replay(store: SessionStore) -> None:
+    bus = EventBus(store)
+    event = bus.publish("s1", "stage", {"node": "plan"})
+    assert event.seq == 1
+    bus.publish("s1", "done", {"status": "done"})
+    replay = bus.replay("s1")
+    assert [e.kind for e in replay] == ["stage", "done"]
+    assert replay[0].payload == {"node": "plan"}
+    assert [e.seq for e in bus.replay("s1", after_seq=1)] == [2]
+
+
+def test_eventbus_live_subscription(store: SessionStore) -> None:
+    bus = EventBus(store)
+    q = bus.subscribe("s1")
+    bus.publish("s1", "stage", {"node": "plan"})
+    event = q.get(timeout=1.0)
+    assert event.kind == "stage"
+    bus.unsubscribe("s1", q)
+    bus.publish("s1", "done", {})
+    with pytest.raises(queue.Empty):
+        q.get(timeout=0.05)
+
+
+def test_eventbus_stream_replay_then_live(store: SessionStore) -> None:
+    bus = EventBus(store)
+    bus.publish("s1", "stage", {"node": "plan"})
+    bus.publish("s1", "agent_step", {"node": "generate"})
+
+    collected: list[object] = []
+    done = threading.Event()
+
+    def consume() -> None:
+        for event in bus.stream("s1", after_seq=0, stop=done.is_set):
+            collected.append(event)
+            if len(collected) >= 3:
+                done.set()
+
+    thread = threading.Thread(target=consume, daemon=True)
+    thread.start()
+    time.sleep(0.1)  # let the subscriber attach before publishing live
+    bus.publish("s1", "done", {"status": "done"})
+    thread.join(timeout=5.0)
+    kinds = [getattr(e, "kind", None) for e in collected]
+    assert kinds == ["stage", "agent_step", "done"]
+
+
+def test_eventbus_stream_poll_fallback(store: SessionStore) -> None:
+    """Without a live queue the stream still sees events via store polling (§8)."""
+    bus = EventBus(store)
+    collected: list[object] = []
+    done = threading.Event()
+
+    def consume() -> None:
+        for event in bus.stream("s1", after_seq=0, stop=done.is_set, live=False):
+            collected.append(event)
+            if len(collected) >= 1:
+                done.set()
+
+    thread = threading.Thread(target=consume, daemon=True)
+    thread.start()
+    time.sleep(0.1)
+    bus.publish("s1", "stage", {"node": "plan"})  # no subscribers attached
+    thread.join(timeout=5.0)
+    kinds = [getattr(e, "kind", None) for e in collected]
+    assert kinds == ["stage"]
+
+def test_eventbus_stream_skips_already_delivered_live_event(store: SessionStore) -> None:
+    """T10.7: a live-queue event already covered by the replay is not re-delivered."""
+    bus = EventBus(store)
+    first = bus.publish("s1", "stage", {"node": "plan"})
+
+    collected: list[object] = []
+    done = threading.Event()
+
+    def consume() -> None:
+        for event in bus.stream("s1", after_seq=0, stop=done.is_set):
+            collected.append(event)
+            if len(collected) >= 2:
+                done.set()
+
+    thread = threading.Thread(target=consume, daemon=True)
+    thread.start()
+    # Wait until the consumer finished the replay and attached its live queue.
+    queues: list[queue.Queue] = []
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        with bus._lock:
+            queues = list(bus._subscribers.get("s1", ()))
+        if queues:
+            break
+        time.sleep(0.01)
+    assert len(queues) == 1
+    # Simulate the duplicate (T10.7): the already-replayed event lands in the
+    # consumer's live queue once more — it must be dropped, not re-delivered.
+    queues[0].put(first)
+    bus.publish("s1", "done", {"status": "done"})
+    thread.join(timeout=5.0)
+    kinds = [getattr(e, "kind", None) for e in collected]
+    assert kinds == ["stage", "done"]
+
+
+def test_format_sse_chunk() -> None:
+    event = EventBus(SessionStore(":memory:")).publish("s1", "stage", {"node": "plan"})
+    chunk = format_sse(event)
+    assert chunk.startswith(f"id: {event.seq}\n")
+    assert "event: stage\n" in chunk
+    assert f"data: {json.dumps({'node': 'plan'})}\n\n" in chunk
+
+
+# --- SSE endpoint integration (api.py + runner_service, WP3 §8) ------------------
+
+
+def tracing_runner_fn(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
+    """Fake launch that writes a trace file so the tail poller emits progress."""
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    (work_dir / "trace.txt").write_text(HEADER + ROW_FASTQC, encoding="utf-8")
+    time.sleep(0.3)  # let the background tail_trace poller pick the row up
+    return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
+
+
+@pytest.fixture()
+def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
+    """App client wired with a fake LLM, a trace-writing fake runner and a tmp db."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
+    config = LoomConfig(
+        db_path=str(tmp_path / "loom.db"),
+        nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
+    )
+    app = create_app(config)
+    app.state.service = SessionRunnerService(
+        app.state.store,
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
+        runner_fn=tracing_runner_fn,
+        trace_interval_s=0.05,
+    )
+    return TestClient(app)
+
+
+def _wait_status(store: SessionStore, session_id: str, status: str, timeout: float = 10.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        session = store.get_session(session_id)
+        if session is not None and session["status"] == status:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"status did not reach {status!r}")
+
+
+def _dispatch(client: TestClient) -> None:
+    """Run one queue-dispatch cycle (T5.1: tasks are dispatched by the worker)."""
+    assert run_once(
+        client.app.state.store, client.app.state.service, client.app.state.config
+    )
+
+
+def _parse_sse(text: str) -> list[dict]:
+    """Parse an SSE body into {id, event, data} chunks (§8 format)."""
+    chunks: list[dict] = []
+    for block in text.split("\n\n"):
+        if not block.strip() or block.startswith(":"):
+            continue
+        fields = dict(line.split(": ", 1) for line in block.split("\n"))
+        chunks.append(
+            {"id": int(fields["id"]), "event": fields["event"], "data": json.loads(fields["data"])}
+        )
+    return chunks
+
+
+def test_sse_events_endpoint_full_run(client: TestClient) -> None:
+    """The stream carries stage/agent_step/pipeline_progress/done for a run (§8)."""
+    created = client.post("/sessions", json={"task_text": "DE analysis of rice RNA-seq"})
+    session_id = created.json()["session_id"]
+    client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": _ANALYSIS_YAML})
+    _dispatch(client)
+    _wait_status(client.app.state.store, session_id, "done")
+
+    response = client.get(f"/sessions/{session_id}/events")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    chunks = _parse_sse(response.text)
+    kinds = [c["event"] for c in chunks]
+    assert "stage" in kinds
+    assert "agent_step" in kinds
+    assert "pipeline_progress" in kinds  # from the background tail_trace
+    assert "done" in kinds
+    # Monotonic ids and §8 chunk format.
+    seqs = [c["id"] for c in chunks]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+    done_chunk = next(c for c in chunks if c["event"] == "done")
+    assert done_chunk["data"] == {"status": "done"}
+    progress = next(c for c in chunks if c["event"] == "pipeline_progress")
+    assert progress["data"]["process"] == "FASTQC"
+
+
+def test_sse_replay_after_last_event_id(client: TestClient) -> None:
+    """Last-Event-ID replays only events after the cursor (§8)."""
+    created = client.post("/sessions", json={"task_text": "DE analysis of rice RNA-seq"})
+    session_id = created.json()["session_id"]
+    client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": _ANALYSIS_YAML})
+    _dispatch(client)
+    _wait_status(client.app.state.store, session_id, "done")
+
+    full = _parse_sse(client.get(f"/sessions/{session_id}/events").text)
+    first_id = full[0]["id"]
+    replayed = _parse_sse(
+        client.get(f"/sessions/{session_id}/events", headers={"Last-Event-ID": str(first_id)}).text
+    )
+    assert [c["id"] for c in replayed] == [c["id"] for c in full[1:]]
+    assert all(c["id"] > first_id for c in replayed)
+
+
+def test_sse_all_event_kinds_including_stubs(client: TestClient) -> None:
+    """hitl_pending/error/verdict (WP5/WP6 stubs) stream alongside run events (§8)."""
+    created = client.post("/sessions", json={"task_text": "DE analysis of rice RNA-seq"})
+    session_id = created.json()["session_id"]
+    client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": _ANALYSIS_YAML})
+    _dispatch(client)
+    _wait_status(client.app.state.store, session_id, "done")
+
+    bus = client.app.state.service.events
+    bus.publish(session_id, "hitl_pending", {"type": "plan", "content": {}})
+    bus.publish(session_id, "error", {"error": "boom"})
+    bus.publish(session_id, "verdict", {"verdict": "stub-until-WP5"})
+
+    kinds = {c["event"] for c in _parse_sse(client.get(f"/sessions/{session_id}/events").text)}
+    assert kinds >= {
+        "stage",
+        "agent_step",
+        "pipeline_progress",
+        "hitl_pending",
+        "error",
+        "done",
+        "verdict",
+    }
+
+
+def test_sse_unknown_session_404(client: TestClient) -> None:
+    response = client.get("/sessions/deadbeef/events")
+    assert response.status_code == 404
+
+
+def test_sse_events_survive_server_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Events written by the old process are replayed by a fresh app/store (§13.1)."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
+    config = LoomConfig(
+        db_path=str(tmp_path / "loom.db"),
+        nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
+    )
+
+    app = create_app(config)
+    app.state.service = SessionRunnerService(
+        app.state.store,
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
+        runner_fn=tracing_runner_fn,
+        trace_interval_s=0.05,
+    )
+    client = TestClient(app)
+    created = client.post("/sessions", json={"task_text": "DE analysis of rice RNA-seq"})
+    session_id = created.json()["session_id"]
+    client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": _ANALYSIS_YAML})
+    _dispatch(client)
+    _wait_status(app.state.store, session_id, "done")
+    before = _parse_sse(client.get(f"/sessions/{session_id}/events").text)
+    assert before
+
+    # "Restart": a brand-new app on the same sqlite file (fresh store + bus).
+    restarted = TestClient(create_app(config))
+    after = _parse_sse(restarted.get(f"/sessions/{session_id}/events").text)
+    assert [c["id"] for c in after] == [c["id"] for c in before]
+    assert [c["event"] for c in after] == [c["event"] for c in before]
+
+
+_ANALYSIS_YAML = """\
+schema_version: 1
+pipeline: rnaseq-de-rice
+session: sess_events_test
+inputs:
+  fastq_dir: /data/raw/
+  samplesheet: /data/samples.csv
+parameters:
+  contrast: stress_vs_control
+follow_up: null
+"""

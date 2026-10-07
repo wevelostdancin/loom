@@ -1,0 +1,363 @@
+"""Tests for the typer CLI (T0.10 + WP2 real `loom run` via SessionRunnerService)."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
+from typer.testing import CliRunner
+
+from loom.cli.main import app
+from loom.core.config import LoomConfig
+from loom.server.api import create_app
+from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.store import SessionStore
+from tests.conftest import FakeLLM
+from tests.test_runner_service import (
+    ANALYSIS_YAML,
+    FakeRunner,
+    dispatch,
+    executed_nodes,
+    wait_for_status,
+)
+
+runner = CliRunner()
+
+VALID_ANALYSIS_YAML = """\
+schema_version: 1
+pipeline: rnaseq-de-rice
+session: sess_test_001
+inputs:
+  fastq_dir: /data/raw/
+  samplesheet: /data/samples.csv
+reference:
+  organism: Oryza_sativa
+  assembly: IRGSP-1.0
+  source: Ensembl Plants
+  source_release: "release 59"
+parameters:
+  contrast: stress_vs_control
+follow_up: null
+ground_truth:
+  de_genes: "GENE1,GENE2,GENE3,GENE4,GENE5"
+"""
+
+SELECTOR_ANALYSIS_YAML = """\
+schema_version: 1
+pipeline: null
+session: sess_sel_cli
+inputs: {}
+parameters:
+  contrast: stress_vs_control
+follow_up: null
+"""
+
+
+def test_version() -> None:
+    result = runner.invoke(app, ["--version"])
+    assert result.exit_code == 0
+    assert "loom 0.1.0" in result.output
+
+
+def test_pipelines_lists_rnaseq_de_rice() -> None:
+    result = runner.invoke(app, ["pipelines"])
+    assert result.exit_code == 0
+    assert "rnaseq-de-rice" in result.output
+    assert "rnaseq_de" in result.output
+
+
+def _write_registry(tmp_path: Path, entries: list[dict]) -> Path:
+    registry = tmp_path / "registry.yaml"
+    registry.write_text(yaml.safe_dump(entries), encoding="utf-8")
+    return registry
+
+
+def test_references_all_pinned(tmp_path: Path) -> None:
+    """`loom references` exits 0 and lists every entry when all sha256 are pinned."""
+    registry = _write_registry(
+        tmp_path,
+        [
+            {
+                "organism": "Oryza_sativa",
+                "assembly": "IRGSP-1.0",
+                "source": "Ensembl Plants",
+                "source_release": "release 59",
+                "sha256": "a" * 64,
+                "annotation_quality": "high",
+            }
+        ],
+    )
+    result = runner.invoke(app, ["references", "--registry", str(registry)])
+    assert result.exit_code == 0
+    assert "Oryza_sativa/IRGSP-1.0" in result.output
+    assert "all 1 reference(s) pinned" in result.output
+    assert "UNPINNED" not in result.output
+
+
+def test_references_flags_placeholder_sha256(tmp_path: Path) -> None:
+    """`loom references` exits 1 and lists offending entries for PLACEHOLDER sha256."""
+    registry = _write_registry(
+        tmp_path,
+        [
+            {
+                "organism": "Oryza_sativa",
+                "assembly": "IRGSP-1.0",
+                "source": "Ensembl Plants",
+                "source_release": "release 59",
+                "sha256": "a" * 64,
+                "annotation_quality": "high",
+            },
+            {
+                "organism": "Solanum_lycopersicum",
+                "assembly": "SL4.0",
+                "source": "Ensembl Plants",
+                "source_release": "release 59",
+                "sha256": "PLACEHOLDER",
+                "annotation_quality": "high",
+            },
+        ],
+    )
+    result = runner.invoke(app, ["references", "--registry", str(registry)])
+    assert result.exit_code == 1
+    assert "UNPINNED" in result.output
+    assert "Solanum_lycopersicum/SL4.0" in result.output
+    assert "1 of 2 reference(s) UNPINNED" in result.output
+
+
+def test_validate_valid_analysis(tmp_path: Path) -> None:
+    path = tmp_path / "analysis.yaml"
+    path.write_text(VALID_ANALYSIS_YAML, encoding="utf-8")
+    result = runner.invoke(app, ["validate", str(path)])
+    assert result.exit_code == 0
+    assert "valid analysis spec" in result.output
+
+
+def test_validate_valid_pipeline(tmp_path: Path) -> None:
+    path = Path("pipelines/rnaseq-de-rice/pipeline.yaml")
+    result = runner.invoke(app, ["validate", str(path)])
+    assert result.exit_code == 0
+    assert "valid pipeline spec" in result.output
+
+
+def test_validate_16s_pipeline() -> None:
+    path = Path("pipelines/ampliseq-16s-soil/pipeline.yaml")
+    result = runner.invoke(app, ["validate", str(path)])
+    assert result.exit_code == 0
+    assert "valid pipeline spec" in result.output
+
+
+def test_validate_invalid_schema_version(tmp_path: Path) -> None:
+    path = tmp_path / "bad.yaml"
+    path.write_text("schema_version: 2\nsession: x\n", encoding="utf-8")
+    result = runner.invoke(app, ["validate", str(path)])
+    assert result.exit_code == 1
+    assert "schema_version 2" in result.output
+
+
+def test_validate_malformed_yaml(tmp_path: Path) -> None:
+    path = tmp_path / "bad.yaml"
+    path.write_text("a: [unclosed\n", encoding="utf-8")
+    result = runner.invoke(app, ["validate", str(path)])
+    assert result.exit_code == 1
+
+
+def test_run_executes_graph_and_prints_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`loom run` really executes the graph (WP2): steps + report, exit 0."""
+
+    path = tmp_path / "analysis.yaml"
+    path.write_text(VALID_ANALYSIS_YAML, encoding="utf-8")
+    db = tmp_path / "loom.db"
+    # The provenance report is written to the artifact store — keep it in tmp.
+    monkeypatch.setenv("LOOM_ARTIFACT_ROOT", str(tmp_path / "runs"))
+
+    llm = FakeLLM([AIMessage(content="<solution>ok</solution>")])
+    calls: list[dict] = []
+
+    def fake_runner(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
+        calls.append({"run_id": run_id, "resume": resume})
+        return RunResult(run_id=run_id, work_dir=Path(work_dir), exit_code=0)
+
+    import loom.cli.main as cli_main
+
+    monkeypatch.setattr(cli_main, "_build_llm", lambda config: llm)
+    monkeypatch.setattr(cli_main, "_build_runner_fn", lambda config: fake_runner)
+
+    result = runner.invoke(app, ["run", str(path), "--db", str(db)])
+    assert result.exit_code == 0
+    assert "rnaseq-de-rice" in result.output
+    assert "nf-core/rnaseq@3.14.0" in result.output
+    # Graph steps streamed to stdout and the report printed at the end.
+    assert "[step] run_pipeline" in result.output
+    assert "[step] interpret" in result.output
+    assert "Loom session report" in result.output
+    # One fresh launch through the runner node.
+    assert len(calls) == 1
+    assert calls[0]["resume"] is False
+
+
+def test_run_session_id_unique_per_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The session_id (checkpointer thread_id) is unique per run; `spec.session`
+    is only a label prefix (T7.3)."""
+
+    path = tmp_path / "analysis.yaml"
+    path.write_text(VALID_ANALYSIS_YAML, encoding="utf-8")
+
+    import loom.cli.main as cli_main
+
+    monkeypatch.setattr(
+        cli_main,
+        "_build_llm",
+        lambda config: FakeLLM([AIMessage(content="<solution>ok</solution>")]),
+    )
+    monkeypatch.setattr(cli_main, "_build_runner_fn", lambda config: FakeRunner())
+
+    session_ids: list[str] = []
+    for i in range(2):
+        db = tmp_path / f"loom{i}.db"
+        result = runner.invoke(app, ["run", str(path), "--db", str(db)])
+        assert result.exit_code == 0
+        store = SessionStore(str(db))
+        sessions = store.list_sessions()
+        store.close()
+        assert len(sessions) == 1
+        session_ids.append(sessions[0]["session_id"])
+
+    assert session_ids[0] != session_ids[1]
+    assert all(sid.startswith("sess_test_001-") for sid in session_ids)
+
+
+def test_run_selector_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`loom run` supports `pipeline: null` — the selector (WP1) picks the pipeline.
+
+    The old bespoke branch ("selector is not implemented yet") is deleted:
+    the CLI goes through SessionRunnerService exactly like the server.
+    """
+    path = tmp_path / "analysis.yaml"
+    path.write_text(SELECTOR_ANALYSIS_YAML, encoding="utf-8")
+
+    selector_json = '{"pipeline": "rnaseq-de-rice", "rationale": "rna-seq differential expression"}'
+    llm = FakeLLM(
+        [
+            AIMessage(content=selector_json),
+            AIMessage(content="<solution>done</solution>"),
+        ]
+    )
+
+    import loom.cli.main as cli_main
+
+    monkeypatch.setattr(cli_main, "_build_llm", lambda config: llm)
+    monkeypatch.setattr(cli_main, "_build_runner_fn", lambda config: FakeRunner())
+
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            str(path),
+            "--db",
+            str(tmp_path / "loom.db"),
+            "--task",
+            "Run a differential expression analysis on rice RNA-seq data",
+        ],
+    )
+    assert result.exit_code == 0
+    assert "selector is not implemented" not in result.output
+    assert "[step] select_pipeline" in result.output
+    assert "[step] run_pipeline" in result.output
+
+
+def test_run_selector_path_requires_task(tmp_path: Path) -> None:
+    """`pipeline: null` without --task fails fast with a readable error."""
+    path = tmp_path / "analysis.yaml"
+    path.write_text(SELECTOR_ANALYSIS_YAML, encoding="utf-8")
+    result = runner.invoke(app, ["run", str(path)])
+    assert result.exit_code == 1
+    assert "requires --task" in result.output
+
+
+def test_cli_and_server_identical_node_sequence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 4.2 parity: CLI and POST /sessions/{id}/task — one execution path.
+
+    The same analysis.yaml driven through the CLI and through the server API
+    must produce the identical ordered node sequence; any divergence fails.
+    """
+    # -- server path: POST /sessions + /task, then a worker dispatch --
+    config = LoomConfig(db_path=str(tmp_path / "server.db"))
+    store = SessionStore(config.db_path)
+    service = SessionRunnerService(
+        store,
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>done</solution>")]),
+        runner_fn=FakeRunner(),
+    )
+    server_app = create_app(config, service=service)
+    client = TestClient(server_app)
+    session_id = client.post("/sessions", json={"task_text": "DE analysis"}).json()["session_id"]
+    response = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})
+    assert response.status_code == 200
+    dispatch(store, service, config)
+    assert wait_for_status(store, session_id, {"done"}) == "done"
+    server_nodes = executed_nodes(service, session_id)
+
+    # -- CLI path: `loom run` on the same analysis.yaml --
+    path = tmp_path / "analysis.yaml"
+    path.write_text(ANALYSIS_YAML, encoding="utf-8")
+
+    import loom.cli.main as cli_main
+
+    monkeypatch.setattr(
+        cli_main,
+        "_build_llm",
+        lambda config: FakeLLM([AIMessage(content="<solution>done</solution>")]),
+    )
+    monkeypatch.setattr(cli_main, "_build_runner_fn", lambda config: FakeRunner())
+
+    result = runner.invoke(app, ["run", str(path), "--db", str(tmp_path / "cli.db")])
+    assert result.exit_code == 0
+    cli_nodes = re.findall(r"\[step\] (\S+)", result.output)
+
+    assert cli_nodes, "CLI produced no step events"
+    assert cli_nodes == server_nodes
+
+
+def test_run_failure_exits_1_with_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failing graph run exits 1 with a readable message, not a crash."""
+
+    def broken_llm(config):
+        raise RuntimeError("no LLM available in tests")
+
+    import loom.cli.main as cli_main
+
+    monkeypatch.setattr(cli_main, "_build_llm", broken_llm)
+    path = tmp_path / "analysis.yaml"
+    path.write_text(VALID_ANALYSIS_YAML, encoding="utf-8")
+    result = runner.invoke(app, ["run", str(path), "--db", str(tmp_path / "loom.db")])
+    assert result.exit_code == 1
+    assert "run failed" in result.output
+
+
+def test_run_unknown_pipeline_fails(tmp_path: Path) -> None:
+    spec = yaml.safe_load(VALID_ANALYSIS_YAML)
+    spec["pipeline"] = "no-such-pipeline"
+    path = tmp_path / "analysis.yaml"
+    path.write_text(yaml.safe_dump(spec), encoding="utf-8")
+    result = runner.invoke(app, ["run", str(path)])
+    assert result.exit_code == 1
+    assert "not found in registry index" in result.output
+
+
+def test_run_param_mismatch_fails(tmp_path: Path) -> None:
+    spec = yaml.safe_load(VALID_ANALYSIS_YAML)
+    spec["parameters"] = {"bogus_param": 1}
+    path = tmp_path / "analysis.yaml"
+    path.write_text(yaml.safe_dump(spec), encoding="utf-8")
+    result = runner.invoke(app, ["run", str(path)])
+    assert result.exit_code == 1
+    assert "unknown parameter 'bogus_param'" in result.output

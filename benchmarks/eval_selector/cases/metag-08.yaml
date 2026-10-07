@@ -1,0 +1,2 @@
+task: "Metagenomic 16S profiling of a soil gradient experiment, paired-end fastq input."
+expected_pipeline: ampliseq-16s-soil

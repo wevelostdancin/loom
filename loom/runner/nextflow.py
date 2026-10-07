@@ -1,0 +1,390 @@
+"""Nextflow runner — the single path for launching pipelines (tech-spec §5).
+
+The LLM never writes bash to run pipelines. Every launch goes through
+:func:`run_pipeline`, which (no shell invocation anywhere — the command is
+a ``list[str]`` passed to :class:`subprocess.Popen` without a shell):
+
+1. validates parameters against the declarative ``pipeline.yaml`` schema
+   (pydantic models — no regex over a command line);
+2. enforces the reference policy (exactly one pinned version);
+3. assembles the command as ``list[str]`` with parameters passed via a YAML
+   params-file — the process is started without a shell, no f-strings in
+   bash, no injections;
+4. starts the process with :class:`subprocess.Popen` (non-blocking) and
+   returns a :class:`RunHandle` for audit, waiting and cancellation.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from loom.core.config import NextflowConfig
+from loom.registry.loader import PipelineSpec
+from loom.registry.references import ReferenceEntry
+from loom.runner.params import (
+    build_params_file,
+    check_no_reference_mixing,
+    check_reference,
+    validate_params,
+)
+
+logger = logging.getLogger(__name__)
+
+_VERSION_RE = re.compile(r"version\s+(\S+)")
+
+#: Live runs started by this process, keyed by run_id (cancel/wait bookkeeping).
+_ACTIVE_RUNS: dict[str, RunHandle] = {}
+
+
+@dataclass
+class PipelineRunRequest:
+    """Everything needed to launch one pipeline run (§5).
+
+    ``metadata`` carries non-launch markers (WP4 self-healing: e.g.
+    ``build_index`` / ``pin_container_version`` set by healing strategies);
+    the launcher itself ignores them in v0.
+    """
+
+    pipeline: PipelineSpec
+    params: dict[str, Any]
+    inputs: dict[str, str]
+    reference: ReferenceEntry | None
+    session_id: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class RunHandle:
+    """Handle to a launched run: artefact paths, audit command, live process."""
+
+    run_id: str
+    work_dir: Path
+    trace_path: Path
+    params_file: Path
+    command: list[str]  # assembled command, kept for audit
+    process: subprocess.Popen[bytes] | None = field(default=None, repr=False, compare=False)
+
+
+def _resolve_nextflow_binary(config: NextflowConfig) -> str:
+    """Return the nextflow binary path; fail fast (§2.5) if unavailable."""
+    if config.nextflow_path:
+        if not Path(config.nextflow_path).exists():
+            raise RuntimeError(
+                f"nextflow binary not found at configured path: "
+                f"{config.nextflow_path} (fail-fast, tech-spec §2.5)"
+            )
+        return config.nextflow_path
+    found = shutil.which("nextflow")
+    if found is None:
+        raise RuntimeError(
+            "nextflow binary not found: install nextflow and add it to PATH, "
+            "or set nextflow_path in NextflowConfig (fail-fast, tech-spec §2.5)"
+        )
+    return found
+
+
+def run_pipeline(
+    request: PipelineRunRequest,
+    config: NextflowConfig,
+    *,
+    run_id: str | None = None,
+    work_dir: str | Path | None = None,
+    resume: bool = False,
+) -> RunHandle:
+    """Validate, assemble and launch a pipeline run (non-blocking).
+
+    Args:
+        request: Pipeline, parameters, inputs, reference and session id.
+        config: Nextflow execution settings (binary, profile, work dir).
+        run_id: Pre-generated run id (WP2 graceful shutdown: fixed in the
+            session state before the launch); None → generated here.
+        work_dir: Pre-generated work dir; None → ``config.work_dir / run_id``.
+        resume: Attach to an existing run (``-resume``) instead of starting
+            a fresh one — used when a previous process was interrupted by a
+            server restart (§13.1).
+
+    Returns:
+        Handle with run id, work dir, trace path, params-file path and the
+        assembled command (for audit).
+
+    Raises:
+        ValueError: Parameter validation or reference policy failed.
+        RuntimeError: Nextflow binary not found (fail-fast, §2.5).
+
+    """
+    normalized = validate_params(request.pipeline, request.params)
+    check_reference(request.pipeline, request.reference)
+    check_no_reference_mixing(request.inputs, request.reference)
+
+    binary = _resolve_nextflow_binary(config)
+
+    if run_id is None:
+        timestamp = time.strftime("%Y%m%dT%H%M%S")
+        run_id = f"{request.session_id}-{timestamp}-{uuid.uuid4().hex[:8]}"
+    if work_dir is None:
+        work_dir = Path(config.work_dir) / run_id
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    trace_path = work_dir / "trace.txt"
+    params_file = build_params_file(
+        request.pipeline, normalized, request.inputs, request.reference, work_dir
+    )
+
+    # Command as list[str]: parameters travel via the YAML params-file,
+    # never via an interpolated bash string → no shell injections.
+    command = [
+        binary,
+        "run",
+        request.pipeline.nextflow.pipeline,
+        "-revision",
+        request.pipeline.nextflow.revision,
+        "-profile",
+        config.profile,
+        "-params-file",
+        str(params_file),
+        "-work-dir",
+        str(work_dir),
+        "-with-trace",
+        str(trace_path),
+    ]
+    if resume:
+        command.append("-resume")
+
+    log_path = work_dir / "runner.log"
+    log_handle = log_path.open("a" if resume else "w", encoding="utf-8")
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            cwd=str(work_dir),  # the run executes inside its work dir (T11.4)
+            # Own session → nextflow is a process-group leader, so cancel()
+            # can signal the whole group (launcher + JVM children), not just
+            # the launcher pid (T6.2).
+            start_new_session=True,
+        )
+    finally:
+        log_handle.close()  # the child inherited the fd; parent must not leak it
+
+    # Liveness marker (WP2 graceful shutdown): detect_run_state() reads this
+    # pid to tell a live run from a finished/interrupted one.
+    (work_dir / "nextflow.pid").write_text(str(process.pid), encoding="utf-8")
+
+    handle = RunHandle(
+        run_id=run_id,
+        work_dir=work_dir,
+        trace_path=trace_path,
+        params_file=params_file,
+        command=command,
+        process=process,
+    )
+    _ACTIVE_RUNS[run_id] = handle
+    logger.info(
+        "pipeline run started: run_id=%s pipeline=%s revision=%s profile=%s pid=%s resume=%s",
+        run_id,
+        request.pipeline.nextflow.pipeline,
+        request.pipeline.nextflow.revision,
+        config.profile,
+        process.pid,
+        resume,
+    )
+    return handle
+
+
+def detect_run_state(work_dir: str | Path) -> str:
+    """Classify a work dir as ``"live" | "finished" | "none"`` (WP2, §13.1).
+
+    A run is *live* when its ``nextflow.pid`` marker (written by
+    :func:`run_pipeline`) holds a pid that still exists **and** whose process
+    command line mentions ``nextflow`` — a bare pid check alone would misclassify
+    a recycled pid (the OS may hand it to an unrelated process after a crash or
+    server restart) as a live run. *Finished* when run artefacts exist but the
+    pid is gone or belongs to a non-nextflow process (completed or killed after
+    a server restart); *none* when the work dir was never launched.
+
+    Args:
+        work_dir: Run work directory.
+
+    Returns:
+        One of ``"live"``, ``"finished"``, ``"none"``.
+
+    """
+    work_dir = Path(work_dir)
+    pid_path = work_dir / "nextflow.pid"
+    log_path = work_dir / ".nextflow.log"
+    if not pid_path.exists() and not log_path.exists():
+        return "none"
+    if not pid_path.exists():
+        return "finished"
+    try:
+        pid = int(pid_path.read_text(encoding="utf-8").strip())
+    except ValueError:
+        return "finished"
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "finished"
+    except PermissionError:
+        return "live"  # exists, owned by another user
+    # PID-reuse guard: the pid exists, but it may have been recycled by an
+    # unrelated process — verify the command line actually is nextflow.
+    probe = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "command="],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0 or not probe.stdout.strip():
+        return "finished"
+    if "nextflow" not in probe.stdout.lower():
+        return "finished"
+    return "live"
+
+
+def check_nextflow(config: NextflowConfig) -> str:
+    """Return the nextflow version (``nextflow -version``) — for /ready (§2.5).
+
+    Args:
+        config: Nextflow execution settings (binary resolution).
+
+    Returns:
+        Version string parsed from JSON output (``version`` key) or from
+        plain stdout.
+
+    Raises:
+        RuntimeError: Binary not found, non-zero exit, timeout, or
+            unparseable output.
+
+    """
+    binary = _resolve_nextflow_binary(config)
+    try:
+        proc = subprocess.run(
+            [binary, "-version"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"nextflow -version timed out: {binary}") from exc
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"nextflow -version failed (exit {proc.returncode}): "
+            f"{proc.stderr.strip() or proc.stdout.strip()}"
+        )
+
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        data = None
+    if isinstance(data, dict) and data.get("version"):
+        return str(data["version"])
+
+    match = _VERSION_RE.search(proc.stdout)
+    if match:
+        return match.group(1)
+    raise RuntimeError(f"cannot parse nextflow version from output: {proc.stdout[:200]!r}")
+
+
+def cancel(run_handle: RunHandle) -> None:
+    """Cancel a running pipeline: SIGTERM to the nextflow process group.
+
+    The process is started with ``start_new_session=True`` (see
+    :func:`run_pipeline`), so the launcher is its own process-group leader —
+    signalling the group reaches the launcher *and* its children (e.g. the
+    JVM). Falls back to ``process.terminate()`` (launcher only) if the group
+    signal fails. No-op if the process already exited. The handle is removed
+    from the active-runs registry either way.
+
+    """
+    process = run_handle.process
+    if process is not None and process.poll() is None:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        except (OSError, ProcessLookupError):  # ProcessLookupError ⊂ OSError
+            process.terminate()  # SIGTERM to the launcher only
+        logger.info(
+            "cancel requested: run_id=%s (SIGTERM sent, pid=%s)",
+            run_handle.run_id,
+            process.pid,
+        )
+    _ACTIVE_RUNS.pop(run_handle.run_id, None)
+
+
+def get_active_run(run_id: str) -> RunHandle | None:
+    """Return the live run handle registered for ``run_id``, or ``None``.
+
+    Used by the batch cancel path (WP7, §9.1): a running session's Nextflow
+    process is cancelled through its handle. Only runs started by THIS
+    process are registered (§13.1: after a restart the run is re-attached
+    via ``-resume``, and the new process re-registers it on launch).
+
+    """
+    return _ACTIVE_RUNS.get(run_id)
+
+
+def unregister_run(run_id: str) -> None:
+    """Remove ``run_id`` from the active-runs registry (idempotent).
+
+    Leak guard (audit T11.4): callers that drive a run to completion without
+    necessarily calling :func:`wait` or :func:`cancel` (e.g.
+    ``default_runner_fn``) must use this in a ``finally`` block so a failed
+    wait never leaves a stale handle in :data:`_ACTIVE_RUNS`.
+
+    Args:
+        run_id: Run id whose handle should be forgotten; unknown ids are ignored.
+
+    """
+    _ACTIVE_RUNS.pop(run_id, None)
+
+
+def wait(run_handle: RunHandle, timeout_s: float | None = None) -> int:
+    """Block until the run finishes; return its exit code (CLI/tests).
+
+    Args:
+        run_handle: Handle from :func:`run_pipeline`.
+        timeout_s: Max seconds to wait; ``None`` waits indefinitely.
+
+    Returns:
+        Process exit code.
+
+    Raises:
+        RuntimeError: The handle has no live process.
+        TimeoutError: Timed out — the process is cancelled (SIGTERM) first.
+
+    """
+    if run_handle.process is None:
+        raise RuntimeError(f"run {run_handle.run_id} has no live process")
+    try:
+        returncode = run_handle.process.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        cancel(run_handle)
+        raise TimeoutError(
+            f"run {run_handle.run_id} did not finish within {timeout_s}s — cancelled"
+        ) from exc
+    _ACTIVE_RUNS.pop(run_handle.run_id, None)
+    return returncode
+
+
+__all__ = [
+    "PipelineRunRequest",
+    "RunHandle",
+    "cancel",
+    "check_nextflow",
+    "detect_run_state",
+    "get_active_run",
+    "run_pipeline",
+    "unregister_run",
+    "wait",
+]

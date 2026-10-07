@@ -1,0 +1,202 @@
+"""Queue worker — polling dispatcher over the durable queue table (WP7, §9.2).
+
+The worker drains the ``queue`` table (§11) FIFO within a priority class:
+interactive sessions (priority 0) before batch sessions (priority 10) —
+a lower number means higher priority. A session is dispatched only while
+``running_count < nextflow.max_concurrent_runs`` (LoomConfig, §9.2); the
+count is derived from the ``sessions`` table (status ``running``), so slots
+are freed as soon as the runner service flips the terminal status
+(``done``/``failed``) or the session parks in ``waiting_hitl`` (§4).
+
+HITL inside a batch session: if ``hitl.approve_*`` are all ``false`` in the
+analysis.yaml, the run is fully autonomous; otherwise the session stops in
+``waiting_hitl`` and stays there until a human resumes it.
+
+Failure policy: a queued session that cannot be started (missing/invalid
+analysis.yaml, pipeline or reference not in the registries) is marked
+``failed`` and NOT re-enqueued — the single automatic retry is the WP4
+self-healing loop inside the run itself (§9.2: 1 automatic retry, then
+``failed``).
+
+Stop policy: ``worker_loop`` exits between dispatch attempts when the stop
+event is set. Sessions still in the queue remain queued and ``pending`` —
+nothing is lost; they are picked up on the next server start (§13.1 resume).
+
+Threading: all store access is serialized by ``SessionStore._lock``; the
+worker is designed for a single thread per process (the one started by
+``loom serve``, §9.2).
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+
+import yaml
+from pydantic import ValidationError
+
+from loom.core.config import LoomConfig
+from loom.registry.loader import AnalysisSpec
+from loom.server.runner_service import SessionRunnerService
+from loom.server.store import SessionStore
+
+__all__ = [
+    "BATCH_PRIORITY",
+    "DEFAULT_INTERVAL_S",
+    "INTERACTIVE_PRIORITY",
+    "run_once",
+    "start_worker_thread",
+    "worker_loop",
+]
+
+logger = logging.getLogger(__name__)
+
+#: Interactive sessions are prioritized over batch (§9: 0 < 10).
+INTERACTIVE_PRIORITY = 0
+BATCH_PRIORITY = 10
+
+#: Default polling interval of the worker loop (§9.2: short polling).
+DEFAULT_INTERVAL_S = 1.0
+
+
+def _max_concurrent_runs(config: LoomConfig) -> int:
+    """Parallel-run limit from the config, floored at 1 (§9.2)."""
+    return max(1, config.nextflow.max_concurrent_runs)
+
+
+def run_once(store: SessionStore, service: SessionRunnerService, config: LoomConfig) -> bool:
+    """Make one dispatch attempt: start the next queued session if a slot is free.
+
+    Args:
+        store: Durable session store (queue + sessions tables, §11).
+        service: Session runner service that executes session graphs (WP2).
+        config: Loom configuration (``nextflow.max_concurrent_runs``, §9.2).
+
+    Returns:
+        ``True`` if a queue entry was consumed (dispatched, skipped or marked
+        failed), ``False`` if there was nothing to do (empty queue or no free
+        slot). Useful for tests: deterministic single steps, no sleeping.
+
+    A session is dispatched only when its stored status is still ``pending``;
+    stale queue entries (e.g. cancelled while queued) are dropped. A session
+    that cannot be started is marked ``failed`` and not re-enqueued (§9.2).
+
+    """
+    if len(store.list_sessions(status="running")) >= _max_concurrent_runs(config):
+        return False
+    session_id = store.dequeue()
+    if session_id is None:
+        return False
+    session = store.get_session(session_id)
+    if session is None or session["status"] != "pending":
+        logger.warning(
+            "queue: dropping stale entry %s (status=%s)",
+            session_id,
+            None if session is None else session["status"],
+        )
+        return True
+    stored_yaml = session.get("analysis_yaml")
+    if not stored_yaml:
+        # T11.6: a text-only session (task_text, no analysis.yaml) runs the
+        # selector path (WP1) — start_session resolves the minimal spec and
+        # the select node picks the pipeline from the registry. Without
+        # task_text there is nothing to run.
+        if not session.get("task_text"):
+            logger.error(
+                "queue: session %s has no analysis_yaml and no task_text — marking failed",
+                session_id,
+            )
+            store.update_status(session_id, "failed")
+            return True
+        try:
+            service.start_session(session_id)
+        except (ValueError, KeyError) as exc:
+            logger.error("queue: cannot start session %s: %s", session_id, exc)
+            store.update_status(session_id, "failed")
+        return True
+    try:
+        analysis = AnalysisSpec.model_validate(yaml.safe_load(stored_yaml))
+    except (yaml.YAMLError, ValidationError) as exc:
+        logger.error("queue: session %s has invalid analysis_yaml: %s", session_id, exc)
+        store.update_status(session_id, "failed")
+        return True
+    try:
+        service.start_session(session_id, analysis)
+    except (ValueError, KeyError) as exc:
+        # Fail fast (§2.5): pipeline/reference missing from the registries
+        # (ValueError / KeyError), selector path without task_text — the
+        # single automatic retry already happened inside the run (WP4
+        # self-healing), so no re-enqueue (§9.2).
+        logger.error("queue: cannot start session %s: %s", session_id, exc)
+        store.update_status(session_id, "failed")
+    return True
+
+
+def worker_loop(
+    store: SessionStore,
+    service: SessionRunnerService,
+    config: LoomConfig,
+    *,
+    stop_event: threading.Event | None = None,
+    interval_s: float = DEFAULT_INTERVAL_S,
+) -> None:
+    """Poll the queue and dispatch sessions until the stop event is set (§9.2).
+
+    Args:
+        store: Durable session store (§11).
+        service: Session runner service (WP2).
+        config: Loom configuration (§9.2).
+        stop_event: Set to stop the loop; ``None`` → an internal event that
+            never fires (the loop runs until the process dies).
+        interval_s: Sleep between idle polls; a dispatch attempt that consumed
+            a queue entry does not sleep (drain as fast as slots allow).
+
+    Completion is handled by the runner service itself: it flips the session
+    status to ``done``/``failed`` (or parks it in ``waiting_hitl``, §4), which
+    frees a concurrency slot on the next poll. A dispatch error is logged and
+    the loop continues — a transient store failure must not kill the worker
+    (background-thread policy: log + keep serving; the failed iteration is
+    terminated).
+
+    """
+    stop = stop_event if stop_event is not None else threading.Event()
+    while not stop.is_set():
+        try:
+            dispatched = run_once(store, service, config)
+        except Exception:
+            logger.exception("queue worker: dispatch attempt failed — continuing")
+            dispatched = False
+        if not dispatched:
+            stop.wait(interval_s)
+
+
+def start_worker_thread(
+    store: SessionStore,
+    service: SessionRunnerService,
+    config: LoomConfig,
+    *,
+    interval_s: float = DEFAULT_INTERVAL_S,
+) -> tuple[threading.Thread, threading.Event]:
+    """Start the queue worker in a daemon thread (``loom serve``, §9.2).
+
+    Args:
+        store: Durable session store (§11).
+        service: Session runner service (WP2).
+        config: Loom configuration (§9.2).
+        interval_s: Polling interval for idle cycles.
+
+    Returns:
+        ``(thread, stop_event)`` — set the event and ``join`` the thread on
+        shutdown; queued sessions stay queued (§13.1 resume on next start).
+
+    """
+    stop_event = threading.Event()
+    thread = threading.Thread(
+        target=worker_loop,
+        args=(store, service, config),
+        kwargs={"stop_event": stop_event, "interval_s": interval_s},
+        name="loom-queue-worker",
+        daemon=True,
+    )
+    thread.start()
+    return thread, stop_event

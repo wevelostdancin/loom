@@ -1,0 +1,2 @@
+task: "Analyze rice transcriptome RNA-seq data for differential gene expression and export a DE genes TSV."
+expected_pipeline: rnaseq-de-rice

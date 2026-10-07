@@ -1,0 +1,2 @@
+task: "I have RNA-seq fastq reads from rice; align them, count genes and run DESeq2."
+expected_pipeline: rnaseq-de-rice

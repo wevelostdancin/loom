@@ -1,0 +1,773 @@
+"""Session execution service: runs the agent graph for a session (WP2, §2).
+
+Bridges the HTTP API / CLI to [loom/core/graph.py](loom/core/graph.py):
+
+- builds the graph per session: LLM (factory or injected), system prompt,
+  code executor, real Nextflow runner node, ``SqliteSaver`` checkpointer,
+  HITL gates from ``analysis.yaml`` (``hitl.approve_*``) or
+  ``LoomConfig.hitl_defaults``;
+- runs the graph in a background thread pool (the graph streams
+  synchronously — a thread executor is the consistent choice, plan §2 WP2);
+- maintains the session lifecycle in the durable
+  [loom/server/store.py](loom/server/store.py):
+  ``pending → running → waiting_hitl | done | failed``;
+- on ``interrupt_before`` records the pending HITL point (type + content
+  JSON) in the ``hitl_pending`` table and pauses (``waiting_hitl``);
+- approve/reject resume the graph from the checkpoint
+  (``thread_id = session_id``); reject writes ``reject_comment`` into the
+  state first — the approve node turns it into a HumanMessage (§4);
+- graceful shutdown of Nextflow (§13.1): the ``prepare_run`` node fixes
+  ``run_id``/``work_dir`` in the checkpointed state BEFORE ``run_pipeline``
+  blocks on the process; on restart :meth:`SessionRunnerService.
+  resume_running_sessions` re-drives sessions that were ``running`` and the
+  run node attaches to the existing run (``-resume``) instead of launching
+  a second one.
+
+Step events are accumulated in an in-memory per-session log and published
+through the WP3 event bus ([loom/server/events.py](loom/server/events.py)):
+``stage``/``agent_step`` per graph node update, ``pipeline_progress`` from a
+background ``tail_trace`` poller during the Nextflow run (§8),
+``hitl_pending`` on HITL pauses, ``error``/``done`` on terminal states.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import yaml
+from langchain_core.messages import HumanMessage
+from langchain_core.runnables import RunnableConfig
+
+from loom.app.checkpointer import make_checkpointer
+from loom.app.graph import RunResult, build_session_graph, make_stage_nodes
+from loom.app.references import resolve_reference
+from loom.app.runner import default_runner_fn
+from loom.core.config import LoomConfig
+from loom.core.execution import ExecutionContext, make_execute_fn
+from loom.core.graph import AgentState, HitlConfig
+from loom.llm.cost import (
+    CostTrackingLLM,
+    compute_cost_usd,
+    detect_provider,
+    price_for_model,
+)
+from loom.provenance.finalize import finalize_provenance
+from loom.registry.index import RegistryIndex
+from loom.registry.loader import SCHEMA_VERSION, AnalysisSpec, PipelineSpec
+from loom.registry.references import ReferenceEntry
+from loom.runner import nextflow as nextflow_runner
+from loom.runner.stream import tail_trace
+from loom.server.events import EventBus
+from loom.server.store import COMPUTE_PROVIDER, SessionStore
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["RunResult", "SessionRunnerService", "build_session_graph", "make_stage_nodes"]
+
+#: Modes of driving the graph (see :meth:`SessionRunnerService._execute`).
+_MODE_START = "start"
+_MODE_RESUME = "resume"
+_MODE_REJECT = "reject"
+
+#: Graph nodes that are agent steps rather than pipeline stages (§8 kinds).
+_AGENT_STEP_NODES = frozenset({"generate", "execute", "self_critic"})
+
+#: Trace polling interval during a run (§8: 5 s).
+_TRACE_INTERVAL_S = 5.0
+
+#: Max self-healing interventions per run (WP4, plan §2: «макс. 2 вмешательства»).
+_MAX_INTERVENTIONS_PER_RUN = 2
+
+
+# --- service -----------------------------------------------------------------
+
+
+class SessionRunnerService:
+    """Executes session graphs in a background thread pool (WP2).
+
+    The graph streams synchronously, so execution happens on worker threads
+    (plan §2 WP2: "thread executor — консистентно с тем, как граф стримит").
+    Graph execution is serialized per session (T5.9): concurrent operations
+    on the same session run one at a time, while distinct sessions run
+    concurrently (bounded by ``max_workers``). The shared ``SqliteSaver``
+    serializes its own sqlite access internally.
+
+    Args:
+        store: Durable session store.
+        config: Loom configuration.
+        checkpointer: LangGraph checkpointer; None → ``SqliteSaver`` on
+            ``config.db_path`` (created lazily).
+        llm: Chat model; None → built lazily via
+            [loom/llm/factory.py](loom/llm/factory.py) on first run.
+        execute_fn: Code executor; None →
+            [loom/core/execution.py](loom/core/execution.py) ``execute``.
+        runner_fn: Pipeline launch function; None →
+            :func:`default_runner_fn` (real Nextflow).
+        self_critic: Insert the self-critic node after generate.
+
+    """
+
+    def __init__(
+        self,
+        store: SessionStore,
+        config: LoomConfig,
+        *,
+        checkpointer=None,
+        llm=None,
+        execute_fn: Callable[[str, int], Any] | None = None,
+        runner_fn: Callable[..., RunResult] | None = None,
+        self_critic: bool = False,
+        max_workers: int = 2,
+        events: EventBus | None = None,
+        trace_interval_s: float = _TRACE_INTERVAL_S,
+    ) -> None:
+        self.store = store
+        self.config = config
+        self.events = events or EventBus(store)
+        self._trace_interval_s = trace_interval_s
+        self._injected_checkpointer = checkpointer
+        # T5.4: one owned SqliteSaver per service, created lazily on first
+        # graph build and reused; closed in shutdown(). An injected
+        # checkpointer belongs to the caller and is never closed here.
+        self._checkpointer = None
+        self._injected_llm = llm
+        self._injected_execute_fn = execute_fn
+        self._injected_runner_fn = runner_fn
+        self._self_critic = self_critic
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="loom-session"
+        )
+        self._futures: dict[str, Future] = {}
+        self._step_log: dict[str, list[str]] = {}
+        # Per-session Python execution contexts (audit №2): isolated REPL
+        # namespace + plots per session; dropped on terminal status.
+        self._exec_contexts: dict[str, ExecutionContext] = {}
+        # WP7 (§9.1 batch cancel): session_id → run_id of the live Nextflow
+        # process (set by the traced runner wrapper, popped when it returns);
+        # sessions cancelled while their graph is still draining.
+        self._active_run_ids: dict[str, str] = {}
+        self._cancelled: set[str] = set()
+        # T5.2: per-session lock making approve/reject/start atomic
+        # (check → clear → update_status → _submit); the guard protects the
+        # registry itself. Locks are dropped at a terminal status.
+        self._session_locks: dict[str, threading.Lock] = {}
+        self._session_locks_guard = threading.Lock()
+
+    # -- public API ------------------------------------------------------------
+
+    def start_session(self, session_id: str, analysis: AnalysisSpec | None = None) -> None:
+        """Launch the graph for a freshly submitted task (status → running).
+
+        ``analysis=None`` resolves the spec from the store (T11.6: a
+        text-only session runs the selector path, WP1).
+
+        Raises:
+            ValueError: The pipeline/reference is not in the registries, or
+                the analysis has no explicit pipeline while the session has
+                no ``task_text`` for the selector (WP1).
+
+        """
+        with self._session_lock(session_id):
+            self._load_context(session_id, analysis)  # fail fast before going async
+            self.store.update_status(session_id, "running")
+            self._submit(session_id, _MODE_START)
+
+    def approve(self, session_id: str, type: str, content: dict | None = None) -> None:
+        """Resume a paused graph (approve semantics, §4).
+
+        For ``pipeline_choice`` after a selector fallback (WP1) the content
+        must fix the human's choice — ``{"pipeline": "<registry name>"}`` —
+        which is written into the checkpointed state before the resume.
+
+        The whole check → clear → update_status → _submit sequence is atomic
+        per session (T5.2): a second concurrent approve sees the session no
+        longer in ``waiting_hitl`` and fails.
+
+        Raises:
+            ValueError: The session is not in ``waiting_hitl``, nothing is
+                pending, the pending type does not match, or a fallback
+                ``pipeline_choice`` approved without a choice.
+
+        """
+        with self._session_lock(session_id):
+            self._require_waiting_hitl(session_id)
+            pending = self._check_pending(session_id, type)
+            if type == "pipeline_choice" and pending is not None:
+                try:
+                    stored = json.loads(pending.get("content") or "{}")
+                except json.JSONDecodeError:
+                    stored = {}
+                if "candidates" in stored and not (content or {}).get("pipeline"):
+                    raise ValueError(
+                        "approving a pipeline_choice fallback requires content "
+                        "{'pipeline': '<name from candidates>'}"
+                    )
+            self.store.clear_pending(session_id)
+            self.store.update_status(session_id, "running")
+            self._submit(session_id, _MODE_RESUME, approve_content=content)
+
+    def reject(self, session_id: str, type: str, comment: str) -> None:
+        """Reject the pending step: comment → HumanMessage → previous stage (§4).
+
+        Atomic per session (T5.2), like :meth:`approve`.
+
+        Raises:
+            ValueError: The session is not in ``waiting_hitl``, nothing is
+                pending, or the pending type does not match.
+
+        """
+        with self._session_lock(session_id):
+            self._require_waiting_hitl(session_id)
+            self._check_pending(session_id, type)
+            self.store.clear_pending(session_id)
+            self.store.update_status(session_id, "running")
+            self._submit(session_id, _MODE_REJECT, reject_comment=comment)
+
+    def resume_running_sessions(self) -> list[str]:
+        """Re-drive sessions stuck in ``running`` after a server restart (§13.1).
+
+        Each such session resumes from its checkpoint; a run node whose work
+        dir shows a live/finished Nextflow run attaches via ``-resume``.
+
+        Returns:
+            Session ids that were resumed.
+
+        """
+        resumed: list[str] = []
+        for session in self.store.list_sessions(status="running"):
+            session_id = session["session_id"]
+            future = self._futures.get(session_id)
+            if future is not None and not future.done():
+                # Already executing in THIS process (e.g. the FastAPI startup
+                # hook fires while a just-submitted run is still in flight) —
+                # a second concurrent drive of the same thread_id would race
+                # on the checkpoint (§13.1 resume is for restarts only).
+                continue
+            try:
+                self._submit(session_id, _MODE_RESUME)
+                resumed.append(session_id)
+            except ValueError as exc:
+                logger.error("cannot resume session %s: %s", session_id, exc)
+                self.store.update_status(session_id, "failed")
+        return resumed
+
+    def wait(self, session_id: str, timeout: float | None = None) -> None:
+        """Block until the session's background run finishes (tests/shutdown)."""
+        future = self._futures.get(session_id)
+        if future is not None:
+            future.result(timeout=timeout)
+
+    def steps(self, session_id: str) -> list[str]:
+        """Graph nodes executed so far for the session (in-memory step log)."""
+        return list(self._step_log.get(session_id, []))
+
+    def shutdown(self, wait: bool = True) -> None:
+        """Stop the worker pool and close the owned checkpointer (server shutdown)."""
+        self._executor.shutdown(wait=wait)
+        if self._checkpointer is not None:
+            self._checkpointer.conn.close()
+            self._checkpointer = None
+
+    def cancel_session(self, session_id: str) -> str:
+        """Cancel a session (WP7, §9.1 batch cancel).
+
+        Pending → ``cancelled`` (and dequeued); running → SIGTERM to the live
+        Nextflow process via [loom/runner/nextflow.py](loom/runner/nextflow.py)
+        (``cancel``), then ``cancelled``. The graph thread, if still draining,
+        will not override the terminal status (see :meth:`_finish`).
+
+        Args:
+            session_id: Session identifier.
+
+        Returns:
+            The resulting status: ``"cancelled"``, or the already-terminal
+            status (``done``/``failed``/``cancelled``) — a no-op then.
+
+        Raises:
+            ValueError: Unknown session.
+
+        """
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise ValueError(f"unknown session: {session_id}")
+        status = session["status"]
+        if status in {"done", "failed", "cancelled"}:
+            return status
+        run_id = self._active_run_ids.get(session_id)
+        if run_id is not None:
+            handle = nextflow_runner.get_active_run(run_id)
+            if handle is not None:
+                nextflow_runner.cancel(handle)
+        # T5.8: only a graph still in flight drains through _finish (which
+        # discards the entry); pending/waiting_hitl sessions never do, so
+        # recording them would grow this set without bound.
+        future = self._futures.get(session_id)
+        if future is not None and not future.done():
+            self._cancelled.add(session_id)
+        self.store.remove(session_id)  # no-op when not queued
+        self.store.clear_pending(session_id)
+        self.store.update_status(session_id, "cancelled")
+        return "cancelled"
+
+    # -- internals ---------------------------------------------------------------
+
+    def _submit(
+        self,
+        session_id: str,
+        mode: str,
+        reject_comment: str | None = None,
+        approve_content: dict | None = None,
+    ) -> None:
+        self._futures[session_id] = self._executor.submit(
+            self._execute, session_id, mode, reject_comment, approve_content
+        )
+
+    def _check_pending(self, session_id: str, type: str) -> dict | None:
+        pending = self.store.get_pending(session_id)
+        if pending is None or pending["type"] != type:
+            raise ValueError(f"no pending approval of type {type!r} for session {session_id}")
+        return pending
+
+    def _session_lock(self, session_id: str) -> threading.Lock:
+        """Return the per-session lock, creating it on first use (T5.2)."""
+        with self._session_locks_guard:
+            lock = self._session_locks.get(session_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._session_locks[session_id] = lock
+            return lock
+
+    def _require_waiting_hitl(self, session_id: str) -> None:
+        """Fail unless the session is paused awaiting HITL (T5.2).
+
+        Raises:
+            ValueError: Unknown session, or the status is not ``waiting_hitl``.
+
+        """
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise ValueError(f"unknown session: {session_id}")
+        if session["status"] != "waiting_hitl":
+            raise ValueError(
+                f"session {session_id} is {session['status']!r}, expected 'waiting_hitl'"
+            )
+
+    def _load_context(
+        self, session_id: str, analysis: AnalysisSpec | None = None
+    ) -> tuple[AnalysisSpec, PipelineSpec | None, ReferenceEntry | None, RegistryIndex]:
+        """Resolve (analysis, pipeline, reference, registry) for a session.
+
+        In the WP1 selector path (``analysis.pipeline is None``) the pipeline
+        is not resolved here — the select node chooses it from the registry;
+        this requires a natural-language ``task_text`` on the session (§7).
+
+        Args:
+            session_id: Session identifier.
+            analysis: Pre-parsed analysis; None → parsed from the stored
+                ``analysis_yaml``.
+
+        Returns:
+            ``(analysis, pipeline, reference, registry)``; ``pipeline`` is
+            ``None`` in the selector path.
+
+        Raises:
+            ValueError: No analysis stored, selector path without
+                ``task_text``, or pipeline/reference missing from the
+                registries.
+
+        """
+        if analysis is None:
+            session = self.store.get_session(session_id)
+            stored = (session or {}).get("analysis_yaml")
+            if not stored:
+                if not (session or {}).get("task_text"):
+                    raise ValueError(f"session {session_id} has no analysis_yaml to run")
+                # T11.6: text-only session — the selector (WP1) picks the
+                # pipeline from task_text; a minimal spec is enough to drive
+                # the graph (same shape the queue worker relies on).
+                analysis = AnalysisSpec(
+                    schema_version=SCHEMA_VERSION, session=session_id, inputs={}
+                )
+            else:
+                analysis = AnalysisSpec.model_validate(yaml.safe_load(stored))
+        registry = RegistryIndex(self.config.registry_path)
+        if analysis.pipeline is None:
+            # Selector path (WP1, §7): the select node classifies task_text.
+            session = self.store.get_session(session_id) or {}
+            if not session.get("task_text"):
+                raise ValueError(
+                    "no explicit pipeline in analysis.yaml: the selector (WP1) "
+                    "requires task_text on the session"
+                )
+            return analysis, None, None, registry
+        pipeline = registry.get(analysis.pipeline)
+        reference = self._resolve_reference(analysis)
+        return analysis, pipeline, reference, registry
+
+    def _resolve_reference(self, analysis: AnalysisSpec) -> ReferenceEntry | None:
+        return resolve_reference(self.config, analysis)
+
+    def _hitl_config(self, analysis: AnalysisSpec) -> HitlConfig:
+        defaults = self.config.hitl_defaults
+        return HitlConfig(
+            approve_pipeline_choice=bool(defaults.get("approve_pipeline_choice", False)),
+            approve_plan=analysis.hitl.approve_plan,
+            approve_params=analysis.hitl.approve_params,
+            approve_conclusion=analysis.hitl.approve_conclusion,
+        )
+
+    def _get_checkpointer(self):
+        """Return the graph checkpointer, reusing one SqliteSaver per service (T5.4).
+
+        An injected checkpointer is returned as-is and never closed by this
+        service; otherwise a single owned ``SqliteSaver`` is created on first
+        use and reused across every graph build (start/resume/reject).
+        """
+        if self._injected_checkpointer is not None:
+            return self._injected_checkpointer
+        if self._checkpointer is None:
+            self._checkpointer = make_checkpointer(self.config.db_path)
+        return self._checkpointer
+
+    def _build_graph(
+        self,
+        session_id: str,
+        analysis: AnalysisSpec,
+        pipeline: PipelineSpec | None,
+        reference,
+        registry: RegistryIndex,
+    ):
+        llm = self._injected_llm
+        if llm is None:
+            from loom.llm.factory import get_llm
+
+            llm = get_llm(config=self.config)
+        # WP6: every LLM call of this session lands in the costs table (§11).
+        llm = self._wrap_llm_with_cost(session_id, llm)
+        # Audit №2: per-session execution context (isolated REPL namespace +
+        # plots); the graph signature stays ``(code, timeout_s)``.
+        execute_fn = self._injected_execute_fn or make_execute_fn(session_id, self._exec_contexts)
+        runner_fn = self._wrap_runner_fn(session_id, self._injected_runner_fn or default_runner_fn)
+        checkpointer = self._get_checkpointer()
+
+        def _publish_intervention(record: dict) -> None:
+            """WP4: one intervention record → SSE event kind ``intervention``."""
+            self.events.publish(session_id, "intervention", record)
+
+        return build_session_graph(
+            analysis=analysis,
+            pipeline=pipeline,
+            reference=reference,
+            llm=llm,
+            execute_fn=execute_fn,
+            runner_fn=runner_fn,
+            checkpointer=checkpointer,
+            hitl_config=self._hitl_config(analysis),
+            config=self.config,
+            session_id=session_id,
+            self_critic=self._self_critic,
+            registry=registry,
+            on_intervention=_publish_intervention,
+        )
+
+    def _wrap_llm_with_cost(self, session_id: str, llm: Any) -> Any:
+        """WP6: wrap the session LLM so every call lands in the costs table (§11).
+
+        The wrapper reports ``(provider, input_tokens, output_tokens)`` per
+        call; the cost is priced from ``LoomConfig.cost_per_mtok`` (unknown
+        and local Ollama models cost 0). Accounting is best-effort: a store
+        failure is logged and never breaks the graph run (worker thread,
+        same policy as :meth:`_finalize_provenance`).
+        """
+        model = self.config.llm
+        provider = detect_provider(model, self.config.source)
+        price_per_mtok = price_for_model(model, self.config.cost_per_mtok)
+
+        def on_usage(provider_name: str, input_tokens: int, output_tokens: int) -> None:
+            cost_usd = compute_cost_usd(input_tokens, output_tokens, price_per_mtok)
+            try:
+                self.store.add_cost(
+                    session_id, provider_name, input_tokens, output_tokens, cost_usd, 0.0
+                )
+            except Exception:
+                # Worker-thread bookkeeping: log and keep the run alive.
+                logger.exception("session %s: cost accounting failed", session_id)
+
+        return CostTrackingLLM(llm, provider=provider, on_usage=on_usage)
+
+    def _record_compute_seconds(self, session_id: str, elapsed_s: float) -> None:
+        """WP6: one costs row with the session's total graph execution time (§11).
+
+        Written once per ``_execute`` drive (start/resume/reject), including
+        failed runs — compute time was spent regardless of the outcome.
+        Best-effort (worker thread): logged and skipped on failure.
+        """
+        try:
+            self.store.add_cost(session_id, COMPUTE_PROVIDER, 0, 0, 0.0, elapsed_s)
+        except Exception:
+            # Worker-thread bookkeeping: log and keep the run alive.
+            logger.exception("session %s: compute_seconds accounting failed", session_id)
+
+    def _wrap_runner_fn(
+        self, session_id: str, runner_fn: Callable[..., RunResult]
+    ) -> Callable[..., RunResult]:
+        """Wrap the launch fn with a background trace poller (WP3, §8).
+
+        While ``runner_fn`` blocks on the Nextflow process, a daemon thread
+        tails ``work_dir/trace.txt`` via :func:`loom.runner.stream.tail_trace`
+        and publishes ``pipeline_progress`` events; polling stops when the
+        run returns.
+        """
+
+        def traced(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
+            stop = threading.Event()
+            tail = threading.Thread(
+                target=self._tail_trace,
+                args=(session_id, Path(work_dir) / "trace.txt", stop),
+                daemon=True,
+                name=f"loom-trace-{session_id}",
+            )
+            tail.start()
+            # WP7 (§9.1): register the live run_id so batch cancel can SIGTERM
+            # the Nextflow process while this call blocks on it.
+            self._active_run_ids[session_id] = str(run_id)
+            try:
+                return runner_fn(
+                    request,
+                    nextflow_config,
+                    run_id=run_id,
+                    work_dir=work_dir,
+                    resume=resume,
+                )
+            finally:
+                self._active_run_ids.pop(session_id, None)
+                stop.set()
+                # Short join: the poller exits on its next wake-up (≤ interval);
+                # it is a daemon thread, so the run must not block on it (§8).
+                tail.join(timeout=0.5)
+
+        return traced
+
+    def _tail_trace(self, session_id: str, trace_path: Path, stop: threading.Event) -> None:
+        """Poll the trace file and publish ``pipeline_progress`` events (§8)."""
+        try:
+            for trace_event in tail_trace(
+                trace_path, stop.is_set, interval_s=self._trace_interval_s
+            ):
+                self.events.publish(
+                    session_id,
+                    "pipeline_progress",
+                    {
+                        "process": trace_event.process,
+                        "tag": trace_event.tag,
+                        "status": trace_event.status,
+                        "percent_cpu": trace_event.percent_cpu,
+                        "peak_rss": trace_event.peak_rss,
+                        "elapsed": trace_event.elapsed,
+                    },
+                )
+        except Exception:
+            # Background poller: never break the run because tracing failed.
+            logger.exception("session %s: trace polling failed", session_id)
+
+    def _prompt_for(self, session_id: str, analysis: AnalysisSpec) -> str:
+        session = self.store.get_session(session_id) or {}
+        task_text = session.get("task_text")
+        if task_text:
+            return str(task_text)
+        return (
+            f"Run the '{analysis.pipeline}' analysis with inputs "
+            f"{list(analysis.inputs)} and parameters {analysis.parameters}."
+        )
+
+    def _execute(
+        self,
+        session_id: str,
+        mode: str,
+        reject_comment: str | None = None,
+        approve_content: dict | None = None,
+    ) -> None:
+        """Drive the graph on a worker thread and update the session status.
+
+        WP6: the total wall time of the drive (start/resume/reject, from
+        graph start to terminal status) is recorded as one ``compute_seconds``
+        row in the costs table (§11) — including failed runs.
+        """
+        started = time.monotonic()
+        try:
+            self._execute_inner(session_id, mode, reject_comment, approve_content)
+        finally:
+            self._record_compute_seconds(session_id, time.monotonic() - started)
+
+    def _execute_inner(
+        self,
+        session_id: str,
+        mode: str,
+        reject_comment: str | None = None,
+        approve_content: dict | None = None,
+    ) -> None:
+        """Drive the graph (see :meth:`_execute` for the WP6 timing hook)."""
+        analysis, pipeline, reference, registry = self._load_context(session_id)
+        graph = self._build_graph(session_id, analysis, pipeline, reference, registry)
+        run_config: RunnableConfig = {"configurable": {"thread_id": session_id}}
+        try:
+            with self._session_lock(session_id):
+                if mode == _MODE_START:
+                    inputs: AgentState = {
+                        "messages": [HumanMessage(content=self._prompt_for(session_id, analysis))],
+                        "next_step": None,
+                        "hitl_pending": None,
+                        "critic_count": 0,
+                        "reject_comment": None,
+                    }
+                    iterator = graph.stream(inputs, run_config, stream_mode="updates")
+                else:
+                    snapshot = graph.get_state(run_config)
+                    if not snapshot.next:
+                        if snapshot.values:
+                            # T11.5: reuse the context resolved above instead
+                            # of re-loading it in the provenance finalizer.
+                            self._finish(session_id, snapshot, (analysis, pipeline, registry))
+                        else:
+                            # No checkpoint to resume from (crashed before the
+                            # first checkpoint) — nothing to recover.
+                            self.store.update_status(session_id, "failed")
+                        return
+                    if mode == _MODE_REJECT:
+                        graph.update_state(run_config, {"reject_comment": reject_comment})
+                    elif mode == _MODE_RESUME and approve_content:
+                        chosen = approve_content.get("pipeline")
+                        if chosen:
+                            # HITL pipeline_choice (WP1): fix the human's
+                            # choice in the checkpointed state before resume.
+                            graph.update_state(run_config, {"pipeline": str(chosen)})
+                    iterator = graph.stream(None, run_config, stream_mode="updates")
+
+                steps = self._step_log.setdefault(session_id, [])
+                for update in iterator:
+                    for node in update:
+                        if node != "__interrupt__":
+                            steps.append(node)
+                            # WP3 (§8): every graph node update is an event —
+                            # agent-loop nodes as agent_step, stages as stage.
+                            kind = "agent_step" if node in _AGENT_STEP_NODES else "stage"
+                            self.events.publish(session_id, kind, {"node": node, "mode": mode})
+                snapshot = graph.get_state(run_config)
+
+            if snapshot.next:
+                self._record_hitl(session_id, snapshot)
+            else:
+                self._finish(session_id, snapshot, (analysis, pipeline, registry))
+        except Exception as exc:
+            logger.exception("session %s: graph execution failed", session_id)
+            # Publish BEFORE the terminal status: the SSE stream stops on the
+            # status, so the terminal event must already be in the store (§8).
+            self.events.publish(session_id, "error", {"error": str(exc)})
+            self.store.update_status(session_id, "failed")
+            self._cleanup_session(session_id)
+
+    def _cleanup_session(self, session_id: str) -> None:
+        """Release per-session in-memory resources at a terminal status (T5.4, T5.8)."""
+        self._exec_contexts.pop(session_id, None)
+        self._session_locks.pop(session_id, None)
+        self._futures.pop(session_id, None)
+        self._step_log.pop(session_id, None)
+        self._cancelled.discard(session_id)
+
+    def _record_hitl(self, session_id: str, snapshot: Any) -> None:
+        """Persist the pending HITL point and pause the session (§4, §11)."""
+        values = snapshot.values or {}
+        pending = values.get("hitl_pending") or {}
+        hitl_type = pending.get("type")
+        if not hitl_type:
+            next_node = next(iter(snapshot.next), "")
+            hitl_type = next_node.removeprefix("approve_") or "unknown"
+        content = {
+            "pipeline_choice": {"pipeline": values.get("pipeline")},
+            "plan": {"plan": values.get("plan")},
+            "params": {"params": values.get("params")},
+            "conclusion": {"report": values.get("report")},
+        }.get(hitl_type, {})
+        if pending.get("content"):
+            # WP1 selector fallback: the select node supplies the full
+            # content (top-3 candidates + task) for the human choice.
+            content = dict(pending["content"])
+        self.store.set_pending(session_id, hitl_type, json.dumps(content, ensure_ascii=False))
+        self.store.update_status(session_id, "waiting_hitl")
+        self.events.publish(session_id, "hitl_pending", {"type": hitl_type, "content": content})
+        logger.info("session %s: waiting for HITL approval (type=%s)", session_id, hitl_type)
+
+    def _finish(
+        self,
+        session_id: str,
+        snapshot: Any,
+        context: tuple[AnalysisSpec, PipelineSpec | None, RegistryIndex],
+    ) -> None:
+        """Set the terminal status from the final graph state (§8: error/done).
+
+        ``context`` is the ``(analysis, pipeline, registry)`` tuple already
+        resolved by :meth:`_execute_inner` (T11.5) — the provenance
+        finalizer reuses it instead of re-reading the store.
+        """
+        cancelled = session_id in self._cancelled
+        self._cleanup_session(session_id)
+        if cancelled:
+            # WP7 (§9.1): the session was cancelled while the graph was still
+            # draining — the terminal status stays ``cancelled`` (§11).
+            self.events.publish(session_id, "done", {"status": "cancelled"})
+            self.store.update_status(session_id, "cancelled")
+            return
+        run_result = (snapshot.values or {}).get("run_result") or {}
+        if run_result.get("exit_code", 0) != 0:
+            # Publish BEFORE the terminal status (see _execute error path, §8).
+            self.events.publish(session_id, "error", {"exit_code": run_result.get("exit_code")})
+            self.store.update_status(session_id, "failed")
+        else:
+            # WP5 (§12): verdict + artifacts + report BEFORE the terminal
+            # status, so SSE clients see ``done`` only once the report exists.
+            self._finalize_provenance(session_id, snapshot, context)
+            self.events.publish(session_id, "done", {"status": "done"})
+            self.store.update_status(session_id, "done")
+
+    def _finalize_provenance(
+        self,
+        session_id: str,
+        snapshot: Any,
+        context: tuple[AnalysisSpec, PipelineSpec | None, RegistryIndex],
+    ) -> None:
+        """WP5 hook: verdict → ``verdicts``, artifacts → LocalStore, report (§12, §14).
+
+        Best-effort by design: a provenance failure must never flip a
+        SUCCESSFUL run to failed — it is logged and skipped, and the report
+        endpoint then honestly 404s. Runs whose analysis.yaml has no
+        ``ground_truth`` get no verdict at all (a verdict without expected
+        results would be meaningless, §12).
+        """
+        try:
+            self._finalize_provenance_inner(session_id, snapshot, context)
+        except Exception:
+            # Worker-thread finalizer: log and keep the run's success —
+            # re-raising would route into _execute's error path (§13.1).
+            logger.exception("session %s: provenance finalization failed", session_id)
+
+    def _finalize_provenance_inner(
+        self,
+        session_id: str,
+        snapshot: Any,
+        context: tuple[AnalysisSpec, PipelineSpec | None, RegistryIndex],
+    ) -> None:
+        """Synchronous provenance finalization (see :meth:`_finalize_provenance`).
+
+        ``context`` is the ``(analysis, pipeline, registry)`` tuple resolved
+        by :meth:`_execute_inner` (T11.5) — no second ``_load_context``.
+        The implementation lives in
+        [loom/provenance/finalize.py](loom/provenance/finalize.py) (T14).
+        """
+        finalize_provenance(self.store, self.events, self.config, session_id, snapshot, context)

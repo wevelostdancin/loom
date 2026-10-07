@@ -1,0 +1,657 @@
+"""Tests for the HTTP API (T0.10/T0.11 scaffold + WP2 execution wiring)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import threading
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
+
+import loom.server.api as api_module
+import loom.server.events as events_module
+from loom.core.config import LoomConfig, NextflowConfig
+from loom.queue.worker import run_once, start_worker_thread
+from loom.server.api import create_app
+from loom.server.runner_service import RunResult, SessionRunnerService
+from tests.conftest import FakeLLM
+
+ANALYSIS_YAML = """\
+schema_version: 1
+pipeline: rnaseq-de-rice
+session: sess_api_test
+inputs:
+  fastq_dir: /data/raw/
+  samplesheet: /data/samples.csv
+parameters:
+  contrast: stress_vs_control
+follow_up: null
+"""
+
+
+def fake_runner_fn(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
+    """Instant fake launch (no Nextflow, no markers)."""
+    return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
+
+
+@pytest.fixture()
+def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
+    """App client with nextflow mocked as available, an LLM key set and a tmp db.
+
+    The session service is wired with a fake LLM and a fake runner so tests
+    never touch a real provider or Nextflow.
+    """
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    app = create_app(config)
+    app.state.service = SessionRunnerService(
+        app.state.store,
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
+        runner_fn=fake_runner_fn,
+    )
+    return TestClient(app)
+
+
+def wait_for_status(store, session_id: str, statuses: set[str], timeout: float = 10.0) -> str:
+    deadline = time.time() + timeout
+    status = ""
+    while time.time() < deadline:
+        status = store.get_session(session_id)["status"]
+        if status in statuses:
+            return status
+        time.sleep(0.05)
+    raise AssertionError(f"status did not reach {statuses}: last={status!r}")
+
+
+def test_health_returns_ok(client: TestClient) -> None:
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_ready_ok_with_mocked_nextflow(client: TestClient) -> None:
+    response = client.get("/ready")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["nextflow"] == "24.04.0"
+    assert body["llm"] == "ok"
+    assert body["minio"] == "not_configured"
+
+
+def test_ready_503_without_nextflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+
+    def _boom(config: object) -> str:
+        raise RuntimeError("nextflow binary not found in PATH")
+
+    monkeypatch.setattr(api_module, "check_nextflow", _boom, raising=True)
+    client = TestClient(create_app())
+    response = client.get("/ready")
+    assert response.status_code == 503
+    assert "nextflow" in response.json()["detail"]
+
+
+def test_ready_503_without_llm_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
+    client = TestClient(create_app())
+    response = client.get("/ready")
+    assert response.status_code == 503
+    assert "ANTHROPIC_API_KEY" in response.json()["detail"]
+
+
+def test_llm_config_status_azure_requires_canonical_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Azure maps to AZURE_OPENAI_API_KEY; without it (and the legacy fallback)
+    the status reports the canonical variable (T7.2/T10.11)."""
+    monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    config = LoomConfig(llm="azure-my-deployment", source=None)
+    assert api_module._llm_config_status(config) == "missing_env:AZURE_OPENAI_API_KEY"
+
+
+def test_llm_config_status_azure_accepts_legacy_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy OPENAI_API_KEY keeps Azure status 'ok', mirroring llm/factory.py."""
+    monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "legacy-key")
+    config = LoomConfig(llm="azure-my-deployment", source=None)
+    assert api_module._llm_config_status(config) == "ok"
+
+
+def test_pipelines_lists_registry(client: TestClient) -> None:
+    response = client.get("/pipelines")
+    assert response.status_code == 200
+    body = response.json()
+    names = [p["name"] for p in body["pipelines"]]
+    assert "rnaseq-de-rice" in names
+    assert body["errors"] == []
+
+
+def test_create_session_returns_uuid_and_persists(client: TestClient) -> None:
+    response = client.post("/sessions", json={"task_text": "DE analysis of rice RNA-seq"})
+    assert response.status_code == 201
+    session_id = response.json()["session_id"]
+    assert isinstance(session_id, str) and len(session_id) == 32
+
+    # Session is durable in the sqlite store (§11), not in a dict.
+    store = client.app.state.store
+    session = store.get_session(session_id)
+    assert session is not None
+    assert session["source"] == "interactive"
+    assert session["task_text"] == "DE analysis of rice RNA-seq"
+    assert session["status"] == "pending"
+    # T9.4: a task-less session must NOT be queued at create time — the worker
+    # would dequeue it and mark it `failed` before POST /task.
+    assert store.dequeue() is None
+
+
+def test_create_session_requires_payload(client: TestClient) -> None:
+    response = client.post("/sessions", json={})
+    assert response.status_code == 422
+
+
+def test_submit_task_starts_graph_run(client: TestClient) -> None:
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    response = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})
+    assert response.status_code == 200
+    assert response.json() == {"status": "accepted"}
+
+    # T5.1: the task is queued, not started inline — the worker dispatches it.
+    store = client.app.state.store
+    assert store.get_session(session_id)["status"] == "pending"
+    assert run_once(store, client.app.state.service, client.app.state.config)
+
+    # The graph actually ran to completion (WP2).
+    assert wait_for_status(store, session_id, {"done"}) == "done"
+
+
+def test_submit_task_respects_max_concurrent_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    # T5.1: interactive sessions go through the queue, so
+    # `nextflow.max_concurrent_runs` caps them too — with a limit of 1 the
+    # second submitted session stays `pending` while the first is running.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
+    config = LoomConfig(
+        db_path=str(tmp_path / "loom.db"),
+        nextflow=NextflowConfig(max_concurrent_runs=1),
+    )
+    app = create_app(config)
+    release = threading.Event()
+
+    def blocking_runner(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
+        release.wait(timeout=5.0)
+        return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
+
+    app.state.service = SessionRunnerService(
+        app.state.store,
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
+        runner_fn=blocking_runner,
+    )
+    client = TestClient(app)
+    first = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    second = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    client.post(f"/sessions/{first}/task", json={"analysis_yaml": ANALYSIS_YAML})
+    client.post(f"/sessions/{second}/task", json={"analysis_yaml": ANALYSIS_YAML})
+
+    store, service = app.state.store, app.state.service
+    # First dispatch takes the only slot; the second stays queued and pending.
+    assert run_once(store, service, config)
+    assert store.get_session(first)["status"] == "running"
+    assert not run_once(store, service, config)
+    assert store.get_session(second)["status"] == "pending"
+
+    # Once the first finishes, the freed slot lets the second start.
+    release.set()
+    assert wait_for_status(store, first, {"done"}) == "done"
+    assert run_once(store, service, config)
+    assert wait_for_status(store, second, {"done"}) == "done"
+
+
+def test_submit_task_invalid_body_422(client: TestClient) -> None:
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    response = client.post(f"/sessions/{session_id}/task", json={"bogus": 1})
+    assert response.status_code == 422
+
+
+def test_submit_task_invalid_analysis_yaml_422(client: TestClient) -> None:
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    response = client.post(
+        f"/sessions/{session_id}/task", json={"analysis_yaml": "schema_version: 1"}
+    )
+    assert response.status_code == 422
+
+
+def test_submit_task_text_only_runs_selector_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """T11.6: text-only submission is accepted and runs the selector (WP1).
+
+    create_session already stores task_text-only sessions; submit_task now
+    accepts them too (the old 422 "selector not implemented" is obsolete) —
+    the worker dispatches them through the selector path end-to-end.
+    """
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
+    # Minimal registry (no required parameters) so the selected pipeline runs.
+    registry = tmp_path / "pipelines" / "rnaseq-de-rice"
+    registry.mkdir(parents=True)
+    (registry / "pipeline.yaml").write_text(
+        """\
+schema_version: 1
+name: rnaseq-de-rice
+version: 1.0.0
+description: Test pipeline for the T11.6 selector path.
+analysis_type: rnaseq_de
+organism_scope: [Oryza_sativa]
+input_types: [fastq]
+reference_required: false
+nextflow:
+  pipeline: nf-core/rnaseq
+  revision: "3.14.0"
+thresholds:
+  overlap_de_genes: 0.8
+expected_outputs:
+  - name: de_genes_table
+    path: results/differential/*.tsv
+    format: tsv
+""",
+        encoding="utf-8",
+    )
+    config = LoomConfig(
+        db_path=str(tmp_path / "loom.db"), registry_path=str(tmp_path / "pipelines")
+    )
+    app = create_app(config)
+    selector_json = '{"pipeline": "rnaseq-de-rice", "rationale": "rna-seq DE"}'
+    responses = [AIMessage(content=selector_json) for _ in range(3)]
+    responses.append(AIMessage(content="<solution>done</solution>"))
+    app.state.service = SessionRunnerService(
+        app.state.store, config, llm=FakeLLM(responses), runner_fn=fake_runner_fn
+    )
+    client = TestClient(app)
+
+    session_id = client.post("/sessions", json={"task_text": "DE analysis of rice"}).json()[
+        "session_id"
+    ]
+    response = client.post(
+        f"/sessions/{session_id}/task", json={"task_text": "DE analysis of rice"}
+    )
+    assert response.status_code == 200
+    assert response.json() == {"status": "accepted"}
+
+    store = app.state.store
+    assert run_once(store, app.state.service, config)
+    assert wait_for_status(store, session_id, {"done"}) == "done"
+
+
+def test_submit_task_selector_yaml_without_task_text_422(client: TestClient) -> None:
+    """T11.6: analysis.yaml with pipeline: null still requires a task_text."""
+    selector_yaml = """
+schema_version: 1
+pipeline: null
+session: sess_api_selector
+inputs: {}
+follow_up: null
+"""
+    session_id = client.post("/sessions", json={"analysis_yaml": selector_yaml}).json()[
+        "session_id"
+    ]
+    response = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": selector_yaml})
+    assert response.status_code == 422
+    assert "task_text" in response.json()["detail"]
+
+
+def test_unknown_session_404(client: TestClient) -> None:
+    for method, path, payload in [
+        ("post", "/sessions/nope/task", {"task_text": "t"}),
+        ("get", "/sessions/nope/events", None),
+        ("get", "/sessions/nope/pending", None),
+        ("post", "/sessions/nope/approve", {"type": "plan"}),
+        ("post", "/sessions/nope/reject", {"type": "plan", "comment": "no"}),
+        ("get", "/sessions/nope/report", None),
+        ("get", "/sessions/nope/cost", None),
+    ]:
+        kwargs = {"json": payload} if payload is not None else {}
+        response = getattr(client, method)(path, **kwargs)
+        assert response.status_code == 404, f"{method} {path}"
+
+
+def test_pending_reads_store(client: TestClient) -> None:
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    # No HITL wiring yet (Этап 1) → pending is None.
+    response = client.get(f"/sessions/{session_id}/pending")
+    assert response.status_code == 200
+    assert response.json() == {"pending": None}
+
+    # Real data once something is set in hitl_pending (§11); the content is
+    # enriched (parsed from JSON) by the endpoint (WP2).
+    client.app.state.store.set_pending(session_id, "plan", '{"steps": []}')
+    response = client.get(f"/sessions/{session_id}/pending")
+    assert response.status_code == 200
+    body = response.json()["pending"]
+    assert body["type"] == "plan"
+    assert body["content"] == {"steps": []}
+
+
+def test_approve_reject_without_pending_409(client: TestClient) -> None:
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    approve = client.post(f"/sessions/{session_id}/approve", json={"type": "plan"})
+    reject = client.post(f"/sessions/{session_id}/reject", json={"type": "plan", "comment": "no"})
+    assert approve.status_code == 409
+    assert reject.status_code == 409
+
+
+def test_cost_zeros_and_report_is_honest_404(client: TestClient) -> None:
+    # WP5: report is a real endpoint now — honest 404 while no report has
+    # been generated. WP6: cost is a real aggregate — an empty session
+    # (no cost rows) returns zeros, not an error.
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    report = client.get(f"/sessions/{session_id}/report")
+    assert report.status_code == 404
+    assert "not generated yet" in report.json()["detail"]
+    cost = client.get(f"/sessions/{session_id}/cost")
+    assert cost.status_code == 200
+    assert cost.json() == {
+        "session_id": session_id,
+        "by_provider": [],
+        "total_cost_usd": 0.0,
+        "total_compute_seconds": 0.0,
+    }
+
+
+def test_events_stream_heartbeat(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    # WP3 (§8): the SSE stream is a real replay+live stream; keep-alive is a
+    # comment chunk every ~15 s (interval patched down to keep the test fast).
+    # The fake runner blocks until the keep-alive is seen, so the stream ends
+    # naturally on `done` (TestClient cannot cancel an infinite stream).
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
+    monkeypatch.setattr(events_module, "HEARTBEAT_INTERVAL_S", 0.2)
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    app = create_app(config)
+    release = threading.Event()
+
+    def blocking_runner(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
+        release.wait(timeout=5.0)
+        return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
+
+    app.state.service = SessionRunnerService(
+        app.state.store,
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
+        runner_fn=blocking_runner,
+    )
+    client = TestClient(app)
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    # T5.1: the task is dispatched by the queue worker now, not inline.
+    worker_thread, stop_event = start_worker_thread(
+        app.state.store, app.state.service, config, interval_s=0.05
+    )
+    try:
+        client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})
+
+        chunks: list[str] = []
+        with client.stream("GET", f"/sessions/{session_id}/events") as response:
+            assert response.status_code == 200
+            assert "text/event-stream" in response.headers["content-type"]
+            for chunk in response.iter_text():
+                chunks.append(chunk)
+                if ": keep-alive" in chunk:
+                    release.set()  # unblock the run → the stream ends on `done`
+        text = "".join(chunks)
+        assert ": keep-alive" in text
+        assert "event: done" in text
+        assert wait_for_status(app.state.store, session_id, {"done"}) == "done"
+    finally:
+        stop_event.set()
+        worker_thread.join(timeout=5.0)
+
+
+def test_events_stream_ends_on_cancel(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    # T9.3: `cancelled` is a terminal status — the SSE generator must end instead
+    # of keep-aliving forever. A pending session is cancelled (the batch-cancel
+    # path), then the stream is opened: it must terminate immediately.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
+    monkeypatch.setattr(events_module, "HEARTBEAT_INTERVAL_S", 0.2)
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    app = create_app(config)
+    app.state.service = SessionRunnerService(
+        app.state.store,
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
+        runner_fn=fake_runner_fn,
+    )
+    client = TestClient(app)
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    assert app.state.service.cancel_session(session_id) == "cancelled"
+
+    ended = threading.Event()
+
+    def consume_stream() -> None:
+        with client.stream("GET", f"/sessions/{session_id}/events") as response:
+            assert response.status_code == 200
+            for _ in response.iter_text():
+                pass
+        ended.set()
+
+    thread = threading.Thread(target=consume_stream, daemon=True)
+    thread.start()
+    assert ended.wait(timeout=5.0), "SSE stream did not end on `cancelled` status"
+    assert app.state.store.get_session(session_id)["status"] == "cancelled"
+
+
+def test_batch_endpoints_real(client: TestClient) -> None:
+    # WP7 (§9.1): the batch endpoints are real now — create → aggregate →
+    # items → cancel; unknown batch → 404; empty/invalid payload → 422.
+    response = client.post("/batch", json={"analysis_yamls": [ANALYSIS_YAML]})
+    assert response.status_code == 201
+    body = response.json()
+    batch_id = body["batch_id"]
+    assert len(body["session_ids"]) == 1
+    session_id = body["session_ids"][0]
+
+    status = client.get(f"/batch/{batch_id}")
+    assert status.status_code == 200
+    assert status.json() == {"batch_id": batch_id, "total": 1, "counts": {"pending": 1}}
+
+    items = client.get(f"/batch/{batch_id}/items")
+    assert items.status_code == 200
+    assert items.json() == {
+        "batch_id": batch_id,
+        "items": [{"session_id": session_id, "status": "pending"}],
+    }
+
+    cancel = client.post(f"/batch/{batch_id}/cancel")
+    assert cancel.status_code == 200
+    assert cancel.json() == {"batch_id": batch_id, "cancelled": 1}
+    assert client.get(f"/batch/{batch_id}").json()["counts"] == {"cancelled": 1}
+
+    assert client.get("/batch/nope").status_code == 404
+    assert client.get("/batch/nope/items").status_code == 404
+    assert client.post("/batch/nope/cancel").status_code == 404
+    assert client.post("/batch", json={"analysis_yamls": []}).status_code == 422
+
+
+# -- optional bearer-token auth (audit fix #1) -------------------------------
+
+
+@pytest.fixture()
+def token_client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
+    """App client with ``api_token`` set (same mocks as ``client``)."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"), api_token="secret-token")
+    app = create_app(config)
+    app.state.service = SessionRunnerService(
+        app.state.store,
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
+        runner_fn=fake_runner_fn,
+    )
+    return TestClient(app)
+
+
+def test_api_without_token_works_as_before(client: TestClient) -> None:
+    """No token configured → open dev mode, no auth headers needed."""
+    assert client.get("/health").status_code == 200
+    response = client.post("/sessions", json={"task_text": "DE analysis of rice RNA-seq"})
+    assert response.status_code == 201
+    assert client.get("/pipelines").status_code == 200
+
+
+def test_api_with_token_rejects_missing_or_wrong(token_client: TestClient) -> None:
+    """Token set → protected routes 401 without/with a wrong bearer token."""
+    assert token_client.get("/pipelines").status_code == 401
+    wrong = {"Authorization": "Bearer nope"}
+    assert token_client.get("/pipelines", headers=wrong).status_code == 401
+    response = token_client.post("/sessions", json={"task_text": "x"})
+    assert response.status_code == 401
+
+
+def test_api_with_token_accepts_correct_bearer(token_client: TestClient) -> None:
+    """Token set → correct bearer token grants access (200/201)."""
+    headers = {"Authorization": "Bearer secret-token"}
+    assert token_client.get("/pipelines", headers=headers).status_code == 200
+    response = token_client.post("/sessions", json={"task_text": "DE analysis"}, headers=headers)
+    assert response.status_code == 201
+
+
+def test_health_and_ready_open_without_token(token_client: TestClient) -> None:
+    """/health and /ready stay unauthenticated even when a token is set."""
+    assert token_client.get("/health").status_code == 200
+    assert token_client.get("/ready").status_code == 200
+
+
+def test_api_token_env_override(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """``LOOM_API_TOKEN`` env var is picked up by LoomConfig."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("LOOM_API_TOKEN", "env-token")
+    monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    assert config.api_token == "env-token"
+    client = TestClient(create_app(config))
+    assert client.get("/pipelines").status_code == 401
+    headers = {"Authorization": "Bearer env-token"}
+    assert client.get("/pipelines", headers=headers).status_code == 200
+
+
+class _LifecycleSpyService:
+    """Duck-typed service recording lifespan startup/shutdown calls."""
+
+    def __init__(self) -> None:
+        self.resume_calls = 0
+        self.shutdown_calls = 0
+
+    def resume_running_sessions(self) -> None:
+        self.resume_calls += 1
+
+    def shutdown(self) -> None:
+        self.shutdown_calls += 1
+
+
+def test_lifespan_resumes_on_startup_and_shuts_down_on_exit(tmp_path) -> None:
+    """Lifespan (audit fix №15): startup resumes interrupted sessions; on
+    context exit the shutdown phase calls ``service.shutdown()``."""
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    spy = _LifecycleSpyService()
+    app = create_app(config, service=spy)
+    with TestClient(app) as client:
+        # Startup phase ran before the first request: resume side effect done,
+        # shutdown not yet.
+        assert spy.resume_calls == 1
+        assert spy.shutdown_calls == 0
+        assert client.get("/health").status_code == 200
+    # Shutdown phase ran exactly once when the app context exited.
+    assert spy.resume_calls == 1
+    assert spy.shutdown_calls == 1
+
+def test_lifespan_closes_store_on_shutdown(tmp_path) -> None:
+    """T10.9: the shutdown phase also closes the SessionStore connection."""
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    spy = _LifecycleSpyService()
+    app = create_app(config, service=spy)
+    with TestClient(app) as client:
+        store = app.state.store
+        assert client.get("/health").status_code == 200
+    # After the lifespan exit the store connection is closed: any query fails.
+    with pytest.raises(sqlite3.ProgrammingError):
+        store.get_session("no-such-session")
+
+
+# -- T15: observability (/metrics, request-id middleware, JSON logging) ------
+
+
+def test_metrics_endpoint_exposes_counters(client: TestClient) -> None:
+    """/metrics returns the Prometheus text exposition with the T15 families."""
+    client.post("/sessions", json={"task_text": "t"})
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    body = response.text
+    assert "# TYPE loom_sessions_total counter" in body
+    assert 'loom_sessions_total{status="pending"} 1' in body
+    assert "# TYPE loom_run_duration_seconds summary" in body
+    assert "loom_run_duration_seconds_count 0" in body
+    assert "# TYPE loom_session_errors_total counter" in body
+    assert "loom_session_errors_total 0" in body
+
+
+def test_metrics_after_completed_run(client: TestClient) -> None:
+    """A completed run moves the session counter to `done` and records a
+    run duration (costs.compute_seconds, WP6)."""
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})
+    store = client.app.state.store
+    assert run_once(store, client.app.state.service, client.app.state.config)
+    assert wait_for_status(store, session_id, {"done"}) == "done"
+
+    body = client.get("/metrics").text
+    assert 'loom_sessions_total{status="done"} 1' in body
+    assert "loom_run_duration_seconds_count 1" in body
+
+
+def test_request_id_header_echoed_and_generated(client: TestClient) -> None:
+    """The middleware echoes an incoming X-Request-ID and generates a fresh
+    uuid4 hex when the header is absent."""
+    echoed = client.get("/health", headers={"X-Request-ID": "test-rid-123"})
+    assert echoed.headers["x-request-id"] == "test-rid-123"
+    generated = client.get("/health")
+    request_id = generated.headers["x-request-id"]
+    assert len(request_id) == 32
+    assert all(c in "0123456789abcdef" for c in request_id)
+
+
+def test_json_log_formatter_includes_request_id() -> None:
+    """JsonFormatter emits one JSON object per line with the T15 fields and
+    the request id from the contextvar."""
+    from loom.server.api import JsonFormatter, request_id_var
+
+    record = logging.LogRecord(
+        "loom.test", logging.INFO, __file__, 1, "hello %s", ("world",), None
+    )
+    formatter = JsonFormatter()
+    token = request_id_var.set("rid-42")
+    try:
+        payload = json.loads(formatter.format(record))
+    finally:
+        request_id_var.reset(token)
+    assert payload["message"] == "hello world"
+    assert payload["request_id"] == "rid-42"
+    assert payload["level"] == "INFO"
+    assert payload["logger"] == "loom.test"
+    assert "timestamp" in payload

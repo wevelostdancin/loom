@@ -1,0 +1,485 @@
+"""Loom CLI (typer): run / validate / pipelines / serve (tech-spec §1, T0.10).
+
+``loom run`` executes an analysis.yaml through ``SessionRunnerService`` —
+the same single execution path the HTTP server uses (plan §4.1): the session
+is created in the durable store, dispatched by the queue worker, graph steps
+stream to stdout as ``[step]`` lines, HITL interrupts (§4) are resolved
+interactively via confirm/comment prompts, and the provenance report is
+printed from the artifact store at the end. Synchronous, no server involved.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from pathlib import Path
+
+import typer
+import yaml
+
+from loom import __version__
+from loom.core.config import LoomConfig
+from loom.registry.index import RegistryIndex
+from loom.registry.loader import (
+    AnalysisSpec,
+    load_analysis,
+    load_pipeline,
+    validate_analysis_against_pipeline,
+)
+
+app = typer.Typer(
+    name="loom",
+    help="Reproducible agro/biotech analysis platform with audit.",
+    no_args_is_help=True,
+)
+
+
+def _build_llm(config: LoomConfig):
+    """Create the chat model for ``loom run`` (tests monkeypatch this)."""
+    from loom.llm.factory import get_llm
+
+    return get_llm(config=config)
+
+
+def _build_runner_fn(config: LoomConfig):
+    """Return the pipeline launch function for ``loom run`` (tests monkeypatch)."""
+    from loom.app.runner import default_runner_fn
+
+    return default_runner_fn
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"loom {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show the loom version and exit.",
+    ),
+) -> None:
+    """Loom command-line interface."""
+
+
+@app.command()
+def run(
+    analysis: Path = typer.Argument(
+        ..., exists=True, dir_okay=False, readable=True, help="Path to analysis.yaml."
+    ),
+    db: Path | None = typer.Option(
+        None, help="Override the sqlite database path (checkpoints + sessions)."
+    ),
+    task: str | None = typer.Option(
+        None,
+        "--task",
+        help=(
+            "Natural-language task for the selector (WP1) — required when "
+            "analysis.yaml has `pipeline: null`."
+        ),
+    ),
+) -> None:
+    """Run an analysis.yaml through SessionRunnerService (the server's single path).
+
+    The session is created in the durable store, dispatched by the queue
+    worker and executed by the same ``SessionRunnerService`` the HTTP API
+    uses — no bespoke graph loop. Graph steps stream to stdout as ``[step]``
+    lines, HITL interrupts (§4) are resolved interactively (approve / reject
+    with a comment) and the provenance report is printed from the artifact
+    store at the end. Exit 0 on success, 1 on validation or pipeline failure.
+    """
+    try:
+        spec = load_analysis(analysis)
+    except (yaml.YAMLError, ValueError) as exc:
+        typer.echo(f"invalid analysis.yaml: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    config = LoomConfig()
+    if db is not None:
+        config.db_path = str(db)
+
+    if spec.pipeline is not None:
+        # Fail fast with readable errors before the dispatch (inside the
+        # service a bad pipeline/reference would only mark the session
+        # failed in the worker log).
+        index = RegistryIndex(config.registry_path)
+        try:
+            pipeline = index.get(spec.pipeline)
+        except KeyError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from exc
+        errors = validate_analysis_against_pipeline(spec, pipeline)
+        if errors:
+            typer.echo(f"analysis does not match pipeline '{pipeline.name}':", err=True)
+            for error in errors:
+                typer.echo(f"  - {error}", err=True)
+            raise typer.Exit(code=1)
+        typer.echo(
+            f"pipeline: {pipeline.name} {pipeline.version} "
+            f"(nf-core pin: {pipeline.nextflow.pipeline}@{pipeline.nextflow.revision})"
+        )
+    elif not task:
+        # Selector path (WP1): no bespoke branch — the same graph select node
+        # runs, but it needs a natural-language task to classify.
+        typer.echo(
+            "no explicit pipeline in analysis.yaml: the selector (WP1) "
+            "requires --task (a natural-language task description)",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    typer.echo("inputs:")
+    for name, value in spec.inputs.items():
+        typer.echo(f"  {name}: {value}")
+    typer.echo("parameters:")
+    for name, value in spec.parameters.items():
+        typer.echo(f"  {name}: {value}")
+    if spec.reference is not None:
+        typer.echo(
+            f"reference: {spec.reference.organism}/{spec.reference.assembly} "
+            f"({spec.reference.source} {spec.reference.source_release})"
+        )
+
+    _execute_analysis(
+        spec,
+        config,
+        analysis_yaml=analysis.read_text(encoding="utf-8"),
+        task_text=task,
+    )
+
+
+def _execute_analysis(
+    spec: AnalysisSpec,
+    config: LoomConfig,
+    *,
+    analysis_yaml: str,
+    task_text: str | None,
+) -> None:
+    """Run the session through ``SessionRunnerService`` — the server's single path.
+
+    No bespoke graph loop (plan §4.1): the session is created in the durable
+    ``SessionStore``, dispatched by the queue worker (``run_once``, same as
+    ``POST /sessions/{id}/task``) and driven by the same service the HTTP
+    API uses. HITL pauses are resolved interactively through the service;
+    the report is read from the artifact store at the end.
+    """
+    from loom.queue.worker import INTERACTIVE_PRIORITY, run_once
+    from loom.server.runner_service import SessionRunnerService
+    from loom.server.store import SessionStore
+
+    # spec.session is a human-readable label; the session_id (checkpointer
+    # thread_id) must be unique per run so re-running the same analysis never
+    # resumes an old checkpointed thread (T7.3).
+    session_id = f"{spec.session}-{uuid.uuid4().hex[:8]}"
+    store = SessionStore(config.db_path)
+    service = None
+    session_status: str | None = None
+    report: str | None = None
+    try:
+        service = SessionRunnerService(
+            store,
+            config,
+            llm=_build_llm(config),
+            runner_fn=_build_runner_fn(config),
+        )
+        store.create_session(
+            session_id, source="cli", task_text=task_text, analysis_yaml=analysis_yaml
+        )
+        store.enqueue(session_id, INTERACTIVE_PRIORITY)
+        run_once(store, service, config)  # worker dispatch — same as the server
+        if store.get_session(session_id)["status"] == "pending":
+            raise RuntimeError("queue dispatch did not start the session")
+        cursor = 0
+        while True:
+            service.wait(session_id)
+            cursor = _print_new_steps(store, session_id, cursor)
+            session_status = store.get_session(session_id)["status"]
+            if session_status != "waiting_hitl":
+                break
+            _resolve_hitl_interactively(store, service, session_id)
+        report = _read_report(store, config, session_id)
+    except Exception as exc:
+        typer.echo(f"run failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        if service is not None:
+            service.shutdown(wait=False)
+        store.close()
+
+    if session_status == "failed":
+        typer.echo(f"run failed: session {session_id} failed", err=True)
+        raise typer.Exit(code=1)
+    if report:
+        typer.echo(report)
+
+
+def _print_new_steps(store, session_id: str, cursor: int) -> int:
+    """Echo new stage/agent_step events as ``[step]`` lines (§8 event log).
+
+    Returns the advanced event cursor (``get_events`` ``after_seq`` semantics).
+    """
+    for row in store.get_events(session_id, after_seq=cursor):
+        cursor = row["seq"]
+        if row["kind"] not in {"stage", "agent_step"}:
+            continue
+        payload = json.loads(row["payload"])
+        typer.echo(f"[step] {payload.get('node')}")
+    return cursor
+
+
+def _resolve_hitl_interactively(store, service, session_id: str) -> None:
+    """Resolve one HITL pause via terminal prompts, through the service (§4).
+
+    Approve resumes the graph via :meth:`SessionRunnerService.approve`;
+    reject writes the comment via :meth:`SessionRunnerService.reject` (the
+    approve node turns it into a HumanMessage and the flow returns to the
+    previous stage). A selector ``pipeline_choice`` fallback (WP1) prompts
+    for the human's choice — the service requires it in ``content``.
+    """
+    pending = store.get_pending(session_id) or {}
+    hitl_type = pending.get("type") or "unknown"
+    typer.echo(f"[hitl] awaiting approval: {hitl_type}")
+    if pending.get("content"):
+        typer.echo(str(pending["content"]))
+    content = None
+    if hitl_type == "pipeline_choice":
+        content = {"pipeline": typer.prompt("Pipeline choice (registry name)")}
+    if typer.confirm("Approve?"):
+        service.approve(session_id, hitl_type, content)
+    else:
+        comment = typer.prompt("Rejection comment")
+        service.reject(session_id, hitl_type, comment)
+
+
+def _read_report(store, config: LoomConfig, session_id: str) -> str | None:
+    """Read the Markdown provenance report from the artifact store (WP5, §14.2).
+
+    ``None`` when the session has no report (no ``ground_truth`` in
+    analysis.yaml — no verdict was computed) or the artifact is missing.
+    """
+    from loom.provenance.artifacts import LocalStore
+
+    key = next(
+        (
+            row["minio_key"]
+            for row in store.get_artifacts(session_id)
+            if row["kind"] == "report"
+        ),
+        None,
+    )
+    if key is None:
+        return None
+    artifacts = LocalStore(config.artifact_root)
+    if not artifacts.exists(key):
+        return None
+    return artifacts.read_bytes(key).decode("utf-8")
+
+
+@app.command()
+def validate(
+    path: Path = typer.Argument(
+        ...,
+        exists=True,
+        dir_okay=False,
+        readable=True,
+        help="Path to analysis.yaml or pipeline.yaml.",
+    ),
+) -> None:
+    """Validate an analysis.yaml or pipeline.yaml against the schema.
+
+    Exit 0 on success, 1 with a readable error otherwise.
+    """
+    pipeline_error: str | None = None
+    analysis_error: str | None = None
+    try:
+        load_pipeline(path)
+    except (yaml.YAMLError, ValueError) as exc:
+        pipeline_error = str(exc)
+    try:
+        load_analysis(path)
+    except (yaml.YAMLError, ValueError) as exc:
+        analysis_error = str(exc)
+
+    if pipeline_error and analysis_error:
+        typer.echo(f"invalid YAML spec: {path}", err=True)
+        typer.echo(f"  as pipeline.yaml: {pipeline_error}", err=True)
+        typer.echo(f"  as analysis.yaml: {analysis_error}", err=True)
+        raise typer.Exit(code=1)
+    kind = "pipeline" if pipeline_error is None else "analysis"
+    typer.echo(f"ok: {path} is a valid {kind} spec (schema_version 1)")
+
+
+@app.command("pipelines")
+def pipelines() -> None:
+    """List the pipeline registry (name, version, analysis_type, description)."""
+    index = RegistryIndex(LoomConfig().registry_path)
+    for entry in index.entries():
+        typer.echo(
+            f"{entry.name:<24} {entry.version:<10} {entry.analysis_type.value:<16} "
+            f"{entry.description}"
+        )
+    for path, message in index.errors():
+        typer.echo(f"invalid pipeline skipped: {path}: {message}", err=True)
+
+
+@app.command("references")
+def references(
+    registry: Path | None = typer.Option(
+        None,
+        "--registry",
+        help="Path to the reference registry YAML (default: config references_path).",
+    ),
+) -> None:
+    """List reference-registry entries; flag unpinned sha256 (§6.5, plan Phase 5).
+
+    Every entry is printed with its pin status: ``pinned`` (a real 64-hex
+    sha256) or ``UNPINNED`` (the literal ``PLACEHOLDER``). Exit 0 when all
+    entries are pinned, 1 when at least one is unpinned or the registry
+    cannot be loaded — CI gates on this.
+    """
+    from loom.registry.references import (
+        PLACEHOLDER_SHA256,
+        ReferenceEntry,
+        load_references,
+    )
+
+    path = registry
+    if path is None:
+        config_path = Path(LoomConfig().references_path)
+        path = config_path / "registry.yaml" if config_path.is_dir() else config_path
+    try:
+        entries = load_references(path)
+    except (OSError, yaml.YAMLError, ValueError) as exc:
+        typer.echo(f"cannot load reference registry {path}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    unpinned: list[ReferenceEntry] = []
+    for entry in entries:
+        identity = (
+            f"{entry.organism}/{entry.assembly} "
+            f"({entry.source} {entry.source_release})"
+        )
+        if entry.sha256 == PLACEHOLDER_SHA256:
+            unpinned.append(entry)
+            typer.echo(f"UNPINNED  {identity}")
+        else:
+            typer.echo(f"pinned    {identity}")
+
+    if unpinned:
+        typer.echo(
+            f"{len(unpinned)} of {len(entries)} reference(s) UNPINNED — "
+            "fill the real sha256 in references/registry.yaml "
+            "(domain-expert data task)",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    typer.echo(f"all {len(entries)} reference(s) pinned")
+
+
+@app.command()
+def serve(
+    host: str = typer.Option("127.0.0.1", help="Bind host."),
+    port: int = typer.Option(8000, help="Bind port."),
+    registry_path: Path | None = typer.Option(
+        None, help="Override the pipeline registry directory."
+    ),
+    no_worker: bool = typer.Option(
+        False, "--no-worker", help="Disable the background queue worker (WP7, §9.2)."
+    ),
+) -> None:
+    """Serve the Loom HTTP API (uvicorn) with the queue worker (WP7, §9.2).
+
+    The worker drains the durable queue (interactive priority 0 < batch 10,
+    max_concurrent_runs from the config) in a daemon thread; ``--no-worker``
+    disables it (sessions stay queued and pending until the next start).
+    """
+    try:
+        import uvicorn
+    except ImportError as exc:
+        typer.echo("uvicorn is not installed — run: pip install uvicorn", err=True)
+        raise typer.Exit(code=1) from exc
+
+    from loom.queue.worker import start_worker_thread
+    from loom.server.api import configure_json_logging, create_app
+
+    configure_json_logging()  # T15: one-JSON-per-line logs with request ids
+    config = LoomConfig()
+    if registry_path is not None:
+        config.registry_path = str(registry_path)
+    application = create_app(config)
+
+    worker_thread = None
+    stop_event = None
+    if not no_worker:
+        worker_thread, stop_event = start_worker_thread(
+            application.state.store, application.state.service, config
+        )
+    try:
+        uvicorn.run(application, host=host, port=port)
+    finally:
+        if stop_event is not None and worker_thread is not None:
+            stop_event.set()
+            worker_thread.join(timeout=5.0)
+        application.state.service.shutdown()
+
+
+@app.command()
+def worker(
+    interval_s: float = typer.Option(1.0, help="Idle poll interval in seconds."),
+) -> None:
+    """Run the queue worker loop (WP7, §9.2) without the HTTP API.
+
+    Used by docker-compose to scale workers independently of the API
+    process; both share the durable sqlite queue (§11).
+    """
+    from loom.queue.worker import worker_loop
+    from loom.server.api import configure_json_logging
+    from loom.server.runner_service import SessionRunnerService
+    from loom.server.store import SessionStore
+
+    configure_json_logging()  # T15: one-JSON-per-line logs
+    config = LoomConfig()
+    store = SessionStore(config.db_path)
+    service = SessionRunnerService(store, config)
+    try:
+        worker_loop(store, service, config, interval_s=interval_s)
+    finally:
+        service.shutdown()
+        store.close()
+
+
+@app.command()
+def ui(
+    api_url: str | None = typer.Option(
+        None,
+        "--api-url",
+        envvar="LOOM_API_URL",
+        help="Base URL of the Loom HTTP API (default: http://127.0.0.1:8000).",
+    ),
+    host: str = typer.Option("127.0.0.1", help="Bind host for the Gradio server."),
+    port: int = typer.Option(7860, help="Bind port for the Gradio server."),
+    share: bool = typer.Option(False, "--share", help="Create a temporary public gradio.link."),
+) -> None:
+    """Launch the Gradio demo (WP8, plan §2 WP8).
+
+    The demo talks only to the HTTP API — start ``loom serve`` first.
+    Requires the web extra: ``pip install 'loom\\[web]'``.
+    """
+    try:
+        import gradio  # noqa: F401  (lazy import: only `loom ui` needs it)
+    except ModuleNotFoundError as exc:
+        typer.echo("gradio is not installed — run: pip install 'loom[web]'", err=True)
+        raise typer.Exit(code=1) from exc
+
+    from web.gradio_demo import run_demo
+
+    run_demo(api_url=api_url, host=host, port=port, share=share)
+
+
+if __name__ == "__main__":  # python -m loom.cli.main
+    app()

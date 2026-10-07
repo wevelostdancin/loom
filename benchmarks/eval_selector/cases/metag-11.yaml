@@ -1,0 +1,2 @@
+task: "Process 16S amplicon fastq data from soil cores: DADA2, SILVA taxonomy, abundance tables."
+expected_pipeline: ampliseq-16s-soil

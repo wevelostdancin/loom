@@ -1,0 +1,45 @@
+# Loom API + queue worker (T15).
+#
+# Build status: the Docker build was NOT executed locally (no Docker daemon
+# available in the dev environment) — the files are provided as-is and the
+# first `docker compose build` is expected to validate them.
+#
+# uv.lock decision: uv.lock is .gitignore'd → not in the build context; the
+# image installs dependencies from pyproject.toml via pip (see the Dockerfile
+# header). Recommendation: un-ignore uv.lock and switch to
+# `uv sync --frozen --no-dev` for reproducible builds.
+#
+# Storage: both services share the `loom-data` volume, mounted at /data which
+# is the container working directory — the sqlite db (./loom.db), artifacts
+# (LOOM_ARTIFACT_ROOT=/data/runs) and Nextflow work dirs live there. Note the
+# single-connection-per-process sqlite limitation (README "Known limitations"):
+# WAL mode allows the two processes to share the file, but scale beyond a
+# couple of processes is not supported.
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    command: [ "loom", "serve", "--host", "0.0.0.0", "--port", "8000", "--no-worker" ]
+    environment:
+      - LOOM_API_TOKEN=${LOOM_API_TOKEN:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - LOOM_ARTIFACT_ROOT=/data/runs
+    volumes:
+      - loom-data:/data
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: [ "loom", "worker" ]
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - LOOM_ARTIFACT_ROOT=/data/runs
+    volumes:
+      - loom-data:/data
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  loom-data:

@@ -1,0 +1,2 @@
+task_id	process	tag	status	%cpu	peak_rss_mib	time
+1	FASTQC	sample_R1	COMPLETED	250.0%	512.5 MB	12s

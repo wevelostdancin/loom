@@ -1,0 +1,307 @@
+"""Code execution for the Loom agent (tech-spec §2.3 step 4, §3).
+
+Ported from Biomni's agent/a1.py execute node and tool/support_tools.py
+(run_python_repl and its private matplotlib helpers — stdlib + matplotlib only).
+
+Markers: ``#!R`` → Rscript, ``#!BASH``/``#!CLI`` → bash, otherwise Python REPL.
+
+Execution state (REPL namespace, captured plots) lives in per-session
+:class:`ExecutionContext` instances (audit №2) instead of module globals.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import threading
+from collections.abc import Callable
+from contextlib import redirect_stdout
+from dataclasses import dataclass, field
+from io import StringIO
+
+from loom.core.utils import (
+    clean_code_content,
+    detect_code_language_and_tool,
+    run_bash_script,
+    run_r_code,
+    run_with_timeout,
+)
+
+MAX_OUTPUT_CHARS = 10_000
+
+_TOO_LONG_PREFIX = (
+    "The output is too long to be added to context. Here are the first 10K characters...\n"
+)
+
+#: Global lock serializing Python REPL executions (audit №2).
+#:
+#: stdout capture via ``redirect_stdout`` is process-global, so concurrent
+#: Python executions must be serialized. MVP compromise: Python executions
+#: from all sessions run one at a time; full stdout isolation requires a
+#: process-based executor (v1.0). The lock is acquired with a timeout so a
+#: hung timed-out execution never blocks the caller forever.
+_EXEC_LOCK = threading.Lock()
+
+#: Max seconds to wait for :data:`_EXEC_LOCK` before failing fast.
+_EXEC_LOCK_TIMEOUT_S = 30.0
+
+#: Context of the currently running Python execution. Safe as a module
+#: global because Python executions are serialized by :data:`_EXEC_LOCK`
+#: (matplotlib capture helpers route plots through it).
+_current_context: ExecutionContext | None = None
+
+
+class ExecutionContext:
+    """Per-session execution state: REPL namespace + captured plots.
+
+    Contexts are fully isolated: variables and plots from one context are
+    invisible to another (audit №2). ``execute()`` without a ``context``
+    creates a one-shot context (backward compatibility for tests/CLI).
+    """
+
+    def __init__(self) -> None:
+        self.namespace: dict = {}
+        self.plots: list[str] = []
+        #: Set when an execution in this context timed out: its worker thread
+        #: may still be running and mutating the namespace, so the context is
+        #: "poisoned" and reset before the next execution.
+        self.poisoned: bool = False
+
+    def reset(self) -> None:
+        """Drop all state (recreates a poisoned context in place)."""
+        self.namespace = {}
+        self.plots = []
+        self.poisoned = False
+
+
+@dataclass
+class ExecutionResult:
+    """Result of a single code execution.
+
+    Attributes:
+        output: Captured stdout (truncated to 10K characters).
+        plots: Base64-encoded PNG plots (``data:image/png;base64,...``).
+        exit_code: 0 on success, 1 on error/timeout.
+        error: Error message if the execution failed, else None.
+
+    """
+
+    output: str
+    plots: list[str] = field(default_factory=list)
+    exit_code: int = 0
+    error: str | None = None
+
+
+def run_python_repl(command: str, context: ExecutionContext | None = None) -> str:
+    """Execute Python code in a persistent environment and return the output.
+
+    Variables defined in one execution remain available in subsequent
+    executions **within the same** :class:`ExecutionContext`. Without a
+    ``context`` a fresh one-shot context is used.
+
+    Concurrency note (audit №2): stdout capture (``redirect_stdout``) is
+    process-global, so Python executions are serialized by a module-level
+    lock. The lock is acquired with a timeout: if a previous execution timed
+    out and its thread hangs holding the lock, this call fails fast with a
+    "still running" error instead of blocking forever. Full stdout isolation
+    requires a process-based executor (v1.0).
+
+    Args:
+        command: Python source code to execute.
+        context: Execution context providing the namespace and plot buffer;
+            ``None`` → a new one-shot context.
+
+    Returns:
+        Captured stdout, or an ``Error: ...`` message on failure.
+
+    """
+    if context is None:
+        context = ExecutionContext()
+    command = command.strip("`").strip()
+
+    if not _EXEC_LOCK.acquire(timeout=_EXEC_LOCK_TIMEOUT_S):
+        return (
+            "Error: another Python execution is still running "
+            "(a previous execution timed out or is in progress)"
+        )
+    try:
+        mystdout = StringIO()
+        global _current_context
+        _current_context = context
+        try:
+            with redirect_stdout(mystdout):
+                # Apply matplotlib monkey patches before execution
+                _apply_matplotlib_patches()
+                exec(command, context.namespace)  # noqa: S102 - REPL by design
+            output = mystdout.getvalue()
+        except Exception as e:  # noqa: BLE001 - report errors to the agent loop
+            output = f"Error: {e!s}"
+        finally:
+            _current_context = None
+    finally:
+        _EXEC_LOCK.release()
+    return output
+
+
+def _capture_matplotlib_plots() -> None:
+    """Capture any matplotlib plots generated during execution as base64 PNG.
+
+    Plots land in the context of the running execution
+    (:data:`_current_context` — valid because Python executions are
+    serialized by :data:`_EXEC_LOCK`).
+    """
+    context = _current_context
+    if context is None:
+        return
+    try:
+        import matplotlib.pyplot as plt
+
+        if plt.get_fignums():
+            for fig_num in plt.get_fignums():
+                fig = plt.figure(fig_num)
+
+                buffer = io.BytesIO()
+                fig.savefig(buffer, format="png", dpi=150, bbox_inches="tight")
+                buffer.seek(0)
+
+                image_data = base64.b64encode(buffer.getvalue()).decode("utf-8")
+                plot_data = f"data:image/png;base64,{image_data}"
+
+                if plot_data not in context.plots:
+                    context.plots.append(plot_data)
+
+                plt.close(fig)
+    except ImportError:
+        # matplotlib not available
+        pass
+    except Exception as e:  # noqa: BLE001 - capture must never break execution
+        print(f"Warning: Could not capture matplotlib plots: {e}")
+
+
+def _apply_matplotlib_patches() -> None:
+    """Monkey-patch matplotlib show/savefig to automatically capture plots."""
+    try:
+        import matplotlib.pyplot as plt
+
+        if hasattr(plt, "_loom_patched"):
+            return
+
+        original_show = plt.show
+        original_savefig = plt.savefig
+
+        def show_with_capture(*args, **kwargs):
+            _capture_matplotlib_plots()
+            print("Plot generated and displayed")
+            return original_show(*args, **kwargs)
+
+        def savefig_with_capture(*args, **kwargs):
+            filename = args[0] if args else kwargs.get("fname", "unknown")
+            result = original_savefig(*args, **kwargs)
+            _capture_matplotlib_plots()
+            print(f"Plot saved to: {filename}")
+            return result
+
+        plt.show = show_with_capture
+        plt.savefig = savefig_with_capture
+        plt._loom_patched = True
+    except ImportError:
+        pass
+    except Exception as e:  # noqa: BLE001
+        print(f"Warning: Could not apply matplotlib patches: {e}")
+
+
+def _is_error(result: str) -> bool:
+    """Heuristic: runner helpers report failures as Error/ERROR strings."""
+    return result.startswith(("Error", "ERROR")) or "timed out" in result
+
+
+def execute(
+    code: str, timeout_s: int = 600, context: ExecutionContext | None = None
+) -> ExecutionResult:
+    """Execute a code block, dispatching by language marker.
+
+    Markers: ``#!R`` → Rscript, ``#!BASH``/``#!CLI`` → bash, otherwise Python
+    (persistent REPL with matplotlib plot capture).
+
+    Args:
+        code: Source code, optionally prefixed with a language marker.
+        timeout_s: Execution timeout in seconds. For bash/R this is a real
+            subprocess timeout (the process is killed); for Python it bounds
+            the wait, while the timed-out thread keeps running in the
+            background (see :func:`run_with_timeout`).
+        context: Python execution context (namespace + plots); ``None`` → a
+            new one-shot context. Bash/R executions are subprocess-based and
+            ignore the context.
+
+    Returns:
+        ExecutionResult with output truncated to 10K characters, captured
+        plots (Python only), exit code and error message.
+
+    """
+    language, _tool_name = detect_code_language_and_tool(code)
+
+    if language == "r":
+        r_code = clean_code_content(code.strip(), "r")
+        # subprocess timeout is real (kills the process) — no thread wrapper.
+        result = run_r_code(r_code, timeout_s=timeout_s)
+        plots: list[str] = []
+    elif language == "bash":
+        bash_code = clean_code_content(code.strip(), "bash")
+        result = run_bash_script(bash_code, timeout_s=timeout_s)
+        plots = []
+    else:
+        if context is None:
+            context = ExecutionContext()
+        elif context.poisoned:
+            # A previous execution in this context timed out; its thread may
+            # still be mutating the namespace — start clean (audit №2).
+            context.reset()
+        result = run_with_timeout(run_python_repl, [code, context], timeout=timeout_s)
+        if isinstance(result, str) and "timed out" in result:
+            context.poisoned = True
+        plots = list(context.plots)
+
+    output = result if isinstance(result, str) else str(result)
+
+    error: str | None = None
+    exit_code = 0
+    if _is_error(output):
+        error = output
+        exit_code = 1
+
+    if len(output) > MAX_OUTPUT_CHARS:
+        output = _TOO_LONG_PREFIX + output[:MAX_OUTPUT_CHARS]
+
+    return ExecutionResult(output=output, plots=plots, exit_code=exit_code, error=error)
+
+
+def make_execute_fn(
+    session_id: str,
+    contexts: dict[str, ExecutionContext] | None = None,
+) -> Callable[[str, int], ExecutionResult]:
+    """Build a per-session ``execute_fn`` with an isolated execution context.
+
+    The returned callable keeps the graph signature ``(code, timeout_s) ->
+    ExecutionResult`` while every session gets its own
+    :class:`ExecutionContext` (namespace + plots), stored in ``contexts``
+    under ``session_id`` when provided (audit №2: no cross-session leaks).
+
+    Args:
+        session_id: Session identifier (key in ``contexts``).
+        contexts: Optional shared ``session_id → ExecutionContext`` registry
+            owned by the caller (e.g. ``SessionRunnerService``), which can
+            drop entries on terminal session status.
+
+    Returns:
+        An ``(code, timeout_s) -> ExecutionResult`` callable.
+
+    """
+
+    def _execute(code: str, timeout_s: int = 600) -> ExecutionResult:
+        if contexts is None:
+            context = ExecutionContext()
+        else:
+            context = contexts.setdefault(session_id, ExecutionContext())
+        return execute(code, timeout_s=timeout_s, context=context)
+
+    return _execute

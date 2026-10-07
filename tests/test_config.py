@@ -1,0 +1,161 @@
+"""Tests for loom.core.config: LoomConfig defaults, LOOM_* env overrides, NextflowConfig."""
+
+from loom.core.config import LoomConfig, NextflowConfig
+
+
+class TestLoomConfigDefaults:
+    def test_defaults(self):
+        config = LoomConfig()
+
+        assert config.path == "./data"
+        assert config.timeout_seconds == 600
+        assert config.llm == "claude-sonnet-4-5"
+        assert config.temperature == 0.7
+        assert config.registry_path == "./pipelines"
+        assert config.references_path == "./references"
+        assert config.base_url is None
+        assert config.api_key is None
+        assert config.source is None
+
+    def test_removed_biomni_fields_absent(self):
+        config = LoomConfig()
+
+        assert not hasattr(config, "use_tool_retriever")
+        assert not hasattr(config, "protocols_io_access_token")
+        assert not hasattr(config, "commercial_mode")
+
+    def test_wp2_fields(self):
+        config = LoomConfig()
+
+        assert config.hitl_defaults == {
+            "approve_pipeline_choice": False,
+            "approve_plan": False,
+            "approve_params": False,
+            "approve_conclusion": False,
+        }
+        assert config.selector_confidence_threshold == 0.67
+        assert config.max_agent_retries == 1
+
+    def test_to_dict_contains_nextflow(self):
+        config = LoomConfig()
+        d = config.to_dict()
+
+        assert d["registry_path"] == "./pipelines"
+        assert d["nextflow"]["profile"] == "docker"
+        assert d["nextflow"]["max_concurrent_runs"] == 2
+
+    def test_to_dict_exposes_paths_and_masks_api_token(self):
+        """T11.1: db_path/artifact_root are exposed; the api_token secret is not."""
+        config = LoomConfig(
+            db_path="/tmp/loom.db", artifact_root="/tmp/artifacts", api_token="secret-token"
+        )
+        d = config.to_dict()
+
+        assert d["db_path"] == "/tmp/loom.db"
+        assert d["artifact_root"] == "/tmp/artifacts"
+        assert d["api_token_set"] is True
+        assert "api_token" not in d
+        assert "secret-token" not in str(d)
+
+    def test_to_dict_api_token_unset_flag(self):
+        """T11.1: without a token the flag is False (not absent)."""
+        d = LoomConfig().to_dict()
+
+        assert d["api_token_set"] is False
+        assert d["hitl_defaults"]["approve_plan"] is False
+        assert d["selector_confidence_threshold"] == 0.67
+        assert d["max_agent_retries"] == 1
+
+
+class TestLoomConfigEnvOverrides:
+    def test_path_override(self, monkeypatch):
+        monkeypatch.setenv("LOOM_PATH", "/custom/data")
+        config = LoomConfig()
+
+        assert config.path == "/custom/data"
+
+    def test_data_path_fallback(self, monkeypatch):
+        monkeypatch.setenv("LOOM_DATA_PATH", "/fallback/data")
+        config = LoomConfig()
+
+        assert config.path == "/fallback/data"
+
+    def test_timeout_override(self, monkeypatch):
+        monkeypatch.setenv("LOOM_TIMEOUT_SECONDS", "1200")
+        config = LoomConfig()
+
+        assert config.timeout_seconds == 1200
+
+    def test_llm_override(self, monkeypatch):
+        monkeypatch.setenv("LOOM_LLM", "gpt-4o")
+        config = LoomConfig()
+
+        assert config.llm == "gpt-4o"
+
+    def test_llm_model_fallback(self, monkeypatch):
+        monkeypatch.setenv("LOOM_LLM_MODEL", "gpt-4o-mini")
+        config = LoomConfig()
+
+        assert config.llm == "gpt-4o-mini"
+
+    def test_temperature_override(self, monkeypatch):
+        monkeypatch.setenv("LOOM_TEMPERATURE", "0.2")
+        config = LoomConfig()
+
+        assert config.temperature == 0.2
+
+    def test_registry_and_references_override(self, monkeypatch):
+        monkeypatch.setenv("LOOM_REGISTRY_PATH", "/my/pipelines")
+        monkeypatch.setenv("LOOM_REFERENCES_PATH", "/my/references")
+        config = LoomConfig()
+
+        assert config.registry_path == "/my/pipelines"
+        assert config.references_path == "/my/references"
+
+    def test_custom_llm_settings_override(self, monkeypatch):
+        monkeypatch.setenv("LOOM_CUSTOM_BASE_URL", "http://localhost:8000/v1")
+        monkeypatch.setenv("LOOM_CUSTOM_API_KEY", "sk-test")
+        monkeypatch.setenv("LOOM_SOURCE", "Custom")
+        config = LoomConfig()
+
+        assert config.base_url == "http://localhost:8000/v1"
+        assert config.api_key == "sk-test"
+        assert config.source == "Custom"
+
+    def test_no_env_set_uses_defaults(self, monkeypatch):
+        monkeypatch.delenv("LOOM_PATH", raising=False)
+        monkeypatch.delenv("LOOM_LLM", raising=False)
+        config = LoomConfig()
+
+        assert config.path == "./data"
+        assert config.llm == "claude-sonnet-4-5"
+
+
+class TestNextflowConfig:
+    def test_defaults(self):
+        nf = NextflowConfig()
+
+        assert nf.nextflow_path is None
+        assert nf.profile == "docker"
+        assert nf.work_dir == "./loom_work"
+        assert nf.max_concurrent_runs == 2
+
+    def test_embedded_in_loom_config(self):
+        config = LoomConfig()
+
+        assert isinstance(config.nextflow, NextflowConfig)
+        assert config.nextflow.profile == "docker"
+        assert config.nextflow.max_concurrent_runs == 2
+
+    def test_custom_values(self):
+        nf = NextflowConfig(
+            nextflow_path="/opt/nextflow",
+            profile="singularity",
+            work_dir="/tmp/wf",
+            max_concurrent_runs=4,
+        )
+
+        assert nf.nextflow_path == "/opt/nextflow"
+        assert nf.profile == "singularity"
+        assert nf.work_dir == "/tmp/wf"
+        assert nf.max_concurrent_runs == 4

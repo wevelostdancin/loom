@@ -1,0 +1,7 @@
+loom
+Copyright 2026 loom contributors
+
+This product includes software developed as part of Biomni
+(https://github.com/snap-stanford/biomni), licensed under Apache-2.0.
+The core agent modules (graph, execution, self-critic, LLM factory, MCP client)
+are derived from Biomni's A1 agent and refactored for loom.

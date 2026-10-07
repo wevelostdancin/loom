@@ -1,0 +1,18 @@
+"""Centralized enums for the pipeline registry (tech-spec §6.4).
+
+Pipelines reference only enum values — no free-text analysis types,
+so the selector can match deterministically (`rnaseq-de` vs `rnaseq_de`
+is impossible by construction).
+"""
+
+from enum import Enum
+
+
+class AnalysisType(str, Enum):
+    """Type of biological analysis a pipeline performs (§6.4)."""
+
+    RNASEQ_DE = "rnaseq_de"
+    METAGENOMICS_16S = "metagenomics_16s"
+    VARIANT_CALLING = "variant_calling"
+    GWAS = "gwas"
+    # расширяется по карте разнообразия; пайплайн ссылается только на enum
