@@ -29,7 +29,7 @@ import logging
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
 
 from loom.healing.interventions import InterventionType
@@ -51,7 +51,7 @@ __all__ = [
 ]
 
 
-class Verdict(str, Enum):
+class Verdict(StrEnum):
     """The five reproducibility verdicts (§12)."""
 
     REPRODUCED = "reproduced"
@@ -273,8 +273,11 @@ def _intervention_types(interventions: Sequence[Mapping[str, Any]]) -> set[Inter
     types: set[InterventionType] = set()
     for record in interventions:
         raw = record.get("type")
+        # ``dict.get`` yields ``Any | None``: normalize to ``str`` before the
+        # enum lookup (StrEnum validates ``str``, not arbitrary objects).
+        text = raw if isinstance(raw, str) else str(raw)
         try:
-            types.add(InterventionType(raw))
+            types.add(InterventionType(text))
         except ValueError:
             logger.warning("unknown intervention type %r — treated as structural", raw)
             types.add(InterventionType.STRUCTURAL)

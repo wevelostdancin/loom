@@ -5,10 +5,10 @@ so the selector can match deterministically (`rnaseq-de` vs `rnaseq_de`
 is impossible by construction).
 """
 
-from enum import Enum
+from enum import StrEnum
 
 
-class AnalysisType(str, Enum):
+class AnalysisType(StrEnum):
     """Type of biological analysis a pipeline performs (§6.4)."""
 
     RNASEQ_DE = "rnaseq_de"

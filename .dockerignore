@@ -1,0 +1,21 @@
+# Build context exclusions (P1-6): run artefacts, caches and local state never
+# belong in the image build context (they are large and non-reproducible).
+.git
+.github
+.venv
+.uv-cache
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.serena
+loom_work
+runs
+scratch
+plans
+*.db
+*.db-shm
+*.db-wal
+.env
+.DS_Store

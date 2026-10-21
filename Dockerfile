@@ -1,29 +1,89 @@
-# Loom API + worker image (T15).
+# Loom API + queue worker + Gradio UI image (T15).
 #
-# uv.lock decision: uv.lock is currently listed in .gitignore, so it is NOT
-# part of the build context and cannot be used for a frozen install. This
-# image therefore installs dependencies from pyproject.toml via pip. To make
-# builds fully reproducible, un-ignore uv.lock and switch the install step to
-# `uv sync --frozen --no-dev` (documented in README "Known limitations").
+# Reproducible builds (post-review hardening, P1-4): dependencies are installed
+# from the committed `uv.lock` with `uv sync --frozen`, so the image contains
+# exactly the versions that were tested. `uv.lock` is no longer gitignored; if it
+# is missing or stale the build fails instead of silently resolving new versions
+# (`uv lock --check` in CI enforces freshness).
 #
-# NOTE: Nextflow (required by /ready and real pipeline runs) is NOT installed
-# in this image — extend it with a JVM + nextflow, or mount them, for
-# production runs.
+# Runtime dependencies: a headless JVM + Nextflow 24.10.0 are installed below
+# (Nextflow is required by /ready and by real pipeline runs); the release is
+# pinned by version + sha256 (see the NXF_VER note).
 FROM python:3.12-slim
 
+# Pinned uv (the resolver/installer used below); same minor version as the local
+# toolchain that generated uv.lock.
+COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /uvx /bin/
+
+# NXF_VER mirrors the Nextflow release baked in below (kept in sync with
+# ARG NEXTFLOW_VERSION) and NXF_HOME is fixed (instead of ~/.nextflow) so the
+# framework lives at a predictable path shared by every runtime user.
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    NXF_VER=24.10.0 \
+    NXF_HOME=/opt/nxf-home \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    PATH="/app/.venv/bin:$PATH"
 
 WORKDIR /app
 
-COPY pyproject.toml ./
+# System layer (installed and cleaned in a single layer):
+#   default-jre-headless    — headless JVM required to run Nextflow 24.10.0
+#                             (resolves to openjdk-21 on this Debian base; the
+#                             openjdk-17 packages are not published for trixie)
+#   curl                    — HTTP probes for the compose healthchecks
+#   procps                  — pgrep, used by the worker liveness healthcheck
+#   unzip                   — the Nextflow launcher unpacks its distribution with it
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+    default-jre-headless \
+    curl \
+    procps \
+    unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Nextflow pinned to 24.10.0, installed from the versioned GitHub release asset
+# (the self-executing distribution, which embeds the framework) and verified by
+# sha256, so the pin is both explicit and reproducible.
+#
+# NOTE: the official `get.nextflow.io` bootstrap is deliberately NOT used here.
+# Its capture CDN (www.nextflow.io) truncates this 34 MB download on this
+# network — reproduced from the host AND from inside build containers (the
+# transfer dies after ~16 KB), so the launcher can never fetch the framework
+# jar. The version check below fails the build if the pin is not honoured.
+ARG NEXTFLOW_VERSION=24.10.0
+ARG NEXTFLOW_SHA256=336019d1b526923b70b4f0cd1f80a9e37285826bb081032effa329ff177208cb
+RUN curl -fsSL -o /usr/local/bin/nextflow \
+    "https://github.com/nextflow-io/nextflow/releases/download/v${NEXTFLOW_VERSION}/nextflow-${NEXTFLOW_VERSION}-dist" \
+    && echo "${NEXTFLOW_SHA256}  /usr/local/bin/nextflow" | sha256sum -c - \
+    && chmod +x /usr/local/bin/nextflow \
+    && nextflow -version 2>&1 | grep -q "version ${NEXTFLOW_VERSION}" \
+    && nextflow -version
+
+# Dependency layer first (cached): the lock is the single source of versions.
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-install-project \
+        --extra web --extra dev --extra llm-openai --extra provenance
+
 COPY loom ./loom
 COPY web ./web
 COPY pipelines ./pipelines
 COPY references ./references
+# tests/ plus the on-disk fixtures the suite resolves relative to the repo root
+# (benchmarks/ for test_registry_loader + test_eval_selector, ci/ for
+# test_ci_guards) — without them `pytest tests/` cannot run inside the image.
+COPY tests ./tests
+COPY benchmarks ./benchmarks
+COPY ci ./ci
 
-RUN pip install --no-cache-dir .
+# Second sync installs the project itself (editable-free) into /app/.venv.
+# Extras: web (gradio UI, `loom ui`), dev (pytest/ruff/mypy — the suite is meant
+# to be runnable inside the image), llm-openai (OpenAI-compatible client) and
+# provenance (rocrate — the RO-Crate ETL and the import smoke check need it).
+RUN uv sync --frozen --extra web --extra dev --extra llm-openai --extra provenance
 
-EXPOSE 8000
+EXPOSE 8000 7860
 
 CMD ["loom", "serve", "--host", "0.0.0.0", "--port", "8000"]

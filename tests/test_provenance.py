@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -234,7 +235,7 @@ class TestRocrateEtl:
 
         root = graph["./"]
         assert root["@type"] == "Dataset"
-        assert root["hasPart"] == ["data/de_genes.tsv"]
+        assert root["hasPart"] == [{"@id": "data/de_genes.tsv"}]
         assert len(root["mentions"]) == 2
         assert root["instrument"] == ["#software-fastqc"]
         assert root["object"] == ["#param-contrast"]
@@ -515,3 +516,100 @@ class TestVerdictStoreAndApi:
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/markdown")
         assert response.text.startswith("# Loom session report")
+
+
+# --- agent-only RO-Crate (WS2) ---------------------------------------------------------
+
+
+class TestAgentOnlyRocrate:
+    """Agent-only sessions (no ground_truth) still get a minimal RO-Crate (§14)."""
+
+    def _snapshot(self) -> Any:
+        """Final graph state of an agent-only session (code + output in history)."""
+        from types import SimpleNamespace
+
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        messages = [
+            HumanMessage(content="How many rows are in the CSV?"),
+            AIMessage(
+                content=(
+                    "thinking about it.</think>"
+                    "<execute>import pandas as pd\nprint('rows=3')</execute>"
+                )
+            ),
+            AIMessage(content="<observation>rows=3</observation>"),
+            AIMessage(content="<solution>There are 3 rows.</solution>"),
+        ]
+        return SimpleNamespace(
+            values={
+                "messages": messages,
+                "report": "# Session report\n\nThere are 3 rows.\n",
+            }
+        )
+
+    def test_agent_only_session_writes_minimal_crate(self, tmp_path: Path) -> None:
+        from loom.provenance.finalize import finalize_provenance
+        from loom.registry.index import RegistryIndex
+        from loom.registry.loader import AnalysisSpec
+        from loom.server.events import EventBus
+        from loom.server.store import SessionStore
+
+        config = LoomConfig(db_path=str(tmp_path / "loom.db"), artifact_root=str(tmp_path))
+        store = SessionStore(str(tmp_path / "loom.db"))
+        store.create_session("sess-agent", source="interactive")
+        events = EventBus(store)
+        analysis = AnalysisSpec(schema_version=1, session="sess-agent", inputs={})
+        registry = RegistryIndex(Path(__file__).resolve().parents[1] / "pipelines")
+
+        finalize_provenance(
+            store,
+            events,
+            config,
+            "sess-agent",
+            self._snapshot(),
+            (analysis, None, registry),
+        )
+
+        crate_path = tmp_path / "runs" / "sess-agent" / "ro-crate-metadata.json"
+        assert crate_path.is_file()
+        crate = json.loads(crate_path.read_text(encoding="utf-8"))
+        assert crate["@context"][0] == "https://w3id.org/ro/crate/1.1/context"
+        graph = {entity["@id"]: entity for entity in crate["@graph"]}
+        assert graph["./"]["@type"] == "Dataset"
+
+        code = graph["#generated-code"]
+        assert code["@type"] == "SoftwareSourceCode"
+        assert "print('rows=3')" in code["text"]
+
+        output_entities = [
+            entity
+            for entity in crate["@graph"]
+            if entity["@type"] == "PropertyValue" and entity["@id"].startswith("#output-")
+        ]
+        assert output_entities
+        assert any("rows=3" in str(entity["value"]) for entity in output_entities)
+
+        # The report artifact is still registered alongside the crate.
+        kinds = {artifact["kind"] for artifact in store.get_artifacts("sess-agent")}
+        assert {"report", "ro_crate"} <= kinds
+
+    def test_agent_only_crate_round_trips_with_rocrate(self, tmp_path: Path) -> None:
+        """The minimal crate is valid RO-Crate 1.1 (round-trip, §14.2)."""
+        pytest.importorskip("rocrate")
+        from loom.provenance.etl import validate_crate
+
+        crate = build_crate(
+            "sess-agent",
+            [],
+            code="print('rows=3')",
+            outputs={"observation-0": "rows=3"},
+        )
+        dest = save_crate(crate, tmp_path / "crate")
+        loaded = validate_crate(dest)
+        graph = loaded.data["@graph"]
+        assert any(entity["@type"] == "SoftwareSourceCode" for entity in graph)
+        assert any(
+            entity["@type"] == "PropertyValue" and entity["@id"].startswith("#output-")
+            for entity in graph
+        )

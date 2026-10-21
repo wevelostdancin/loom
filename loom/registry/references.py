@@ -88,7 +88,7 @@ def load_references(path: str | Path) -> list[ReferenceEntry]:
     file_path = Path(path)
     data = yaml.safe_load(file_path.read_text(encoding="utf-8"))
     if not isinstance(data, list):
-        raise ValueError(f"{file_path}: expected a YAML list at the top level")  # noqa: TRY004 - validating external YAML data, not a type error
+        raise ValueError(f"{file_path}: expected a YAML list at the top level")
 
     entries = [ReferenceEntry.model_validate(item) for item in data]
 

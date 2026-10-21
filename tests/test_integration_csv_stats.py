@@ -14,7 +14,7 @@ Biomed layer and no real LLM API:
   a ``<solution>`` whose numbers match the expected mean/std (computed in
   the test with the same stdlib functions);
 - thread_id == session_id (verified via ``graph.get_state``);
-- importing loom.core.graph / loom.core.execution / loom.mcp.client in a
+- importing loom.core.agent_graph / loom.core.execution / loom.mcp.client in a
   clean subprocess never loads any ``biomni.*`` module.
 """
 
@@ -27,8 +27,8 @@ from pathlib import Path
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import MemorySaver
 
+from loom.core.agent_graph import HitlConfig, build_graph, run
 from loom.core.execution import execute
-from loom.core.graph import HitlConfig, build_graph, run
 from loom.core.prompts.system import SYSTEM_PROMPT
 from tests.conftest import FakeLLM
 
@@ -141,8 +141,8 @@ def test_loom_imports_do_not_pull_biomni():
     """Importing the loom core in a clean interpreter loads no biomni.* modules."""
     probe = (
         "import sys\n"
-        "import loom.core.graph, loom.core.execution, loom.mcp.client\n"
-        "assert 'loom.core.graph' in sys.modules\n"
+        "import loom.core.agent_graph, loom.core.execution, loom.mcp.client\n"
+        "assert 'loom.core.agent_graph' in sys.modules\n"
         "biomni_loaded = [m for m in sys.modules if m.startswith('biomni')]\n"
         "assert not biomni_loaded, f'biomni modules loaded: {biomni_loaded}'\n"
         "print('ok')\n"

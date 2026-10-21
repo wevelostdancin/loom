@@ -15,14 +15,14 @@ a list of dicts); the verdict lowering itself is WP5.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from enum import Enum
+from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 
 __all__ = ["Intervention", "InterventionType", "utc_now_iso"]
 
 
-class InterventionType(str, Enum):
+class InterventionType(StrEnum):
     """Classification of a self-healing intervention (§2.6 product-plan)."""
 
     INFRASTRUCTURAL = "infrastructural"  # does not lower the verdict
@@ -33,7 +33,7 @@ class InterventionType(str, Enum):
 
 def utc_now_iso() -> str:
     """Current UTC time as an ISO-8601 string (intervention log timestamp)."""
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 @dataclass

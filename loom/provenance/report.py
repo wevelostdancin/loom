@@ -2,9 +2,9 @@
 
 ``generate_report`` renders the session report served by
 ``GET /sessions/{id}/report`` ([loom/server/api.py](loom/server/api.py)):
-verdict, thresholds and metric evidence, the WP4 intervention log, cost
-(WP6 aggregate, pre-rendered by the caller) and artifact links (§14.2: the
-report is part of the RO-Crate ``hasPart``).
+verdict, thresholds and metric evidence, the WP4 intervention log, token
+usage (WP6 aggregate, pre-rendered by the caller) and artifact links (§14.2:
+the report is part of the RO-Crate ``hasPart``).
 """
 
 from __future__ import annotations
@@ -17,8 +17,8 @@ from loom.provenance.verdict import MetricResult, VerdictResult
 
 __all__ = ["generate_report", "render_interpretation_report"]
 
-#: Cost section placeholder until WP6 lands (plan §2 WP5: «стоимость (WP6)»).
-_COST_PLACEHOLDER = "_Cost accounting is not implemented yet (WP6)._"
+#: Usage section placeholder until WP6 lands (plan §2 WP5: «стоимость (WP6)»).
+_USAGE_PLACEHOLDER = "_Usage accounting is not implemented yet (WP6)._"
 
 #: Verdict → human-readable summary line (§12 table).
 _VERDICT_SUMMARY: dict[str, str] = {
@@ -90,7 +90,7 @@ def generate_report(
     """Render the Markdown provenance report (plan §2 WP5).
 
     Sections: verdict (§12), metrics vs thresholds, the WP4 intervention log,
-    cost (WP6 aggregate) and artifact links (§14.2).
+    token usage (WP6 aggregate) and artifact links (§14.2).
 
     Args:
         session_id: Session identifier.
@@ -101,8 +101,8 @@ def generate_report(
         artifacts: ``kind → artifact key`` mapping (§11 ``artifacts`` rows).
         pipeline: Pipeline name, when known.
         run_id: Nextflow run id, when known.
-        cost: Pre-rendered cost section body (WP6 aggregate, see
-            :func:`loom.llm.cost.render_cost_summary`); ``None`` → placeholder.
+        cost: Pre-rendered usage section body (WP6 aggregate, see
+            :func:`loom.llm.cost.render_usage_summary`); ``None`` → placeholder.
 
     Returns:
         The full Markdown report.
@@ -134,9 +134,9 @@ def generate_report(
             "",
             *_interventions_section(list(interventions or [])),
             "",
-            "## Cost",
+            "## Usage",
             "",
-            cost if cost is not None else _COST_PLACEHOLDER,
+            cost if cost is not None else _USAGE_PLACEHOLDER,
             "",
             "## Artifacts",
             "",

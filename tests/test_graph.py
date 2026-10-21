@@ -1,4 +1,4 @@
-"""Tests for loom.core.graph: build_graph, HITL interrupts, reject flow.
+"""Tests for loom.core.agent_graph: build_graph, HITL interrupts, reject flow.
 
 Phase 3 (plan §3.1/§3.2): LLM-driven plan/interpret stage nodes with STRICT
 JSON output and deterministic fallbacks.
@@ -9,10 +9,8 @@ import json
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import MemorySaver
 
-from loom.app.graph import make_stage_nodes
-from loom.core.config import NextflowConfig
-from loom.core.execution import ExecutionResult
-from loom.core.graph import (
+from loom.app.session_graph import make_stage_nodes
+from loom.core.agent_graph import (
     MAX_PARSING_ERROR_RETRIES,
     HitlConfig,
     build_graph,
@@ -21,6 +19,8 @@ from loom.core.graph import (
     reject,
     run,
 )
+from loom.core.config import NextflowConfig
+from loom.core.execution import ExecutionResult
 from loom.provenance.report import render_interpretation_report
 from loom.registry.loader import AnalysisSpec, PipelineSpec
 from tests.conftest import FakeLLM
@@ -145,7 +145,7 @@ class TestHitlInterrupt:
 
 
 def approve_iter(graph, session_id):
-    from loom.core.graph import approve
+    from loom.core.agent_graph import approve
 
     return approve(graph, session_id)
 

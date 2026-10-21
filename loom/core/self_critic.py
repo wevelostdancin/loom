@@ -13,6 +13,7 @@ from langchain_core.messages import HumanMessage
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import Any
 
     from langchain_core.messages import BaseMessage
 
@@ -26,9 +27,9 @@ def _extract_user_task(messages: list[BaseMessage]) -> str:
 
 
 def make_self_critic_node(
-    llm,
+    llm: Any,
     max_critic_rounds: int = 1,
-) -> Callable[[dict], dict]:
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Create a self-critic node function bound to an LLM.
 
     The node reviews the conversation so far, appends harsh constructive
@@ -58,7 +59,7 @@ def make_self_critic_node(
                 Think hard what are missing to solve the task.
                 No question asked, just feedbacks.
                 """
-            feedback = llm.invoke(messages + [HumanMessage(content=feedback_prompt)])
+            feedback = llm.invoke([*messages, HumanMessage(content=feedback_prompt)])
 
             state["messages"].append(
                 HumanMessage(

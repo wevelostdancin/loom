@@ -22,7 +22,7 @@ class TestUnknownSource:
             get_llm(model="my-model-1", source="NotAProvider")  # type: ignore[arg-type]
 
     def test_unknown_source_error_lists_valid_options(self):
-        with pytest.raises(ValueError, match="OpenAI.*Anthropic|Anthropic.*OpenAI"):
+        with pytest.raises(ValueError, match=r"OpenAI.*Anthropic|Anthropic.*OpenAI"):
             get_llm(model="my-model-1", source="Bogus")  # type: ignore[arg-type]
 
 
@@ -31,10 +31,23 @@ class TestAutoDetection:
         with pytest.raises(ValueError, match="Unable to determine model source"):
             get_llm(model="totally-unknown-model-xyz")
 
-    def test_azure_model_auto_detects_azure_openai(self):
-        """`azure-*` routes to AzureOpenAI via detect_provider (T7.1)."""
-        with pytest.raises(ImportError, match=r"loom\[llm-openai\]"):
-            get_llm(model="azure-my-deployment")
+    def test_azure_model_auto_detects_azure_openai(self, monkeypatch):
+        """`azure-*` routes to AzureOpenAI via detect_provider (T7.1).
+
+        Construction is offline: fake credentials/endpoint are injected so the
+        test never needs real Azure access. When the extra is missing the
+        factory raises the extra-hint ImportError instead.
+        """
+        monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
+        monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
+        try:
+            llm = get_llm(model="azure-my-deployment")
+        except ImportError as e:
+            assert "loom[llm-openai]" in str(e)
+        else:
+            from langchain_openai import AzureChatOpenAI
+
+            assert isinstance(llm, AzureChatOpenAI)
 
     def test_gpt_oss_routes_to_ollama_not_openai(self):
         """`gpt-oss*` must hit the Ollama branch before the `gpt-` prefix (T7.1)."""
@@ -51,7 +64,7 @@ class TestAutoDetection:
             get_llm(model="totally-unknown-model-xyz")
         except ImportError as e:
             assert "loom[llm-anthropic]" in str(e)
-        except Exception as e:  # noqa: BLE001 - any non-ImportError is a test failure
+        except Exception as e:
             pytest.fail(f"Unexpected error (env source should be accepted): {e}")
         else:
             pytest.skip(
@@ -127,9 +140,39 @@ class TestConfigIntegration:
             get_llm(config=config)
         except ImportError as e:
             assert "loom[llm-anthropic]" in str(e)
-        except Exception as e:  # noqa: BLE001 - any non-ImportError is a test failure
+        except Exception as e:
             pytest.fail(f"Unexpected error: {e}")
         else:
             pytest.skip(
                 "langchain-anthropic installed; construction succeeded without network call"
             )
+
+
+class TestGpt5ResponsesApi:
+    """gpt-5* must use the Responses API without patching private methods (P1-4)."""
+
+    def test_gpt5_uses_responses_api(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        llm = get_llm("gpt-5-mini")
+        assert type(llm).__name__ == "ChatOpenAI"  # no private-API subclass
+        assert llm.use_responses_api is True
+        assert llm.output_version == "v0"
+
+    def test_gpt5_payload_drops_stop_and_temperature(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        from langchain_core.messages import HumanMessage
+
+        llm = get_llm("gpt-5-mini", stop_sequences=["STOP"])
+        payload = llm._get_request_payload([HumanMessage(content="hi")])
+        # langchain-openai converts the request to the Responses format itself.
+        assert "input" in payload
+        assert "stop" not in payload
+        assert "temperature" not in payload
+
+    def test_classic_model_keeps_stop_sequences(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        from langchain_core.messages import HumanMessage
+
+        llm = get_llm("gpt-4o", stop_sequences=["STOP"])
+        payload = llm._get_request_payload([HumanMessage(content="hi")])
+        assert payload.get("stop") == ["STOP"]

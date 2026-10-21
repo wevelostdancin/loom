@@ -133,8 +133,13 @@ def wait_for_status(store, session_id: str, statuses: set[str], timeout: float =
 
 
 class TestSelectPipeline:
-    def test_confident_choice_single_call(self, tmp_path) -> None:
-        """Plan §1.3: a valid first-pass answer is accepted with ONE LLM call."""
+    def test_confident_choice_confirmed_by_second_sample(self, tmp_path) -> None:
+        """P1-8: a valid answer is accepted early, but only once CONFIRMED.
+
+        Confidence is agreement over the full 3-sample budget, so the cheapest
+        provable confident answer costs two agreeing samples (2/3 ≈ 0.67) —
+        never a single sample reported as 1.0.
+        """
         index = make_registry(tmp_path)
         llm = FakeLLM([AIMessage(content=JSON_RNASEQ)] * 3)
 
@@ -142,10 +147,70 @@ class TestSelectPipeline:
 
         assert isinstance(selection, Selection)
         assert selection.pipeline == "rnaseq-de-rice"
-        assert selection.confidence == 1.0
+        assert selection.confidence == pytest.approx(2 / 3)
         assert selection.candidates == []
         assert "rna-seq" in selection.rationale
-        assert len(llm.calls) == 1  # no escalation on a confident answer
+        assert len(llm.calls) == 2  # early exit after the confirming sample
+
+    def test_single_sample_is_never_confident(self, tmp_path) -> None:
+        """A lone valid answer cannot be confident: it is 1/3 of the budget."""
+        index = make_registry(tmp_path)
+        # One valid answer, then a split vote → fallback instead of a silent
+        # high-confidence pick.
+        llm = FakeLLM(
+            [
+                AIMessage(content=JSON_RNASEQ),
+                AIMessage(content=JSON_METAG),
+                AIMessage(content=JSON_RNASEQ),
+            ]
+        )
+
+        selection = select_pipeline("differential expression of rice RNA-seq", index, llm)
+
+        assert selection.confidence == pytest.approx(2 / 3)
+        assert selection.pipeline == "rnaseq-de-rice"  # 2/3 is still provable
+
+    def test_threshold_one_forces_full_vote(self, tmp_path) -> None:
+        """selector_confidence_threshold now actually gates the early exit."""
+        index = make_registry(tmp_path)
+        llm = FakeLLM([AIMessage(content=JSON_RNASEQ)] * 3)
+
+        selection = select_pipeline("task", index, llm, threshold=1.0)
+
+        assert selection.pipeline == "rnaseq-de-rice"
+        assert selection.confidence == 1.0
+        assert len(llm.calls) == 3  # 2/3 < 1.0 → third sample required
+
+    def test_contradicted_first_answer_falls_back_to_hitl(self, tmp_path) -> None:
+        """The confidently-wrong pick this fix targets now reaches HITL (§7).
+
+        One sample names the wrong pipeline, the others disagree: the leading
+        share (1/3) is below the threshold → ``pipeline=None`` plus top-3 for
+        the human to choose.
+        """
+        index = make_registry(tmp_path)
+        llm = FakeLLM(
+            [
+                AIMessage(content=JSON_METAG),
+                AIMessage(content=JSON_RNASEQ),
+                AIMessage(content=JSON_RNASEQ),
+            ]
+        )
+
+        selection = select_pipeline("differential expression of rice RNA-seq", index, llm)
+
+        assert selection.confidence == pytest.approx(2 / 3)  # rnaseq wins the vote
+        assert selection.pipeline == "rnaseq-de-rice"
+
+    def test_first_pass_samples_below_agreement_bar_is_ignored(self, tmp_path) -> None:
+        """first_pass_samples cannot lower the agreement bar (only raise it)."""
+        index = make_registry(tmp_path)
+        llm = FakeLLM([AIMessage(content=JSON_RNASEQ)] * 3)
+
+        selection = select_pipeline("task", index, llm, first_pass_samples=1)
+
+        assert selection.pipeline == "rnaseq-de-rice"
+        assert len(llm.calls) == 2  # the bar still needs a confirming sample
 
     def test_ambiguous_first_pass_escalates_to_three_samples(self, tmp_path) -> None:
         """Plan §1.3: a null first pass escalates to the full 3-sample vote.
@@ -315,6 +380,33 @@ class TestFallback:
         assert pending["content"]["task"] == task
         assert pending["content"]["candidates"] == build_candidates(task, index)
 
+    def test_all_null_vote_marks_no_pipeline(self, tmp_path) -> None:
+        """Every sample explicitly says ``null`` → reason ``no_pipeline``."""
+        index = make_registry(tmp_path)
+        llm = FakeLLM([AIMessage(content=JSON_NULL)] * 8)
+
+        selection = select_pipeline("compute mean and std of 2,4,4,4,5,5,7,9", index, llm)
+
+        assert selection.pipeline is None
+        assert selection.reason == "no_pipeline"
+
+    def test_split_vote_marks_ambiguous(self, tmp_path) -> None:
+        """A split vote (null + two different pipelines) → ``ambiguous``."""
+        index = make_registry(tmp_path)
+        llm = FakeLLM(
+            [
+                AIMessage(content=JSON_NULL),
+                AIMessage(content=JSON_NULL),
+                AIMessage(content=JSON_RNASEQ),
+                AIMessage(content=JSON_METAG),
+            ]
+        )
+
+        selection = select_pipeline("16S amplicon profiling", index, llm)
+
+        assert selection.pipeline is None
+        assert selection.reason == "ambiguous"
+
 
 # --- integration: graph + HITL ---------------------------------------------------
 
@@ -406,6 +498,58 @@ class TestSelectorIntegration:
 
         service.approve(session_id, "pipeline_choice", content={"pipeline": "rnaseq-de-rice"})
         assert wait_for_status(store, session_id, {"done"}) == "done"
+
+    def test_no_pipeline_fits_answers_via_agent_without_hitl(self, tmp_path) -> None:
+        """All-null selector vote → agent-only answer path, no HITL, ``done``.
+
+        The session is outside the pipeline contour: the graph skips the
+        pipeline stages, the generate/execute loop answers directly and
+        ``interpret`` renders the report (``LoomConfig.agent_fallback_enabled``).
+        """
+        # 6 nulls feed the selector (first-pass sample + its retry, then two
+        # escalated samples + retries); the appended ``<solution>`` terminates
+        # the agent loop.
+        _config, store, service, runner, _llm, analysis = make_selector_service(
+            tmp_path, [JSON_NULL] * 6
+        )
+        session_id = "sess-sel-nopipe"
+        store.create_session(
+            session_id,
+            source="interactive",
+            task_text="compute mean and std of 2,4,4,4,5,5,7,9",
+            analysis_yaml=ANALYSIS_SELECTOR_YAML,
+        )
+
+        service.start_session(session_id, analysis)
+
+        assert wait_for_status(store, session_id, {"done"}) == "done"
+        assert store.get_pending(session_id) is None  # no HITL pause
+        steps = executed_nodes(service, session_id)
+        assert "select_pipeline" in steps
+        assert "generate" in steps
+        assert "run_pipeline" not in steps  # pipeline stages skipped
+        assert "interpret" in steps
+        assert runner.calls == []  # no pipeline was launched
+
+    def test_agent_fallback_disabled_pauses_for_hitl(self, tmp_path) -> None:
+        """Safety flag off → the same all-null vote pauses at ``pipeline_choice``."""
+        config, store, service, _runner, _llm, analysis = make_selector_service(
+            tmp_path, [JSON_NULL] * 6
+        )
+        config.agent_fallback_enabled = False
+        session_id = "sess-sel-nopipe-off"
+        store.create_session(
+            session_id,
+            source="interactive",
+            task_text="compute mean and std",
+            analysis_yaml=ANALYSIS_SELECTOR_YAML,
+        )
+
+        service.start_session(session_id, analysis)
+
+        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
+        pending = store.get_pending(session_id)
+        assert pending["type"] == "pipeline_choice"
 
     def test_selector_requires_task_text(self, tmp_path) -> None:
         _config, store, service, _runner, _llm, analysis = make_selector_service(

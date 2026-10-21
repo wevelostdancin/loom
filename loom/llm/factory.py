@@ -7,9 +7,10 @@ the corresponding `loom[llm-*]` extra.
 
 import logging
 import os
-from typing import TYPE_CHECKING, Literal, Optional
+from typing import TYPE_CHECKING, Literal, Optional, cast, get_args
 
 from langchain_core.language_models.chat_models import BaseChatModel
+from pydantic import SecretStr
 
 from loom.llm.cost import detect_provider
 
@@ -21,7 +22,19 @@ logger = logging.getLogger(__name__)
 SourceType = Literal[
     "OpenAI", "AzureOpenAI", "Anthropic", "Ollama", "Gemini", "Bedrock", "Groq", "Custom"
 ]
-ALLOWED_SOURCES: set[str] = set(SourceType.__args__)
+#: Source names accepted from configuration (`get_args` instead of the private
+#: `__args__` attribute of the typing special form).
+ALLOWED_SOURCES: frozenset[str] = frozenset(get_args(SourceType))
+
+
+def _as_source(value: str | None) -> SourceType | None:
+    """Narrow an arbitrary config/env string to a validated :data:`SourceType`."""
+    return cast(SourceType, value) if value in ALLOWED_SOURCES else None
+
+
+def _secret(value: str | None) -> SecretStr | None:
+    """Wrap a provider API key the way langchain clients expect it."""
+    return SecretStr(value) if value else None
 
 
 def get_llm(
@@ -53,7 +66,7 @@ def get_llm(
         if temperature is None:
             temperature = config.temperature
         if source is None:
-            source = config.source
+            source = _as_source(config.source)
         if base_url is None:
             base_url = config.base_url
         if api_key is None:
@@ -68,17 +81,15 @@ def get_llm(
         api_key = "EMPTY"
     # Auto-detect source from model name if not specified
     if source is None:
-        env_source = os.getenv("LLM_SOURCE")
-        if env_source in ALLOWED_SOURCES:
-            source = env_source
-        else:
+        source = _as_source(os.getenv("LLM_SOURCE"))
+        if source is None:
             # Single source of truth for the model-name prefix chain (T7.1):
             # detect_provider returns "Ollama" both for gpt-oss and for unknown
             # names, so gpt-oss is matched explicitly and unknown names fall
             # through to the Custom/Bedrock branches below.
             detected = detect_provider(model)
             if detected != "Ollama" or model.startswith("gpt-oss"):
-                source = detected
+                source = _as_source(detected)
             elif base_url is not None:
                 source = "Custom"
             elif "/" in model or any(
@@ -121,42 +132,25 @@ def get_llm(
             raise ImportError(
                 "langchain-openai package is required for OpenAI models. Install with: pip install 'loom[llm-openai]'"
             ) from e
-        # Newer OpenAI models (e.g., gpt-5-*) require the Responses API and may reject
-        # legacy Chat Completions parameters like `stop`. Force Responses API when
-        # using gpt-5 models to avoid 400 errors such as: "Unsupported parameter: 'stop'".
-        use_responses = model.startswith("gpt-5")
-
-        if use_responses:
-            # Define a minimal subclass that drops the `stop` field when using the
-            # Responses API, since certain models (gpt-5-*) reject it entirely.
-            class _ChatOpenAIResponsesNoStop(ChatOpenAI):
-                def _get_request_payload(self, input_, *, stop=None, **kwargs):  # type: ignore[override]
-                    payload = super()._get_request_payload(input_, stop=stop, **kwargs)
-                    try:
-                        # If this call will use the Responses API, drop `stop` to avoid 400s.
-                        if hasattr(self, "_use_responses_api") and self._use_responses_api(payload):  # type: ignore[attr-defined]
-                            payload.pop("stop", None)
-                            # Also drop temperature for gpt-5 models as they only support default value
-                            payload.pop("temperature", None)
-                    except Exception:  # noqa: BLE001 - conservative fallback by design
-                        # Be conservative: if anything goes wrong, still remove `stop` and `temperature`.
-                        payload.pop("stop", None)
-                        payload.pop("temperature", None)
-                    return payload
-
-            return _ChatOpenAIResponsesNoStop(
+        # Newer OpenAI models (e.g. gpt-5-*) require the Responses API. The
+        # payload converter in langchain-openai already drops the parameters those
+        # models reject (`stop`, and `temperature` for reasoning models) when the
+        # Responses API is in use — see `_construct_responses_api_payload`. The
+        # former private-API subclass (`_get_request_payload` override) was
+        # removed in the post-review hardening pass (P1-4): pinning internal
+        # methods breaks on any minor release of langchain-openai.
+        if model.startswith("gpt-5"):
+            return ChatOpenAI(
                 model=model,
-                temperature=1,  # Set to default value for gpt-5, will be removed in payload
-                stop_sequences=stop_sequences,
+                temperature=1,  # ignored by the Responses payload for reasoning models
                 use_responses_api=True,
                 output_version="v0",
             )
-        else:
-            return ChatOpenAI(
-                model=model,
-                temperature=temperature,
-                stop_sequences=stop_sequences,
-            )
+        return ChatOpenAI(
+            model=model,
+            temperature=temperature,
+            stop_sequences=stop_sequences,
+        )
 
     elif source == "AzureOpenAI":
         try:
@@ -186,10 +180,10 @@ def get_llm(
                     "for the Azure OpenAI endpoint"
                 )
         return AzureChatOpenAI(
-            openai_api_key=api_key,
+            api_key=_secret(api_key),
             azure_endpoint=azure_endpoint,
             azure_deployment=model,
-            openai_api_version=API_VERSION,
+            api_version=API_VERSION,
             temperature=temperature,
         )
 
@@ -204,7 +198,7 @@ def get_llm(
         return ChatAnthropic(
             model=model,
             temperature=temperature,
-            max_tokens=8192,
+            max_completion_tokens=8192,
             stop_sequences=stop_sequences,
         )
 
@@ -220,7 +214,7 @@ def get_llm(
         return ChatOpenAI(
             model=model,
             temperature=temperature,
-            api_key=os.getenv("GEMINI_API_KEY"),
+            api_key=_secret(os.getenv("GEMINI_API_KEY")),
             base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
             stop_sequences=stop_sequences,
         )
@@ -235,7 +229,7 @@ def get_llm(
         return ChatOpenAI(
             model=model,
             temperature=temperature,
-            api_key=os.getenv("GROQ_API_KEY"),
+            api_key=_secret(os.getenv("GROQ_API_KEY")),
             base_url="https://api.groq.com/openai/v1",
             stop_sequences=stop_sequences,
         )
@@ -279,10 +273,10 @@ def get_llm(
         return ChatOpenAI(
             model=model,
             temperature=temperature,
-            max_tokens=8192,
+            max_completion_tokens=8192,
             stop_sequences=stop_sequences,
             base_url=base_url,
-            api_key=api_key,
+            api_key=SecretStr(api_key),
         )
 
     else:

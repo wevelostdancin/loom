@@ -27,19 +27,6 @@ class NextflowConfig:
     max_concurrent_runs: int = 2  # лимит параллельных прогонов (§9)
 
 
-#: Default LLM price list (WP6, §6 product-plan): USD per 1M tokens, blended
-#: over input+output. Local Ollama models are intentionally absent (0 cost);
-#: models missing from any price list default to 0 — never raise (WP6).
-DEFAULT_COST_PER_MTOK: dict[str, float] = {
-    "claude-sonnet-4-5": 3.0,
-    "claude-3-5-sonnet-20241022": 3.0,
-    "claude-haiku-4-5": 1.0,
-    "gpt-4o": 2.5,
-    "gpt-4o-mini": 0.15,
-    "gpt-5": 1.25,
-}
-
-
 @dataclass
 class LoomConfig:
     """Central configuration for the Loom agent.
@@ -96,6 +83,16 @@ class LoomConfig:
     # escalates to the full NUM_SAMPLES self-consistency vote.
     selector_first_pass_samples: int = 1
 
+    # Agent-only answer path (temporary TRUST/SAFETY escape hatch, §7): when
+    # the selector concludes that NO pipeline fits the task (an explicit
+    # ``{"pipeline": null}`` answer), route the session to the plain
+    # generate/execute agent loop and answer directly instead of pausing for a
+    # human pipeline choice. This deliberately lets the agent answer tasks
+    # outside the pipeline/bioinformatics contour; it is intended to be
+    # RESTRICTED once the product decides the agent must stay inside the
+    # pipeline contour (set ``LOOM_AGENT_FALLBACK=0`` or default False).
+    agent_fallback_enabled: bool = True
+
     # Pipeline registry and references
     registry_path: str = "./pipelines"
     references_path: str = "./references"
@@ -106,10 +103,6 @@ class LoomConfig:
     # Artifact storage root (WP5 LocalStore; MinIO — v1.0, §16)
     artifact_root: str = "./runs"
 
-    # LLM price list (WP6, §6 product-plan): USD per 1M tokens, per model.
-    # Local Ollama models are absent → 0; unknown models default to 0
-    # (price_for_model never raises — a missing entry only under-counts).
-    cost_per_mtok: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_COST_PER_MTOK))
     # Nextflow execution settings
     nextflow: NextflowConfig = field(default_factory=NextflowConfig)
 
@@ -119,13 +112,21 @@ class LoomConfig:
 
     # HTTP API bearer token (audit fix #1): when set, all endpoints except
     # /health and /ready require "Authorization: Bearer <token>". None →
-    # open local dev mode (no auth).
+    # open local dev mode (no auth), allowed ONLY on a loopback bind: a
+    # non-loopback bind without a token is refused at startup unless
+    # ``allow_insecure_bind`` is explicitly set (post-review hardening, P0-1).
     api_token: str | None = None
+
+    # Escape hatch for trusted lab networks: allow serving the API on a
+    # non-loopback interface WITHOUT a token. The agent executes LLM-generated
+    # Python in-process, so an unauthenticated public bind is remote code
+    # execution by design — opt in deliberately (``LOOM_ALLOW_INSECURE_BIND=1``).
+    allow_insecure_bind: bool = False
 
     # LLM source (auto-detected if None)
     source: str | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Load any environment variable overrides if they exist."""
         # Check for environment variable overrides (optional)
         env_path = os.getenv("LOOM_PATH") or os.getenv("LOOM_DATA_PATH")
@@ -146,6 +147,12 @@ class LoomConfig:
         env_references_path = os.getenv("LOOM_REFERENCES_PATH")
         if env_references_path:
             self.references_path = env_references_path
+        # Durable sqlite store path (audit fix: api/worker must share one DB
+        # file on the mounted volume — default "./loom.db" resolves to
+        # /app/loom.db in the container, not the /data volume).
+        env_db_path = os.getenv("LOOM_DB_PATH")
+        if env_db_path:
+            self.db_path = env_db_path
         env_base_url = os.getenv("LOOM_CUSTOM_BASE_URL")
         if env_base_url:
             self.base_url = env_base_url
@@ -155,12 +162,30 @@ class LoomConfig:
         env_source = os.getenv("LOOM_SOURCE")
         if env_source:
             self.source = env_source
+        # Agent-only answer fallback (temporary, see the field doc): accept
+        # the usual truthy spellings; anything else disables it.
+        env_agent_fallback = os.getenv("LOOM_AGENT_FALLBACK")
+        if env_agent_fallback is not None:
+            self.agent_fallback_enabled = env_agent_fallback.strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
         env_artifact_root = os.getenv("LOOM_ARTIFACT_ROOT")
         if env_artifact_root:
             self.artifact_root = env_artifact_root
         env_api_token = os.getenv("LOOM_API_TOKEN")
         if env_api_token:
             self.api_token = env_api_token
+        env_insecure_bind = os.getenv("LOOM_ALLOW_INSECURE_BIND")
+        if env_insecure_bind is not None:
+            self.allow_insecure_bind = env_insecure_bind.strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
 
     def to_dict(self) -> dict:
         """Convert config to dictionary for easy access."""
@@ -190,6 +215,6 @@ class LoomConfig:
             # T11.1: the raw api_token secret is never emitted — only whether
             # one is configured.
             "api_token_set": self.api_token is not None,
+            "allow_insecure_bind": self.allow_insecure_bind,
             "source": self.source,
-            "cost_per_mtok": dict(self.cost_per_mtok),
         }

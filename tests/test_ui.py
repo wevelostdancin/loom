@@ -3,6 +3,8 @@
 Layers:
 - pure functions (SSE parsing, HITL cards, verdict/batch formatting) — no
   gradio required, run everywhere;
+- graph model — pure ``graph_model`` topology/status unit tests, plus a
+  plotly-guarded ``graph_figure`` smoke (WP8 Studio redesign);
 - integration — ui_logic against the real API app via ``TestClient`` (fake
   LLM + fake runner, same pattern as tests/test_api.py) and via
   ``LoomApiClient`` on httpx transports;
@@ -27,7 +29,13 @@ from loom.server.api import create_app
 from loom.server.runner_service import RunResult, SessionRunnerService
 from tests.conftest import FakeLLM
 from web.api_client import API_URL_ENV, ApiError, LoomApiClient, api_url_from_env
+from web.gradio_demo import SESSION_OUTPUT_ORDER
 from web.ui_logic import (
+    NODE_DONE,
+    NODE_ERROR,
+    NODE_IDLE,
+    NODE_RUNNING,
+    NODE_WAITING_HITL,
     HitlCard,
     SseEvent,
     SseParser,
@@ -37,7 +45,10 @@ from web.ui_logic import (
     cost_markdown,
     event_to_chat_line,
     extract_artifact_key,
+    graph_model,
     history_markdown,
+    is_terminal_status,
+    node_status_label,
     parse_sse_text,
     pending_to_card,
     reject_payload,
@@ -82,9 +93,33 @@ COST = {
     "by_provider": [
         {"llm_provider": "Anthropic", "input_tokens": 100, "output_tokens": 50, "calls": 2}
     ],
-    "total_cost_usd": 0.0123,
     "total_compute_seconds": 42.5,
 }
+
+#: Session-tab output-tuple contract (Subtask B): the pre-redesign outputs plus
+#: ``graph`` (live ``gr.Plot``), ``status_bar`` (``gr.HTML``) and ``log`` (the
+#: filtered event-log ``gr.Markdown``) appended — see
+#: :data:`web.gradio_demo.SESSION_OUTPUT_ORDER`.
+EXPECTED_SESSION_OUTPUTS: tuple[str, ...] = (
+    "chat",
+    "state",
+    "session_id",
+    "stages",
+    "hitl_acc",
+    "hitl_md",
+    "choice",
+    "verdict",
+    "report",
+    "cost",
+    "sessions",
+    "history",
+    "graph",
+    "status_bar",
+    "log",
+)
+
+#: Session-tab handler names whose output arity must match the contract above.
+_SESSION_HANDLERS = {"_send", "_approve", "_reject", "_open_session", "_pump"}
 
 
 def fake_runner_fn(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
@@ -253,11 +288,12 @@ def test_event_to_chat_line_mapping() -> None:
 
 
 def test_verdict_card_with_report_and_cost() -> None:
-    """The card carries the verdict label, RO-Crate key and the cost table."""
+    """The card carries the verdict label, RO-Crate key and the token table."""
     card = verdict_card("reproduced", REPORT_MD, COST)
     assert "✅ Воспроизведено" in card
     assert "sess/ro-crate/" in card
-    assert "Anthropic" in card and "0.0123" in card and "42.5" in card
+    assert "Anthropic" in card and "100" in card and "42.5" in card
+    assert "$" not in card  # tokens only — no USD anywhere on the card
     assert "## Metrics vs thresholds" in card  # report shown as-is (§14.2)
 
 
@@ -277,11 +313,12 @@ def test_extract_artifact_key_and_verdict_from_report() -> None:
 
 
 def test_cost_markdown() -> None:
-    """The cost aggregate renders as a table plus totals (WP6)."""
+    """The usage aggregate renders as a table plus token totals (WP6)."""
     markdown = cost_markdown(COST)
     assert "| Провайдер |" in markdown
     assert "Anthropic" in markdown and "100" in markdown
-    assert "$0.0123" in markdown and "42.5" in markdown
+    assert "100 in / 50 out tokens" in markdown and "42.5" in markdown
+    assert "$" not in markdown  # tokens only — no USD
 
 
 # ---------------------------------------------------------------------------
@@ -321,6 +358,75 @@ def test_history_markdown() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Graph model (WP8 Studio: static topology + live status, tech-spec §4)
+# ---------------------------------------------------------------------------
+
+
+def _statuses(events: list[SseEvent], pending: dict[str, Any] | None = None) -> dict[str, str]:
+    """Map every graph node id → its derived status for ``events``."""
+    return {node.id: node.status for node in graph_model(events, pending).nodes}
+
+
+def test_graph_model_status_transitions() -> None:
+    """Nodes finish at ``done``; the last-seen node stays ``running`` (§4)."""
+    statuses = _statuses(
+        [
+            SseEvent(1, "stage", {"node": "select_pipeline"}),
+            SseEvent(2, "stage", {"node": "plan"}),
+        ]
+    )
+    assert statuses["select_pipeline"] == NODE_DONE
+    assert statuses["plan"] == NODE_RUNNING
+    assert statuses["prepare_params"] == NODE_IDLE
+
+
+def test_graph_model_subprocess_expansion() -> None:
+    """Each distinct ``pipeline_progress`` process becomes a subprocess node (§8)."""
+    model = graph_model(
+        [
+            SseEvent(1, "pipeline_progress", {"process": "FASTQC", "status": "running"}),
+            SseEvent(
+                2, "pipeline_progress", {"process": "FASTQC", "status": "completed", "tag": "s1"}
+            ),
+            SseEvent(3, "pipeline_progress", {"process": "ALIGN", "status": "running"}),
+        ]
+    )
+    subprocess = {node.id: node for node in model.nodes if node.kind == "subprocess"}
+    assert set(subprocess) == {"FASTQC", "ALIGN"}  # distinct processes only
+    assert subprocess["FASTQC"].status == NODE_DONE
+    assert subprocess["FASTQC"].detail == "s1"
+    assert subprocess["ALIGN"].status == NODE_RUNNING
+    assert any(edge.source == "run_pipeline" and edge.target == "FASTQC" for edge in model.edges)
+
+
+def test_graph_model_gate_waiting_hitl() -> None:
+    """``hitl_pending`` and the ``pending`` arg both flag the matching gate (§4)."""
+    from_event = _statuses([SseEvent(1, "hitl_pending", {"type": "plan"})])
+    assert from_event["approve_plan"] == NODE_WAITING_HITL
+    from_pending = _statuses([], {"type": "pipeline_choice"})
+    assert from_pending["approve_pipeline_choice"] == NODE_WAITING_HITL
+
+
+def test_graph_model_error_on_current_node() -> None:
+    """An ``error`` event marks the current (last-seen) node as failed (§4)."""
+    statuses = _statuses(
+        [
+            SseEvent(1, "stage", {"node": "run_pipeline"}),
+            SseEvent(2, "error", {"error": "boom"}),
+        ]
+    )
+    assert statuses["run_pipeline"] == NODE_ERROR
+
+
+def test_graph_status_helpers() -> None:
+    """Status helpers expose Russian labels and terminal detection (§4)."""
+    assert node_status_label(NODE_WAITING_HITL) == "ожидает подтверждения"
+    assert is_terminal_status(NODE_DONE) and is_terminal_status(NODE_ERROR)
+    assert not is_terminal_status(NODE_RUNNING)
+    assert not is_terminal_status(NODE_IDLE)
+
+
+# ---------------------------------------------------------------------------
 # API URL resolution
 # ---------------------------------------------------------------------------
 
@@ -348,9 +454,7 @@ def test_events_stream_parsed_by_ui_logic(client: TestClient) -> None:
         == 200
     )
     # T5.1: the task is queued — the worker dispatches it.
-    assert run_once(
-        client.app.state.store, client.app.state.service, client.app.state.config
-    )
+    assert run_once(client.app.state.store, client.app.state.service, client.app.state.config)
     assert wait_for_status(client.app.state.store, session_id, {"done"}) == "done"
 
     with client.stream("GET", f"/sessions/{session_id}/events") as response:
@@ -377,6 +481,9 @@ def test_pending_card_roundtrip_and_approve(client: TestClient) -> None:
     response = client.post(f"/sessions/{session_id}/approve", json=approve_payload(card))
     assert response.status_code == 200
     assert client.get(f"/sessions/{session_id}/pending").json()["pending"] is None
+    # Subtask B: the session-tab handler consuming this round-trip emits the
+    # extended output tuple (graph + status bar appended).
+    assert SESSION_OUTPUT_ORDER == EXPECTED_SESSION_OUTPUTS
 
 
 def test_pipeline_choice_card_roundtrip_and_approve(client: TestClient) -> None:
@@ -394,6 +501,8 @@ def test_pipeline_choice_card_roundtrip_and_approve(client: TestClient) -> None:
 
     payload = approve_payload(card, choice="rnaseq-de-rice")
     assert client.post(f"/sessions/{session_id}/approve", json=payload).status_code == 200
+    # Subtask B: the extended session-tab output tuple contract.
+    assert SESSION_OUTPUT_ORDER == EXPECTED_SESSION_OUTPUTS
 
 
 def test_reject_roundtrip(client: TestClient) -> None:
@@ -409,6 +518,8 @@ def test_reject_roundtrip(client: TestClient) -> None:
         f"/sessions/{session_id}/reject", json=reject_payload(card, "порог занижен")
     )
     assert response.status_code == 200
+    # Subtask B: the extended session-tab output tuple contract.
+    assert SESSION_OUTPUT_ORDER == EXPECTED_SESSION_OUTPUTS
 
 
 def test_batch_aggregation_via_api(client: TestClient) -> None:
@@ -444,7 +555,7 @@ def test_api_client_against_test_client(client: TestClient) -> None:
         assert api.pending(session_id) is None
         assert api.report(session_id) is None  # honest 404 → None (WP5)
         cost = api.cost(session_id)
-        assert cost["total_cost_usd"] == 0.0 and cost["by_provider"] == []
+        assert "total_cost_usd" not in cost and cost["by_provider"] == []
         with pytest.raises(ApiError):
             api.pending("nope")
     finally:
@@ -480,6 +591,17 @@ def test_api_client_stream_events_via_mock_transport() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_graph_figure_smoke() -> None:
+    """Smoke: ``graph_figure`` returns a plotly Figure with traces (skip w/o plotly)."""
+    go = pytest.importorskip("plotly.graph_objects")
+    from web.graph_view import graph_figure
+
+    model = graph_model([SseEvent(1, "stage", {"node": "select_pipeline"})])
+    figure = graph_figure(model)
+    assert isinstance(figure, go.Figure)
+    assert len(figure.data) > 0
+
+
 def test_gradio_demo_builds() -> None:
     """Smoke (plan §2 WP8): the Blocks app assembles against a dummy API URL."""
     gradio = pytest.importorskip("gradio")
@@ -487,3 +609,13 @@ def test_gradio_demo_builds() -> None:
 
     demo = build_demo("http://127.0.0.1:8000")
     assert isinstance(demo, gradio.Blocks)
+    assert SESSION_OUTPUT_ORDER == EXPECTED_SESSION_OUTPUTS
+    # every session-tab handler must emit the documented output tuple
+    handlers = [
+        block
+        for block in demo.fns.values()
+        if getattr(block.fn, "__name__", "") in _SESSION_HANDLERS
+    ]
+    assert handlers, "no session-tab handlers registered"
+    for handler in handlers:
+        assert len(handler.outputs) == len(SESSION_OUTPUT_ORDER)

@@ -24,7 +24,7 @@ from collections.abc import Sequence
 
 from langchain_core.messages import BaseMessage, SystemMessage
 
-#: Observation blocks appended by the execute node (core/graph.py).
+#: Observation blocks appended by the execute node (core/agent_graph.py).
 _OBSERVATION_RE = re.compile(r"<observation>(.*?)</observation>", re.DOTALL | re.IGNORECASE)
 
 #: Exit-code marker appended to failing observations (``[exit_code=N]``).

@@ -194,7 +194,7 @@ class AnalysisSpec(BaseModel):
 def _load_yaml(path: str | Path) -> dict[str, Any]:
     data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise ValueError(f"{path}: expected a YAML mapping at the top level")  # noqa: TRY004 - validating external YAML data, not a type error
+        raise ValueError(f"{path}: expected a YAML mapping at the top level")
     return data
 
 
@@ -227,26 +227,26 @@ def validate_analysis_against_pipeline(analysis: AnalysisSpec, pipeline: Pipelin
             errors.append(f"missing required parameter '{name}'")
 
     for name, value in analysis.parameters.items():
-        spec = declared.get(name)
-        if spec is None:
+        param = declared.get(name)
+        if param is None:
             continue
-        if spec.type == "bool":
+        if param.type == "bool":
             if not isinstance(value, bool):
                 errors.append(f"parameter '{name}': expected bool, got {type(value).__name__}")
-        elif spec.type == "int":
+        elif param.type == "int":
             if isinstance(value, bool) or not isinstance(value, int):
                 errors.append(f"parameter '{name}': expected int, got {type(value).__name__}")
-        elif spec.type == "float":
+        elif param.type == "float":
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 errors.append(f"parameter '{name}': expected float, got {type(value).__name__}")
-        elif spec.type == "str" and not isinstance(value, str):
+        elif param.type == "str" and not isinstance(value, str):
             errors.append(f"parameter '{name}': expected str, got {type(value).__name__}")
         if (
-            spec.range is not None
+            param.range is not None
             and isinstance(value, (int, float))
             and not isinstance(value, bool)
         ):
-            low, high = spec.range
+            low, high = param.range
             if not (low <= value <= high):
                 errors.append(f"parameter '{name}': value {value} is outside range [{low}, {high}]")
 

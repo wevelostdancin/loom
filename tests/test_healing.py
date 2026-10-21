@@ -414,9 +414,7 @@ class TestFailureObservation:
             # Plan §2.1: the failure observation is a <observation>-wrapped
             # JSON StageResult with the §1.2 payload inside `summary`.
             assert message.startswith("<observation>")
-            body = json.loads(
-                message.removeprefix("<observation>").removesuffix("</observation>")
-            )
+            body = json.loads(message.removeprefix("<observation>").removesuffix("</observation>"))
             assert body["stage"] == "run"
             assert body["status"] == "failed"
             assert body["summary"]["error_class"] == "oom"

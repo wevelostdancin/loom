@@ -82,6 +82,7 @@ def test_ready_ok_with_mocked_nextflow(client: TestClient) -> None:
     assert body["status"] == "ok"
     assert body["nextflow"] == "24.04.0"
     assert body["llm"] == "ok"
+    assert body["sqlite"] == "ok"
     assert body["minio"] == "not_configured"
 
 
@@ -134,7 +135,7 @@ def test_pipelines_lists_registry(client: TestClient) -> None:
     response = client.get("/pipelines")
     assert response.status_code == 200
     body = response.json()
-    names = [p["name"] for p in body["pipelines"]]
+    names = [p["name"] for p in body["entries"]]
     assert "rnaseq-de-rice" in names
     assert body["errors"] == []
 
@@ -368,7 +369,6 @@ def test_cost_zeros_and_report_is_honest_404(client: TestClient) -> None:
     assert cost.json() == {
         "session_id": session_id,
         "by_provider": [],
-        "total_cost_usd": 0.0,
         "total_compute_seconds": 0.0,
     }
 
@@ -580,6 +580,7 @@ def test_lifespan_resumes_on_startup_and_shuts_down_on_exit(tmp_path) -> None:
     assert spy.resume_calls == 1
     assert spy.shutdown_calls == 1
 
+
 def test_lifespan_closes_store_on_shutdown(tmp_path) -> None:
     """T10.9: the shutdown phase also closes the SessionStore connection."""
     config = LoomConfig(db_path=str(tmp_path / "loom.db"))
@@ -641,9 +642,7 @@ def test_json_log_formatter_includes_request_id() -> None:
     the request id from the contextvar."""
     from loom.server.api import JsonFormatter, request_id_var
 
-    record = logging.LogRecord(
-        "loom.test", logging.INFO, __file__, 1, "hello %s", ("world",), None
-    )
+    record = logging.LogRecord("loom.test", logging.INFO, __file__, 1, "hello %s", ("world",), None)
     formatter = JsonFormatter()
     token = request_id_var.set("rid-42")
     try:
@@ -655,3 +654,69 @@ def test_json_log_formatter_includes_request_id() -> None:
     assert payload["level"] == "INFO"
     assert payload["logger"] == "loom.test"
     assert "timestamp" in payload
+
+
+# ------------------------------------------------------- bind safety (P0-1, post-review)
+#
+# The agent executes LLM-generated Python in-process, so an unauthenticated
+# non-loopback bind is remote code execution. The rule is fail-closed with an
+# explicit opt-out for trusted lab networks.
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.53", "localhost", "::1", "[::1]"])
+def test_is_loopback_host_accepts_loopback(host: str) -> None:
+    from loom.server.api import is_loopback_host
+
+    assert is_loopback_host(host) is True
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "10.0.0.5", "lab.example.org", ""])
+def test_is_loopback_host_rejects_public_or_unknown(host: str) -> None:
+    from loom.server.api import is_loopback_host
+
+    assert is_loopback_host(host) is False
+
+
+def test_secure_bind_refuses_public_bind_without_token() -> None:
+    from loom.server.api import require_secure_bind
+
+    with pytest.raises(ValueError, match="LOOM_API_TOKEN"):
+        require_secure_bind("0.0.0.0", LoomConfig())
+
+
+def test_secure_bind_allows_public_bind_with_token() -> None:
+    from loom.server.api import require_secure_bind
+
+    require_secure_bind("0.0.0.0", LoomConfig(api_token="s3cret"))  # must not raise
+
+
+def test_secure_bind_allows_loopback_without_token() -> None:
+    from loom.server.api import require_secure_bind
+
+    require_secure_bind("127.0.0.1", LoomConfig())  # must not raise
+
+
+def test_secure_bind_honours_explicit_opt_out() -> None:
+    from loom.server.api import require_secure_bind
+
+    require_secure_bind("0.0.0.0", LoomConfig(allow_insecure_bind=True))  # must not raise
+
+
+def test_allow_insecure_bind_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOOM_ALLOW_INSECURE_BIND", "yes")
+    assert LoomConfig().allow_insecure_bind is True
+    monkeypatch.setenv("LOOM_ALLOW_INSECURE_BIND", "0")
+    assert LoomConfig().allow_insecure_bind is False
+
+
+def test_serve_exits_1_on_insecure_bind(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`loom serve --host 0.0.0.0` without a token must fail fast (P0-1)."""
+    from typer.testing import CliRunner
+
+    from loom.cli.main import app
+
+    monkeypatch.delenv("LOOM_API_TOKEN", raising=False)
+    monkeypatch.delenv("LOOM_ALLOW_INSECURE_BIND", raising=False)
+    result = CliRunner().invoke(app, ["serve", "--host", "0.0.0.0", "--no-worker"])
+    assert result.exit_code == 1
+    assert "LOOM_API_TOKEN" in result.output

@@ -3,7 +3,7 @@
 Rewritten from Biomni's ``agent/a1.py:1098-1143`` (tech-spec §2.3):
 
 - the ``<execute>``/``#!R``/``#!BASH``/``<solution>`` tag mechanics are kept
-  unchanged — they are the parsing contract with ``loom.core.graph``;
+  unchanged — they are the parsing contract with ``loom.core.agent_graph``;
 - the role is changed from "biomedical assistant" to an agro/biotech
   research assistant (plants, crops, agrobiotech analyses);
 - the PROTOCOL GENERATION block (a1.py:1152-1155) is dropped;

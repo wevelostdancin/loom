@@ -282,7 +282,9 @@ def test_get_sessions_by_batch(store: SessionStore) -> None:
             session_id, source="batch", batch_id="batch-a", analysis_yaml=analysis_yaml(f"a{i}")
         )
         time.sleep(0.001)  # distinct created_at → deterministic ordering
-    store.create_session(other, source="batch", batch_id="batch-b", analysis_yaml=analysis_yaml("z"))
+    store.create_session(
+        other, source="batch", batch_id="batch-b", analysis_yaml=analysis_yaml("z")
+    )
 
     sessions = store.get_sessions_by_batch("batch-a")
     assert [s["session_id"] for s in sessions] == batch_a

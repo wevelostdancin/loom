@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import uuid
 from pathlib import Path
+from typing import Any
 
 import typer
 import yaml
@@ -34,14 +35,14 @@ app = typer.Typer(
 )
 
 
-def _build_llm(config: LoomConfig):
+def _build_llm(config: LoomConfig) -> Any:
     """Create the chat model for ``loom run`` (tests monkeypatch this)."""
     from loom.llm.factory import get_llm
 
     return get_llm(config=config)
 
 
-def _build_runner_fn(config: LoomConfig):
+def _build_runner_fn(config: LoomConfig) -> Any:
     """Return the pipeline launch function for ``loom run`` (tests monkeypatch)."""
     from loom.app.runner import default_runner_fn
 
@@ -192,13 +193,13 @@ def _execute_analysis(
         )
         store.enqueue(session_id, INTERACTIVE_PRIORITY)
         run_once(store, service, config)  # worker dispatch — same as the server
-        if store.get_session(session_id)["status"] == "pending":
+        if _session_status(store, session_id) == "pending":
             raise RuntimeError("queue dispatch did not start the session")
         cursor = 0
         while True:
             service.wait(session_id)
             cursor = _print_new_steps(store, session_id, cursor)
-            session_status = store.get_session(session_id)["status"]
+            session_status = _session_status(store, session_id)
             if session_status != "waiting_hitl":
                 break
             _resolve_hitl_interactively(store, service, session_id)
@@ -218,7 +219,17 @@ def _execute_analysis(
         typer.echo(report)
 
 
-def _print_new_steps(store, session_id: str, cursor: int) -> int:
+def _session_status(store: Any, session_id: str) -> str:
+    """Session lifecycle status, or ``""`` for an unknown session.
+
+    ``store.get_session`` returns ``None`` for an unknown id; the CLI treats
+    that as "not pending" instead of raising ``TypeError`` on subscripting.
+    """
+    session = store.get_session(session_id)
+    return str(session["status"]) if session else ""
+
+
+def _print_new_steps(store: Any, session_id: str, cursor: int) -> int:
     """Echo new stage/agent_step events as ``[step]`` lines (§8 event log).
 
     Returns the advanced event cursor (``get_events`` ``after_seq`` semantics).
@@ -232,7 +243,7 @@ def _print_new_steps(store, session_id: str, cursor: int) -> int:
     return cursor
 
 
-def _resolve_hitl_interactively(store, service, session_id: str) -> None:
+def _resolve_hitl_interactively(store: Any, service: Any, session_id: str) -> None:
     """Resolve one HITL pause via terminal prompts, through the service (§4).
 
     Approve resumes the graph via :meth:`SessionRunnerService.approve`;
@@ -256,7 +267,7 @@ def _resolve_hitl_interactively(store, service, session_id: str) -> None:
         service.reject(session_id, hitl_type, comment)
 
 
-def _read_report(store, config: LoomConfig, session_id: str) -> str | None:
+def _read_report(store: Any, config: LoomConfig, session_id: str) -> str | None:
     """Read the Markdown provenance report from the artifact store (WP5, §14.2).
 
     ``None`` when the session has no report (no ``ground_truth`` in
@@ -265,11 +276,7 @@ def _read_report(store, config: LoomConfig, session_id: str) -> str | None:
     from loom.provenance.artifacts import LocalStore
 
     key = next(
-        (
-            row["minio_key"]
-            for row in store.get_artifacts(session_id)
-            if row["kind"] == "report"
-        ),
+        (row["minio_key"] for row in store.get_artifacts(session_id) if row["kind"] == "report"),
         None,
     )
     if key is None:
@@ -360,10 +367,7 @@ def references(
 
     unpinned: list[ReferenceEntry] = []
     for entry in entries:
-        identity = (
-            f"{entry.organism}/{entry.assembly} "
-            f"({entry.source} {entry.source_release})"
-        )
+        identity = f"{entry.organism}/{entry.assembly} ({entry.source} {entry.source_release})"
         if entry.sha256 == PLACEHOLDER_SHA256:
             unpinned.append(entry)
             typer.echo(f"UNPINNED  {identity}")
@@ -405,12 +409,19 @@ def serve(
         raise typer.Exit(code=1) from exc
 
     from loom.queue.worker import start_worker_thread
-    from loom.server.api import configure_json_logging, create_app
+    from loom.server.api import configure_json_logging, create_app, require_secure_bind
 
     configure_json_logging()  # T15: one-JSON-per-line logs with request ids
     config = LoomConfig()
     if registry_path is not None:
         config.registry_path = str(registry_path)
+    try:
+        # P0-1 (post-review hardening): never serve an unauthenticated
+        # non-loopback bind — the agent runs LLM-generated code in-process.
+        require_secure_bind(host, config)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     application = create_app(config)
 
     worker_thread = None

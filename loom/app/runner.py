@@ -7,7 +7,10 @@ so it belongs to the application layer (the CLI uses it too).
 
 from __future__ import annotations
 
-from loom.app.graph import RunResult
+from pathlib import Path
+from typing import Any
+
+from loom.app.session_graph import RunResult
 from loom.core.config import NextflowConfig
 from loom.runner.nextflow import run_pipeline, unregister_run, wait
 
@@ -15,11 +18,11 @@ __all__ = ["default_runner_fn"]
 
 
 def default_runner_fn(
-    request,
+    request: Any,
     nextflow_config: NextflowConfig,
     *,
     run_id: str,
-    work_dir,
+    work_dir: str | Path,
     resume: bool,
 ) -> RunResult:
     """Launch the pipeline through [loom/runner/nextflow.py](loom/runner/nextflow.py)

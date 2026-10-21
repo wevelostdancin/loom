@@ -201,7 +201,7 @@ def _run_async_in_thread(coro: Coroutine[Any, Any, Any]) -> Any:
         threads_before = set(threading.enumerate())
         try:
             outcome["result"] = asyncio.run(coro)
-        except Exception as e:  # noqa: BLE001 — captured and re-raised on the calling thread
+        except Exception as e:
             outcome["error"] = e
         _join_transport_threads(threads_before)
 
@@ -296,7 +296,7 @@ class McpClient:
                 continue
             try:
                 tools = await self._list_tools(params)
-            except Exception as exc:  # noqa: BLE001 — unreachable server is skipped, like a1.py:508-510
+            except Exception as exc:
                 logger.warning("MCP discovery failed for %s: %s", name, exc)
                 continue
             discovered[name] = [

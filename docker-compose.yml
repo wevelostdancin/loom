@@ -1,44 +1,102 @@
-# Loom API + queue worker (T15).
+# Loom API + queue worker + Gradio UI (T15).
 #
-# Build status: the Docker build was NOT executed locally (no Docker daemon
-# available in the dev environment) — the files are provided as-is and the
-# first `docker compose build` is expected to validate them.
+# Build status: `docker compose build` succeeds against Docker Engine 29.8.0 and
+# every service was verified running its compose command standalone (api
+# /health + /ready 200, worker liveness, ui serving :7860). `up -d` additionally
+# requires the project-root `.env` (see the Configuration note) — it is
+# gitignored and NOT in the repo, so a fresh checkout must create it first.
 #
 # uv.lock decision: uv.lock is .gitignore'd → not in the build context; the
 # image installs dependencies from pyproject.toml via pip (see the Dockerfile
 # header). Recommendation: un-ignore uv.lock and switch to
 # `uv sync --frozen --no-dev` for reproducible builds.
 #
-# Storage: both services share the `loom-data` volume, mounted at /data which
-# is the container working directory — the sqlite db (./loom.db), artifacts
-# (LOOM_ARTIFACT_ROOT=/data/runs) and Nextflow work dirs live there. Note the
-# single-connection-per-process sqlite limitation (README "Known limitations"):
-# WAL mode allows the two processes to share the file, but scale beyond a
-# couple of processes is not supported.
+# Configuration: every service that needs LLM/provider config loads the project
+# root `.env` through `env_file` (secrets are never hardcoded here). The
+# `environment:` blocks only carry container-internal values (paths, service
+# DNS) and take precedence over `env_file`.
+#
+# Storage: all services share the `loom-data` volume, mounted at /data, which
+# holds the sqlite db, artifacts (LOOM_ARTIFACT_ROOT=/data/runs) and Nextflow
+# work dirs. Note the single-connection-per-process sqlite limitation (README
+# "Known limitations"): WAL mode allows the processes to share the file, but
+# scale beyond a couple of processes is not supported.
 services:
   api:
     build: .
     ports:
       - "8000:8000"
     command: [ "loom", "serve", "--host", "0.0.0.0", "--port", "8000", "--no-worker" ]
+    env_file: .env
     environment:
-      - LOOM_API_TOKEN=${LOOM_API_TOKEN:-}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - LOOM_ARTIFACT_ROOT=/data/runs
+      # Shared sqlite queue DB on the loom-data volume so the API and the
+      # worker operate on the SAME file (overrides any .env value).
+      - LOOM_DB_PATH=/data/loom.db
+      # P0-1: a non-loopback bind requires a bearer token (fail-closed). The
+      # `:?` form makes compose itself refuse to start with a clear message.
+      - LOOM_API_TOKEN=${LOOM_API_TOKEN:?set LOOM_API_TOKEN in .env — the API binds 0.0.0.0 and the agent executes generated code}
     volumes:
       - loom-data:/data
+    # Liveness probe: /health is always 200 (process + event loop up). The
+    # deeper readiness probe (/ready: nextflow version + LLM key present) is
+    # intentionally NOT used here so a missing LLM key cannot flap the
+    # container; verify readiness with `curl http://localhost:8000/ready`.
+    healthcheck:
+      test: [ "CMD-SHELL", "curl -fsS http://localhost:8000/health >/dev/null || exit 1" ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     restart: unless-stopped
 
   worker:
     build: .
     command: [ "loom", "worker" ]
+    env_file: .env
     environment:
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - LOOM_ARTIFACT_ROOT=/data/runs
+      # Same shared sqlite queue DB as the api service (see above).
+      - LOOM_DB_PATH=/data/loom.db
     volumes:
       - loom-data:/data
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    # The worker exposes no HTTP port: liveness is the `loom worker` process
+    # itself (pgrep, provided by procps in the image).
+    healthcheck:
+      test: [ "CMD-SHELL", "pgrep -f 'loom worker' >/dev/null || exit 1" ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+
+  ui:
+    build: .
+    ports:
+      - "7860:7860"
+    command:
+      - "loom"
+      - "ui"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "7860"
+      - "--api-url"
+      - "http://api:8000"
+    env_file: .env
+    depends_on:
+      api:
+        condition: service_healthy
+    # Gradio serves its UI on / — a 200 there means the WSGI/ASGI app is up.
+    healthcheck:
+      test: [ "CMD-SHELL", "curl -fsS http://localhost:7860/ >/dev/null || exit 1" ]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
     restart: unless-stopped
 
 volumes:

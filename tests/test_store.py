@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from collections.abc import Generator
 
 import pytest
@@ -55,8 +56,9 @@ def test_update_status_rejects_invalid(store: SessionStore) -> None:
         store.update_status("s1", "bogus")
     with pytest.raises(ValueError, match="unknown session"):
         store.update_status("nope", "running")
-    assert SESSION_STATUSES == frozenset(
-        {"pending", "running", "waiting_hitl", "done", "failed", "cancelled"}
+    assert (
+        frozenset({"pending", "running", "waiting_hitl", "done", "failed", "cancelled"})
+        == SESSION_STATUSES
     )
 
 
@@ -133,14 +135,14 @@ def test_artifacts(store: SessionStore) -> None:
 
 def test_costs(store: SessionStore) -> None:
     assert store.get_costs("s1") == []
-    store.add_cost("s1", "Anthropic", 1000, 500, cost_usd=0.012, compute_seconds=3.5)
-    store.add_cost("s1", "Anthropic", 800, 200, cost_usd=0.008, compute_seconds=2.0)
+    store.add_cost("s1", "Anthropic", 1000, 500, compute_seconds=3.5)
+    store.add_cost("s1", "Anthropic", 800, 200, compute_seconds=2.0)
     costs = store.get_costs("s1")
     assert len(costs) == 2
     assert costs[0]["llm_provider"] == "Anthropic"
     assert costs[0]["input_tokens"] == 1000
     assert costs[0]["output_tokens"] == 500
-    assert costs[0]["cost_usd"] == pytest.approx(0.012)
+    assert "cost_usd" not in costs[0]
     assert costs[1]["compute_seconds"] == pytest.approx(2.0)
 
 
@@ -167,3 +169,52 @@ def test_memory_store_works() -> None:
         assert store.get_pending("s1")["type"] == "conclusion"
     finally:
         store.close()
+
+
+class TestClaimTaskAndEnqueue:
+    """P2-11: status check + enqueue must be one atomic store operation."""
+
+    def test_pending_session_is_claimed_and_queued(self, tmp_path) -> None:
+        store = SessionStore(str(tmp_path / "s.db"))
+        store.create_session("s1", source="interactive", task_text="do it")
+
+        assert store.claim_task_and_enqueue("s1", task_text="do it", priority=0) is True
+
+        queued = [row["session_id"] for row in store.list_queue()]
+        assert queued == ["s1"]
+
+    def test_second_claim_loses_the_race(self, tmp_path) -> None:
+        store = SessionStore(str(tmp_path / "s.db"))
+        store.create_session("s1", source="interactive", task_text="do it")
+        assert store.claim_task_and_enqueue("s1", task_text="do it", priority=0) is True
+        store.update_status("s1", "running")
+
+        # A concurrent submit that read `pending` before the worker started:
+        assert store.claim_task_and_enqueue("s1", task_text="do it", priority=0) is False
+        # The loser did not enqueue a second time: exactly one queue row.
+        assert [row["session_id"] for row in store.list_queue()] == ["s1"]
+
+    def test_unknown_session_is_not_claimed(self, tmp_path) -> None:
+        store = SessionStore(str(tmp_path / "s.db"))
+
+        assert store.claim_task_and_enqueue("nope", priority=0) is False
+        assert store.list_queue() == []
+
+    def test_concurrent_claims_enqueue_exactly_once(self, tmp_path) -> None:
+        store = SessionStore(str(tmp_path / "s.db"))
+        store.create_session("s1", source="interactive", task_text="do it")
+        results: list[bool] = []
+        barrier = threading.Barrier(8)
+
+        def worker() -> None:
+            barrier.wait(timeout=5)
+            results.append(store.claim_task_and_enqueue("s1", task_text="do it", priority=0))
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        assert results.count(True) == 1
+        assert [row["session_id"] for row in store.list_queue()] == ["s1"]

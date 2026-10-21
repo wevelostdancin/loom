@@ -2,31 +2,51 @@
 name = "loom"
 version = "0.1.0"
 description = "Reproducible agro/biotech analysis platform with audit"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+# Bounds policy (post-review hardening, P1-4): every direct dependency carries an
+# upper bound so a fresh install cannot silently jump a major version. The exact
+# versions used for reproducible builds live in `uv.lock` (committed, and used by
+# the Dockerfile via `uv sync --frozen`).
 dependencies = [
-    "langgraph>=0.2",
-    "langchain-core>=0.3",
-    "langgraph-checkpoint-sqlite",
-    "pydantic>=2",
-    "fastapi>=0.115",
-    "httpx",
-    "typer",
-    "pyyaml",
-    "mcp",
-    "uvicorn",      # loom serve (HTTP API, T0.10)
-    "matplotlib",   # нужен core/execution.py (графики из REPL)
+    "langgraph>=0.2,<2",
+    "langchain-core>=0.3,<2",
+    "langgraph-checkpoint-sqlite>=2,<4",
+    "pydantic>=2,<3",
+    "fastapi>=0.115,<1",
+    "httpx>=0.27,<1",
+    "typer>=0.9,<1",
+    "pyyaml>=6,<7",
+    "mcp>=1,<3",
+    "uvicorn>=0.30,<1",  # loom serve (HTTP API, T0.10)
+    "matplotlib>=3.8,<4",  # нужен core/execution.py (графики из REPL)
     # NOTE: nest-asyncio ЗАПРЕЩЁН (решение spike T0.1 — переписано на async)
 ]
 
 [project.optional-dependencies]
-provenance = ["rocrate"]  # WP5: RO-Crate ETL validation (lazy import, §14.2)
-llm-openai = ["langchain-openai"]
-llm-anthropic = ["langchain-anthropic"]
-llm-ollama = ["langchain-ollama"]
-llm-bedrock = ["langchain-aws"]
-web = ["gradio>=5,<6"]
-dev = ["pytest", "pytest-asyncio", "ruff"]
+provenance = ["rocrate>=0.9,<1"]  # WP5: RO-Crate ETL validation (lazy import, §14.2)
+llm-openai = ["langchain-openai>=0.2,<2"]
+llm-anthropic = ["langchain-anthropic>=0.3,<2"]
+llm-ollama = ["langchain-ollama>=0.2,<2"]
+llm-bedrock = ["langchain-aws>=0.2,<2"]
+web = ["gradio>=5,<6", "plotly>=5,<6"]
+dev = [
+    "pytest>=8,<10",
+    "pytest-asyncio>=0.23,<2",
+    "pytest-timeout>=2,<3",
+    "pytest-cov>=5,<8",
+    "mypy>=1.11,<2",
+    "types-PyYAML",
+    "ruff>=0.6,<1",
+]
 
 [project.scripts]
 loom = "loom.cli.main:app"  # typer.Typer() is callable — works as entry point
@@ -40,7 +60,71 @@ include = ["loom*", "web*"]  # web* — Gradio demo (WP8), imported by `loom ui`
 
 [tool.ruff]
 line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# B (bugbear), I (import order), UP (pyupgrade), SIM (simplify), RUF (pyflakes++
+# correctness/performance) — the rules that catch real defects in a codebase that
+# executes model output.
+select = ["E", "F", "W", "B", "I", "UP", "SIM", "RUF"]
+# E501: line length is enforced by the formatter, not the linter.
+# RUF001/002/003: the project documents in Russian — Cyrillic look-alikes are
+# intentional, not typos.
+ignore = ["E501", "RUF001", "RUF002", "RUF003"]
 
 [tool.ruff.lint.per-file-ignores]
 # typer idiom: function calls in argument defaults (official typer pattern)
 "loom/cli/*" = ["B008"]
+# P2-10: back-compat shims re-export the renamed graph modules.
+"loom/core/graph.py" = ["F401", "F403", "F405"]
+"loom/app/graph.py" = ["F401", "F403", "F405"]
+# Tests spawn processes and assert on purpose.
+"tests/*" = ["S101", "S603", "S607"]
+"ci/*" = ["S101"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["loom", "web", "tests"]
+
+[tool.mypy]
+# Syntax level for the checker, not the supported runtime: numpy ships PEP 695
+# stubs that mypy refuses to parse below 3.12. Runtime support stays 3.11+
+# (requires-python) and ruff's target-version enforces 3.11-compatible syntax.
+python_version = "3.12"
+# The dependency surface (langchain/langgraph/gradio/rocrate) ships partial or no
+# annotations; their calls are checked loosely, our own modules are not.
+ignore_missing_imports = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+show_error_codes = true
+exclude = ["^\\.venv/", "^loom_work/", "^runs/"]
+
+[[tool.mypy.overrides]]
+module = ["web.*", "tests.*"]
+disallow_untyped_defs = false
+
+# Scientific/numeric stacks ship PEP 695 stub syntax (numpy) that mypy refuses to
+# parse under python_version="3.11"; loom imports them lazily, never in its own
+# type-checked signatures, so their stubs are skipped rather than followed.
+[[tool.mypy.overrides]]
+module = ["numpy", "numpy.*", "pandas", "pandas.*", "matplotlib", "matplotlib.*"]
+follow_imports = "skip"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# A hung test must fail the job instead of stalling CI (post-review, P1-7).
+timeout = 1800
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.coverage.run]
+source = ["loom"]
+branch = true
+omit = ["loom/mcp/*", "web/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true

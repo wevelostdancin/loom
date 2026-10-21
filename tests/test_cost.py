@@ -1,10 +1,10 @@
-"""Tests for WP6 cost tracking (plan §2 WP6; §6 product-plan budget < $10).
+"""Tests for WP6 token tracking (plan §2 WP6).
 
 Covers: token extraction from LLM responses (exact usage and the estimated
-fallback), the :class:`CostTrackingLLM` wrapper on fake LLMs, the price list
-(``cost_per_mtok``, Ollama = 0), the store aggregate
-(``get_cost_summary``), the ``GET /sessions/{id}/cost`` endpoint and the
-runner-service wiring that lands costs in the ``costs`` table on a fake run.
+fallback), the :class:`CostTrackingLLM` wrapper on fake LLMs, provider
+detection, the store aggregate (``get_cost_summary``), the
+``GET /sessions/{id}/cost`` endpoint and the runner-service wiring that lands
+token usage in the ``costs`` table on a fake run. No USD is computed.
 """
 
 from __future__ import annotations
@@ -14,16 +14,14 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage
 
 import loom.server.api as api_module
-from loom.core.config import DEFAULT_COST_PER_MTOK, LoomConfig
+from loom.core.config import LoomConfig
 from loom.llm.cost import (
     CostTrackingLLM,
     UsageRecord,
-    compute_cost_usd,
     detect_provider,
     estimate_tokens,
     extract_usage,
-    price_for_model,
-    render_cost_summary,
+    render_usage_summary,
 )
 from loom.queue.worker import run_once
 from loom.server.api import create_app
@@ -124,37 +122,17 @@ class TestCostTrackingLLM:
             _ = wrapper.__deepcopy__
 
 
-# --- pricing (WP6: cost_per_mtok, Ollama = 0, unknown = 0) ---------------------
+# --- provider detection (WP6) --------------------------------------------------
 
 
-class TestPricing:
-    """Price list lookups never raise; unknown and local models cost 0."""
-
-    def test_known_model_price(self) -> None:
-        assert price_for_model("claude-sonnet-4-5", DEFAULT_COST_PER_MTOK) == 3.0
-
-    def test_unknown_model_is_zero(self) -> None:
-        assert price_for_model("mystery-model-v9", DEFAULT_COST_PER_MTOK) == 0.0
-
-    def test_ollama_model_is_zero(self) -> None:
-        assert price_for_model("llama3:8b", DEFAULT_COST_PER_MTOK) == 0.0
-        assert detect_provider("llama3:8b") == "Ollama"
-
-    def test_compute_cost_usd(self) -> None:
-        assert compute_cost_usd(1_000_000, 1_000_000, 3.0) == pytest.approx(6.0)
-        assert compute_cost_usd(1000, 500, 0.0) == 0.0
-
-    def test_config_default_price_list(self) -> None:
-        config = LoomConfig()
-        assert config.cost_per_mtok["claude-sonnet-4-5"] == 3.0
-        assert config.cost_per_mtok["gpt-4o-mini"] == 0.15
-        # Local Ollama models are absent from the list → 0, never a raise.
-        assert price_for_model("gpt-oss:20b", config.cost_per_mtok) == 0.0
+class TestDetectProvider:
+    """Provider labels for the ``costs`` table; unknown names default to Ollama."""
 
     def test_detect_provider(self) -> None:
         assert detect_provider("claude-3-5-sonnet-20241022") == "Anthropic"
         assert detect_provider("gpt-4o") == "OpenAI"
         assert detect_provider("anything", "Groq") == "Groq"
+        assert detect_provider("llama3:8b") == "Ollama"
 
 
 # --- store aggregate (WP6: get_cost_summary) -----------------------------------
@@ -171,15 +149,14 @@ class TestGetCostSummary:
     def test_empty_session_yields_zeros(self, store: SessionStore) -> None:
         assert store.get_cost_summary("s1") == {
             "by_provider": {},
-            "total_cost_usd": 0.0,
             "total_compute_seconds": 0.0,
         }
 
     def test_aggregates_by_provider(self, store: SessionStore) -> None:
         store.create_session("s1", source="interactive")
-        store.add_cost("s1", "Anthropic", 1000, 500, cost_usd=0.012, compute_seconds=0.0)
-        store.add_cost("s1", "Anthropic", 800, 200, cost_usd=0.008, compute_seconds=0.0)
-        store.add_cost("s1", "compute", 0, 0, cost_usd=0.0, compute_seconds=3.5)
+        store.add_cost("s1", "Anthropic", 1000, 500, compute_seconds=0.0)
+        store.add_cost("s1", "Anthropic", 800, 200, compute_seconds=0.0)
+        store.add_cost("s1", "compute", 0, 0, compute_seconds=3.5)
         summary = store.get_cost_summary("s1")
         assert summary["by_provider"]["Anthropic"] == {
             "input_tokens": 1800,
@@ -189,26 +166,24 @@ class TestGetCostSummary:
         # T11.2: the compute pseudo-provider is not LLM usage — excluded
         # from by_provider, but its seconds still count toward the total.
         assert "compute" not in summary["by_provider"]
-        assert summary["total_cost_usd"] == pytest.approx(0.02)
         assert summary["total_compute_seconds"] == pytest.approx(3.5)
 
 
-class TestRenderCostSummary:
-    """Markdown cost section body for the WP5 report."""
+class TestRenderUsageSummary:
+    """Markdown usage section body for the WP5 report (tokens only)."""
 
     def test_empty_summary(self) -> None:
-        assert render_cost_summary({"by_provider": {}}) == "_No LLM usage recorded._"
+        assert render_usage_summary({"by_provider": {}}) == "_No LLM usage recorded._"
 
     def test_renders_providers_and_totals(self) -> None:
         summary = {
             "by_provider": {"Anthropic": {"input_tokens": 1500, "output_tokens": 800, "calls": 2}},
-            "total_cost_usd": 0.0069,
             "total_compute_seconds": 5.5,
         }
-        text = render_cost_summary(summary)
+        text = render_usage_summary(summary)
         assert "- `Anthropic`: 1500 in / 800 out tokens (2 calls)" in text
-        assert "total cost: $0.0069" in text
         assert "compute time: 5.5 s" in text
+        assert "cost" not in text.lower()
 
 
 # --- HTTP endpoint (WP6: GET /sessions/{id}/cost) -------------------------------
@@ -236,15 +211,14 @@ class TestCostEndpoint:
         assert response.json() == {
             "session_id": session_id,
             "by_provider": [],
-            "total_cost_usd": 0.0,
             "total_compute_seconds": 0.0,
         }
 
     def test_with_records_returns_aggregate(self, client: TestClient) -> None:
         session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
         store: SessionStore = client.app.state.store  # type: ignore[attr-defined]
-        store.add_cost(session_id, "Anthropic", 1000, 500, cost_usd=0.012, compute_seconds=0.0)
-        store.add_cost(session_id, "compute", 0, 0, cost_usd=0.0, compute_seconds=2.5)
+        store.add_cost(session_id, "Anthropic", 1000, 500, compute_seconds=0.0)
+        store.add_cost(session_id, "compute", 0, 0, compute_seconds=2.5)
         response = client.get(f"/sessions/{session_id}/cost")
         assert response.status_code == 200
         body = response.json()
@@ -253,7 +227,7 @@ class TestCostEndpoint:
         assert body["by_provider"] == [
             {"llm_provider": "Anthropic", "input_tokens": 1000, "output_tokens": 500, "calls": 1},
         ]
-        assert body["total_cost_usd"] == pytest.approx(0.012)
+        assert "total_cost_usd" not in body
         assert body["total_compute_seconds"] == pytest.approx(2.5)
 
 
@@ -286,12 +260,12 @@ class TestRunnerWritesCosts:
 
         summary = app.state.store.get_cost_summary(session_id)
         # FakeLLM responses carry no usage block → estimated tokens recorded
-        # under the detected provider (claude-* → Anthropic, price 3.0/MTok).
+        # under the detected provider (claude-* → Anthropic).
         llm_row = summary["by_provider"]["Anthropic"]
         assert llm_row["calls"] >= 1
         assert llm_row["input_tokens"] > 0
         assert llm_row["output_tokens"] > 0
-        assert summary["total_cost_usd"] > 0.0
+        assert "total_cost_usd" not in summary
         # One compute_seconds row per drive (graph start → done); T11.2: it is
         # not LLM usage, so it never shows up in by_provider.
         assert "compute" not in summary["by_provider"]
@@ -300,5 +274,5 @@ class TestRunnerWritesCosts:
 
         # The endpoint serves the same aggregate.
         body = client.get(f"/sessions/{session_id}/cost").json()
-        assert body["total_cost_usd"] == pytest.approx(summary["total_cost_usd"])
+        assert "total_cost_usd" not in body
         assert body["total_compute_seconds"] == pytest.approx(summary["total_compute_seconds"])

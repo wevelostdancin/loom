@@ -2,7 +2,7 @@
 
 Extracted from [loom/server/runner_service.py](loom/server/runner_service.py)
 (T14): the loop itself belongs to the healing domain, not to the server
-service. The graph stage node ([loom/app/graph.py](loom/app/graph.py)) calls
+service. The graph stage node ([loom/app/session_graph.py](loom/app/session_graph.py)) calls
 :func:`heal_with_strategies` after a failed pipeline run.
 """
 
@@ -21,7 +21,7 @@ from loom.healing.strategies import (
 from loom.runner.nextflow import PipelineRunRequest
 
 if TYPE_CHECKING:
-    from loom.app.graph import RunResult
+    from loom.app.session_graph import RunResult
     from loom.core.config import NextflowConfig
 
 #: Max self-healing interventions per run (WP4, plan §2: «макс. 2 вмешательства»).

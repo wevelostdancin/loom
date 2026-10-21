@@ -1,76 +1,713 @@
-# loom
+# Loom
 
 Reproducible agro/biotech analysis platform with audit.
 
-> Attribution: core based on [Biomni](https://github.com/snap-stanford/biomni) (snap-stanford), Apache-2.0.
+> **Attribution:** the core is based on [Biomni](https://github.com/snap-stanford/biomni) (snap-stanford), Apache-2.0. This repository is Apache-2.0 as well; see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+
+---
+
+## What is Loom?
+
+Loom is an internal laboratory platform that turns a natural-language analysis request (or an explicit
+`analysis.yaml`) into a **reproducible, audited pipeline run**:
+
+1. it **selects** a matching pipeline from a registry (LLM classifier, with a keyword fallback and a
+   human-in-the-loop escape hatch);
+2. it **plans** the run and validates parameters against the pipeline's declared schema;
+3. it **runs** the pipeline with Nextflow (shell-free `subprocess` + a YAML params-file);
+4. it **self-heals** common failures (out-of-memory, missing index, version mismatch, then one agent
+   retry, then a manual-review gate);
+5. it produces a **provenance trail** — RO-Crate 1.1 metadata plus a Markdown report with verdicts,
+   metrics-vs-thresholds, interventions and cost.
+
+The stated design principle is *"one core, many pipelines, the agent is the selector"*: adding a new
+pipeline means adding a registry entry, not rewriting the core.
+
+**Status:** MVP, version **0.1.0**. The platform is functional end-to-end with two registered
+pipelines, but real pipeline runs are currently blocked on reference-data pinning (see
+[MVP status & known limitations](#mvp-status--known-limitations) and
+[Reference registry](#reference-registry)).
+
+---
+
+## Features
+
+Implemented in the current MVP:
+
+- **LangGraph agent core** with explicit human-in-the-loop (HITL) gates and a reject-and-retry flow.
+- **LLM pipeline selector** — classifies a task against the registry, escalates to a 3-sample vote when
+  the first answer is ambiguous, falls back to a keyword-ranked top-3 for HITL, and supports an
+  **agent-only answer path** when no registry pipeline fits.
+- **Pipeline registry** with **two** entry types: `rnaseq-de-rice` (RNA-seq differential expression)
+  and `ampliseq-16s-soil` (16S soil amplicon metagenomics).
+- **Shell-free Nextflow runner** — the pipeline is invoked via `subprocess.Popen` with an argument
+  list and a params-file (never a shell string), with pydantic parameter validation.
+- **Durable SQLite store** (WAL) + a **queue worker** + a **batch API** for many analyses at once.
+- **SSE streaming** of graph progress, with replay via `Last-Event-ID` and keep-alive.
+- **Self-healing v0** — OOM (memory doubling up to 64 GB), missing index, and version-mismatch
+  strategies, one agent retry, then a manual-review HITL gate.
+- **Provenance** — 5 verdict types, RO-Crate 1.1 ETL, and a Markdown report per run.
+- **Cost tracking** — per-provider token and USD accounting, exposed via `GET /sessions/{id}/cost`.
+- **Gradio web UI** (thin client over the HTTP API).
+- **Typer CLI** (`loom run / validate / pipelines / references / serve / worker / ui`).
+- **HTTP API** with optional bearer auth, JSON logging, request ids and a Prometheus `/metrics`.
+- **Selector accuracy benchmark + CI guards**, and a **Docker/compose** bring-up with a headless JVM +
+  Nextflow **baked into the image**.
+
+---
 
 ## Repository structure
 
-```
-loom/            # core package
-  core/          # agent graph, execution, self-critic
-  llm/           # LLM factory (OpenAI / Anthropic / Ollama / Bedrock)
-  mcp/           # MCP client
-  selector/      # model selection
-  registry/      # tool registry
-  runner/        # pipeline runner
-  queue/         # job queue
-  healing/       # self-healing / recovery
-  provenance/    # audit & provenance
-  server/        # FastAPI server
-pipelines/       # reproducible analysis pipelines
-references/      # reference data
-web/             # web UI (gradio)
-cli/             # CLI (typer) — enabled in T0.10
-benchmarks/      # synthetic & eval_selector benchmarks
-ci/              # CI helpers
-tests/           # test suite
-plans/           # tech-spec-mvp.md, product-plan.md
+```text
+loom/                       # core package
+  app/                      # graph wiring, checkpointer, reference/runner adapters
+  cli/                      # typer CLI entry point (loom/cli/main.py)
+  core/                     # LangGraph agent graph, execution, context, observations, self-critic
+    prompts/                # system prompt + templates
+  healing/                  # self-healing strategies + orchestration
+  llm/                      # LLM factory (provider detection) + cost accounting
+  mcp/                      # MCP client — isolated module, NOT wired into the graph (v2.0)
+  provenance/               # verdicts, RO-Crate ETL, Markdown report, artifact store
+  queue/                    # durable queue worker + batch orchestration
+  registry/                 # pipeline/analysis loaders, index, analysis-type enum, references
+  runner/                   # shell-free Nextflow runner, params validation, trace streaming
+  selector/                 # LLM pipeline selector + keyword fallback
+  server/                   # FastAPI app, sqlite store, events, metrics, runner service
+pipelines/                  # pipeline registry entries (pipeline.yaml + per-pipeline README)
+references/                 # reference registry (registry.yaml)
+web/                        # Gradio demo (HTTP client shell; no core imports)
+benchmarks/                 # synthetic example + eval_selector accuracy benchmark
+ci/                         # CI guards (check_mcp_isolation, check_forbidden_deps) + regression.yml
+tests/                      # pytest suite
+plans/                      # design & planning documents
+Dockerfile                  # API/worker/UI image (headless JVM + Nextflow 24.10.0)
+docker-compose.yml          # api + worker + ui services
+pyproject.toml              # packaging, dependencies, extras, console script
 ```
 
-## Quick start
+---
+
+## Prerequisites
+
+| Requirement | Needed for | Notes |
+|---|---|---|
+| **Python >= 3.11** + `pip` (or `uv`) | every path | the Docker image uses Python 3.12; CI covers 3.11 and 3.13 |
+| **Docker + Docker Compose** | the container path | Compose v2 (`docker compose ...`) |
+| **JVM + Nextflow** | native **non-Docker** real runs | only if you run outside the container; the image already includes a headless JVM + Nextflow 24.10.0 |
+| **An LLM provider key** | planning/selection/interpretation | Anthropic, OpenAI, Azure OpenAI, Gemini, Groq, Bedrock, a local Ollama, or any OpenAI-compatible endpoint |
+
+Supported providers and where their credentials come from:
+
+| Provider | Credential env var(s) | Extra |
+|---|---|---|
+| Anthropic | `ANTHROPIC_API_KEY` | `loom[llm-anthropic]` |
+| OpenAI | `OPENAI_API_KEY` | `loom[llm-openai]` |
+| Azure OpenAI | `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT` | `loom[llm-openai]` |
+| Gemini | `GEMINI_API_KEY` | `loom[llm-openai]` |
+| Groq | `GROQ_API_KEY` | `loom[llm-openai]` |
+| Bedrock | `AWS_REGION` (+ AWS credentials) | `loom[llm-bedrock]` |
+| Ollama | *(none — local)* | `loom[llm-ollama]` |
+| Custom (OpenAI-compatible) | `LOOM_CUSTOM_API_KEY` + `LOOM_CUSTOM_BASE_URL` | `loom[llm-openai]` |
+
+---
+
+## Configuration
+
+Configuration is read from environment variables (with `LoomConfig` defaults). The most important ones:
+
+| Env var | Purpose | Default |
+|---|---|---|
+| `LOOM_LLM_MODEL` / `LOOM_LLM` | model name used for planning/selection/interpretation | `claude-sonnet-4-5` |
+| `LOOM_SOURCE` | force the provider (`OpenAI`, `AzureOpenAI`, `Anthropic`, `Ollama`, `Gemini`, `Bedrock`, `Groq`, `Custom`) | auto-detected from the model name |
+| `LOOM_CUSTOM_BASE_URL` | base URL for the `Custom` OpenAI-compatible provider | *(none — required for `Custom`)* |
+| `LOOM_CUSTOM_API_KEY` | API key for the `Custom` provider | *(none)* |
+| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `GROQ_API_KEY` / `AZURE_OPENAI_API_KEY` | provider credentials (see the table above) | *(none)* |
+| `LOOM_DB_PATH` | SQLite database (queue, sessions, events, verdicts, artifacts, costs) | `./loom.db` |
+| `LOOM_ARTIFACT_ROOT` | root for run artifacts (`report.md`, RO-Crate metadata) | `./runs` |
+| `LOOM_API_TOKEN` | bearer token protecting the HTTP API. **Required** for any non-loopback bind (`loom serve --host 0.0.0.0` refuses to start without it); unset is only allowed on loopback | *(none)* |
+| `LOOM_ALLOW_INSECURE_BIND` | opt out of the fail-closed bind check (`1/true/yes/on`) — token optional even off-loopback; a warning is logged | `false` |
+| `LOOM_REGISTRY_PATH` | pipeline registry directory | `./pipelines` |
+| `LOOM_REFERENCES_PATH` | reference registry file or directory | `./references` |
+| `LOOM_AGENT_FALLBACK` | enable the agent-only answer path (`1/true/yes/on`) | `true` |
+| `LOOM_TEMPERATURE` / `LOOM_TIMEOUT_SECONDS` | LLM temperature / run timeout | `0.7` / `600` |
+
+Other recognized variables (see [`loom/core/config.py`](loom/core/config.py) for the full list):
+`LOOM_PATH`, `LOOM_DATA_PATH`.
+
+> **Docker Compose prerequisite:** `docker compose up -d` requires a **project-root `.env` file**.
+> It is `.gitignore`d and is **not** committed, so a fresh checkout must create it first. The compose
+> `environment:` blocks (container-internal paths such as `LOOM_ARTIFACT_ROOT=/data/runs` and
+> `LOOM_DB_PATH=/data/loom.db`) take precedence over any value in `.env`.
+
+**Never commit real keys.** Create `.env` with placeholders and fill in your own values locally:
+
+```dotenv
+# .env — example (values shown are placeholders; use your own)
+LOOM_LLM_MODEL=<your-model-name>
+LOOM_SOURCE=Custom
+LOOM_CUSTOM_BASE_URL=https://<your-openai-compatible-endpoint>
+LOOM_CUSTOM_API_KEY=<your-key>
+
+# Alternatives:
+# ANTHROPIC_API_KEY=<your-key>      # then set LOOM_LLM_MODEL=claude-sonnet-4-5
+# OPENAI_API_KEY=<your-key>         # then set LOOM_LLM_MODEL=gpt-4o
+```
+
+---
+
+## Quick start — Docker (recommended)
+
+The image already ships a headless JVM and Nextflow 24.10.0, so the container path needs no host-side
+bioinformatics toolchain.
 
 ```bash
-pip install -e ".[dev,llm-anthropic]"
-pytest
+# 1. Clone
+git clone <your-repo-url> loom
+cd loom
+
+# 2. Create the project-root .env (required by compose; see Configuration above)
+cat > .env <<'EOF'
+LOOM_LLM_MODEL=<your-model-name>
+LOOM_SOURCE=Custom
+LOOM_CUSTOM_BASE_URL=https://<your-openai-compatible-endpoint>
+LOOM_CUSTOM_API_KEY=<your-key>
+EOF
+
+# 3. Build the image (installs [web,dev,llm-openai,provenance])
+docker compose build
+
+# 4. Start api + worker + ui
+docker compose up -d
 ```
 
-## HTTP API authentication
+Verify the stack:
 
-`loom serve` starts the FastAPI server. By default it runs in open local dev mode; set `LOOM_API_TOKEN=<token>` to require `Authorization: Bearer <token>` on every endpoint except `GET /health` and `GET /ready` (missing/wrong token → 401).
+```bash
+# Liveness — always 200 once the process + event loop are up
+curl -s http://localhost:8000/health
 
-## Observability (T15)
+# Readiness — Nextflow version + LLM key present + sqlite writable
+curl -s http://localhost:8000/ready
+```
 
-- **Request ids**: every HTTP request gets an `X-Request-ID` (an incoming `X-Request-ID` header is echoed, otherwise a fresh uuid4 hex is generated). The id is returned in the response header and attached to every log record emitted while the request is in flight.
-- **JSON logging**: `loom serve` and `loom worker` emit one JSON object per line (`timestamp`, `level`, `logger`, `message`, `request_id`, plus `exc_info` on errors) — ready for `jq` or a log shipper.
-- **Metrics**: `GET /metrics` (bearer-token protected like the other endpoints) exposes the Prometheus text format, computed at scrape time from the durable store:
-  - `loom_sessions_total{status="pending|running|waiting_hitl|done|failed|cancelled"}` — sessions per lifecycle status;
-  - `loom_run_duration_seconds_sum` / `loom_run_duration_seconds_count` — wall-clock run durations (summary, from `costs.compute_seconds`);
-  - `loom_session_errors_total` — session error events (LLM and graph failures surface as `kind='error'` events).
-- **Docker**: `Dockerfile` + `docker-compose.yml` run the API (`loom serve --no-worker`) and a queue worker (`loom worker`) sharing a sqlite volume. Note: `uv.lock` is currently `.gitignore`d, so the image installs from `pyproject.toml` via pip; un-ignore `uv.lock` and switch to `uv sync --frozen` for reproducible builds.
+Open:
 
-## Reference registry (domain-expert data task)
+- **Web UI:** <http://localhost:7860>
+- **API docs (Swagger):** <http://localhost:8000/docs>
 
-Reference genomes/annotations live in [references/registry.yaml](references/registry.yaml) and are identified by 4 keys — `(organism, assembly, source, source_release)` — the same keys an `analysis.yaml` uses in its `reference:` block. **Filling in the real `sha256` checksums is a domain-expert data task**: until the expert pins a reference, its `sha256` is the literal `PLACEHOLDER` stub (loading the registry emits an explicit `UserWarning`).
+Tail logs and manage the stack:
+
+```bash
+docker compose logs -f            # all services
+docker compose logs -f api        # just the API
+docker compose ps                 # service status + health
+docker compose down               # stop and remove containers (keeps the data volume)
+docker compose down -v            # stop and remove the named volume too (destructive)
+```
+
+### About `/ready` returning 503
+
+`GET /ready` fails (503) when any readiness dependency is missing. In the Docker image the JVM and
+Nextflow are baked in, so a 503 in-container usually means:
+
+- **no LLM key** — the provider credential for the selected model is absent from `.env`; or
+- **sqlite not writable** — the `/data` volume is not mounted/writable.
+
+When running **natively outside Docker**, a 503 also appears if **Nextflow/JVM is not on `PATH`**
+(or not configured) — see [`loom/runner/nextflow.py`](loom/runner/nextflow.py).
+
+> **Note:** the [`Dockerfile`](Dockerfile) is built (not pushed) by the `docker` job of
+> [`.github/workflows/regression.yml`](.github/workflows/regression.yml); the build is reproducible
+> because it installs strictly from the committed `uv.lock` (`uv sync --frozen`).
+
+---
+
+## Quick start — local (no Docker)
+
+```bash
+# 1. Virtual environment
+python -m venv .venv
+source .venv/bin/activate
+
+# 2. Editable install (add extras as needed)
+pip install -e ".[dev,llm-anthropic]"     # dev + Anthropic provider
+# add "web" for the Gradio UI:            pip install -e ".[dev,llm-anthropic,web]"
+# add "provenance" for RO-Crate validation: pip install -e ".[dev,llm-anthropic,provenance]"
+
+# 3. Run the test suite (offline; no API keys needed)
+pytest
+# or: .venv/bin/python -m pytest tests/ -q
+```
+
+Then use the CLI, server or UI:
+
+```bash
+loom --version                 # loom 0.1.0
+loom pipelines                 # list registry entries
+loom references                # reference pin status (exit 1 while unpinned)
+loom serve                     # FastAPI on 127.0.0.1:8000 + queue worker thread
+loom ui                        # Gradio UI on 127.0.0.1:7860 (needs loom[web])
+```
+
+> `uv.lock` **is** committed: `uv sync --frozen --extra dev --extra web` reproduces the exact CI
+> environment, and `uv lock --check` fails when `pyproject.toml` and the lock drift apart. Plain
+> `pip install -e ...` works too if you prefer it.
+
+---
+
+## Using Loom (MVP)
+
+### End-to-end workflow
+
+```text
+START
+  → select_pipeline            # explicit pipeline forwarded, or LLM classifies the task
+      → [approve_pipeline_choice?]   # HITL, only on a low-confidence selector fallback
+  → plan                       # LLM produces a JSON plan (Markdown rendered outside the LLM)
+      → [approve_plan?]              # HITL gate
+  → prepare_params             # validate against pipeline parameters
+      → [approve_params?]            # HITL gate
+  → prepare_run                # build the Nextflow invocation
+  → run_pipeline               # shell-free runner
+      → [manual_review]              # HITL after self-healing is exhausted
+  → generate ⇄ execute         # agent produces + runs code (REPL, unsandboxed)
+  → interpret                  # metrics vs thresholds → verdicts
+      → [approve_conclusion?]        # HITL gate
+  → END
+```
+
+_When `analysis.yaml` has no `ground_truth`, no verdict is computed (and the report omits it)._
+
+Self-healing runs **up to two interventions** (memory doubling for OOM up to 64 GB, missing-index,
+version-mismatch), then **one agent retry**, then the **manual-review** HITL gate.
+
+### CLI
+
+| Command | Description |
+|---|---|
+| `loom --version` | print the version |
+| `loom validate <path>` | validate a `pipeline.yaml` or `analysis.yaml` (`schema_version: 1`) |
+| `loom pipelines` | list the registry (name, version, analysis_type, description) |
+| `loom references [--registry PATH]` | list reference entries, flag unpinned `sha256` |
+| `loom run <analysis.yaml> [--db PATH] [--task TEXT]` | run an analysis via the server's execution path |
+| `loom serve [--host] [--port] [--registry-path PATH] [--no-worker]` | FastAPI + queue worker |
+| `loom worker [--interval-s 1.0]` | queue worker loop without the HTTP API |
+| `loom ui [--api-url URL] [--host] [--port] [--share]` | Gradio demo (needs `loom[web]`) |
+
+Examples:
+
+```bash
+loom validate benchmarks/synthetic/example_analysis.yaml
+loom pipelines
+loom references
+
+# Explicit-pipeline path (analysis.yaml has `pipeline: rnaseq-de-rice`)
+loom run benchmarks/synthetic/example_analysis.yaml
+
+# Selector path (analysis.yaml has `pipeline: null`; supply the task on the CLI)
+loom run my_selector_run.yaml --task "Run differential expression on my rice RNA-seq counts"
+```
+
+`loom run` streams `[step]` lines, resolves HITL gates interactively (approve / reject-with-comment),
+and prints the Markdown report at the end. It exits **0** on success and **1** on validation or
+pipeline failure.
+
+### `analysis.yaml` examples
+
+The schema is defined by `AnalysisSpec` in [`loom/registry/loader.py`](loom/registry/loader.py).
+Required top-level keys are `schema_version`, `session`, and `inputs`; `pipeline`, `reference`,
+`parameters`, `ground_truth`, `hitl` and `follow_up` are optional (unknown keys are rejected). The
+selector path is driven by `pipeline: null` **plus** a task string supplied via `--task` (CLI) or
+`task_text` (API) — the task is **not** a YAML field.
+
+Explicit pipeline:
+
+```yaml
+# analysis-explicit.yaml
+schema_version: 1
+pipeline: rnaseq-de-rice          # explicit → forwarded to the pipeline
+session: sess_rice_001            # human-readable label (a unique id is derived per run)
+inputs:
+  fastq_dir: /data/lab/rice_stress/raw/
+  samplesheet: /data/lab/rice_stress/samples.csv
+reference:                        # required because rnaseq-de-rice sets reference_required: true
+  organism: Oryza_sativa
+  assembly: IRGSP-1.0
+  source: Ensembl Plants
+  source_release: "release 59"
+parameters:
+  contrast: stress_vs_control
+  min_quality: 20
+  paired_end: true
+hitl:
+  approve_plan: true
+  approve_params: true
+  approve_conclusion: false
+follow_up: null                   # pipeline chaining is v1.0; must be null in the MVP
+```
+
+Selector path:
+
+```yaml
+# analysis-selector.yaml
+schema_version: 1
+pipeline: null                    # → the LLM selector chooses the pipeline
+session: sess_selector_001
+inputs:
+  fastq_dir: /data/lab/rice_stress/raw/
+parameters: {}
+follow_up: null
+```
+
+```bash
+loom run analysis-selector.yaml --task "Differential expression for rice stress RNA-seq"
+```
+
+### HTTP API
+
+Auth header when `LOOM_API_TOKEN` is set:
+
+```bash
+-H "Authorization: Bearer <token>"
+```
+
+Walkthrough (open dev mode — no token set):
+
+```bash
+BASE=http://localhost:8000
+
+# 1. Create a session
+SID=$(curl -s -X POST $BASE/sessions -H 'Content-Type: application/json' -d '{}' \
+      | python -c 'import sys,json; print(json.load(sys.stdin)["session_id"])')
+
+# 2. Submit a selector task (or pass an analysis_yaml payload instead)
+curl -s -X POST $BASE/sessions/$SID/task \
+  -H 'Content-Type: application/json' \
+  -d '{"task_text":"Differential expression for rice stress RNA-seq"}'
+
+# 3. Stream events (SSE; reconnect with Last-Event-ID to replay)
+curl -N $BASE/sessions/$SID/events
+
+# 4. Inspect the current HITL point (null if none)
+curl -s $BASE/sessions/$SID/pending
+
+# 5a. Approve it
+curl -s -X POST $BASE/sessions/$SID/approve \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"approve_plan","content":null}'
+
+# 5b. …or reject it with a comment (the flow returns to the previous stage)
+curl -s -X POST $BASE/sessions/$SID/reject \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"approve_plan","comment":"try paired_end=false"}'
+
+# 6. Fetch the report and cost summary
+curl -s $BASE/sessions/$SID/report     # Markdown (404 until generated)
+curl -s $BASE/sessions/$SID/cost
+```
+
+Endpoints:
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/health` | liveness, always 200 (open) |
+| GET | `/ready` | readiness: Nextflow version + LLM key + sqlite writable; 503 on failure (open) |
+| GET | `/metrics` | Prometheus text exposition |
+| GET | `/pipelines` | registry listing (entries + errors) |
+| POST | `/sessions` | create a session → `{session_id}` (201) |
+| POST | `/sessions/{id}/task` | submit `task_text` or `analysis_yaml`; enqueues the session |
+| GET | `/sessions/{id}/events` | SSE stream (replay + live + keep-alive) |
+| GET | `/sessions/{id}/pending` | current HITL point, or `null` |
+| POST | `/sessions/{id}/approve` | approve the pending HITL gate (`type`, `content`) |
+| POST | `/sessions/{id}/reject` | reject with a comment (`type`, `comment`) |
+| GET | `/sessions/{id}/report` | Markdown provenance report (404 if not generated) |
+| GET | `/sessions/{id}/cost` | cost aggregate (tokens/provider, `cost_usd`, `compute_seconds`) |
+| POST | `/batch` | create a batch from a list of `analysis.yaml` payloads (201) |
+| GET | `/batch/{id}` | batch status counts |
+| GET | `/batch/{id}/items` | batch elements (`session_id` + status) |
+| POST | `/batch/{id}/cancel` | cancel unfinished batch elements |
+
+Error policy: `404` unknown id, `422` invalid body, `409` HITL mismatch / nothing pending.
+SSE event kinds: `stage`, `agent_step`, `pipeline_progress`, `intervention`, `hitl_pending`,
+`verdict`, `error`, `done`.
+
+### Web UI
+
+Launch with `loom ui` (or `python web/gradio_demo.py`) — it needs `loom[web]` and defaults to
+`127.0.0.1:7860`. The UI is a thin shell over the HTTP API and never imports the core.
+
+The interface is a **VS Code-like workspace**: an **activity bar** (Сессия · Batch · История ·
+Пайплайны) switches a contextual **sidebar**, and a large main panel offers tabs — **Граф** (the
+default), Отчёт, Вердикт, Стоимость and Лог. The **Граф** tab renders a **live node graph** with
+[Plotly](https://plotly.com/python/) that updates in real time as SSE events arrive (nodes are coloured
+by status; the `run_pipeline` node expands into Nextflow sub-processes). A collapsible **bottom panel**
+holds the live event log with filter chips, and a **status bar** shows the session id, status, provider,
+tokens, compute time and the SSE connection dot. The `web` extra now pulls in `plotly` (alongside
+`gradio`) for this view.
+
+Typical click-path:
+
+1. **Session** — enter a task, submit it, watch the stage panel, resolve any HITL cards, and read the
+   verdict card (with links to the report and cost).
+2. **Batch** — create a batch, refresh its status dashboard, cancel in-flight items, and drill down
+   into individual sessions.
+3. **History** — reopen a previous session by its id.
+
+> The provider/model and API-key fields shown in the **Session** tab are currently **display-only** —
+> they are not yet wired through to the API (this is Phase B on the roadmap).
+
+### Where results land
+
+With the default `LOOM_ARTIFACT_ROOT=./runs`, each session writes to
+`runs/runs/{session_id}/`:
+
+- [`report.md`](runs/runs/sess-b/report.md) — verdict, metrics vs thresholds, interventions, cost, artifacts;
+- `ro-crate-metadata.json` — RO-Crate 1.1 provenance (plus `interventions.jsonld`, `verdict.jsonld`).
+
+Nextflow work directories live under `./loom_work/` (`trace.txt`, `params.yaml`, `nextflow.pid`,
+`runner.log`). Artifacts are also registered in the sqlite `artifacts` table with kinds
+`report | ro_crate | trace | outputs`. **MinIO / object storage is not implemented** — artifacts use
+the local store only.
+
+### MVP caveat — references must be pinned
+
+Real pipeline runs are **blocked by reference pinning**: every entry in
+[`references/registry.yaml`](references/registry.yaml) still has `sha256: PLACEHOLDER`, and
+`check_reference` refuses to run any pipeline with `reference_required: true` until the hash is a real
+64-hex value. Until references are pinned:
+
+- use `loom references` to check pin status (exit 1 while anything is unpinned);
+- prefer the **agent-only / selector demo path** (a `pipeline: null` task with no reference
+  requirement) to exercise the platform end-to-end without a real Nextflow run.
+
+---
+
+## Reference registry
+
+Reference genomes/annotations live in [`references/registry.yaml`](references/registry.yaml) and are
+identified by **four keys** — `(organism, assembly, source, source_release)` — the same keys an
+`analysis.yaml` uses in its `reference:` block. **Filling in the real `sha256` checksums is a
+domain-expert data task:** until the expert pins a reference, its `sha256` is the literal
+`PLACEHOLDER` stub (loading the registry emits an explicit `UserWarning`), and pipelines that
+require a reference will not run.
 
 To pin a reference:
 
-1. Upload the reference file to MinIO and compute its checksum: `sha256sum <file>`.
-2. Fill the entry's `sha256` (64 hex characters) in `references/registry.yaml`; also complete `source_release`, `source_date` and `annotation_quality` if still stubbed.
-3. Verify with `loom references` — it lists every entry, marks `PLACEHOLDER` ones as `UNPINNED`, and exits non-zero while any entry is unpinned, so CI can gate on it:
+1. Upload the reference file to the artifact store and compute its checksum: `sha256sum <file>`.
+2. Fill the entry's `sha256` (64 hex characters) in `references/registry.yaml`; also complete
+   `source_release`, `source_date` and `annotation_quality` if still stubbed.
+3. Verify with `loom references` — it lists every entry, marks `PLACEHOLDER` ones as `UNPINNED`, and
+   exits non-zero while any entry is unpinned, so CI can gate on it:
 
 ```bash
-loom references          # exit 0 = all pinned, exit 1 = unpinned entries exist
+loom references                                   # exit 0 = all pinned, exit 1 = unpinned entries exist
 loom references --registry path/to/registry.yaml
 ```
 
-## Known limitations
+Current entries: `Oryza_sativa/IRGSP-1.0` (Ensembl Plants, release 59),
+`Solanum_lycopersicum/SL4.0` (Ensembl Plants, release 59) and `SILVA/SSU` (16S taxonomy) — **all
+unpinned**.
 
-- **Single sqlite connection per process** ([loom/server/store.py](loom/server/store.py), `SessionStore.__init__`): the durable store holds one `sqlite3.connect` handle guarded by a process-local lock. WAL mode lets a couple of processes (e.g. the compose `api` + `worker` pair) share the database file, but the store does not support scaling to many processes or a client/server database — a production deployment needs a real DBMS (MinIO/Postgres are on the roadmap, §16).
-- **Unsandboxed `exec()` of LLM code** ([loom/core/execution.py](loom/core/execution.py), `execute`): the agent's generated Python runs via a plain `exec()` in-process (REPL by design, no sandbox). Only run Loom against trusted models/tasks; containerize and isolate the worker before exposing the API to untrusted input.
-- **Docker images are not built in CI**: the Dockerfile/compose files were not executed locally (no Docker daemon); Nextflow is not installed inside the image, so `/ready` reports 503 until a JVM + nextflow are provided.
+---
+
+## HTTP API authentication
+
+`loom serve` starts the FastAPI server. Set `LOOM_API_TOKEN=<token>` to require
+`Authorization: Bearer <token>` on **every endpoint except `GET /health` and `GET /ready`** (missing or
+wrong token → `401`).
+
+Binds are **fail-closed**: `loom serve` refuses to start when the host is not loopback (anything other
+than `127.0.0.1`/`::1`/`localhost`) and no token is configured, because an unauthenticated API exposes
+`exec()` and Nextflow launches. The check is in
+[`loom/server/api.py`](loom/server/api.py) (`require_secure_bind`); `docker-compose.yml` passes
+`LOOM_API_TOKEN` through with a `:?` guard so `docker compose up` fails fast without it. For a
+throwaway local experiment the check can be disabled with `LOOM_ALLOW_INSECURE_BIND=1` (a warning is
+logged).
+
+```bash
+export LOOM_API_TOKEN=<token>
+loom serve
+curl -s -H "Authorization: Bearer <token>" http://127.0.0.1:8000/pipelines
+```
+
+---
+
+## Observability
+
+- **Request ids** — every HTTP request gets an `X-Request-ID` (an incoming header is echoed, otherwise
+  a fresh uuid4 hex is generated). The id is returned in the response header and attached to every log
+  record emitted while the request is in flight.
+- **JSON logging** — `loom serve` and `loom worker` emit one JSON object per line (`timestamp`,
+  `level`, `logger`, `message`, `request_id`, plus `exc_info` on errors) — ready for `jq` or a log
+  shipper.
+- **Metrics** — `GET /metrics` (bearer-protected like the other endpoints) exposes the Prometheus text
+  format, computed at scrape time from the durable store (no `prometheus_client` dependency):
+  - `loom_sessions_total{status="pending|running|waiting_hitl|done|failed|cancelled"}` — sessions per
+    lifecycle status;
+  - `loom_run_duration_seconds_sum` / `loom_run_duration_seconds_count` — wall-clock run durations
+    (summary, from `costs.compute_seconds`);
+  - `loom_session_errors_total` — session error events (LLM and graph failures surface as
+    `kind='error'` events).
+- **Container runtime** — the Docker image installs a **headless JVM and Nextflow 24.10.0** (pinned by
+  version and sha256), so `/ready` can report a Nextflow version inside the container without any
+  host-side install.
+
+---
+
+## Testing & CI
+
+```bash
+uv sync --frozen --extra dev --extra web --extra llm-openai --extra provenance
+uv run ruff check loom web tests ci benchmarks
+uv run ruff format --check loom web tests ci benchmarks
+uv run mypy loom
+uv run pytest                          # coverage is on by default via pyproject
+```
+
+Everything is configured in [`pyproject.toml`](pyproject.toml) (`[tool.pytest.ini_options]`,
+`[tool.ruff]`, `[tool.mypy]`, `[tool.coverage.*]`): pytest defaults + `pytest-asyncio` (`asyncio_mode =
+auto`), a per-test timeout, and branch coverage with an 85% gate. Tests that need optional
+dependencies skip themselves via `importorskip`, and [`tests/conftest.py`](tests/conftest.py) injects a
+scripted `FakeLLM` and strips ambient environment variables so runs are hermetic and offline.
+
+CI is [`.github/workflows/regression.yml`](.github/workflows/regression.yml) (GitHub Actions,
+`ubuntu-latest`, `uv`-based). It runs four jobs:
+
+1. `quality` (matrix: Python 3.11 **and** 3.13) — `uv lock --check`, `uv sync --frozen`, `ruff check`,
+   `ruff format --check`, `mypy loom`, `pytest --cov=loom --cov-fail-under=85`.
+2. `guards` — no `biomni`/`nest_asyncio` imports, [`ci/check_forbidden_deps.py`](ci/check_forbidden_deps.py)
+   (forbids `scanpy`, `biopython`, `cobra`, `biom-format`, `langchain`, `langchain-community`,
+   `langchain-text-splitters`, `nest-asyncio`) and [`ci/check_mcp_isolation.py`](ci/check_mcp_isolation.py)
+   (no `loom.mcp` imports from `loom/core`, `loom/server`, `loom/app`).
+3. `eval-selector` — offline selector accuracy gate (`--threshold 0.8`).
+4. `docker` — builds the image from the frozen lock and smoke-tests `loom --version` (no push).
+
+**Selector benchmark:** [`benchmarks/eval_selector/run_eval.py`](benchmarks/eval_selector/run_eval.py)
+scores 24 cases (12 RNA-seq DE, 12 16S soil) against the offline keyword fallback with an accuracy gate
+of `0.8`.
+
+---
+
+## MVP status & known limitations
+
+### Implemented in the MVP
+
+- LangGraph agent core with HITL gates and a reject-and-retry flow.
+- LLM pipeline selector with escalation, keyword fallback and an agent-only path.
+- Registry with **two** pipeline types (`rnaseq-de-rice`, `ampliseq-16s-soil`).
+- Shell-free Nextflow runner + parameter validation.
+- Durable SQLite store + queue worker + batch API.
+- SSE streaming; self-healing v0.
+- Provenance: verdicts, RO-Crate 1.1, Markdown report.
+- Cost tracking + `GET /sessions/{id}/cost`.
+- Gradio demo, CLI, HTTP API (bearer auth, fail-closed non-loopback bind, JSON logging, request ids, Prometheus `/metrics`).
+- Selector eval + CI guards + Docker/compose with a JVM **and** Nextflow baked into the image.
+
+### Not yet implemented (and honest limitations)
+
+- **References are unpinned** — all `sha256` values are `PLACEHOLDER`, so real runs of pipelines with
+  `reference_required: true` are blocked.
+- **No object storage** — only a `LocalStore`; MinIO/S3 is not implemented.
+- **SQLite only, single shared connection** — [`loom/server/store.py`](loom/server/store.py)
+  holds one `sqlite3.connect` handle guarded by a process-local lock. WAL mode lets a couple of
+  processes (e.g. the compose `api` + `worker` pair) share the file, but this does **not** scale to
+  many processes or a client/server database; a production deployment needs a real DBMS.
+- **Unsandboxed `exec()`** — [`loom/core/execution.py`](loom/core/execution.py) runs the agent's
+  generated Python in-process (REPL by design, no sandbox). Only run Loom against trusted
+  models/tasks, and containerize/isolate the worker before exposing the API to untrusted input.
+- **Not implemented:** Postgres durable workflows and multi-process scale-out; a process-based code
+  sandbox; a custom web client; an R SDK; report export/DOI; diagnostic reports; threshold
+  calibration; reproducing third-party papers and a tool-defaults registry; pipeline chaining
+  (`follow_up` must be `null`); an embedding-retrieval selector; OAuth/RBAC on top of the bearer token; MinIO backup;
+  MCP wired into the graph (currently stdio-only, planned for v2.0 and guarded against core imports);
+  notifications/webhooks; polyploids/lab equipment/local-LLM planning. The Gradio provider/model and
+  API-key fields are display-only.
+
+---
+
+## Roadmap / Future features & improvements
+
+### Near-term — Phase A-1 (declared blocking correctness fixes)
+
+- **Fix the pruning digest** for JSON stage observations (it currently assumes a pre-Phase-2
+  observation format).
+- **Add a hard total context budget** (`LoomConfig.max_total_context_chars`) with a real O(1) cap
+  instead of a per-observation heuristic.
+
+### Near-term — Phase B (MVP on a real provider)
+
+- **First real end-to-end run.** The JVM and Nextflow 24.10.0 are already in the image.
+- **Wire the Gradio provider/model + API-key inputs** through the API per session (currently
+  display-only).
+- **Pin real `sha256` values + `source_release`** in [`references/registry.yaml`](references/registry.yaml).
+- **Produce evidence:** cost accounting and verdict output from a real provider run.
+
+### Near-term — Phase A-2 (measurement)
+
+- **`LOOM_PRUNING` on/off toggle** to compare pruned vs unpruned behaviour.
+- **`json_parse_success_rate`** reported in the cost summary.
+- **Selector eval exercising the real `select_pipeline`** (not just the keyword fallback) with a
+  calibration matrix.
+- **Quality-after-pruning eval**, a CLI-vs-serve race test, and a runtime budget check.
+
+### Later — Phase C (hardening)
+
+- **Validate `ampliseq-16s-soil`** against its pinned nf-core revision.
+- **Verdict for runs without `ground_truth`** (e.g. unverified/inconclusive) instead of no verdict.
+- **Wire `loom references` into CI** as a pin gate.
+- **Extend the MCP isolation guard** to dynamic imports.
+
+### v1.0
+
+- **Postgres checkpoints** for durable workflows.
+- **MinIO / S3-compatible artifact store** (replacing the local-only store).
+- **Process-based sandbox** for LLM-generated code.
+- **Custom web client**.
+- **R SDK** (via `reticulate`).
+- **Reproduce third-party papers** and a **tool-defaults registry**.
+- **Report export / DOI** and a **diagnostic report**.
+- **Threshold calibration** (hypergeometric test, bootstrap CI, genomic inflation λ + QQ-plot,
+  UniFrac/Bray-Curtis).
+- **Embedding-retrieval selector** once the registry grows beyond ~20 pipelines.
+- **Pipeline chaining** with artifact passing.
+- **API token-auth hardening**, **MinIO backup/versioning**.
+- **Migrate Snakemake/Bash/Jupyter scripts** into the platform.
+
+### v2.0
+
+- **Polyploids** (GAPIT, rrBLUP).
+- **More pipelines** (metagenomics, imaging phenotyping).
+- **MCP HTTP/SSE transport** for lab equipment.
+- **Local LLMs (Ollama)** for planning.
+- **Possible commercialization groundwork.**
+
+### Deferred deliberately
+
+- **Notifications / webhooks** — `loom/notifications/` was deleted; it only returns when a real
+  delivery channel exists (no speculative scaffolding). Batch sessions parked in `waiting_hitl` simply
+  stay there until a human resumes them.
+
+---
 
 ## Documentation
 
-- [plans/tech-spec-mvp.md](plans/tech-spec-mvp.md) — technical specification (MVP)
-- [plans/product-plan.md](plans/product-plan.md) — product plan
+- [plans/tech-spec-mvp.md](plans/tech-spec-mvp.md) — MVP technical specification (schemas, runner, HITL,
+  streaming, store, error handling).
+- [plans/product-plan.md](plans/product-plan.md) — product plan and architectural principles
+  ("one core, many pipelines, the agent is the selector").
+- [plans/stage1-plan.md](plans/stage1-plan.md) — Stage 1 (MVP) work-package breakdown with interfaces
+  and acceptance criteria.
+- [plans/roadmap.md](plans/roadmap.md) — roadmap notes, including why notifications were removed.
+- [plans/audit-fix-plan.md](plans/audit-fix-plan.md) — audit-driven fix plan (token auth, HITL, store,
+  observability tasks).
+- [plans/token-economy-plan.md](plans/token-economy-plan.md) — token-economy & single-path
+  implementation plan.
+- [plans/token-economy-fixes-plan.md](plans/token-economy-fixes-plan.md) — follow-up fixes plan that
+  supersedes the "implemented & verified" claim of the token-economy plan.
+- [plans/baseline-survey.md](plans/baseline-survey.md) — laboratory baseline-capability survey template.
+- [pipelines/rnaseq-de-rice/README.md](pipelines/rnaseq-de-rice/README.md) — first pipeline entry
+  (skeleton, to be completed by the domain expert).
+- [benchmarks/eval_selector/README.md](benchmarks/eval_selector/README.md) — offline selector accuracy
+  benchmark (case format, gate, run instructions).
+- [loom/mcp/README.md](loom/mcp/README.md) — MCP module note: isolated, not wired into the graph,
+  planned for v2.0 lab equipment.

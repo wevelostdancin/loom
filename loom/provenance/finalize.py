@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from loom.core.config import LoomConfig
-from loom.llm.cost import render_cost_summary
+from loom.llm.cost import render_usage_summary
 from loom.provenance.artifacts import LocalStore
 from loom.provenance.etl import build_crate, save_crate, validate_crate
 from loom.provenance.report import generate_report
@@ -30,6 +32,61 @@ if TYPE_CHECKING:
     from loom.server.store import SessionStore
 
 logger = logging.getLogger(__name__)
+
+#: ``<execute>`` code blocks appended by the generate node (core/agent_graph.py).
+_EXECUTE_RE = re.compile(r"<execute>(.*?)</execute>", re.DOTALL | re.IGNORECASE)
+#: ``<observation>`` blocks appended by the execute/stage nodes (core/agent_graph.py).
+_OBSERVATION_RE = re.compile(r"<observation>(.*?)</observation>", re.DOTALL | re.IGNORECASE)
+
+
+def _message_text(message: Any) -> str:
+    """Text content of a graph message (``BaseMessage`` or plain string)."""
+    return str(getattr(message, "content", message))
+
+
+def _is_stage_observation(body: str) -> bool:
+    """Whether an ``<observation>`` body is a stage JSON payload, not raw output.
+
+    Stage nodes render ``<observation>{json}</observation>`` via
+    :func:`loom.core.observations.render_stage_observation`; the execute node
+    appends the raw stdout instead. Only the latter is a session output.
+    """
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(payload, dict) and "stage" in payload
+
+
+def _extract_generated_code(messages: Sequence[Any]) -> str:
+    """Concatenate the ``<execute>`` code blocks from the agent history (§14).
+
+    The agent-only path has no pipeline trace; the generated glue code lives
+    in the ``<execute>`` blocks the generate node appended to the message
+    history. Blocks are joined in order with a blank line.
+    """
+    blocks = [
+        match.group(1).strip()
+        for message in messages
+        for match in _EXECUTE_RE.finditer(_message_text(message))
+    ]
+    return "\n\n".join(block for block in blocks if block)
+
+
+def _extract_agent_outputs(messages: Sequence[Any]) -> dict[str, str]:
+    """Collect the execution ``<observation>`` bodies from the agent history (§14).
+
+    Stage observations (the JSON payloads rendered by
+    :func:`loom.core.observations.render_stage_observation`) are skipped — only
+    the raw execution outputs are recorded as the session's outputs.
+    """
+    outputs: dict[str, str] = {}
+    for message in messages:
+        for match in _OBSERVATION_RE.finditer(_message_text(message)):
+            body = match.group(1).strip()
+            if body and not _is_stage_observation(body):
+                outputs[f"observation-{len(outputs)}"] = body
+    return outputs
 
 
 def finalize_provenance(
@@ -57,8 +114,38 @@ def finalize_provenance(
     values = snapshot.values or {}
     analysis, pipeline, registry = context
     if analysis.ground_truth is None:
+        # No verdict is possible without expected results (§12) — but a
+        # session that produced an interpretation still has a report to serve
+        # (agent-only answer path: the ``interpret`` node renders it, and the
+        # report endpoint reads the ``report`` artifact).
+        artifacts = LocalStore(config.artifact_root)
+        report_md = values.get("report")
+        if report_md:
+            key = artifacts.put_bytes(session_id, "report.md", str(report_md).encode("utf-8"))
+            store.add_artifact(session_id, "report", key)
+        # Minimal RO-Crate (§14) for the agent-only path: no pipeline ran, so
+        # there is no trace — record the generated code and the execution
+        # outputs extracted from the agent message history instead.
+        messages = list(values.get("messages") or [])
+        crate = build_crate(
+            session_id,
+            [],
+            code=_extract_generated_code(messages) or None,
+            outputs=_extract_agent_outputs(messages) or None,
+        )
+        with tempfile.TemporaryDirectory(prefix="loom-crate-") as tmp:
+            crate_dir = save_crate(crate, tmp)
+            key = artifacts.put_file(
+                session_id, "ro-crate-metadata.json", crate_dir / "ro-crate-metadata.json"
+            )
+            try:
+                validate_crate(crate_dir)
+            except Exception as exc:
+                logger.warning("session %s: RO-Crate validation failed: %s", session_id, exc)
+        store.add_artifact(session_id, "ro_crate", key)
         logger.info(
-            "session %s: no ground_truth in analysis.yaml — verdict skipped (WP5, §12)",
+            "session %s: no ground_truth in analysis.yaml — verdict skipped, "
+            "minimal RO-Crate written (WP5, §12, §14)",
             session_id,
         )
         return
@@ -137,14 +224,14 @@ def finalize_provenance(
             )
             try:
                 validate_crate(crate_dir)
-            except Exception as exc:  # noqa: BLE001 - validation must not break the report
+            except Exception as exc:
                 # Validation failure must not prevent report generation (T9.2).
                 logger.warning("session %s: RO-Crate validation failed: %s", session_id, exc)
         store.add_artifact(session_id, "ro_crate", key)
         artifact_refs["ro_crate"] = key
 
     # Markdown report (§14.2: the report is part of the crate hasPart).
-    # WP6: the cost section is the real aggregate from the costs table.
+    # WP6: the usage section is the real token aggregate from the costs table.
     report_md = generate_report(
         session_id,
         result,
@@ -153,7 +240,7 @@ def finalize_provenance(
         artifact_refs,
         pipeline=pipeline.name if pipeline is not None else None,
         run_id=run_result.get("run_id"),
-        cost=render_cost_summary(store.get_cost_summary(session_id)),
+        cost=render_usage_summary(store.get_cost_summary(session_id)),
     )
     key = artifacts.put_bytes(session_id, "report.md", report_md.encode("utf-8"))
     store.add_artifact(session_id, "report", key)

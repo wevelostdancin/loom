@@ -21,7 +21,9 @@ Error policy: unknown session/batch → 404; invalid request body → 422
 
 from __future__ import annotations
 
+import contextlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -30,6 +32,8 @@ import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from pathlib import Path
+from typing import Any
 
 import yaml
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -56,9 +60,71 @@ from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 
-__all__ = ["create_app"]
+__all__ = ["create_app", "is_loopback_host", "require_secure_bind"]
 
 logger = logging.getLogger(__name__)
+
+#: Hostnames that always resolve to the local machine (empty = all interfaces
+#: on some servers, but uvicorn rejects it, so it is not accepted here).
+_LOOPBACK_NAMES = frozenset({"localhost", "::1", "[::1]"})
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return whether ``host`` binds to the loopback interface only.
+
+    Accepts ``localhost``, ``::1`` and any ``127.0.0.0/8`` address. An empty
+    or unparseable value (a hostname, ``0.0.0.0``, ``::``) is treated as
+    **not** loopback — unknown hosts fail closed.
+
+    Args:
+        host: Bind host as passed to ``uvicorn.run``.
+
+    Returns:
+        ``True`` only for a loopback bind.
+
+    """
+    normalized = (host or "").strip().lower()
+    if normalized in _LOOPBACK_NAMES:
+        return True
+    try:
+        return ipaddress.ip_address(normalized.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def require_secure_bind(host: str, config: LoomConfig) -> None:
+    """Refuse an unauthenticated non-loopback bind (post-review hardening, P0-1).
+
+    The agent executes LLM-generated Python in the server process and the API
+    accepts arbitrary ``analysis_yaml``, so an open public bind is remote code
+    execution. The rule is fail-closed: a non-loopback bind needs
+    ``LOOM_API_TOKEN``; a trusted-network deployment can opt out explicitly
+    with ``LOOM_ALLOW_INSECURE_BIND=1`` (logged as a warning).
+
+    Args:
+        host: Bind host.
+        config: Loom configuration carrying ``api_token`` / ``allow_insecure_bind``.
+
+    Raises:
+        ValueError: Non-loopback bind without a token and without the opt-out.
+
+    """
+    if is_loopback_host(host) or config.api_token:
+        return
+    if config.allow_insecure_bind:
+        logger.warning(
+            "serving the API on non-loopback host %r WITHOUT a bearer token "
+            "(LOOM_ALLOW_INSECURE_BIND=1): anyone who can reach this port can "
+            "run code through the agent",
+            host,
+        )
+        return
+    raise ValueError(
+        f"refusing to bind the API to {host!r} without authentication: set "
+        "LOOM_API_TOKEN (<secret>) or, for a trusted network only, "
+        "LOOM_ALLOW_INSECURE_BIND=1"
+    )
+
 
 #: Request id of the in-flight HTTP request (T15): generated per request (or
 #: taken from the incoming ``X-Request-ID`` header), echoed in the response
@@ -100,6 +166,7 @@ def configure_json_logging() -> None:
     root.handlers = [handler]
     root.setLevel(logging.INFO)
 
+
 # Provider → env variable holding the API key (config check only, §9.3 /ready:
 # the provider API itself is NOT pinged — too expensive for a readiness probe).
 _LLM_ENV_VARS: dict[str, str] = {
@@ -131,13 +198,19 @@ class ReadyResponse(BaseModel):
     status: str
     nextflow: str | None = None
     llm: str
+    sqlite: str
     minio: str = "not_configured"  # TODO: MinIO health check — Этап 1
 
 
 class PipelineListResponse(BaseModel):
-    """Registry listing: valid pipelines + collected loader errors."""
+    """Registry listing: valid pipelines + collected loader errors.
 
-    pipelines: list[dict]
+    The pipeline list is exposed under ``entries`` (checklist gate 4) — the
+    same name as :meth:`loom.registry.index.RegistryIndex.entries`, so the
+    response mirrors the registry API instead of inventing a parallel key.
+    """
+
+    entries: list[dict]
     errors: list[dict]
 
 
@@ -198,11 +271,13 @@ class ProviderCost(BaseModel):
 
 
 class CostResponse(BaseModel):
-    """Session cost aggregate (WP6, plan §2 WP6)."""
+    """Session token-usage aggregate (WP6, plan §2 WP6).
+
+    Tokens and call counts only — no USD is computed for any provider.
+    """
 
     session_id: str
     by_provider: list[ProviderCost]
-    total_cost_usd: float
     total_compute_seconds: float
 
 
@@ -273,6 +348,31 @@ def _llm_config_status(config: LoomConfig) -> str:
         if source == "AzureOpenAI" and os.getenv("OPENAI_API_KEY"):
             return "ok"  # legacy OPENAI_* fallback accepted by llm/factory.py (T7.2)
         return f"missing_env:{env_var}"
+    return "ok"
+
+
+def _sqlite_status(config: LoomConfig) -> str:
+    """Check the sqlite queue database is reachable and writable (§2.5 /ready).
+
+    Returns ``"ok"`` or a short error string. Never raises: a readiness probe
+    must report a failure, not crash on it. ``":memory:"`` (tests) is always
+    reachable.
+    """
+    db_path = config.db_path
+    if db_path == ":memory:":
+        return "ok"
+    path = Path(db_path)
+    parent = path.parent if str(path.parent) else Path(".")
+    try:
+        if not parent.is_dir():
+            return f"missing_dir:{parent}"
+        if path.exists():
+            if not os.access(path, os.R_OK | os.W_OK):
+                return f"not_writable:{path}"
+        elif not os.access(parent, os.W_OK):
+            return f"not_writable:{parent}"
+    except OSError as exc:
+        return f"error:{exc}"
     return "ok"
 
 
@@ -364,7 +464,7 @@ def create_app(
     # ``request_id_var`` while the request is in flight.
 
     @app.middleware("http")
-    async def request_id_middleware(request: Request, call_next):
+    async def request_id_middleware(request: Request, call_next: Any) -> Response:
         request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
         token = request_id_var.set(request_id)
         started = time.perf_counter()
@@ -391,6 +491,7 @@ def create_app(
     @app.get("/ready", response_model=ReadyResponse)
     async def ready() -> ReadyResponse:
         llm_status = _llm_config_status(app.state.config)
+        sqlite_status = _sqlite_status(app.state.config)
         try:
             version = check_nextflow(app.state.config.nextflow)
         except RuntimeError as exc:
@@ -404,7 +505,12 @@ def create_app(
                 status_code=503,
                 detail=f"LLM config not ready: {llm_status}",
             )
-        return ReadyResponse(status="ok", nextflow=version, llm=llm_status)
+        if sqlite_status != "ok":
+            raise HTTPException(
+                status_code=503,
+                detail=f"sqlite not ready: {sqlite_status}",
+            )
+        return ReadyResponse(status="ok", nextflow=version, llm=llm_status, sqlite=sqlite_status)
 
     # -- metrics (T15) ---------------------------------------------------------
 
@@ -425,7 +531,7 @@ def create_app(
     async def pipelines() -> PipelineListResponse:
         registry = _get_registry(app)
         return PipelineListResponse(
-            pipelines=[e.model_dump(mode="json") for e in registry.entries()],
+            entries=[e.model_dump(mode="json") for e in registry.entries()],
             errors=[{"path": str(path), "error": message} for path, message in registry.errors()],
         )
 
@@ -443,7 +549,7 @@ def create_app(
         # T9.4: do NOT enqueue here. A session created without `analysis_yaml`
         # must stay `pending` until POST /task — enqueueing it now lets the
         # worker dequeue a task-less session and mark it `failed` (compat: T5.1).
-        # TODO(Этап 1): launch the LangGraph run (core/graph.py).
+        # TODO(Этап 1): launch the LangGraph run (core/agent_graph.py).
         return SessionCreated(session_id=session_id)
 
     @app.post("/sessions/{session_id}/task", response_model=TaskAccepted, dependencies=secure)
@@ -456,9 +562,7 @@ def create_app(
             )
         if request.analysis_yaml:
             analysis = _parse_analysis_yaml(request.analysis_yaml)
-            if analysis.pipeline is None and not (
-                request.task_text or session.get("task_text")
-            ):
+            if analysis.pipeline is None and not (request.task_text or session.get("task_text")):
                 # Selector path (WP1) without any natural-language task.
                 raise HTTPException(
                     status_code=422,
@@ -471,18 +575,30 @@ def create_app(
         # null``) are accepted — the worker dispatches them through the
         # selector path (WP1), consistent with ``create_session``, which
         # already stores task_text-only sessions.
-        app.state.store.update_task(
-            session_id, task_text=request.task_text, analysis_yaml=request.analysis_yaml
-        )
+        #
         # T5.1: interactive sessions go through the queue like batch ones —
         # a direct `start_session` here would bypass the worker and ignore
         # `nextflow.max_concurrent_runs`. The worker dispatches (it reads
         # `analysis_yaml` from the store and starts the session), so the
         # session stays `pending` until a slot is free.
+        #
         # T9.4: enqueueing happens here — once `analysis_yaml` exists —
         # instead of in `create_session`; the worker would otherwise dequeue
         # a task-less session and mark it `failed`.
-        app.state.store.enqueue(session_id, priority=INTERACTIVE_PRIORITY)
+        #
+        # P2-11: the status check and the enqueue are one store transaction.
+        # Two concurrent submits used to pass the check above and enqueue the
+        # session twice (double Nextflow launch); the loser now gets 409.
+        if not app.state.store.claim_task_and_enqueue(
+            session_id,
+            task_text=request.task_text,
+            analysis_yaml=request.analysis_yaml,
+            priority=INTERACTIVE_PRIORITY,
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=f"session {session_id} was dispatched by a concurrent request",
+            )
         return TaskAccepted()
 
     @app.get("/sessions/{session_id}/events", dependencies=secure)
@@ -529,10 +645,8 @@ def create_app(
         pending = app.state.store.get_pending(session_id)
         if pending is not None:
             # Enrich with the parsed content of what is being approved (WP2).
-            try:
+            with contextlib.suppress(TypeError, json.JSONDecodeError):
                 pending["content"] = json.loads(pending["content"])
-            except (TypeError, json.JSONDecodeError):
-                pass
         return {"pending": pending}
 
     @app.post("/sessions/{session_id}/approve", response_model=ResumeResponse, dependencies=secure)
@@ -579,17 +693,15 @@ def create_app(
                 status_code=404,
                 detail=f"report for session {session_id} is not generated yet",
             )
-        return Response(
-            content=artifacts.read_bytes(report_key), media_type="text/markdown"
-        )
+        return Response(content=artifacts.read_bytes(report_key), media_type="text/markdown")
 
     @app.get("/sessions/{session_id}/cost", response_model=CostResponse, dependencies=secure)
     async def cost(session_id: str) -> CostResponse:
-        """Session cost aggregate (WP6, plan §2 WP6; §11 ``costs`` table).
+        """Session token-usage aggregate (WP6, plan §2 WP6; §11 ``costs`` table).
 
-        Tokens per provider, total ``cost_usd`` and total
-        ``compute_seconds``. A session without cost rows returns zeros —
-        not an error.
+        Tokens per provider and total ``compute_seconds``. No USD is computed
+        for any provider. A session without cost rows returns zeros — not an
+        error.
         """
         _get_session(app, session_id)
         summary = app.state.store.get_cost_summary(session_id)
@@ -599,7 +711,6 @@ def create_app(
                 ProviderCost(llm_provider=provider, **aggregate)
                 for provider, aggregate in sorted(summary["by_provider"].items())
             ],
-            total_cost_usd=summary["total_cost_usd"],
             total_compute_seconds=summary["total_compute_seconds"],
         )
 

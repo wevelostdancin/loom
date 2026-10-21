@@ -5,7 +5,7 @@ from __future__ import annotations
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from loom.core.graph import build_graph, run
+from loom.core.agent_graph import build_graph, run
 from loom.server.checkpointer import make_checkpointer
 from tests.conftest import FakeLLM
 

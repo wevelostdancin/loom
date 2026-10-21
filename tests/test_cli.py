@@ -242,8 +242,11 @@ def test_run_selector_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     path.write_text(SELECTOR_ANALYSIS_YAML, encoding="utf-8")
 
     selector_json = '{"pipeline": "rnaseq-de-rice", "rationale": "rna-seq differential expression"}'
+    # P1-8: a confident selection is agreement over the 3-sample budget, so it
+    # takes TWO agreeing samples before the graph moves on.
     llm = FakeLLM(
         [
+            AIMessage(content=selector_json),
             AIMessage(content=selector_json),
             AIMessage(content="<solution>done</solution>"),
         ]

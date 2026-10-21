@@ -1,0 +1,153 @@
+# Loom regression CI (tech-spec §15, §17).
+#
+# The canonical workflow lives in .github/workflows/ (where GitHub Actions
+# picks it up); ci/ keeps the standalone guard scripts so they can also be run
+# locally: `python ci/check_forbidden_deps.py`, `python ci/check_mcp_isolation.py`.
+#
+# Jobs:
+#   quality       — ruff (lint + format), mypy, pytest with coverage on 3.11/3.13
+#   guards        — forbidden deps / imports (biomni, nest_asyncio, MCP isolation)
+#   eval-selector — offline selector eval, accuracy gate
+#   docker        — image build (no push)
+
+name: regression
+
+on:
+  push:
+  pull_request:
+
+env:
+  UV_VERSION: "0.12.17"
+  # Keep the dependency set identical to the lock file across every job.
+  SYNC_EXTRAS: "--extra dev --extra web --extra llm-openai --extra provenance"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: quality (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+
+      - name: Lockfile is in sync with pyproject.toml
+        run: uv lock --check
+
+      - name: Install loom (frozen lock, all extras)
+        run: |
+          uv sync --frozen --python ${{ matrix.python-version }} ${{ env.SYNC_EXTRAS }}
+
+      - name: Lint (ruff)
+        run: |
+          uv run --frozen ruff check loom web tests ci benchmarks
+          uv run --frozen ruff format --check loom web tests ci benchmarks
+
+      - name: Type check (mypy)
+        run: uv run --frozen mypy loom
+
+      - name: Tests (pytest + coverage gate)
+        # Coverage is measured on the agent core + API (branch coverage).
+        # The 85% gate matches the current local baseline (~88%); raise it
+        # only together with new tests.
+        run: |
+          uv run --frozen pytest tests/ -q \
+            --cov=loom --cov-report=term-missing --cov-report=xml \
+            --cov-fail-under=85
+
+      - name: Upload coverage
+        if: matrix.python-version == '3.11'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: coverage.xml
+          if-no-files-found: ignore
+
+  guards:
+    name: guards (forbidden deps / imports)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # Biomed stack must not leak into loom code (tech-spec §2.4).
+      - name: No biomni imports in loom/tests/cli
+        run: |
+          if grep -rnE "^(from|import) biomni" loom/ tests/ cli/ 2>/dev/null; then
+            echo "::error::Found forbidden 'biomni' imports (tech-spec §2.4)"
+            exit 1
+          fi
+          echo "OK: no biomni imports"
+
+      # nest-asyncio is forbidden (spike T0.1 decision).
+      - name: No nest_asyncio imports in loom/
+        run: |
+          if grep -rnE "^(from|import) nest_asyncio" loom/ 2>/dev/null; then
+            echo "::error::Found forbidden 'nest_asyncio' imports (tech-spec §2.4)"
+            exit 1
+          fi
+          echo "OK: no nest_asyncio imports"
+
+      # Forbidden packages in pyproject.toml (dependencies + extras).
+      - name: No forbidden packages in pyproject.toml
+        run: python ci/check_forbidden_deps.py
+
+      # Importing the loom core must not pull the MCP server stack (T12).
+      - name: MCP isolation
+        run: python ci/check_mcp_isolation.py
+
+  eval-selector:
+    name: eval-selector (accuracy gate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+
+      - name: Install loom
+        run: uv sync --frozen --python 3.11 ${{ env.SYNC_EXTRAS }}
+
+      # Offline deterministic eval: keyword/heuristic fallback must hit the
+      # labelled pipelines on the curated case set (tech-spec §15).
+      - name: Selector accuracy >= 0.8
+        run: uv run --frozen python benchmarks/eval_selector/run_eval.py --threshold 0.8
+
+  docker:
+    name: docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: loom:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test image
+        run: docker run --rm loom:ci loom --version

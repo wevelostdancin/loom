@@ -43,6 +43,10 @@ logger = logging.getLogger(__name__)
 
 _VERSION_RE = re.compile(r"version\s+(\S+)")
 
+#: Timeout for the ``ps`` command-line probe in :func:`detect_run_state`; a
+#: hung ``ps`` must never stall a resume.
+_PS_PROBE_TIMEOUT_S = 5.0
+
 #: Live runs started by this process, keyed by run_id (cancel/wait bookkeeping).
 _ACTIVE_RUNS: dict[str, RunHandle] = {}
 
@@ -202,16 +206,63 @@ def run_pipeline(
     return handle
 
 
+def _process_cmdline(pid: int) -> str | None:
+    """Best-effort command line of a live process, or ``None`` if unknown.
+
+    ``/proc/<pid>/cmdline`` is the portable-on-Linux fast path; ``ps`` is the
+    macOS/BSD fallback. Either probe can be unavailable (minimal container
+    without ``procps``, a sandbox blocking ``ps``, a pid that exited between
+    the liveness check and the probe) — in that case the caller must not treat
+    "could not attribute this pid" as "the run finished".
+
+    Args:
+        pid: Process id to inspect.
+
+    Returns:
+        The command line with NUL separators replaced by spaces, or ``None``
+        when it cannot be determined.
+
+    """
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        raw = b""
+    if raw:
+        return raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    try:
+        probe = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_PS_PROBE_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError):
+        # `ps` missing, not executable, or blocked by a sandbox: no attribution.
+        return None
+    if probe.returncode != 0:
+        # ps ran but has no row for the pid → the process is gone.
+        return ""
+    return probe.stdout.strip()
+
+
 def detect_run_state(work_dir: str | Path) -> str:
     """Classify a work dir as ``"live" | "finished" | "none"`` (WP2, §13.1).
 
     A run is *live* when its ``nextflow.pid`` marker (written by
     :func:`run_pipeline`) holds a pid that still exists **and** whose process
-    command line mentions ``nextflow`` — a bare pid check alone would misclassify
-    a recycled pid (the OS may hand it to an unrelated process after a crash or
-    server restart) as a live run. *Finished* when run artefacts exist but the
-    pid is gone or belongs to a non-nextflow process (completed or killed after
-    a server restart); *none* when the work dir was never launched.
+    command line mentions ``nextflow`` — a bare pid check alone would
+    misclassify a recycled pid (the OS may hand it to an unrelated process
+    after a crash or server restart) as a live run. *Finished* when run
+    artefacts exist but the pid is gone or belongs to a non-nextflow process
+    (completed or killed after a server restart); *none* when the work dir was
+    never launched.
+
+    Failure policy (post-review hardening, P1-3): when the command line cannot
+    be read at all (no ``/proc``, no ``ps``, sandbox denial) the pid is still
+    alive and is reported as ``"live"`` — a duplicate launch into the same
+    work dir is worse than a conservative answer. A probe error never raises:
+    the caller (the graph's run node) resumes instead of failing the session.
 
     Args:
         work_dir: Run work directory.
@@ -229,7 +280,7 @@ def detect_run_state(work_dir: str | Path) -> str:
         return "finished"
     try:
         pid = int(pid_path.read_text(encoding="utf-8").strip())
-    except ValueError:
+    except (OSError, ValueError):
         return "finished"
     try:
         os.kill(pid, 0)
@@ -237,17 +288,21 @@ def detect_run_state(work_dir: str | Path) -> str:
         return "finished"
     except PermissionError:
         return "live"  # exists, owned by another user
+    except OSError:
+        # Sandboxed/Windows quirk: liveness itself is undeterminable.
+        return "live"
     # PID-reuse guard: the pid exists, but it may have been recycled by an
     # unrelated process — verify the command line actually is nextflow.
-    probe = subprocess.run(
-        ["ps", "-p", str(pid), "-o", "command="],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if probe.returncode != 0 or not probe.stdout.strip():
-        return "finished"
-    if "nextflow" not in probe.stdout.lower():
+    try:
+        cmdline = _process_cmdline(pid)
+    except Exception:
+        logger.warning("detect_run_state: command-line probe failed for pid %s", pid, exc_info=True)
+        return "live"
+    if cmdline is None:
+        return "live"  # alive but unattributable → conservative
+    if not cmdline:
+        return "finished"  # ps has no row for this pid: it exited
+    if "nextflow" not in cmdline.lower():
         return "finished"
     return "live"
 

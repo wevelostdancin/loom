@@ -20,6 +20,7 @@ databases (sqlite keeps ``journal_mode=memory`` there, without error).
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -84,10 +85,27 @@ CREATE TABLE IF NOT EXISTS costs (
   llm_provider TEXT,
   input_tokens INTEGER,
   output_tokens INTEGER,
-  cost_usd REAL,
   compute_seconds REAL
 );
 """
+
+
+def _migrate_costs_drop_cost_usd(conn: sqlite3.Connection) -> None:
+    """Drop the legacy ``costs.cost_usd`` column from pre-existing databases.
+
+    New databases are created without the column (see ``_SCHEMA``). Databases
+    created before the tokens-only change still carry it; it is nullable and
+    unused, so leaving it in place is harmless, but dropping it keeps old and
+    new schemas identical. ``ALTER TABLE ... DROP COLUMN`` needs SQLite ≥ 3.35;
+    on older versions the leftover column is simply ignored.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(costs)")}
+    if "cost_usd" not in columns:
+        return
+    with contextlib.suppress(sqlite3.OperationalError):
+        # Older SQLite cannot drop columns; the nullable, unused column is
+        # harmless and inserts/selects that omit it keep working.
+        conn.execute("ALTER TABLE costs DROP COLUMN cost_usd")
 
 
 def _now() -> str:
@@ -119,6 +137,7 @@ class SessionStore:
             # WAL for file databases; silently a no-op ("memory") for :memory:.
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(_SCHEMA)
+            _migrate_costs_drop_cost_usd(self._conn)
             self._conn.commit()
 
     # -- sessions -------------------------------------------------------------
@@ -172,6 +191,56 @@ class SessionStore:
         if cursor.rowcount == 0:
             raise ValueError(f"unknown session: {session_id}")
 
+    def claim_task_and_enqueue(
+        self,
+        session_id: str,
+        *,
+        task_text: str | None = None,
+        analysis_yaml: str | None = None,
+        priority: int,
+    ) -> bool:
+        """Persist a submitted task and enqueue it, atomically (P2-11).
+
+        The previous handler flow was read-status → check → update → enqueue,
+        i.e. a TOCTOU race: two concurrent ``POST /sessions/{id}/task`` calls
+        could both see ``pending`` and both enqueue the session (double
+        dispatch, wasted Nextflow launch). The status check and the queue
+        insert now happen in one transaction guarded by the store lock.
+
+        Args:
+            session_id: Session to dispatch.
+            task_text: Natural-language task to store (``None`` keeps the old).
+            analysis_yaml: analysis.yaml payload to store (``None`` keeps the old).
+            priority: Queue priority (0 = interactive, 10 = batch).
+
+        Returns:
+            ``True`` when the session was ``pending`` and is now queued;
+            ``False`` when it is unknown or was already dispatched.
+
+        """
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE sessions SET task_text = COALESCE(?, task_text),"
+                " analysis_yaml = COALESCE(?, analysis_yaml), updated_at = ?"
+                " WHERE session_id = ? AND status = 'pending'"
+                # A session already sitting in the queue is claimed: the
+                # conditional UPDATE is what makes the claim atomic (the
+                # loser matches no row).
+                " AND NOT EXISTS (SELECT 1 FROM queue WHERE queue.session_id = sessions.session_id)",
+                (task_text, analysis_yaml, _now(), session_id),
+            )
+            if cursor.rowcount == 0:
+                self._conn.rollback()
+                return False
+            self._conn.execute(
+                "INSERT INTO queue (session_id, priority, enqueued_at) VALUES (?, ?, ?)"
+                " ON CONFLICT(session_id) DO UPDATE SET priority = excluded.priority,"
+                " enqueued_at = excluded.enqueued_at",
+                (session_id, priority, _now()),
+            )
+            self._conn.commit()
+        return True
+
     def update_status(self, session_id: str, status: str) -> None:
         """Set ``sessions.status`` (one of SESSION_STATUSES) and bump updated_at.
 
@@ -223,6 +292,19 @@ class SessionStore:
                 (session_id, priority, _now()),
             )
             self._conn.commit()
+
+    def list_queue(self) -> list[dict]:
+        """Queued sessions in dispatch order (priority, then FIFO).
+
+        Read-only view used by tests and operators; ``dequeue`` is the only
+        method that mutates the queue.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT session_id, priority, enqueued_at FROM queue"
+                " ORDER BY priority ASC, enqueued_at ASC"
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def dequeue(self) -> str | None:
         """Pop the next session_id: lowest priority number first, then FIFO.
@@ -303,8 +385,7 @@ class SessionStore:
         """
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM verdicts WHERE session_id = ?"
-                " ORDER BY created_at DESC LIMIT 1",
+                "SELECT * FROM verdicts WHERE session_id = ? ORDER BY created_at DESC LIMIT 1",
                 (session_id,),
             ).fetchone()
         return dict(row) if row is not None else None
@@ -336,15 +417,18 @@ class SessionStore:
         llm_provider: str,
         input_tokens: int,
         output_tokens: int,
-        cost_usd: float,
         compute_seconds: float,
     ) -> None:
-        """Append a cost accounting row (§11)."""
+        """Append a token-usage accounting row (§11).
+
+        Only tokens and compute time are stored — no USD is computed for any
+        provider.
+        """
         with self._lock:
             self._conn.execute(
                 "INSERT INTO costs (session_id, llm_provider, input_tokens,"
-                " output_tokens, cost_usd, compute_seconds) VALUES (?, ?, ?, ?, ?, ?)",
-                (session_id, llm_provider, input_tokens, output_tokens, cost_usd, compute_seconds),
+                " output_tokens, compute_seconds) VALUES (?, ?, ?, ?, ?)",
+                (session_id, llm_provider, input_tokens, output_tokens, compute_seconds),
             )
             self._conn.commit()
 
@@ -367,22 +451,21 @@ class SessionStore:
 
         Returns:
             ``{"by_provider": {provider: {"input_tokens", "output_tokens",
-            "calls"}}, "total_cost_usd": float, "total_compute_seconds":
-            float}``. A session without cost rows yields empty
-            ``by_provider`` and zero totals (not an error).
+            "calls"}}, "total_compute_seconds": float}``. A session without
+            cost rows yields empty ``by_provider`` and zero totals (not an
+            error). No USD is computed for any provider.
 
         """
         with self._lock:
             rows = self._conn.execute(
                 "SELECT llm_provider, SUM(input_tokens), SUM(output_tokens),"
-                " COUNT(*), SUM(cost_usd), SUM(compute_seconds)"
+                " COUNT(*), SUM(compute_seconds)"
                 " FROM costs WHERE session_id = ? GROUP BY llm_provider",
                 (session_id,),
             ).fetchall()
         by_provider: dict[str, dict[str, int]] = {}
-        total_cost_usd = 0.0
         total_compute_seconds = 0.0
-        for provider, input_sum, output_sum, calls, cost_sum, compute_sum in rows:
+        for provider, input_sum, output_sum, calls, compute_sum in rows:
             if str(provider) == COMPUTE_PROVIDER:
                 # T11.2: the compute pseudo-provider is not LLM usage — it
                 # must not appear in ``by_provider``; its seconds still count
@@ -394,13 +477,12 @@ class SessionStore:
                 "output_tokens": int(output_sum or 0),
                 "calls": int(calls),
             }
-            total_cost_usd += float(cost_sum or 0.0)
             total_compute_seconds += float(compute_sum or 0.0)
         return {
             "by_provider": by_provider,
-            "total_cost_usd": total_cost_usd,
             "total_compute_seconds": total_compute_seconds,
         }
+
     # -- events --------------------------------------------------------------------
 
     def append_event(self, session_id: str, kind: str, payload_json: str) -> int:

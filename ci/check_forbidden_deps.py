@@ -13,17 +13,8 @@ from __future__ import annotations
 
 import re
 import sys
+import tomllib  # stdlib since 3.11 (requires-python in pyproject.toml)
 from pathlib import Path
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # pragma: no cover - CI runs on 3.11+, fallback for local 3.10
-    try:
-        import tomli as tomllib  # type: ignore[no-redef]
-    except ModuleNotFoundError as e:  # pragma: no cover
-        raise SystemExit(
-            "python < 3.11 requires the 'tomli' package to parse pyproject.toml"
-        ) from e
 
 FORBIDDEN: frozenset[str] = frozenset(
     {

@@ -243,6 +243,7 @@ def test_eventbus_stream_poll_fallback(store: SessionStore) -> None:
     kinds = [getattr(e, "kind", None) for e in collected]
     assert kinds == ["stage"]
 
+
 def test_eventbus_stream_skips_already_delivered_live_event(store: SessionStore) -> None:
     """T10.7: a live-queue event already covered by the replay is not re-delivered."""
     bus = EventBus(store)
@@ -330,9 +331,7 @@ def _wait_status(store: SessionStore, session_id: str, status: str, timeout: flo
 
 def _dispatch(client: TestClient) -> None:
     """Run one queue-dispatch cycle (T5.1: tasks are dispatched by the worker)."""
-    assert run_once(
-        client.app.state.store, client.app.state.service, client.app.state.config
-    )
+    assert run_once(client.app.state.store, client.app.state.service, client.app.state.config)
 
 
 def _parse_sse(text: str) -> list[dict]:

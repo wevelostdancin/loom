@@ -1,6 +1,6 @@
 """Session execution service: runs the agent graph for a session (WP2, §2).
 
-Bridges the HTTP API / CLI to [loom/core/graph.py](loom/core/graph.py):
+Bridges the HTTP API / CLI to [loom/core/agent_graph.py](loom/core/agent_graph.py):
 
 - builds the graph per session: LLM (factory or injected), system prompt,
   code executor, real Nextflow runner node, ``SqliteSaver`` checkpointer,
@@ -46,17 +46,15 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 
 from loom.app.checkpointer import make_checkpointer
-from loom.app.graph import RunResult, build_session_graph, make_stage_nodes
 from loom.app.references import resolve_reference
 from loom.app.runner import default_runner_fn
-from loom.core.config import LoomConfig
+from loom.app.session_graph import RunResult, build_session_graph, make_stage_nodes
+from loom.core.agent_graph import AgentState, HitlConfig
+from loom.core.config import LoomConfig, NextflowConfig
 from loom.core.execution import ExecutionContext, make_execute_fn
-from loom.core.graph import AgentState, HitlConfig
 from loom.llm.cost import (
     CostTrackingLLM,
-    compute_cost_usd,
     detect_provider,
-    price_for_model,
 )
 from loom.provenance.finalize import finalize_provenance
 from loom.registry.index import RegistryIndex
@@ -119,8 +117,8 @@ class SessionRunnerService:
         store: SessionStore,
         config: LoomConfig,
         *,
-        checkpointer=None,
-        llm=None,
+        checkpointer: Any = None,
+        llm: Any = None,
         execute_fn: Callable[[str, int], Any] | None = None,
         runner_fn: Callable[..., RunResult] | None = None,
         self_critic: bool = False,
@@ -136,7 +134,8 @@ class SessionRunnerService:
         # T5.4: one owned SqliteSaver per service, created lazily on first
         # graph build and reused; closed in shutdown(). An injected
         # checkpointer belongs to the caller and is never closed here.
-        self._checkpointer = None
+        # ``None`` or a live SqliteSaver created lazily on first use.
+        self._checkpointer: Any = None
         self._injected_llm = llm
         self._injected_execute_fn = execute_fn
         self._injected_runner_fn = runner_fn
@@ -423,7 +422,7 @@ class SessionRunnerService:
             approve_conclusion=analysis.hitl.approve_conclusion,
         )
 
-    def _get_checkpointer(self):
+    def _get_checkpointer(self) -> Any:
         """Return the graph checkpointer, reusing one SqliteSaver per service (T5.4).
 
         An injected checkpointer is returned as-is and never closed by this
@@ -441,9 +440,9 @@ class SessionRunnerService:
         session_id: str,
         analysis: AnalysisSpec,
         pipeline: PipelineSpec | None,
-        reference,
+        reference: ReferenceEntry | None,
         registry: RegistryIndex,
-    ):
+    ) -> Any:
         llm = self._injected_llm
         if llm is None:
             from loom.llm.factory import get_llm
@@ -481,21 +480,17 @@ class SessionRunnerService:
         """WP6: wrap the session LLM so every call lands in the costs table (§11).
 
         The wrapper reports ``(provider, input_tokens, output_tokens)`` per
-        call; the cost is priced from ``LoomConfig.cost_per_mtok`` (unknown
-        and local Ollama models cost 0). Accounting is best-effort: a store
-        failure is logged and never breaks the graph run (worker thread,
-        same policy as :meth:`_finalize_provenance`).
+        call; only tokens and call counts are recorded — no USD is computed
+        for any provider. Accounting is best-effort: a store failure is
+        logged and never breaks the graph run (worker thread, same policy as
+        :meth:`_finalize_provenance`).
         """
         model = self.config.llm
         provider = detect_provider(model, self.config.source)
-        price_per_mtok = price_for_model(model, self.config.cost_per_mtok)
 
         def on_usage(provider_name: str, input_tokens: int, output_tokens: int) -> None:
-            cost_usd = compute_cost_usd(input_tokens, output_tokens, price_per_mtok)
             try:
-                self.store.add_cost(
-                    session_id, provider_name, input_tokens, output_tokens, cost_usd, 0.0
-                )
+                self.store.add_cost(session_id, provider_name, input_tokens, output_tokens, 0.0)
             except Exception:
                 # Worker-thread bookkeeping: log and keep the run alive.
                 logger.exception("session %s: cost accounting failed", session_id)
@@ -510,7 +505,7 @@ class SessionRunnerService:
         Best-effort (worker thread): logged and skipped on failure.
         """
         try:
-            self.store.add_cost(session_id, COMPUTE_PROVIDER, 0, 0, 0.0, elapsed_s)
+            self.store.add_cost(session_id, COMPUTE_PROVIDER, 0, 0, elapsed_s)
         except Exception:
             # Worker-thread bookkeeping: log and keep the run alive.
             logger.exception("session %s: compute_seconds accounting failed", session_id)
@@ -526,7 +521,14 @@ class SessionRunnerService:
         run returns.
         """
 
-        def traced(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
+        def traced(
+            request: Any,
+            nextflow_config: NextflowConfig,
+            *,
+            run_id: str,
+            work_dir: str | Path,
+            resume: bool,
+        ) -> RunResult:
             stop = threading.Event()
             tail = threading.Thread(
                 target=self._tail_trace,

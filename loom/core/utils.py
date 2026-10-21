@@ -5,10 +5,13 @@ execution helpers only — subprocess runners for R/Bash (with sanitized
 environment and real subprocess timeouts), the thread-based timeout runner,
 and code-marker detection/cleanup.
 """
+
 import logging
 import os
 import subprocess
 import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +85,7 @@ def run_r_code(code: str, timeout_s: int | None = None) -> str:
             return result.stdout
     except subprocess.TimeoutExpired:
         return f"Error running R code: timed out after {timeout_s} seconds"
-    except Exception as e:  # noqa: BLE001 - report errors to the agent loop
+    except Exception as e:
         return f"Error running R code: {e!s}"
     finally:
         _cleanup_temp_file(temp_file)
@@ -148,13 +151,18 @@ def run_bash_script(script: str, timeout_s: int | None = None) -> str:
             return result.stdout
     except subprocess.TimeoutExpired:
         return f"Error running Bash script: timed out after {timeout_s} seconds"
-    except Exception as e:  # noqa: BLE001 - report errors to the agent loop
+    except Exception as e:
         return f"Error running Bash script: {e!s}"
     finally:
         _cleanup_temp_file(temp_file)
 
 
-def run_with_timeout(func, args=None, kwargs=None, timeout=600):
+def run_with_timeout(
+    func: Callable[..., Any],
+    args: Sequence[Any] | None = None,
+    kwargs: Mapping[str, Any] | None = None,
+    timeout: float = 600,
+) -> Any:
     """Run a function in a daemon thread with a timeout.
 
     On timeout the worker thread is NOT terminated: there is no safe way to
@@ -175,21 +183,26 @@ def run_with_timeout(func, args=None, kwargs=None, timeout=600):
 
     """
     if args is None:
-        args = []
+        args = ()
     if kwargs is None:
         kwargs = {}
 
     import queue
     import threading
 
-    result_queue = queue.Queue()
+    result_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
 
-    def thread_func(func, args, kwargs, result_queue):
+    def thread_func(
+        func: Callable[..., Any],
+        args: Sequence[Any],
+        kwargs: Mapping[str, Any],
+        result_queue: queue.Queue[tuple[str, Any]],
+    ) -> None:
         """Function to run in a separate thread."""
         try:
             result = func(*args, **kwargs)
             result_queue.put(("success", result))
-        except Exception as e:  # noqa: BLE001 - error transport via result_queue
+        except Exception as e:
             result_queue.put(("error", str(e)))
 
     # Start a separate daemon thread — it dies with the main process.

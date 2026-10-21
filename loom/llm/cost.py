@@ -1,4 +1,4 @@
-"""LLM cost tracking (WP6, plan §2 WP6; budget §6 product-plan: < $10 per run).
+"""LLM token tracking (WP6, plan §2 WP6).
 
 Two pieces:
 
@@ -11,9 +11,8 @@ Two pieces:
   ``usage_metadata``, Anthropic-style ``.usage``, OpenAI-style
   ``usage.prompt_tokens``/``usage.completion_tokens``); otherwise they are
   estimated from the text length (``chars / 4``) and marked ``estimated``.
-- Pricing helpers: :func:`price_for_model` (USD per 1M tokens from
-  ``LoomConfig.cost_per_mtok``; unknown models and local Ollama models
-  cost 0 — never raise) and :func:`compute_cost_usd`.
+- :func:`render_usage_summary` — the tokens-only Markdown section body for
+  the WP5 report (no USD is computed for any provider).
 
 The wrapper never rewrites [loom/llm/factory.py](loom/factory.py): it wraps
 whatever model the factory (or a test) produced.
@@ -29,12 +28,10 @@ __all__ = [
     "CostTrackingLLM",
     "UsageCallback",
     "UsageRecord",
-    "compute_cost_usd",
     "detect_provider",
     "estimate_tokens",
     "extract_usage",
-    "price_for_model",
-    "render_cost_summary",
+    "render_usage_summary",
 ]
 
 #: Callback invoked after every LLM call: ``(provider, input_tokens,
@@ -157,44 +154,18 @@ def detect_provider(model: str, source: str | None = None) -> str:
     return "Ollama"
 
 
-def price_for_model(model: str, cost_per_mtok: Mapping[str, float]) -> float:
-    """USD per 1M tokens for a model from the config price list (WP6, §6).
+def render_usage_summary(summary: Mapping[str, Any]) -> str:
+    """Render a token-usage aggregate as the Markdown section body (WP6).
 
-    Unknown models (including local Ollama models absent from the list)
-    cost ``0.0`` — the price lookup never raises, so a missing entry can
-    only under-count, never break a run.
-
-    Args:
-        model: Model name (exact key match against ``cost_per_mtok``).
-        cost_per_mtok: ``LoomConfig.cost_per_mtok`` price list.
-
-    Returns:
-        USD per 1M tokens, ``0.0`` for unknown models.
-
-    """
-    return float(cost_per_mtok.get(model, 0.0))
-
-
-def compute_cost_usd(input_tokens: int, output_tokens: int, price_per_mtok: float) -> float:
-    """Cost of one call: ``(input + output) / 1M * price`` (WP6).
-
-    A single blended per-model price is applied to both directions — the
-    ``cost_per_mtok`` config (§6 product-plan) is intentionally coarse for
-    the MVP budget check (< $10 per run).
-    """
-    return (input_tokens + output_tokens) / 1_000_000 * price_per_mtok
-
-
-def render_cost_summary(summary: Mapping[str, Any]) -> str:
-    """Render a cost aggregate as the Markdown cost section body (WP6).
+    No USD is computed for any provider — only tokens and call counts.
 
     Args:
         summary: The dict returned by
             :meth:`loom.server.store.SessionStore.get_cost_summary`.
 
     Returns:
-        Markdown lines (per-provider tokens, total cost, compute time), or
-        a single "_No LLM usage recorded._" line for an empty session.
+        Markdown lines (per-provider tokens, compute time), or a single
+        "_No LLM usage recorded._" line for an empty session.
 
     """
     by_provider: Mapping[str, Any] = summary.get("by_provider") or {}
@@ -205,9 +176,7 @@ def render_cost_summary(summary: Mapping[str, Any]) -> str:
         f"({agg['calls']} calls)"
         for provider, agg in sorted(by_provider.items())
     ]
-    total_cost = float(summary.get("total_cost_usd") or 0.0)
     total_compute = float(summary.get("total_compute_seconds") or 0.0)
-    lines.append(f"- total cost: ${total_cost:.4f}")
     lines.append(f"- compute time: {total_compute:.1f} s")
     return "\n".join(lines)
 

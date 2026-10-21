@@ -184,12 +184,12 @@ class EventBus:
             if live:
                 q = self.subscribe(session_id)
             while not should_stop():
-                event = self._next_event(session_id, q, last_seq)
-                if event is None:
+                next_event = self._next_event(session_id, q, last_seq)
+                if next_event is None:
                     yield None  # heartbeat tick
                     continue
-                last_seq = event.seq
-                yield event
+                last_seq = next_event.seq
+                yield next_event
             # Final drain: the terminal event is always published BEFORE the
             # terminal status (runner_service), so anything still undelivered
             # (e.g. stuck in the live queue) is flushed from the store here.

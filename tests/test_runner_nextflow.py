@@ -248,21 +248,43 @@ def test_cancel_on_finished_process_is_noop(fake_nextflow, tmp_path):
     cancel(handle)  # must not raise
 
 
-def test_popen_without_shell(fake_nextflow, tmp_path):
+def _read_cmdline(pid: int) -> str | None:
+    """Command line of ``pid`` via /proc, else ``ps``; ``None`` if unavailable."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        raw = b""
+    if raw:
+        return raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    try:
+        return subprocess.check_output(
+            ["ps", "-o", "command=", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def test_popen_without_shell(fake_nextflow, tmp_path, monkeypatch):
     """The launched process must be the fake binary itself, not a shell."""
+    # Keep the fake launcher alive while its command line is read: an
+    # already-exited process shows as "[nextflow] <defunct>" on Linux, which
+    # would make the assertion below race the process exit.
+    monkeypatch.setenv("FAKE_NEXTFLOW_SLEEP", "30")
     config = make_config(fake_nextflow, tmp_path)
     handle = run_pipeline(make_request(make_pipeline()), config)
     try:
         assert handle.process is not None
-        cmdline = subprocess.check_output(
-            ["ps", "-o", "command=", "-p", str(handle.process.pid)], text=True
-        ).strip()
+        cmdline = _read_cmdline(handle.process.pid)
+        if cmdline is None:
+            pytest.skip("neither /proc nor ps can read process command lines here")
         # The fake script runs directly (macOS shows it as "/bin/bash <script>");
         # crucially there is no "sh -c <string>" wrapper → no shell=True.
         assert str(fake_nextflow) in cmdline
         assert " -c " not in cmdline
     finally:
-        wait(handle, timeout_s=10)
+        if handle.process and handle.process.poll() is None:
+            handle.process.kill()
+            handle.process.wait(timeout=5)
 
 
 # ---------------------------------------------------------------- detect_run_state (T6.1)
@@ -289,10 +311,15 @@ def test_detect_run_state_finished_with_gone_pid(tmp_path):
     assert detect_run_state(work_dir) == "finished"
 
 
-def test_detect_run_state_pid_reuse_foreign_process(tmp_path):
-    """A live pid whose command is NOT nextflow must classify as finished (T6.1)."""
+def test_detect_run_state_pid_reuse_foreign_process(tmp_path, monkeypatch):
+    """A live pid whose command is NOT nextflow must classify as finished (T6.1).
+
+    The probe is injected instead of shelling out to ``ps``: the rule under
+    test is "attributed, non-nextflow → finished", not ``ps`` availability.
+    """
     foreign = subprocess.Popen(["sleep", "5"])  # command line has no "nextflow"
     try:
+        monkeypatch.setattr("loom.runner.nextflow._process_cmdline", lambda pid: "sleep 5")
         work_dir = tmp_path / "run"
         work_dir.mkdir()
         (work_dir / "nextflow.pid").write_text(str(foreign.pid), encoding="utf-8")
@@ -301,6 +328,44 @@ def test_detect_run_state_pid_reuse_foreign_process(tmp_path):
     finally:
         foreign.kill()
         foreign.wait(timeout=5)
+
+
+def test_detect_run_state_unattributable_pid_is_live(tmp_path, monkeypatch):
+    """Probe unavailable (no /proc, no usable ps) → conservative "live" (P1-3).
+
+    Relaunching into a work dir that may still be in use is worse than
+    reporting a possibly-finished run as live.
+    """
+    alive = subprocess.Popen(["sleep", "5"])
+    try:
+        monkeypatch.setattr("loom.runner.nextflow._process_cmdline", lambda pid: None)
+        work_dir = tmp_path / "run"
+        work_dir.mkdir()
+        (work_dir / "nextflow.pid").write_text(str(alive.pid), encoding="utf-8")
+        (work_dir / ".nextflow.log").touch()
+        assert detect_run_state(work_dir) == "live"
+    finally:
+        alive.kill()
+        alive.wait(timeout=5)
+
+
+def test_detect_run_state_probe_error_never_raises(tmp_path, monkeypatch):
+    """A probe that raises must not fail the resume path (P1-3)."""
+    alive = subprocess.Popen(["sleep", "5"])
+    try:
+
+        def _boom(pid):
+            raise PermissionError("Operation not permitted: 'ps'")
+
+        monkeypatch.setattr("loom.runner.nextflow._process_cmdline", _boom)
+        work_dir = tmp_path / "run"
+        work_dir.mkdir()
+        (work_dir / "nextflow.pid").write_text(str(alive.pid), encoding="utf-8")
+        (work_dir / ".nextflow.log").touch()
+        assert detect_run_state(work_dir) == "live"
+    finally:
+        alive.kill()
+        alive.wait(timeout=5)
 
 
 def test_detect_run_state_live_for_nextflow_process(fake_nextflow, tmp_path, monkeypatch):
@@ -342,9 +407,7 @@ def test_cancel_signals_process_group(fake_nextflow, tmp_path, monkeypatch):
             handle.process.wait(timeout=5)
 
 
-def test_cancel_falls_back_to_terminate_when_killpg_fails(
-    fake_nextflow, tmp_path, monkeypatch
-):
+def test_cancel_falls_back_to_terminate_when_killpg_fails(fake_nextflow, tmp_path, monkeypatch):
     def _raise(pgid, sig):
         raise PermissionError(f"no permission for group {pgid}")
 

@@ -178,7 +178,7 @@ def test_reference_required_but_missing():
 
 def test_follow_up_not_null_rejected():
     data = _analysis_dict(follow_up=[{"pipeline": "gsea-rice"}])
-    with pytest.raises(ValidationError, match="pipeline chaining — v1.0"):
+    with pytest.raises(ValidationError, match=r"pipeline chaining — v1\.0"):
         AnalysisSpec.model_validate(data)
 
 

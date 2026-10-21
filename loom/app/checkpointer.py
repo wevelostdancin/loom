@@ -1,6 +1,6 @@
 """SqliteSaver factory for durable LangGraph checkpoints (tech-spec §2.2, §11, T0.11).
 
-``thread_id = session_id`` is already enforced by [loom/core/graph.py](loom/core/graph.py)
+``thread_id = session_id`` is already enforced by [loom/core/agent_graph.py](loom/core/agent_graph.py)
 (``run``/``approve``/``reject``/``get_pending``); this module only owns
 checkpointer construction: one ``SqliteSaver`` per sqlite file, ``setup()``
 applied at creation so the checkpoint tables exist before the first run.

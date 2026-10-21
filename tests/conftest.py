@@ -3,6 +3,59 @@
 import pytest
 from langchain_core.messages import AIMessage
 
+#: Environment variables that leak from the project-root ``.env`` (loaded into
+#: the container via compose ``env_file``) or the compose ``environment:``
+#: block into the test process. ``LoomConfig.__post_init__`` reads the
+#: ``LOOM_*`` names and the LLM factory / readiness probe read the provider
+#: keys, so an ambient value makes config-default and provider-detection
+#: assertions non-deterministic. The autouse fixture below removes them for
+#: the duration of every test (restoring the originals afterwards).
+_ENV_VARS_TO_ISOLATE: tuple[str, ...] = (
+    # LoomConfig.__post_init__ overrides (loom/core/config.py).
+    "LOOM_PATH",
+    "LOOM_DATA_PATH",
+    "LOOM_TIMEOUT_SECONDS",
+    "LOOM_LLM",
+    "LOOM_LLM_MODEL",
+    "LOOM_TEMPERATURE",
+    "LOOM_REGISTRY_PATH",
+    "LOOM_REFERENCES_PATH",
+    "LOOM_DB_PATH",
+    "LOOM_CUSTOM_BASE_URL",
+    "LOOM_CUSTOM_API_KEY",
+    "LOOM_SOURCE",
+    "LOOM_ARTIFACT_ROOT",
+    "LOOM_API_TOKEN",
+    # LLM factory / provider credentials (loom/llm/factory.py, server/api.py).
+    "LLM_SOURCE",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
+    "OPENAI_ENDPOINT",
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_OPENAI_ENDPOINT",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GROQ_API_KEY",
+    "AWS_REGION",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every test hermetic w.r.t. the ambient ``.env`` / container env.
+
+    The project-root ``.env`` is loaded into the container (compose
+    ``env_file``) and the compose ``environment:`` block sets ``LOOM_DB_PATH``
+    and ``LOOM_ARTIFACT_ROOT``. ``LoomConfig`` reads those at construction
+    time, so without this fixture config-default assertions fail and — worse —
+    a test's ``tmp_path`` DB is silently redirected to the shared
+    ``/data/loom.db`` that the live worker polls (a real LLM call → hang).
+    Tests that need a variable set it explicitly via ``monkeypatch``.
+    """
+    for name in _ENV_VARS_TO_ISOLATE:
+        monkeypatch.delenv(name, raising=False)
+
 
 class FakeLLM:
     """Minimal LLM stand-in with an ``invoke(messages)`` method.

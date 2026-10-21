@@ -108,6 +108,7 @@ def build_failure_context(work_dir: str | Path, exit_code: int | None) -> Failur
         trace_events=read_trace(work_dir / "trace.txt"),
     )
 
+
 def build_failure_payload(
     failure: FailureContext, work_dir: str | Path, interventions: Sequence[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -172,9 +173,7 @@ def build_failure_observation(
         "suggested_next": "manual_review", "raw_log_path": ...}``.
 
     """
-    return json.dumps(
-        build_failure_payload(failure, work_dir, interventions), ensure_ascii=False
-    )
+    return json.dumps(build_failure_payload(failure, work_dir, interventions), ensure_ascii=False)
 
 
 def describe_request(request: PipelineRunRequest) -> dict[str, Any]:
@@ -307,9 +306,9 @@ class VersionMismatchStrategy:
 #: Strategy loop order (WP4): OOM first (exit code is the strongest signal),
 #: then missing index, then version mismatch.
 DEFAULT_STRATEGIES: tuple[Strategy, ...] = (
-    OOMStrategy(),  # type: ignore[arg-type]
-    MissingIndexStrategy(),  # type: ignore[arg-type]
-    VersionMismatchStrategy(),  # type: ignore[arg-type]
+    OOMStrategy(),
+    MissingIndexStrategy(),
+    VersionMismatchStrategy(),
 )
 
 

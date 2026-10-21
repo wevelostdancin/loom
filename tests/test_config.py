@@ -112,6 +112,13 @@ class TestLoomConfigEnvOverrides:
         assert config.registry_path == "/my/pipelines"
         assert config.references_path == "/my/references"
 
+    def test_db_path_override(self, monkeypatch):
+        """LOOM_DB_PATH points the sqlite store at the shared volume."""
+        monkeypatch.setenv("LOOM_DB_PATH", "/data/loom.db")
+        config = LoomConfig()
+
+        assert config.db_path == "/data/loom.db"
+
     def test_custom_llm_settings_override(self, monkeypatch):
         monkeypatch.setenv("LOOM_CUSTOM_BASE_URL", "http://localhost:8000/v1")
         monkeypatch.setenv("LOOM_CUSTOM_API_KEY", "sk-test")

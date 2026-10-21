@@ -196,7 +196,9 @@ class TestEndToEnd:
         selector_json = '{"pipeline": "rnaseq-de-rice", "rationale": "rna-seq DE"}'
         responses = [AIMessage(content=selector_json) for _ in range(3)]
         responses.append(AIMessage(content="<solution>done</solution>"))
-        service = SessionRunnerService(store, config, llm=FakeLLM(responses), runner_fn=FakeRunner())
+        service = SessionRunnerService(
+            store, config, llm=FakeLLM(responses), runner_fn=FakeRunner()
+        )
         app = create_app(config, service=service)
         client = TestClient(app)
 
@@ -557,9 +559,7 @@ class TestSessionConcurrency:
     """T5.9: graph execution serializes per session, not globally."""
 
     def test_two_sessions_run_concurrently(self, tmp_path) -> None:
-        _config, store, service, runner, _llm, analysis = make_service(
-            tmp_path, block=True
-        )
+        _config, store, service, runner, _llm, analysis = make_service(tmp_path, block=True)
         store.create_session("sess-a", source="interactive", analysis_yaml=ANALYSIS_YAML)
         store.create_session("sess-b", source="interactive", analysis_yaml=ANALYSIS_YAML)
 
@@ -580,9 +580,7 @@ class TestSessionConcurrency:
         wait_for_status(store, "sess-b", {"done"})
 
     def test_same_session_operations_serialize(self, tmp_path) -> None:
-        _config, store, service, runner, _llm, analysis = make_service(
-            tmp_path, block=True
-        )
+        _config, store, service, runner, _llm, analysis = make_service(tmp_path, block=True)
         store.create_session("sess-a", source="interactive", analysis_yaml=ANALYSIS_YAML)
 
         service.start_session("sess-a", analysis)

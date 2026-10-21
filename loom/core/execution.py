@@ -18,6 +18,7 @@ from collections.abc import Callable
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field
 from io import StringIO
+from typing import Any
 
 from loom.core.utils import (
     clean_code_content,
@@ -132,9 +133,9 @@ def run_python_repl(command: str, context: ExecutionContext | None = None) -> st
             with redirect_stdout(mystdout):
                 # Apply matplotlib monkey patches before execution
                 _apply_matplotlib_patches()
-                exec(command, context.namespace)  # noqa: S102 - REPL by design
+                exec(command, context.namespace)
             output = mystdout.getvalue()
-        except Exception as e:  # noqa: BLE001 - report errors to the agent loop
+        except Exception as e:
             output = f"Error: {e!s}"
         finally:
             _current_context = None
@@ -174,7 +175,7 @@ def _capture_matplotlib_plots() -> None:
     except ImportError:
         # matplotlib not available
         pass
-    except Exception as e:  # noqa: BLE001 - capture must never break execution
+    except Exception as e:
         print(f"Warning: Could not capture matplotlib plots: {e}")
 
 
@@ -189,12 +190,12 @@ def _apply_matplotlib_patches() -> None:
         original_show = plt.show
         original_savefig = plt.savefig
 
-        def show_with_capture(*args, **kwargs):
+        def show_with_capture(*args: Any, **kwargs: Any) -> Any:
             _capture_matplotlib_plots()
             print("Plot generated and displayed")
             return original_show(*args, **kwargs)
 
-        def savefig_with_capture(*args, **kwargs):
+        def savefig_with_capture(*args: Any, **kwargs: Any) -> Any:
             filename = args[0] if args else kwargs.get("fname", "unknown")
             result = original_savefig(*args, **kwargs)
             _capture_matplotlib_plots()
@@ -206,7 +207,7 @@ def _apply_matplotlib_patches() -> None:
         plt._loom_patched = True
     except ImportError:
         pass
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         print(f"Warning: Could not apply matplotlib patches: {e}")
 
 
