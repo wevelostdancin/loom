@@ -190,6 +190,11 @@ curl -s http://localhost:8000/health
 curl -s http://localhost:8000/ready
 ```
 
+> Running the image **without** compose? The default command is
+> `loom serve --host 0.0.0.0`, and that bind now fails closed without a token:
+> `docker run --rm -e LOOM_API_TOKEN=<token> -e OPENAI_API_KEY=<key> -p 8000:8000 loom:ci`.
+> A bare `docker run loom:ci` exits with code 1 and explains why.
+
 Open:
 
 - **Web UI:** <http://localhost:7860>
