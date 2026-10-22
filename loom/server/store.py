@@ -207,6 +207,15 @@ class SessionStore:
         dispatch, wasted Nextflow launch). The status check and the queue
         insert now happen in one transaction guarded by the store lock.
 
+        The conditional UPDATE is the claim: it succeeds only while the
+        session is ``pending``. A pending session may already be queued —
+        that is the normal "waiting for a free slot" state — so a corrected
+        re-submit updates the stored task in place instead of being refused.
+        ``queue.session_id`` is the primary key and the insert is
+        ``ON CONFLICT ... DO UPDATE``, so there is never more than one queue
+        row per session. Once :meth:`dequeue` atomically claims the entry
+        (deleting it and flipping the status to ``running``) the claim fails.
+
         Args:
             session_id: Session to dispatch.
             task_text: Natural-language task to store (``None`` keeps the old).
@@ -222,11 +231,7 @@ class SessionStore:
             cursor = self._conn.execute(
                 "UPDATE sessions SET task_text = COALESCE(?, task_text),"
                 " analysis_yaml = COALESCE(?, analysis_yaml), updated_at = ?"
-                " WHERE session_id = ? AND status = 'pending'"
-                # A session already sitting in the queue is claimed: the
-                # conditional UPDATE is what makes the claim atomic (the
-                # loser matches no row).
-                " AND NOT EXISTS (SELECT 1 FROM queue WHERE queue.session_id = sessions.session_id)",
+                " WHERE session_id = ? AND status = 'pending'",
                 (task_text, analysis_yaml, _now(), session_id),
             )
             if cursor.rowcount == 0:
@@ -307,21 +312,53 @@ class SessionStore:
         return [dict(row) for row in rows]
 
     def dequeue(self) -> str | None:
-        """Pop the next session_id: lowest priority number first, then FIFO.
+        """Atomically claim the next session: pop it and mark it ``running``.
+
+        Lowest priority number first, then FIFO. One transaction (same lock,
+        same connection, single commit): the queue row is deleted and the
+        session row is flipped ``pending → running``. This closes the old
+        "dequeued but still pending" window in which ``POST
+        /sessions/{id}/task`` accepted a submission and the worker then
+        dropped it as stale (or launched the session twice).
+
+        A queue row whose session row was deleted is still removed; its id is
+        returned so the caller (:func:`loom.queue.worker.run_once`) can log
+        and drop the stale entry. The status flip only matches ``pending`` —
+        a terminal session can never be resurrected by a leftover queue row.
 
         Returns:
-            The session_id, or ``None`` when the queue is empty.
+            The session_id, or ``None`` when the queue is empty or another
+            process claimed the same row first.
 
         """
         with self._lock:
-            row = self._conn.execute(
-                "SELECT session_id FROM queue ORDER BY priority ASC, enqueued_at ASC LIMIT 1"
-            ).fetchone()
-            if row is None:
-                return None
-            self._conn.execute("DELETE FROM queue WHERE session_id = ?", (row["session_id"],))
-            self._conn.commit()
-        return row["session_id"]
+            try:
+                row = self._conn.execute(
+                    "SELECT session_id FROM queue ORDER BY priority ASC, enqueued_at ASC LIMIT 1"
+                ).fetchone()
+                if row is None:
+                    return None
+                session_id = str(row["session_id"])
+                cursor = self._conn.execute("DELETE FROM queue WHERE session_id = ?", (session_id,))
+                if cursor.rowcount == 0:
+                    # A second process (e.g. the compose api+worker split)
+                    # claimed the row between our SELECT and DELETE — nothing
+                    # to claim.
+                    self._conn.rollback()
+                    return None
+                self._conn.execute(
+                    "UPDATE sessions SET status = 'running', updated_at = ?"
+                    " WHERE session_id = ? AND status = 'pending'",
+                    (_now(), session_id),
+                )
+                self._conn.commit()
+            except Exception:
+                # SQLITE_BUSY or any other failure: never leave a half-open
+                # transaction on the process-wide connection (the next
+                # unrelated commit would silently ride on it).
+                self._conn.rollback()
+                raise
+        return session_id
 
     def remove(self, session_id: str) -> None:
         """Remove a session from the queue (no-op if not queued)."""

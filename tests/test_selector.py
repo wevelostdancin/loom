@@ -20,7 +20,13 @@ from langchain_core.messages import AIMessage
 from loom.core.config import LoomConfig
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec
-from loom.selector import Selection, build_candidates, build_fallback, select_pipeline
+from loom.selector import (
+    NUM_SAMPLES,
+    Selection,
+    build_candidates,
+    build_fallback,
+    select_pipeline,
+)
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
@@ -212,28 +218,29 @@ class TestSelectPipeline:
         assert selection.pipeline == "rnaseq-de-rice"
         assert len(llm.calls) == 2  # the bar still needs a confirming sample
 
-    def test_ambiguous_first_pass_escalates_to_three_samples(self, tmp_path) -> None:
-        """Plan §1.3: a null first pass escalates to the full 3-sample vote.
+    def test_explicit_null_is_valid_and_not_retried(self, tmp_path) -> None:
+        """An explicit ``{"pipeline": null}`` is a valid answer: no retry.
 
-        Each null sample costs 2 LLM calls — the per-sample invalid-JSON
-        retry (``MAX_PARSE_ATTEMPTS``) is kept for the escalation path.
+        A null sample costs exactly one LLM call — the retry (and its "not
+        valid JSON" prompt) is reserved for unparseable/schema-invalid JSON.
         """
         index = make_registry(tmp_path)
-        llm = FakeLLM([AIMessage(content=JSON_NULL)] * 3)
+        llm = FakeLLM([AIMessage(content=JSON_NULL)] * NUM_SAMPLES)
 
         selection = select_pipeline("write a poem about rice", index, llm)
 
         assert selection.pipeline is None
-        assert len(llm.calls) == 6  # 3 samples × (1 call + 1 retry)
+        assert selection.reason == "no_pipeline"
+        assert len(llm.calls) == NUM_SAMPLES  # one call per sample, no retries
+        assert all("not valid JSON" not in str(call) for call in llm.calls)
 
     def test_escalation_majority_2_of_3(self, tmp_path) -> None:
         """Escalation path: ambiguous first pass, then 2/3 agreement → confident."""
         index = make_registry(tmp_path)
-        # Sample 1: null → retry → null (ambiguous → escalate);
+        # Sample 1: explicit null (one call) → escalate;
         # samples 2 and 3 agree → 2/3 confident choice.
         llm = FakeLLM(
             [
-                AIMessage(content=JSON_NULL),
                 AIMessage(content=JSON_NULL),
                 AIMessage(content=JSON_RNASEQ),
                 AIMessage(content=JSON_RNASEQ),
@@ -245,15 +252,13 @@ class TestSelectPipeline:
         assert selection.pipeline == "rnaseq-de-rice"
         assert selection.confidence == pytest.approx(2 / 3)
         assert selection.candidates == []
-        assert len(llm.calls) == 4
+        assert len(llm.calls) == 3
 
     def test_no_majority_1_of_3_falls_back(self, tmp_path) -> None:
         index = make_registry(tmp_path)
-        # Sample 1: null → retry → null (ambiguous → escalate);
-        # samples 2 and 3 disagree → 1/3 → fallback.
+        # Sample 1: explicit null; samples 2 and 3 disagree → 1/3 → fallback.
         llm = FakeLLM(
             [
-                AIMessage(content=JSON_NULL),
                 AIMessage(content=JSON_NULL),
                 AIMessage(content=JSON_RNASEQ),
                 AIMessage(content=JSON_METAG),
@@ -265,7 +270,7 @@ class TestSelectPipeline:
         assert selection.pipeline is None
         assert selection.confidence == pytest.approx(1 / 3)
         assert set(selection.candidates) == {"rnaseq-de-rice", "metagenomics-16s"}
-        assert len(llm.calls) == 4
+        assert len(llm.calls) == 3
 
     def test_invalid_json_retried_then_counts_against(self, tmp_path) -> None:
         index = make_registry(tmp_path)
@@ -299,7 +304,7 @@ class TestSelectPipeline:
 
     def test_negative_task_null_falls_back(self, tmp_path) -> None:
         index = make_registry(tmp_path)
-        llm = FakeLLM([AIMessage(content=JSON_NULL)] * 3)
+        llm = FakeLLM([AIMessage(content=JSON_NULL)] * NUM_SAMPLES)
 
         selection = select_pipeline("write a poem about rice", index, llm)
 
@@ -307,7 +312,8 @@ class TestSelectPipeline:
         assert selection.confidence == 0.0
         assert len(selection.candidates) == 2
         assert "no pipeline fits" in selection.rationale
-        assert len(llm.calls) == 6  # null first pass → 3 samples × (call + retry)
+        assert selection.reason == "no_pipeline"
+        assert len(llm.calls) == NUM_SAMPLES  # explicit nulls are not retried
 
     def test_unknown_pipeline_name_counts_against(self, tmp_path) -> None:
         index = make_registry(tmp_path)
@@ -341,7 +347,48 @@ class TestSelectPipeline:
         assert selection.confidence == 0.0
         assert selection.candidates == []
         assert "empty" in selection.rationale
+        assert selection.reason == "registry_empty"  # configuration error, not "no pipeline"
         assert llm.calls == []  # nothing to classify — no LLM calls
+
+    def test_null_plus_garbage_is_ambiguous_not_no_pipeline(self, tmp_path) -> None:
+        """A single explicit null amid garbage does not prove "no pipeline".
+
+        Only a unanimous explicit-null vote may route to the agent-only path;
+        mixed null + unparseable samples must reach HITL as ``ambiguous``.
+        """
+        index = make_registry(tmp_path)
+        llm = FakeLLM(
+            [
+                AIMessage(content=JSON_NULL),
+                AIMessage(content=NOT_JSON),
+                AIMessage(content=NOT_JSON),
+            ]
+        )
+
+        selection = select_pipeline("compute mean and std", index, llm)
+
+        assert selection.pipeline is None
+        assert selection.reason == "ambiguous"
+        assert selection.reason != "no_pipeline"
+        assert len(selection.candidates) == 2
+
+    def test_missing_pipeline_key_is_not_an_explicit_null(self, tmp_path) -> None:
+        """``{"rationale": ...}`` without ``pipeline`` is schema-invalid → retried.
+
+        It must not be mistaken for a confident ``{"pipeline": null}`` answer:
+        the sample is retried and counts as garbage (``ambiguous``), never as
+        an explicit abstention.
+        """
+        index = make_registry(tmp_path)
+        no_key = '{"rationale": "no pipeline fits"}'
+        llm = FakeLLM([AIMessage(content=no_key)] * (NUM_SAMPLES * 2))
+
+        selection = select_pipeline("compute mean and std", index, llm)
+
+        assert selection.pipeline is None
+        assert selection.reason == "ambiguous"
+        assert len(llm.calls) == NUM_SAMPLES * 2  # every sample retried once
+        assert any("not valid JSON" in str(call) for call in llm.calls)
 
 
 # --- unit: fallback -------------------------------------------------------------
@@ -383,19 +430,19 @@ class TestFallback:
     def test_all_null_vote_marks_no_pipeline(self, tmp_path) -> None:
         """Every sample explicitly says ``null`` → reason ``no_pipeline``."""
         index = make_registry(tmp_path)
-        llm = FakeLLM([AIMessage(content=JSON_NULL)] * 8)
+        llm = FakeLLM([AIMessage(content=JSON_NULL)] * NUM_SAMPLES)
 
         selection = select_pipeline("compute mean and std of 2,4,4,4,5,5,7,9", index, llm)
 
         assert selection.pipeline is None
         assert selection.reason == "no_pipeline"
+        assert len(llm.calls) == NUM_SAMPLES  # one call per explicit null
 
     def test_split_vote_marks_ambiguous(self, tmp_path) -> None:
         """A split vote (null + two different pipelines) → ``ambiguous``."""
         index = make_registry(tmp_path)
         llm = FakeLLM(
             [
-                AIMessage(content=JSON_NULL),
                 AIMessage(content=JSON_NULL),
                 AIMessage(content=JSON_RNASEQ),
                 AIMessage(content=JSON_METAG),
@@ -434,10 +481,10 @@ class TestSelectorIntegration:
         assert "approve_pipeline_choice" not in steps  # confident choice → no gate
 
     def test_low_confidence_waits_hitl_then_approve_fixes_choice(self, tmp_path) -> None:
-        # Plan §1.3: the null first pass (with its per-sample retry) escalates;
+        # Plan §1.3: the explicit null first pass escalates (one call);
         # the split vote falls back to HITL.
         _config, store, service, runner, _llm, analysis = make_selector_service(
-            tmp_path, [JSON_NULL, JSON_NULL, JSON_RNASEQ, JSON_METAG]
+            tmp_path, [JSON_NULL, JSON_RNASEQ, JSON_METAG]
         )
         session_id = "sess-sel-low"
         task_text = "16S amplicon profiling of fastq reads"
@@ -470,12 +517,12 @@ class TestSelectorIntegration:
         assert "approve_pipeline_choice" in executed_nodes(service, session_id)
 
     def test_reject_returns_to_select_then_approve_completes(self, tmp_path) -> None:
-        # Plan §1.3: first select escalates on the null first pass (with its
-        # per-sample retry) and falls back; after the reject the re-select
-        # sees nulls again (the scripted tail is JSON_NULL, repeated by
-        # FakeLLM) and pauses once more.
+        # Plan §1.3: first select is a split vote → fallback; after the reject
+        # the re-select runs another split vote (explicit null + names) and
+        # pauses once more.
         _config, store, service, _runner, llm, analysis = make_selector_service(
-            tmp_path, [JSON_NULL, JSON_NULL, JSON_RNASEQ, JSON_METAG, JSON_NULL]
+            tmp_path,
+            [JSON_NULL, JSON_RNASEQ, JSON_METAG, JSON_NULL, JSON_RNASEQ, JSON_METAG],
         )
         session_id = "sess-sel-reject"
         store.create_session(
@@ -506,11 +553,10 @@ class TestSelectorIntegration:
         pipeline stages, the generate/execute loop answers directly and
         ``interpret`` renders the report (``LoomConfig.agent_fallback_enabled``).
         """
-        # 6 nulls feed the selector (first-pass sample + its retry, then two
-        # escalated samples + retries); the appended ``<solution>`` terminates
-        # the agent loop.
+        # NUM_SAMPLES explicit nulls feed the selector (one call each); the
+        # appended ``<solution>`` terminates the agent loop.
         _config, store, service, runner, _llm, analysis = make_selector_service(
-            tmp_path, [JSON_NULL] * 6
+            tmp_path, [JSON_NULL] * NUM_SAMPLES
         )
         session_id = "sess-sel-nopipe"
         store.create_session(
@@ -534,7 +580,7 @@ class TestSelectorIntegration:
     def test_agent_fallback_disabled_pauses_for_hitl(self, tmp_path) -> None:
         """Safety flag off → the same all-null vote pauses at ``pipeline_choice``."""
         config, store, service, _runner, _llm, analysis = make_selector_service(
-            tmp_path, [JSON_NULL] * 6
+            tmp_path, [JSON_NULL] * NUM_SAMPLES
         )
         config.agent_fallback_enabled = False
         session_id = "sess-sel-nopipe-off"

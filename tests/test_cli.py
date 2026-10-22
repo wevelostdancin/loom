@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -364,3 +366,108 @@ def test_run_param_mismatch_fails(tmp_path: Path) -> None:
     result = runner.invoke(app, ["run", str(path)])
     assert result.exit_code == 1
     assert "unknown parameter 'bogus_param'" in result.output
+
+
+# ---------------------------------------------------------------------------
+# `loom ui` bind guard (P0: unauthenticated non-loopback Gradio = open proxy)
+# ---------------------------------------------------------------------------
+
+
+def _clear_ui_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop UI/auth env vars that may leak from the ambient ``.env``."""
+    for name in (
+        "LOOM_UI_USER",
+        "LOOM_UI_PASSWORD",
+        "LOOM_ALLOW_INSECURE_BIND",
+        "LOOM_API_TOKEN",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_ui_refuses_non_loopback_bind_without_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`loom ui --host 0.0.0.0` fails closed without UI credentials."""
+    _clear_ui_env(monkeypatch)
+    result = runner.invoke(app, ["ui", "--host", "0.0.0.0"])
+    assert result.exit_code == 1
+    assert "refusing to bind the UI" in result.output
+    assert "LOOM_UI_USER" in result.output
+    assert "LOOM_ALLOW_INSECURE_BIND" in result.output
+
+
+def test_ui_non_loopback_bind_with_basic_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With both UI credentials the bind proceeds and the API token is forwarded."""
+    _clear_ui_env(monkeypatch)
+    monkeypatch.setenv("LOOM_UI_USER", "loom")
+    monkeypatch.setenv("LOOM_UI_PASSWORD", "s3cret")
+    monkeypatch.setenv("LOOM_API_TOKEN", "api-token")
+    calls: list[dict] = []
+
+    import web.gradio_demo as gradio_demo
+
+    monkeypatch.setattr(gradio_demo, "run_demo", lambda **kwargs: calls.append(kwargs))
+    # `loom ui` lazy-imports gradio only to fail fast when the extra is absent.
+    monkeypatch.setitem(sys.modules, "gradio", types.ModuleType("gradio"))
+
+    result = runner.invoke(app, ["ui", "--host", "0.0.0.0", "--port", "7861"])
+
+    assert result.exit_code == 0, result.output
+    assert calls == [
+        {
+            "api_url": None,
+            "host": "0.0.0.0",
+            "port": 7861,
+            "share": False,
+            "api_token": "api-token",
+        }
+    ]
+
+
+def test_ui_allow_insecure_bind_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`LOOM_ALLOW_INSECURE_BIND=1` allows the bind but warns loudly."""
+    _clear_ui_env(monkeypatch)
+    monkeypatch.setenv("LOOM_ALLOW_INSECURE_BIND", "1")
+    calls: list[dict] = []
+
+    import web.gradio_demo as gradio_demo
+
+    monkeypatch.setattr(gradio_demo, "run_demo", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setitem(sys.modules, "gradio", types.ModuleType("gradio"))
+
+    result = runner.invoke(app, ["ui", "--host", "0.0.0.0"])
+
+    assert result.exit_code == 0, result.output
+    assert "warning" in result.output.lower()
+    assert "WITHOUT authentication" in result.output
+    assert calls
+
+
+def test_ui_share_refuses_without_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`loom ui --share` is a public tunnel: fail closed without UI credentials."""
+    _clear_ui_env(monkeypatch)
+    result = runner.invoke(app, ["ui", "--share"])
+    assert result.exit_code == 1
+    assert "refusing to enable --share" in result.output
+    assert "LOOM_UI_USER" in result.output
+    assert "LOOM_ALLOW_INSECURE_BIND" in result.output
+
+
+def test_ui_share_with_basic_auth_proceeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With both UI credentials the shared tunnel launches (share=True forwarded)."""
+    _clear_ui_env(monkeypatch)
+    monkeypatch.setenv("LOOM_UI_USER", "loom")
+    monkeypatch.setenv("LOOM_UI_PASSWORD", "s3cret")
+    calls: list[dict] = []
+
+    import web.gradio_demo as gradio_demo
+
+    monkeypatch.setattr(gradio_demo, "run_demo", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setitem(sys.modules, "gradio", types.ModuleType("gradio"))
+
+    result = runner.invoke(app, ["ui", "--share"])
+
+    assert result.exit_code == 0, result.output
+    assert calls and calls[0]["share"] is True

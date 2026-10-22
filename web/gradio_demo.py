@@ -33,6 +33,7 @@ Run: ``loom ui`` or ``python web/gradio_demo.py`` (requires
 from __future__ import annotations
 
 import html
+import os
 import re
 import sys
 from collections.abc import Iterator, Mapping, Sequence
@@ -73,7 +74,35 @@ __all__ = [
     "render_pipelines",
     "render_status_bar",
     "run_demo",
+    "ui_credentials_from_env",
 ]
+
+#: Env vars for Gradio basic auth; both must be non-empty to enable it.
+UI_USER_ENV = "LOOM_UI_USER"
+UI_PASSWORD_ENV = "LOOM_UI_PASSWORD"
+
+
+def ui_credentials_from_env(
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str] | None:
+    """Read the optional Gradio basic-auth credentials from the environment.
+
+    Args:
+        env: Environment mapping; ``None`` → ``os.environ`` (kept injectable
+            for tests).
+
+    Returns:
+        ``(user, password)`` when **both** are configured, else ``None`` —
+        the demo stays unauthenticated (as before) without credentials.
+
+    """
+    source = os.environ if env is None else env
+    user = source.get(UI_USER_ENV, "").strip()
+    password = source.get(UI_PASSWORD_ENV, "")
+    if user and password.strip():
+        return (user, password)
+    return None
+
 
 #: Separator between several analysis.yaml payloads in the batch textbox.
 _YAML_SEPARATOR_RE = re.compile(r"^\s*---\s*$", re.MULTILINE)
@@ -359,11 +388,13 @@ def _session_choices(state: Mapping[str, Any]) -> list[tuple[str, str]]:
     return choices
 
 
-def build_demo(api_url: str | None = None) -> gr.Blocks:
+def build_demo(api_url: str | None = None, api_token: str | None = None) -> gr.Blocks:
     """Build the Gradio Blocks application (no launch).
 
     Args:
         api_url: API base URL; ``None`` → :func:`api_url_from_env`.
+        api_token: Bearer token for the API; ``None`` → ``LOOM_API_TOKEN``
+            (see :class:`web.api_client.LoomApiClient`).
 
     Returns:
         The assembled ``gr.Blocks`` demo (call ``.launch()`` to serve it).
@@ -373,7 +404,7 @@ def build_demo(api_url: str | None = None) -> gr.Blocks:
 
     from web.graph_view import graph_figure
 
-    client = LoomApiClient(api_url or api_url_from_env())
+    client = LoomApiClient(api_url or api_url_from_env(), token=api_token)
 
     # -- shared helpers --------------------------------------------------------
 
@@ -942,6 +973,7 @@ def run_demo(
     host: str = "127.0.0.1",
     port: int = 7860,
     share: bool = False,
+    api_token: str | None = None,
 ) -> None:
     """Build and launch the demo (blocking; used by ``loom ui``).
 
@@ -950,10 +982,24 @@ def run_demo(
         host: Bind address for the Gradio server.
         port: Port for the Gradio server.
         share: Create a temporary public gradio.link.
+        api_token: Bearer token for the API; ``None`` → ``LOOM_API_TOKEN``.
+
+    Basic auth is enabled only when both ``LOOM_UI_USER`` and
+    ``LOOM_UI_PASSWORD`` are configured (see :func:`ui_credentials_from_env`);
+    without them the demo launches exactly as before.
 
     """
-    demo = build_demo(api_url)
-    demo.launch(server_name=host, server_port=port, share=share, show_error=True)
+    demo = build_demo(api_url, api_token=api_token)
+    launch_kwargs: dict[str, Any] = {
+        "server_name": host,
+        "server_port": port,
+        "share": share,
+        "show_error": True,
+    }
+    auth = ui_credentials_from_env()
+    if auth is not None:
+        launch_kwargs["auth"] = auth
+    demo.launch(**launch_kwargs)
 
 
 if __name__ == "__main__":

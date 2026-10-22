@@ -83,6 +83,68 @@ def test_queue_fifo_within_same_priority(store: SessionStore) -> None:
     assert store.dequeue() == "b"
 
 
+def test_dequeue_claims_session_atomically(store: SessionStore) -> None:
+    """New contract: one transaction removes the row AND flips status → running."""
+    store.create_session("s1", source="interactive", analysis_yaml="pipeline: x")
+    store.enqueue("s1", priority=0)
+
+    assert store.dequeue() == "s1"
+
+    assert store.list_queue() == []
+    assert store.get_session("s1")["status"] == "running"
+
+
+def test_dequeue_drops_queue_row_of_missing_session(store: SessionStore) -> None:
+    """A queue row without a session row is still removed (caller drops it)."""
+    store.enqueue("ghost", priority=0)
+
+    assert store.dequeue() == "ghost"
+    assert store.list_queue() == []
+    assert store.get_session("ghost") is None
+
+
+def test_dequeue_rolls_back_when_update_raises(store: SessionStore, monkeypatch) -> None:
+    """A failed claim rolls back the queue DELETE and re-raises (NIT 6).
+
+    Without rollback the half-open transaction would stay on the process-wide
+    connection and the next unrelated ``commit()`` would ride on it.
+    """
+    store.create_session("s1", source="interactive", analysis_yaml="pipeline: x")
+    store.enqueue("s1", priority=0)
+    real_conn = store._conn
+
+    class _FailingConn:
+        """Proxy whose ``UPDATE sessions`` raises, recording rollbacks."""
+
+        def __init__(self, conn: sqlite3.Connection) -> None:
+            self._conn = conn
+            self.rollbacks = 0
+
+        def __getattr__(self, name: str):
+            return getattr(self._conn, name)
+
+        def execute(self, sql: str, *params):
+            if sql.lstrip().upper().startswith("UPDATE SESSIONS"):
+                raise sqlite3.OperationalError("database is locked")
+            return self._conn.execute(sql, *params)
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+            self._conn.rollback()
+
+    failing = _FailingConn(real_conn)
+    monkeypatch.setattr(store, "_conn", failing)
+
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        store.dequeue()
+
+    assert failing.rollbacks == 1
+    # The DELETE was rolled back: the entry is still queued and still pending.
+    monkeypatch.setattr(store, "_conn", real_conn)
+    assert [row["session_id"] for row in store.list_queue()] == ["s1"]
+    assert store.get_session("s1")["status"] == "pending"
+
+
 def test_queue_remove(store: SessionStore) -> None:
     store.create_session("s1", source="interactive")
     store.enqueue("s1", priority=0)
@@ -165,6 +227,8 @@ def test_memory_store_works() -> None:
         store.enqueue("s1", priority=0)
         assert store.get_session("s1")["status"] == "pending"
         assert store.dequeue() == "s1"
+        # dequeue is an atomic claim: the status flips in the same transaction.
+        assert store.get_session("s1")["status"] == "running"
         store.set_pending("s1", "conclusion", "{}")
         assert store.get_pending("s1")["type"] == "conclusion"
     finally:
@@ -183,15 +247,54 @@ class TestClaimTaskAndEnqueue:
         queued = [row["session_id"] for row in store.list_queue()]
         assert queued == ["s1"]
 
-    def test_second_claim_loses_the_race(self, tmp_path) -> None:
+    def test_resubmit_of_pending_queued_session_is_accepted(self, tmp_path) -> None:
+        """New contract: pending+queued is a legitimate corrected re-submit."""
+        store = SessionStore(str(tmp_path / "s.db"))
+        store.create_session("s1", source="interactive", analysis_yaml="pipeline: first")
+        assert (
+            store.claim_task_and_enqueue("s1", analysis_yaml="pipeline: first", priority=0) is True
+        )
+
+        assert (
+            store.claim_task_and_enqueue("s1", analysis_yaml="pipeline: corrected", priority=0)
+            is True
+        )
+
+        session = store.get_session("s1")
+        assert session is not None
+        assert session["status"] == "pending"
+        assert session["analysis_yaml"] == "pipeline: corrected"
+        # Idempotent enqueue: still exactly one queue row for the session.
+        assert [row["session_id"] for row in store.list_queue()] == ["s1"]
+
+    def test_claim_after_dequeue_is_refused(self, tmp_path) -> None:
+        """The dequeue window is closed: a claimed session is no longer pending."""
+        store = SessionStore(str(tmp_path / "s.db"))
+        store.create_session("s1", source="interactive", analysis_yaml="pipeline: first")
+        assert (
+            store.claim_task_and_enqueue("s1", analysis_yaml="pipeline: first", priority=0) is True
+        )
+
+        assert store.dequeue() == "s1"
+
+        assert (
+            store.claim_task_and_enqueue("s1", analysis_yaml="pipeline: late", priority=0) is False
+        )
+        session = store.get_session("s1")
+        assert session is not None
+        assert session["status"] == "running"
+        # The refused submit did not write its payload.
+        assert session["analysis_yaml"] == "pipeline: first"
+        assert store.list_queue() == []
+
+    def test_claim_on_running_session_is_refused(self, tmp_path) -> None:
         store = SessionStore(str(tmp_path / "s.db"))
         store.create_session("s1", source="interactive", task_text="do it")
         assert store.claim_task_and_enqueue("s1", task_text="do it", priority=0) is True
         store.update_status("s1", "running")
 
-        # A concurrent submit that read `pending` before the worker started:
         assert store.claim_task_and_enqueue("s1", task_text="do it", priority=0) is False
-        # The loser did not enqueue a second time: exactly one queue row.
+        # Still exactly one queue row; the loser wrote nothing.
         assert [row["session_id"] for row in store.list_queue()] == ["s1"]
 
     def test_unknown_session_is_not_claimed(self, tmp_path) -> None:
@@ -200,21 +303,58 @@ class TestClaimTaskAndEnqueue:
         assert store.claim_task_and_enqueue("nope", priority=0) is False
         assert store.list_queue() == []
 
-    def test_concurrent_claims_enqueue_exactly_once(self, tmp_path) -> None:
+    def test_concurrent_claims_keep_one_row_and_last_write(self, tmp_path) -> None:
+        """New contract: pending re-submits are accepted, the queue keeps one row.
+
+        Every writer is legitimate (the session is pending), so the queue
+        must not grow past its primary-key limit and the session must keep one
+        of the submitted payloads — no update is silently lost.
+        """
         store = SessionStore(str(tmp_path / "s.db"))
         store.create_session("s1", source="interactive", task_text="do it")
+        payloads = [f"pipeline: candidate-{i}" for i in range(8)]
         results: list[bool] = []
-        barrier = threading.Barrier(8)
+        barrier = threading.Barrier(len(payloads))
 
-        def worker() -> None:
+        def worker(payload: str) -> None:
             barrier.wait(timeout=5)
-            results.append(store.claim_task_and_enqueue("s1", task_text="do it", priority=0))
+            results.append(store.claim_task_and_enqueue("s1", analysis_yaml=payload, priority=0))
 
-        threads = [threading.Thread(target=worker) for _ in range(8)]
+        threads = [threading.Thread(target=worker, args=(p,)) for p in payloads]
         for t in threads:
             t.start()
         for t in threads:
             t.join(timeout=10)
 
-        assert results.count(True) == 1
+        assert results == [True] * len(payloads)
         assert [row["session_id"] for row in store.list_queue()] == ["s1"]
+        session = store.get_session("s1")
+        assert session is not None
+        assert session["status"] == "pending"
+        assert session["analysis_yaml"] in payloads
+
+    def test_dequeue_from_other_store_blocks_claim(self, tmp_path) -> None:
+        """Compose topology: api and worker are separate processes on one file."""
+        db = str(tmp_path / "shared.db")
+        api_store = SessionStore(db)
+        worker_store = SessionStore(db)
+        try:
+            api_store.create_session("s1", source="interactive", analysis_yaml="pipeline: first")
+            assert (
+                api_store.claim_task_and_enqueue("s1", analysis_yaml="pipeline: first", priority=0)
+                is True
+            )
+
+            # The worker process claims the entry: status flips to running.
+            assert worker_store.dequeue() == "s1"
+            assert worker_store.get_session("s1")["status"] == "running"
+
+            # The api process now sees running and refuses the late submit.
+            assert (
+                api_store.claim_task_and_enqueue("s1", analysis_yaml="pipeline: late", priority=0)
+                is False
+            )
+            assert api_store.list_queue() == []
+        finally:
+            api_store.close()
+            worker_store.close()

@@ -87,6 +87,12 @@ services:
       - "--api-url"
       - "http://api:8000"
     env_file: .env
+    environment:
+      # The UI proxies to the token-protected API, so it must hold the token.
+      - LOOM_API_TOKEN=${LOOM_API_TOKEN:?set LOOM_API_TOKEN in .env — the UI calls the authenticated API}
+      # A non-loopback Gradio bind requires basic auth (loom ui fails closed).
+      - LOOM_UI_USER=${LOOM_UI_USER:?set LOOM_UI_USER in .env — the UI binds 0.0.0.0}
+      - LOOM_UI_PASSWORD=${LOOM_UI_PASSWORD:?set LOOM_UI_PASSWORD in .env}
     depends_on:
       api:
         condition: service_healthy

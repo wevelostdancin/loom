@@ -77,9 +77,13 @@ def run_once(store: SessionStore, service: SessionRunnerService, config: LoomCon
         failed), ``False`` if there was nothing to do (empty queue or no free
         slot). Useful for tests: deterministic single steps, no sleeping.
 
-    A session is dispatched only when its stored status is still ``pending``;
-    stale queue entries (e.g. cancelled while queued) are dropped. A session
-    that cannot be started is marked ``failed`` and not re-enqueued (§9.2).
+    :meth:`SessionStore.dequeue` atomically claims the entry — it removes the
+    queue row and flips the session to ``running`` in one transaction, so the
+    status read below is the claim result, not a guess. A queue row whose
+    session is missing or no longer ``running`` (e.g. cancelled while queued,
+    or a duplicated stale entry) is dropped without launching anything. A
+    session that cannot be started is marked ``failed`` and not re-enqueued
+    (§9.2).
 
     """
     if len(store.list_sessions(status="running")) >= _max_concurrent_runs(config):
@@ -88,7 +92,7 @@ def run_once(store: SessionStore, service: SessionRunnerService, config: LoomCon
     if session_id is None:
         return False
     session = store.get_session(session_id)
-    if session is None or session["status"] != "pending":
+    if session is None or session["status"] != "running":
         logger.warning(
             "queue: dropping stale entry %s (status=%s)",
             session_id,
@@ -132,6 +136,39 @@ def run_once(store: SessionStore, service: SessionRunnerService, config: LoomCon
     return True
 
 
+def _recover_running_sessions(service: SessionRunnerService) -> None:
+    """Re-drive sessions left ``running`` by a previous process (startup hook).
+
+    :meth:`SessionStore.dequeue` commits ``pending → running`` before the
+    worker launches the graph. If the process dies in that window, the queue
+    row is gone and nothing would ever re-drive the session — each crash would
+    permanently consume a concurrency slot. The API lifespan already calls
+    :meth:`SessionRunnerService.resume_running_sessions`; the worker must do
+    the same so a bare ``loom worker`` recovers too.
+
+    Recovery is best-effort: a service without the hook (test doubles) is
+    skipped, and any failure is logged and swallowed so a broken recovery
+    never prevents the worker from draining the queue.
+    """
+    resume = getattr(service, "resume_running_sessions", None)
+    if not callable(resume):
+        logger.debug("queue worker: service has no resume_running_sessions hook — skipping")
+        return
+    try:
+        resumed = resume()
+    except Exception:
+        logger.exception("queue worker: startup recovery failed — continuing")
+        return
+    if resumed:
+        logger.info(
+            "queue worker: re-drove %d running session(s) from a previous process: %s",
+            len(resumed),
+            resumed,
+        )
+    else:
+        logger.debug("queue worker: no running sessions to re-drive")
+
+
 def worker_loop(
     store: SessionStore,
     service: SessionRunnerService,
@@ -151,6 +188,10 @@ def worker_loop(
         interval_s: Sleep between idle polls; a dispatch attempt that consumed
             a queue entry does not sleep (drain as fast as slots allow).
 
+    Before the first poll, sessions left ``running`` by a previous process
+    (crash after the atomic claim, before dispatch) are re-driven via the same
+    recovery the API lifespan uses. Recovery never raises (log + continue).
+
     Completion is handled by the runner service itself: it flips the session
     status to ``done``/``failed`` (or parks it in ``waiting_hitl``, §4), which
     frees a concurrency slot on the next poll. A dispatch error is logged and
@@ -159,6 +200,7 @@ def worker_loop(
     terminated).
 
     """
+    _recover_running_sessions(service)
     stop = stop_event if stop_event is not None else threading.Event()
     while not stop.is_set():
         try:

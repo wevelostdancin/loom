@@ -11,6 +11,7 @@ printed from the artifact store at the end. Synchronous, no server involved.
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,11 @@ def _build_runner_fn(config: LoomConfig) -> Any:
     from loom.app.runner import default_runner_fn
 
     return default_runner_fn
+
+
+def _env_flag(name: str) -> bool:
+    """Return whether env var ``name`` is set to a truthy value (1/true/yes/on)."""
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _version_callback(value: bool) -> None:
@@ -480,16 +486,59 @@ def ui(
 
     The demo talks only to the HTTP API — start ``loom serve`` first.
     Requires the web extra: ``pip install 'loom\\[web]'``.
+
+    Fail-closed exposure guard (P0): the UI is unauthenticated by itself and
+    proxies arbitrary ``analysis_yaml`` into an API that executes
+    LLM-generated code. Both a non-loopback bind and ``--share`` (a public
+    gradio.live tunnel in front of the loopback bind) therefore require Gradio
+    basic auth (both ``LOOM_UI_USER`` and ``LOOM_UI_PASSWORD``) or an explicit
+    ``LOOM_ALLOW_INSECURE_BIND=1`` opt-out (logged as a warning). Gradio applies
+    the same ``auth=`` to a shared tunnel, so the credentials protect both
+    transports.
     """
+    from loom.server.api import is_loopback_host
+    from web.gradio_demo import run_demo, ui_credentials_from_env
+
+    exposed = share or not is_loopback_host(host)
+    if exposed and ui_credentials_from_env() is None:
+        where = "via a public --share tunnel" if share else f"on non-loopback host {host!r}"
+        if _env_flag("LOOM_ALLOW_INSECURE_BIND"):
+            typer.echo(
+                f"warning: serving the UI {where} WITHOUT "
+                "authentication (LOOM_ALLOW_INSECURE_BIND=1): anyone with "
+                "access can submit analyses through the API",
+                err=True,
+            )
+        else:
+            if share:
+                refusal = "refusing to enable --share: the public Gradio tunnel exposes the UI"
+                remedy = "Drop --share or bind loopback (--host 127.0.0.1)"
+            else:
+                refusal = f"refusing to bind the UI to {host!r}"
+                remedy = "Bind loopback (--host 127.0.0.1)"
+            typer.echo(
+                f"error: {refusal} without authentication: the demo proxies "
+                "arbitrary analysis YAML into an API that executes generated "
+                f"code. {remedy}, set BOTH LOOM_UI_USER and LOOM_UI_PASSWORD "
+                "(Gradio basic auth, applied to the shared tunnel too), or — "
+                "trusted network only — set LOOM_ALLOW_INSECURE_BIND=1",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
     try:
         import gradio  # noqa: F401  (lazy import: only `loom ui` needs it)
     except ModuleNotFoundError as exc:
         typer.echo("gradio is not installed — run: pip install 'loom[web]'", err=True)
         raise typer.Exit(code=1) from exc
 
-    from web.gradio_demo import run_demo
-
-    run_demo(api_url=api_url, host=host, port=port, share=share)
+    run_demo(
+        api_url=api_url,
+        host=host,
+        port=port,
+        share=share,
+        api_token=os.getenv("LOOM_API_TOKEN"),
+    )
 
 
 if __name__ == "__main__":  # python -m loom.cli.main

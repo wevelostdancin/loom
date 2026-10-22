@@ -632,6 +632,35 @@ class TestCancelSession:
         assert store.get_pending(session_id) is None
 
 
+class TestStartSessionRefusal:
+    """A stale dispatch must never resurrect a terminal/paused session."""
+
+    @pytest.mark.parametrize("status", ["cancelled", "done", "failed", "waiting_hitl"])
+    def test_start_session_refuses_non_pending_status(self, tmp_path, status: str) -> None:
+        _config, store, service, runner, _llm, analysis = make_service(tmp_path)
+        session_id = f"sess-start-{status}"
+        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.update_status(session_id, status)
+
+        with pytest.raises(ValueError, match=f"status is {status!r}"):
+            service.start_session(session_id, analysis)
+
+        assert store.get_session(session_id)["status"] == status
+        assert runner.calls == []
+        assert session_id not in service._futures
+
+    def test_start_session_accepts_already_claimed_running(self, tmp_path) -> None:
+        """The worker path is idempotent: dequeue already set ``running``."""
+        _config, store, service, _runner, _llm, analysis = make_service(tmp_path)
+        session_id = "sess-start-running"
+        store.create_session(session_id, source="batch", analysis_yaml=ANALYSIS_YAML)
+        store.update_status(session_id, "running")
+
+        service.start_session(session_id, analysis)
+
+        assert wait_for_status(store, session_id, {"done"}) == "done"
+
+
 class TestGracefulShutdown:
     def test_restart_resumes_without_second_fresh_run(self, tmp_path) -> None:
         """Server restart mid-run → resume from checkpoint, no second launch (§13.1)."""

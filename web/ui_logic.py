@@ -2,79 +2,32 @@
 
 The implementation moved to the [web/ui/](ui/__init__.py) package —
 ``web.ui.sse``, ``web.ui.render`` and ``web.ui.graph_model``. This module
-re-exports every public name explicitly, so existing imports
-(``from web.ui_logic import ...``) keep working; new code should import
-from the ``web.ui`` submodules directly.
+re-exports the package, so existing imports (``from web.ui_logic import ...``)
+keep working; new code should import from the ``web.ui`` submodules directly.
+
+The surface is derived from ``web.ui.__all__`` and lookups are delegated to
+the package, so the facade cannot drift from the package and the objects it
+hands out are identical to the ones in ``web.ui``.
 """
 
 from __future__ import annotations
 
-from web.ui.graph_model import (
-    NODE_DONE,
-    NODE_ERROR,
-    NODE_IDLE,
-    NODE_RUNNING,
-    NODE_SKIPPED,
-    NODE_WAITING_HITL,
-    GraphEdge,
-    GraphModel,
-    GraphNode,
-    NodeId,
-    graph_model,
-    is_terminal_status,
-    node_status_label,
-)
-from web.ui.render import (
-    HitlCard,
-    approve_payload,
-    batch_dashboard,
-    batch_items_rows,
-    cost_markdown,
-    event_to_chat_line,
-    extract_artifact_key,
-    history_markdown,
-    pending_to_card,
-    reject_payload,
-    stage_panel,
-    status_emoji,
-    verdict_card,
-    verdict_from_report,
-)
-from web.ui.sse import (
-    SseEvent,
-    SseParser,
-    parse_sse_text,
-)
+from typing import Any
 
-__all__ = [
-    "NODE_DONE",
-    "NODE_ERROR",
-    "NODE_IDLE",
-    "NODE_RUNNING",
-    "NODE_SKIPPED",
-    "NODE_WAITING_HITL",
-    "GraphEdge",
-    "GraphModel",
-    "GraphNode",
-    "HitlCard",
-    "NodeId",
-    "SseEvent",
-    "SseParser",
-    "approve_payload",
-    "batch_dashboard",
-    "batch_items_rows",
-    "cost_markdown",
-    "event_to_chat_line",
-    "extract_artifact_key",
-    "graph_model",
-    "history_markdown",
-    "is_terminal_status",
-    "node_status_label",
-    "parse_sse_text",
-    "pending_to_card",
-    "reject_payload",
-    "stage_panel",
-    "status_emoji",
-    "verdict_card",
-    "verdict_from_report",
-]
+from web import ui as _ui
+
+#: Mirrors :data:`web.ui.__all__` — the single source of truth for the surface.
+__all__ = list(_ui.__all__)
+
+
+def __getattr__(name: str) -> Any:
+    """Delegate attribute lookup to :mod:`web.ui` (same objects, no copies)."""
+    try:
+        return getattr(_ui, name)
+    except AttributeError:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
+
+
+def __dir__() -> list[str]:
+    """Expose the package's names in ``dir()``/IDE completion."""
+    return sorted(set(globals()) | set(dir(_ui)))

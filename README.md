@@ -439,7 +439,9 @@ SSE event kinds: `stage`, `agent_step`, `pipeline_progress`, `intervention`, `hi
 ### Web UI
 
 Launch with `loom ui` (or `python web/gradio_demo.py`) — it needs `loom[web]` and defaults to
-`127.0.0.1:7860`. The UI is a thin shell over the HTTP API and never imports the core.
+`127.0.0.1:7860`. It reads `LOOM_API_TOKEN` (to authenticate against the API) and
+`LOOM_UI_USER`/`LOOM_UI_PASSWORD` (basic auth for a non-loopback bind, see
+[HTTP API authentication](#http-api-authentication)). The UI is a thin shell over the HTTP API and never imports the core.
 
 The interface is a **VS Code-like workspace**: an **activity bar** (Сессия · Batch · История ·
 Пайплайны) switches a contextual **sidebar**, and a large main panel offers tabs — **Граф** (the
@@ -528,6 +530,14 @@ than `127.0.0.1`/`::1`/`localhost`) and no token is configured, because an unaut
 `LOOM_API_TOKEN` through with a `:?` guard so `docker compose up` fails fast without it. For a
 throwaway local experiment the check can be disabled with `LOOM_ALLOW_INSECURE_BIND=1` (a warning is
 logged).
+
+The Gradio demo authenticates too: [`web/api_client.py`](web/api_client.py) sends the same
+`LOOM_API_TOKEN` as a bearer header, so the UI works against a protected API without extra flags. The
+UI itself does **not** have an auth layer, so `loom ui` is fail-closed as well: a non-loopback bind
+(`loom ui --host 0.0.0.0`, what compose runs) is refused unless both `LOOM_UI_USER` and
+`LOOM_UI_PASSWORD` are set — they become Gradio HTTP basic auth — or `LOOM_ALLOW_INSECURE_BIND=1`
+opts out with a warning. `docker-compose.yml` requires all three variables (`:?` guards), so a
+documented deploy is authenticated end to end.
 
 ```bash
 export LOOM_API_TOKEN=<token>

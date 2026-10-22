@@ -35,6 +35,7 @@ from web.ui.graph_model import (
     node_status_label,
 )
 from web.ui.render import (
+    VERDICT_LABELS,
     HitlCard,
     approve_payload,
     batch_dashboard,
@@ -63,6 +64,7 @@ __all__ = [
     "NODE_RUNNING",
     "NODE_SKIPPED",
     "NODE_WAITING_HITL",
+    "VERDICT_LABELS",
     "GraphEdge",
     "GraphModel",
     "GraphNode",

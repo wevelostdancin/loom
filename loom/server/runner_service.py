@@ -167,6 +167,12 @@ class SessionRunnerService:
         ``analysis=None`` resolves the spec from the store (T11.6: a
         text-only session runs the selector path, WP1).
 
+        The queue worker already flipped the status to ``running`` in
+        :meth:`SessionStore.dequeue` (atomic claim), so the status write here
+        is skipped when that transition already happened: direct callers
+        (batch/tests) still get ``pending → running``, while the worker path
+        is idempotent — no duplicate transition, no duplicate event.
+
         Raises:
             ValueError: The pipeline/reference is not in the registries, or
                 the analysis has no explicit pipeline while the session has
@@ -175,7 +181,20 @@ class SessionRunnerService:
         """
         with self._session_lock(session_id):
             self._load_context(session_id, analysis)  # fail fast before going async
-            self.store.update_status(session_id, "running")
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise ValueError(f"unknown session: {session_id}")
+            status = session["status"]
+            if status == "pending":
+                self.store.update_status(session_id, "running")
+            elif status != "running":
+                # A concurrent cancel (or any terminal transition) won the
+                # race: never resurrect cancelled/done/failed — and never
+                # start a paused session — from a stale dispatch.
+                raise ValueError(
+                    f"cannot start session {session_id}: status is {status!r},"
+                    " expected 'pending' or 'running'"
+                )
             self._submit(session_id, _MODE_START)
 
     def approve(self, session_id: str, type: str, content: dict | None = None) -> None:

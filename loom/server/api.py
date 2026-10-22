@@ -587,17 +587,24 @@ def create_app(
         # a task-less session and mark it `failed`.
         #
         # P2-11: the status check and the enqueue are one store transaction.
-        # Two concurrent submits used to pass the check above and enqueue the
-        # session twice (double Nextflow launch); the loser now gets 409.
+        # A pending session that is already queued (waiting for a free slot)
+        # accepts a corrected re-submit in place; the queue keeps one row.
+        # The claim only fails once the worker has actually dispatched the
+        # session (dequeue flips it to `running` atomically), which can happen
+        # between the status check above and the claim — report the real
+        # status instead of the old, misleading "concurrent request" message.
         if not app.state.store.claim_task_and_enqueue(
             session_id,
             task_text=request.task_text,
             analysis_yaml=request.analysis_yaml,
             priority=INTERACTIVE_PRIORITY,
         ):
+            current = app.state.store.get_session(session_id)
+            if current is None:
+                raise HTTPException(status_code=404, detail=f"unknown session: {session_id}")
             raise HTTPException(
                 status_code=409,
-                detail=f"session {session_id} was dispatched by a concurrent request",
+                detail=f"session {session_id} is {current['status']!r}, expected 'pending'",
             )
         return TaskAccepted()
 

@@ -27,13 +27,18 @@ acceptance check may fire (it can never make a one-sample answer confident).
 Outcomes:
 
 - confident → :attr:`Selection.pipeline` set, ``candidates == []``;
-- agreement below the bar, an empty registry, or a "no pipeline fits" answer
+- agreement below the bar or a "no pipeline fits" answer
   (``{"pipeline": null}``) → fallback: ``pipeline=None``, top-3 candidates
-  from [loom/selector/fallback.py](loom/selector/fallback.py).
+  from [loom/selector/fallback.py](loom/selector/fallback.py);
+- an empty registry → ``pipeline=None`` with reason ``registry_empty``: that
+  is a configuration error (not "no pipeline fits"), and the session graph
+  fails the session instead of silently degrading to the agent-only path.
 
 Each sample must answer with STRICT JSON
-``{"pipeline": "...", "rationale": "..."}``; parsing is retried once per
-sample, and a still-invalid answer counts as a vote *against* (§7).
+``{"pipeline": "...", "rationale": "..."}``. An explicit ``{"pipeline":
+null}`` is a *valid* answer and is never retried; only unparseable or
+schema-invalid JSON is retried (``MAX_PARSE_ATTEMPTS``), and a still-invalid
+answer counts as a vote *against* (§7).
 """
 
 from __future__ import annotations
@@ -42,7 +47,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Final, Literal
 
 from loom.registry.index import RegistryIndex
 from loom.selector.fallback import build_candidates
@@ -55,6 +60,16 @@ MIN_AGREEMENT = 2
 
 #: LLM attempts per sample: the initial call plus one retry on invalid JSON.
 MAX_PARSE_ATTEMPTS = 2
+
+#: ``Selection.reason`` values. Existing values are part of the public
+#: behaviour (the session graph routes on ``no_pipeline``), so they are kept
+#: stable; ``registry_empty`` is the explicit configuration-error outcome.
+SelectionReason = Literal["confident", "no_pipeline", "ambiguous", "registry_empty"]
+
+REASON_CONFIDENT: Final[SelectionReason] = "confident"
+REASON_NO_PIPELINE: Final[SelectionReason] = "no_pipeline"
+REASON_AMBIGUOUS: Final[SelectionReason] = "ambiguous"
+REASON_REGISTRY_EMPTY: Final[SelectionReason] = "registry_empty"
 
 #: Tolerance for the threshold comparison: 2/3 = 0.666… must pass the default
 #: ``LoomConfig.selector_confidence_threshold = 0.67`` (rounded up 2/3).
@@ -92,12 +107,15 @@ class Selection:
         confidence: Share of agreeing samples (votes / NUM_SAMPLES).
         candidates: Top-3 candidate names when confidence is low, else empty.
         rationale: Short LLM justification (goes into the session report).
-        reason: ``"confident"`` for a chosen pipeline; on fallback either
-            ``"no_pipeline"`` (every sample explicitly answered
-            ``{"pipeline": null}`` — the task is outside the pipeline
-            contour) or ``"ambiguous"`` (a split/unparseable vote → human
-            choice). The graph routes ``no_pipeline`` to the agent-only
-            answer path (see ``LoomConfig.agent_fallback_enabled``).
+        reason: Why this selection was made. ``"confident"`` for a chosen
+            pipeline. On fallback: ``"no_pipeline"`` only when **every**
+            collected sample explicitly answered ``{"pipeline": null}`` (a
+            unanimous "outside the pipeline contour" vote); any unparseable
+            sample or a split vote is ``"ambiguous"`` (human choice).
+            ``"registry_empty"`` is a configuration error (see
+            :func:`select_pipeline`). The graph routes ``no_pipeline`` to the
+            agent-only answer path (see ``LoomConfig.agent_fallback_enabled``)
+            and fails the session on ``registry_empty``.
 
     """
 
@@ -105,7 +123,7 @@ class Selection:
     confidence: float
     candidates: list[str] = field(default_factory=list)
     rationale: str = ""
-    reason: str = "ambiguous"
+    reason: SelectionReason = REASON_AMBIGUOUS
 
 
 def _content_text(response: Any) -> str:
@@ -126,10 +144,12 @@ def _parse_vote(text: str, valid_names: set[str]) -> tuple[str | None, str, bool
     """Parse one sample into ``(pipeline vote, rationale, explicit_null)``.
 
     Any deviation from the schema — no JSON object, invalid JSON, a name
-    outside the registry, or an explicit ``null`` — is a vote against
-    (``None``); the rationale is kept when parseable. ``explicit_null`` is
-    ``True`` only for a valid ``{"pipeline": null}`` answer, letting the
-    caller tell "no pipeline fits the task" apart from an unparseable reply.
+    outside the registry, or a payload without the ``pipeline`` key — is a
+    vote against (``None``); the rationale is kept when parseable.
+    ``explicit_null`` is ``True`` only for a valid ``{"pipeline": null}``
+    answer, letting the caller tell "no pipeline fits the task" apart from an
+    unparseable reply. A payload that is literally ``null`` is not a dict and
+    is therefore treated as invalid, not as an explicit abstention.
     """
     match = re.search(r"\{.*\}", text, re.DOTALL)
     if match is None:
@@ -140,15 +160,25 @@ def _parse_vote(text: str, valid_names: set[str]) -> tuple[str | None, str, bool
         return None, "", False
     if not isinstance(payload, dict):
         return None, "", False
-    name = payload.get("pipeline")
     rationale = str(payload.get("rationale", ""))
+    if "pipeline" not in payload:
+        # Missing key ≠ explicit null: an answer like ``{"rationale": ...}``
+        # is schema-invalid and must be retried/count against, never routed to
+        # the agent-only path as if the model had said "no pipeline".
+        return None, rationale, False
+    name = payload["pipeline"]
     if isinstance(name, str) and name in valid_names:
         return name, rationale, False
     return None, rationale, name is None
 
 
 def _sample(llm: Any, prompt: str, valid_names: set[str]) -> tuple[str | None, str, bool]:
-    """Draw one self-consistency sample (with one retry on invalid JSON)."""
+    """Draw one self-consistency sample (retry only on invalid JSON).
+
+    An explicit ``{"pipeline": null}`` is a valid answer: it returns
+    immediately instead of paying for a retry that would re-ask a question the
+    model already answered and could coerce it into naming a pipeline.
+    """
     rationale = ""
     explicit_null = False
     for attempt in range(MAX_PARSE_ATTEMPTS):
@@ -156,6 +186,8 @@ def _sample(llm: Any, prompt: str, valid_names: set[str]) -> tuple[str | None, s
         name, rationale, explicit_null = _parse_vote(_content_text(response), valid_names)
         if name is not None:
             return name, rationale, False
+        if explicit_null:
+            return None, rationale, True
         if attempt + 1 < MAX_PARSE_ATTEMPTS:
             prompt = prompt + _RETRY_SUFFIX
     return None, rationale, explicit_null
@@ -216,7 +248,9 @@ def select_pipeline(
 
     Returns:
         :class:`Selection` — a confident pipeline name, or a fallback with
-        ``pipeline=None`` and top-3 ``candidates``.
+        ``pipeline=None`` and top-3 ``candidates``. An empty registry returns
+        ``reason="registry_empty"`` (a configuration error the session graph
+        fails on) instead of a fallback selection.
 
     Raises:
         ValueError: ``first_pass_samples`` is not positive.
@@ -228,12 +262,15 @@ def select_pipeline(
 
     entries = index.entries()
     if not entries:
+        # A configuration error (--registry-path typo, container without
+        # ``pipelines/``) must stay visible instead of masquerading as "no
+        # pipeline fits": the session graph fails on ``registry_empty``.
         return Selection(
             pipeline=None,
             confidence=0.0,
             candidates=[],
             rationale="pipeline registry is empty",
-            reason="no_pipeline",
+            reason=REASON_REGISTRY_EMPTY,
         )
 
     valid_names = {e.name for e in entries}
@@ -258,7 +295,7 @@ def select_pipeline(
             confidence=confidence,
             candidates=[],
             rationale=rationale,
-            reason="confident",
+            reason=REASON_CONFIDENT,
         )
 
     # Not provable within the budget: the full vote is already drawn (the loop
@@ -266,18 +303,20 @@ def select_pipeline(
     # fall through to the top-3 candidate list.
     _top, confidence, _agreeing = _tally(samples)
 
-    # Fallback (§7): no valid pipeline vote at all plus an explicit
-    # ``{"pipeline": null}`` answer means "no pipeline fits the task" → the
-    # agent-only answer path (``LoomConfig.agent_fallback_enabled``). A split
-    # vote is genuinely ambiguous → top-3 for HITL. The LLM rationale is kept
-    # when any sample produced one.
+    # Fallback (§7): ``no_pipeline`` is reserved for a unanimous explicit-null
+    # vote — every collected sample must be a valid ``{"pipeline": null}``,
+    # with no garbage. Only then is "the task is outside the pipeline
+    # contour" provable and the agent-only path safe. A null mixed with an
+    # unparseable sample (or with a named vote) is genuinely ambiguous → top-3
+    # for HITL, never the agent-only answer path.
     candidates = build_candidates(task, index)
     rationale = next(
         (r for _name, r, _nullable in samples if r), "no pipeline confidently matched the task"
     )
-    explicit_null = any(nullable for _name, _rationale, nullable in samples)
-    has_votes = any(name is not None for name, _r, _n in samples)
-    reason = "no_pipeline" if (not has_votes and explicit_null) else "ambiguous"
+    all_explicit_null = len(samples) == NUM_SAMPLES and all(
+        name is None and nullable for name, _rationale, nullable in samples
+    )
+    reason: SelectionReason = REASON_NO_PIPELINE if all_explicit_null else REASON_AMBIGUOUS
     return Selection(
         pipeline=None,
         confidence=confidence,

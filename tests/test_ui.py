@@ -587,6 +587,186 @@ def test_api_client_stream_events_via_mock_transport() -> None:
 
 
 # ---------------------------------------------------------------------------
+# API bearer token (P0: the API rejects token-protected routes without it)
+# ---------------------------------------------------------------------------
+
+
+def _recording_client(captured: list[httpx.Request]) -> httpx.Client:
+    """MockTransport client that records requests and answers ``{}``."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={})
+
+    return httpx.Client(transport=httpx.MockTransport(handler), base_url="http://loom.test")
+
+
+def test_api_client_sends_bearer_token_from_argument() -> None:
+    """A token argument puts ``Authorization: Bearer <t>`` on every request."""
+    captured: list[httpx.Request] = []
+    api = LoomApiClient(client=_recording_client(captured), token="s3cret")
+    api.pipelines()
+    assert captured[0].headers["Authorization"] == "Bearer s3cret"
+
+
+def test_api_client_owned_client_carries_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The internally created ``httpx.Client`` gets the header via ``headers=``."""
+    captured: list[httpx.Request] = []
+    real_client = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={})
+
+    def factory(**kwargs: Any) -> httpx.Client:
+        assert kwargs["headers"] == {"Authorization": "Bearer owned-token"}
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", factory)
+    api = LoomApiClient(base_url="http://loom.test", token="owned-token")
+    try:
+        api.pipelines()
+    finally:
+        api.close()
+    assert captured[0].headers["Authorization"] == "Bearer owned-token"
+
+
+def test_api_client_token_falls_back_to_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Omitting ``token`` reads ``LOOM_API_TOKEN`` (compose sets it)."""
+    monkeypatch.setenv("LOOM_API_TOKEN", "env-token")
+    captured: list[httpx.Request] = []
+    api = LoomApiClient(client=_recording_client(captured))
+    api.pipelines()
+    assert captured[0].headers["Authorization"] == "Bearer env-token"
+
+
+def test_api_client_no_token_sends_no_authorization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No token (and no env var) keeps requests unauthenticated, as before."""
+    monkeypatch.delenv("LOOM_API_TOKEN", raising=False)
+    captured: list[httpx.Request] = []
+    api = LoomApiClient(client=_recording_client(captured))
+    api.pipelines()
+    assert "Authorization" not in captured[0].headers
+
+
+def test_api_client_blank_token_is_no_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty/whitespace token means "no auth", not ``Bearer ``."""
+    monkeypatch.delenv("LOOM_API_TOKEN", raising=False)
+    captured: list[httpx.Request] = []
+    api = LoomApiClient(client=_recording_client(captured), token="   ")
+    api.pipelines()
+    assert "Authorization" not in captured[0].headers
+
+
+def test_api_client_token_does_not_leak_through_shared_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two clients share one injected httpx client: only the token holder authenticates."""
+    monkeypatch.delenv("LOOM_API_TOKEN", raising=False)
+    captured: list[httpx.Request] = []
+    shared = _recording_client(captured)
+    with_token = LoomApiClient(client=shared, token="leaky")
+    without_token = LoomApiClient(client=shared)
+
+    with_token.pipelines()
+    without_token.pipelines()
+
+    assert captured[0].headers["Authorization"] == "Bearer leaky"
+    assert "Authorization" not in captured[1].headers
+    # The injected client's own default headers were never mutated.
+    assert "Authorization" not in shared.headers
+
+
+def test_api_client_stream_events_carries_token() -> None:
+    """SSE streaming passes the auth header per request too."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=iter([b"data: ok\n\n"]))
+
+    api = LoomApiClient(
+        client=httpx.Client(transport=httpx.MockTransport(handler), base_url="http://test"),
+        token="stream-token",
+    )
+    assert "".join(api.stream_events("s1", last_event_id=3)) == "data: ok\n\n"
+    assert seen[0].headers["Authorization"] == "Bearer stream-token"
+    assert seen[0].headers["Last-Event-ID"] == "3"
+
+
+def test_api_client_injected_client_gets_authorization() -> None:
+    """An injected client keeps its own headers and also carries the token."""
+    captured: list[httpx.Request] = []
+    client = _recording_client(captured)
+    client.headers["X-Injected"] = "1"
+    api = LoomApiClient(client=client, token="injected-token")
+    api.pipelines()
+    request = captured[0]
+    assert request.headers["Authorization"] == "Bearer injected-token"
+    assert request.headers["X-Injected"] == "1"
+
+
+# ---------------------------------------------------------------------------
+# Gradio launch: API token forwarding + basic auth from LOOM_UI_* (no gradio)
+# ---------------------------------------------------------------------------
+
+
+class _RecordingDemo:
+    """Stand-in for ``gr.Blocks`` capturing the ``launch`` kwargs."""
+
+    def __init__(self) -> None:
+        self.launch_kwargs: dict[str, Any] = {}
+
+    def launch(self, **kwargs: Any) -> None:
+        self.launch_kwargs = kwargs
+
+
+def test_run_demo_forwards_api_token_and_basic_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``run_demo`` forwards the API token and enables Gradio basic auth."""
+    from web import gradio_demo
+
+    demo = _RecordingDemo()
+    built: dict[str, Any] = {}
+
+    def fake_build(api_url: str | None = None, api_token: str | None = None) -> _RecordingDemo:
+        built["api_url"] = api_url
+        built["api_token"] = api_token
+        return demo
+
+    monkeypatch.setattr(gradio_demo, "build_demo", fake_build)
+    monkeypatch.setenv("LOOM_UI_USER", "loom")
+    monkeypatch.setenv("LOOM_UI_PASSWORD", "s3cret")
+
+    gradio_demo.run_demo("http://api.test", host="0.0.0.0", port=7861, api_token="api-token")
+
+    assert built == {"api_url": "http://api.test", "api_token": "api-token"}
+    assert demo.launch_kwargs["auth"] == ("loom", "s3cret")
+    assert demo.launch_kwargs["server_name"] == "0.0.0.0"
+    assert demo.launch_kwargs["server_port"] == 7861
+
+
+def test_run_demo_without_credentials_has_no_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Current default is preserved: no ``auth`` object without credentials."""
+    from web import gradio_demo
+
+    demo = _RecordingDemo()
+
+    def fake_build(api_url: str | None = None, api_token: str | None = None) -> _RecordingDemo:
+        return demo
+
+    monkeypatch.setattr(gradio_demo, "build_demo", fake_build)
+    monkeypatch.delenv("LOOM_UI_USER", raising=False)
+    monkeypatch.delenv("LOOM_UI_PASSWORD", raising=False)
+    monkeypatch.delenv("LOOM_API_TOKEN", raising=False)
+
+    gradio_demo.run_demo("http://api.test")
+
+    assert "auth" not in demo.launch_kwargs
+
+
+# ---------------------------------------------------------------------------
 # Smoke: the Gradio app builds (skipped without the `web` extra)
 # ---------------------------------------------------------------------------
 

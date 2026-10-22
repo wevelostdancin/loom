@@ -6,7 +6,9 @@ httpx wrapper. No gradio here either — the module is importable (and
 testable) in environments without the ``web`` extra.
 
 Base URL: ``LOOM_API_URL`` env var, default ``http://127.0.0.1:8000``
-(:func:`api_url_from_env`); ``loom ui --api-url`` overrides both.
+(:func:`api_url_from_env`); ``loom ui --api-url`` overrides both. Bearer token:
+``LOOM_API_TOKEN`` env var (:func:`api_token_from_env`) or the ``token``
+argument; every request then carries ``Authorization: Bearer <token>``.
 """
 
 from __future__ import annotations
@@ -17,10 +19,22 @@ from typing import Any
 
 import httpx
 
-__all__ = ["API_URL_ENV", "DEFAULT_API_URL", "ApiError", "LoomApiClient", "api_url_from_env"]
+__all__ = [
+    "API_TOKEN_ENV",
+    "API_URL_ENV",
+    "DEFAULT_API_URL",
+    "ApiError",
+    "LoomApiClient",
+    "api_token_from_env",
+    "api_url_from_env",
+]
 
 #: Env variable holding the API base URL.
 API_URL_ENV = "LOOM_API_URL"
+
+#: Env variable holding the bearer token protecting the API (same one the
+#: server reads); empty/whitespace means "no auth".
+API_TOKEN_ENV = "LOOM_API_TOKEN"
 
 #: Default API base URL (local ``loom serve``).
 DEFAULT_API_URL = "http://127.0.0.1:8000"
@@ -54,6 +68,28 @@ def api_url_from_env(env: Mapping[str, str] | None = None) -> str:
     return source.get(API_URL_ENV, DEFAULT_API_URL)
 
 
+def api_token_from_env(env: Mapping[str, str] | None = None) -> str | None:
+    """Resolve the API bearer token from ``LOOM_API_TOKEN``.
+
+    Args:
+        env: Environment mapping; ``None`` → ``os.environ`` (kept injectable
+            for tests).
+
+    Returns:
+        The stripped token, or ``None`` when unset/empty (no auth).
+
+    Examples:
+        >>> api_token_from_env({}) is None
+        True
+        >>> api_token_from_env({"LOOM_API_TOKEN": "  s3cret  "})
+        's3cret'
+
+    """
+    source = os.environ if env is None else env
+    token = source.get(API_TOKEN_ENV, "").strip()
+    return token or None
+
+
 class LoomApiClient:
     """Synchronous httpx client for the Loom HTTP API (§9.3).
 
@@ -61,11 +97,32 @@ class LoomApiClient:
         base_url: API base URL (ignored when ``client`` is injected).
         client: Pre-built ``httpx.Client`` (tests inject one bound to an
             ASGI transport); a default one is created otherwise.
+        token: API bearer token; ``None`` → :func:`api_token_from_env`
+            (``LOOM_API_TOKEN``). Empty/whitespace → no auth.
+
+    When a token is present, every request carries
+    ``Authorization: Bearer <token>``. The header is passed **per request**
+    (``headers=`` on each call), never merged into a shared/injected client's
+    default headers — otherwise a token configured for one instance would leak
+    into every other consumer of the same injected ``httpx.Client``. This works
+    for owned and injected clients alike (including SSE streaming).
 
     """
 
-    def __init__(self, base_url: str = DEFAULT_API_URL, client: httpx.Client | None = None) -> None:
-        self._client = client or httpx.Client(base_url=base_url, timeout=_TIMEOUT_S)
+    def __init__(
+        self,
+        base_url: str = DEFAULT_API_URL,
+        client: httpx.Client | None = None,
+        token: str | None = None,
+    ) -> None:
+        resolved = api_token_from_env() if token is None else token.strip()
+        # Request-scoped auth: never mutate an injected client's shared headers.
+        self._auth_headers: dict[str, str] = (
+            {"Authorization": f"Bearer {resolved}"} if resolved else {}
+        )
+        self._client = client or httpx.Client(
+            base_url=base_url, timeout=_TIMEOUT_S, headers=dict(self._auth_headers)
+        )
 
     def close(self) -> None:
         """Release the underlying connection pool."""
@@ -158,10 +215,12 @@ class LoomApiClient:
             ApiError: Unknown session (404) or transport failure.
 
         """
-        headers = {"Last-Event-ID": str(last_event_id)} if last_event_id is not None else {}
+        headers = dict(self._auth_headers)
+        if last_event_id is not None:
+            headers["Last-Event-ID"] = str(last_event_id)
         try:
             with self._client.stream(
-                "GET", f"/sessions/{session_id}/events", headers=headers
+                "GET", f"/sessions/{session_id}/events", headers=headers or None
             ) as response:
                 if response.status_code == 404:
                     raise ApiError(f"HTTP 404 .../events: unknown session {session_id}")
@@ -207,7 +266,7 @@ class LoomApiClient:
     def _raw(self, method: str, path: str, *, json: Any = None) -> httpx.Response:
         """Perform a request without status mapping (caller decides on 404s)."""
         try:
-            return self._client.request(method, path, json=json)
+            return self._client.request(method, path, json=json, headers=self._auth_headers or None)
         except httpx.HTTPError as exc:
             raise ApiError(f"API unreachable ({path}): {exc}") from exc
 

@@ -178,6 +178,46 @@ def test_submit_task_starts_graph_run(client: TestClient) -> None:
     assert wait_for_status(store, session_id, {"done"}) == "done"
 
 
+def test_submit_task_resubmit_while_pending_queued_is_accepted(client: TestClient) -> None:
+    """New contract: the corrected analysis.yaml may replace a queued pending task."""
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    first = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})
+    assert first.status_code == 200
+
+    corrected = ANALYSIS_YAML.replace("stress_vs_control", "mutant_vs_control")
+    second = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": corrected})
+    assert second.status_code == 200
+    assert second.json() == {"status": "accepted"}
+
+    store = client.app.state.store
+    assert store.get_session(session_id)["status"] == "pending"
+    assert store.get_session(session_id)["analysis_yaml"] == corrected
+    # Still a single queued row: the re-submit updates it in place.
+    assert [row["session_id"] for row in store.list_queue()] == [session_id]
+
+
+def test_submit_task_twice_after_dispatch_409(client: TestClient) -> None:
+    """A second submit after the worker claimed the entry → accurate 409."""
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    first = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})
+    assert first.status_code == 200
+
+    # Simulate the worker claiming the queue entry atomically: dequeue both
+    # removes the row and flips the status in one transaction.
+    store = client.app.state.store
+    assert store.dequeue() == session_id
+    assert store.get_session(session_id)["status"] == "running"
+
+    second = client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": ANALYSIS_YAML.replace("stress_vs_control", "mutant_vs_control")},
+    )
+    assert second.status_code == 409
+    detail = second.json()["detail"]
+    assert detail == f"session {session_id} is 'running', expected 'pending'"
+    assert "concurrent" not in detail
+
+
 def test_submit_task_respects_max_concurrent_runs(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:

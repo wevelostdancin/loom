@@ -219,8 +219,12 @@ def _process_cmdline(pid: int) -> str | None:
         pid: Process id to inspect.
 
     Returns:
-        The command line with NUL separators replaced by spaces, or ``None``
-        when it cannot be determined.
+        The command line with NUL separators replaced by spaces; ``""`` when
+        the probe succeeded but produced no output while the pid still exists
+        (zombie or vanished command line); ``None`` when no
+        probe could answer at all (``ps`` missing, blocked by a sandbox, or
+        exiting non-zero) — the caller must treat that as "unattributable",
+        never as "finished".
 
     """
     try:
@@ -241,8 +245,11 @@ def _process_cmdline(pid: int) -> str | None:
         # `ps` missing, not executable, or blocked by a sandbox: no attribution.
         return None
     if probe.returncode != 0:
-        # ps ran but has no row for the pid → the process is gone.
-        return ""
+        # ps could not produce an answer (permission, unsupported pid, ...);
+        # this is not evidence that the process is gone.
+        return None
+    # Probe succeeded: "" is a valid answer (no output) and means "not running
+    # a pipeline", not "could not attribute".
     return probe.stdout.strip()
 
 
@@ -251,18 +258,32 @@ def detect_run_state(work_dir: str | Path) -> str:
 
     A run is *live* when its ``nextflow.pid`` marker (written by
     :func:`run_pipeline`) holds a pid that still exists **and** whose process
-    command line mentions ``nextflow`` — a bare pid check alone would
-    misclassify a recycled pid (the OS may hand it to an unrelated process
-    after a crash or server restart) as a live run. *Finished* when run
-    artefacts exist but the pid is gone or belongs to a non-nextflow process
-    (completed or killed after a server restart); *none* when the work dir was
-    never launched.
+    command line is attributable and mentions ``nextflow`` — a bare pid check
+    alone would misclassify a recycled pid (the OS may hand it to an unrelated
+    process after a crash or server restart) as a live run.
+
+    State rules (first match wins):
+
+    ===================================  ===================================  ============
+    Observation                          Meaning                              Result
+    no pid marker, no ``.nextflow.log``  never launched                       ``none``
+    no pid marker, log present          no liveness marker                   ``finished``
+    pid dead / marker unparseable       process gone                         ``finished``
+    pid alive, probe failed (``None``)   exited mid-probe / unattributable    ``live``
+    pid alive, empty cmdline (probe ok)  zombie; not a pipeline               ``finished``
+    pid alive, cmdline has no nextflow   recycled pid                         ``finished``
+    pid alive, cmdline has nextflow      run still active                     ``live``
+    ===================================  ===================================  ============
 
     Failure policy (post-review hardening, P1-3): when the command line cannot
-    be read at all (no ``/proc``, no ``ps``, sandbox denial) the pid is still
-    alive and is reported as ``"live"`` — a duplicate launch into the same
-    work dir is worse than a conservative answer. A probe error never raises:
-    the caller (the graph's run node) resumes instead of failing the session.
+    be read at all (no ``/proc``, no ``ps``, sandbox denial, non-zero probe)
+    the pid is still alive and is reported as ``"live"`` — a duplicate launch
+    into the same work dir is worse than a conservative answer. A zombie (the
+    probe succeeded but returned an empty command line) is *not* running a
+    pipeline and classifies as ``"finished"``; a process that exits between
+    the liveness check and the ``ps`` probe makes the probe exit non-zero, so
+    it is unattributable and stays ``"live"``. A probe error never raises: the
+    caller (the graph's run node) resumes instead of failing the session.
 
     Args:
         work_dir: Run work directory.
@@ -299,11 +320,20 @@ def detect_run_state(work_dir: str | Path) -> str:
         logger.warning("detect_run_state: command-line probe failed for pid %s", pid, exc_info=True)
         return "live"
     if cmdline is None:
+        logger.warning(
+            "detect_run_state: cannot read command line of live pid %s; "
+            "treating run as live (conservative, avoids a duplicate launch)",
+            pid,
+        )
         return "live"  # alive but unattributable → conservative
-    if not cmdline:
-        return "finished"  # ps has no row for this pid: it exited
-    if "nextflow" not in cmdline.lower():
+    normalized = cmdline.strip().lower()
+    # Zombie/defunct marker: the process table still has the pid, but nothing
+    # is running a pipeline there (``[nextflow] <defunct>``, ``[nextflow]``,
+    # ``nextflow <defunct>``, or empty output from a successful probe).
+    if not normalized or normalized.startswith("[") or "<defunct>" in normalized:
         return "finished"
+    if "nextflow" not in normalized:
+        return "finished"  # pid was recycled by an unrelated process
     return "live"
 
 

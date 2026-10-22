@@ -35,7 +35,7 @@ from loom.registry.references import ReferenceEntry
 from loom.runner.nextflow import PipelineRunRequest, detect_run_state
 from loom.selector import build_fallback
 from loom.selector import select_pipeline as classify_pipeline
-from loom.selector.classifier import _content_text
+from loom.selector.classifier import REASON_REGISTRY_EMPTY, _content_text
 
 logger = logging.getLogger(__name__)
 
@@ -349,6 +349,14 @@ def make_stage_nodes(
                 )
             )
             return state
+        if selection.reason == REASON_REGISTRY_EMPTY:
+            # Hard configuration error (typo'd --registry-path, a container
+            # without ``pipelines/``): routing to the agent-only answer path
+            # would silently run code with no registry, so fail visibly. The
+            # runner service catches the raised error, publishes the message
+            # and marks the session ``failed`` — the same pattern as the
+            # missing-selector-dependency error above.
+            raise ValueError("pipeline registry is empty — check LOOM_REGISTRY_PATH")
         if agent_fallback and selection.reason == "no_pipeline":
             # The selector concluded that no registered pipeline fits the task
             # (an explicit ``{"pipeline": null}`` answer): answer via the

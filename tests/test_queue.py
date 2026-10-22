@@ -10,6 +10,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from typing import cast
 
 import pytest
 from fastapi.testclient import TestClient
@@ -147,6 +148,55 @@ def test_fifo_within_same_priority(store: SessionStore, config: LoomConfig) -> N
     service.wait(second, timeout=10.0)
 
 
+def test_run_once_claims_and_runs_exactly_once(store: SessionStore, config: LoomConfig) -> None:
+    """dequeue is an atomic claim: the entry becomes running before dispatch.
+
+    The session must be ``running`` (or later terminal) after the cycle, with
+    exactly one queue row consumed and exactly one graph/runner launch.
+    """
+    config.nextflow.max_concurrent_runs = 1
+    runner = BlockingRunner()
+    service = make_service(store, config, runner)
+    session_id = enqueue_session(store, analysis_yaml("o1"), priority=10)
+
+    assert run_once(store, service, config) is True
+    # The claim and the removal happen in one store transaction.
+    assert store.get_session(session_id)["status"] == "running"
+    assert store.list_queue() == []
+    assert [s["session_id"] for s in store.list_sessions(status="running")] == [session_id]
+
+    deadline = time.time() + 5.0
+    while not runner.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert len(runner.started) == 1
+
+    # The running session occupies the only slot: no second dispatch.
+    assert run_once(store, service, config) is False
+    runner.release.set()
+    assert wait_for_status(store, session_id, {"done"}) == "done"
+    assert len(runner.started) == 1
+    assert store.list_queue() == []
+
+
+def test_stale_queue_entry_is_not_double_launched(store: SessionStore, config: LoomConfig) -> None:
+    """A leftover/duplicate row for a done session is dropped, not re-run."""
+    runner = BlockingRunner()
+    service = make_service(store, config, runner)
+    session_id = enqueue_session(store, analysis_yaml("st1"), priority=10)
+    assert run_once(store, service, config) is True
+    runner.release.set()
+    assert wait_for_status(store, session_id, {"done"}) == "done"
+
+    # Re-enqueue a terminal session (e.g. a retried producer, or a row left
+    # behind by a crashed worker). The atomic claim must not resurrect it.
+    store.enqueue(session_id, priority=10)
+    assert run_once(store, service, config) is True
+
+    assert store.get_session(session_id)["status"] == "done"
+    assert store.list_queue() == []
+    assert len(runner.started) == 1
+
+
 def test_max_concurrent_runs_limit(store: SessionStore, config: LoomConfig) -> None:
     """§9.2: the second session waits while running_count == max_concurrent_runs."""
     config.nextflow.max_concurrent_runs = 1
@@ -206,6 +256,61 @@ def test_start_worker_thread_drains_queue(store: SessionStore, config: LoomConfi
     stop_event.set()
     thread.join(timeout=5.0)
     assert not thread.is_alive()
+
+
+def test_worker_startup_redrives_session_left_running(
+    store: SessionStore, config: LoomConfig, monkeypatch
+) -> None:
+    """A crash after the atomic claim must not consume a slot forever.
+
+    The queue row is gone and the session is ``running``; worker startup runs
+    the same recovery the API lifespan uses, and a session with no checkpoint
+    is marked ``failed`` (which frees the slot).
+    """
+    config.nextflow.max_concurrent_runs = 1
+    runner = BlockingRunner()
+    service = make_service(store, config, runner)
+    session_id = uuid.uuid4().hex
+    store.create_session(session_id, source="interactive", analysis_yaml=analysis_yaml("crash"))
+    store.update_status(session_id, "running")  # claimed, then the worker died
+    assert store.list_queue() == []
+
+    resumed: list[str] = []
+    real_resume = service.resume_running_sessions
+
+    def spy_resume() -> list[str]:
+        ids = real_resume()
+        resumed.extend(ids)
+        return ids
+
+    monkeypatch.setattr(service, "resume_running_sessions", spy_resume)
+
+    stop_event = threading.Event()
+    stop_event.set()  # recovery runs before the loop, the loop itself stops
+    worker_loop(store, service, config, stop_event=stop_event, interval_s=FAST_INTERVAL_S)
+
+    assert resumed == [session_id]
+    assert wait_for_status(store, session_id, {"failed"}) == "failed"
+    assert runner.started == []
+
+
+def test_worker_startup_recovery_is_best_effort(
+    store: SessionStore, config: LoomConfig, monkeypatch
+) -> None:
+    """Recovery failures (and services without the hook) never kill the worker."""
+    service = make_service(store, config, instant_runner)
+
+    def boom() -> list[str]:
+        raise RuntimeError("store unavailable")
+
+    monkeypatch.setattr(service, "resume_running_sessions", boom)
+    stop_event = threading.Event()
+    stop_event.set()
+    worker_loop(store, service, config, stop_event=stop_event, interval_s=FAST_INTERVAL_S)
+
+    # A service that does not expose the hook is skipped, not an error.
+    hookless = cast("SessionRunnerService", object())
+    worker_loop(store, hookless, config, stop_event=stop_event, interval_s=FAST_INTERVAL_S)
 
 
 # ---------------------------------------------------------------------------
