@@ -40,6 +40,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from loom import __version__
 from loom.core.config import LoomConfig
 from loom.llm.cost import detect_provider
 from loom.provenance.artifacts import ArtifactStore, LocalStore
@@ -196,9 +197,14 @@ _LLM_ENV_VARS: dict[str, str] = {
 
 
 class HealthResponse(BaseModel):
-    """Liveness payload — always 200."""
+    """Liveness payload — always 200.
+
+    ``version`` lets the browser settings panel show which build it talks to
+    without a second (authenticated) request.
+    """
 
     status: str = "ok"
+    version: str = __version__
 
 
 class ReadyResponse(BaseModel):
@@ -447,7 +453,7 @@ def create_app(
         (SessionRunnerService), lazily built ``registry`` (RegistryIndex).
 
     """
-    app = FastAPI(title="Loom", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Loom", version=__version__, lifespan=lifespan)
     app.state.config = config or LoomConfig()
     app.state.store = SessionStore(app.state.config.db_path)
     app.state.artifacts = LocalStore(app.state.config.artifact_root)

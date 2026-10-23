@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
+import loom
 import loom.server.api as api_module
 import loom.server.events as events_module
 from loom.core.config import LoomConfig, NextflowConfig
@@ -72,7 +73,10 @@ def wait_for_status(store, session_id: str, statuses: set[str], timeout: float =
 def test_health_returns_ok(client: TestClient) -> None:
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    body = response.json()
+    assert body["status"] == "ok"
+    # The browser settings panel reads the build version from this payload.
+    assert body["version"] == loom.__version__
 
 
 def test_ready_ok_with_mocked_nextflow(client: TestClient) -> None:
