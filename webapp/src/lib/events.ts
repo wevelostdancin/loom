@@ -140,6 +140,36 @@ function emptyGraph(): GraphModel {
   };
 }
 
+/**
+ * Edges the fold does not declare but execution actually took.
+ *
+ * The agent-only path skips registered stages without emitting gate events, so
+ * static edges leave consecutive reached stages disconnected. Link them in
+ * layer order; callers render these as dotted "bypass" arrows.
+ */
+export function shortcutEdges(graph: GraphModel): GraphEdge[] {
+  const declared = new Set(graph.edges.map((edge) => `${edge.source}->${edge.target}`));
+  const reached = graph.nodes
+    .filter((node) => node.status !== "idle" && node.kind !== "subprocess")
+    .sort((left, right) => left.layer - right.layer);
+  const reachedIds = new Set(reached.map((node) => node.id));
+  const leavesToReached = (id: string) =>
+    graph.edges.some((edge) => edge.source === id && reachedIds.has(edge.target));
+  const entersFromReached = (id: string) =>
+    graph.edges.some((edge) => edge.target === id && reachedIds.has(edge.source));
+  const derived: GraphEdge[] = [];
+  reached.forEach((node, index) => {
+    const next = reached[index + 1];
+    if (!next || next.layer <= node.layer) return;
+    // A declared continuation of either endpoint already explains the path;
+    // only genuinely undeclared hops become bypass edges.
+    if (declared.has(`${node.id}->${next.id}`)) return;
+    if (leavesToReached(node.id) || entersFromReached(next.id)) return;
+    derived.push({ source: node.id, target: next.id, kind: "forward" });
+  });
+  return derived;
+}
+
 function str(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }

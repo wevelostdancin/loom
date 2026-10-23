@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { SessionEvent } from "../api/types";
-import { appendEvents, foldEvents, GATE_NODES } from "./events";
+import { appendEvents, foldEvents, GATE_NODES, shortcutEdges } from "./events";
 
 function event(seq: number, kind: string, payload: Record<string, unknown> = {}): SessionEvent {
   return { seq, kind, payload, created_at: null };
@@ -35,6 +35,31 @@ describe("foldEvents", () => {
         );
       }
     }
+  });
+
+  it("pins the exact static edge set", () => {
+    const pairs = foldEvents([]).graph.edges.map(
+      (edge) => `${edge.source}->${edge.target}:${edge.kind}`,
+    );
+    expect(pairs).toEqual([
+      "select_pipeline->approve_pipeline_choice:forward",
+      "approve_pipeline_choice->plan:forward",
+      "approve_pipeline_choice->select_pipeline:reject",
+      "plan->approve_plan:forward",
+      "approve_plan->prepare_params:forward",
+      "approve_plan->plan:reject",
+      "prepare_params->approve_params:forward",
+      "approve_params->run_pipeline:forward",
+      "approve_params->prepare_params:reject",
+      "run_pipeline->generate:forward",
+      "run_pipeline->manual_review:forward",
+      "manual_review->generate:forward",
+      "generate->execute:forward",
+      "generate->interpret:forward",
+      "execute->generate:reject",
+      "interpret->approve_conclusion:forward",
+      "approve_conclusion->interpret:reject",
+    ]);
   });
 
   it("marks the previous stage done when the next stage starts", () => {
@@ -74,6 +99,9 @@ describe("foldEvents", () => {
     expect(subprocesses[0]?.status).toBe("done");
     expect(subprocesses[0]?.detail).toBe("S1");
     expect(fold.processes[0]).toMatchObject({ process: "FASTQC", status: "completed" });
+    expect(
+      fold.graph.edges.some((edge) => edge.source === "run_pipeline" && edge.target === "FASTQC"),
+    ).toBe(true);
   });
 
   it("marks the current node on error and records the message", () => {
@@ -120,6 +148,36 @@ describe("foldEvents", () => {
       event(index + 1, "stage", { node: "plan" }),
     );
     expect(foldEvents(events).log).toHaveLength(500);
+  });
+});
+
+describe("shortcutEdges", () => {
+  it("links the reached stages of an agent-only run that skipped declared gates", () => {
+    const fold = foldEvents([
+      event(1, "stage", { node: "select_pipeline" }),
+      event(2, "agent_step", { node: "generate" }),
+      event(3, "stage", { node: "interpret" }),
+      event(4, "stage", { node: "approve_conclusion" }),
+    ]);
+    expect(shortcutEdges(fold.graph)).toEqual([
+      { source: "select_pipeline", target: "generate", kind: "forward" },
+    ]);
+  });
+
+  it("adds no bypass when a reached stage already declares its continuation", () => {
+    const fold = foldEvents([
+      event(1, "stage", { node: "run_pipeline" }),
+      event(2, "stage", { node: "generate" }),
+      event(3, "stage", { node: "execute" }),
+      event(4, "stage", { node: "interpret" }),
+    ]);
+    // execute has a declared reject edge back to the reached generate, so
+    // execute->interpret is a branch artefact, not a real bypass.
+    expect(shortcutEdges(fold.graph)).toEqual([]);
+  });
+
+  it("returns nothing while every stage is idle", () => {
+    expect(shortcutEdges(foldEvents([]).graph)).toEqual([]);
   });
 });
 
