@@ -191,7 +191,8 @@ export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
         <p className="bv-sub">
           Вставьте несколько документов <code>analysis.yaml</code> — Loom создаст по сессии на
           каждый документ и запустит их одной партией. Документы разделяются строкой{" "}
-          <code>---</code>.
+          <code>---</code>. Пайплайны требуют запиненного <code>reference</code> в{" "}
+          <code>references/registry.yaml</code>.
         </p>
       </header>
 
