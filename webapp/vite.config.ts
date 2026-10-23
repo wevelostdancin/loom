@@ -1,0 +1,44 @@
+import { defineConfig } from "vitest/config";
+import react from "@vitejs/plugin-react";
+
+// The SPA is served from the same origin as the API in production (FastAPI
+// static fallback), so the dev server only has to proxy the JSON/SSE surface.
+// Keeping the proxy list explicit documents the API boundary: anything not
+// listed here is a client-side asset.
+const API_TARGET = process.env.LOOM_API_URL ?? "http://127.0.0.1:8000";
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 5173,
+    proxy: Object.fromEntries(
+      [
+        "/sessions",
+        "/batch",
+        "/batches",
+        "/pipelines",
+        "/auth",
+        "/health",
+        "/ready",
+        "/metrics",
+      ].map((path) => [path, { target: API_TARGET, changeOrigin: false }]),
+    ),
+  },
+  build: {
+    outDir: "dist",
+    sourcemap: false,
+    chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          react: ["react", "react-dom"],
+          markdown: ["react-markdown", "remark-gfm"],
+        },
+      },
+    },
+  },
+  test: {
+    environment: "node",
+    include: ["src/**/*.test.ts"],
+  },
+});

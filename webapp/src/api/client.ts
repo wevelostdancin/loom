@@ -1,0 +1,155 @@
+/** Thin typed wrapper over the Loom HTTP API (same origin, cookie auth). */
+
+import type {
+  ArtifactItem,
+  AuthMe,
+  BatchItem,
+  BatchSummary,
+  CostSummary,
+  JournalPage,
+  PipelineListResponse,
+  SessionDetail,
+  SessionListResponse,
+  SessionState,
+  SessionStatus,
+  SessionSummary,
+  TaskAcceptance,
+  Verdict,
+} from "./types";
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (init?.body !== undefined) headers["Content-Type"] = "application/json";
+  const response = await fetch(path, {
+    ...init,
+    credentials: "same-origin",
+    headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
+  });
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`;
+    try {
+      const body = (await response.json()) as { detail?: unknown };
+      if (typeof body.detail === "string") detail = body.detail;
+    } catch {
+      // Non-JSON error bodies (proxies, 502 pages) keep the status line.
+    }
+    throw new ApiError(response.status, detail);
+  }
+  if (response.status === 204) return undefined as T;
+  const contentType = response.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) return (await response.json()) as T;
+  return (await response.text()) as T;
+}
+
+export interface SessionQuery {
+  status?: SessionStatus;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+function query(params: Record<string, string | number | undefined>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") search.set(key, String(value));
+  }
+  const text = search.toString();
+  return text ? `?${text}` : "";
+}
+
+/** Encode an artifact key (`runs/<sid>/report.md`) as a safe path. */
+export function artifactPath(sessionId: string, key: string): string {
+  const encoded = key.split("/").map(encodeURIComponent).join("/");
+  return `/sessions/${encodeURIComponent(sessionId)}/artifacts/${encoded}`;
+}
+
+export const api = {
+  me: () => request<AuthMe>("/auth/me"),
+
+  login: (token: string) =>
+    request<{ ok: boolean; open_mode: boolean }>("/auth/session", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    }),
+
+  logout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),
+
+  sessions: (params: SessionQuery = {}) =>
+    request<SessionListResponse>(`/sessions${query({ ...params })}`),
+
+  session: (id: string) => request<SessionDetail>(`/sessions/${encodeURIComponent(id)}`),
+
+  state: (id: string) => request<SessionState>(`/sessions/${encodeURIComponent(id)}/state`),
+
+  journal: (id: string, after = 0, limit = 500) =>
+    request<JournalPage>(`/sessions/${encodeURIComponent(id)}/journal${query({ after, limit })}`),
+
+  verdict: (id: string) => request<Verdict>(`/sessions/${encodeURIComponent(id)}/verdict`),
+
+  artifacts: (id: string) =>
+    request<{ items: ArtifactItem[] }>(`/sessions/${encodeURIComponent(id)}/artifacts`),
+
+  createSession: (body: { task_text?: string; analysis_yaml?: string }) =>
+    request<{ session_id: string }>("/sessions", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  submitTask: (id: string, body: { task_text?: string; analysis_yaml?: string }) =>
+    request<TaskAcceptance>(`/sessions/${encodeURIComponent(id)}/task`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  approve: (id: string, type: string, content?: unknown) =>
+    request<{ status: string }>(`/sessions/${encodeURIComponent(id)}/approve`, {
+      method: "POST",
+      body: JSON.stringify({ type, content: content ?? null }),
+    }),
+
+  reject: (id: string, type: string, comment: string) =>
+    request<{ status: string }>(`/sessions/${encodeURIComponent(id)}/reject`, {
+      method: "POST",
+      body: JSON.stringify({ type, comment }),
+    }),
+
+  report: (id: string) => request<string>(`/sessions/${encodeURIComponent(id)}/report`),
+
+  cost: (id: string) => request<CostSummary>(`/sessions/${encodeURIComponent(id)}/cost`),
+
+  pipelines: () => request<PipelineListResponse>("/pipelines"),
+
+  batches: (limit = 20) => request<{ items: BatchSummary[] }>(`/batches${query({ limit })}`),
+
+  batch: (id: string) =>
+    request<{
+      batch_id: string;
+      counts: Record<string, number>;
+    }>(`/batch/${encodeURIComponent(id)}`),
+
+  batchItems: (id: string) =>
+    request<{ batch_id: string; items: BatchItem[] }>(`/batch/${encodeURIComponent(id)}/items`),
+
+  cancelBatch: (id: string) =>
+    request<{ batch_id: string; cancelled: number }>(`/batch/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+    }),
+
+  createBatch: (analysisYamls: string[]) =>
+    request<{ batch_id: string; session_ids: string[] }>("/batch", {
+      method: "POST",
+      body: JSON.stringify({ analysis_yamls: analysisYamls }),
+    }),
+};
+
+export type { SessionSummary };

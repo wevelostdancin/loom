@@ -6,6 +6,7 @@
 #
 # Jobs:
 #   quality       — ruff (lint + format), mypy, pytest with coverage on 3.11/3.13
+#   webapp        — SPA typecheck + unit tests + production build, token sync
 #   guards        — forbidden deps / imports (biomni, nest_asyncio, MCP isolation)
 #   eval-selector — offline selector eval, accuracy gate
 #   docker        — image build (no push)
@@ -73,6 +74,46 @@ jobs:
           name: coverage-xml
           path: coverage.xml
           if-no-files-found: ignore
+
+  webapp:
+    name: webapp (typecheck / test / build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: webapp/package-lock.json
+
+      - name: Install dependencies (lockfile-exact)
+        run: npm ci --no-audit --no-fund
+        working-directory: webapp
+
+      # web/design/tokens.css is the reviewed design source; the SPA imports a
+      # generated copy. Drift between them is a review failure, not a build one.
+      - name: Design tokens are in sync
+        run: npm run sync-tokens:check
+        working-directory: webapp
+
+      # Same formatter as the pre-commit `biome-format` hook, so a PR cannot
+      # land code the hook would rewrite.
+      - name: Format check (biome)
+        run: npm run format:check
+        working-directory: webapp
+
+      - name: Type check (tsc --noEmit)
+        run: npm run typecheck
+        working-directory: webapp
+
+      - name: Unit tests (vitest)
+        run: npm test
+        working-directory: webapp
+
+      - name: Build (vite)
+        run: npm run build
+        working-directory: webapp
 
   guards:
     name: guards (forbidden deps / imports)

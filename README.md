@@ -47,8 +47,11 @@ Implemented in the current MVP:
 - **Self-healing v0** — OOM (memory doubling up to 64 GB), missing index, and version-mismatch
   strategies, one agent retry, then a manual-review HITL gate.
 - **Provenance** — 5 verdict types, RO-Crate 1.1 ETL, and a Markdown report per run.
-- **Cost tracking** — per-provider token and USD accounting, exposed via `GET /sessions/{id}/cost`.
-- **Gradio web UI** (thin client over the HTTP API).
+- **Cost tracking** — per-provider token counts and compute time (no USD estimate), exposed via
+  `GET /sessions/{id}/cost`.
+- **Browser web UI** — React SPA served by `loom serve` at `/` (transcript, live graph, HITL cards,
+  report, cost, batches, pipelines, history); same API, same auth.
+- **Gradio web UI** — legacy view of the same API (`loom ui`).
 - **Typer CLI** (`loom run / validate / pipelines / references / serve / worker / ui`).
 - **HTTP API** with optional bearer auth, JSON logging, request ids and a Prometheus `/metrics`.
 - **Selector accuracy benchmark + CI guards**, and a **Docker/compose** bring-up with a headless JVM +
@@ -75,7 +78,9 @@ loom/                       # core package
   server/                   # FastAPI app, sqlite store, events, metrics, runner service
 pipelines/                  # pipeline registry entries (pipeline.yaml + per-pipeline README)
 references/                 # reference registry (registry.yaml)
-web/                        # Gradio demo (HTTP client shell; no core imports)
+web/                        # Gradio demo (legacy UI; HTTP client shell, no core imports)
+  design/                   # design tokens + static preview of the SPA's visual system
+webapp/                     # browser SPA (React + Vite + TypeScript; HTTP client, no core imports)
 benchmarks/                 # synthetic example + eval_selector accuracy benchmark
 ci/                         # CI guards (check_mcp_isolation, check_forbidden_deps) + regression.yml
 tests/                      # pytest suite
@@ -197,7 +202,9 @@ curl -s http://localhost:8000/ready
 
 Open:
 
-- **Web UI:** <http://localhost:7860>
+- **Web UI (SPA):** <http://localhost:8000/> — with `LOOM_API_TOKEN` set, open
+  <http://localhost:8000/#token=<token>> once to get the session cookie.
+- **Legacy Gradio UI:** <http://localhost:7860>
 - **API docs (Swagger):** <http://localhost:8000/docs>
 
 Tail logs and manage the stack:
@@ -297,7 +304,7 @@ version-mismatch), then **one agent retry**, then the **manual-review** HITL gat
 | `loom run <analysis.yaml> [--db PATH] [--task TEXT]` | run an analysis via the server's execution path |
 | `loom serve [--host] [--port] [--registry-path PATH] [--no-worker]` | FastAPI + queue worker |
 | `loom worker [--interval-s 1.0]` | queue worker loop without the HTTP API |
-| `loom ui [--api-url URL] [--host] [--port] [--share]` | Gradio demo (needs `loom[web]`) |
+| `loom ui [--api-url URL] [--host] [--port] [--share]` | legacy Gradio demo (needs `loom[web]`) |
 
 Examples:
 
@@ -426,42 +433,73 @@ Endpoints:
 | POST | `/sessions/{id}/approve` | approve the pending HITL gate (`type`, `content`) |
 | POST | `/sessions/{id}/reject` | reject with a comment (`type`, `comment`) |
 | GET | `/sessions/{id}/report` | Markdown provenance report (404 if not generated) |
-| GET | `/sessions/{id}/cost` | cost aggregate (tokens/provider, `cost_usd`, `compute_seconds`) |
+| GET | `/sessions/{id}/cost` | cost aggregate (tokens/provider, `compute_seconds`) |
+| GET | `/sessions` | session browser page: `status`, `q`, `limit`, `offset` → items + `total` |
+| GET | `/sessions/{id}` | session header in one call: pending, verdict, cost, artifacts, `last_seq` |
+| GET | `/sessions/{id}/state` | cheap status + `last_seq` poll (resume cursor) |
+| GET | `/sessions/{id}/journal` | bounded event replay (`after`, `limit`) — the SPA's replay path |
+| GET | `/sessions/{id}/verdict` | structured verdict (404 until computed) |
+| GET | `/sessions/{id}/artifacts` | artifact references with size and on-disk presence |
+| GET | `/sessions/{id}/artifacts/{key}` | download one artifact (`runs/{id}/…` only) |
+| GET | `/batches` | recent batches with per-status counts |
+| GET | `/auth/me` | browser auth state (`authenticated`, `open_mode`) |
+| POST | `/auth/session` | exchange the API token for an HttpOnly cookie (`loom_session`) |
+| POST | `/auth/logout` | drop the cookie |
 | POST | `/batch` | create a batch from a list of `analysis.yaml` payloads (201) |
 | GET | `/batch/{id}` | batch status counts |
 | GET | `/batch/{id}/items` | batch elements (`session_id` + status) |
 | POST | `/batch/{id}/cancel` | cancel unfinished batch elements |
 
-Error policy: `404` unknown id, `422` invalid body, `409` HITL mismatch / nothing pending.
+The SSE stream sends `retry: 3000`, `Cache-Control: no-store` and `X-Accel-Buffering: no`,
+accepts an explicit `?after=<seq>` cursor in addition to `Last-Event-ID`, and ends after the
+session reaches a terminal status.
+
+Error policy: `404` unknown id, `422` invalid body, `409` HITL mismatch / nothing pending,
+`403` cross-site request on the cookie auth path.
 SSE event kinds: `stage`, `agent_step`, `pipeline_progress`, `intervention`, `hitl_pending`,
 `verdict`, `error`, `done`.
 
 ### Web UI
 
-Launch with `loom ui` (or `python web/gradio_demo.py`) — it needs `loom[web]` and defaults to
-`127.0.0.1:7860`. It reads `LOOM_API_TOKEN` (to authenticate against the API) and
+`loom serve` hosts the browser SPA at **`http://localhost:8000/`** (same origin as the API). The client
+is a React + Vite + TypeScript app in [`webapp/`](webapp/README.md) that talks to the HTTP API only; the
+visual system (tokens, hairlines, elevation, composer) is documented in
+[`web/design/tokens.css`](web/design/tokens.css) and previewed in [`web/design/preview.html`](web/design/preview.html).
+
+Auth: with `LOOM_API_TOKEN` set, open `/#token=<token>` once — the SPA reads the token from the URL
+fragment (which never reaches the server or its logs), clears it from the address bar, and exchanges it
+via `POST /auth/session` for an HttpOnly, `SameSite=Strict` cookie (browsers cannot send an
+`Authorization` header on SSE, so the cookie is what makes live streaming work). Without a token the UI opens directly
+(`/auth/me` reports `open_mode: true`); use that only on a trusted network.
+
+Building the SPA:
+
+```bash
+npm --prefix webapp ci
+npm --prefix webapp run build      # tsc --noEmit + vite build → webapp/dist
+# dev server with API proxy (:5173 → :8000):
+npm --prefix webapp run dev
+```
+
+If `webapp/dist` is missing, `/` answers **503** with the build command — the JSON API keeps working. The
+Docker image builds the SPA in a separate `node:22` stage and ships only the static files, so the runtime
+image stays Python-only. `LOOM_WEBAPP_DIST` overrides the served directory.
+
+Screens: **Сессии** (list + transcript with live SSE, HITL cards, process card, composer), **Граф** (live
+node statuses derived from the event journal), **Отчёт** (Markdown + artifact downloads), **Стоимость**,
+**Батч** (create/list batches, cancel, drill down), **Пайплайны** (registry with loader errors) and
+**История**.
+
+The Gradio UI (`loom ui`, port 7860) is kept as a **legacy** view of the same API for one release; the SPA
+is the default from now on. It needs `loom[web]`, reads `LOOM_API_TOKEN` and
 `LOOM_UI_USER`/`LOOM_UI_PASSWORD` (basic auth for a non-loopback bind, see
-[HTTP API authentication](#http-api-authentication)). The UI is a thin shell over the HTTP API and never imports the core.
+[HTTP API authentication](#http-api-authentication)), and never imports the core.
 
-The interface is a **VS Code-like workspace**: an **activity bar** (Сессия · Batch · История ·
-Пайплайны) switches a contextual **sidebar**, and a large main panel offers tabs — **Граф** (the
-default), Отчёт, Вердикт, Стоимость and Лог. The **Граф** tab renders a **live node graph** with
-[Plotly](https://plotly.com/python/) that updates in real time as SSE events arrive (nodes are coloured
-by status; the `run_pipeline` node expands into Nextflow sub-processes). A collapsible **bottom panel**
-holds the live event log with filter chips, and a **status bar** shows the session id, status, provider,
-tokens, compute time and the SSE connection dot. The `web` extra now pulls in `plotly` (alongside
-`gradio`) for this view.
-
-Typical click-path:
-
-1. **Session** — enter a task, submit it, watch the stage panel, resolve any HITL cards, and read the
-   verdict card (with links to the report and cost).
-2. **Batch** — create a batch, refresh its status dashboard, cancel in-flight items, and drill down
-   into individual sessions.
-3. **History** — reopen a previous session by its id.
-
-> The provider/model and API-key fields shown in the **Session** tab are currently **display-only** —
-> they are not yet wired through to the API (this is Phase B on the roadmap).
+Legacy Gradio screens: an **activity bar** (Сессия · Batch · История · Пайплайны) switches a contextual
+sidebar; the **Граф** tab renders a live node graph with [Plotly](https://plotly.com/python/) (nodes are
+coloured by status; `run_pipeline` expands into Nextflow sub-processes), a bottom panel holds the event log
+with filter chips, and the status bar shows session id, status, provider, tokens, compute time and the SSE
+connection dot.
 
 ### Where results land
 
@@ -516,44 +554,6 @@ Current entries: `Oryza_sativa/IRGSP-1.0` (Ensembl Plants, release 59),
 unpinned**.
 
 ---
-
-## Reproducing a published paper
-
-A paper manifest (`paper.yaml`) describes one published analysis: citation, the
-pinned pipeline, inputs, reference, and the article's own expected results. The
-verdict is computed from those numbers — not from whether the pipeline merely ran.
-
-```bash
-loom reproduce papers/_template/paper.yaml --dry-run   # pre-flight, no compute
-loom reproduce papers/<slug>/paper.yaml                # run + verdict + RO-Crate
-```
-
-Exit codes: `0` reproduced, `1` run failed or not reproduced, `2` manifest not
-ready (a `FAIL` row names the fix).
-
-What the platform checks before spending compute: pipeline exists and is pinned,
-parameters valid, inputs exist (including samplesheet columns and FASTQ pairing),
-reference pinned with a real `sha256`, expected-result files present **and
-parseable**. Without expected results the pre-flight refuses a non-smoke run
-(exit 2) — there would be nothing to judge. A smoke run against nf-core's tiny
-test dataset proves the execution path on its own and skips the verdict:
-
-```bash
-LOOM_NEXTFLOW_PROFILE=test,docker loom reproduce papers/nfcore-rnaseq-smoke/paper.yaml
-```
-
-Outputs land in `papers/<slug>/runs/<session>/<timestamp>-<random>/`: `report.md`
-(with effective thresholds and their source), `reproduction.json`,
-`ro-crate-metadata.json`, and the Nextflow work dir. Every invocation gets its
-own directory, so a retry can never be confused with the previous outcome. Full guide, expected-result
-formats and troubleshooting: [docs/paper-reproducibility.md](docs/paper-reproducibility.md).
-
-Docker deployment runs papers through an opt-in overlay that mounts the Docker
-socket and keeps host/container paths identical:
-
-```bash
-docker compose -f docker-compose.yml -f docker-compose.reproduce.yml up -d worker
-```
 
 ## Reproducing a published paper
 

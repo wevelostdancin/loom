@@ -1,0 +1,660 @@
+"""Browser-facing web UI: cookie auth, session browser API, SPA hosting (WP11).
+
+The SPA in ``webapp/`` is a thin client over the same HTTP API the CLI uses:
+it needs a handful of read endpoints the API did not have (session list,
+session detail, bounded journal replay, artifacts, batches), a browser-friendly
+auth path (``EventSource`` cannot send an ``Authorization`` header, so the
+bearer token is exchanged for an HttpOnly cookie once), and static hosting.
+Everything here is deliberately additive — the bearer-token API is unchanged.
+
+Cookie format: ``<expires_at>.<hex hmac>``. The HMAC key is the configured
+``LOOM_API_TOKEN``: revoking the token invalidates every outstanding cookie for
+free, and no extra secret has to be stored. ``SameSite=Strict`` plus the
+``Sec-Fetch-Site`` fence below keep the cookie out of cross-site requests.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import mimetypes
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from loom.core.config import LoomConfig
+from loom.provenance.artifacts import LocalStore
+from loom.server.store import SESSION_STATUSES, SessionStore
+
+__all__ = [
+    "SESSION_COOKIE",
+    "build_private_router",
+    "build_public_router",
+    "install_spa",
+    "make_cookie",
+    "verify_cookie",
+]
+
+#: HttpOnly cookie carrying the browser session.
+SESSION_COOKIE = "loom_session"
+
+#: Largest integer SQLite can bind (``INTEGER`` is signed 64-bit).
+MAX_SEQ = 9_223_372_036_854_775_807
+
+#: Cookie lifetime (7 days). The launch token itself never reaches the browser.
+SESSION_COOKIE_MAX_AGE_S = 7 * 24 * 3600
+
+#: Path prefixes owned by the JSON API; the SPA fallback must never shadow them
+#: (an unknown ``/sessions/...`` must stay a JSON 404, not an HTML page).
+_API_PREFIXES = (
+    "api",
+    "auth",
+    "auth/",
+    "sessions",
+    "batch",
+    "batches",
+    "pipelines",
+    "health",
+    "ready",
+    "metrics",
+    "docs",
+    "redoc",
+    "openapi.json",
+)
+
+
+def _signature(secret: str, expires_at: int) -> str:
+    """Stable HMAC over the expiry stamp (and a domain separator)."""
+    message = f"loom-session:{expires_at}".encode()
+    return hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+
+
+def make_cookie(
+    secret: str, *, now: float | None = None, max_age: int = SESSION_COOKIE_MAX_AGE_S
+) -> str:
+    """Build a signed cookie value valid for ``max_age`` seconds.
+
+    Args:
+        secret: Signing key (the configured API token).
+        now: Optional clock override for tests.
+        max_age: Cookie lifetime in seconds.
+
+    Returns:
+        ``"<expires_at>.<signature>"``.
+
+    """
+    expires_at = int((now if now is not None else time.time()) + max_age)
+    return f"{expires_at}.{_signature(secret, expires_at)}"
+
+
+def verify_cookie(secret: str, value: str | None, *, now: float | None = None) -> bool:
+    """Constant-time check of a cookie value against ``secret`` and the clock.
+
+    Args:
+        secret: Signing key (the configured API token).
+        value: Raw cookie value (``None`` when absent).
+        now: Optional clock override for tests.
+
+    Returns:
+        ``True`` only for a well-formed, unexpired, correctly signed value.
+
+    """
+    if not value or "." not in value:
+        return False
+    expires_raw, signature = value.split(".", 1)
+    try:
+        expires_at = int(expires_raw)
+    except ValueError:
+        return False
+    if expires_at < (now if now is not None else time.time()):
+        return False
+    return tokens_equal(signature, _signature(secret, expires_at))
+
+
+# ---------------------------------------------------------------------------
+# Response models
+# ---------------------------------------------------------------------------
+
+
+class LoginRequest(BaseModel):
+    """Body of ``POST /auth/session`` (the token field may be omitted)."""
+
+    token: str = ""
+
+
+class SessionSummary(BaseModel):
+    """One row of the session browser (``GET /sessions``)."""
+
+    session_id: str
+    status: str
+    source: str | None = None
+    batch_id: str | None = None
+    task_text: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+    pending_type: str | None = None
+    has_report: bool = False
+
+
+class SessionListResponse(BaseModel):
+    """Paginated sessions plus the pre-paging total."""
+
+    items: list[SessionSummary]
+    total: int
+    limit: int
+    offset: int
+
+
+class SessionDetailResponse(BaseModel):
+    """Everything the run header needs, in one round trip."""
+
+    session: SessionSummary
+    analysis_yaml: str | None = None
+    pending: dict[str, Any] | None = None
+    verdict: dict[str, Any] | None = None
+    cost: dict[str, Any] | None = None
+    artifacts: list[dict[str, Any]] = Field(default_factory=list)
+    event_count: int = 0
+    last_seq: int = 0
+
+
+class SessionStateResponse(BaseModel):
+    """Cheap status poll used to resync a stale SSE connection."""
+
+    session_id: str
+    status: str
+    updated_at: str | None = None
+    last_seq: int
+    event_count: int
+    pending: dict[str, Any] | None = None
+    verdict: dict[str, Any] | None = None
+
+
+class JournalEvent(BaseModel):
+    """One persisted session event, decoded for the browser."""
+
+    seq: int
+    kind: str
+    payload: dict[str, Any]
+    created_at: str | None = None
+
+
+class JournalPage(BaseModel):
+    """A bounded replay page (oldest first, ``has_more`` points forward)."""
+
+    events: list[JournalEvent]
+    last_seq: int
+    has_more: bool
+
+
+class ArtifactItem(BaseModel):
+    """One artifact reference plus its on-disk presence and size."""
+
+    kind: str
+    key: str
+    exists: bool
+    size: int | None = None
+
+
+class ArtifactListResponse(BaseModel):
+    """All artifacts of a session."""
+
+    items: list[ArtifactItem]
+
+
+class BatchSummaryResponse(BaseModel):
+    """Batch header with per-status counts."""
+
+    batch_id: str
+    total: int
+    created_at: str | None = None
+    counts: dict[str, int] = Field(default_factory=dict)
+
+
+class BatchListResponse(BaseModel):
+    """Recent batches, newest first."""
+
+    items: list[BatchSummaryResponse]
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def tokens_equal(left: str, right: str) -> bool:
+    """Constant-time comparison that tolerates non-ASCII input.
+
+    ``hmac.compare_digest`` raises ``TypeError`` for non-ASCII ``str`` values;
+    a request header or a JSON body is untrusted, so a malformed value must be
+    a plain "no", never a 500.
+    """
+    try:
+        return hmac.compare_digest(left.encode(), right.encode())
+    except (AttributeError, UnicodeError):
+        return False
+
+
+def _is_api_path(path: str) -> bool:
+    """Whether ``path`` belongs to the JSON API (and must not fall back to HTML).
+
+    Matching is segment-aware: ``/sessions/x/unknown`` is API, while a client
+    route such as ``/sessions-overview`` is not. Without this, a typo in an API
+    path would answer 200 with the SPA shell and hide the 404.
+    """
+    return any(path == prefix or path.startswith(f"{prefix}/") for prefix in _API_PREFIXES)
+
+
+def _get_session(store: SessionStore, session_id: str) -> dict[str, Any]:
+    """Return the session row or raise a JSON 404."""
+    session = store.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"unknown session: {session_id}")
+    return session
+
+
+def _pending(store: SessionStore, session_id: str) -> dict[str, Any] | None:
+    """Current HITL point with its JSON ``content`` decoded."""
+    pending = store.get_pending(session_id)
+    if pending is None:
+        return None
+    with_decoded = dict(pending)
+    with_decoded["content"] = _decode_json(pending.get("content"))
+    return with_decoded
+
+
+def _decode_json(raw: Any) -> Any:
+    """Decode a JSON string, returning the raw value when it is not JSON."""
+    if not isinstance(raw, str):
+        return raw
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+
+
+def _summary(row: dict[str, Any]) -> SessionSummary:
+    """Project a store row onto the browser-facing summary."""
+    return SessionSummary(
+        session_id=row["session_id"],
+        status=row["status"],
+        source=row.get("source"),
+        batch_id=row.get("batch_id"),
+        task_text=row.get("task_text"),
+        created_at=row.get("created_at"),
+        updated_at=row.get("updated_at"),
+        pending_type=row.get("pending_type"),
+        has_report=bool(row.get("has_report")),
+    )
+
+
+def _verdict(store: SessionStore, session_id: str) -> dict[str, Any] | None:
+    """Latest verdict row with decoded thresholds, or ``None``."""
+    verdict = store.get_latest_verdict(session_id)
+    if verdict is None:
+        return None
+    decoded = dict(verdict)
+    decoded["thresholds"] = _decode_json(verdict.get("thresholds"))
+    return decoded
+
+
+def _cost_summary(store: SessionStore, session_id: str) -> dict[str, Any]:
+    """Cost aggregate in the same shape as ``GET /sessions/{id}/cost``.
+
+    The store returns ``by_provider`` as a dict; the API (and therefore the
+    SPA) expects a sorted list of provider rows. Keeping one normaliser here
+    means the detail payload can never disagree with the dedicated endpoint.
+    """
+    summary = store.get_cost_summary(session_id)
+    providers = summary.get("by_provider") or {}
+    return {
+        "session_id": session_id,
+        "by_provider": [
+            {"llm_provider": provider, **aggregate}
+            for provider, aggregate in sorted(providers.items())
+        ],
+        "total_compute_seconds": summary.get("total_compute_seconds", 0.0),
+    }
+
+
+def _artifact_rows(
+    store: SessionStore, artifacts: LocalStore, session_id: str
+) -> list[ArtifactItem]:
+    """Artifact references decorated with existence and size."""
+    items: list[ArtifactItem] = []
+    for row in store.get_artifacts(session_id):
+        key = str(row["minio_key"])
+        exists = artifacts.exists(key)
+        size: int | None = None
+        if exists:
+            path = artifacts.local_path(key)
+            if path is not None:
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    size = None
+        items.append(ArtifactItem(kind=str(row["kind"]), key=key, exists=exists, size=size))
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Routers
+# ---------------------------------------------------------------------------
+
+
+def build_public_router(config: LoomConfig) -> APIRouter:
+    """Routes reachable without an established session (login/state probe).
+
+    Args:
+        config: Application config; ``api_token`` decides open vs token mode.
+
+    Returns:
+        Router with ``GET /auth/me``, ``POST /auth/session``, ``POST /auth/logout``.
+
+    """
+    router = APIRouter(tags=["web"])
+
+    @router.get("/auth/me")
+    def auth_me(request: Request) -> dict[str, Any]:
+        """Report whether the caller is authenticated and whether a token is set."""
+        open_mode = config.api_token is None
+        authenticated = open_mode or (
+            config.api_token is not None
+            and verify_cookie(config.api_token, request.cookies.get(SESSION_COOKIE))
+        )
+        return {
+            "authenticated": authenticated,
+            "open_mode": open_mode,
+            "cookie": SESSION_COOKIE,
+        }
+
+    @router.post("/auth/session")
+    def auth_login(
+        request: Request, response: Response, payload: LoginRequest | None = None
+    ) -> dict[str, Any]:
+        """Exchange the launch token for an HttpOnly cookie.
+
+        In open mode (no ``LOOM_API_TOKEN`` configured) the call succeeds even
+        with no body — the server is already unauthenticated by design.
+        """
+        if config.api_token is None:
+            return {"ok": True, "open_mode": True}
+        token = payload.token if payload is not None else ""
+        if not tokens_equal(token, config.api_token):
+            raise HTTPException(status_code=401, detail="invalid token")
+        response.set_cookie(
+            SESSION_COOKIE,
+            make_cookie(config.api_token),
+            max_age=SESSION_COOKIE_MAX_AGE_S,
+            httponly=True,
+            samesite="strict",
+            secure=request.url.scheme == "https",
+            path="/",
+        )
+        return {"ok": True, "open_mode": False}
+
+    @router.post("/auth/logout")
+    def auth_logout(response: Response) -> dict[str, Any]:
+        """Drop the session cookie (idempotent)."""
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        return {"ok": True}
+
+    return router
+
+
+def build_private_router(
+    config: LoomConfig,
+    store: SessionStore,
+    artifacts: LocalStore,
+    verify: Callable[..., Any],
+) -> APIRouter:
+    """Read endpoints the SPA needs, guarded by the shared auth dependency.
+
+    Args:
+        config: Application config (unused today, kept for future flags).
+        store: Durable session store.
+        artifacts: Artifact store backing ``/artifacts``.
+        verify: Auth dependency from the app factory — bearer **or** cookie.
+
+    Returns:
+        Router with the session browser, journal, artifacts and batches.
+
+    """
+    del config  # reserved for feature flags; keeps the call site explicit
+    router = APIRouter(tags=["web"], dependencies=[Depends(verify)])
+
+    @router.get("/sessions", response_model=SessionListResponse)
+    def list_sessions(
+        status: str | None = Query(default=None),
+        q: str | None = Query(default=None, max_length=200),
+        limit: int = Query(default=30, ge=1, le=100),
+        offset: int = Query(default=0, ge=0, le=MAX_SEQ),
+    ) -> SessionListResponse:
+        """Session browser page with optional status and substring filters."""
+        if status is not None and status not in SESSION_STATUSES:
+            raise HTTPException(status_code=422, detail=f"unknown status: {status}")
+        rows, total = store.list_sessions_page(status=status, query=q, limit=limit, offset=offset)
+        return SessionListResponse(
+            items=[_summary(row) for row in rows],
+            total=total,
+            limit=limit,
+            offset=offset,
+        )
+
+    @router.get("/sessions/{session_id}", response_model=SessionDetailResponse)
+    def session_detail(session_id: str) -> SessionDetailResponse:
+        """Session header, pending gate, verdict, cost and artifacts in one call."""
+        row = _get_session(store, session_id)
+        stats = store.get_event_stats(session_id)
+        pending = _pending(store, session_id)
+        items = _artifact_rows(store, artifacts, session_id)
+        return SessionDetailResponse(
+            session=_summary(
+                {
+                    **row,
+                    "pending_type": pending["type"] if pending else None,
+                    "has_report": any(item.kind == "report" for item in items),
+                }
+            ),
+            analysis_yaml=row.get("analysis_yaml"),
+            pending=pending,
+            verdict=_verdict(store, session_id),
+            cost=_cost_summary(store, session_id),
+            artifacts=[item.model_dump() for item in items],
+            event_count=stats["event_count"],
+            last_seq=stats["last_seq"],
+        )
+
+    @router.get("/sessions/{session_id}/state", response_model=SessionStateResponse)
+    def session_state(session_id: str) -> SessionStateResponse:
+        """Cheap status/last-seq poll for reconnecting clients."""
+        row = _get_session(store, session_id)
+        stats = store.get_event_stats(session_id)
+        return SessionStateResponse(
+            session_id=session_id,
+            status=row["status"],
+            updated_at=row.get("updated_at"),
+            last_seq=stats["last_seq"],
+            event_count=stats["event_count"],
+            pending=_pending(store, session_id),
+            verdict=_verdict(store, session_id),
+        )
+
+    @router.get("/sessions/{session_id}/journal", response_model=JournalPage)
+    def session_journal(
+        session_id: str,
+        after: int = Query(default=0, ge=0, le=MAX_SEQ),
+        limit: int = Query(default=500, ge=1, le=2000),
+    ) -> JournalPage:
+        """Bounded event replay, oldest first (the SPA folds it into UI state)."""
+        _get_session(store, session_id)
+        rows, has_more = store.get_events_page(session_id, after_seq=after, limit=limit)
+        stats = store.get_event_stats(session_id)
+        return JournalPage(
+            events=[
+                JournalEvent(
+                    seq=row["seq"],
+                    kind=row["kind"],
+                    payload=_decode_json(row["payload"]),
+                    created_at=row.get("created_at"),
+                )
+                for row in rows
+            ],
+            last_seq=stats["last_seq"],
+            has_more=has_more,
+        )
+
+    @router.get("/sessions/{session_id}/verdict")
+    def session_verdict(session_id: str) -> dict[str, Any]:
+        """Structured verdict or a 404 while the run has not produced one."""
+        _get_session(store, session_id)
+        verdict = _verdict(store, session_id)
+        if verdict is None:
+            raise HTTPException(status_code=404, detail="verdict is not computed yet")
+        return verdict
+
+    @router.get("/sessions/{session_id}/artifacts", response_model=ArtifactListResponse)
+    def session_artifacts(session_id: str) -> ArtifactListResponse:
+        """Artifact references with size and on-disk presence."""
+        _get_session(store, session_id)
+        return ArtifactListResponse(items=_artifact_rows(store, artifacts, session_id))
+
+    @router.get("/sessions/{session_id}/artifacts/{key:path}")
+    def artifact_download(session_id: str, key: str) -> Response:
+        """Stream one artifact, restricted to keys under ``runs/{session_id}/``.
+
+        The key is matched against the artifact table as well as the path
+        prefix, so a crafted ``..`` cannot escape either the store root (the
+        LocalStore rejects it) or the session boundary (the table does).
+        """
+        _get_session(store, session_id)
+        expected_prefix = f"runs/{session_id}/"
+        known = {str(row["minio_key"]) for row in store.get_artifacts(session_id)}
+        if not key.startswith(expected_prefix) or key not in known:
+            raise HTTPException(status_code=404, detail="unknown artifact")
+        path = artifacts.local_path(key)
+        if path is None or not path.is_file():
+            raise HTTPException(status_code=404, detail="artifact is not available")
+        # A symlink planted next to real artifacts must not turn a download
+        # into an arbitrary file read; serving the resolved path is only safe
+        # while it stays inside the session directory.
+        try:
+            resolved = path.resolve(strict=True)
+            resolved.relative_to(path.parent.resolve(strict=True))
+        except (OSError, ValueError):
+            raise HTTPException(status_code=404, detail="artifact is not available") from None
+        media_type = mimetypes.guess_type(key)[0] or "application/octet-stream"
+        return FileResponse(
+            resolved,
+            media_type=media_type,
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.get("/batches", response_model=BatchListResponse)
+    def list_batches(limit: int = Query(default=20, ge=1, le=100)) -> BatchListResponse:
+        """Recent batches with per-status counts."""
+        return BatchListResponse(
+            items=[BatchSummaryResponse(**row) for row in store.list_batches(limit=limit)]
+        )
+
+    return router
+
+
+# ---------------------------------------------------------------------------
+# SPA hosting
+# ---------------------------------------------------------------------------
+
+
+class _ImmutableStaticFiles(StaticFiles):
+    """Static files under Vite's content-hashed names, cached for a year."""
+
+    async def get_response(self, path: str, scope: Any) -> Any:
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
+def install_spa(app: Any, dist: Path) -> None:
+    """Serve the built SPA and its fallback routes from ``dist``.
+
+    Registered after every API route, so the catch-all only sees paths the API
+    did not claim. The index is never cached (it names hashed assets); assets
+    are immutable by Vite's content hash.
+
+    Args:
+        app: FastAPI application (typed loosely to keep this module import-light).
+        dist: Build output directory (``webapp/dist``).
+
+    """
+    index = dist / "index.html"
+    assets = dist / "assets"
+    if assets.is_dir():
+        app.mount("/assets", _ImmutableStaticFiles(directory=assets), name="webapp-assets")
+
+    def _index_response() -> Response:
+        if not index.is_file():
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": (
+                        "web UI is not built: run `npm --prefix webapp ci && "
+                        "npm --prefix webapp run build`"
+                    )
+                },
+            )
+        return FileResponse(
+            index,
+            media_type="text/html",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "same-origin",
+            },
+        )
+
+    def _file_inside_dist(relative: str) -> Path | None:
+        if not relative or "\x00" in relative:
+            return None
+        try:
+            candidate = (dist / relative).resolve()
+            candidate.relative_to(dist.resolve())
+        except (OSError, ValueError):
+            return None
+        return candidate if candidate.is_file() else None
+
+    @app.get("/", include_in_schema=False)
+    def spa_root() -> Response:
+        """Serve the shell; the token is bootstrapped client-side via the URL fragment."""
+        return _index_response()
+
+    @app.get("/{path:path}", include_in_schema=False)
+    def spa_fallback(path: str) -> Response:
+        """Serve a real file when present, otherwise the SPA shell for GETs."""
+        if "\x00" in path:
+            raise HTTPException(status_code=404, detail="not found")
+        stripped = path.rstrip("/")
+        if stripped != path and _is_api_path(stripped):
+            # The catch-all would otherwise turn ``/health/`` into a 404 where
+            # Starlette used to redirect to ``/health``.
+            return RedirectResponse(url=f"/{stripped}", status_code=307)
+        if _is_api_path(path):
+            raise HTTPException(status_code=404, detail="not found")
+        file = _file_inside_dist(path)
+        if file is not None:
+            media_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+            return FileResponse(
+                file,
+                media_type=media_type,
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
+        if "." in path.rsplit("/", 1)[-1]:
+            raise HTTPException(status_code=404, detail="not found")
+        return _index_response()

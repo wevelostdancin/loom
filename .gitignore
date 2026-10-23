@@ -267,6 +267,11 @@ uv-cache/
 coverage.xml
 htmlcov/
 
+# SPA build artifacts (npm ci installs from the committed lock)
+webapp/node_modules/
+webapp/dist/
+webapp/coverage/
+
 # Reference cache (downloaded/extracted genomes — multi-GB, content-addressed)
 .loom-references/
 # Paper runs (work dirs, reports, RO-Crates are evidence, not source)

@@ -14,6 +14,8 @@ loom_work
 runs
 scratch
 plans
+webapp/node_modules
+webapp/dist
 *.db
 *.db-shm
 *.db-wal

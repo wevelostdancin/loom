@@ -1,0 +1,346 @@
+/* Execution graph — inline SVG, one column of stages with optional Nextflow
+ * processes fanned out to the right. Status is always colour plus text. */
+
+.graph-view {
+  min-width: 0;
+}
+
+.graph-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.graph-heading {
+  min-width: 0;
+}
+
+.graph-title {
+  margin: 0;
+  font-size: 16px;
+  line-height: 24px;
+  letter-spacing: -0.01em;
+}
+
+.graph-meta {
+  margin: 2px 0 0;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.graph-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+}
+
+.graph-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.graph-count::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--loom-label-caption);
+}
+
+.graph-count strong {
+  color: var(--loom-label-1);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.graph-count[data-status="done"]::before {
+  background: var(--loom-success);
+}
+
+.graph-count[data-status="running"]::before {
+  background: var(--loom-accent);
+}
+
+.graph-count[data-status="waiting_hitl"]::before {
+  background: var(--loom-warn);
+}
+
+.graph-count[data-status="error"]::before {
+  background: var(--loom-error);
+}
+
+.graph-canvas {
+  margin-top: 14px;
+  padding: 10px 8px;
+  border-radius: var(--loom-r-lg);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-panel);
+  overflow: hidden;
+}
+
+.graph-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* ---- edges ---------------------------------------------------------- */
+
+.graph-edge {
+  fill: none;
+  stroke: var(--loom-border-4);
+  stroke-width: 0.8;
+}
+
+.graph-edge-reject {
+  stroke: var(--loom-label-caption);
+  stroke-dasharray: 3 3;
+  opacity: 0.85;
+}
+
+.graph-edge-sub {
+  opacity: 0.7;
+}
+
+.graph-arrow-head {
+  fill: var(--loom-border-4);
+}
+
+.graph-arrow-head-reject {
+  fill: var(--loom-label-caption);
+}
+
+/* ---- main nodes ----------------------------------------------------- */
+
+.graph-node-bg {
+  fill: var(--loom-bg-l2);
+  stroke: var(--loom-border-2);
+  stroke-width: 0.5;
+}
+
+.graph-node[data-kind="gate"] .graph-node-bg {
+  fill: var(--loom-bg-l3);
+  stroke: var(--loom-border-3);
+}
+
+.graph-node-label {
+  fill: var(--loom-label-1);
+  font-family: var(--loom-font-ui);
+  font-size: 12px;
+}
+
+.graph-node-status {
+  fill: var(--loom-label-caption);
+  font-family: var(--loom-font-ui);
+  font-size: 9.5px;
+}
+
+.graph-node-dot {
+  fill: var(--loom-label-caption);
+}
+
+.graph-gate-mark {
+  fill: none;
+  stroke: var(--loom-label-caption);
+  stroke-width: 1;
+}
+
+.graph-node[data-status="running"] .graph-node-bg {
+  stroke: var(--loom-accent);
+  stroke-width: 1;
+}
+
+.graph-node[data-status="running"] .graph-node-dot {
+  fill: var(--loom-accent);
+}
+
+.graph-node[data-status="running"] .graph-gate-mark {
+  fill: var(--loom-accent);
+  stroke: var(--loom-accent);
+}
+
+.graph-node[data-status="running"] .graph-node-status {
+  fill: var(--loom-accent);
+}
+
+.graph-node[data-status="done"] .graph-node-dot {
+  fill: var(--loom-success);
+}
+
+.graph-node[data-status="done"] .graph-gate-mark {
+  fill: var(--loom-success);
+  stroke: var(--loom-success);
+}
+
+.graph-node[data-status="done"] .graph-node-status {
+  fill: var(--loom-success);
+}
+
+.graph-node[data-status="waiting_hitl"] .graph-node-bg {
+  stroke: var(--loom-warn);
+  stroke-width: 1;
+}
+
+.graph-node[data-status="waiting_hitl"] .graph-node-dot {
+  fill: var(--loom-warn);
+}
+
+.graph-node[data-status="waiting_hitl"] .graph-gate-mark {
+  fill: var(--loom-warn);
+  stroke: var(--loom-warn);
+}
+
+.graph-node[data-status="waiting_hitl"] .graph-node-status {
+  fill: var(--loom-warn);
+}
+
+.graph-node[data-status="error"] .graph-node-bg {
+  stroke: var(--loom-error);
+  stroke-width: 1;
+}
+
+.graph-node[data-status="error"] .graph-node-dot {
+  fill: var(--loom-error);
+}
+
+.graph-node[data-status="error"] .graph-gate-mark {
+  fill: var(--loom-error);
+  stroke: var(--loom-error);
+}
+
+.graph-node[data-status="error"] .graph-node-status {
+  fill: var(--loom-error);
+}
+
+.graph-node[data-status="skipped"] .graph-node-label,
+.graph-node[data-status="skipped"] .graph-node-status,
+.graph-node[data-status="skipped"] .graph-node-dot {
+  fill: var(--loom-label-3);
+}
+
+.graph-node[data-status="skipped"] .graph-gate-mark {
+  fill: none;
+  stroke: var(--loom-label-3);
+}
+
+/* ---- Nextflow subprocesses ------------------------------------------ */
+
+.graph-sub-bg {
+  fill: var(--loom-bg-l2);
+  stroke: var(--loom-border-2);
+  stroke-width: 0.5;
+}
+
+.graph-sub-label {
+  fill: var(--loom-label-1);
+  font-family: var(--loom-font-code);
+  font-size: 10.5px;
+}
+
+.graph-sub-status {
+  fill: var(--loom-label-caption);
+  font-family: var(--loom-font-ui);
+  font-size: 9.5px;
+}
+
+.graph-sub-detail {
+  fill: var(--loom-label-caption);
+  font-family: var(--loom-font-code);
+  font-size: 9px;
+}
+
+.graph-sub[data-status="running"] .graph-sub-bg {
+  stroke: var(--loom-accent);
+  stroke-width: 1;
+}
+
+.graph-sub[data-status="running"] .graph-sub-status {
+  fill: var(--loom-accent);
+}
+
+.graph-sub[data-status="done"] .graph-sub-status {
+  fill: var(--loom-success);
+}
+
+.graph-sub[data-status="error"] .graph-sub-bg {
+  stroke: var(--loom-error);
+  stroke-width: 1;
+}
+
+.graph-sub[data-status="error"] .graph-sub-status {
+  fill: var(--loom-error);
+}
+
+/* ---- legend --------------------------------------------------------- */
+
+.graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.graph-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.graph-legend-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--loom-label-caption);
+}
+
+.graph-legend-item[data-status="running"] .graph-legend-dot {
+  background: var(--loom-accent);
+}
+
+.graph-legend-item[data-status="done"] .graph-legend-dot {
+  background: var(--loom-success);
+}
+
+.graph-legend-item[data-status="waiting_hitl"] .graph-legend-dot {
+  background: var(--loom-warn);
+}
+
+.graph-legend-item[data-status="error"] .graph-legend-dot {
+  background: var(--loom-error);
+}
+
+.graph-legend-item[data-status="skipped"] .graph-legend-dot {
+  background: var(--loom-label-3);
+}
+
+.graph-caption {
+  max-width: 660px;
+  margin: 6px 0 0;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+}
+
+@media (max-width: 720px) {
+  .graph-canvas {
+    padding: 6px 2px;
+  }
+
+  .graph-head {
+    align-items: flex-start;
+    gap: 8px;
+  }
+}

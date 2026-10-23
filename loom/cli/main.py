@@ -624,6 +624,16 @@ def serve(
         worker_thread, stop_event = start_worker_thread(
             application.state.store, application.state.service, config
         )
+    # Tell the operator where the browser UI lives (and why it may be absent):
+    # a missing dist is a 503 on `/` only, never an API failure.
+    if (Path(config.webapp_dist) / "index.html").is_file():
+        typer.echo(f"Loom web UI: http://{host}:{port}/")
+    else:
+        typer.echo(
+            "web UI is not built — run `npm --prefix webapp ci && npm --prefix webapp run build`"
+            " (the JSON API below still works)",
+            err=True,
+        )
     try:
         uvicorn.run(application, host=host, port=port)
     finally:

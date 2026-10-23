@@ -1,0 +1,86 @@
+/* Artifacts aside — a compact list of downloadable session files. */
+
+.artifacts-panel {
+  min-width: 0;
+}
+
+.artifacts-head {
+  justify-content: space-between;
+}
+
+.artifacts-title {
+  margin: 0;
+  font: inherit;
+}
+
+.artifacts-count {
+  height: 18px;
+  padding: 0 6px;
+  color: var(--loom-label-3);
+}
+
+.artifact-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.artifact-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 12px;
+  align-items: center;
+  padding: 10px 14px;
+  border-top: var(--loom-hairline) solid var(--loom-border-1);
+}
+
+.artifact-item:first-child {
+  border-top: 0;
+}
+
+.artifact-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.artifact-label {
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.artifact-key {
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.artifact-side {
+  display: grid;
+  justify-items: end;
+  gap: 4px;
+}
+
+.artifact-size {
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+  font-variant-numeric: tabular-nums;
+}
+
+.artifact-missing {
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+  white-space: nowrap;
+}
+
+.artifacts-empty {
+  min-height: 160px;
+  padding: 28px 14px;
+  font-size: var(--loom-fs-caption);
+}

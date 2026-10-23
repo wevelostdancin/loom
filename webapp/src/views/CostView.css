@@ -1,0 +1,130 @@
+/* Cost view — KPI tiles over a per-provider token table. */
+
+.cost-view {
+  min-width: 0;
+}
+
+.cost-head {
+  margin-bottom: 14px;
+}
+
+.cost-title {
+  margin: 0;
+  font-size: 16px;
+  line-height: 24px;
+  letter-spacing: -0.01em;
+}
+
+.cost-meta {
+  margin: 2px 0 0;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.cost-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+  margin: 0;
+}
+
+.cost-kpi {
+  display: grid;
+  gap: 6px;
+  padding: 13px 14px;
+  border-radius: var(--loom-r-lg);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-panel);
+}
+
+.cost-kpi-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+}
+
+.cost-kpi-value {
+  margin: 0;
+  color: var(--loom-label-1);
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 30px;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+
+.cost-kpi-hint {
+  display: block;
+  margin-top: 2px;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  font-weight: 400;
+  line-height: var(--loom-lh-micro);
+  letter-spacing: 0;
+}
+
+.cost-table-wrap {
+  margin-top: 14px;
+  border-radius: var(--loom-r-lg);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-panel);
+  overflow-x: auto;
+}
+
+.cost-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.cost-table th,
+.cost-table td {
+  padding: 9px 14px;
+  text-align: left;
+  border-top: var(--loom-hairline) solid var(--loom-border-1);
+  white-space: nowrap;
+}
+
+.cost-table thead th {
+  border-top: 0;
+  background: var(--loom-bg-l2);
+  color: var(--loom-label-3);
+  font-weight: 500;
+}
+
+.cost-table tbody th {
+  color: var(--loom-label-1);
+  font-weight: 500;
+}
+
+.cost-table tfoot th,
+.cost-table tfoot td {
+  background: var(--loom-bg-l2);
+  color: var(--loom-label-1);
+  font-weight: 600;
+}
+
+.cost-provider {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cost-num {
+  text-align: right;
+  font-family: var(--loom-font-code);
+  font-variant-numeric: tabular-nums;
+}
+
+.cost-note {
+  max-width: 660px;
+  margin: 8px 2px 0;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+}

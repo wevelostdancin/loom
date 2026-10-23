@@ -1,4 +1,4 @@
-# Loom API + queue worker + Gradio UI (T15).
+# Loom API (with the browser SPA on :8000) + queue worker + legacy Gradio UI (T15).
 #
 # Build status: `docker compose build` succeeds against Docker Engine 29.8.0 and
 # every service was verified running its compose command standalone (api
@@ -25,6 +25,8 @@ services:
   api:
     build: .
     ports:
+      # Browser SPA + JSON API on the same origin. With LOOM_API_TOKEN set,
+      # open http://localhost:8000/#token=<token> once to get the session cookie.
       - "8000:8000"
     command: [ "loom", "serve", "--host", "0.0.0.0", "--port", "8000", "--no-worker" ]
     env_file: .env

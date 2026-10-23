@@ -104,6 +104,11 @@ class LoomConfig:
     # Durable session store (sqlite, tech-spec §11)
     db_path: str = "./loom.db"
 
+    #: Built SPA directory served by ``loom serve`` at ``/`` (WP11). When the
+    #: directory is absent, ``/`` answers 503 with the build command instead of
+    #: pretending the UI exists; the JSON API is unaffected either way.
+    webapp_dist: str = "./webapp/dist"
+
     # Artifact storage root (WP5 LocalStore; MinIO — v1.0, §16)
     artifact_root: str = "./runs"
 
@@ -179,6 +184,9 @@ class LoomConfig:
         env_artifact_root = os.getenv("LOOM_ARTIFACT_ROOT")
         if env_artifact_root:
             self.artifact_root = env_artifact_root
+        env_webapp_dist = os.getenv("LOOM_WEBAPP_DIST")
+        if env_webapp_dist:
+            self.webapp_dist = env_webapp_dist
         env_api_token = os.getenv("LOOM_API_TOKEN")
         if env_api_token:
             self.api_token = env_api_token

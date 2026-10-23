@@ -1,0 +1,274 @@
+/* History view: a dense, keyboard-accessible session table. */
+
+.hv {
+  display: grid;
+  gap: 14px;
+  align-content: start;
+}
+
+.hv-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.hv-title {
+  margin: 0;
+  font-size: 20px;
+  line-height: 28px;
+  letter-spacing: -0.01em;
+}
+
+.hv-sub {
+  margin: 2px 0 0;
+  max-width: 720px;
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-ui);
+  line-height: var(--loom-lh-ui);
+}
+
+.hv-total {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: baseline;
+  gap: 6px;
+  padding-bottom: 2px;
+}
+
+.hv-total-value {
+  color: var(--loom-label-1);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 24px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hv-total-label {
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+}
+
+.hv-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.hv-search {
+  flex: 0 1 320px;
+  min-width: 200px;
+}
+
+.hv-search input::-webkit-search-cancel-button {
+  cursor: pointer;
+}
+
+.hv-filters {
+  flex: 0 0 auto;
+  padding: 0;
+  overflow: visible;
+}
+
+.hv-spacer {
+  flex: 1 1 auto;
+}
+
+.hv-panel {
+  min-width: 0;
+}
+
+.hv-scroll {
+  max-height: min(66vh, 780px);
+  overflow: auto;
+}
+
+.hv-table {
+  width: 100%;
+  min-width: 900px;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--loom-fs-ui);
+  line-height: var(--loom-lh-ui);
+}
+
+.hv-table th:nth-child(2) {
+  width: 140px;
+}
+
+.hv-table th:nth-child(3) {
+  width: 110px;
+}
+
+.hv-table th:nth-child(4) {
+  width: 132px;
+}
+
+.hv-table th:nth-child(5),
+.hv-table th:nth-child(6) {
+  width: 100px;
+}
+
+.hv-table th:nth-child(7) {
+  width: 64px;
+}
+
+.hv-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 8px 12px;
+  background: var(--loom-bg-l1);
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-align: left;
+  text-transform: uppercase;
+  white-space: nowrap;
+  box-shadow: inset 0 -0.5px 0 var(--loom-border-2);
+}
+
+.hv-table td {
+  padding: 9px 12px;
+  border-bottom: var(--loom-hairline) solid var(--loom-border-1);
+  vertical-align: middle;
+}
+
+.hv-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.hv-col-task {
+  width: auto;
+}
+
+.hv-col-report {
+  width: 64px;
+  text-align: center;
+}
+
+.hv-row {
+  cursor: pointer;
+}
+
+.hv-row:hover td {
+  background: var(--loom-hover);
+}
+
+.hv-row[data-current="true"] td {
+  background: var(--loom-tag-bg);
+}
+
+.hv-row[data-current="true"] td:first-child {
+  box-shadow: inset 2px 0 0 var(--loom-accent);
+}
+
+.hv-row:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: -2px;
+}
+
+.hv-task {
+  overflow: hidden;
+  color: var(--loom-label-1);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hv-nowrap {
+  white-space: nowrap;
+}
+
+.hv-batch {
+  color: var(--loom-label-2);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-code);
+}
+
+.hv-time {
+  color: var(--loom-label-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.hv-report-cell {
+  text-align: center;
+}
+
+.hv-report {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--loom-link);
+}
+
+.hv-dash {
+  color: var(--loom-label-dimmed);
+}
+
+.hv-table .hv-empty-cell {
+  padding: 0;
+}
+
+.hv-empty {
+  min-height: 240px;
+}
+
+.hv-empty-reset {
+  margin-top: 14px;
+}
+
+.hv-skeleton {
+  height: 18px;
+  opacity: 0.6;
+}
+
+.hv-skeleton-row td {
+  padding: 9px 12px;
+}
+
+.hv-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.hv-spin {
+  animation: hv-spin 0.9s linear infinite;
+}
+
+@keyframes hv-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 720px) {
+  .hv-head {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .hv-search {
+    flex-basis: 100%;
+  }
+
+  .hv-filters {
+    order: 3;
+    width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .hv-filters::-webkit-scrollbar {
+    display: none;
+  }
+}

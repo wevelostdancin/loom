@@ -9,6 +9,20 @@
 # Runtime dependencies: a headless JVM + Nextflow 24.10.0 are installed below
 # (Nextflow is required by /ready and by real pipeline runs); the release is
 # pinned by version + sha256 (see the NXF_VER note).
+#
+# The browser SPA (`webapp/`) is built in a throwaway Node stage and copied in
+# as static files: the runtime image stays Python-only (no Node, no dev server),
+# and FastAPI serves the shell + hashed assets from `/app/webapp/dist`.
+FROM node:22-slim AS webapp
+
+WORKDIR /webapp
+# Dependencies first (cached): `npm ci` reads the committed lock verbatim.
+COPY webapp/package.json webapp/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY webapp/ ./
+# `npm run build` = tsc --noEmit + vite build; a type error fails the image.
+RUN npm run build
+
 FROM python:3.12-slim
 
 # Pinned uv (the resolver/installer used below); same minor version as the local
@@ -84,6 +98,8 @@ COPY references ./references
 COPY tests ./tests
 COPY benchmarks ./benchmarks
 COPY ci ./ci
+# Built SPA (static files only; the SPA talks to this same origin, no CORS).
+COPY --from=webapp /webapp/dist ./webapp/dist
 
 # Second sync installs the project itself (editable-free) into /app/.venv.
 # Extras: web (gradio UI, `loom ui`), dev (pytest/ruff/mypy — the suite is meant

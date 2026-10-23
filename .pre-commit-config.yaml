@@ -10,6 +10,9 @@ repos:
       rev: v2.3.10
       hooks:
           - id: biome-format
+            # Design tokens are copied verbatim into the SPA by sync-tokens.mjs;
+            # letting the formatter rewrite them breaks that byte-for-byte check.
+            exclude: ^(webapp/src/styles/tokens\.css|web/design/)
     - repo: https://github.com/astral-sh/ruff-pre-commit
       rev: v0.14.11
       hooks:

@@ -278,6 +278,99 @@ class SessionStore:
             rows = self._conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
+    def list_sessions_page(
+        self,
+        *,
+        status: str | None = None,
+        query: str | None = None,
+        limit: int = 30,
+        offset: int = 0,
+    ) -> tuple[list[dict], int]:
+        """Paginated session list for the web UI (newest first).
+
+        Unlike :meth:`list_sessions`, this does the filtering, the page slice
+        and the total count in one place, and decorates every row with the
+        fields a session browser needs: the pending HITL ``type`` (or ``NULL``)
+        and whether a report artifact exists.
+
+        Args:
+            status: Optional lifecycle status filter (validated by the caller).
+            query: Optional substring over ``task_text`` and (ASCII-only
+                case-insensitive, SQLite ``LIKE`` semantics)
+                ``session_id``; ``%``/``_`` are escaped, so user input is never
+                treated as a LIKE pattern.
+            limit: Page size (1..100 — validated by the caller).
+            offset: Rows to skip.
+
+        Returns:
+            ``(rows, total)`` where ``total`` is the count before paging.
+
+        """
+        clauses: list[str] = []
+        params: list[object] = []
+        if status is not None:
+            clauses.append("s.status = ?")
+            params.append(status)
+        if query:
+            escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like = f"%{escaped}%"
+            clauses.append("(s.task_text LIKE ? ESCAPE '\\' OR s.session_id LIKE ? ESCAPE '\\')")
+            params.extend((like, like))
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        # The sub-selects keep the list a single query: the UI needs the gate
+        # type and the report flag for every row, and per-row round trips would
+        # scale with the page size.
+        select = (
+            "SELECT s.*,"
+            " (SELECT p.type FROM hitl_pending p WHERE p.session_id = s.session_id)"
+            "   AS pending_type,"
+            " EXISTS(SELECT 1 FROM artifacts a WHERE a.session_id = s.session_id"
+            "   AND a.kind = 'report') AS has_report"
+            f" FROM sessions s{where}"
+            " ORDER BY s.created_at DESC, s.session_id DESC LIMIT ? OFFSET ?"
+        )
+        with self._lock:
+            rows = self._conn.execute(select, (*params, limit, offset)).fetchall()
+            total = self._conn.execute(
+                f"SELECT COUNT(*) AS n FROM sessions s{where}", tuple(params)
+            ).fetchone()["n"]
+        return [dict(row) for row in rows], int(total)
+
+    def list_batches(self, *, limit: int = 20) -> list[dict]:
+        """Recent batches with per-status counts (web UI «Батч» view).
+
+        Args:
+            limit: Maximum number of batches, newest first.
+
+        Returns:
+            Rows ``batch_id, total, created_at, counts`` where ``counts`` maps
+            lifecycle status to the number of sessions in it.
+
+        """
+        with self._lock:
+            batches = self._conn.execute(
+                "SELECT batch_id, COUNT(*) AS total, MIN(created_at) AS created_at"
+                " FROM sessions WHERE batch_id IS NOT NULL"
+                " GROUP BY batch_id ORDER BY created_at DESC, batch_id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            counts = self._conn.execute(
+                "SELECT batch_id, status, COUNT(*) AS n FROM sessions"
+                " WHERE batch_id IS NOT NULL GROUP BY batch_id, status"
+            ).fetchall()
+        by_batch: dict[str, dict[str, int]] = {}
+        for row in counts:
+            by_batch.setdefault(row["batch_id"], {})[row["status"]] = row["n"]
+        return [
+            {
+                "batch_id": row["batch_id"],
+                "total": row["total"],
+                "created_at": row["created_at"],
+                "counts": by_batch.get(row["batch_id"], {}),
+            }
+            for row in batches
+        ]
+
     def get_sessions_by_batch(self, batch_id: str) -> list[dict]:
         """All sessions of a batch, oldest first (indexed on ``batch_id``)."""
         with self._lock:
@@ -571,6 +664,43 @@ class SessionStore:
                 (session_id, after_seq),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def get_events_page(
+        self, session_id: str, *, after_seq: int = 0, limit: int = 500
+    ) -> tuple[list[dict], bool]:
+        """One bounded page of session events, oldest first.
+
+        The web client replays the journal through this instead of the SSE
+        stream (which is live-only after replay), so the page must stay bounded
+        even for long runs.
+
+        Args:
+            session_id: Session identifier.
+            after_seq: Return events with ``seq > after_seq``.
+            limit: Maximum number of rows.
+
+        Returns:
+            ``(rows, has_more)`` — ``has_more`` is true when at least one more
+            event exists after the page.
+
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                (session_id, after_seq, limit + 1),
+            ).fetchall()
+        has_more = len(rows) > limit
+        return [dict(row) for row in rows[:limit]], has_more
+
+    def get_event_stats(self, session_id: str) -> dict:
+        """Event count and last ``seq`` for a session (cheap poll endpoint)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n, COALESCE(MAX(seq), 0) AS last_seq"
+                " FROM events WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return {"event_count": int(row["n"]), "last_seq": int(row["last_seq"])}
 
     # -- lifecycle -------------------------------------------------------------------
 

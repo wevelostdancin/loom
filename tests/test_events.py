@@ -335,12 +335,20 @@ def _dispatch(client: TestClient) -> None:
 
 
 def _parse_sse(text: str) -> list[dict]:
-    """Parse an SSE body into {id, event, data} chunks (§8 format)."""
+    """Parse an SSE body into {id, event, data} chunks (§8 format).
+
+    The stream opens with a `retry:` hint (browser reconnect interval) and may
+    carry `: keep-alive` comments; neither is an event, so both are skipped.
+    """
     chunks: list[dict] = []
     for block in text.split("\n\n"):
         if not block.strip() or block.startswith(":"):
             continue
-        fields = dict(line.split(": ", 1) for line in block.split("\n"))
+        fields = dict(
+            line.split(": ", 1) for line in block.split("\n") if not line.startswith("retry:")
+        )
+        if not {"id", "event", "data"} <= fields.keys():
+            continue
         chunks.append(
             {"id": int(fields["id"]), "event": fields["event"], "data": json.loads(fields["data"])}
         )
@@ -358,6 +366,8 @@ def test_sse_events_endpoint_full_run(client: TestClient) -> None:
     response = client.get(f"/sessions/{session_id}/events")
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["cache-control"] == "no-store"
+    assert response.text.startswith("retry: 3000\n\n")
     chunks = _parse_sse(response.text)
     kinds = [c["event"] for c in chunks]
     assert "stage" in kinds

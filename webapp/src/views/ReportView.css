@@ -1,0 +1,266 @@
+/* Report panel: a toolbar over Markdown rendered with GFM tables and code. */
+
+.report {
+  min-width: 0;
+}
+
+.report-head {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.report-title {
+  margin: 0;
+  font: inherit;
+}
+
+.report-meta {
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  font-weight: 400;
+  line-height: var(--loom-lh-micro);
+  white-space: nowrap;
+}
+
+.report-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.report-body {
+  min-width: 0;
+}
+
+.report-empty {
+  min-height: 280px;
+  padding: 32px 24px;
+}
+
+.report-skeleton {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+}
+
+.report-skeleton-caption {
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+}
+
+.report-skeleton .skeleton:nth-child(2) {
+  width: 44%;
+  height: 22px;
+}
+
+.report-skeleton .skeleton:nth-child(3) {
+  width: 92%;
+  height: 14px;
+}
+
+.report-skeleton .skeleton:nth-child(4) {
+  width: 88%;
+  height: 14px;
+}
+
+.report-skeleton .skeleton:nth-child(5) {
+  width: 76%;
+  height: 14px;
+}
+
+.report-skeleton .skeleton:nth-child(6) {
+  width: 100%;
+  height: 72px;
+  margin-top: 6px;
+}
+
+/* ---- markdown ------------------------------------------------------- */
+
+.md {
+  min-width: 0;
+  padding: 16px 18px 20px;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-body);
+  line-height: var(--loom-lh-body);
+  overflow-wrap: anywhere;
+}
+
+.md > :first-child {
+  margin-top: 0;
+}
+
+.md > :last-child {
+  margin-bottom: 0;
+}
+
+.md h1,
+.md h2,
+.md h3,
+.md h4,
+.md h5,
+.md h6 {
+  margin: 22px 0 8px;
+  color: var(--loom-label-1);
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.md h1 {
+  font-size: 20px;
+}
+
+.md h2 {
+  padding-bottom: 5px;
+  border-bottom: var(--loom-hairline) solid var(--loom-border-1);
+  font-size: 17px;
+}
+
+.md h3 {
+  font-size: 15px;
+}
+
+.md h4,
+.md h5,
+.md h6 {
+  font-size: var(--loom-fs-body);
+}
+
+.md p {
+  margin: 0 0 12px;
+}
+
+.md ul,
+.md ol {
+  margin: 0 0 12px;
+  padding-left: 22px;
+}
+
+.md li {
+  margin: 3px 0;
+}
+
+.md li > p {
+  margin-bottom: 6px;
+}
+
+.md a {
+  color: var(--loom-link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.md a:hover {
+  color: var(--loom-label-1);
+}
+
+.md strong {
+  color: var(--loom-label-1);
+  font-weight: 600;
+}
+
+.md del {
+  color: var(--loom-label-caption);
+}
+
+.md hr {
+  margin: 18px 0;
+  border: 0;
+  border-top: var(--loom-hairline) solid var(--loom-border-2);
+}
+
+.md blockquote {
+  margin: 0 0 12px;
+  padding: 2px 0 2px 12px;
+  border-left: 2px solid var(--loom-border-4);
+  color: var(--loom-label-3);
+}
+
+.md blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+.md code {
+  padding: 1px 4px;
+  border-radius: var(--loom-r-xs);
+  background: var(--loom-code-inline);
+  font-family: var(--loom-font-code);
+  font-size: 0.92em;
+}
+
+.md pre {
+  max-width: 100%;
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-code-bg);
+  box-shadow: var(--loom-elev-stroke);
+  overflow-x: auto;
+}
+
+.md pre code {
+  padding: 0;
+  background: none;
+  font-size: var(--loom-fs-code);
+  line-height: var(--loom-lh-code);
+  white-space: pre;
+}
+
+.md table {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  margin: 0 0 14px;
+  border-collapse: collapse;
+  overflow-x: auto;
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.md th,
+.md td {
+  padding: 6px 10px;
+  border-bottom: var(--loom-hairline) solid var(--loom-border-1);
+  text-align: left;
+  vertical-align: top;
+}
+
+.md th {
+  background: var(--loom-bg-l2);
+  color: var(--loom-label-3);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.md tr:last-child td {
+  border-bottom: 0;
+}
+
+.md img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--loom-r-sm);
+}
+
+.md input[type="checkbox"] {
+  margin: 0 6px 0 0;
+  accent-color: var(--loom-accent);
+}
+
+@media (max-width: 720px) {
+  .md {
+    padding: 12px 14px 16px;
+  }
+
+  .report-head {
+    align-items: flex-start;
+  }
+
+  .report-actions {
+    width: 100%;
+    margin-left: 0;
+  }
+}

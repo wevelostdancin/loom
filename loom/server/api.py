@@ -22,7 +22,6 @@ Error policy: unknown session/batch → 404; invalid request body → 422
 from __future__ import annotations
 
 import contextlib
-import hmac
 import ipaddress
 import json
 import logging
@@ -34,9 +33,10 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -59,6 +59,15 @@ from loom.server.events import format_sse
 from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
+from loom.server.web_ui import (
+    MAX_SEQ,
+    SESSION_COOKIE,
+    build_private_router,
+    build_public_router,
+    install_spa,
+    tokens_equal,
+    verify_cookie,
+)
 
 __all__ = ["create_app", "is_loopback_host", "require_secure_bind"]
 
@@ -450,13 +459,44 @@ def create_app(
     # ``Authorization: Bearer <token>``; when unset → open local dev mode.
     api_token = app.state.config.api_token
 
-    def verify_token(authorization: str | None = Header(default=None)) -> None:
+    def verify_token(request: Request, authorization: str | None = Header(default=None)) -> None:
+        """Authenticate by bearer header (CLI/API) or by browser cookie (SPA).
+
+        The cookie path exists because ``EventSource`` cannot send an
+        ``Authorization`` header; ``POST /auth/session`` exchanges the launch
+        token for it. Unsafe methods authenticated by cookie additionally
+        require a same-origin fetch context (``SameSite=Strict`` is the first
+        line of defence, this is the second).
+        """
         if not api_token:
             return
-        if not hmac.compare_digest(authorization or "", f"Bearer {api_token}"):
-            raise HTTPException(status_code=401, detail="Unauthorized")
+        if authorization and tokens_equal(authorization, f"Bearer {api_token}"):
+            return
+        cookie = request.cookies.get(SESSION_COOKIE)
+        if cookie and verify_cookie(api_token, cookie):
+            if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                site = request.headers.get("sec-fetch-site")
+                if site is not None:
+                    if site not in {"same-origin", "none"}:
+                        raise HTTPException(status_code=403, detail="cross-site request rejected")
+                else:
+                    # Older browsers do not send Sec-Fetch-Site; fall back to
+                    # Origin. A missing Origin stays allowed (same-origin
+                    # navigations, curl) — SameSite=Strict still gates browsers.
+                    origin = request.headers.get("origin")
+                    if origin and urlsplit(origin).netloc != request.headers.get("host", ""):
+                        raise HTTPException(status_code=403, detail="cross-site request rejected")
+            return
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
     secure = [Depends(verify_token)]
+
+    # Browser surface (WP11): login/logout, the session browser the SPA reads,
+    # and the SPA itself. All additive — the bearer API above is unchanged.
+    app.include_router(build_public_router(app.state.config))
+    app.include_router(
+        build_private_router(app.state.config, app.state.store, app.state.artifacts, verify_token)
+    )
 
     # -- request-id middleware (T15) ------------------------------------------
     # Every request gets an id (incoming ``X-Request-ID`` or a fresh uuid4
@@ -473,6 +513,7 @@ def create_app(
         finally:
             request_id_var.reset(token)
         response.headers["X-Request-ID"] = request_id
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
         logger.info(
             "http_request method=%s path=%s status=%s duration_ms=%.1f",
             request.method,
@@ -612,6 +653,8 @@ def create_app(
     async def session_events(
         session_id: str,
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+        # SQLite binds 64-bit integers; anything larger is a 500, not a 422.
+        after: int | None = Query(default=None, ge=0, le=MAX_SEQ),
     ) -> StreamingResponse:
         """SSE stream of session events (WP3, §8).
 
@@ -624,12 +667,19 @@ def create_app(
         events are delivered.
         """
         _get_session(app, session_id)  # 404 for unknown sessions
-        try:
-            after_seq = int(last_event_id) if last_event_id else 0
-        except ValueError:
-            after_seq = 0
+        # ``?after=`` is the explicit cursor (the SPA reconnects by seq);
+        # ``Last-Event-ID`` is what a native EventSource replays. Explicit wins.
+        if after is not None:
+            after_seq = after
+        else:
+            try:
+                after_seq = int(last_event_id) if last_event_id else 0
+            except ValueError:
+                after_seq = 0
 
         def sse() -> Iterator[str]:
+            yield "retry: 3000\n\n"
+
             def is_terminal() -> bool:
                 session = app.state.store.get_session(session_id)
                 return (session or {}).get("status") in {"done", "failed", "cancelled"}
@@ -642,7 +692,14 @@ def create_app(
                 else:
                     yield format_sse(event)
 
-        return StreamingResponse(sse(), media_type="text/event-stream")
+        return StreamingResponse(
+            sse(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     # -- HITL (Этап 1) ---------------------------------------------------------
 
@@ -768,5 +825,9 @@ def create_app(
         if result is None:
             raise HTTPException(status_code=404, detail=f"unknown batch: {batch_id}")
         return BatchCancelResponse(**result)
+
+    # Registered last: the SPA fallback must only see paths the API did not
+    # claim, otherwise an unknown /sessions/... would answer HTML.
+    install_spa(app, Path(app.state.config.webapp_dist))
 
     return app
