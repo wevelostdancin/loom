@@ -1,0 +1,113 @@
+import { describe, expect, it } from "vitest";
+
+import type { SessionEvent } from "../api/types";
+import { appendEvents, foldEvents, GATE_NODES } from "./events";
+
+function event(seq: number, kind: string, payload: Record<string, unknown> = {}): SessionEvent {
+  return { seq, kind, payload, created_at: null };
+}
+
+describe("foldEvents", () => {
+  it("starts with the full static topology and every node idle", () => {
+    const fold = foldEvents([]);
+    expect(fold.graph.nodes).toHaveLength(12);
+    expect(fold.graph.nodes.every((node) => node.status === "idle")).toBe(true);
+    expect(fold.graph.edges).toHaveLength(17);
+    expect(fold.pending).toBeNull();
+    expect(fold.finished).toBe(false);
+  });
+
+  it("marks the previous stage done when the next stage starts", () => {
+    const fold = foldEvents([
+      event(1, "stage", { node: "select_pipeline" }),
+      event(2, "agent_step", { node: "plan", mode: "plan" }),
+    ]);
+    const byId = new Map(fold.graph.nodes.map((node) => [node.id, node.status]));
+    expect(byId.get("select_pipeline")).toBe("done");
+    expect(byId.get("plan")).toBe("running");
+  });
+
+  it("maps a HITL type to its gate node and keeps the content", () => {
+    const content = { candidates: ["rnaseq-de-rice", "ampliseq-16s-soil"] };
+    const fold = foldEvents([event(3, "hitl_pending", { type: "pipeline_choice", content })]);
+    const gate = fold.graph.nodes.find((node) => node.id === GATE_NODES.pipeline_choice);
+    expect(gate?.status).toBe("waiting_hitl");
+    expect(fold.pending?.type).toBe("pipeline_choice");
+    expect(fold.pending?.content).toEqual(content);
+  });
+
+  it("prefers the authoritative pending gate over a stale event", () => {
+    const fold = foldEvents([event(3, "hitl_pending", { type: "plan" })], {
+      type: "params",
+      content: null,
+    });
+    expect(fold.pending?.type).toBe("params");
+  });
+
+  it("adds Nextflow processes as subprocess nodes and deduplicates them", () => {
+    const fold = foldEvents([
+      event(1, "pipeline_progress", { process: "FASTQC", status: "running", tag: "S1" }),
+      event(2, "pipeline_progress", { process: "FASTQC", status: "completed", tag: "S1" }),
+    ]);
+    const subprocesses = fold.graph.nodes.filter((node) => node.kind === "subprocess");
+    expect(subprocesses).toHaveLength(1);
+    expect(subprocesses[0]?.status).toBe("done");
+    expect(subprocesses[0]?.detail).toBe("S1");
+    expect(fold.processes[0]).toMatchObject({ process: "FASTQC", status: "completed" });
+  });
+
+  it("marks the current node on error and records the message", () => {
+    const fold = foldEvents([
+      event(1, "stage", { node: "run_pipeline" }),
+      event(2, "error", { error: "trace not found" }),
+    ]);
+    const node = fold.graph.nodes.find((item) => item.id === "run_pipeline");
+    expect(node?.status).toBe("error");
+    expect(fold.error).toBe("trace not found");
+  });
+
+  it("closes reached nodes on verdict and everything on done", () => {
+    const verdict = foldEvents([
+      event(1, "stage", { node: "interpret" }),
+      event(2, "verdict", { verdict: "pass" }),
+    ]);
+    expect(verdict.verdict?.verdict).toBe("pass");
+    expect(verdict.graph.nodes.find((node) => node.id === "interpret")?.status).toBe("done");
+    expect(verdict.graph.nodes.find((node) => node.id === "select_pipeline")?.status).toBe("idle");
+
+    const done = foldEvents([
+      event(1, "stage", { node: "interpret" }),
+      event(2, "done", { status: "done" }),
+    ]);
+    expect(done.finished).toBe(true);
+    expect(done.graph.nodes.find((node) => node.id === "interpret")?.status).toBe("done");
+  });
+
+  it("builds a transcript log but keeps pipeline progress out of it (noise)", () => {
+    const fold = foldEvents([
+      event(1, "stage", { node: "plan" }),
+      event(2, "pipeline_progress", { process: "STAR", status: "completed" }),
+      event(3, "intervention", { strategy: "retry_lower_memory" }),
+    ]);
+    expect(fold.log.map((entry) => entry.kind)).toContain("pipeline_progress");
+    const tones = fold.log.map((entry) => entry.tone);
+    expect(tones).toContain("warn");
+    expect(fold.log.at(-1)?.text).toContain("retry_lower_memory");
+  });
+
+  it("caps the log at 500 entries", () => {
+    const events = Array.from({ length: 620 }, (_, index) =>
+      event(index + 1, "stage", { node: "plan" }),
+    );
+    expect(foldEvents(events).log).toHaveLength(500);
+  });
+});
+
+describe("appendEvents", () => {
+  it("is equivalent to folding the concatenation", () => {
+    const first = [event(1, "stage", { node: "select_pipeline" })];
+    const second = [event(2, "hitl_pending", { type: "pipeline_choice" })];
+    const appended = appendEvents(first, second);
+    expect(appended).toEqual(foldEvents([...first, ...second]));
+  });
+});

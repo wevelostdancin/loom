@@ -1,0 +1,135 @@
+import { describe, expect, it, vi } from "vitest";
+
+import { flushSse, parseSse, streamSession, toSessionEvent } from "./sse";
+
+describe("parseSse", () => {
+  it("parses id/event/data frames and keeps the trailing partial frame", () => {
+    const parsed = parseSse('id: 4\nevent: stage\ndata: {"node":"plan"}\n\nid: 5\nevent: ver');
+    expect(parsed.frames).toEqual([{ id: "4", event: "stage", data: '{"node":"plan"}' }]);
+    expect(parsed.rest).toBe("id: 5\nevent: ver");
+  });
+
+  it("normalises CRLF and ignores comments and retry lines", () => {
+    const parsed = parseSse(
+      ": keep-alive\r\n\r\nretry: 3000\r\n\r\nid: 1\r\nevent: done\r\ndata: {}\r\n\r\n",
+    );
+    expect(parsed.frames).toEqual([{ id: "1", event: "done", data: "{}" }]);
+    expect(parsed.rest).toBe("");
+  });
+
+  it("joins multi-line data with a newline", () => {
+    const parsed = parseSse("event: x\ndata: a\ndata: b\n\n");
+    expect(parsed.frames[0]?.data).toBe("a\nb");
+  });
+
+  it("drops frames without data", () => {
+    expect(parseSse("event: ping\n\n").frames).toEqual([]);
+  });
+});
+
+describe("toSessionEvent", () => {
+  it("decodes an event frame", () => {
+    const parsed = parseSse('id: 7\nevent: hitl_pending\ndata: {"type":"plan"}\n\n');
+    const event = toSessionEvent(parsed.frames[0]!);
+    expect(event).toMatchObject({ seq: 7, kind: "hitl_pending", payload: { type: "plan" } });
+  });
+
+  it("returns null for unknown frames or invalid JSON", () => {
+    expect(toSessionEvent({ id: null, event: null, data: "{}" })).toBeNull();
+    expect(toSessionEvent({ id: "1", event: "stage", data: "not json" })).toBeNull();
+  });
+});
+
+describe("flushSse", () => {
+  it("delivers a complete frame that lost its terminating blank line", () => {
+    const frames = flushSse('id: 9\nevent: done\ndata: {"status":"done"}');
+    expect(frames).toEqual([{ id: "9", event: "done", data: '{"status":"done"}' }]);
+  });
+
+  it("ignores a truncated JSON payload and an empty tail", () => {
+    expect(flushSse("")).toEqual([]);
+    expect(flushSse('id: 9\nevent: stage\ndata: {"node"')).toEqual([
+      { id: "9", event: "stage", data: '{"node"' },
+    ]);
+  });
+});
+
+function sseResponse(chunks: string[]): Response {
+  const encoder = new TextEncoder();
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+        controller.close();
+      },
+    }),
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+function stateResponse(status: string): Response {
+  return new Response(JSON.stringify({ status }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+describe("streamSession", () => {
+  it("delivers a last frame written without its blank line before closing", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        calls.push(input);
+        if (input.includes("/state")) return stateResponse("done");
+        return sseResponse(['id: 2\nevent: verdict\ndata: {"verdict":"approved"}']);
+      }),
+    );
+    const seen: number[] = [];
+    let closed: string | null = null;
+    await new Promise<void>((resolve) => {
+      streamSession("s1", 1, {
+        onEvent: (event) => seen.push(event.seq),
+        onClose: (reason) => {
+          closed = reason;
+          resolve();
+        },
+      });
+    });
+    expect(seen).toEqual([2]);
+    expect(closed).toBe("terminal");
+    vi.unstubAllGlobals();
+  });
+
+  it("reconnects from the last applied seq after a dropped stream", async () => {
+    const eventsCalls: string[] = [];
+    let stream = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input.includes("/state")) return stateResponse("running");
+        eventsCalls.push(input);
+        stream += 1;
+        if (stream === 1) return sseResponse(["id: 1\nevent: stage\ndata: {}\n\n"]);
+        return sseResponse(['id: 2\nevent: done\ndata: {"status":"done"}\n\n']);
+      }),
+    );
+    const seen: number[] = [];
+    let reconnects = 0;
+    await new Promise<void>((resolve) => {
+      streamSession("s2", 0, {
+        onEvent: (event) => seen.push(event.seq),
+        onReconnect: () => {
+          reconnects += 1;
+        },
+        onClose: (reason) => {
+          if (reason === "terminal") resolve();
+        },
+      });
+    });
+    expect(seen).toEqual([1, 2]);
+    expect(reconnects).toBe(1);
+    expect(eventsCalls[1]).toContain("after=1");
+    vi.unstubAllGlobals();
+  });
+});

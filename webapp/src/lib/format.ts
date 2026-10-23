@@ -1,0 +1,96 @@
+/** Display formatting shared by the shell and the views. */
+
+import type { SessionStatus } from "../api/types";
+
+export const STATUS_LABEL: Record<SessionStatus, string> = {
+  pending: "в очереди",
+  running: "выполняется",
+  waiting_hitl: "ждёт подтверждения",
+  done: "готово",
+  failed: "ошибка",
+  cancelled: "отменено",
+};
+
+export const STATUS_TONE: Record<SessionStatus, string> = {
+  pending: "idle",
+  running: "run",
+  waiting_hitl: "wait",
+  done: "ok",
+  failed: "err",
+  cancelled: "idle",
+};
+
+export function formatRelative(iso: string | null | undefined, now = Date.now()): string {
+  if (!iso) return "";
+  const time = Date.parse(iso);
+  if (Number.isNaN(time)) return "";
+  const delta = Math.max(0, now - time) / 1000;
+  if (delta < 60) return "сейчас";
+  if (delta < 3600) return `${Math.floor(delta / 60)} мин`;
+  if (delta < 86400) {
+    const date = new Date(time);
+    return date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  }
+  if (delta < 7 * 86400) return `${Math.floor(delta / 86400)} дн`;
+  return new Date(time).toLocaleDateString("ru-RU", { day: "2-digit", month: "short" });
+}
+
+export function formatClock(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const time = Date.parse(iso);
+  if (Number.isNaN(time)) return "";
+  return new Date(time).toLocaleTimeString("ru-RU", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+export function formatDuration(seconds: number | null | undefined): string {
+  if (!seconds || seconds <= 0) return "—";
+  const total = Math.round(seconds);
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  if (minutes >= 60) return `${Math.floor(minutes / 60)} ч ${minutes % 60} мин`;
+  if (minutes > 0) return `${minutes}:${String(rest).padStart(2, "0")}`;
+  return `${rest} с`;
+}
+
+export function formatTokens(value: number | null | undefined): string {
+  if (!value) return "0";
+  if (value < 1000) return String(value);
+  if (value < 1_000_000) return `${(value / 1000).toFixed(value < 10_000 ? 1 : 0)}k`;
+  return `${(value / 1_000_000).toFixed(1)}M`;
+}
+
+export function formatBytes(value: number | null | undefined): string {
+  if (!value || value < 0) return "—";
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  return `${(value / 1024 / 1024).toFixed(1)} MB`;
+}
+
+export function truncate(text: string | null | undefined, max = 120): string {
+  if (!text) return "";
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+/** Task title: the first meaningful line of a task or analysis.yaml. */
+export function taskTitle(taskText: string | null | undefined, sessionId: string): string {
+  if (taskText && taskText.trim()) return truncate(taskText, 90);
+  return `Сессия ${sessionId.slice(0, 8)}`;
+}
+
+export function shortId(id: string): string {
+  return id.length > 12 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
+}
+
+/** Russian plural form for a counted noun (1 сессия / 2 сессии / 5 сессий). */
+export function plural(count: number, one: string, few: string, many: string): string {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return one;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
+  return many;
+}
