@@ -83,7 +83,8 @@
   border-radius: var(--loom-r-lg);
   background: var(--loom-bg-l1);
   box-shadow: var(--loom-elev-panel);
-  overflow: hidden;
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .graph-svg {
@@ -441,7 +442,8 @@
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  margin-top: 10px;
+  min-width: 0;
+  margin: 0 0 10px;
   padding: 8px 10px;
   border-radius: var(--loom-r-sm);
   background: var(--loom-bg-l1);
@@ -460,6 +462,7 @@
 .graph-detail-text strong {
   color: var(--loom-label-1);
   font-size: var(--loom-fs-caption);
+  overflow-wrap: anywhere;
 }
 
 .graph-detail-text span {
@@ -568,4 +571,23 @@
   .graph-sub[data-status="running"] .graph-sub-bg {
     animation: none;
   }
+}
+
+/* Actual bypass of declared stages (agent-only path): dotted, not dashed, so it
+   stays distinguishable from a return edge when "Возвраты" is on. */
+.graph-edge-shortcut {
+  stroke-dasharray: 1.5 2.5;
+  opacity: 0.75;
+}
+
+.graph-empty {
+  margin: 10px 0 0;
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+  color: var(--loom-label-caption);
+}
+
+.graph-view[data-compact="true"] .graph-empty {
+  margin-top: 8px;
+  font-size: 10px;
 }

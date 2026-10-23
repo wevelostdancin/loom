@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { SessionStatus } from "../api/types";
 import {
   NODE_STATUS_LABEL,
   nodeDetail,
+  shortcutEdges,
   type FoldResult,
   type GraphNode,
   type NodeStatus,
@@ -38,6 +39,13 @@ interface Box {
   index: number;
 }
 
+/** Clip a label to its box; the full text stays in the SVG title. */
+function clipLabel(text: string, boxW: number, textX: number, fontPx: number): string {
+  const budget = Math.max(4, Math.floor((boxW - textX - 4) / (fontPx * 0.56)));
+  if (text.length <= budget) return text;
+  return `${text.slice(0, Math.max(1, budget - 1))}…`;
+}
+
 /** Russian plural form for a count (process/processa/processov). */
 function plural(count: number, one: string, few: string, many: string): string {
   const mod10 = count % 10;
@@ -60,6 +68,10 @@ export function GraphView({
   const [showReturns, setShowReturns] = useState(false);
   const [zoomIndex, setZoomIndex] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
+  const detailRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (selected) detailRef.current?.scrollIntoView({ block: "nearest" });
+  }, [selected]);
   const nodes = fold?.graph.nodes ?? [];
   const mainNodes = nodes
     .filter((node) => node.kind !== "subprocess")
@@ -68,12 +80,15 @@ export function GraphView({
 
   if (!fold || nodes.every((node) => node.status === "idle")) {
     return (
-      <div className="empty">
-        <div>
-          <div className="empty-title">Граф выполнения</div>
-          Граф появится, когда сессия начнёт выполняться.
-        </div>
-      </div>
+      <section className="graph-view" data-compact={compact ? "true" : undefined}>
+        <header className="graph-head">
+          <div className="graph-heading">
+            <h2 className="graph-title">{compact ? "Ход выполнения" : "Граф выполнения"}</h2>
+            <p className="graph-meta">Граф появится, когда сессия начнёт выполняться</p>
+          </div>
+        </header>
+        <p className="graph-empty">Этапы появятся после первого события сессии.</p>
+      </section>
     );
   }
 
@@ -83,7 +98,7 @@ export function GraphView({
   const top = compact ? 8 : TOP;
   const subRow = compact ? 32 : SUB_ROW;
   const subH = compact ? 24 : SUB_H;
-  const mainX = hasSubprocess ? (compact ? 6 : 20) : compact ? 8 : 24;
+  const mainX = hasSubprocess ? (compact ? 14 : 20) : compact ? 12 : 24;
   const mainW = hasSubprocess ? (compact ? 176 : 226) : compact ? 292 : 300;
   const subX = mainX + mainW + (compact ? 8 : 30);
   const subW = compact ? 118 : 176;
@@ -111,6 +126,10 @@ export function GraphView({
   });
 
   const count = (wanted: NodeStatus) => mainNodes.filter((node) => node.status === wanted).length;
+  const labelOf = (id: string) =>
+    [...mainNodes, ...subprocesses].find((node) => node.id === id)?.label ?? id;
+  const shortcuts = shortcutEdges(fold.graph);
+  const allEdges = [...fold.graph.edges, ...shortcuts];
 
   // Skipped stages bypass in a left lane; the final segment is vertical, so the arrow points down.
   const edgePath = (source: Box, target: Box): string => {
@@ -119,25 +138,26 @@ export function GraphView({
     const x2 = target.x + target.w / 2;
     const y2 = target.y;
     if (target.index - source.index > 1) {
-      const lane = Math.max(2, mainX - (compact ? 3 : 10));
+      const lane = Math.max(2, mainX - (compact ? 4 : 8));
       const slack = compact ? 3 : 5;
       return `M ${x1} ${y1} L ${lane} ${y1 + slack} L ${lane} ${y2 - slack} L ${x2} ${y2 - slack} L ${x2} ${y2}`;
     }
     return `M ${x1} ${y1} L ${x2} ${y2}`;
   };
 
+  // A return enters the target from below and points up, matching the direction
+  // of execution (back to an earlier stage), not a forward arrow into its side.
   const rejectPath = (source: Box, target: Box): string => {
     const x1 = source.x;
     const y1 = source.y + source.h / 2;
     const x2 = target.x;
-    const y2 = target.y + target.h / 2;
-    const lane = Math.max(1, mainX - (compact ? 2 : 12));
-    return `M ${x1} ${y1} C ${lane} ${y1}, ${lane} ${y2}, ${x2} ${y2}`;
+    const y2 = target.y + target.h;
+    const lane = Math.max(1, mainX - (compact ? 9 : 14));
+    const below = y2 + 4;
+    return `M ${x1} ${y1} C ${lane} ${y1}, ${lane} ${below}, ${x2} ${below} L ${x2} ${y2}`;
   };
 
   const zoom = ZOOMS[zoomIndex] ?? 1;
-  const zoomedW = viewW / zoom;
-  const viewX = (viewW - zoomedW) / 2;
   const selectedNode = [...mainNodes, ...subprocesses].find((node) => node.id === selected) ?? null;
   const selectedDetail = selectedNode ? nodeDetail(selectedNode) : null;
 
@@ -213,10 +233,32 @@ export function GraphView({
         </div>
       </header>
 
+      {selectedNode ? (
+        <div className="graph-detail" role="status" ref={detailRef}>
+          <div className="graph-detail-text">
+            <strong>{selectedNode.label}</strong>
+            <span>{NODE_STATUS_LABEL[selectedNode.status]}</span>
+            {selectedDetail ? <code>тег {selectedDetail}</code> : null}
+            <small>
+              {selectedNode.kind === "gate" ? "точка утверждения" : "процесс пайплайна"}
+            </small>
+          </div>
+          <button
+            type="button"
+            className="graph-detail-close"
+            aria-label="Закрыть описание этапа"
+            onClick={() => setSelected(null)}
+          >
+            ×
+          </button>
+        </div>
+      ) : null}
+
       <div className="graph-canvas">
         <svg
           className="graph-svg"
-          viewBox={`${viewX} 0 ${zoomedW} ${viewH / zoom}`}
+          viewBox={`0 0 ${viewW} ${viewH}`}
+          style={{ width: `${zoom * 100}%` }}
           preserveAspectRatio="xMidYMin meet"
           role="img"
           aria-labelledby="graph-svg-title graph-svg-desc"
@@ -254,20 +296,33 @@ export function GraphView({
             </marker>
           </defs>
 
-          {fold.graph.edges.map((edge) => {
+          {allEdges.map((edge) => {
             const source = positions.get(edge.source);
             const target = positions.get(edge.target);
             if (source && target) {
               if (edge.kind === "reject" && !showReturns) return null;
               const isReject = edge.kind === "reject";
+              const isShortcut = shortcuts.includes(edge);
+              const from = labelOf(edge.source);
+              const to = labelOf(edge.target);
+              const hint = isReject
+                ? `возврат: ${from} → ${to}`
+                : isShortcut
+                  ? `фактический обход: ${from} → ${to}`
+                  : `${from} → ${to}`;
               return (
                 <path
                   key={`${edge.source}-${edge.target}-${edge.kind}`}
-                  className={`graph-edge${isReject ? " graph-edge-reject" : ""}`}
+                  className={`graph-edge${isReject ? " graph-edge-reject" : ""}${
+                    isShortcut ? " graph-edge-shortcut" : ""
+                  }`}
                   data-edge-kind={edge.kind}
+                  data-shortcut={isShortcut ? "true" : undefined}
                   d={isReject ? rejectPath(source, target) : edgePath(source, target)}
                   markerEnd={isReject ? "url(#graph-arrow-reject)" : "url(#graph-arrow)"}
-                />
+                >
+                  <title>{hint}</title>
+                </path>
               );
             }
 
@@ -332,28 +387,10 @@ export function GraphView({
           </li>
         ))}
       </ul>
-      {selectedNode ? (
-        <div className="graph-detail" role="status">
-          <div className="graph-detail-text">
-            <strong>{selectedNode.label}</strong>
-            <span>{NODE_STATUS_LABEL[selectedNode.status]}</span>
-            {selectedDetail ? <code>тег {selectedDetail}</code> : null}
-            <small>{selectedNode.kind === "gate" ? "точка утверждения" : "этап пайплайна"}</small>
-          </div>
-          <button
-            type="button"
-            className="graph-detail-close"
-            aria-label="Закрыть описание этапа"
-            onClick={() => setSelected(null)}
-          >
-            ×
-          </button>
-        </div>
-      ) : null}
       <p className="graph-caption">
         {compact
-          ? "Нажмите на этап, чтобы увидеть детали. Возвраты скрыты, пока не включены."
-          : "Ромб обозначает точку утверждения, пунктир — возврат на предыдущий этап. Нажмите на вершину, чтобы увидеть детали. Статус продублирован подписью, цвет не является единственным носителем информации."}
+          ? "Пунктир — фактический обход этапов; процессы ответвляются вправо. Нажмите на этап, чтобы увидеть детали."
+          : "Ромб обозначает точку утверждения. Пунктир — возврат на предыдущий этап, точечная линия — фактический обход объявленных этапов. Процессы Nextflow ответвляются вправо. Нажмите на вершину, чтобы увидеть детали; статус продублирован подписью."}
       </p>
     </section>
   );
@@ -377,6 +414,7 @@ function MainNode({
   const labelY = compact ? 13 : 15;
   const statusY = compact ? 20 : 28;
   const status = NODE_STATUS_LABEL[node.status];
+  const label = clipLabel(node.label, box.w, textX, compact ? 9 : 12);
   return (
     <g
       className="graph-node"
@@ -416,7 +454,7 @@ function MainNode({
         />
       )}
       <text className="graph-node-label" x={textX} y={labelY}>
-        {node.label}
+        {label}
       </text>
       <text className="graph-node-status" x={textX} y={statusY}>
         {status}
@@ -440,6 +478,8 @@ function SubprocessNode({
 }) {
   const detail = nodeDetail(node);
   const status = NODE_STATUS_LABEL[node.status];
+  const textX = compact ? 8 : 11;
+  const label = clipLabel(node.label, box.w, textX, compact ? 8.5 : 11);
   return (
     <g
       className="graph-sub"
@@ -459,14 +499,14 @@ function SubprocessNode({
     >
       <title>{`${node.label} — ${status}${detail ? `, тег ${detail}` : ""}`}</title>
       <rect className="graph-sub-bg" width={box.w} height={box.h} rx={6} />
-      <text className="graph-sub-label" x={compact ? 8 : 11} y={compact ? 11 : 14}>
-        {node.label}
+      <text className="graph-sub-label" x={textX} y={compact ? 11 : 14}>
+        {label}
       </text>
-      <text className="graph-sub-status" x={compact ? 8 : 11} y={compact ? 19 : 25}>
+      <text className="graph-sub-status" x={textX} y={compact ? 19 : 25}>
         {status}
       </text>
       {!compact && detail ? (
-        <text className="graph-sub-detail" x={11} y={35}>
+        <text className="graph-sub-detail" x={11} y={34}>
           {`тег ${detail}`}
         </text>
       ) : null}
