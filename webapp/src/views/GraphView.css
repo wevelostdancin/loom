@@ -344,3 +344,228 @@
     gap: 8px;
   }
 }
+
+/* ---- interaction: zoom, returns, node details ----------------------- */
+
+.graph-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.graph-action {
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--loom-border-2);
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l1);
+  color: var(--loom-label-3);
+  font-family: var(--loom-font-ui);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.graph-action:hover {
+  color: var(--loom-label-1);
+  border-color: var(--loom-border-3);
+}
+
+.graph-action[aria-pressed="true"] {
+  color: var(--loom-accent);
+  border-color: var(--loom-accent);
+  background: var(--loom-bg-l3);
+}
+
+.graph-zoom {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--loom-border-2);
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l1);
+  overflow: hidden;
+}
+
+.graph-zoom button {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 5px;
+  border: 0;
+  background: transparent;
+  color: var(--loom-label-2);
+  font-family: var(--loom-font-ui);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.graph-zoom button + button {
+  border-left: 1px solid var(--loom-border-1);
+}
+
+.graph-zoom button:hover:not(:disabled) {
+  color: var(--loom-label-1);
+  background: var(--loom-bg-l3);
+}
+
+.graph-zoom button:disabled {
+  color: var(--loom-label-caption);
+  opacity: 0.45;
+  cursor: default;
+}
+
+.graph-node,
+.graph-sub {
+  cursor: pointer;
+}
+
+.graph-node:focus-visible .graph-node-bg,
+.graph-sub:focus-visible .graph-sub-bg {
+  stroke: var(--loom-accent);
+  stroke-width: 1.6;
+}
+
+.graph-node[data-selected="true"] .graph-node-bg,
+.graph-sub[data-selected="true"] .graph-sub-bg {
+  stroke: var(--loom-accent);
+  stroke-width: 1.6;
+}
+
+.graph-view:not([data-compact="true"]) .graph-canvas {
+  max-width: 600px;
+  margin-inline: auto;
+}
+
+.graph-detail {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-stroke);
+}
+
+.graph-detail-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+}
+
+.graph-detail-text strong {
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-caption);
+}
+
+.graph-detail-text span {
+  color: var(--loom-label-3);
+}
+
+.graph-detail-text code {
+  color: var(--loom-label-3);
+  font-family: var(--loom-font-code);
+  font-size: 9.5px;
+  overflow-wrap: anywhere;
+}
+
+.graph-detail-text small {
+  color: var(--loom-label-caption);
+  font-size: 9px;
+}
+
+.graph-detail-close {
+  flex: none;
+  margin-left: auto;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--loom-r-xs);
+  background: transparent;
+  color: var(--loom-label-3);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.graph-detail-close:hover {
+  color: var(--loom-label-1);
+  background: var(--loom-bg-l3);
+}
+
+/* ---- compact live panel --------------------------------------------- */
+
+.graph-view[data-compact="true"] .graph-head {
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.graph-view[data-compact="true"] .graph-title {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.graph-view[data-compact="true"] .graph-meta {
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.graph-view[data-compact="true"] .graph-counts,
+.graph-view[data-compact="true"] .graph-caption {
+  display: none;
+}
+
+.graph-view[data-compact="true"] .graph-canvas {
+  margin-top: 8px;
+  padding: 4px;
+}
+
+.graph-view[data-compact="true"] .graph-node-label {
+  font-size: 9px;
+}
+
+.graph-view[data-compact="true"] .graph-node-status {
+  font-size: 8px;
+}
+
+.graph-view[data-compact="true"] .graph-sub-label {
+  font-size: 8.5px;
+}
+
+.graph-view[data-compact="true"] .graph-sub-status {
+  font-size: 8px;
+}
+
+.graph-view[data-compact="true"] .graph-legend {
+  gap: 4px 10px;
+  margin-top: 8px;
+  font-size: 9px;
+  line-height: 13px;
+}
+
+/* Live status must remain perceivable without relying on colour alone. */
+@keyframes graph-pulse {
+  0%,
+  100% {
+    stroke-opacity: 1;
+  }
+  50% {
+    stroke-opacity: 0.45;
+  }
+}
+
+.graph-node[data-status="running"] .graph-node-bg,
+.graph-sub[data-status="running"] .graph-sub-bg {
+  animation: graph-pulse 1.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .graph-node[data-status="running"] .graph-node-bg,
+  .graph-sub[data-status="running"] .graph-sub-bg {
+    animation: none;
+  }
+}

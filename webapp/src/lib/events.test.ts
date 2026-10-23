@@ -17,6 +17,26 @@ describe("foldEvents", () => {
     expect(fold.finished).toBe(false);
   });
 
+  it("links every edge to a known node and keeps forward edges top-down", () => {
+    const fold = foldEvents([]);
+    const byId = new Map(fold.graph.nodes.map((node) => [node.id, node]));
+    for (const edge of fold.graph.edges) {
+      expect(byId.has(edge.source), edge.source).toBe(true);
+      expect(byId.has(edge.target), edge.target).toBe(true);
+      const source = byId.get(edge.source);
+      const target = byId.get(edge.target);
+      if (edge.kind === "forward") {
+        expect(target?.layer, `${edge.source} -> ${edge.target}`).toBeGreaterThan(
+          source?.layer ?? Infinity,
+        );
+      } else {
+        expect(target?.layer, `${edge.source} -> ${edge.target}`).toBeLessThan(
+          source?.layer ?? -Infinity,
+        );
+      }
+    }
+  });
+
   it("marks the previous stage done when the next stage starts", () => {
     const fold = foldEvents([
       event(1, "stage", { node: "select_pipeline" }),
