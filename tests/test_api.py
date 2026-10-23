@@ -77,6 +77,7 @@ def test_health_returns_ok(client: TestClient) -> None:
     assert body["status"] == "ok"
     # The browser settings panel reads the build version from this payload.
     assert body["version"] == loom.__version__
+    assert client.app.version == loom.__version__
 
 
 def test_ready_ok_with_mocked_nextflow(client: TestClient) -> None:
