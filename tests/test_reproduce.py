@@ -529,3 +529,32 @@ def test_failed_run_keeps_the_previous_report(tmp_path, fake_nextflow, monkeypat
     assert second.exit_code == 1
     # The failed retry must not destroy the last successful evidence.
     assert (out / "report.md").read_text(encoding="utf-8") == report_before
+
+
+def test_placeholder_nextflow_pin_blocks_the_run(tmp_path, fake_nextflow):
+    paper, _ = make_workspace(tmp_path)
+    _write_manifest(
+        paper,
+        lambda data: data["analysis"].update({"pipeline": "scaffold-todo"}),
+    )
+    registry = tmp_path / "references" / "registry.yaml"
+    assert registry.exists()
+    (tmp_path / "pipelines" / "scaffold-todo").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "pipelines" / "scaffold-todo" / "pipeline.yaml").write_text(
+        yaml.safe_dump(
+            {
+                **PIPELINE,
+                "name": "scaffold-todo",
+                "nextflow": {"pipeline": "TODO/nf-core-pipeline", "revision": "TODO"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    lines: list[str] = []
+    result = reproduce(
+        paper, config=make_config(tmp_path, fake_nextflow), dry_run=True, echo=lines.append
+    )
+    assert result.exit_code == 2
+    text = "\n".join(lines)
+    assert "FAIL nextflow_pin" in text
+    assert "TODO" in text

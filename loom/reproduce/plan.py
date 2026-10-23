@@ -146,6 +146,20 @@ def _check_reference(
     )
 
 
+def _check_nextflow_pin(pipeline: PipelineSpec) -> Check:
+    """A scaffolded manifest carries TODO pins; they must not reach a launch."""
+    source = pipeline.nextflow.pipeline.strip()
+    revision = pipeline.nextflow.revision.strip()
+    todo = [value for value in (source, revision) if value.upper().startswith("TODO")]
+    if todo:
+        return Check(
+            "nextflow_pin",
+            False,
+            f"pipeline '{pipeline.name}' still has placeholder pin(s): {', '.join(todo)}",
+        )
+    return Check("nextflow_pin", True, f"{source} @ {revision}")
+
+
 def _check_expected_results(paper: PaperSpec, paper_dir: Path, pipeline: PipelineSpec) -> Check:
     spec = paper.analysis.expected_results
     if paper.smoke:
@@ -284,6 +298,7 @@ def build_plan(
         try:
             pipeline = registry.get(name)
             checks.append(Check("pipeline", True, f"'{name}' found in {registry.path}"))
+            checks.append(_check_nextflow_pin(pipeline))
         except KeyError as exc:
             checks.append(
                 Check(

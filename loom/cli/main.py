@@ -21,6 +21,8 @@ import yaml
 
 from loom import __version__
 from loom.core.config import LoomConfig
+from loom.doctor import as_dict, run_checks
+from loom.registry.enums import AnalysisType
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import (
     AnalysisSpec,
@@ -28,12 +30,20 @@ from loom.registry.loader import (
     load_pipeline,
     validate_analysis_against_pipeline,
 )
+from loom.registry.scaffold import scaffold_pipeline
 
 app = typer.Typer(
     name="loom",
     help="Reproducible agro/biotech analysis platform with audit.",
     no_args_is_help=True,
 )
+
+pipeline_app = typer.Typer(
+    name="pipeline",
+    help="Create and inspect pipeline manifests (pipelines/<slug>/pipeline.yaml).",
+    no_args_is_help=True,
+)
+app.add_typer(pipeline_app, name="pipeline")
 
 
 def _build_llm(config: LoomConfig) -> Any:
@@ -350,6 +360,55 @@ def pipelines() -> None:
         typer.echo(f"invalid pipeline skipped: {path}: {message}", err=True)
 
 
+@pipeline_app.command("new")
+def pipeline_new(
+    slug: str = typer.Argument(..., help="Pipeline name; also the directory under --dir."),
+    analysis_type: AnalysisType = typer.Option(
+        ...,
+        "--analysis-type",
+        "-t",
+        help="Analysis type that shapes the scaffold (its metrics and thresholds).",
+    ),
+    nextflow: str = typer.Option(
+        "", "--nextflow", help="nf-core pipeline (default: the pin of an existing one)."
+    ),
+    revision: str = typer.Option(
+        "", "--revision", help="Pinned revision (default: the pin of an existing one)."
+    ),
+    organism: list[str] = typer.Option(
+        [], "--organism", help="Organism scope; repeat the flag for several."
+    ),
+    description: str = typer.Option("", "--description", help="One-line description."),
+    dir_: Path = typer.Option(
+        Path("pipelines"), "--dir", help="Registry directory that receives <slug>/."
+    ),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing manifest."),
+) -> None:
+    """Create a valid pipeline manifest from a reviewed template.
+
+    The scaffold inherits the Nextflow pin, input types, thresholds and outputs
+    of an existing manifest with the same analysis type, so a new pipeline
+    starts green and only needs the paper-specific fields filled in.
+    """
+    try:
+        manifest = scaffold_pipeline(
+            slug,
+            analysis_type=analysis_type,
+            pipelines_dir=dir_,
+            nextflow=nextflow or None,
+            revision=revision or None,
+            organism_scope=organism,
+            description=description or None,
+            force=force,
+        )
+    except (FileExistsError, ValueError) as exc:
+        typer.echo(f"cannot scaffold pipeline: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(f"created {manifest}")
+    typer.echo(f"created {manifest.parent / 'README.md'}")
+    typer.echo(f"next: fill the TODO fields, then `loom validate {manifest}`")
+
+
 @app.command("references")
 def references(
     registry: Path | None = typer.Option(
@@ -492,6 +551,32 @@ def reproduce(
         echo=typer.echo,
     )
     raise typer.Exit(code=result.exit_code)
+
+
+@app.command()
+def doctor(
+    json_output: bool = typer.Option(False, "--json", help="Machine-readable report."),
+    papers: Path = typer.Option(Path("papers"), "--papers", help="Directory of paper manifests."),
+) -> None:
+    """Check that this machine can run a real paper test.
+
+    Probes the interpreter, Nextflow, Java, the Docker daemon (when the profile
+    needs it), the reference registry and cache, and counts paper manifests that
+    would pass the pre-flight right now. Exit code 1 means a hard blocker.
+    """
+    checks = run_checks(LoomConfig(), papers)
+    payload = as_dict(checks)
+    if json_output:
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        for check in checks:
+            typer.echo(f"{check.status.upper():<5} {check.name:<16} {check.detail}")
+            if check.hint and check.status != "ok":
+                typer.echo(f"      fix: {check.hint}")
+        failures = sum(check.status == "fail" for check in checks)
+        typer.echo(f"\n{'ready' if payload['ok'] else 'not ready'} ({failures} blocker(s))")
+    if not payload["ok"]:
+        raise typer.Exit(1)
 
 
 @app.command()

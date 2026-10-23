@@ -1,0 +1,232 @@
+"""Readiness report: can this machine run a real paper test?
+
+``loom reproduce --dry-run`` judges a *manifest*; it cannot know that the
+machine has no Nextflow, no Docker daemon, or a reference cache it may not
+write. ``loom doctor`` answers that separate question before a multi-hour run
+is attempted, and names the exact fix for each missing piece.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Literal
+
+from loom.core.config import LoomConfig
+from loom.registry.references import load_references, verify_registry
+from loom.reproduce.plan import build_plan
+
+#: ``ok`` — works, ``warn`` — the run may still work but something is missing,
+#: ``fail`` — a real run cannot succeed.
+Status = Literal["ok", "warn", "fail"]
+
+#: Minimum Python the project declares.
+MIN_PYTHON = (3, 11)
+
+#: Seconds a probe binary may take before it is treated as broken.
+PROBE_TIMEOUT_S = 15
+
+
+@dataclass(frozen=True)
+class Check:
+    """One readiness probe."""
+
+    name: str
+    status: Status
+    detail: str
+    hint: str = ""
+
+
+def _probe(argv: list[str]) -> tuple[bool, str]:
+    """Run a version probe; return (worked, first non-empty line of output)."""
+    try:
+        completed = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    output = (completed.stdout or completed.stderr).strip().splitlines()
+    return completed.returncode == 0, output[0] if output else ""
+
+
+def check_python() -> Check:
+    """The interpreter must satisfy ``requires-python``."""
+    version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    if tuple(sys.version_info[:2]) >= MIN_PYTHON:
+        return Check("python", "ok", version)
+    return Check(
+        "python",
+        "fail",
+        version,
+        f"Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+ is required",
+    )
+
+
+def check_nextflow(config: LoomConfig) -> Check:
+    """Nextflow must be installed and executable: nothing runs without it."""
+    binary = config.nextflow.nextflow_path or shutil.which("nextflow") or "nextflow"
+    if not Path(binary).exists() and shutil.which(binary) is None:
+        return Check(
+            "nextflow",
+            "fail",
+            f"not found: {binary}",
+            "install Nextflow (curl -s https://get.nextflow.io | bash) or set LOOM_NEXTFLOW_PATH",
+        )
+    worked, line = _probe([binary, "-version"])
+    if not worked:
+        return Check("nextflow", "fail", f"{binary}: {line}", "the launcher failed; check Java")
+    return Check("nextflow", "ok", line or binary)
+
+
+def check_java() -> Check:
+    """Nextflow is a Java launcher; a missing JVM is discovered too late."""
+    binary = shutil.which("java")
+    if binary is None:
+        return Check(
+            "java",
+            "warn",
+            "java not on PATH",
+            "Nextflow needs Java 17+; install a JRE or set NXF_JAVA_HOME",
+        )
+    worked, line = _probe([binary, "-version"])
+    return Check("java", "ok" if worked else "warn", line or binary)
+
+
+def check_docker(config: LoomConfig) -> Check:
+    """A ``docker`` profile needs a client *and* a running daemon."""
+    profile = config.nextflow.profile
+    if "docker" not in profile:
+        return Check("docker", "ok", f"not needed for profile '{profile}'")
+    binary = shutil.which("docker")
+    if binary is None:
+        return Check(
+            "docker",
+            "fail",
+            f"docker client not found (profile '{profile}')",
+            "install Docker, or run with --profile singularity/conda",
+        )
+    worked, line = _probe([binary, "info"])
+    if not worked:
+        return Check(
+            "docker",
+            "fail",
+            "docker daemon is not reachable",
+            "start Docker (Docker Desktop / `sudo systemctl start docker`)",
+        )
+    return Check("docker", "ok", line or binary)
+
+
+def check_registry(config: LoomConfig) -> Check:
+    """Every reference a paper needs must be pinned and located."""
+    # Same resolution as the pre-flight: a directory means <dir>/registry.yaml.
+    path = Path(config.references_path)
+    if path.is_dir():
+        path = path / "registry.yaml"
+    if not path.is_file():
+        return Check(
+            "references",
+            "warn",
+            f"no reference registry at {path}",
+            "copy references/registry.yaml and fill locator + sha256",
+        )
+    try:
+        entries = load_references(path)
+    except (OSError, ValueError) as exc:
+        return Check("references", "fail", f"{path}: {exc}")
+    if not entries:
+        return Check("references", "warn", f"{path} is empty", "add the genomes your papers use")
+    problems = verify_registry(entries)
+    if problems:
+        return Check(
+            "references",
+            "fail",
+            f"{len(problems)} problem(s): {problems[0]}",
+            f"run `loom references --verify --registry {path}` for the full list",
+        )
+    return Check("references", "ok", f"{len(entries)} reference(s) pinned and located")
+
+
+def check_reference_cache(config: LoomConfig) -> Check:
+    """The cache is written on first use; an unwritable path fails mid-run."""
+    cache = Path(config.reference_cache_dir)
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        probe = cache / ".doctor-probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as exc:
+        return Check("reference_cache", "fail", f"{cache}: {exc}", "set LOOM_REFERENCE_CACHE")
+    return Check("reference_cache", "ok", str(cache))
+
+
+def check_papers(config: LoomConfig, papers_dir: Path | None = None) -> Check:
+    """How many paper manifests would pass the pre-flight right now."""
+    root = papers_dir or Path("papers")
+    manifests = sorted(root.glob("*/paper.yaml"))
+    if not manifests:
+        return Check(
+            "papers",
+            "warn",
+            f"no manifests under {root}",
+            "start from papers/_template/ or `loom pipeline new`",
+        )
+    ready: list[str] = []
+    blocked: list[str] = []
+    for manifest in manifests:
+        try:
+            plan = build_plan(manifest, config=config)
+        except (OSError, ValueError) as exc:
+            blocked.append(f"{manifest.parent.name}: {exc}")
+            continue
+        (ready if plan.ready else blocked).append(manifest.parent.name)
+    if not ready:
+        return Check(
+            "papers",
+            "warn",
+            f"0/{len(manifests)} ready: {', '.join(blocked)}",
+            "run `loom reproduce <paper.yaml> --dry-run` to see the FAIL rows",
+        )
+    return Check("papers", "ok", f"{len(ready)}/{len(manifests)} ready: {', '.join(ready)}")
+
+
+def run_checks(config: LoomConfig, papers_dir: Path | None = None) -> list[Check]:
+    """Run every readiness probe in a deterministic order."""
+    return [
+        check_python(),
+        check_nextflow(config),
+        check_java(),
+        check_docker(config),
+        check_registry(config),
+        check_reference_cache(config),
+        check_papers(config, papers_dir),
+    ]
+
+
+def as_dict(checks: list[Check]) -> dict[str, object]:
+    """JSON-ready view: ``{"ok": bool, "checks": [...]}``."""
+    return {
+        "ok": all(check.status != "fail" for check in checks),
+        "checks": [asdict(check) for check in checks],
+    }
+
+
+__all__ = [
+    "Check",
+    "Status",
+    "as_dict",
+    "check_docker",
+    "check_java",
+    "check_nextflow",
+    "check_papers",
+    "check_python",
+    "check_reference_cache",
+    "check_registry",
+    "run_checks",
+]
