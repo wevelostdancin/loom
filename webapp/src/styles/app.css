@@ -1182,7 +1182,7 @@ pre,
 
 .graph-split {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 340px;
+  grid-template-columns: minmax(0, 1fr) clamp(280px, 26vw, 340px);
   height: 100%;
   min-height: 0;
 }
@@ -1192,6 +1192,7 @@ pre,
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  padding-inline: 20px;
   overflow: hidden;
 }
 
@@ -1213,23 +1214,11 @@ pre,
   background: var(--loom-bg-l1);
 }
 
-@media (max-width: 1180px) {
-  .main-body.with-graph {
-    overflow-y: auto;
-  }
-
+/* The aside needs room to stay readable; below this the Graph tab takes over.
+   The transcript column keeps its own scroll area so the composer stays pinned. */
+@media (max-width: 1099.98px) {
   .graph-split {
-    display: block;
-    height: auto;
-  }
-
-  .graph-split-main {
-    display: block;
-    overflow: visible;
-  }
-
-  .graph-split-scroll {
-    overflow: visible;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .live-graph {
