@@ -1,0 +1,28 @@
+# papers/nfcore-rnaseq-smoke/paper.yaml — дымовой прогон пути исполнения.
+#
+# Цель: доказать, что платформа доводит nf-core/rnaseq до конца на его
+# собственном tiny-датасете (`-profile test`), без реальных данных и без
+# запиненного референса (smoke: true → референс не требуется, вердикт не
+# ожидается). Это проверка инфраструктуры, а не воспроизводимость статьи.
+#
+# Требуется: nextflow + контейнерный движок (docker/singularity/conda).
+#   LOOM_NEXTFLOW_PROFILE=test,docker loom reproduce papers/nfcore-rnaseq-smoke/paper.yaml
+schema_version: 1
+
+smoke: true
+
+paper:
+  title: "nf-core/rnaseq — reference pipeline smoke test (3.14.0)"
+  doi: "10.5281/zenodo.1400710"
+  url: "https://nf-co.re/rnaseq/3.14.0"
+  authors: ["nf-core community"]
+  year: 2023
+
+analysis:
+  pipeline: rnaseq-de-rice
+  session: smoke-nfcore-rnaseq
+  inputs: {}
+  # `contrast` is the pipeline's only required parameter; its value is
+  # irrelevant for the test profile (the samplesheet comes from nf-core).
+  parameters:
+    contrast: smoke

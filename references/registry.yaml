@@ -3,8 +3,33 @@
 # Идентичность референса — 4 ключа: (organism, assembly, source, source_release).
 # analysis.yaml ссылается на референс ровно этими 4 ключами.
 #
-# sha256 — хэш файла референса в MinIO. Значение "PLACEHOLDER" — заглушка:
-# при загрузке реестра загрузчик выдаёт явный warning, пока хэш не заполнен.
+# Поля данных (data plane, см. loom/registry/references.py):
+#   locator — откуда брать данные: локальный путь (файл или каталог) либо
+#             http(s):// URL. Файл — это один архив .tar.gz / .tgz / .zip.
+#   params  — имя параметра Nextflow -> путь ОТНОСИТЕЛЬНО корня референса
+#             (например {fasta: genome.fa, gtf: annotation.gtf}). Пусто,
+#             если маппинг не нужен.
+#   sha256  — для архива: хэш самого файла архива; для каталога: hash_tree()
+#             от дерева (см. ниже). "PLACEHOLDER" — заглушка: загрузчик
+#             выдаёт warning, а resolve_reference отказывается её использовать.
+#
+# Пример заполненной записи (закомментирован):
+# - organism: Oryza_sativa
+#   assembly: IRGSP-1.0
+#   source: Ensembl Plants
+#   source_release: "release 59"
+#   source_date: "2024-03"
+#   locator: https://example.org/irgsp-1.0.tar.gz   # или /data/irgsp-1.0/
+#   sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+#   annotation_quality: high
+#   params:
+#     fasta: genome.fa
+#     gtf: annotation.gtf
+#
+# sha256 каталога доменный эксперт считает так:
+#   .venv/bin/python -c "from pathlib import Path; \
+#     from loom.registry.references import hash_tree; print(hash_tree(Path('/data/irgsp-1.0')))"
+#
 # TODO: fill by domain expert
 - organism: Oryza_sativa
   assembly: IRGSP-1.0
@@ -12,20 +37,26 @@
   source_release: "release 59"
   source_date: "2024-03" # опционально
   sha256: PLACEHOLDER
+  locator: null
   annotation_quality: high
+  params: {} # например {fasta: genome.fa, gtf: annotation.gtf}
 # TODO: fill by domain expert
 - organism: Solanum_lycopersicum
   assembly: SL4.0
   source: Ensembl Plants
   source_release: "release 59"
   sha256: PLACEHOLDER
+  locator: null
   annotation_quality: high
+  params: {}
 # 16S-референс для pipelines/ampliseq-16s-soil (таксономия DADA2).
 # Для 16S нет генома: в поле organism — имя БД, в assembly — подunit (SSU).
-# TODO: fill by domain expert (source_release, sha256, annotation_quality)
+# TODO: fill by domain expert (source_release, sha256, locator, annotation_quality)
 - organism: SILVA
   assembly: SSU
   source: SILVA
   source_release: "PLACEHOLDER"
   sha256: PLACEHOLDER
+  locator: null
   annotation_quality: high
+  params: {} # например {taxonomy: silva_taxonomy.tsv}

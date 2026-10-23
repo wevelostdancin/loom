@@ -70,6 +70,10 @@ class ParamSpec(BaseModel):
     required: bool = False
     range: tuple[float, float] | None = None
     description: str | None = None
+    #: Name the parameter takes in the Nextflow params file when it differs
+    #: from ``name`` (e.g. loom-side ``min_quality`` -> nf-core's
+    #: ``min_trimmed_reads``). ``None`` means "same name".
+    maps_to: str | None = None
 
     @model_validator(mode="after")
     def _default_within_range(self) -> ParamSpec:
@@ -125,6 +129,11 @@ class PipelineSpec(BaseModel):
     thresholds: dict[str, float]
     expected_outputs: list[ExpectedOutput]
     resources: ResourcesSpec | None = None
+    #: When true, ``analysis.parameters`` may carry keys not declared in
+    #: ``parameters`` and they are forwarded to Nextflow as-is. Needed to
+    #: reproduce a published pipeline whose full parameter surface is not
+    #: modelled here; declared parameters still get type/range validation.
+    passthrough_params: bool = False
 
     @field_validator("schema_version")
     @classmethod
@@ -161,6 +170,42 @@ class HitlSpec(BaseModel):
     approve_conclusion: bool = False
 
 
+class ExpectedResults(BaseModel):
+    """Machine-readable expected results for a reproducibility verdict (§12).
+
+    Unlike ``ground_truth`` (a flat ``label -> comma-separated string`` map),
+    these values point at files shipped with the paper: a DE gene list, a
+    log2FC table, a genus list. Paths are resolved relative to the
+    ``analysis.yaml`` (or paper manifest) that declares them.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    de_genes: str | None = None
+    log2fc: str | None = None
+    taxa_genus: str | None = None
+    #: Metric name -> threshold override, when the paper reports a bar that
+    #: differs from pipeline.yaml.thresholds.
+    metrics: dict[str, float] = Field(default_factory=dict)
+
+    @field_validator("metrics")
+    @classmethod
+    def _thresholds_are_meaningful(cls, value: dict[str, float]) -> dict[str, float]:
+        """Reject bars that cannot distinguish reproduced from not reproduced.
+
+        Every metric is an overlap fraction or a correlation in ``[-1, 1]``; a
+        threshold of ``0`` would pass on empty/vacuous overlap, so a manifest
+        could lower the bar it is judged against.
+        """
+        for name, threshold in value.items():
+            if not 0.0 < threshold <= 1.0:
+                raise ValueError(
+                    f"expected_results.metrics[{name!r}] = {threshold}: a reproduction "
+                    "threshold must be in (0, 1]"
+                )
+        return value
+
+
 class AnalysisSpec(BaseModel):
     """Validated analysis.yaml — a concrete run (§6.2)."""
 
@@ -173,6 +218,7 @@ class AnalysisSpec(BaseModel):
     reference: ReferenceKey | None = None
     parameters: dict[str, Any] = Field(default_factory=dict)
     ground_truth: dict[str, str] | None = None
+    expected_results: ExpectedResults | None = None
     hitl: HitlSpec = Field(default_factory=HitlSpec)
     follow_up: None = None  # pipeline chaining — v1.0 (§6.3)
 

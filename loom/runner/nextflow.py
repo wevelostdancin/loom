@@ -36,6 +36,7 @@ from loom.runner.params import (
     build_params_file,
     check_no_reference_mixing,
     check_reference,
+    validate_inputs,
     validate_params,
 )
 
@@ -123,7 +124,9 @@ def run_pipeline(
         assembled command (for audit).
 
     Raises:
-        ValueError: Parameter validation or reference policy failed.
+        ValueError: Parameter validation, reference policy, or input
+            validation failed (all problems are reported before Nextflow is
+            launched).
         RuntimeError: Nextflow binary not found (fail-fast, §2.5).
 
     """
@@ -139,6 +142,15 @@ def run_pipeline(
     if work_dir is None:
         work_dir = Path(config.work_dir) / run_id
     work_dir = Path(work_dir)
+
+    # Fail before allocating the work dir or starting Nextflow: a typo in a
+    # FASTQ path or a malformed samplesheet must not cost minutes of runtime.
+    # Relative inputs resolve against the run work dir, which is also
+    # Nextflow's cwd and the base for the default ``outdir: results``.
+    input_problems = validate_inputs(request.inputs, base_dir=work_dir)
+    if input_problems:
+        raise ValueError("input validation failed: " + "; ".join(input_problems))
+
     work_dir.mkdir(parents=True, exist_ok=True)
     trace_path = work_dir / "trace.txt"
     params_file = build_params_file(
@@ -382,6 +394,18 @@ def check_nextflow(config: NextflowConfig) -> str:
     raise RuntimeError(f"cannot parse nextflow version from output: {proc.stdout[:200]!r}")
 
 
+#: Seconds a cancelled Nextflow process gets to exit on SIGTERM before SIGKILL.
+CANCEL_GRACE_S = 10.0
+
+
+def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
+    """SIGKILL the launcher's process group (falls back to the process itself)."""
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        process.kill()
+
+
 def cancel(run_handle: RunHandle) -> None:
     """Cancel a running pipeline: SIGTERM to the nextflow process group.
 
@@ -455,6 +479,15 @@ def wait(run_handle: RunHandle, timeout_s: float | None = None) -> int:
         returncode = run_handle.process.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
         cancel(run_handle)
+        # A single SIGTERM is a request, not a guarantee: the JVM may ignore
+        # it. Escalate to SIGKILL after a grace period and reap the process,
+        # otherwise an orphan keeps writing into the (reused) run directory.
+        try:
+            run_handle.process.wait(timeout=CANCEL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(run_handle.process)
+            run_handle.process.wait(timeout=10)
+        _ACTIVE_RUNS.pop(run_handle.run_id, None)
         raise TimeoutError(
             f"run {run_handle.run_id} did not finish within {timeout_s}s — cancelled"
         ) from exc

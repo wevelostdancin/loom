@@ -13,7 +13,7 @@ import json
 import logging
 import re
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +21,7 @@ from loom.core.config import LoomConfig
 from loom.llm.cost import render_usage_summary
 from loom.provenance.artifacts import LocalStore
 from loom.provenance.etl import build_crate, save_crate, validate_crate
+from loom.provenance.expected import load_expected_results
 from loom.provenance.report import generate_report
 from loom.provenance.verdict import compute_verdict
 from loom.registry.index import RegistryIndex
@@ -89,6 +90,42 @@ def _extract_agent_outputs(messages: Sequence[Any]) -> dict[str, str]:
     return outputs
 
 
+def _manifest_dir(values: Mapping[str, Any], explicit: str | Path | None) -> Path:
+    """Directory the manifest's ``expected_results`` paths are relative to.
+
+    Resolution order (§12): the driver-supplied ``manifest_dir`` argument,
+    then a ``manifest_dir`` entry in the graph state, then the process cwd.
+    The cwd fallback keeps the HTTP path working when an ``analysis.yaml`` is
+    submitted as text (there is no manifest file to anchor to); callers that
+    read a manifest from disk should pass its directory explicitly.
+    """
+    if explicit is not None:
+        return Path(explicit)
+    from_state = values.get("manifest_dir")
+    if isinstance(from_state, (str, Path)):
+        return Path(from_state)
+    return Path.cwd()
+
+
+def _explained(values: Mapping[str, Any]) -> str | None:
+    """Failure explanation from the interpret node, if it recorded one.
+
+    The interpret node stores its strict-JSON result under ``verdict_hint``
+    (plus ``key_findings``); a hint is preferred, and the findings are joined
+    when only those are available. ``None`` keeps the verdict
+    ``not_reproduced_unexplained`` (§12).
+    """
+    hint = values.get("verdict_hint")
+    if isinstance(hint, str) and hint.strip():
+        return hint.strip()
+    findings = values.get("key_findings")
+    if isinstance(findings, Sequence) and not isinstance(findings, (str, bytes)):
+        joined = "; ".join(str(item).strip() for item in findings if str(item).strip())
+        if joined:
+            return joined
+    return None
+
+
 def finalize_provenance(
     store: SessionStore,
     events: EventBus,
@@ -96,6 +133,8 @@ def finalize_provenance(
     session_id: str,
     snapshot: Any,
     context: tuple[AnalysisSpec, PipelineSpec | None, RegistryIndex],
+    *,
+    manifest_dir: str | Path | None = None,
 ) -> None:
     """Synchronous provenance finalization (WP5 hook, §12, §14).
 
@@ -109,11 +148,34 @@ def finalize_provenance(
         session_id: Session identifier.
         snapshot: Final LangGraph state snapshot.
         context: ``(analysis, pipeline, registry)`` resolved by the driver.
+        manifest_dir: Directory the analysis manifest lives in; used to
+            resolve ``analysis.expected_results`` paths. When omitted, a
+            ``manifest_dir`` graph-state value is used, then the process cwd
+            (an HTTP-submitted ``analysis.yaml`` has no on-disk manifest).
 
     """
     values = snapshot.values or {}
     analysis, pipeline, registry = context
-    if analysis.ground_truth is None:
+    base_dir = _manifest_dir(values, manifest_dir)
+    ground_truth: Mapping[str, Any] | None = analysis.ground_truth
+    expected_thresholds: dict[str, float] = {}
+    if analysis.expected_results is not None:
+        loaded = load_expected_results(analysis.expected_results, base_dir)
+        declared_thresholds = loaded.pop("thresholds", {})
+        expected_thresholds = {
+            str(name): float(value) for name, value in declared_thresholds.items()
+        }
+        # File-backed expected results replace the flat ground_truth map: the
+        # metrics need label sets and gene → log2FC mappings, not strings.
+        if loaded:
+            ground_truth = loaded
+        else:
+            logger.warning(
+                "session %s: expected_results declared but no file loaded — "
+                "falling back to analysis.ground_truth",
+                session_id,
+            )
+    if not ground_truth:
         # No verdict is possible without expected results (§12) — but a
         # session that produced an interpretation still has a report to serve
         # (agent-only answer path: the ``interpret`` node renders it, and the
@@ -144,8 +206,8 @@ def finalize_provenance(
                 logger.warning("session %s: RO-Crate validation failed: %s", session_id, exc)
         store.add_artifact(session_id, "ro_crate", key)
         logger.info(
-            "session %s: no ground_truth in analysis.yaml — verdict skipped, "
-            "minimal RO-Crate written (WP5, §12, §14)",
+            "session %s: no usable ground truth (ground_truth/expected_results) "
+            "— verdict skipped, minimal RO-Crate written (WP5, §12, §14)",
             session_id,
         )
         return
@@ -165,15 +227,18 @@ def finalize_provenance(
                     selected,
                 )
     thresholds = dict(pipeline.thresholds) if pipeline is not None else {}
+    # §12: a paper-reported bar overrides the pipeline placeholder threshold.
+    thresholds.update(expected_thresholds)
     analysis_type = pipeline.analysis_type if pipeline is not None else None
     interventions = list(values.get("interventions") or [])
     outputs = dict(values.get("outputs") or {})
     result = compute_verdict(
-        analysis.ground_truth,
+        ground_truth,
         outputs,
         thresholds,
         interventions,
         analysis_type=analysis_type,
+        explained=_explained(values),
     )
     store.save_verdict(
         session_id,

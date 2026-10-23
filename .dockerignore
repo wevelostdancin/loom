@@ -19,3 +19,5 @@ plans
 *.db-wal
 .env
 .DS_Store
+.loom-references
+papers/*/runs

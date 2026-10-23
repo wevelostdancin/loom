@@ -1,0 +1,58 @@
+# papers/_template/paper.yaml — шаблон манифеста статьи.
+#
+# Заполняется доменным экспертом при заливке пайплайна из публикации.
+# Проверка:   loom reproduce papers/<slug>/paper.yaml --dry-run
+# Запуск:     loom reproduce papers/<slug>/paper.yaml
+#
+# Минимум, без которого воспроизводимость не проверить:
+#   1. paper.doi            — ссылка на источник;
+#   2. analysis.reference   — запиненный референс (sha256 не PLACEHOLDER);
+#   3. analysis.inputs      — существующие файлы (или samplesheet);
+#   4. analysis.expected_results — ожидаемые результаты из статьи.
+schema_version: 1
+
+paper:
+  title: "Название статьи как в публикации"
+  doi: "10.0000/example.doi"          # обязательно для реальной статьи
+  url: "https://doi.org/10.0000/example.doi"
+  authors: ["Фамилия И.О."]
+  year: 2024
+
+analysis:
+  # Явный пайплайн (для статьи так и надо: селектор оставьте для демо).
+  pipeline: rnaseq-de-rice
+  session: paper-example-reproduction
+
+  # Входные данные: пути к файлам/каталогам; ключи — имена параметров,
+  # которые получит Nextflow (для nf-core: input, fasta, gtf, ...).
+  inputs:
+    samplesheet: data/samplesheet.csv
+
+  # Референс: 4 ключа должны существовать в references/registry.yaml,
+  # запись должна иметь sha256 и locator (см. loom references verify).
+  reference:
+    organism: Oryza_sativa
+    assembly: IRGSP-1.0
+    source: Ensembl Plants
+    source_release: "release 59"
+
+  parameters:
+    contrast: stress_vs_control
+    min_quality: 20
+
+  # Ожидаемые результаты из статьи. Пути относительны ЭТОГО файла.
+  expected_results:
+    de_genes: expected/de_genes.txt
+    log2fc: expected/log2fc.tsv
+    # Переопределение порогов, если в статье заявлена другая планка:
+    metrics:
+      overlap_de_genes: 0.8
+
+  hitl:
+    approve_plan: false
+    approve_params: false
+    approve_conclusion: false
+
+notes: >
+  Чем именно ограничена эта проверка: какие параметры статьи не удалось
+  воспроизвести, какие данные недоступны, какие пороги пришлось изменить.

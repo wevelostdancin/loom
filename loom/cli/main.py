@@ -309,6 +309,7 @@ def validate(
     """
     pipeline_error: str | None = None
     analysis_error: str | None = None
+    paper_error: str | None = None
     try:
         load_pipeline(path)
     except (yaml.YAMLError, ValueError) as exc:
@@ -317,13 +318,22 @@ def validate(
         load_analysis(path)
     except (yaml.YAMLError, ValueError) as exc:
         analysis_error = str(exc)
+    try:
+        from loom.registry.paper import load_paper
 
-    if pipeline_error and analysis_error:
+        load_paper(path)
+    except (yaml.YAMLError, ValueError) as exc:
+        paper_error = str(exc)
+
+    if pipeline_error and analysis_error and paper_error:
         typer.echo(f"invalid YAML spec: {path}", err=True)
         typer.echo(f"  as pipeline.yaml: {pipeline_error}", err=True)
         typer.echo(f"  as analysis.yaml: {analysis_error}", err=True)
+        typer.echo(f"  as paper.yaml: {paper_error}", err=True)
         raise typer.Exit(code=1)
-    kind = "pipeline" if pipeline_error is None else "analysis"
+    kind = (
+        "pipeline" if pipeline_error is None else "analysis" if analysis_error is None else "paper"
+    )
     typer.echo(f"ok: {path} is a valid {kind} spec (schema_version 1)")
 
 
@@ -347,19 +357,42 @@ def references(
         "--registry",
         help="Path to the reference registry YAML (default: config references_path).",
     ),
+    hash_dir: Path | None = typer.Option(
+        None,
+        "--hash",
+        exists=True,
+        file_okay=False,
+        readable=True,
+        help="Print the pinned sha256 of a reference directory and exit.",
+    ),
+    verify: bool = typer.Option(
+        False,
+        "--verify",
+        help="Check every entry (pin, locator, params, duplicates) and exit 1 on problems.",
+    ),
 ) -> None:
-    """List reference-registry entries; flag unpinned sha256 (§6.5, plan Phase 5).
+    """List reference-registry entries; hash a directory; verify the registry.
 
     Every entry is printed with its pin status: ``pinned`` (a real 64-hex
     sha256) or ``UNPINNED`` (the literal ``PLACEHOLDER``). Exit 0 when all
     entries are pinned, 1 when at least one is unpinned or the registry
     cannot be loaded — CI gates on this.
+
+    ``--hash DIR`` is the command a domain expert runs to fill ``sha256`` for
+    a reference kept as a directory. ``--verify`` additionally checks that a
+    pinned entry has a locator and that ``params`` stay inside the root.
     """
     from loom.registry.references import (
         PLACEHOLDER_SHA256,
         ReferenceEntry,
+        hash_tree,
         load_references,
+        verify_registry,
     )
+
+    if hash_dir is not None:
+        typer.echo(hash_tree(hash_dir))
+        return
 
     path = registry
     if path is None:
@@ -370,6 +403,18 @@ def references(
     except (OSError, yaml.YAMLError, ValueError) as exc:
         typer.echo(f"cannot load reference registry {path}: {exc}", err=True)
         raise typer.Exit(code=1) from exc
+
+    if verify:
+        problems = verify_registry(entries)
+        for problem in problems:
+            typer.echo(f"PROBLEM  {problem}", err=True)
+        if problems:
+            raise typer.Exit(code=1)
+        typer.echo(
+            f"registry ok: {len(entries)} reference(s) pinned and located "
+            "(http(s) locators are not probed)"
+        )
+        return
 
     unpinned: list[ReferenceEntry] = []
     for entry in entries:
@@ -389,6 +434,64 @@ def references(
         )
         raise typer.Exit(code=1)
     typer.echo(f"all {len(entries)} reference(s) pinned")
+    if not entries:
+        typer.echo("warning: the reference registry is empty", err=True)
+
+
+@app.command()
+def reproduce(
+    paper: Path = typer.Argument(
+        ...,
+        exists=True,
+        dir_okay=False,
+        readable=True,
+        help="Path to paper.yaml (see papers/_template).",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Only run the pre-flight checks (pipeline, params, inputs, reference, expected results).",
+    ),
+    profile: str | None = typer.Option(
+        None,
+        "--profile",
+        help="Nextflow profile override, e.g. 'test,docker' (default: config nextflow.profile).",
+    ),
+    work_dir: Path | None = typer.Option(
+        None,
+        "--work-dir",
+        help="Run directory (default: <paper dir>/runs/<session>).",
+    ),
+    out_dir: Path | None = typer.Option(
+        None,
+        "--out-dir",
+        help="Where report.md / ro-crate / reproduction.json go (default: --work-dir).",
+    ),
+    timeout_s: float | None = typer.Option(
+        None,
+        "--timeout",
+        help="Hard cap in seconds for the Nextflow run (default: no cap).",
+    ),
+) -> None:
+    """Reproduce a published analysis described by a paper manifest.
+
+    Never guesses: the pipeline, parameters and reference come from
+    ``paper.yaml``; the verdict is computed from the article's own expected
+    results. Exit 0 = reproduced, 1 = run failed or not reproduced,
+    2 = manifest not ready (fix the FAIL rows, no compute spent).
+    """
+    from loom.reproduce.run import reproduce as run_reproduction
+
+    result = run_reproduction(
+        paper,
+        dry_run=dry_run,
+        profile=profile,
+        work_dir=work_dir,
+        out_dir=out_dir,
+        timeout_s=timeout_s,
+        echo=typer.echo,
+    )
+    raise typer.Exit(code=result.exit_code)
 
 
 @app.command()

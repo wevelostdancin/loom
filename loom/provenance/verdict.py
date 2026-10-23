@@ -170,13 +170,14 @@ def metrics_for(analysis_type: str | AnalysisType | None) -> list[Metric]:
 def _as_labels(value: Any) -> set[str] | None:
     """Coerce a ground-truth/outputs entry into a label set.
 
-    Accepts a sequence of strings or one comma/newline-separated string
+    Accepts a label set/sequence (the file-backed expected-results form,
+    :mod:`loom.provenance.expected`) or one comma/newline-separated string
     (``analysis.yaml.ground_truth`` is ``dict[str, str]``, §6.2).
     """
     if isinstance(value, str):
         parts = [part.strip() for part in value.replace("\n", ",").split(",")]
         return {part for part in parts if part}
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+    if isinstance(value, Iterable) and not isinstance(value, (str, bytes, Mapping)):
         return {str(item) for item in value}
     return None
 
@@ -292,6 +293,7 @@ def compute_verdict(
     *,
     analysis_type: str | AnalysisType | None = None,
     explained: str | None = None,
+    metric_overrides: Mapping[str, float] | None = None,
 ) -> VerdictResult:
     """Compute the reproducibility verdict (§12; plan §2 WP5).
 
@@ -311,12 +313,16 @@ def compute_verdict(
     Args:
         ground_truth: Expected results (``analysis.yaml.ground_truth``, §6.2).
         outputs: Produced results (metric-specific entries).
-        thresholds: ``pipeline.yaml.thresholds`` (§6.1).
+        thresholds: ``pipeline.yaml.thresholds`` (§6.1), optionally already
+            merged with per-run overrides (the caller owns that merge).
         interventions: WP4 log — ``Intervention.as_dict()`` records.
         analysis_type: Selects the metric set (§6.4); ``None`` → all
             registered metrics.
         explained: Explanation of a failure (e.g. an LLM interpretation);
             non-``None`` → ``not_reproduced_explained`` on metric failure.
+        metric_overrides: Per-run threshold overrides (e.g.
+            ``analysis.expected_results.metrics``) merged over ``thresholds``;
+            they take precedence on the same key.
 
     Returns:
         :class:`VerdictResult` with the verdict and per-metric evidence.
@@ -337,9 +343,13 @@ def compute_verdict(
             interventions_count=len(interventions or []),
         )
 
+    effective_thresholds = dict(thresholds)
+    if metric_overrides:
+        effective_thresholds.update(metric_overrides)
+
     results: list[MetricResult] = []
     for metric in metrics_for(analysis_type):
-        threshold = thresholds.get(metric.threshold_key)
+        threshold = effective_thresholds.get(metric.threshold_key)
         if threshold is None:
             logger.debug("metric %s skipped: no threshold %r", metric.name, metric.threshold_key)
             continue

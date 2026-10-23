@@ -30,7 +30,7 @@ parameters:
     range: [100, 500]
     description: Максимальная длина ампликона после фильтрации DADA2
 thresholds:                         # пороги вердиктов (§12), placeholder
-  genus_overlap: 0.8
+  overlap_taxa_genus: 0.8
 expected_outputs:
   - name: abundance_table
     path: results/abundance/*.tsv

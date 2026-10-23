@@ -1,0 +1,36 @@
+# Overlay for reproducing a published paper: `docker compose -f docker-compose.yml
+# -f docker-compose.reproduce.yml up -d worker`.
+#
+# Why an overlay and not the base file: reproducing a paper runs an arbitrary
+# nf-core pipeline, which needs (a) a container engine and (b) a work directory
+# the daemon and the worker see under THE SAME absolute path. The base compose
+# deliberately has neither (a named volume under /data is invisible to the host
+# daemon). This overlay is opt-in, so the default deployment stays hermetic.
+#
+# Requirements on the host:
+#   * Docker Engine with a reachable socket at /var/run/docker.sock
+#     (Docker Desktop: enable "Allow the default Docker socket to be used");
+#   * the daemon must be able to read ${PWD} — on Docker Desktop add this
+#     directory to Settings → Resources → File sharing.
+services:
+  worker:
+    # Path parity: the container's cwd equals the host cwd, so a bind mount
+    # Nextflow asks the daemon for (`${PWD}/loom_work/...`) resolves to the
+    # same directory on both sides.
+    working_dir: ${PWD}
+    environment:
+      # `test` is nf-core's tiny built-in dataset (smoke run); swap for the
+      # profile the paper documents, e.g. `docker` or `singularity`.
+      - LOOM_NEXTFLOW_PROFILE=${LOOM_NEXTFLOW_PROFILE:-test,docker}
+      - LOOM_NEXTFLOW_WORK_DIR=${PWD}/loom_work
+    volumes:
+      - loom-data:/data
+      - ${PWD}:${PWD}
+      # Docker client → host daemon. The CLI is baked into the image.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Nextflow framework/plugin cache survives container restarts (it lives
+      # outside the image's writable layer otherwise).
+      - loom-nxf:/opt/nxf-home
+
+volumes:
+  loom-nxf:

@@ -8,16 +8,15 @@ and the HTTP API.
 
 from __future__ import annotations
 
-import csv
 import json
 import logging
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from langchain_core.messages import AIMessage, HumanMessage
 
@@ -28,6 +27,7 @@ from loom.core.prompts.system import SYSTEM_PROMPT
 from loom.core.prompts.templates import INTERPRET_TEMPLATE, PLAN_TEMPLATE
 from loom.healing.orchestration import heal_with_strategies
 from loom.healing.strategies import build_failure_context, build_failure_payload
+from loom.provenance.outputs import extract_metric_outputs
 from loom.provenance.report import render_interpretation_report
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec, PipelineSpec
@@ -38,6 +38,9 @@ from loom.selector import select_pipeline as classify_pipeline
 from loom.selector.classifier import REASON_REGISTRY_EMPTY, _content_text
 
 logger = logging.getLogger(__name__)
+
+#: Backwards-compatible private name (tests import it).
+_extract_metric_outputs = extract_metric_outputs
 
 __all__ = ["RunResult", "StageNodes", "build_session_graph", "make_stage_nodes"]
 
@@ -63,13 +66,12 @@ class StageNodes:
     interpret_fn: Callable[[AgentState], AgentState]
 
 
-#: Suffixes stripped from an expected-output name to obtain the metric key
-#: (``de_genes_table`` → ``de_genes``, §12 placeholder metrics).
-_OUTPUT_NAME_SUFFIXES = ("_table", "_report")
-
-#: Numeric per-label TSV columns mapped into ``outputs`` (header, lowercased
-#: → metric key), §12 placeholder metrics.
-_VALUE_COLUMNS = {"log2fc": "log2fc", "log2_fc": "log2fc"}
+#: Checkpointed state key holding the interpret node's explanation (§12):
+#: ``{"verdict_hint": str, "key_findings": [str]}``. ``finalize_provenance``
+#: reads it to choose ``not_reproduced_explained`` over
+#: ``not_reproduced_unexplained``; it is written through a plain-dict cast
+#: because ``AgentState`` does not declare these optional keys.
+_VERDICT_HINT_KEY = "verdict_hint"
 
 #: Marker in the ``check_reference`` ValueError raised when a pipeline requires
 #: a reference whose ``sha256`` is still ``PLACEHOLDER`` (see
@@ -82,56 +84,6 @@ _UNPINNED_REFERENCE_MARKER = "reference hash not pinned"
 #: Message surfaced to the API/UI when a run pauses for manual review because
 #: the reference is unpinned (``sha256 == PLACEHOLDER``).
 _UNPINNED_REFERENCE_MESSAGE = "reference unpinned — заполните sha256 или выберите agent-only путь"
-
-
-def _extract_metric_outputs(pipeline: PipelineSpec, work_dir: str | Path) -> dict[str, Any]:
-    """Extract metric outputs from the produced expected-output files (T9.1, §12).
-
-    For every TSV expected output resolved (glob) under the run work dir the
-    first column supplies the label set (e.g. ``de_genes``/``taxa_genus``)
-    and a numeric ``log2fc`` column supplies a gene → log2FC mapping. The
-    output key is the expected-output name without the ``_table``/
-    ``_report`` suffix. Missing or malformed files are logged and skipped —
-    the verdict treats absent entries as "not computable" (§12).
-    """
-    outputs: dict[str, Any] = {}
-    base = Path(work_dir)
-    for entry in pipeline.expected_outputs:
-        if entry.format != "tsv":
-            continue
-        matches = sorted(base.glob(entry.path))
-        if not matches:
-            logger.warning(
-                "expected output %r (%s): no file produced under %s",
-                entry.name,
-                entry.path,
-                base,
-            )
-            continue
-        key = entry.name
-        for suffix in _OUTPUT_NAME_SUFFIXES:
-            if key.endswith(suffix):
-                key = key[: -len(suffix)]
-                break
-        try:
-            with matches[0].open(encoding="utf-8", newline="") as handle:
-                rows = list(csv.DictReader(handle, delimiter="\t"))
-            if rows:
-                label_field = next(iter(rows[0]))
-                outputs[key] = [str(row[label_field]) for row in rows if row.get(label_field)]
-                for column, metric_key in _VALUE_COLUMNS.items():
-                    value_field = next(
-                        (name for name in rows[0] if name.strip().lower() == column), None
-                    )
-                    if value_field is not None:
-                        outputs[metric_key] = {
-                            str(row[label_field]): float(row[value_field])
-                            for row in rows
-                            if row.get(label_field) and row.get(value_field)
-                        }
-        except (OSError, ValueError) as exc:
-            logger.warning("expected output %r not parsed: %s", entry.name, exc)
-    return outputs
 
 
 # --- Phase 3 helpers: strict-JSON LLM output for plan/interpret (plan §3) -----
@@ -224,6 +176,18 @@ def _last_agent_solution(state: AgentState) -> str:
         if match:
             return match.group(1).strip()
     return ""
+
+
+def _store_interpretation(state: AgentState, interpretation: Mapping[str, Any]) -> None:
+    """Publish the interpretation for ``finalize_provenance`` (§12).
+
+    ``finalize`` reads ``verdict_hint``/``key_findings`` from the final graph
+    state; ``AgentState`` does not declare them, so they are written through a
+    plain-dict view rather than widening the shared state schema.
+    """
+    payload = cast("dict[str, Any]", state)
+    payload[_VERDICT_HINT_KEY] = interpretation.get("verdict_hint")
+    payload["key_findings"] = list(interpretation.get("key_findings") or [])
 
 
 def make_stage_nodes(
@@ -640,6 +604,7 @@ def make_stage_nodes(
                     ),
                 ],
             }
+            _store_interpretation(state, answer_summary)
             report = render_interpretation_report(
                 answer_summary,
                 pipeline=None,
@@ -683,6 +648,7 @@ def make_stage_nodes(
                 "key_findings": [],
                 "caveats": ["LLM interpretation unavailable; deterministic summary only."],
             }
+        _store_interpretation(state, interpretation)
         # The Markdown report is rendered OUTSIDE the LLM (plan §3.2): a pure
         # deterministic renderer turns the interpretation JSON into the report.
         report = render_interpretation_report(

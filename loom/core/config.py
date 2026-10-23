@@ -96,6 +96,10 @@ class LoomConfig:
     # Pipeline registry and references
     registry_path: str = "./pipelines"
     references_path: str = "./references"
+    #: Where downloaded/extracted reference files are cached. References are
+    #: verified against their sha256 before use; the cache is content-addressed
+    #: so two entries never share a directory unless they share a hash.
+    reference_cache_dir: str = "./.loom-references"
 
     # Durable session store (sqlite, tech-spec §11)
     db_path: str = "./loom.db"
@@ -178,6 +182,22 @@ class LoomConfig:
         env_api_token = os.getenv("LOOM_API_TOKEN")
         if env_api_token:
             self.api_token = env_api_token
+        env_ref_cache = os.getenv("LOOM_REFERENCE_CACHE")
+        if env_ref_cache:
+            self.reference_cache_dir = env_ref_cache
+        # Nextflow execution is configurable without touching code: a paper
+        # reproduction needs a different profile (`test`, `test,docker`) and
+        # the container work dir must live on the shared volume.
+        env_nf_profile = os.getenv("LOOM_NEXTFLOW_PROFILE")
+        if env_nf_profile:
+            self.nextflow.profile = env_nf_profile
+        env_nf_path = os.getenv("LOOM_NEXTFLOW_PATH")
+        if env_nf_path:
+            self.nextflow.nextflow_path = env_nf_path
+        env_nf_work = os.getenv("LOOM_NEXTFLOW_WORK_DIR")
+        if env_nf_work:
+            self.nextflow.work_dir = env_nf_work
+
         env_insecure_bind = os.getenv("LOOM_ALLOW_INSECURE_BIND")
         if env_insecure_bind is not None:
             self.allow_insecure_bind = env_insecure_bind.strip().lower() in {

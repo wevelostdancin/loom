@@ -92,11 +92,16 @@ def make_config(fake_nextflow, tmp_path):
     )
 
 
+#: Existing file used as a stand-in input path: run_pipeline validates inputs
+#: before launching, so a placeholder path would (correctly) fail.
+_SAMPLE_INPUT = str(Path(__file__).resolve())
+
+
 def make_request(pipeline, params=None, inputs=None):
     return PipelineRunRequest(
         pipeline=pipeline,
         params=params if params is not None else {"contrast": "control"},
-        inputs=inputs if inputs is not None else {"reads": "data/sample.fastq"},
+        inputs=inputs if inputs is not None else {"reads": _SAMPLE_INPUT},
         reference=None,
         session_id="sess-1",
     )
@@ -133,7 +138,7 @@ def test_run_pipeline_params_file_is_valid_yaml(fake_nextflow, tmp_path):
         content = yaml.safe_load(handle.params_file.read_text(encoding="utf-8"))
         assert content["contrast"] == "control"
         assert content["min_quality"] == 20
-        assert content["reads"] == "data/sample.fastq"
+        assert content["reads"] == _SAMPLE_INPUT
     finally:
         wait(handle, timeout_s=10)
 
@@ -523,3 +528,32 @@ def test_unregister_run_is_idempotent(fake_nextflow, tmp_path):
         assert get_active_run(handle.run_id) is None
     finally:
         wait(handle, timeout_s=10)
+
+
+def test_wait_escalates_to_sigkill_when_sigterm_is_ignored(tmp_path, monkeypatch):
+    """A JVM that ignores SIGTERM must still be gone when wait() returns."""
+    script = tmp_path / "stubborn-nextflow"
+    script.write_text(
+        textwrap.dedent(
+            """\
+            #!/bin/bash
+            if [ "$1" = "-version" ]; then
+              printf 'N E X T F L O W  version 23.10.0 build 5888\\n'
+              exit 0
+            fi
+            trap '' TERM
+            sleep 60
+            """
+        ),
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    monkeypatch.setattr("loom.runner.nextflow.CANCEL_GRACE_S", 0.2)
+    config = NextflowConfig(
+        nextflow_path=str(script), profile="docker", work_dir=str(tmp_path / "work")
+    )
+    handle = run_pipeline(make_request(make_pipeline()), config)
+    with pytest.raises(TimeoutError):
+        wait(handle, timeout_s=0.3)
+    assert handle.process is not None
+    assert handle.process.poll() is not None

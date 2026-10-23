@@ -9,6 +9,7 @@ into a shell command, hence no shell injections.
 
 from __future__ import annotations
 
+import csv
 import logging
 from pathlib import Path
 from typing import Any
@@ -59,17 +60,23 @@ def _check_value(name: str, spec: ParamSpec, value: Any) -> str | None:
 def validate_params(pipeline: PipelineSpec, params: dict[str, Any]) -> dict[str, Any]:
     """Validate ``params`` against the schema in ``pipeline.yaml.parameters``.
 
-    Checks declared names only (unknown names are errors), value types
-    (``bool`` never passes as ``int``/``float``), numeric ``range``, and
-    ``required`` presence. Defaults are substituted for omitted optional
-    parameters.
+    Checks declared names (value types — ``bool`` never passes as
+    ``int``/``float`` — numeric ``range``, and ``required`` presence;
+    defaults are substituted for omitted optional parameters).
+
+    Unknown names are errors for a normal pipeline. With
+    ``pipeline.passthrough_params`` enabled they are forwarded as-is, but
+    only scalar values (``bool``/``int``/``float``/``str``) are accepted:
+    a nested dict/list is a schema mistake and is reported instead of being
+    silently serialized into the params-file.
 
     Args:
         pipeline: Validated pipeline spec (source of the parameter schema).
         params: Raw parameter values for this run.
 
     Returns:
-        Normalized parameter dict with defaults filled in.
+        Normalized parameter dict with defaults filled in (declared names
+        plus accepted passthrough names).
 
     Raises:
         ValueError: One or more problems found; the message lists all of them.
@@ -79,9 +86,18 @@ def validate_params(pipeline: PipelineSpec, params: dict[str, Any]) -> dict[str,
     declared = {p.name: p for p in pipeline.parameters}
     normalized: dict[str, Any] = {}
 
-    for name in params:
-        if name not in declared:
+    for name, value in params.items():
+        if name in declared:
+            continue
+        if not pipeline.passthrough_params:
             problems.append(f"unknown parameter '{name}'")
+        elif not isinstance(value, (bool, int, float, str)):
+            problems.append(
+                f"parameter '{name}': passthrough values must be scalars "
+                f"(bool/int/float/str), got {type(value).__name__}"
+            )
+        else:
+            normalized[name] = value
 
     for name, spec in declared.items():
         if name in params:
@@ -106,14 +122,28 @@ def build_params_file(
     inputs: dict[str, str],
     reference: ReferenceEntry | None,
     out_dir: Path,
+    *,
+    outdir: str | Path | None = None,
 ) -> Path:
     """Assemble the temporary YAML params-file handed to ``nextflow -params-file``.
 
-    Content: validated parameters (defaults substituted) + raw ``inputs``
-    paths + a ``reference`` block with the registry metadata when a reference
-    is provided. Everything is serialized with ``yaml.safe_dump`` — values
-    such as ``"; rm -rf /"`` remain plain YAML strings and can never reach a
-    shell command line.
+    Content:
+
+    * ``outdir`` — always present because nf-core pipelines require it. It
+      defaults to the relative ``"results"`` (resolved by Nextflow against
+      the run work dir, matching ``expected_outputs`` globs) and can be
+      overridden with :paramref:`outdir` (or an ``outdir`` entry in
+      ``params``/``inputs``);
+    * validated parameters (defaults substituted) under ``maps_to or name``
+      — the nf-core key when it differs from the loom-side name;
+    * raw ``inputs`` paths, forwarded verbatim (the caller validates them
+      with :func:`validate_inputs` before launching);
+    * a ``reference`` block with the registry metadata when a reference is
+      provided.
+
+    Everything is serialized with ``yaml.safe_dump`` — values such as
+    ``"; rm -rf /"`` remain plain YAML strings and can never reach a shell
+    command line.
 
     Args:
         pipeline: Pipeline spec whose parameter schema validates ``params``.
@@ -123,6 +153,8 @@ def build_params_file(
         reference: Reference entry, or ``None``.
         out_dir: Directory for the params-file (usually the run work dir);
             created if missing.
+        outdir: Explicit Nextflow ``--outdir``; defaults to ``"results"``
+            relative to the run work dir.
 
     Returns:
         Path to the written ``params.yaml``.
@@ -132,8 +164,25 @@ def build_params_file(
 
     """
     normalized = validate_params(pipeline, params)
-    content: dict[str, Any] = dict(normalized)
-    content.update(inputs)
+    declared = {p.name: p for p in pipeline.parameters}
+    content: dict[str, Any] = {}
+    for name, value in normalized.items():
+        spec = declared.get(name)
+        key = spec.maps_to if spec is not None and spec.maps_to else name
+        content[key] = value
+    # Inputs are paths supplied by the caller; a key that collides with a
+    # validated parameter or with `outdir` would silently override it (and
+    # defeat validation), so parameters win and the collision is logged.
+    for key, value in inputs.items():
+        if key in content:
+            logger.warning(
+                "input %r is ignored: a parameter with that name was already "
+                "validated for this pipeline",
+                key,
+            )
+            continue
+        content[key] = value
+    content["outdir"] = str(outdir) if outdir is not None else content.get("outdir", "results")
     if reference is not None:
         content["reference"] = {
             "organism": reference.organism,
@@ -152,6 +201,114 @@ def build_params_file(
     )
     logger.debug("params-file written: %s", path)
     return path
+
+
+#: Samplesheet columns that may hold paths (relative to the sheet).
+_SAMPLESHEET_PATH_COLUMNS: tuple[str, ...] = ("fastq_1", "fastq_2", "bam", "fasta", "counts")
+
+
+def _samplesheet_problems(key: str, path: Path) -> list[str]:
+    """Validate one CSV/TSV samplesheet; content problems never raise."""
+    delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle, delimiter=delimiter)
+            fieldnames = list(reader.fieldnames or [])
+            rows = list(reader)
+    except (OSError, UnicodeError, csv.Error) as exc:
+        return [f"samplesheet '{key}': cannot read {path}: {exc}"]
+
+    problems: list[str] = []
+    if "sample" not in fieldnames:
+        problems.append(f"samplesheet '{key}': missing required 'sample' column")
+    if not any(column in fieldnames for column in _SAMPLESHEET_PATH_COLUMNS):
+        problems.append(
+            f"samplesheet '{key}': missing a data column: at least one of "
+            f"{', '.join(_SAMPLESHEET_PATH_COLUMNS)} must be present"
+        )
+    if problems:
+        return problems
+
+    seen: set[str] = set()
+    paired: list[bool] = []
+    for row_number, row in enumerate(rows, start=2):  # header is line 1
+        sample = (row.get("sample") or "").strip()
+        if not sample:
+            problems.append(f"samplesheet '{key}': row {row_number}: empty sample id")
+        elif sample in seen:
+            problems.append(
+                f"samplesheet '{key}': duplicate sample id '{sample}' at row {row_number}"
+            )
+        else:
+            seen.add(sample)
+
+        has_fastq_2 = bool((row.get("fastq_2") or "").strip()) if "fastq_2" in fieldnames else False
+        paired.append(has_fastq_2)
+
+        for column in _SAMPLESHEET_PATH_COLUMNS:
+            raw = row.get(column)
+            if raw is None:
+                continue
+            value = raw.strip()
+            if not value:
+                continue
+            referenced = Path(value)
+            if not referenced.is_absolute():
+                referenced = path.parent / referenced
+            if not referenced.exists():
+                problems.append(
+                    f"samplesheet '{key}': sample '{sample or '?'}': "
+                    f"referenced path does not exist: {value}"
+                )
+
+    if any(paired) and not all(paired):
+        problems.append(
+            f"samplesheet '{key}': 'fastq_2' must be present for every row "
+            "or for none (paired-end consistency)"
+        )
+    return problems
+
+
+def validate_inputs(inputs: dict[str, str], *, base_dir: Path | None = None) -> list[str]:
+    """Validate input paths and samplesheets before Nextflow is launched.
+
+    Rules:
+
+    * every value must be an existing file or directory (absolute, or
+      relative to ``base_dir``);
+    * a value ending in ``.csv``/``.tsv`` is parsed as a samplesheet:
+      it needs a ``sample`` column and at least one of ``fastq_1``,
+      ``fastq_2``, ``bam``, ``fasta``, ``counts``; sample ids must be unique;
+      every referenced path must exist relative to the sheet's directory;
+      and ``fastq_2`` must be filled on either all rows or none
+      (paired-end consistency).
+
+    Content problems are returned, never raised — the caller decides whether
+    to fail the run.
+
+    Args:
+        inputs: Input values keyed by pipeline input name.
+        base_dir: Directory to resolve relative paths against; ``None``
+            resolves them against the process working directory.
+
+    Returns:
+        Human-readable problems; an empty list means valid.
+
+    """
+    problems: list[str] = []
+    for key, value in inputs.items():
+        if not isinstance(value, str) or not value:
+            problems.append(f"input '{key}': path does not exist: {value}")
+            continue
+        path = Path(value)
+        if not path.is_absolute() and base_dir is not None:
+            path = Path(base_dir) / path
+        if not (path.is_file() or path.is_dir()):
+            problems.append(f"input '{key}': path does not exist: {value}")
+            continue
+        if path.suffix.lower() in (".csv", ".tsv") and path.is_file():
+            problems.extend(_samplesheet_problems(key, path))
+    return problems
 
 
 def check_reference(pipeline: PipelineSpec, reference: ReferenceEntry | None) -> None:
@@ -233,5 +390,6 @@ __all__ = [
     "build_params_file",
     "check_no_reference_mixing",
     "check_reference",
+    "validate_inputs",
     "validate_params",
 ]

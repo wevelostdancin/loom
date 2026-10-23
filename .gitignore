@@ -266,3 +266,8 @@ uv-cache/
 .coverage
 coverage.xml
 htmlcov/
+
+# Reference cache (downloaded/extracted genomes — multi-GB, content-addressed)
+.loom-references/
+# Paper runs (work dirs, reports, RO-Crates are evidence, not source)
+papers/*/runs/

@@ -517,6 +517,44 @@ unpinned**.
 
 ---
 
+## Reproducing a published paper
+
+A paper manifest (`paper.yaml`) describes one published analysis: citation, the
+pinned pipeline, inputs, reference, and the article's own expected results. The
+verdict is computed from those numbers — not from whether the pipeline merely ran.
+
+```bash
+loom reproduce papers/_template/paper.yaml --dry-run   # pre-flight, no compute
+loom reproduce papers/<slug>/paper.yaml                # run + verdict + RO-Crate
+```
+
+Exit codes: `0` reproduced, `1` run failed or not reproduced, `2` manifest not
+ready (a `FAIL` row names the fix).
+
+What the platform checks before spending compute: pipeline exists and is pinned,
+parameters valid, inputs exist (including samplesheet columns and FASTQ pairing),
+reference pinned with a real `sha256`, expected-result files present **and
+parseable**. Without expected results the pre-flight refuses a non-smoke run
+(exit 2) — there would be nothing to judge. A smoke run against nf-core's tiny
+test dataset proves the execution path on its own and skips the verdict:
+
+```bash
+LOOM_NEXTFLOW_PROFILE=test,docker loom reproduce papers/nfcore-rnaseq-smoke/paper.yaml
+```
+
+Outputs land in `papers/<slug>/runs/<session>/<timestamp>-<random>/`: `report.md`
+(with effective thresholds and their source), `reproduction.json`,
+`ro-crate-metadata.json`, and the Nextflow work dir. Every invocation gets its
+own directory, so a retry can never be confused with the previous outcome. Full guide, expected-result
+formats and troubleshooting: [docs/paper-reproducibility.md](docs/paper-reproducibility.md).
+
+Docker deployment runs papers through an opt-in overlay that mounts the Docker
+socket and keeps host/container paths identical:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.reproduce.yml up -d worker
+```
+
 ## HTTP API authentication
 
 `loom serve` starts the FastAPI server. Set `LOOM_API_TOKEN=<token>` to require

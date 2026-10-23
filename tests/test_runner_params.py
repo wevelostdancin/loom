@@ -211,3 +211,124 @@ def test_check_no_reference_mixing_single_ref_like_ok():
 def test_check_no_reference_mixing_ignores_non_ref_keys():
     inputs = {"reads": "a.fastq", "counts": "b.tsv", "outdir": "out/"}
     check_no_reference_mixing(inputs, None)  # no ref-like suffixes → ok
+
+
+# ---------------------------------------------------------------- new params behaviour
+
+
+def test_build_params_file_emits_maps_to_key(tmp_path):
+    pipeline = make_pipeline(
+        parameters=[
+            {
+                "name": "min_quality",
+                "type": "int",
+                "default": 20,
+                "range": [0, 40],
+                "maps_to": "min_trimmed_reads",
+            },
+            {"name": "contrast", "type": "str", "required": True},
+        ]
+    )
+    path = build_params_file(pipeline, {"contrast": "control"}, {}, None, tmp_path)
+    content = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert content["min_trimmed_reads"] == 20
+    assert "min_quality" not in content
+
+
+def test_build_params_file_always_emits_default_outdir(tmp_path):
+    path = build_params_file(make_pipeline(), {"contrast": "c"}, {}, None, tmp_path)
+    content = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert content["outdir"] == "results"
+
+
+def test_build_params_file_outdir_overridable(tmp_path):
+    outdir = tmp_path / "custom-results"
+    path = build_params_file(make_pipeline(), {"contrast": "c"}, {}, None, tmp_path, outdir=outdir)
+    content = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert content["outdir"] == str(outdir)
+
+
+def test_build_params_file_explicit_outdir_in_inputs_wins(tmp_path):
+    path = build_params_file(
+        make_pipeline(), {"contrast": "c"}, {"outdir": "elsewhere"}, None, tmp_path
+    )
+    content = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert content["outdir"] == "elsewhere"
+
+
+def test_passthrough_accepts_undeclared_nfcore_key():
+    pipeline = make_pipeline(passthrough_params=True)
+    normalized = validate_params(
+        pipeline,
+        {
+            "contrast": "control",
+            "skip_trimming": True,
+            "min_trimmed_reads": 25,
+            "aligner": "star_salmon",
+        },
+    )
+    assert normalized["min_trimmed_reads"] == 25
+    assert normalized["skip_trimming"] is True
+    assert normalized["aligner"] == "star_salmon"
+    assert normalized["min_quality"] == 20  # declared default still applies
+
+
+def test_passthrough_emits_undeclared_key_in_params_file(tmp_path):
+    pipeline = make_pipeline(passthrough_params=True)
+    path = build_params_file(
+        pipeline,
+        {"contrast": "control", "min_trimmed_reads": 25},
+        {},
+        None,
+        tmp_path,
+    )
+    content = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert content["min_trimmed_reads"] == 25
+    assert content["outdir"] == "results"
+
+
+def test_passthrough_rejects_nested_dict():
+    pipeline = make_pipeline(passthrough_params=True)
+    with pytest.raises(ValueError, match=r"passthrough values must be scalars.*got dict"):
+        validate_params(pipeline, {"contrast": "c", "extra": {"nested": 1}})
+
+
+def test_passthrough_rejects_nested_list():
+    pipeline = make_pipeline(passthrough_params=True)
+    with pytest.raises(ValueError, match=r"passthrough values must be scalars.*got list"):
+        validate_params(pipeline, {"contrast": "c", "extra": [1, 2]})
+
+
+def test_passthrough_still_validates_declared_values():
+    pipeline = make_pipeline(passthrough_params=True)
+    with pytest.raises(ValueError, match="outside range"):
+        validate_params(pipeline, {"contrast": "c", "min_quality": 99})
+
+
+def test_strict_mode_rejects_unknown_key_even_scalar():
+    pipeline = make_pipeline()  # passthrough_params defaults to False
+    with pytest.raises(ValueError, match="unknown parameter 'min_trimmed_reads'"):
+        validate_params(pipeline, {"contrast": "c", "min_trimmed_reads": 25})
+
+
+def test_params_file_injection_safe_with_passthrough(tmp_path):
+    pipeline = make_pipeline(passthrough_params=True)
+    malicious = '"; touch /tmp/pwned #'
+    path = build_params_file(
+        pipeline, {"contrast": "c", "custom_note": malicious}, {}, None, tmp_path
+    )
+    content = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert content["custom_note"] == malicious
+    assert isinstance(content["custom_note"], str)
+
+
+def test_inputs_cannot_override_a_validated_parameter(tmp_path):
+    path = build_params_file(
+        make_pipeline(),
+        {"contrast": "stress_vs_control"},
+        {"contrast": "hacked"},
+        None,
+        tmp_path,
+    )
+    content = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert content["contrast"] == "stress_vs_control"
