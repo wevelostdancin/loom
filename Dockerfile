@@ -50,17 +50,21 @@ WORKDIR /app
 #   curl                    — HTTP probes for the compose healthchecks
 #   procps                  — pgrep, used by the worker liveness healthcheck
 #   unzip                   — the Nextflow launcher unpacks its distribution with it
-#   docker.io               — the Docker *client* (CLI). Nextflow's `docker`
+#   docker-cli              — the Docker *client* (CLI). Nextflow's `docker`
 #                             profile shells out to it, so a paper run with
 #                             `-profile test,docker` fails with "docker not
 #                             found" in a worker without it. The client talks to
 #                             the daemon over a mounted socket (see
 #                             docker-compose.reproduce.yml); no daemon runs here.
+#                             NOTE: Debian trixie split the client out of
+#                             `docker.io` (which now only ships dockerd); the
+#                             `docker.io` package alone leaves `/usr/bin/docker`
+#                             absent, which is exactly what `loom doctor` flags.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
     default-jre-headless \
     curl \
-    docker.io \
+    docker-cli \
     procps \
     unzip \
     && rm -rf /var/lib/apt/lists/*

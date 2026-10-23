@@ -66,9 +66,11 @@ services:
       api:
         condition: service_healthy
     # The worker exposes no HTTP port: liveness is the `loom worker` process
-    # itself (pgrep, provided by procps in the image).
+    # itself. The bracket in `[l]oom` keeps pgrep from matching the healthcheck
+    # shell (whose argv contains the literal pattern) — without it the probe
+    # would report healthy even when the worker is gone.
     healthcheck:
-      test: [ "CMD-SHELL", "pgrep -f 'loom worker' >/dev/null || exit 1" ]
+      test: [ "CMD-SHELL", "pgrep -f '[l]oom worker' >/dev/null || exit 1" ]
       interval: 30s
       timeout: 5s
       retries: 3

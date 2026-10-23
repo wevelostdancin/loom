@@ -153,6 +153,12 @@ LOOM_SOURCE=Custom
 LOOM_CUSTOM_BASE_URL=https://<your-openai-compatible-endpoint>
 LOOM_CUSTOM_API_KEY=<your-key>
 
+# Required by compose (the API binds 0.0.0.0 and executes generated code):
+LOOM_API_TOKEN=<a-long-random-string>
+# Required by the legacy Gradio UI on a non-loopback bind:
+LOOM_UI_USER=loom
+LOOM_UI_PASSWORD=<another-long-random-string>
+
 # Alternatives:
 # ANTHROPIC_API_KEY=<your-key>      # then set LOOM_LLM_MODEL=claude-sonnet-4-5
 # OPENAI_API_KEY=<your-key>         # then set LOOM_LLM_MODEL=gpt-4o
@@ -176,6 +182,12 @@ LOOM_LLM_MODEL=<your-model-name>
 LOOM_SOURCE=Custom
 LOOM_CUSTOM_BASE_URL=https://<your-openai-compatible-endpoint>
 LOOM_CUSTOM_API_KEY=<your-key>
+
+# Required by compose: the API binds 0.0.0.0 and executes generated code.
+LOOM_API_TOKEN=<a-long-random-string>
+# Required by the legacy Gradio UI (basic auth on a non-loopback bind).
+LOOM_UI_USER=loom
+LOOM_UI_PASSWORD=<another-long-random-string>
 EOF
 
 # 3. Build the image (installs [web,dev,llm-openai,provenance])
