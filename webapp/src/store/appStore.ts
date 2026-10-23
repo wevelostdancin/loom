@@ -22,6 +22,7 @@ import type {
   TabKey,
 } from "../api/types";
 import { foldEvents, type FoldResult } from "../lib/events";
+import { plural } from "../lib/format";
 import { streamSession } from "../lib/sse";
 
 export interface Toast {
@@ -36,7 +37,10 @@ export interface AppState {
   authError: string | null;
   sessions: SessionSummary[];
   sessionsTotal: number;
+  /** Server-side rows consumed; distinct from `sessions.length` after dedupe. */
+  sessionsOffset: number;
   sessionsLoading: boolean;
+  sessionsLoadingMore: boolean;
   filter: { status?: SessionStatus; q: string };
   currentId: string | null;
   current: SessionDetail | null;
@@ -60,7 +64,9 @@ const initial: AppState = {
   authError: null,
   sessions: [],
   sessionsTotal: 0,
+  sessionsOffset: 0,
   sessionsLoading: false,
+  sessionsLoadingMore: false,
   filter: { q: "" },
   currentId: null,
   current: null,
@@ -131,6 +137,12 @@ function writeHash(sessionId: string | null, tab: TabKey): void {
 
 /** Monotonic token: every open/reset invalidates earlier async continuations. */
 let openGeneration = 0;
+
+/** Invalidation token for the session list (refresh/filter/page loads). */
+let listGeneration = 0;
+
+/** Page size for the session browser; "load more" appends the next page. */
+const SESSIONS_PAGE_SIZE = 60;
 
 const BOOTSTRAP_PREFIX = "#token=";
 
@@ -232,19 +244,71 @@ export const actions = {
 
   async refreshSessions(): Promise<void> {
     const { filter } = getState();
+    const generation = ++listGeneration;
     set({ sessionsLoading: true });
     try {
-      const query: SessionQuery = { limit: 60, q: filter.q || undefined, status: filter.status };
+      const query: SessionQuery = {
+        limit: SESSIONS_PAGE_SIZE,
+        q: filter.q || undefined,
+        status: filter.status,
+      };
       const page = await api.sessions(query);
-      set({ sessions: page.items, sessionsTotal: page.total });
+      if (generation !== listGeneration) return;
+      set({
+        sessions: page.items,
+        sessionsTotal: page.total,
+        sessionsOffset: page.offset + page.items.length,
+        sessionsLoadingMore: false,
+      });
     } catch (error) {
+      if (generation !== listGeneration) return;
       if (error instanceof ApiError && error.status === 401) {
         set({ auth: { authenticated: false, open_mode: false, cookie: "loom_session" } });
       } else {
         toast(error instanceof Error ? error.message : String(error), "error");
       }
     } finally {
-      set({ sessionsLoading: false });
+      if (generation === listGeneration) {
+        // A filter change invalidates the old page; own its spinner too.
+        set({ sessionsLoading: false, sessionsLoadingMore: false });
+      }
+    }
+  },
+
+  async loadMoreSessions(): Promise<void> {
+    const state = getState();
+    if (state.sessionsLoading || state.sessionsLoadingMore) return;
+    if (state.sessionsOffset >= state.sessionsTotal) return;
+    const generation = listGeneration;
+    const { filter } = state;
+    set({ sessionsLoadingMore: true });
+    try {
+      const page = await api.sessions({
+        limit: SESSIONS_PAGE_SIZE,
+        offset: state.sessionsOffset,
+        q: filter.q || undefined,
+        status: filter.status,
+      });
+      // A filter change (or a refresh) while this page was in flight makes it
+      // stale: appending it would mix rows from two different queries.
+      if (generation !== listGeneration) return;
+      const previous = getState();
+      const seen = new Set(previous.sessions.map((item) => item.session_id));
+      const appended = page.items.filter((item) => !seen.has(item.session_id));
+      set({
+        sessions: [...previous.sessions, ...appended],
+        sessionsTotal: page.total,
+        sessionsOffset: page.items.length === 0 ? page.total : page.offset + page.items.length,
+      });
+    } catch (error) {
+      if (generation !== listGeneration) return;
+      if (error instanceof ApiError && error.status === 401) {
+        set({ auth: { authenticated: false, open_mode: false, cookie: "loom_session" } });
+      } else {
+        toast(error instanceof Error ? error.message : String(error), "error");
+      }
+    } finally {
+      if (generation === listGeneration) set({ sessionsLoadingMore: false });
     }
   },
 
@@ -518,21 +582,31 @@ export const actions = {
     }
   },
 
-  async batchCreate(yamlText: string): Promise<void> {
+  async batchCreate(yamlText: string): Promise<string | null> {
     const documents = yamlText
       .split(/^---$/m)
       .map((chunk) => chunk.trim())
       .filter(Boolean);
     if (documents.length === 0) {
       toast("Вставьте хотя бы один analysis.yaml", "error");
-      return;
+      return null;
     }
     try {
       const result = await api.createBatch(documents);
-      toast(`Партия создана: ${result.session_ids.length} сессий`, "success");
+      toast(
+        `Партия создана: ${result.session_ids.length} ${plural(
+          result.session_ids.length,
+          "сессия",
+          "сессии",
+          "сессий",
+        )}`,
+        "success",
+      );
       await actions.refreshSessions();
+      return result.batch_id;
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), "error");
+      return null;
     }
   },
 };

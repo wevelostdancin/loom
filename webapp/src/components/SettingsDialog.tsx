@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { api } from "../api/client";
 import type { AppState } from "../store/appStore";
@@ -19,6 +19,28 @@ export function SettingsDialog({
   const [batching, setBatching] = useState(false);
   const [batchStatus, setBatchStatus] = useState<string | null>(null);
   const [version, setVersion] = useState<string | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  // The dialog is controlled by App, which recreates ``onClose`` every render.
+  // Keep the latest callback in a ref so the Escape listener below is mounted
+  // once (re-subscribing on every parent render would also steal focus).
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+
+  useEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    panelRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        closeRef.current();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      previous?.focus();
+    };
+  }, []);
 
   return (
     <div
@@ -34,11 +56,13 @@ export function SettingsDialog({
       role="presentation"
     >
       <div
+        ref={panelRef}
         className="panel"
         style={{ width: "min(100%, 460px)", margin: 20 }}
         role="dialog"
         aria-modal="true"
         aria-label="Настройки"
+        tabIndex={-1}
         onClick={(event) => event.stopPropagation()}
       >
         <div className="panel-head">

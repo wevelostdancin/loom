@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "../api/client";
 import type { BatchItem, BatchSummary, SessionStatus } from "../api/types";
 import { Icon } from "../components/Icons";
-import { formatRelative, shortId, STATUS_LABEL, STATUS_TONE } from "../lib/format";
+import { formatRelative, plural, shortId, STATUS_LABEL, STATUS_TONE } from "../lib/format";
 import { actions } from "../store/appStore";
 
 import "./BatchView.css";
@@ -20,14 +20,24 @@ const LIFECYCLE: readonly SessionStatus[] = [
 
 const TERMINAL: readonly SessionStatus[] = ["done", "failed", "cancelled"];
 
-const PLACEHOLDER = `name: rnaseq-de-rice
-analysis_type: rnaseq_de
-input_types: [fastq]
+const PLACEHOLDER = `schema_version: 1
+pipeline: rnaseq-de-rice
+session: rice-batch-1
+inputs:
+  samplesheet: /data/samples.csv
+  fastq_dir: /data/fastq
+parameters:
+  contrast: salt_vs_control
 
 ---
-name: ampliseq-16s-soil
-analysis_type: metagenomics_16s
-input_types: [fastq]`;
+schema_version: 1
+pipeline: ampliseq-16s-soil
+session: soil-batch-1
+inputs:
+  fastq_dir: /data/16s
+parameters:
+  min_len: 200
+  max_len: 280`;
 
 /** Same split rule as `actions.batchCreate`, so the counter never lies. */
 function splitDocuments(text: string): string[] {
@@ -35,14 +45,6 @@ function splitDocuments(text: string): string[] {
     .split(/^---$/m)
     .map((chunk) => chunk.trim())
     .filter(Boolean);
-}
-
-function plural(count: number, one: string, few: string, many: string): string {
-  const mod10 = count % 10;
-  const mod100 = count % 100;
-  if (mod10 === 1 && mod100 !== 11) return one;
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
-  return many;
 }
 
 function errorMessage(error: unknown): string {
@@ -138,8 +140,11 @@ export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
     if (sending || documents.length === 0) return;
     setSending(true);
     try {
-      await actions.batchCreate(yamlText);
+      const created = await actions.batchCreate(yamlText);
+      if (!created) return; // toast already explains the failure; keep the text
+      setYamlText("");
       setBatchesReloadKey((key) => key + 1);
+      setSelectedId(created);
     } finally {
       setSending(false);
     }
@@ -217,7 +222,7 @@ export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
               data-empty={documents.length === 0 ? "true" : undefined}
             >
               {documents.length === 0
-                ? "Вставьте хотя бы один документ analysis.yaml."
+                ? "Вставьте свой analysis.yaml — пример показан в подсказке."
                 : `Будет создано ${documents.length} ${plural(
                     documents.length,
                     "сессия",

@@ -272,3 +272,19 @@
     display: none;
   }
 }
+
+.hv-more {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 10px 14px;
+  border-top: 0.5px solid var(--loom-border-1);
+}
+
+.hv-more-count {
+  margin-right: auto;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  font-variant-numeric: tabular-nums;
+}

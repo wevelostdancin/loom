@@ -248,6 +248,21 @@ export function HistoryView({ state, onOpen }: { state: AppState; onOpen: (id: s
             </tbody>
           </table>
         </div>
+        {!loading && state.sessions.length > 0 && state.sessionsOffset < state.sessionsTotal ? (
+          <div className="hv-more">
+            <span className="hv-more-count" aria-live="polite">
+              Показано {state.sessions.length} из {state.sessionsTotal}
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void actions.loadMoreSessions()}
+              disabled={state.sessionsLoadingMore}
+            >
+              {state.sessionsLoadingMore ? "Загружаю…" : "Показать ещё"}
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   );

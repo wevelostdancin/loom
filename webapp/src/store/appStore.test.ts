@@ -34,6 +34,11 @@ function json(body: unknown): Response {
   });
 }
 
+/** Session summary as the list endpoint returns it. */
+function summary(id: string) {
+  return detail(id).session;
+}
+
 describe("openSession races", () => {
   beforeEach(() => {
     vi.stubGlobal("window", {
@@ -137,5 +142,76 @@ describe("openSession races", () => {
 
     expect(getState().currentId).toBeNull();
     expect(getState().current).toBeNull();
+  });
+});
+
+describe("session list pagination", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("advances the server cursor even when a page repeats rows", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("offset=4")) {
+          return json({ items: [summary("D")], total: 5, limit: 60, offset: 4 });
+        }
+        if (url.includes("offset=2")) {
+          return json({ items: [summary("B"), summary("C")], total: 5, limit: 60, offset: 2 });
+        }
+        return json({ items: [summary("A"), summary("B")], total: 5, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.refreshSessions();
+    await actions.loadMoreSessions();
+    expect(getState().sessions.map((item) => item.session_id)).toEqual(["A", "B", "C"]);
+    expect(getState().sessionsOffset).toBe(4);
+    await actions.loadMoreSessions();
+    expect(getState().sessions.map((item) => item.session_id)).toEqual(["A", "B", "C", "D"]);
+    expect(getState().sessionsOffset).toBe(5);
+  });
+
+  it("drops a page that lands after the filter was refreshed", async () => {
+    const { actions, getState } = await import("./appStore");
+    let resolveMore: ((response: Response) => void) | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        if (String(input).includes("offset=")) {
+          return new Promise<Response>((resolve) => {
+            resolveMore = resolve;
+          });
+        }
+        return Promise.resolve(
+          json({ items: [summary("A"), summary("B")], total: 5, limit: 60, offset: 0 }),
+        );
+      }),
+    );
+
+    await actions.refreshSessions();
+    const more = actions.loadMoreSessions();
+    expect(resolveMore).toBeTypeOf("function");
+    // A filter change rebases the list while the page request is in flight.
+    actions.setStatusFilter("done");
+    await sleep(20);
+    resolveMore?.(json({ items: [summary("X"), summary("Y")], total: 5, limit: 60, offset: 2 }));
+    await more;
+
+    expect(getState().sessions.map((item) => item.session_id)).toEqual(["A", "B"]);
+    expect(getState().sessionsOffset).toBe(2);
+    expect(getState().sessionsLoadingMore).toBe(false);
   });
 });
