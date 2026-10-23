@@ -120,7 +120,8 @@ def reproduce(
         config: Configuration; ``None`` → :class:`LoomConfig` from the env.
         dry_run: Only build and print the pre-flight checklist.
         profile: Nextflow profile override (e.g. ``test,docker``).
-        work_dir: Run directory; default ``<paper_dir>/runs/<session>``.
+        work_dir: *Parent* directory for the per-run directory; default
+            ``<paper_dir>/runs/<session>``.
         out_dir: Where the report and RO-Crate are written; default
             ``<paper_dir>/runs/<session>``.
         timeout_s: Hard cap for the Nextflow process; ``None`` waits forever.
@@ -163,11 +164,6 @@ def reproduce(
     run_root.mkdir(parents=True, exist_ok=False)
     output_root = Path(out_dir) if out_dir is not None else run_root
     output_root.mkdir(parents=True, exist_ok=True)
-    if out_dir is not None:
-        # Explicit artifact directory: drop the previous run's evidence so a
-        # failed retry cannot be mistaken for the earlier success.
-        for stale in ("report.md", "reproduction.json", "ro-crate-metadata.json"):
-            (output_root / stale).unlink(missing_ok=True)
 
     resolved: ResolvedReference | None = None
     inputs = _absolute_inputs(plan.paper.analysis.inputs, plan.paper_dir)
@@ -302,6 +298,12 @@ def reproduce(
         f"- reference: {resolved.sha256 if resolved else 'n/a'}\n"
         f"- thresholds in effect:\n{threshold_lines}\n" + report
     )
+    if out_dir is not None:
+        # Explicit artifact directory: drop the previous run's evidence only
+        # now — a run that failed before this point must not destroy the last
+        # successful report.
+        for stale in ("report.md", "reproduction.json", "ro-crate-metadata.json"):
+            (output_root / stale).unlink(missing_ok=True)
     report_path = output_root / "report.md"
     report_path.write_text(report, encoding="utf-8")
     result.report_path = report_path

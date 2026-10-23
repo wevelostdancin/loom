@@ -485,3 +485,47 @@ def test_checklist_shows_paper_threshold_overrides(tmp_path, fake_nextflow):
     lines: list[str] = []
     reproduce(paper, config=make_config(tmp_path, fake_nextflow), dry_run=True, echo=lines.append)
     assert "paper thresholds: overlap_de_genes=0.5" in "\n".join(lines)
+
+
+def test_threshold_override_outside_the_analysis_type_is_rejected(tmp_path, fake_nextflow):
+    paper, _ = make_workspace(tmp_path)
+    _write_manifest(
+        paper,
+        lambda data: data["analysis"]["expected_results"].update(
+            {"metrics": {"overlap_taxa_genus": 0.5}}
+        ),
+    )
+    lines: list[str] = []
+    result = reproduce(
+        paper, config=make_config(tmp_path, fake_nextflow), dry_run=True, echo=lines.append
+    )
+    assert result.exit_code == 2
+    assert "unknown threshold override" in "\n".join(lines)
+
+
+def test_smoke_run_ignores_broken_expected_results(tmp_path, fake_nextflow):
+    paper, _ = make_workspace(tmp_path, smoke=True)
+    (tmp_path / "paper" / "expected" / "log2fc.tsv").write_text(
+        "gene\tlog2fc\nOs01g0100100\tNA\n", encoding="utf-8"
+    )
+    lines: list[str] = []
+    result = reproduce(
+        paper, config=make_config(tmp_path, fake_nextflow), dry_run=True, echo=lines.append
+    )
+    assert result.exit_code == 0, "\n".join(lines)
+
+
+def test_failed_run_keeps_the_previous_report(tmp_path, fake_nextflow, monkeypatch):
+    monkeypatch.setenv("FAKE_GENE_A", "Os01g0100100")
+    monkeypatch.setenv("FAKE_GENE_B", "Os01g0100200")
+    paper, _ = make_workspace(tmp_path)
+    out = tmp_path / "artifacts"
+    config = make_config(tmp_path, fake_nextflow)
+    first = reproduce(paper, config=config, out_dir=out, echo=lambda _: None)
+    assert first.exit_code == 0
+    report_before = (out / "report.md").read_text(encoding="utf-8")
+    monkeypatch.setenv("FAKE_EXIT_CODE", "1")
+    second = reproduce(paper, config=config, out_dir=out, echo=lambda _: None)
+    assert second.exit_code == 1
+    # The failed retry must not destroy the last successful evidence.
+    assert (out / "report.md").read_text(encoding="utf-8") == report_before

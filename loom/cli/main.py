@@ -460,7 +460,7 @@ def reproduce(
     work_dir: Path | None = typer.Option(
         None,
         "--work-dir",
-        help="Run directory (default: <paper dir>/runs/<session>).",
+        help="Parent directory for the per-run directory (default: <paper dir>/runs/<session>).",
     ),
     out_dir: Path | None = typer.Option(
         None,

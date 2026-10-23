@@ -339,3 +339,17 @@ def test_cache_without_verification_record_is_re_extracted(tmp_path):
     assert resolved.cached is False
     assert (cache / f"{sha256}.json").is_file()
     assert (resolved.root / "genome.fa").read_bytes() == b"ACGT\n"
+
+
+def test_verify_registry_flags_a_non_archive_file_locator(tmp_path):
+    plain = tmp_path / "genome.fa"
+    plain.write_text("ACGT\n", encoding="utf-8")
+    entry = _entry(locator=str(plain), sha256="a" * 64, params={})
+    problems = verify_registry([entry])
+    assert any("not a supported archive" in problem for problem in problems)
+
+
+def test_verify_registry_flags_a_missing_local_locator(tmp_path):
+    entry = _entry(locator=str(tmp_path / "gone.tar.gz"), sha256="a" * 64, params={})
+    problems = verify_registry([entry])
+    assert any("locator does not exist" in problem for problem in problems)

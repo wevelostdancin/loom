@@ -40,6 +40,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from loom.registry.fetch import (
+    ARCHIVE_SUFFIXES,
     Fetcher,
     archive_suffix,
     download,
@@ -436,13 +437,17 @@ def verify_registry(entries: Sequence[ReferenceEntry]) -> list[str]:
             problems.append(f"{label}: sha256 is PLACEHOLDER — fill the real checksum")
         if entry.locator is None:
             problems.append(f"{label}: no locator — set locator in references/registry.yaml")
-        elif (
-            not entry.locator.lower().startswith(("http://", "https://"))
-            and not Path(entry.locator).exists()
-        ):
+        elif not entry.locator.lower().startswith(("http://", "https://")):
             # Local locators can be checked without network I/O; URLs are
             # reported as "not checked" by the CLI rather than guessed green.
-            problems.append(f"{label}: locator does not exist: {entry.locator}")
+            local = Path(entry.locator)
+            if not local.exists():
+                problems.append(f"{label}: locator does not exist: {entry.locator}")
+            elif local.is_file() and not archive_suffix(local.name):
+                problems.append(
+                    f"{label}: locator {entry.locator} is not a supported archive "
+                    f"({', '.join(ARCHIVE_SUFFIXES)}) or a directory"
+                )
         for name, relative in entry.params.items():
             if _params_escape_root(relative):
                 problems.append(

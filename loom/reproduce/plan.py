@@ -17,6 +17,7 @@ from pathlib import Path
 
 from loom.core.config import LoomConfig
 from loom.provenance.expected import load_expected_results
+from loom.provenance.verdict import metrics_for
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import PipelineSpec
 from loom.registry.paper import PaperSpec, load_paper
@@ -145,8 +146,15 @@ def _check_reference(
     )
 
 
-def _check_expected_results(paper: PaperSpec, paper_dir: Path) -> Check:
+def _check_expected_results(paper: PaperSpec, paper_dir: Path, pipeline: PipelineSpec) -> Check:
     spec = paper.analysis.expected_results
+    if paper.smoke:
+        return Check(
+            "expected_results",
+            True,
+            "smoke run: expected results are not evaluated",
+            blocking=False,
+        )
     if spec is None:
         if paper.smoke:
             return Check(
@@ -189,14 +197,15 @@ def _check_expected_results(paper: PaperSpec, paper_dir: Path) -> Check:
         return Check("expected_results", False, "expected-result files are empty")
     if not any(loaded.get(name) for name in ("de_genes", "taxa_genus", "log2fc")):
         return Check("expected_results", False, "expected-result files contain no values")
-    unknown = sorted(set(spec.metrics) - KNOWN_THRESHOLD_KEYS)
+    allowed = {metric.threshold_key for metric in metrics_for(pipeline.analysis_type)}
+    unknown = sorted(set(spec.metrics) - allowed)
     if unknown:
         return Check(
             "expected_results",
             False,
             "unknown threshold override(s): "
             + ", ".join(unknown)
-            + f" (known: {', '.join(sorted(KNOWN_THRESHOLD_KEYS))})",
+            + f" (known for this analysis type: {', '.join(sorted(allowed))})",
         )
     if spec.metrics:
         effective = ", ".join(f"{name}={value:g}" for name, value in sorted(spec.metrics.items()))
@@ -338,7 +347,7 @@ def build_plan(
 
     reference_check, entry = _check_reference(paper, pipeline, references)
     checks.append(reference_check)
-    checks.append(_check_expected_results(paper, paper_dir))
+    checks.append(_check_expected_results(paper, paper_dir, pipeline))
     checks.append(_check_nfcore_inputs(paper, pipeline))
 
     return ReproducePlan(
