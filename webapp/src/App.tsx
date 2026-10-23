@@ -107,6 +107,7 @@ export function App() {
   const current = state.current;
   const status = current?.session.status ?? null;
   const title = current ? taskTitle(current.session.task_text, current.session.session_id) : null;
+  const liveGraph = view === "sessions" && Boolean(state.currentId) && state.tab === "transcript";
 
   const send = async (input: ComposerInput) => {
     setSending(true);
@@ -233,7 +234,18 @@ export function App() {
           }}
           busy={state.loadingSession}
         />
-        <div className="main-body">{body()}</div>
+        <div className={`main-body${liveGraph ? " with-graph" : ""}`}>
+          {liveGraph ? (
+            <div className="graph-split">
+              <div className="graph-split-main">{body()}</div>
+              <aside className="live-graph" aria-label="Ход выполнения сессии">
+                <GraphView key={state.currentId ?? "current"} fold={fold} status={status} compact />
+              </aside>
+            </div>
+          ) : (
+            body()
+          )}
+        </div>
         {view === "sessions" && state.currentId && state.tab === "transcript" && !fold.pending ? (
           <Composer onSend={(input) => void send(input)} busy={sending} />
         ) : null}
