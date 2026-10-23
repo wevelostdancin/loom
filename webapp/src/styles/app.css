@@ -1188,8 +1188,21 @@ pre,
 }
 
 .graph-split-main {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.graph-split-scroll {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+}
+
+.graph-split-main > .composer-wrap {
+  flex: none;
 }
 
 .live-graph {
@@ -1211,6 +1224,11 @@ pre,
   }
 
   .graph-split-main {
+    display: block;
+    overflow: visible;
+  }
+
+  .graph-split-scroll {
     overflow: visible;
   }
 

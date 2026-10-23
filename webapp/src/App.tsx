@@ -131,6 +131,25 @@ export function App() {
     }
   };
 
+  const composer =
+    view === "sessions" && state.currentId && state.tab === "transcript" ? (
+      fold.pending ? (
+        <div
+          className="composer-wrap"
+          style={{
+            fontSize: 12,
+            color: "var(--loom-label-caption)",
+            textAlign: "center",
+            paddingBottom: 14,
+          }}
+        >
+          Примите решение по точке утверждения, чтобы продолжить
+        </div>
+      ) : (
+        <Composer onSend={(input) => void send(input)} busy={sending} />
+      )
+    ) : null;
+
   const body = () => {
     if (view === "batch")
       return <BatchView onOpen={(id) => (id ? void actions.openSession(id) : undefined)} />;
@@ -237,7 +256,10 @@ export function App() {
         <div className={`main-body${liveGraph ? " with-graph" : ""}`}>
           {liveGraph ? (
             <div className="graph-split">
-              <div className="graph-split-main">{body()}</div>
+              <div className="graph-split-main">
+                <div className="graph-split-scroll">{body()}</div>
+                {composer}
+              </div>
               <aside className="live-graph" aria-label="Ход выполнения сессии">
                 <GraphView key={state.currentId ?? "current"} fold={fold} status={status} compact />
               </aside>
@@ -246,22 +268,7 @@ export function App() {
             body()
           )}
         </div>
-        {view === "sessions" && state.currentId && state.tab === "transcript" && !fold.pending ? (
-          <Composer onSend={(input) => void send(input)} busy={sending} />
-        ) : null}
-        {view === "sessions" && state.currentId && state.tab === "transcript" && fold.pending ? (
-          <div
-            className="composer-wrap"
-            style={{
-              fontSize: 12,
-              color: "var(--loom-label-caption)",
-              textAlign: "center",
-              paddingBottom: 14,
-            }}
-          >
-            Примите решение по точке утверждения, чтобы продолжить
-          </div>
-        ) : null}
+        {liveGraph ? null : composer}
         <StatusBar
           status={status}
           connected={state.connected}
