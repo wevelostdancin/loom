@@ -261,6 +261,15 @@ examples/synthetic-rnaseq/*.db
 examples/nfcore-rnaseq-mini/data/samplesheet.absolute.csv
 examples/nfcore-rnaseq-mini/runs/
 examples/nfcore-rnaseq-mini/*.db
+
+# Fixture data lives under a directory literally named "data", which the
+# legacy broad ignore above excludes. Track these two small fixtures, but
+# keep the generated absolute samplesheet ignored (pattern above).
+!examples/synthetic-rnaseq/data/
+!examples/synthetic-rnaseq/data/**
+!examples/nfcore-rnaseq-mini/data/
+!examples/nfcore-rnaseq-mini/data/**
+examples/nfcore-rnaseq-mini/data/samplesheet.absolute.csv
 loom.db
 loom.db-shm
 loom.db-wal

@@ -1,0 +1,7 @@
+sample,condition,fastq_1
+C1,control,reads/C1.fastq
+C2,control,reads/C2.fastq
+C3,control,reads/C3.fastq
+S1,stress,reads/S1.fastq
+S2,stress,reads/S2.fastq
+S3,stress,reads/S3.fastq
