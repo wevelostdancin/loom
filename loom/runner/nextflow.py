@@ -83,6 +83,19 @@ class RunHandle:
     process: subprocess.Popen[bytes] | None = field(default=None, repr=False, compare=False)
 
 
+def _resolve_pipeline_source(source: str) -> tuple[str, bool]:
+    """Return the Nextflow project argument and whether it is a local script.
+
+    A repo-relative local `.nf` has to become an absolute path because the
+    runner starts Nextflow inside the run work directory. Nextflow rejects
+    `-revision` for local scripts, so the caller must omit it.
+    """
+    candidate = Path(source)
+    if candidate.is_file():
+        return str(candidate.resolve()), True
+    return source, False
+
+
 def _resolve_nextflow_binary(config: NextflowConfig) -> str:
     """Return the nextflow binary path; fail fast (§2.5) if unavailable."""
     if config.nextflow_path:
@@ -161,21 +174,24 @@ def run_pipeline(
 
     # Command as list[str]: parameters travel via the YAML params-file,
     # never via an interpolated bash string → no shell injections.
-    command = [
-        binary,
-        "run",
-        request.pipeline.nextflow.pipeline,
-        "-revision",
-        request.pipeline.nextflow.revision,
-        "-profile",
-        config.profile,
-        "-params-file",
-        str(params_file),
-        "-work-dir",
-        str(work_dir),
-        "-with-trace",
-        str(trace_path),
-    ]
+    pipeline_source, local_source = _resolve_pipeline_source(request.pipeline.nextflow.pipeline)
+    command = [binary, "run", pipeline_source]
+    if not local_source:
+        # Nextflow only accepts -revision for remote projects; a local .nf is
+        # versioned by the repository checkout itself.
+        command.extend(["-revision", request.pipeline.nextflow.revision])
+    command.extend(
+        [
+            "-profile",
+            config.profile,
+            "-params-file",
+            str(params_file),
+            "-work-dir",
+            str(work_dir),
+            "-with-trace",
+            str(trace_path),
+        ]
+    )
     if resume:
         command.append("-resume")
 
@@ -209,10 +225,11 @@ def run_pipeline(
     )
     _ACTIVE_RUNS[run_id] = handle
     logger.info(
-        "pipeline run started: run_id=%s pipeline=%s revision=%s profile=%s pid=%s resume=%s",
+        "pipeline run started: run_id=%s pipeline=%s revision=%s local=%s profile=%s pid=%s resume=%s",
         run_id,
         request.pipeline.nextflow.pipeline,
         request.pipeline.nextflow.revision,
+        local_source,
         config.profile,
         process.pid,
         resume,

@@ -131,6 +131,32 @@ def test_run_pipeline_command_contains_required_flags(fake_nextflow, tmp_path):
     assert all(isinstance(arg, str) for arg in handle.command)
 
 
+def test_run_pipeline_local_script_resolves_path_and_omits_revision(
+    fake_nextflow, tmp_path, monkeypatch
+):
+    """A repo-relative local `.nf` is launched by absolute path without -revision."""
+    pipeline_dir = tmp_path / "local-pipeline"
+    pipeline_dir.mkdir()
+    main_nf = pipeline_dir / "main.nf"
+    main_nf.write_text("workflow { }\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    config = make_config(fake_nextflow, tmp_path)
+    pipeline = make_pipeline(
+        nextflow={"pipeline": "local-pipeline/main.nf", "revision": "local-v1"}
+    )
+    handle = run_pipeline(make_request(pipeline), config)
+    try:
+        wait(handle, timeout_s=10)
+        args = read_args(tmp_path)
+        assert str(main_nf.resolve()) in args
+        assert "-revision" not in args
+    finally:
+        if handle.process and handle.process.poll() is None:
+            handle.process.kill()
+            handle.process.wait(timeout=5)
+
+
 def test_run_pipeline_params_file_is_valid_yaml(fake_nextflow, tmp_path):
     config = make_config(fake_nextflow, tmp_path)
     handle = run_pipeline(make_request(make_pipeline()), config)

@@ -82,6 +82,34 @@ _GRAPH_RECURSION_LIMIT = 200
 #: Graph nodes that are agent steps rather than pipeline stages (§8 kinds).
 _AGENT_STEP_NODES = frozenset({"generate", "execute", "self_critic"})
 
+
+def _resolve_manifest_inputs(
+    analysis: AnalysisSpec, manifest_dir: str | Path | None
+) -> AnalysisSpec:
+    """Resolve relative analysis inputs from the manifest directory.
+
+    The reproduction path already does this in its pre-flight. The CLI/server
+    path receives only the stored YAML, so without this step a relative
+    samplesheet would be validated against Nextflow's work directory and
+    rejected. Missing paths keep their original spelling so the error names the
+    user's input, not an internal absolute path.
+    """
+    if not manifest_dir:
+        return analysis
+    base = Path(manifest_dir)
+    resolved = dict(analysis.inputs)
+    for key, value in analysis.inputs.items():
+        candidate = Path(value)
+        if candidate.is_absolute():
+            continue
+        absolute = base / candidate
+        if absolute.exists():
+            resolved[key] = str(absolute.resolve())
+    if resolved == analysis.inputs:
+        return analysis
+    return analysis.model_copy(update={"inputs": resolved})
+
+
 #: Trace polling interval during a run (§8: 5 s).
 _TRACE_INTERVAL_S = 5.0
 
@@ -420,11 +448,11 @@ class SessionRunnerService:
                 registries.
 
         """
+        session = self.store.get_session(session_id) or {}
         if analysis is None:
-            session = self.store.get_session(session_id)
-            stored = (session or {}).get("analysis_yaml")
+            stored = session.get("analysis_yaml")
             if not stored:
-                if not (session or {}).get("task_text"):
+                if not session.get("task_text"):
                     raise ValueError(f"session {session_id} has no analysis_yaml to run")
                 # T11.6: text-only session — the selector (WP1) picks the
                 # pipeline from task_text; a minimal spec is enough to drive
@@ -434,10 +462,10 @@ class SessionRunnerService:
                 )
             else:
                 analysis = AnalysisSpec.model_validate(yaml.safe_load(stored))
+        analysis = _resolve_manifest_inputs(analysis, session.get("manifest_dir"))
         registry = RegistryIndex(self.config.registry_path)
         if analysis.pipeline is None:
             # Selector path (WP1, §7): the select node classifies task_text.
-            session = self.store.get_session(session_id) or {}
             if not session.get("task_text"):
                 raise ValueError(
                     "no explicit pipeline in analysis.yaml: the selector (WP1) "

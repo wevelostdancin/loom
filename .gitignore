@@ -252,6 +252,11 @@ data/ddinter_raw/
 # and non-reproducible: never commit them (post-review hardening, P1-6).
 loom_work/
 runs/
+examples/synthetic-rnaseq/runs/
+examples/synthetic-rnaseq/agent-runs*/
+examples/synthetic-rnaseq/*-work/
+examples/synthetic-rnaseq/*-artifacts/
+examples/synthetic-rnaseq/*.db
 loom.db
 loom.db-shm
 loom.db-wal

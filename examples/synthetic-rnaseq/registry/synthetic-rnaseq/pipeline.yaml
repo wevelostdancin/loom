@@ -1,0 +1,49 @@
+# A deliberately tiny RNA-seq-shaped pipeline for testing Loom end to end.
+# It runs on the local Nextflow executor and needs no containers or aligner.
+schema_version: 1
+name: synthetic-rnaseq
+version: 1.0.0
+description: >-
+  Synthetic 12-gene differential-expression fixture: FASTQ QC, exact-k-mer
+  quantification, a simplified DE table and a tiny HTML report. Designed to
+  exercise the platform, not to make biological claims.
+analysis_type: rnaseq_de
+organism_scope: [Synthetic_yeast]
+input_types: [fastq, samplesheet]
+reference_required: true
+nextflow:
+  pipeline: examples/synthetic-rnaseq/registry/synthetic-rnaseq/main.nf
+  revision: synthetic-v1
+parameters:
+  - name: min_read_length
+    type: int
+    default: 30
+    range: [20, 35]
+    description: Reads shorter than this are ignored by the quantifier.
+  - name: de_log2fc_threshold
+    type: float
+    default: 1.0
+    range: [0.5, 4.0]
+    description: Absolute log2 fold-change bar used to call a DE gene.
+thresholds:
+  overlap_de_genes: 0.8
+  log2fc_correlation: 0.9
+expected_outputs:
+  - name: counts_table
+    path: results/counts/counts.tsv
+    format: tsv
+  - name: qc_table
+    path: results/qc/qc_summary.tsv
+    format: tsv
+  - name: de_genes_table
+    path: results/differential/de_genes.tsv
+    format: tsv
+  - name: log2fc_table
+    path: results/differential/all_genes.tsv
+    format: tsv
+  - name: multiqc_report
+    path: results/differential/multiqc_report.html
+    format: html
+resources:
+  cpus: 1
+  memory_gb: 1

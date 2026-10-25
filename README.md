@@ -23,8 +23,9 @@ Loom is an internal laboratory platform that turns a natural-language analysis r
 The stated design principle is *"one core, many pipelines, the agent is the selector"*: adding a new
 pipeline means adding a registry entry, not rewriting the core.
 
-**Status:** MVP, version **0.1.0**. The platform is functional end-to-end with two registered
-pipelines, but real pipeline runs are currently blocked on reference-data pinning (see
+**Status:** MVP, version **0.1.0**. The platform is functional end-to-end with two real
+registered pipelines and a tiny synthetic RNA-seq fixture used for real end-to-end tests.
+Real production runs still require reference-data pinning (see
 [MVP status & known limitations](#mvp-status--known-limitations) and
 [Reference registry](#reference-registry)).
 
@@ -38,8 +39,9 @@ Implemented in the current MVP:
 - **LLM pipeline selector** — classifies a task against the registry, escalates to a 3-sample vote when
   the first answer is ambiguous, falls back to a keyword-ranked top-3 for HITL, and supports an
   **agent-only answer path** when no registry pipeline fits.
-- **Pipeline registry** with **two** entry types: `rnaseq-de-rice` (RNA-seq differential expression)
-  and `ampliseq-16s-soil` (16S soil amplicon metagenomics).
+- **Pipeline registry** with **two real** entry types: `rnaseq-de-rice` (RNA-seq differential
+  expression) and `ampliseq-16s-soil` (16S soil amplicon metagenomics), plus a separate
+  `synthetic-rnaseq` fixture registry for real end-to-end tests.
 - **Shell-free Nextflow runner** — the pipeline is invoked via `subprocess.Popen` with an argument
   list and a params-file (never a shell string), with pydantic parameter validation.
 - **Durable SQLite store** (WAL) + a **queue worker** + a **batch API** for many analyses at once.
@@ -76,7 +78,9 @@ loom/                       # core package
   runner/                   # shell-free Nextflow runner, params validation, trace streaming
   selector/                 # LLM pipeline selector + keyword fallback
   server/                   # FastAPI app, sqlite store, events, metrics, runner service
-pipelines/                  # pipeline registry entries (pipeline.yaml + per-pipeline README)
+pipelines/                  # real pipeline registry entries (pipeline.yaml + per-pipeline README)
+examples/synthetic-rnaseq/ # deterministic reads, expected DE results, pinned reference and its own
+                           # isolated registry/synthetic-rnaseq (never shown in the production registry)
 references/                 # reference registry (registry.yaml)
 web/                        # Gradio demo (legacy UI; HTTP client shell, no core imports)
   design/                   # design tokens + static preview of the SPA's visual system
@@ -670,8 +674,8 @@ curl -s -H "Authorization: Bearer <token>" http://127.0.0.1:8000/pipelines
 
 ```bash
 uv sync --frozen --extra dev --extra web --extra llm-openai --extra llm-anthropic --extra provenance
-uv run ruff check loom web tests ci benchmarks
-uv run ruff format --check loom web tests ci benchmarks
+uv run ruff check loom web tests ci benchmarks examples
+uv run ruff format --check loom web tests ci benchmarks examples
 uv run mypy loom
 uv run pytest                          # coverage is on by default via pyproject
 ```
@@ -696,7 +700,21 @@ CI is [`.github/workflows/regression.yml`](.github/workflows/regression.yml) (Gi
    [`ci/check_mcp_isolation.py`](ci/check_mcp_isolation.py) (no `loom.mcp` imports from `loom/core`,
    `loom/server`, `loom/app`).
 5. `eval-selector` — offline selector accuracy gate (`--threshold 0.8`).
-6. `docker` — builds the image from the frozen lock and smoke-tests `loom --version` (no push).
+6. `docker` — builds the image from the frozen lock, smoke-tests `loom --version`, and runs the
+   synthetic pipeline through real Nextflow inside the image (no Docker socket needed; local executor).
+
+**Real pipeline smoke:** [`examples/synthetic-rnaseq/README.md`](examples/synthetic-rnaseq/README.md)
+contains the deterministic fixture (12 genes, six samples, ~10k reads) and its generator. Run it
+locally after Docker is up:
+
+```bash
+docker run --rm -v "$PWD:/workspace" -w /workspace \
+  -e PYTHONPATH=/workspace \
+  -e LOOM_REGISTRY_PATH=/workspace/examples/synthetic-rnaseq/registry \
+  -e LOOM_REFERENCES_PATH=/workspace/examples/synthetic-rnaseq/references.yaml \
+  --entrypoint bash loom:ci -lc \
+  'PYTHONPATH=/workspace /app/.venv/bin/loom reproduce examples/synthetic-rnaseq/paper.yaml --profile local'
+```
 
 **Selector benchmark:** [`benchmarks/eval_selector/run_eval.py`](benchmarks/eval_selector/run_eval.py)
 scores 24 cases (12 RNA-seq DE, 12 16S soil) against the offline keyword fallback with an accuracy gate

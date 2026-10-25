@@ -58,7 +58,13 @@ def _check_schema_version(value: int) -> int:
 
 
 class NextflowSpec(BaseModel):
-    """nf-core pipeline pin (§6.1). Revision must be pinned."""
+    """Nextflow project pin (§6.1).
+
+    `pipeline` is either a remote project (`nf-core/rnaseq`) or a
+    repository-relative local `.nf` script. A local script is resolved to an
+    absolute path by the runner and launched without `-revision`; the revision
+    field remains required so every manifest has an explicit source pin.
+    """
 
     model_config = ConfigDict(extra="forbid")
 

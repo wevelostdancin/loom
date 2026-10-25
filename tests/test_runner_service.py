@@ -24,7 +24,11 @@ from loom.core.config import LoomConfig
 from loom.queue.worker import run_once
 from loom.registry.loader import AnalysisSpec
 from loom.server.api import create_app
-from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.runner_service import (
+    RunResult,
+    SessionRunnerService,
+    _resolve_manifest_inputs,
+)
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
 
@@ -83,6 +87,31 @@ class FakeRunner:
             if self.block:
                 self.release.wait(timeout=30)  # blocks the "old server" mid-run
         return RunResult(run_id=run_id, work_dir=work_dir, exit_code=self.exit_code)
+
+
+def test_relative_inputs_resolve_against_manifest_dir(tmp_path) -> None:
+    """CLI/server runs must resolve analysis inputs from the manifest directory."""
+    data = tmp_path / "data"
+    data.mkdir()
+    sheet = data / "samplesheet.csv"
+    sheet.write_text("sample,fastq_1\nC1,reads/C1.fastq\n", encoding="utf-8")
+    analysis = AnalysisSpec.model_validate(
+        {
+            "schema_version": 1,
+            "session": "sess-inputs",
+            "inputs": {
+                "samplesheet": "data/samplesheet.csv",
+                "missing": "data/missing.csv",
+                "absolute": str(sheet),
+            },
+        }
+    )
+
+    resolved = _resolve_manifest_inputs(analysis, tmp_path)
+
+    assert resolved.inputs["samplesheet"] == str(sheet.resolve())
+    assert resolved.inputs["missing"] == "data/missing.csv"
+    assert resolved.inputs["absolute"] == str(sheet)
 
 
 def make_service(

@@ -54,8 +54,8 @@ jobs:
 
       - name: Lint (ruff)
         run: |
-          uv run --frozen ruff check loom web tests ci benchmarks
-          uv run --frozen ruff format --check loom web tests ci benchmarks
+          uv run --frozen ruff check loom web tests ci benchmarks examples
+          uv run --frozen ruff format --check loom web tests ci benchmarks examples
 
       - name: Type check (mypy)
         run: uv run --frozen mypy loom
@@ -223,3 +223,11 @@ jobs:
 
       - name: Smoke test image
         run: docker run --rm loom:ci loom --version
+
+      # The first real Nextflow execution in CI. The image supplies Nextflow,
+      # Python and the JVM; the checkout supplies the local pipeline, synthetic
+      # reads and the pinned fixture reference. No Docker socket is needed:
+      # this pipeline uses Nextflow's local executor.
+      - name: Synthetic pipeline (real Nextflow, local executor)
+        run: |
+          docker run --rm -v "$PWD:/workspace" -w /workspace -e PYTHONPATH=/workspace -e LOOM_REGISTRY_PATH=/workspace/examples/synthetic-rnaseq/registry -e LOOM_REFERENCES_PATH=/workspace/examples/synthetic-rnaseq/references.yaml --entrypoint bash loom:ci -lc 'PYTHONPATH=/workspace /app/.venv/bin/loom reproduce examples/synthetic-rnaseq/paper.yaml --profile local'

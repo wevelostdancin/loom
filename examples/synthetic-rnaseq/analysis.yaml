@@ -1,0 +1,22 @@
+# A convenient analysis manifest for the synthetic pipeline.
+# Paths are relative to the repository root, which is where the example is
+# intended to be launched. Use paper.yaml for the deterministic reproduction
+# path with expected results and a verdict.
+schema_version: 1
+pipeline: synthetic-rnaseq
+session: synthetic-rnaseq
+inputs:
+  samplesheet: data/samplesheet.csv
+reference:
+  organism: Synthetic_yeast
+  assembly: SYNTH-1.0
+  source: Loom synthetic fixture
+  source_release: "v1"
+parameters:
+  min_read_length: 30
+  de_log2fc_threshold: 1.0
+hitl:
+  approve_plan: false
+  approve_params: false
+  approve_conclusion: false
+follow_up: null

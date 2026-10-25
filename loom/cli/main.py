@@ -138,7 +138,7 @@ def run(
             raise typer.Exit(code=1)
         typer.echo(
             f"pipeline: {pipeline.name} {pipeline.version} "
-            f"(nf-core pin: {pipeline.nextflow.pipeline}@{pipeline.nextflow.revision})"
+            f"(source: {pipeline.nextflow.pipeline}@{pipeline.nextflow.revision})"
         )
     elif not task:
         # Selector path (WP1): no bespoke branch — the same graph select node

@@ -1,0 +1,40 @@
+# Deterministic full-cycle test: pipeline + pinned synthetic reference +
+# expected DE results + verdict + report + RO-Crate. It is not a paper
+# reproduction in the scientific sense; the DOI/source fields are deliberately
+# omitted because this is a platform fixture.
+schema_version: 1
+
+paper:
+  title: "Synthetic RNA-seq platform test"
+  url: "https://example.invalid/loom/synthetic-rnaseq"
+  authors: ["Loom synthetic fixture"]
+  year: 2026
+
+analysis:
+  pipeline: synthetic-rnaseq
+  session: synthetic-rnaseq
+  inputs:
+    samplesheet: data/samplesheet.csv
+  reference:
+    organism: Synthetic_yeast
+    assembly: SYNTH-1.0
+    source: Loom synthetic fixture
+    source_release: "v1"
+  parameters:
+    min_read_length: 30
+    de_log2fc_threshold: 1.0
+  expected_results:
+    de_genes: expected/de_genes.txt
+    log2fc: expected/log2fc.tsv
+    metrics:
+      overlap_de_genes: 0.8
+      log2fc_correlation: 0.9
+  hitl:
+    approve_plan: false
+    approve_params: false
+    approve_conclusion: false
+
+notes: >
+  Twelve synthetic genes, six samples, exact 31-mer quantification. The
+  pipeline exercises the Loom runner, reference pinning, outputs, metrics,
+  report and RO-Crate while staying tiny enough for a laptop.
