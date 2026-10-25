@@ -30,7 +30,9 @@ def default_runner_fn(
     """
     handle = run_pipeline(request, nextflow_config, run_id=run_id, work_dir=work_dir, resume=resume)
     try:
-        exit_code = wait(handle)
+        # A hung pipeline must not own the session (and its concurrency slot)
+        # forever: the cap comes from LoomConfig.timeout_seconds.
+        exit_code = wait(handle, timeout_s=getattr(nextflow_config, "run_timeout_s", None))
     finally:
         # Leak guard (audit T11.4): even if wait() is never reached or raises,
         # the handle must not stay registered in _ACTIVE_RUNS forever.

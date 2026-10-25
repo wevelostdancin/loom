@@ -14,6 +14,8 @@ export interface SseFrame {
   id: string | null;
   event: string | null;
   data: string;
+  /** Server-side timestamp of the stored event (the `ts:` field). */
+  ts: string | null;
 }
 
 export interface ParsedSse {
@@ -37,6 +39,7 @@ export function parseSse(buffer: string): ParsedSse {
     if (!block.trim()) continue;
     let id: string | null = null;
     let event: string | null = null;
+    let ts: string | null = null;
     const data: string[] = [];
     for (const line of block.split("\n")) {
       if (!line || line.startsWith(":")) continue;
@@ -46,9 +49,10 @@ export function parseSse(buffer: string): ParsedSse {
       const value = raw.startsWith(" ") ? raw.slice(1) : raw;
       if (field === "id") id = value;
       else if (field === "event") event = value;
+      else if (field === "ts") ts = value || null;
       else if (field === "data") data.push(value);
     }
-    if (data.length > 0) frames.push({ id, event, data: data.join("\n") });
+    if (data.length > 0) frames.push({ id, event, data: data.join("\n"), ts });
   }
   return { frames, rest };
 }
@@ -83,7 +87,9 @@ export function toSessionEvent(frame: SseFrame): SessionEvent | null {
       seq: Number(frame.id ?? 0),
       kind: frame.event,
       payload,
-      created_at: null,
+      // Without this the live transcript has no timestamps or step
+      // durations until a reload replays the journal.
+      created_at: frame.ts,
     };
   } catch {
     return null;

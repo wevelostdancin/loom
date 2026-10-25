@@ -1,8 +1,16 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { api } from "../api/client";
 import type { PipelineListResponse, PipelineSummary } from "../api/types";
 import { Icon } from "../components/Icons";
+import { plural } from "../lib/format";
+import { Badge } from "../ui/Badge";
+import { Button } from "../ui/Button";
+import { DataTable, type DataTableColumn } from "../ui/DataTable";
+import { EmptyState } from "../ui/EmptyState";
+import { IconButton } from "../ui/IconButton";
+import { PageHeader } from "../ui/PageHeader";
+import { Toolbar } from "../ui/Toolbar";
 
 import "./PipelinesView.css";
 
@@ -10,78 +18,75 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function plural(count: number, one: string, few: string, many: string): string {
-  const mod10 = count % 10;
-  const mod100 = count % 100;
-  if (mod10 === 1 && mod100 !== 11) return one;
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
-  return many;
+function keyOf(entry: PipelineSummary): string {
+  return `${entry.name}@${entry.version}`;
 }
 
-function PipelineCard({ entry }: { entry: PipelineSummary }) {
+function chips(values: readonly string[], emptyLabel: string): ReactNode {
+  if (values.length === 0) return <span className="pv-muted">{emptyLabel}</span>;
   return (
-    <article className="panel pv-card">
-      <div className="pv-card-head">
-        <h3 className="pv-name mono" title={entry.name}>
-          {entry.name}
-        </h3>
-        <span className="chip pv-version">v{entry.version}</span>
-      </div>
-      <p className="pv-description">
-        {entry.description.trim() ? entry.description : "Описание не указано."}
-      </p>
-      <dl className="pv-facts">
-        <div className="pv-fact">
-          <dt>Тип анализа</dt>
-          <dd>
-            <span className="pv-type mono">{entry.analysis_type}</span>
-          </dd>
-        </div>
-        <div className="pv-fact">
-          <dt>Входные данные</dt>
-          <dd>
-            {entry.input_types.length > 0 ? (
-              <span className="pv-chips">
-                {entry.input_types.map((inputType) => (
-                  <span className="chip" key={inputType}>
-                    {inputType}
-                  </span>
-                ))}
-              </span>
-            ) : (
-              <span className="pv-muted">—</span>
-            )}
-          </dd>
-        </div>
-        <div className="pv-fact">
-          <dt>Организмы</dt>
-          <dd>
-            {entry.organism_scope.length > 0 ? (
-              <span className="pv-chips">
-                {entry.organism_scope.map((organism) => (
-                  <span className="chip" key={organism}>
-                    {organism}
-                  </span>
-                ))}
-              </span>
-            ) : (
-              <span className="pv-muted">не ограничен</span>
-            )}
-          </dd>
-        </div>
-      </dl>
-      <div className="pv-card-foot">
-        {entry.reference_required ? (
-          <span className="chip" data-tone="wait">
-            нужен референс
-          </span>
-        ) : (
-          <span className="chip">без референса</span>
-        )}
-      </div>
-    </article>
+    <span className="pv-chips">
+      {values.map((value) => (
+        <Badge key={value}>{value}</Badge>
+      ))}
+    </span>
   );
 }
+
+const COLUMNS: readonly DataTableColumn<PipelineSummary>[] = [
+  {
+    id: "name",
+    header: "Пайплайн",
+    className: "pv-name-cell",
+    cell: (entry) => (
+      <span className="mono pv-name" title={entry.name}>
+        {entry.name}
+      </span>
+    ),
+    sortValue: (entry) => entry.name,
+  },
+  {
+    id: "version",
+    header: "Версия",
+    headerClassName: "pv-col-version",
+    className: "pv-version mono",
+    cell: (entry) => `v${entry.version}`,
+    sortValue: (entry) => entry.version,
+  },
+  {
+    id: "analysis_type",
+    header: "Тип анализа",
+    headerClassName: "pv-col-type",
+    className: "pv-type mono",
+    cell: (entry) => entry.analysis_type,
+    sortValue: (entry) => entry.analysis_type,
+  },
+  {
+    id: "inputs",
+    header: "Входные данные",
+    headerClassName: "pv-col-inputs",
+    className: "pv-chips-cell",
+    cell: (entry) => chips(entry.input_types, "—"),
+  },
+  {
+    id: "organisms",
+    header: "Организмы",
+    headerClassName: "pv-col-organisms",
+    className: "pv-chips-cell",
+    cell: (entry) => chips(entry.organism_scope, "не ограничен"),
+  },
+  {
+    id: "reference",
+    header: "Референс",
+    headerClassName: "pv-col-reference",
+    cell: (entry) =>
+      entry.reference_required ? (
+        <Badge tone="wait">нужен референс</Badge>
+      ) : (
+        <Badge>без референса</Badge>
+      ),
+  },
+];
 
 export function PipelinesView() {
   const [data, setData] = useState<PipelineListResponse | null>(null);
@@ -89,6 +94,7 @@ export function PipelinesView() {
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [query, setQuery] = useState("");
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -122,6 +128,11 @@ export function PipelinesView() {
     );
   }, [entries, needle]);
 
+  const selected = useMemo(
+    () => filtered.find((entry) => keyOf(entry) === selectedKey) ?? null,
+    [filtered, selectedKey],
+  );
+
   const hasQuery = query.trim() !== "";
   const countLabel = loading
     ? "Загружаю реестр…"
@@ -132,30 +143,37 @@ export function PipelinesView() {
 
   return (
     <div className="content-wide pv">
-      <header className="pv-head">
-        <div>
-          <h2 className="pv-title">Реестр пайплайнов</h2>
-          <p className="pv-sub">
+      <PageHeader
+        title="Реестр пайплайнов"
+        description={
+          <>
             Пайплайны из каталога <code>pipelines/</code>, доступные Loom. Пайплайн и параметры
-            запуска утверждаются оператором до старта.
-          </p>
-        </div>
-        <button
-          type="button"
-          className="icon-btn"
-          aria-label="Обновить реестр"
-          title="Обновить"
-          onClick={retry}
-          disabled={loading}
-        >
-          <Icon name="refresh" size={15} className={loading ? "pv-spin" : undefined} />
-        </button>
-      </header>
+            запуска утверждаются оператором до старта. Выберите строку, чтобы увидеть детали.
+          </>
+        }
+        actions={
+          <IconButton
+            label="Обновить реестр"
+            size="sm"
+            spinning={loading}
+            onClick={retry}
+            disabled={loading}
+          >
+            <Icon name="refresh" size={15} />
+          </IconButton>
+        }
+      />
 
-      <div className="pv-toolbar">
+      <Toolbar
+        end={
+          <span className="pv-count" aria-live="polite">
+            {countLabel}
+          </span>
+        }
+      >
         <label className="search pv-search">
           <Icon name="search" size={14} />
-          <span className="pv-sr-only">Поиск по пайплайнам</span>
+          <span className="ui-sr-only">Поиск по пайплайнам</span>
           <input
             type="search"
             value={query}
@@ -164,39 +182,37 @@ export function PipelinesView() {
             autoComplete="off"
           />
         </label>
-        <span className="pv-count" aria-live="polite">
-          {countLabel}
-        </span>
-      </div>
+      </Toolbar>
 
       {error ? (
-        <section className="panel pv-warning" role="alert" aria-labelledby="pv-load-error-title">
-          <div className="panel-head pv-warning-head">
-            <Icon name="alert" size={15} />
-            <span id="pv-load-error-title">Не удалось загрузить реестр</span>
-          </div>
-          <div className="panel-body pv-warning-body">
-            <p className="pv-warning-text">{error}</p>
-            <button type="button" className="btn btn-sm" onClick={retry}>
-              Повторить
-            </button>
-          </div>
+        <section className="panel">
+          <EmptyState
+            tone="error"
+            icon={<Icon name="alert" size={20} />}
+            title="Не удалось загрузить реестр"
+            description={error}
+            action={
+              <Button size="sm" onClick={retry}>
+                Повторить
+              </Button>
+            }
+          />
         </section>
       ) : null}
 
       {loaderErrors.length > 0 ? (
-        <section className="panel pv-warning" aria-labelledby="pv-loader-errors-title">
-          <div className="panel-head pv-warning-head">
-            <Icon name="alert" size={15} />
-            <span id="pv-loader-errors-title">Файлы реестра с ошибками</span>
-            <span className="chip" data-tone="err">
-              {loaderErrors.length}
-            </span>
-          </div>
-          <div className="panel-body">
-            <p className="pv-warning-text">
-              Эти манифесты пропущены при загрузке реестра. Исправьте файл и обновите список.
-            </p>
+        <section className="panel" aria-labelledby="pv-loader-errors-title">
+          <EmptyState
+            tone="warning"
+            icon={<Icon name="alert" size={20} />}
+            title={<span id="pv-loader-errors-title">Файлы реестра с ошибками</span>}
+            description="Эти манифесты пропущены при загрузке реестра. Исправьте файл и обновите список."
+            action={
+              <Button size="sm" onClick={retry} disabled={loading}>
+                Обновить список
+              </Button>
+            }
+          >
             <ul className="pv-error-list">
               {loaderErrors.map((item, index) => (
                 <li className="pv-error" key={`${item.path}-${index}`}>
@@ -205,63 +221,122 @@ export function PipelinesView() {
                 </li>
               ))}
             </ul>
-          </div>
+          </EmptyState>
         </section>
       ) : null}
 
       {loading && data === null ? (
-        <>
-          <div className="pv-sr-only" role="status">
-            Загружаю реестр пайплайнов…
-          </div>
-          <div className="pv-grid" aria-hidden="true">
-            {[0, 1, 2].map((index) => (
-              <div className="panel pv-skeleton-card" key={index}>
-                <div className="skeleton pv-skel pv-skel-title" />
-                <div className="skeleton pv-skel" />
-                <div className="skeleton pv-skel pv-skel-short" />
-                <div className="skeleton pv-skel pv-skel-meta" />
-                <div className="skeleton pv-skel pv-skel-meta" />
-              </div>
-            ))}
-          </div>
-        </>
+        <section className="panel pv-panel">
+          <DataTable
+            label="Реестр пайплайнов"
+            columns={COLUMNS}
+            rows={entries}
+            rowKey={(entry) => keyOf(entry)}
+            loading
+            loadingRows={5}
+            loadingLabel="Загружаю реестр пайплайнов…"
+            containerClassName="pv-table"
+          />
+        </section>
       ) : null}
 
       {!loading && data !== null && entries.length === 0 && !error ? (
-        <div className="panel">
-          <div className="empty pv-empty">
-            <div>
-              <div className="empty-title">Реестр пуст</div>
-              Добавьте манифест <code>pipeline.yaml</code> в каталог <code>pipelines/</code> — он
-              появится здесь после обновления.
-            </div>
-          </div>
-        </div>
+        <section className="panel">
+          <EmptyState
+            icon={<Icon name="pipelines" size={20} />}
+            title="Реестр пуст"
+            description={
+              <>
+                Добавьте манифест <code>pipeline.yaml</code> в каталог <code>pipelines/</code> — он
+                появится здесь после обновления.
+              </>
+            }
+            action={
+              <Button size="sm" onClick={retry}>
+                Обновить реестр
+              </Button>
+            }
+          />
+        </section>
       ) : null}
 
-      {!loading && data !== null && entries.length > 0 && filtered.length === 0 ? (
-        <div className="panel">
-          <div className="empty pv-empty">
-            <div>
-              <div className="empty-title">Ничего не найдено</div>
-              Попробуйте другой запрос — поиск идёт по названию, описанию и типу анализа.
-              <div>
-                <button type="button" className="btn btn-sm pv-reset" onClick={() => setQuery("")}>
-                  Сбросить поиск
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+      {!loading && entries.length > 0 && filtered.length === 0 ? (
+        <section className="panel">
+          <EmptyState
+            title="Ничего не найдено"
+            description="Поиск идёт по названию, описанию и типу анализа. Попробуйте другой запрос."
+            action={
+              <Button size="sm" onClick={() => setQuery("")}>
+                Сбросить поиск
+              </Button>
+            }
+          />
+        </section>
       ) : null}
 
       {filtered.length > 0 ? (
-        <div className="pv-grid">
-          {filtered.map((entry) => (
-            <PipelineCard entry={entry} key={`${entry.name}@${entry.version}`} />
-          ))}
-        </div>
+        <>
+          <section className="panel pv-panel">
+            <DataTable
+              label="Реестр пайплайнов"
+              columns={COLUMNS}
+              rows={filtered}
+              rowKey={(entry) => keyOf(entry)}
+              busy={loading}
+              onRowActivate={(entry) =>
+                setSelectedKey((previous) => (previous === keyOf(entry) ? null : keyOf(entry)))
+              }
+              isRowActive={(entry) => keyOf(entry) === selectedKey}
+              containerClassName="pv-table"
+            />
+          </section>
+
+          {selected ? (
+            <section className="panel pv-detail" aria-labelledby="pv-detail-title">
+              <div className="panel-head pv-detail-head">
+                <h2 className="pv-detail-title" id="pv-detail-title">
+                  {selected.name}
+                </h2>
+                <Badge>v{selected.version}</Badge>
+                <span className="pv-spacer" />
+                <IconButton label="Закрыть детали" size="sm" onClick={() => setSelectedKey(null)}>
+                  <Icon name="close" size={14} />
+                </IconButton>
+              </div>
+              <div className="panel-body pv-detail-body">
+                <p className="pv-detail-description">
+                  {selected.description.trim() ? selected.description : "Описание не указано."}
+                </p>
+                <dl className="pv-facts">
+                  <div className="pv-fact">
+                    <dt>Тип анализа</dt>
+                    <dd>
+                      <span className="mono pv-type">{selected.analysis_type}</span>
+                    </dd>
+                  </div>
+                  <div className="pv-fact">
+                    <dt>Входные данные</dt>
+                    <dd>{chips(selected.input_types, "—")}</dd>
+                  </div>
+                  <div className="pv-fact">
+                    <dt>Организмы</dt>
+                    <dd>{chips(selected.organism_scope, "не ограничен")}</dd>
+                  </div>
+                  <div className="pv-fact">
+                    <dt>Референс</dt>
+                    <dd>
+                      {selected.reference_required ? (
+                        <Badge tone="wait">нужен референс</Badge>
+                      ) : (
+                        <Badge>без референса</Badge>
+                      )}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+            </section>
+          ) : null}
+        </>
       ) : null}
     </div>
   );

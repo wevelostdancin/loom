@@ -183,6 +183,16 @@ def build_params_file(
             continue
         content[key] = value
     content["outdir"] = str(outdir) if outdir is not None else content.get("outdir", "results")
+    if reference is not None and reference.params:
+        # The registry entry declares data-plane files: launching without their
+        # resolved paths would let the pipeline silently use its own reference.
+        unresolved = sorted(set(reference.params) - set(inputs))
+        if unresolved:
+            raise ValueError(
+                "reference data plane not resolved for this launch: nextflow "
+                f"parameter(s) {', '.join(unresolved)} are declared by the registry "
+                "entry but no path was supplied"
+            )
     if reference is not None:
         content["reference"] = {
             "organism": reference.organism,

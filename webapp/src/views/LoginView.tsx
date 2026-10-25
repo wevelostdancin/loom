@@ -18,7 +18,7 @@ export function LoginView({
     return (
       <div className="login">
         <div className="login-card">
-          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
+          <div className="login-brand">
             <Icon name="logo" size={32} />
             <h1 className="login-title">Loom</h1>
           </div>
@@ -52,7 +52,7 @@ export function LoginView({
           setBusy(false);
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
+        <div className="login-brand">
           <Icon name="logo" size={32} />
           <h1 className="login-title">Loom</h1>
         </div>
@@ -72,11 +72,15 @@ export function LoginView({
             placeholder="••••••••"
           />
         </div>
-        {error ? <p className="form-error">{error}</p> : null}
+        {error ? (
+          <p className="form-error" role="alert">
+            {error}
+          </p>
+        ) : null}
         <button type="submit" className="btn btn-primary" disabled={busy || !token.trim()}>
           {busy ? "Проверяю…" : "Войти"}
         </button>
-        <p className="login-hint" style={{ marginTop: 16, marginBottom: 0, fontSize: 11 }}>
+        <p className="login-hint login-foot">
           Подсказка: запустите <code>loom serve</code> без токена для локальной работы или откройте
           <code> /#token=…</code> — фрагмент не попадает в логи сервера.
         </p>

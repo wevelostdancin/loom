@@ -91,20 +91,22 @@ def _extract_agent_outputs(messages: Sequence[Any]) -> dict[str, str]:
 
 
 def _manifest_dir(values: Mapping[str, Any], explicit: str | Path | None) -> Path:
-    """Directory the manifest's ``expected_results`` paths are relative to.
+    """Directory the manifest's expected_results paths are relative to.
 
-    Resolution order (§12): the driver-supplied ``manifest_dir`` argument,
-    then a ``manifest_dir`` entry in the graph state, then the process cwd.
-    The cwd fallback keeps the HTTP path working when an ``analysis.yaml`` is
-    submitted as text (there is no manifest file to anchor to); callers that
-    read a manifest from disk should pass its directory explicitly.
+    Resolution order (§12): the driver-supplied manifest_dir argument, then a
+    manifest_dir entry in the graph state. There is deliberately no cwd
+    fallback: resolving a paper's files against the server's working
+    directory can compare a run against the wrong file.
     """
     if explicit is not None:
         return Path(explicit)
     from_state = values.get("manifest_dir")
     if isinstance(from_state, (str, Path)):
         return Path(from_state)
-    return Path.cwd()
+    raise ValueError(
+        "manifest_dir is required to resolve analysis.expected_results; "
+        "refusing to use the process cwd"
+    )
 
 
 def _explained(values: Mapping[str, Any]) -> str | None:
@@ -150,16 +152,19 @@ def finalize_provenance(
         context: ``(analysis, pipeline, registry)`` resolved by the driver.
         manifest_dir: Directory the analysis manifest lives in; used to
             resolve ``analysis.expected_results`` paths. When omitted, a
-            ``manifest_dir`` graph-state value is used, then the process cwd
-            (an HTTP-submitted ``analysis.yaml`` has no on-disk manifest).
+            ``manifest_dir`` graph-state value is used. There is no cwd
+            fallback: file-backed expected results require an explicit anchor.
 
     """
     values = snapshot.values or {}
     analysis, pipeline, registry = context
-    base_dir = _manifest_dir(values, manifest_dir)
+    run_result = values.get("run_result") or {}
+    exit_code = run_result.get("exit_code", 0)
+    failed_run = exit_code not in (None, 0)
     ground_truth: Mapping[str, Any] | None = analysis.ground_truth
     expected_thresholds: dict[str, float] = {}
     if analysis.expected_results is not None:
+        base_dir = _manifest_dir(values, manifest_dir)
         loaded = load_expected_results(analysis.expected_results, base_dir)
         declared_thresholds = loaded.pop("thresholds", {})
         expected_thresholds = {
@@ -232,29 +237,44 @@ def finalize_provenance(
     analysis_type = pipeline.analysis_type if pipeline is not None else None
     interventions = list(values.get("interventions") or [])
     outputs = dict(values.get("outputs") or {})
+    # A failed run has no explanation in the state by construction: record the
+    # exit code so the verdict is «not reproduced (explained)» instead of an
+    # unexplained failure that the report cannot justify (12).
+    explained = _explained(values)
+    if explained is None and failed_run:
+        explained = f"pipeline failed (exit_code={exit_code})"
     result = compute_verdict(
         ground_truth,
         outputs,
         thresholds,
         interventions,
         analysis_type=analysis_type,
-        explained=_explained(values),
+        explained=explained,
     )
-    store.save_verdict(
-        session_id,
-        result.verdict.value,
-        json.dumps(thresholds, ensure_ascii=False),
-        len(interventions),
-    )
-    events.publish(
-        session_id,
-        "verdict",
-        {"verdict": result.verdict.value, "interventions_count": len(interventions)},
-    )
+    if result.metrics or failed_run:
+        store.save_verdict(
+            session_id,
+            result.verdict.value,
+            json.dumps(thresholds, ensure_ascii=False),
+            len(interventions),
+        )
+        events.publish(
+            session_id,
+            "verdict",
+            {"verdict": result.verdict.value, "interventions_count": len(interventions)},
+        )
+    else:
+        # No threshold produced a metric: persisting a negative verdict would
+        # turn a configuration mistake into an audit record. The report still
+        # says that no metric was computed.
+        logger.warning(
+            "session %s: no metric could be evaluated (thresholds: %s) — verdict skipped",
+            session_id,
+            sorted(thresholds),
+        )
 
     artifacts = LocalStore(config.artifact_root)
     artifact_refs: dict[str, str] = {}
-    run_result = values.get("run_result") or {}
     work_dir = run_result.get("work_dir") or values.get("work_dir")
     trace_path = Path(work_dir) / "trace.txt" if work_dir else None
 

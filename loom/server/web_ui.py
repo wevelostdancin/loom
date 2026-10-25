@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 
 from loom.core.config import LoomConfig
 from loom.provenance.artifacts import LocalStore
+from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SESSION_STATUSES, SessionStore
 
 __all__ = [
@@ -175,6 +176,13 @@ class SessionStateResponse(BaseModel):
     event_count: int
     pending: dict[str, Any] | None = None
     verdict: dict[str, Any] | None = None
+
+
+class SessionCancelResponse(BaseModel):
+    """Result of ``POST /sessions/{session_id}/cancel`` (idempotent)."""
+
+    session_id: str
+    status: str
 
 
 class JournalEvent(BaseModel):
@@ -414,6 +422,7 @@ def build_private_router(
     store: SessionStore,
     artifacts: LocalStore,
     verify: Callable[..., Any],
+    service: SessionRunnerService | None = None,
 ) -> APIRouter:
     """Read endpoints the SPA needs, guarded by the shared auth dependency.
 
@@ -422,9 +431,13 @@ def build_private_router(
         store: Durable session store.
         artifacts: Artifact store backing ``/artifacts``.
         verify: Auth dependency from the app factory — bearer **or** cookie.
+        service: Session runner service used by the cancel action; None →
+            resolved from ``request.app.state.service`` at call time (keeps
+            routers built by older call sites working).
 
     Returns:
-        Router with the session browser, journal, artifacts and batches.
+        Router with the session browser, journal, artifacts, batches and
+        ``POST /sessions/{session_id}/cancel``.
 
     """
     del config  # reserved for feature flags; keeps the call site explicit
@@ -486,6 +499,24 @@ def build_private_router(
             pending=_pending(store, session_id),
             verdict=_verdict(store, session_id),
         )
+
+    @router.post("/sessions/{session_id}/cancel", response_model=SessionCancelResponse)
+    def cancel_session(session_id: str, request: Request) -> SessionCancelResponse:
+        """Cancel a session; terminal sessions are returned unchanged (idempotent).
+
+        Delegates to :meth:`SessionRunnerService.cancel_session`, which moves
+        pending/waiting/running sessions to ``cancelled`` (SIGTERM for a live
+        Nextflow run) and returns ``done``/``failed``/``cancelled`` untouched.
+        The service publishes the terminal SSE event itself; nothing is
+        duplicated here.
+        """
+        _get_session(store, session_id)
+        runner = service if service is not None else request.app.state.service
+        try:
+            status = runner.cancel_session(session_id)
+        except ValueError:  # deleted between the 404 check and the service call
+            raise HTTPException(status_code=404, detail=f"unknown session: {session_id}") from None
+        return SessionCancelResponse(session_id=session_id, status=status)
 
     @router.get("/sessions/{session_id}/journal", response_model=JournalPage)
     def session_journal(

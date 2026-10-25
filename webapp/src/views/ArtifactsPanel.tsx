@@ -2,6 +2,10 @@ import { artifactPath } from "../api/client";
 import type { ArtifactItem } from "../api/types";
 import { Icon } from "../components/Icons";
 import { formatBytes } from "../lib/format";
+import { Badge } from "../ui/Badge";
+import { buttonClassName } from "../ui/Button";
+import { EmptyState } from "../ui/EmptyState";
+
 import "./ArtifactsPanel.css";
 
 const ARTIFACT_LABELS: Record<string, string> = {
@@ -30,12 +34,21 @@ export function ArtifactsPanel({
           Артефакты
         </h2>
         {sessionId && artifacts.length > 0 ? (
-          <span className="chip artifacts-count">{artifacts.length}</span>
+          <Badge className="artifacts-count">{artifacts.length}</Badge>
         ) : null}
       </div>
 
       {!sessionId || artifacts.length === 0 ? (
-        <div className="empty artifacts-empty">Артефактов пока нет</div>
+        <EmptyState
+          compact
+          className="artifacts-empty"
+          title="Артефактов пока нет"
+          description={
+            sessionId
+              ? "Файлы появятся после запуска процессов."
+              : "Откройте анализ, чтобы увидеть его файлы."
+          }
+        />
       ) : (
         <ul className="artifact-list">
           {artifacts.map((artifact) => {
@@ -52,16 +65,15 @@ export function ArtifactsPanel({
                   <span className="artifact-size mono">{formatBytes(artifact.size)}</span>
                   {artifact.exists ? (
                     <a
-                      className="btn btn-ghost btn-sm"
+                      className={buttonClassName({ variant: "ghost", size: "sm" })}
                       href={artifactPath(sessionId, artifact.key)}
                       download={artifact.key.split("/").pop() ?? "artifact"}
-                      aria-label={`Скачать: ${label}`}
                     >
-                      <Icon name="download" size={13} />
+                      <Icon name="download" size={14} />
                       Скачать
                     </a>
                   ) : (
-                    <span className="artifact-missing">нет на диске</span>
+                    <Badge tone="idle">нет на диске</Badge>
                   )}
                 </div>
               </li>

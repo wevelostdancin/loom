@@ -1,0 +1,157 @@
+/**
+ * Responsive invariants — no pixel baselines, just geometry.
+ *
+ * The visual suite only covers 1440×900; these checks prove the drawer, the
+ * mobile navigation and the composer stay inside the viewport at the widths
+ * where the old shell used to leak a 50px strip or collide with the tabs.
+ */
+
+import { expect, test, type Page } from "@playwright/test";
+
+import { DONE_ID, stubApi } from "./support/api";
+
+const FROZEN_NOW = new Date("2026-10-23T12:00:00Z");
+
+async function open(page: Page, hash = ""): Promise<void> {
+  await page.clock.setFixedTime(FROZEN_NOW);
+  await stubApi(page);
+  await page.goto(`/${hash}`);
+  await page.locator(".main-head").waitFor();
+  await page.evaluate(() => document.fonts.ready);
+}
+
+async function expectNoPageOverflow(page: Page): Promise<void> {
+  const { scrollWidth, clientWidth } = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+  }));
+  expect(scrollWidth, "page must not scroll horizontally").toBeLessThanOrEqual(clientWidth + 1);
+}
+
+async function expectInsideViewport(page: Page, selector: string): Promise<void> {
+  const box = await page.locator(selector).first().boundingBox();
+  expect(box, `${selector} has a box`).not.toBeNull();
+  if (!box) return;
+  const viewport = page.viewportSize();
+  expect(box.x, `${selector} starts inside`).toBeGreaterThanOrEqual(-1);
+  expect(box.x + box.width, `${selector} ends inside`).toBeLessThanOrEqual(
+    (viewport?.width ?? 0) + 1,
+  );
+}
+
+test.describe("responsive shell", () => {
+  test("1440: desktop grid, resizer, no overflow", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await open(page, `#/s/${DONE_ID}/transcript`);
+    await expect(page.locator(".tx")).toBeVisible();
+    await expect(page.locator(".sidebar")).toBeVisible();
+    await expect(page.locator(".sidebar-resizer")).toBeVisible();
+    await expect(page.locator(".mobile-nav")).toHaveCount(0);
+    await expect(page.locator(".rail")).toBeVisible();
+    await expectNoPageOverflow(page);
+    await expectInsideViewport(page, ".composer");
+  });
+
+  test("1280: inspector dock is visible and clears the composer", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await open(page, `#/s/${DONE_ID}/transcript`);
+    await page.getByRole("button", { name: "Показать ход выполнения" }).click();
+    const inspector = page.locator(".inspector");
+    await expect(inspector).toBeVisible();
+    const dock = await inspector.boundingBox();
+    const composer = await page.locator(".composer").boundingBox();
+    expect(dock, "dock box").not.toBeNull();
+    expect(composer, "composer box").not.toBeNull();
+    if (dock && composer) {
+      expect(composer.x + composer.width).toBeLessThanOrEqual(dock.x + 1);
+    }
+    await expectNoPageOverflow(page);
+  });
+
+  test("1024: drawer is fully offscreen, opens over a scrim, closes on Escape", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1024, height: 800 });
+    await open(page, `#/s/${DONE_ID}/transcript`);
+    const sidebar = page.locator(".sidebar");
+    const closed = await sidebar.boundingBox();
+    expect(closed, "drawer has a box").not.toBeNull();
+    expect(
+      (closed?.x ?? 0) + (closed?.width ?? 0),
+      "closed drawer is fully left",
+    ).toBeLessThanOrEqual(1);
+    expect(await sidebar.evaluate((element) => (element as HTMLElement).inert)).toBe(true);
+
+    await page.getByRole("button", { name: "Открыть список анализов" }).click();
+    await expect(page.locator(".scrim")).toBeVisible();
+    await expect
+      .poll(async () => (await sidebar.boundingBox())?.x ?? -999, { message: "drawer slides in" })
+      .toBeGreaterThanOrEqual(0);
+    expect(await sidebar.evaluate((element) => (element as HTMLElement).inert)).toBe(false);
+
+    for (let step = 0; step < 12; step += 1) {
+      await page.keyboard.press("Tab");
+      const inside = await sidebar.evaluate((element) => element.contains(document.activeElement));
+      expect(inside, `Tab ${step + 1} stays inside the drawer`).toBe(true);
+    }
+
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("button", { name: "Открыть список анализов" })).toBeFocused();
+    await expect
+      .poll(
+        async () => {
+          const box = await sidebar.boundingBox();
+          return (box?.x ?? 0) + (box?.width ?? 0);
+        },
+        { message: "drawer slides out on Escape" },
+      )
+      .toBeLessThanOrEqual(1);
+    expect(await sidebar.evaluate((element) => (element as HTMLElement).inert)).toBe(true);
+    await expectNoPageOverflow(page);
+  });
+
+  test("768: no clipped filters, no page overflow", async ({ page }) => {
+    await page.setViewportSize({ width: 768, height: 900 });
+    await open(page);
+    await page.getByRole("button", { name: "Открыть список анализов" }).click();
+    await expect(page.locator(".scrim")).toBeVisible();
+    const filters = page.locator(".filters");
+    const box = await filters.boundingBox();
+    const scroll = await filters.evaluate((element) => ({
+      width: element.scrollWidth,
+      client: element.clientWidth,
+    }));
+    expect(box, "filters box").not.toBeNull();
+    expect(scroll.width, "chips wrap instead of scrolling away").toBeLessThanOrEqual(
+      scroll.client + 1,
+    );
+    await expect(page.getByRole("button", { name: "Ошибки" })).toBeVisible();
+    await expectNoPageOverflow(page);
+  });
+
+  test("390: bottom nav, readable header, composer inside", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await open(page, `#/s/${DONE_ID}/transcript`);
+    await expect(page.locator(".rail")).toBeHidden();
+    const nav = page.locator(".mobile-nav");
+    await expect(nav).toBeVisible();
+    await expect(nav.getByRole("button")).toHaveCount(5);
+    await expect(page.locator(".main-title")).toContainText("Дифференциальная экспрессия");
+    await expectInsideViewport(page, ".main-head");
+    await expectInsideViewport(page, ".composer");
+    await expectNoPageOverflow(page);
+
+    await nav.getByRole("button", { name: "Партии" }).click();
+    await expect(page.getByRole("heading", { level: 1, name: "Партии" })).toBeVisible();
+    await expectNoPageOverflow(page);
+  });
+
+  test("390: a welcome example fills the composer", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await open(page);
+    const first = page.locator(".welcome-example").first();
+    await first.click();
+    await expect(page.getByLabel("Текст задачи")).toHaveValue(/Дифференциальная/);
+    await expectNoPageOverflow(page);
+  });
+});

@@ -7,9 +7,14 @@ instead of a class attribute, so the node is a pure function of state.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 from langchain_core.messages import HumanMessage
+
+from loom.core.context import build_llm_messages
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -29,6 +34,9 @@ def _extract_user_task(messages: list[BaseMessage]) -> str:
 def make_self_critic_node(
     llm: Any,
     max_critic_rounds: int = 1,
+    system_prompt: str = "",
+    recent_turns: int = 3,
+    max_observation_chars: int = 800,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Create a self-critic node function bound to an LLM.
 
@@ -59,13 +67,30 @@ def make_self_critic_node(
                 Think hard what are missing to solve the task.
                 No question asked, just feedbacks.
                 """
-            feedback = llm.invoke([*messages, HumanMessage(content=feedback_prompt)])
+            try:
+                # The critic used to send the raw history: on a long session
+                # that exceeded the provider's context window and failed a
+                # run that had already succeeded. Bound it like generate does.
+                bounded = build_llm_messages(
+                    system_prompt,
+                    list(messages),
+                    recent_turns=recent_turns,
+                    max_observation_chars=max_observation_chars,
+                )
+                response = llm.invoke([*bounded, HumanMessage(content=feedback_prompt)])
+            except Exception as exc:
+                # The critique is optional: a failed call ends the loop instead
+                # of failing the session.
+                logger.warning("self_critic: LLM call failed: %s", exc)
+                state["next_step"] = "end"
+                return state
+            feedback_text = getattr(response, "content", response)
 
             state["messages"].append(
                 HumanMessage(
                     content=(
                         "Wait... this is not enough to solve the task. "
-                        f"Here are some feedbacks for improvement:\n{feedback.content}"
+                        f"Here are some feedbacks for improvement:\n{feedback_text}"
                     )
                 )
             )

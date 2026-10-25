@@ -1,5 +1,7 @@
 """Shared test fixtures: a minimal fake LLM for graph tests."""
 
+from pathlib import Path
+
 import pytest
 from langchain_core.messages import AIMessage
 
@@ -15,6 +17,7 @@ _ENV_VARS_TO_ISOLATE: tuple[str, ...] = (
     "LOOM_PATH",
     "LOOM_DATA_PATH",
     "LOOM_TIMEOUT_SECONDS",
+    "LOOM_RUN_TIMEOUT_SECONDS",
     "LOOM_LLM",
     "LOOM_LLM_MODEL",
     "LOOM_TEMPERATURE",
@@ -55,6 +58,21 @@ def _isolate_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     for name in _ENV_VARS_TO_ISOLATE:
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_run_paths(
+    _isolate_environment: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Keep Nextflow work dirs and artefacts out of the repository checkout.
+
+    The config defaults are deliberately relative (./loom_work, ./runs):
+    without this fixture every test run leaves run directories in the
+    working copy. The DB path is left alone because tests set it explicitly
+    (and some intentionally use a shared file).
+    """
+    monkeypatch.setenv("LOOM_NEXTFLOW_WORK_DIR", str(tmp_path / "loom_work"))
+    monkeypatch.setenv("LOOM_ARTIFACT_ROOT", str(tmp_path / "runs"))
 
 
 class FakeLLM:

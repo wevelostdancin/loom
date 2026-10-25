@@ -690,3 +690,66 @@ def test_events_stream_unknown_session_is_404(client: TestClient) -> None:
     """SSE for an unknown session is a JSON 404, not an empty stream."""
     response = client.get("/sessions/nope/events")
     assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# 9. Session cancel (POST /sessions/{id}/cancel)
+# ---------------------------------------------------------------------------
+
+
+def test_cancel_unknown_session_is_404(client: TestClient) -> None:
+    """Cancelling an unknown id is a JSON 404, like every other session route."""
+    response = client.post("/sessions/nope/cancel")
+    assert response.status_code == 404
+    assert response.json()["detail"] == "unknown session: nope"
+
+
+def test_cancel_pending_session_is_idempotent(client: TestClient) -> None:
+    """A pending session becomes cancelled; a second POST returns the same body."""
+    session_id = _create(client, "cancel me")
+    first = client.post(f"/sessions/{session_id}/cancel")
+    assert first.status_code == 200
+    assert first.json() == {"session_id": session_id, "status": "cancelled"}
+
+    second = client.post(f"/sessions/{session_id}/cancel")
+    assert second.status_code == 200
+    assert second.json() == {"session_id": session_id, "status": "cancelled"}
+    assert client.app.state.store.get_session(session_id)["status"] == "cancelled"
+
+
+def test_cancel_terminal_session_returns_current_status(client: TestClient) -> None:
+    """Done/failed/cancelled sessions are a no-op that reports their status."""
+    session_id = _create(client, "already done")
+    client.app.state.store.update_status(session_id, "done")
+    response = client.post(f"/sessions/{session_id}/cancel")
+    assert response.status_code == 200
+    assert response.json() == {"session_id": session_id, "status": "done"}
+    assert client.app.state.store.get_session(session_id)["status"] == "done"
+
+
+def test_cancel_requires_auth(make_app: Callable[..., FastAPI]) -> None:
+    """Without a bearer token or cookie the cancel action is 401 and does nothing."""
+    app = make_app(api_token=TOKEN)
+    app.state.store.create_session("auth-cancel", source="interactive", task_text="x")
+    anonymous = TestClient(app)
+    response = anonymous.post("/sessions/auth-cancel/cancel")
+    assert response.status_code == 401
+    assert app.state.store.get_session("auth-cancel")["status"] == "pending"
+
+
+def test_cancel_cookie_post_cross_site_is_403(make_app: Callable[..., FastAPI]) -> None:
+    """Cookie-authenticated cancel keeps the existing cross-site fence."""
+    client = TestClient(make_app(api_token=TOKEN))
+    _login(client)
+    session_id = _create(client, "csrf cancel")
+
+    by_fetch = client.post(
+        f"/sessions/{session_id}/cancel", headers={"Sec-Fetch-Site": "cross-site"}
+    )
+    assert by_fetch.status_code == 403
+    by_origin = client.post(
+        f"/sessions/{session_id}/cancel", headers={"Origin": "https://evil.example"}
+    )
+    assert by_origin.status_code == 403
+    assert by_origin.json()["detail"] == "cross-site request rejected"
+    assert client.app.state.store.get_session(session_id)["status"] == "pending"

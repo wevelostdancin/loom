@@ -166,6 +166,15 @@ def test_validate_params_unknown_parameter():
     assert any("unknown parameter 'no_such_param'" in e for e in errors)
 
 
+def test_validate_params_allows_declared_passthrough():
+    """CLI preflight must match the runner's passthrough contract."""
+    pipeline = load_pipeline(PIPELINE_YAML).model_copy(update={"passthrough_params": True})
+    analysis = AnalysisSpec.model_validate(
+        _analysis_dict(parameters={"contrast": "x", "extra_nfcore_flag": 1})
+    )
+    assert validate_analysis_against_pipeline(analysis, pipeline) == []
+
+
 def test_reference_required_but_missing():
     pipeline = load_pipeline(PIPELINE_YAML)
     analysis = AnalysisSpec.model_validate(_analysis_dict(reference=None))
@@ -195,3 +204,10 @@ def test_analysis_golden_round_trip():
     spec = load_analysis(ANALYSIS_YAML)
     reloaded = AnalysisSpec.model_validate(spec.model_dump())
     assert reloaded == spec
+
+
+def test_threshold_key_must_match_a_metric_of_the_analysis_type():
+    """A typo in thresholds would match no metric and poison every verdict (12)."""
+    data = _pipeline_dict(thresholds={"overlap_de_gene": 0.8})
+    with pytest.raises(ValidationError, match="unknown threshold key"):
+        PipelineSpec.model_validate(data)

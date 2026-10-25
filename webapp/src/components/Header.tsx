@@ -2,7 +2,7 @@ import type { SessionStatus, TabKey } from "../api/types";
 import { STATUS_LABEL, STATUS_TONE, formatRelative, taskTitle } from "../lib/format";
 import { Icon } from "./Icons";
 
-const TABS: { key: TabKey; label: string }[] = [
+export const TABS: { key: TabKey; label: string }[] = [
   { key: "transcript", label: "Ход" },
   { key: "graph", label: "Граф" },
   { key: "report", label: "Отчёт" },
@@ -18,7 +18,13 @@ export function Header({
   tab,
   onTab,
   onToggleSidebar,
+  sidebarOpen,
+  onPalette,
+  onInspector,
+  inspectorOpen,
   onRefresh,
+  onStop,
+  stopping,
   busy,
 }: {
   title: string | null;
@@ -29,28 +35,47 @@ export function Header({
   tab: TabKey;
   onTab: (tab: TabKey) => void;
   onToggleSidebar: () => void;
+  sidebarOpen: boolean;
+  onPalette: () => void;
+  onInspector: () => void;
+  inspectorOpen: boolean;
   onRefresh: () => void;
+  onStop?: () => void;
+  stopping?: boolean;
   busy: boolean;
 }) {
+  const canStop = status === "running" || status === "waiting_hitl" || status === "pending";
   return (
     <header className="main-head">
       <button
         type="button"
+        id="sidebar-toggle"
         className="icon-btn sidebar-toggle"
-        aria-label="Показать список сессий"
-        title="Список сессий"
+        aria-label="Открыть список анализов"
+        aria-expanded={sidebarOpen}
+        aria-controls="session-sidebar"
+        title="Список анализов (⌘B)"
         onClick={onToggleSidebar}
       >
         <Icon name="menu" />
       </button>
       <div className="main-title-wrap">
-        <h1 className="main-title">{title ?? "Loom"}</h1>
+        {sessionId && (tab === "transcript" || tab === "graph") ? (
+          <h1 className="main-title" title={title ?? "Loom"}>
+            {title ?? "Loom"}
+          </h1>
+        ) : (
+          <div className="main-title" title={title ?? "Loom"}>
+            {title ?? "Loom"}
+          </div>
+        )}
         <div className="main-sub">
           {sessionId ? (
             <>
               <span className="mono">{sessionId.slice(0, 8)}</span>
               {status ? (
                 <span className="chip" data-tone={STATUS_TONE[status]}>
+                  <span className="status-dot" data-tone={STATUS_TONE[status]} aria-hidden="true" />
                   {STATUS_LABEL[status]}
                 </span>
               ) : null}
@@ -59,11 +84,7 @@ export function Header({
                 className="conn"
                 title={connected ? "Поток событий подключён" : "Поток событий отключён"}
               >
-                <span
-                  className="status-dot"
-                  data-tone={connected ? "run" : "idle"}
-                  style={{ marginTop: 0 }}
-                />
+                <span className="status-dot" data-tone={connected ? "run" : "idle"} />
                 <span className="hide-sm">{connected ? "live" : "offline"}</span>
               </span>
             </>
@@ -73,32 +94,80 @@ export function Header({
         </div>
       </div>
       {sessionId ? (
-        <div className="tabs" role="tablist" aria-label="Представление сессии">
+        <div className="header-tabs" role="tablist" aria-label="Представление анализа">
           {TABS.map((item) => (
             <button
               key={item.key}
               type="button"
               role="tab"
-              className="tab"
+              id={`tab-${item.key}`}
+              className="header-tab"
               data-active={tab === item.key}
               aria-selected={tab === item.key}
+              tabIndex={tab === item.key ? 0 : -1}
               onClick={() => onTab(item.key)}
+              onKeyDown={(event) => {
+                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                event.preventDefault();
+                const index = TABS.findIndex((entry) => entry.key === item.key);
+                const delta = event.key === "ArrowRight" ? 1 : -1;
+                const next = TABS[(index + delta + TABS.length) % TABS.length];
+                if (next) {
+                  onTab(next.key);
+                  window.setTimeout(() => document.getElementById(`tab-${next.key}`)?.focus(), 0);
+                }
+              }}
             >
               {item.label}
             </button>
           ))}
         </div>
       ) : null}
-      <button
-        type="button"
-        className="icon-btn"
-        title="Обновить"
-        aria-label="Обновить"
-        onClick={onRefresh}
-        disabled={busy}
-      >
-        <Icon name="refresh" size={15} />
-      </button>
+      <div className="header-actions">
+        {sessionId && canStop && onStop ? (
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm stop-btn"
+            onClick={onStop}
+            disabled={stopping}
+            title="Остановить запуск"
+          >
+            <Icon name="stop" size={14} />
+            <span className="btn-label">{stopping ? "Останавливаю…" : "Остановить"}</span>
+          </button>
+        ) : null}
+        {sessionId && tab === "transcript" ? (
+          <button
+            type="button"
+            className="icon-btn inspector-toggle"
+            aria-label="Показать ход выполнения"
+            aria-pressed={inspectorOpen}
+            title="Ход выполнения (⌘J)"
+            onClick={onInspector}
+          >
+            <Icon name="list" size={16} />
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="icon-btn"
+          title="Команды (⌘K)"
+          aria-label="Команды"
+          onClick={onPalette}
+        >
+          <Icon name="search" size={16} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn"
+          title="Обновить (R)"
+          aria-label="Обновить"
+          onClick={onRefresh}
+          disabled={busy}
+        >
+          <Icon name="refresh" size={15} />
+        </button>
+      </div>
     </header>
   );
 }

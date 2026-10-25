@@ -1,0 +1,194 @@
+/**
+ * Fixture-backed HTTP API for the visual suite.
+ *
+ * The SPA talks to a same-origin JSON/SSE API (`src/api/client.ts`) that a dev
+ * proxy forwards to the Python server. Screenshots must not depend on a running
+ * Loom server, its data directory or Nextflow state, so every API path is
+ * answered here from `fixtures/`. Static assets and Vite modules pass through.
+ *
+ * An API path nobody stubbed is recorded in `unhandled` and answered with 404,
+ * so a fixture gap fails the scene instead of silently rendering an empty shell.
+ */
+
+import { readFileSync } from "node:fs";
+
+import type { Page, Route } from "@playwright/test";
+
+import type {
+  ArtifactItem,
+  BatchItem,
+  BatchSummary,
+  CostSummary,
+  PipelineSummary,
+  SessionDetail,
+  SessionEvent,
+  SessionSummary,
+} from "../../../src/api/types";
+
+export const DONE_ID = "demo-done-0001";
+export const WAIT_ID = "demo-wait-0002";
+
+const read = (name: string): string =>
+  readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
+
+const REPORT = read("report.md");
+/** Fixture shapes mirror `src/api/types.ts`; the JSON is data, not a contract. */
+const data = JSON.parse(read("data.json")) as {
+  sessions: SessionSummary[];
+  events: Record<string, Omit<SessionEvent, "created_at">[]>;
+  cost: CostSummary;
+  verdict: SessionDetail["verdict"];
+  pending: SessionDetail["pending"];
+  pipelines: PipelineSummary[];
+  batches: BatchSummary[];
+  batchItems: BatchItem[];
+};
+/** Paths the SPA owns; everything else is a static asset. */
+const API_PATH = /^\/(auth|sessions|pipelines|batches|batch|health|ready|metrics)\b/;
+
+const BATCH_ID = data.batches[0]?.batch_id ?? "batch-7f21";
+
+/** Journal events carry a fixed timestamp so the log column is deterministic. */
+function events(sessionId: string): SessionEvent[] {
+  return (data.events[sessionId] ?? []).map((event) => ({
+    ...event,
+    created_at: `2026-10-20T09:${String(10 + event.seq).padStart(2, "0")}:00Z`,
+  }));
+}
+
+function artifacts(sessionId: string): ArtifactItem[] {
+  return [
+    { kind: "report", key: `runs/${sessionId}/report.md`, exists: true, size: 2_048 },
+    { kind: "verdict", key: `runs/${sessionId}/verdict.json`, exists: true, size: 512 },
+    { kind: "log", key: `runs/${sessionId}/nextflow.log`, exists: true, size: 48_213 },
+    { kind: "metrics", key: `runs/${sessionId}/metrics.json`, exists: false, size: null },
+  ];
+}
+
+function summaryOf(sessionId: string): SessionSummary | undefined {
+  return data.sessions.find((item) => item.session_id === sessionId);
+}
+
+function detail(sessionId: string, status?: SessionDetail["session"]["status"]): SessionDetail {
+  const journal = events(sessionId);
+  const waiting = sessionId === WAIT_ID;
+  const summary = summaryOf(sessionId)!;
+  return {
+    session: status ? { ...summary, status } : summary,
+    analysis_yaml: "analysis_yaml: rnaseq-de\nsamples: 12\n",
+    pending: waiting ? data.pending : null,
+    verdict: waiting ? null : data.verdict,
+    cost: data.cost,
+    artifacts: artifacts(sessionId),
+    event_count: journal.length,
+    last_seq: journal.at(-1)?.seq ?? 0,
+  };
+}
+
+export interface Stub {
+  /** API requests no route answered, as `METHOD /path`. */
+  unhandled: string[];
+}
+
+export async function stubApi(
+  page: Page,
+  options: { authenticated?: boolean; status?: SessionDetail["session"]["status"] } = {},
+): Promise<Stub> {
+  const unhandled: string[] = [];
+  const json = (route: Route, body: unknown, status = 200): Promise<void> =>
+    route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+
+  await page.route("**/*", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (!API_PATH.test(pathname)) return route.continue();
+
+    const method = route.request().method();
+    const [, rawId, leaf] = /^\/sessions\/([^/]+)(?:\/([a-z]+))?$/.exec(pathname) ?? [];
+    const sessionId = rawId === undefined ? null : decodeURIComponent(rawId);
+
+    if (pathname === "/auth/me") {
+      return json(route, {
+        authenticated: options.authenticated ?? true,
+        open_mode: false,
+        cookie: "loom_session",
+      });
+    }
+    if (pathname.startsWith("/auth/")) return json(route, { ok: true, open_mode: false });
+    if (pathname === "/sessions") {
+      if (method === "POST") return json(route, { session_id: DONE_ID });
+      return json(route, {
+        items: data.sessions,
+        total: data.sessions.length,
+        limit: 60,
+        offset: 0,
+      });
+    }
+    if (pathname === "/health") return json(route, { status: "ok" });
+    if (pathname === "/pipelines") return json(route, { entries: data.pipelines, errors: [] });
+    if (pathname === "/batches") return json(route, { items: data.batches });
+    if (pathname === `/batch/${BATCH_ID}/items`) {
+      return json(route, { batch_id: BATCH_ID, items: data.batchItems });
+    }
+    if (pathname === `/batch/${BATCH_ID}`) {
+      return json(route, { batch_id: BATCH_ID, total: data.batchItems.length });
+    }
+    if (pathname === `/batch/${BATCH_ID}/cancel`) {
+      return json(route, { batch_id: BATCH_ID, cancelled: 1 });
+    }
+
+    if (sessionId && !summaryOf(sessionId)) {
+      unhandled.push(`${method} ${pathname} (unknown session)`);
+      return json(route, { detail: "session not found" }, 404);
+    }
+
+    if (sessionId) {
+      const journal = events(sessionId);
+      switch (leaf) {
+        case "journal":
+          return json(route, {
+            events: journal,
+            last_seq: journal.at(-1)?.seq ?? 0,
+            has_more: false,
+          });
+        case "state":
+          return json(route, {
+            session_id: sessionId,
+            status: summaryOf(sessionId)?.status ?? "done",
+            updated_at: summaryOf(sessionId)?.updated_at ?? null,
+            last_seq: journal.at(-1)?.seq ?? 0,
+            event_count: journal.length,
+            pending: sessionId === WAIT_ID ? data.pending : null,
+            verdict: sessionId === WAIT_ID ? null : data.verdict,
+          });
+        case "events":
+          return route.fulfill({
+            status: 200,
+            contentType: "text/event-stream",
+            body: ": keep-alive\n\n",
+          });
+        case "report":
+          return route.fulfill({ status: 200, contentType: "text/markdown", body: REPORT });
+        case "cost":
+          return json(route, data.cost);
+        case "artifacts":
+          return json(route, { items: artifacts(sessionId) });
+        case "verdict":
+          return json(route, data.verdict);
+        case "task":
+          return json(route, { status: "accepted" });
+        case "cancel":
+          return json(route, { session_id: sessionId, status: "cancelled" });
+        case "approve":
+        case "reject":
+          return json(route, { status: "ok" });
+        default:
+          return json(route, detail(sessionId, options.status));
+      }
+    }
+
+    unhandled.push(`${route.request().method()} ${pathname}`);
+    return json(route, { detail: "not stubbed" }, 404);
+  });
+
+  return { unhandled };
+}

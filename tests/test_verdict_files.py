@@ -150,6 +150,50 @@ class TestVerdictOverFiles:
 # --- finalize wiring ---------------------------------------------------------------
 
 
+class TestFinalizeFailedRun:
+    def test_failed_run_still_leaves_provenance(self, tmp_path: Path) -> None:
+        """A failed pipeline run must still write a verdict and its trace (12, 13.2)."""
+        _write(tmp_path / "work" / "trace.txt", "task_id\tstatus\n1\tCOMPLETED\n")
+        verdict = _finalize(
+            tmp_path,
+            session_id="sess-failed-provenance",
+            genes=("G1", "G2", "G3", "G4"),
+            outputs={},
+            values_extra={
+                "run_result": {
+                    "run_id": "r1",
+                    "work_dir": str(tmp_path / "work"),
+                    "exit_code": 1,
+                }
+            },
+        )
+        assert verdict["verdict"] == Verdict.NOT_REPRODUCED_EXPLAINED.value
+
+    def test_no_metrics_and_successful_run_skips_verdict(self, tmp_path: Path) -> None:
+        """Without any evaluable metric no verdict is persisted (no false negative)."""
+        analysis = AnalysisSpec(
+            schema_version=1,
+            pipeline="rnaseq-de-rice",
+            session="sess-no-metrics",
+            inputs={},
+            ground_truth={"de_genes": "G1,G2"},
+        )
+        pipeline = load_pipeline(RNASEQ_PIPELINE).model_copy(update={"thresholds": {}})
+        config = LoomConfig(db_path=str(tmp_path / "loom.db"), artifact_root=str(tmp_path))
+        store = SessionStore(str(tmp_path / "loom.db"))
+        store.create_session("sess-no-metrics", source="interactive")
+        finalize_provenance(
+            store,
+            EventBus(store),
+            config,
+            "sess-no-metrics",
+            SimpleNamespace(values={"outputs": {}}),
+            (analysis, pipeline, RegistryIndex(ROOT / "pipelines")),
+            manifest_dir=tmp_path,
+        )
+        assert store.get_latest_verdict("sess-no-metrics") is None
+
+
 def _finalize(
     tmp_path: Path,
     *,

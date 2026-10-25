@@ -1,9 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 
-import type { SessionStatus } from "../api/types";
+import type { SessionStatus, SessionSummary } from "../api/types";
 import { Icon } from "../components/Icons";
 import { formatRelative, shortId, STATUS_LABEL, STATUS_TONE, taskTitle } from "../lib/format";
 import { actions, type AppState } from "../store/appStore";
+import { Badge, badgeTone } from "../ui/Badge";
+import { Button } from "../ui/Button";
+import { DataTable, type DataTableColumn } from "../ui/DataTable";
+import { EmptyState } from "../ui/EmptyState";
+import { IconButton } from "../ui/IconButton";
+import { PageHeader } from "../ui/PageHeader";
+import { Toolbar } from "../ui/Toolbar";
 
 import "./HistoryView.css";
 
@@ -21,8 +28,6 @@ const SOURCE_LABEL: Record<string, string> = {
   api: "API",
 };
 
-const COLUMNS = 7;
-
 function sourceLabel(source: string | null): string {
   if (!source) return "—";
   return SOURCE_LABEL[source] ?? source;
@@ -35,19 +40,97 @@ function absoluteTime(iso: string | null): string | undefined {
   return new Date(time).toLocaleString("ru-RU");
 }
 
-function SkeletonRows() {
-  return (
-    <>
-      {Array.from({ length: 6 }, (_, index) => (
-        <tr key={index} className="hv-skeleton-row">
-          <td colSpan={COLUMNS}>
-            <div className="skeleton hv-skeleton" />
-          </td>
-        </tr>
-      ))}
-    </>
-  );
+function timestamp(iso: string | null): number {
+  if (!iso) return 0;
+  const time = Date.parse(iso);
+  return Number.isNaN(time) ? 0 : time;
 }
+
+const COLUMNS: readonly DataTableColumn<SessionSummary>[] = [
+  {
+    id: "task",
+    header: "Задача",
+    className: "hv-task",
+    cell: (session) => (
+      <span className="hv-task-text" title={session.task_text ?? undefined}>
+        {taskTitle(session.task_text, session.session_id)}
+      </span>
+    ),
+    sortValue: (session) => taskTitle(session.task_text, session.session_id),
+  },
+  {
+    id: "status",
+    header: "Статус",
+    headerClassName: "hv-col-status",
+    cell: (session) => (
+      <Badge tone={badgeTone(STATUS_TONE[session.status])}>{STATUS_LABEL[session.status]}</Badge>
+    ),
+    sortValue: (session) => STATUS_LABEL[session.status],
+  },
+  {
+    id: "source",
+    header: "Источник",
+    headerClassName: "hv-col-source",
+    className: "hv-nowrap",
+    cell: (session) => sourceLabel(session.source),
+    sortValue: (session) => sourceLabel(session.source),
+  },
+  {
+    id: "batch",
+    header: "Партия",
+    headerClassName: "hv-col-batch",
+    className: "hv-nowrap hv-batch",
+    cell: (session) =>
+      session.batch_id ? (
+        <span title={session.batch_id}>{shortId(session.batch_id)}</span>
+      ) : (
+        <span className="hv-dash" aria-hidden="true">
+          —
+        </span>
+      ),
+    sortValue: (session) => session.batch_id ?? "",
+  },
+  {
+    id: "created",
+    header: "Создано",
+    headerClassName: "hv-col-time",
+    className: "hv-nowrap hv-time",
+    cell: (session) => (
+      <span title={absoluteTime(session.created_at)}>
+        {formatRelative(session.created_at) || "—"}
+      </span>
+    ),
+    sortValue: (session) => timestamp(session.created_at),
+  },
+  {
+    id: "updated",
+    header: "Обновлено",
+    headerClassName: "hv-col-time",
+    className: "hv-nowrap hv-time",
+    cell: (session) => (
+      <span title={absoluteTime(session.updated_at)}>
+        {formatRelative(session.updated_at) || "—"}
+      </span>
+    ),
+    sortValue: (session) => timestamp(session.updated_at),
+  },
+  {
+    id: "report",
+    header: "Отчёт",
+    headerClassName: "hv-col-report",
+    className: "hv-report-cell",
+    cell: (session) =>
+      session.has_report ? (
+        <span className="hv-report" role="img" aria-label="Отчёт готов" title="Отчёт готов">
+          <Icon name="report" size={14} />
+        </span>
+      ) : (
+        <span className="hv-dash" aria-hidden="true">
+          —
+        </span>
+      ),
+  },
+];
 
 export function HistoryView({ state, onOpen }: { state: AppState; onOpen: (id: string) => void }) {
   const [queryDraft, setQueryDraft] = useState(state.filter.q);
@@ -82,30 +165,45 @@ export function HistoryView({ state, onOpen }: { state: AppState; onOpen: (id: s
     if (state.filter.status) actions.setStatusFilter(undefined);
   };
 
-  const emptyTitle = applyFiltered ? "Ничего не найдено" : "Сессий пока нет";
+  const emptyTitle = applyFiltered ? "Ничего не найдено" : "Анализов пока нет";
   const emptyText = applyFiltered
     ? "Измените запрос или сбросьте фильтр по статусу."
-    : "Отправьте первую задачу — сессии появятся в этом списке.";
+    : "Отправьте первую задачу — анализы появятся в этом списке.";
+
+  const canLoadMore =
+    !loading && state.sessions.length > 0 && state.sessionsOffset < state.sessionsTotal;
 
   return (
     <div className="content-wide hv">
-      <header className="hv-head">
-        <div>
-          <h2 className="hv-title">История</h2>
-          <p className="hv-sub">
-            Все сессии Loom: интерактивные задачи и партии. Строка открывает журнал и отчёт сессии.
-          </p>
-        </div>
-        <div className="hv-total" aria-live="polite">
-          <span className="hv-total-value">{state.sessionsTotal}</span>
-          <span className="hv-total-label">{applyFiltered ? "по фильтру" : "всего сессий"}</span>
-        </div>
-      </header>
+      <PageHeader
+        title="История"
+        description="Все анализы Loom: интерактивные задачи и партии. Строка открывает журнал и отчёт анализа."
+        actions={
+          <div className="hv-total" aria-live="polite">
+            <span className="hv-total-value">{state.sessionsTotal}</span>
+            <span className="hv-total-label">
+              {applyFiltered ? "по фильтру" : "всего анализов"}
+            </span>
+          </div>
+        }
+      />
 
-      <div className="hv-toolbar">
+      <Toolbar
+        end={
+          <IconButton
+            label="Обновить историю"
+            size="sm"
+            spinning={state.sessionsLoading}
+            onClick={() => void actions.refreshSessions()}
+            disabled={state.sessionsLoading}
+          >
+            <Icon name="refresh" size={15} />
+          </IconButton>
+        }
+      >
         <label className="search hv-search">
           <Icon name="search" size={14} />
-          <span className="hv-sr-only">Поиск по задачам</span>
+          <span className="ui-sr-only">Поиск по задачам</span>
           <input
             type="search"
             value={queryDraft}
@@ -114,155 +212,69 @@ export function HistoryView({ state, onOpen }: { state: AppState; onOpen: (id: s
             autoComplete="off"
           />
         </label>
-        <div className="filters hv-filters" role="group" aria-label="Фильтр по статусу">
+        <div className="hv-filters" role="group" aria-label="Фильтр по статусу">
           {STATUS_FILTERS.map((filter) => {
             const active = activeStatus === filter.value;
             return (
-              <button
+              <Button
                 key={filter.label}
-                type="button"
-                className="filter-chip"
-                data-active={active ? "true" : undefined}
+                size="sm"
+                variant="ghost"
+                className="hv-filter"
                 aria-pressed={active}
                 onClick={() => actions.setStatusFilter(filter.value)}
               >
                 {filter.label}
-              </button>
+              </Button>
             );
           })}
         </div>
-        <span className="hv-spacer" />
-        <button
-          type="button"
-          className="icon-btn"
-          aria-label="Обновить историю"
-          title="Обновить"
-          onClick={() => void actions.refreshSessions()}
-          disabled={state.sessionsLoading}
-        >
-          <Icon
-            name="refresh"
-            size={15}
-            className={state.sessionsLoading ? "hv-spin" : undefined}
-          />
-        </button>
-      </div>
+      </Toolbar>
 
-      <div className="panel hv-panel" aria-busy={state.sessionsLoading}>
-        <div className="hv-scroll">
-          <table className="hv-table">
-            <thead>
-              <tr>
-                <th scope="col" className="hv-col-task">
-                  Задача
-                </th>
-                <th scope="col">Статус</th>
-                <th scope="col">Источник</th>
-                <th scope="col">Батч</th>
-                <th scope="col">Создано</th>
-                <th scope="col">Обновлено</th>
-                <th scope="col" className="hv-col-report">
-                  Отчёт
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
-                <SkeletonRows />
-              ) : state.sessions.length === 0 ? (
-                <tr>
-                  <td colSpan={COLUMNS} className="hv-empty-cell">
-                    <div className="empty hv-empty">
-                      <div>
-                        <div className="empty-title">{emptyTitle}</div>
-                        <div>{emptyText}</div>
-                        {draftFiltered ? (
-                          <button
-                            type="button"
-                            className="btn btn-sm hv-empty-reset"
-                            onClick={resetFilters}
-                          >
-                            Сбросить фильтры
-                          </button>
-                        ) : null}
-                      </div>
-                    </div>
-                  </td>
-                </tr>
-              ) : (
-                state.sessions.map((session) => {
-                  const title = taskTitle(session.task_text, session.session_id);
-                  const current = session.session_id === state.currentId;
-                  return (
-                    <tr
-                      key={session.session_id}
-                      className="hv-row"
-                      data-current={current ? "true" : undefined}
-                      tabIndex={0}
-                      onClick={() => onOpen(session.session_id)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") {
-                          event.preventDefault();
-                          onOpen(session.session_id);
-                        }
-                      }}
-                    >
-                      <td className="hv-task" title={session.task_text ?? undefined}>
-                        {title}
-                      </td>
-                      <td>
-                        <span className="chip" data-tone={STATUS_TONE[session.status]}>
-                          {STATUS_LABEL[session.status]}
-                        </span>
-                      </td>
-                      <td className="hv-nowrap">{sourceLabel(session.source)}</td>
-                      <td className="hv-nowrap hv-batch" title={session.batch_id ?? undefined}>
-                        {session.batch_id ? shortId(session.batch_id) : "—"}
-                      </td>
-                      <td className="hv-nowrap hv-time" title={absoluteTime(session.created_at)}>
-                        {formatRelative(session.created_at) || "—"}
-                      </td>
-                      <td className="hv-nowrap hv-time" title={absoluteTime(session.updated_at)}>
-                        {formatRelative(session.updated_at) || "—"}
-                      </td>
-                      <td className="hv-col-report hv-report-cell">
-                        {session.has_report ? (
-                          <span
-                            className="hv-report"
-                            role="img"
-                            aria-label="Отчёт готов"
-                            title="Отчёт готов"
-                          >
-                            <Icon name="report" size={14} />
-                          </span>
-                        ) : (
-                          <span className="hv-dash" aria-hidden="true">
-                            —
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-        {!loading && state.sessions.length > 0 && state.sessionsOffset < state.sessionsTotal ? (
-          <div className="hv-more">
-            <span className="hv-more-count" aria-live="polite">
-              Показано {state.sessions.length} из {state.sessionsTotal}
-            </span>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => void actions.loadMoreSessions()}
-              disabled={state.sessionsLoadingMore}
-            >
-              {state.sessionsLoadingMore ? "Загружаю…" : "Показать ещё"}
-            </button>
-          </div>
-        ) : null}
+      <div className="panel hv-panel">
+        <DataTable
+          label="История анализов"
+          columns={COLUMNS}
+          rows={state.sessions}
+          rowKey={(session) => session.session_id}
+          loading={loading}
+          busy={state.sessionsLoading}
+          loadingRows={6}
+          loadingLabel="Загружаю историю…"
+          onRowActivate={(session) => onOpen(session.session_id)}
+          isRowActive={(session) => session.session_id === state.currentId}
+          containerClassName="hv-table"
+          empty={
+            <EmptyState
+              className="hv-empty"
+              title={emptyTitle}
+              description={emptyText}
+              action={
+                draftFiltered ? (
+                  <Button size="sm" onClick={resetFilters}>
+                    Сбросить фильтры
+                  </Button>
+                ) : undefined
+              }
+            />
+          }
+          footer={
+            canLoadMore ? (
+              <div className="hv-more">
+                <span className="hv-more-count" aria-live="polite">
+                  Показано {state.sessions.length} из {state.sessionsTotal}
+                </span>
+                <Button
+                  size="sm"
+                  onClick={() => void actions.loadMoreSessions()}
+                  disabled={state.sessionsLoadingMore}
+                >
+                  {state.sessionsLoadingMore ? "Загружаю…" : "Показать ещё"}
+                </Button>
+              </div>
+            ) : undefined
+          }
+        />
       </div>
     </div>
   );

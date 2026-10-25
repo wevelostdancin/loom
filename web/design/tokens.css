@@ -20,6 +20,7 @@
   --loom-bluish-400: #adb2b8;
   --loom-bluish-500: #979da6;
   --loom-bluish-600: #81858c;
+  --loom-bluish-625: #8b8f96;
   --loom-bluish-700: #61666b;
   --loom-bluish-750: #43454a;
   --loom-bluish-800: #353638;
@@ -83,12 +84,24 @@
   /* Content scaling: every type size below is calc()'d from these two numbers,
      mirroring DSH's "one slider scales the whole transcript". */
   --loom-content-font-size: 14px;
-  --loom-code-font-size: 11px;
+  --loom-code-font-size: 12px;
   --loom-font-delta: 0px;
   --loom-code-delta: 0px;
 
   --loom-fs-body: calc(var(--loom-content-font-size) + var(--loom-font-delta));
-  --loom-lh-body: calc(24px + var(--loom-font-delta));
+  --loom-lh-body: calc(22px + var(--loom-font-delta));
+
+  /* Type scale v2 — see plans/ui-ux-overhaul-plan.md §6.1. */
+  --loom-fs-display: 24px;
+  --loom-lh-display: 32px;
+  --loom-fs-h2: 18px;
+  --loom-lh-h2: 26px;
+  --loom-fs-title: 15px;
+  --loom-lh-title: 22px;
+  --loom-fs-reading: 15px;
+  --loom-lh-reading: 26px;
+  --loom-fs-meta: 12px;
+  --loom-lh-meta: 18px;
   --loom-fs-ui: 13px;
   --loom-lh-ui: 20px;
   /* Tool rows are a size 13 but a 24px rhythm (they sit on the message grid). */
@@ -97,7 +110,7 @@
   --loom-fs-caption: 12px;
   --loom-lh-caption: 18px;
   --loom-fs-micro: 11px;
-  --loom-lh-micro: 14px;
+  --loom-lh-micro: 16px;
   --loom-fs-code: calc(var(--loom-code-font-size) + var(--loom-code-delta));
   --loom-lh-code: calc(19px + var(--loom-code-delta));
 
@@ -106,8 +119,40 @@
   --loom-sidebar-min: 264px;
   --loom-sidebar-max: 420px;
   --loom-rail-w: 56px;
-  --loom-content-w: clamp(680px, 64%, 920px);
+  --loom-content-w: clamp(780px, 72%, 960px);
+  --loom-content-max: 1200px;
+  --loom-reading-w: 720px;
+  --loom-measure-reading: 68ch;
   --loom-hairline: 0.5px;
+
+  /* Spacing scale (4px base) and control sizes. */
+  --loom-sp-1: 4px;
+  --loom-sp-2: 8px;
+  --loom-sp-3: 12px;
+  --loom-sp-4: 16px;
+  --loom-sp-5: 24px;
+  --loom-sp-6: 32px;
+  --loom-sp-7: 48px;
+  --loom-control-sm: 28px;
+  --loom-control-md: 32px;
+  --loom-control-lg: 36px;
+  --loom-touch: 44px;
+  --loom-list-row: 60px;
+  --loom-row-y: 8px;
+
+  /* Motion v2. */
+  --loom-t-glide: 220ms;
+  --loom-t-flash: 600ms;
+  --loom-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Compact density scales vertical rhythm only, never type. */
+:root[data-density="compact"] {
+  --loom-row-y: 4px;
+  --loom-list-row: 52px;
+  --loom-sp-4: 12px;
+  --loom-sp-5: 18px;
+  --loom-sp-6: 24px;
 }
 
 /* ===================== DARK (default) ================================= */
@@ -127,9 +172,10 @@
   --loom-label-1: var(--loom-bluish-50);
   --loom-label-2: var(--loom-bluish-300);
   --loom-label-3: var(--loom-bluish-400);
-  --loom-label-caption: var(--loom-bluish-600);
+  --loom-label-caption: var(--loom-bluish-625);
   --loom-label-dimmed: var(--loom-bluish-750);
   --loom-label-on-primary: var(--loom-bluish-1000);
+  --loom-label-on-active: #c9cdd4;
 
   --loom-border-1: #ffffff0f;
   --loom-border-2: #ffffff1f;
@@ -137,6 +183,7 @@
   --loom-border-4: #ffffff33;
 
   --loom-accent: var(--loom-deepseek-400);
+  --loom-accent-text: #9dbcff;
   --loom-accent-weak: var(--loom-deepseek-800);
   --loom-link: var(--loom-deepseek-400);
   --loom-focus: var(--loom-deepseek-400);
@@ -145,14 +192,17 @@
 
   --loom-success: var(--loom-green-500);
   --loom-success-weak: var(--loom-green-900);
+  --loom-success-text: var(--loom-green-400);
   --loom-error: var(--loom-red-400);
   --loom-error-weak: #3c1f1b;
+  --loom-error-text: #f87171;
   --loom-warn: var(--loom-amber-500);
+  --loom-warn-text: var(--loom-amber-400);
   --loom-warn-weak: var(--loom-amber-900);
   --loom-idle: #545557;
 
   --loom-hover: #ffffff14;
-  --loom-active: #ffffff24;
+  --loom-active: #ffffff1a;
   --loom-hover-accent: #ffffff3d;
   --loom-hover-danger: #f25a5a26;
 
@@ -192,10 +242,11 @@
 
   --loom-label-1: var(--loom-bluish-1000);
   --loom-label-2: var(--loom-bluish-700);
-  --loom-label-3: var(--loom-bluish-600);
-  --loom-label-caption: var(--loom-bluish-400);
-  --loom-label-dimmed: var(--loom-bluish-200);
+  --loom-label-3: #4b5563;
+  --loom-label-caption: #6b7280;
+  --loom-label-dimmed: #9ca3af;
   --loom-label-on-primary: #fff;
+  --loom-label-on-active: #374151;
 
   --loom-border-1: #0000000a;
   --loom-border-2: #0000001a;
@@ -204,17 +255,21 @@
   --loom-elev-stroke-color: var(--loom-border-3);
 
   --loom-accent: var(--loom-deepseek-500);
+  --loom-accent-text: #2f55c9;
   --loom-accent-weak: var(--loom-deepseek-100);
   --loom-link: var(--loom-deepseek-500);
   --loom-focus: var(--loom-deepseek-500);
   --loom-brand-fill: var(--loom-bluish-1000);
   --loom-brand-fill-hover: var(--loom-bluish-750);
 
-  --loom-success: var(--loom-green-500);
+  --loom-success: #15803d;
   --loom-success-weak: var(--loom-green-100);
-  --loom-error: var(--loom-red-600);
+  --loom-success-text: #15803d;
+  --loom-error: #b91c1c;
   --loom-error-weak: var(--loom-red-100);
-  --loom-warn: var(--loom-amber-500);
+  --loom-error-text: #b91c1c;
+  --loom-warn: #b45309;
+  --loom-warn-text: #b45309;
   --loom-warn-weak: var(--loom-amber-100);
   --loom-idle: #d4d4d4;
 

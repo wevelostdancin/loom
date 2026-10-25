@@ -5,7 +5,7 @@ import { flushSse, parseSse, streamSession, toSessionEvent } from "./sse";
 describe("parseSse", () => {
   it("parses id/event/data frames and keeps the trailing partial frame", () => {
     const parsed = parseSse('id: 4\nevent: stage\ndata: {"node":"plan"}\n\nid: 5\nevent: ver');
-    expect(parsed.frames).toEqual([{ id: "4", event: "stage", data: '{"node":"plan"}' }]);
+    expect(parsed.frames).toEqual([{ id: "4", event: "stage", data: '{"node":"plan"}', ts: null }]);
     expect(parsed.rest).toBe("id: 5\nevent: ver");
   });
 
@@ -13,7 +13,7 @@ describe("parseSse", () => {
     const parsed = parseSse(
       ": keep-alive\r\n\r\nretry: 3000\r\n\r\nid: 1\r\nevent: done\r\ndata: {}\r\n\r\n",
     );
-    expect(parsed.frames).toEqual([{ id: "1", event: "done", data: "{}" }]);
+    expect(parsed.frames).toEqual([{ id: "1", event: "done", data: "{}", ts: null }]);
     expect(parsed.rest).toBe("");
   });
 
@@ -34,22 +34,29 @@ describe("toSessionEvent", () => {
     expect(event).toMatchObject({ seq: 7, kind: "hitl_pending", payload: { type: "plan" } });
   });
 
+  it("carries the server timestamp of the stored event", () => {
+    const parsed = parseSse(
+      'id: 3\nevent: stage\nts: 2026-01-01T00:00:00+00:00\ndata: {"node":"plan"}\n\n',
+    );
+    expect(toSessionEvent(parsed.frames[0]!)?.created_at).toBe("2026-01-01T00:00:00+00:00");
+  });
+
   it("returns null for unknown frames or invalid JSON", () => {
-    expect(toSessionEvent({ id: null, event: null, data: "{}" })).toBeNull();
-    expect(toSessionEvent({ id: "1", event: "stage", data: "not json" })).toBeNull();
+    expect(toSessionEvent({ id: null, event: null, data: "{}", ts: null })).toBeNull();
+    expect(toSessionEvent({ id: "1", event: "stage", data: "not json", ts: null })).toBeNull();
   });
 });
 
 describe("flushSse", () => {
   it("delivers a complete frame that lost its terminating blank line", () => {
     const frames = flushSse('id: 9\nevent: done\ndata: {"status":"done"}');
-    expect(frames).toEqual([{ id: "9", event: "done", data: '{"status":"done"}' }]);
+    expect(frames).toEqual([{ id: "9", event: "done", data: '{"status":"done"}', ts: null }]);
   });
 
   it("ignores a truncated JSON payload and an empty tail", () => {
     expect(flushSse("")).toEqual([]);
     expect(flushSse('id: 9\nevent: stage\ndata: {"node"')).toEqual([
-      { id: "9", event: "stage", data: '{"node"' },
+      { id: "9", event: "stage", data: '{"node"', ts: null },
     ]);
   });
 });

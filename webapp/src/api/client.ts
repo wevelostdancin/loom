@@ -123,6 +123,12 @@ export const api = {
       body: JSON.stringify({ type, comment }),
     }),
 
+  cancelSession: (id: string) =>
+    request<{ session_id: string; status: SessionStatus }>(
+      `/sessions/${encodeURIComponent(id)}/cancel`,
+      { method: "POST" },
+    ),
+
   report: (id: string) => request<string>(`/sessions/${encodeURIComponent(id)}/report`),
 
   cost: (id: string) => request<CostSummary>(`/sessions/${encodeURIComponent(id)}/cost`),

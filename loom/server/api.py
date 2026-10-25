@@ -22,6 +22,7 @@ Error policy: unknown session/batch → 404; invalid request body → 422
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import ipaddress
 import json
 import logging
@@ -102,6 +103,16 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+#: Minimum acceptable API token length; anything shorter is guessable.
+_MIN_API_TOKEN_LENGTH = 24
+
+
+def _is_usable_token(token: str) -> bool:
+    """Whether ``token`` is a real secret, not a copied placeholder."""
+    stripped = token.strip()
+    return len(stripped) >= _MIN_API_TOKEN_LENGTH and not stripped.startswith("change-me")
+
+
 def require_secure_bind(host: str, config: LoomConfig) -> None:
     """Refuse an unauthenticated non-loopback bind (post-review hardening, P0-1).
 
@@ -119,8 +130,16 @@ def require_secure_bind(host: str, config: LoomConfig) -> None:
         ValueError: Non-loopback bind without a token and without the opt-out.
 
     """
-    if is_loopback_host(host) or config.api_token:
+    if is_loopback_host(host):
         return
+    if config.api_token:
+        if _is_usable_token(config.api_token):
+            return
+        raise ValueError(
+            "LOOM_API_TOKEN looks like a placeholder (shorter than 24 characters "
+            "or the 'change-me' value copied from .env.example): generate a real "
+            "secret, e.g. `openssl rand -hex 32`"
+        )
     if config.allow_insecure_bind:
         logger.warning(
             "serving the API on non-loopback host %r WITHOUT a bearer token "
@@ -179,6 +198,20 @@ def configure_json_logging() -> None:
 
 # Provider → env variable holding the API key (config check only, §9.3 /ready:
 # the provider API itself is NOT pinged — too expensive for a readiness probe).
+#: Provider -> pip extra's importable module. The key alone is not enough:
+#: a missing langchain-* package only fails on the first LLM call.
+_LLM_PACKAGES: dict[str, str] = {
+    "OpenAI": "langchain_openai",
+    "AzureOpenAI": "langchain_openai",
+    "Anthropic": "langchain_anthropic",
+    "Gemini": "langchain_openai",
+    "Groq": "langchain_openai",
+    "Bedrock": "langchain_aws",
+    "Ollama": "langchain_ollama",
+    "Custom": "langchain_openai",
+}
+
+
 _LLM_ENV_VARS: dict[str, str] = {
     "OpenAI": "OPENAI_API_KEY",
     "AzureOpenAI": "AZURE_OPENAI_API_KEY",
@@ -301,7 +334,7 @@ class BatchCreateRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    analysis_yamls: list[str] = Field(min_length=1)
+    analysis_yamls: list[str] = Field(min_length=1, max_length=1000)
 
 
 class BatchCreated(BaseModel):
@@ -363,6 +396,11 @@ def _llm_config_status(config: LoomConfig) -> str:
         if source == "AzureOpenAI" and os.getenv("OPENAI_API_KEY"):
             return "ok"  # legacy OPENAI_* fallback accepted by llm/factory.py (T7.2)
         return f"missing_env:{env_var}"
+    package = _LLM_PACKAGES.get(source)
+    if package is not None and importlib.util.find_spec(package) is None:
+        # The key is set but the provider client was never installed: the
+        # first LLM call would raise ImportError mid-session. Fail readiness.
+        return f"missing_package:{package}"
     return "ok"
 
 
@@ -431,14 +469,31 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     (``SessionRunnerService.shutdown``, audit fix №8), then close the
     durable store connection (T10.9).
     """
-    app.state.service.resume_running_sessions()
+    if app.state.resume_on_start:
+        app.state.service.resume_running_sessions()
     yield
     app.state.service.shutdown()
     app.state.store.close()
 
 
+def _resume_on_start_default() -> bool:
+    """Whether startup re-drives running sessions (LOOM_RESUME_ON_START).
+
+    A deployment that runs a separate ``loom worker`` must disable this for
+    the API process: both processes would otherwise re-drive the same
+    sessions and launch duplicate Nextflow runs on the same work dir.
+    """
+    raw = os.getenv("LOOM_RESUME_ON_START")
+    if raw is None:
+        return True
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def create_app(
-    config: LoomConfig | None = None, *, service: SessionRunnerService | None = None
+    config: LoomConfig | None = None,
+    *,
+    service: SessionRunnerService | None = None,
+    resume_on_start: bool | None = None,
 ) -> FastAPI:
     """Build the Loom FastAPI application (Этап 0 scaffold + WP2 execution).
 
@@ -446,6 +501,9 @@ def create_app(
         config: Loom configuration; defaults to ``LoomConfig()``.
         service: Pre-built session runner service (tests inject fakes);
             None → built from the store and config with real defaults.
+        resume_on_start: Re-drive ``running`` sessions in the startup hook.
+            None → LOOM_RESUME_ON_START (default true). Disable it when a
+            separate worker process owns recovery.
 
     Returns:
         Configured FastAPI instance. State: ``config``, durable
@@ -453,8 +511,22 @@ def create_app(
         (SessionRunnerService), lazily built ``registry`` (RegistryIndex).
 
     """
-    app = FastAPI(title="Loom", version=__version__, lifespan=lifespan)
-    app.state.config = config or LoomConfig()
+    app_config = config or LoomConfig()
+    # The interactive docs are registered outside the auth dependency, so an
+    # unauthenticated deployment would publish the whole API schema.
+    docs_enabled = not app_config.api_token
+    app = FastAPI(
+        title="Loom",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
+    )
+    app.state.config = app_config
+    app.state.resume_on_start = (
+        resume_on_start if resume_on_start is not None else _resume_on_start_default()
+    )
     app.state.store = SessionStore(app.state.config.db_path)
     app.state.artifacts = LocalStore(app.state.config.artifact_root)
     app.state.service = service or SessionRunnerService(app.state.store, app.state.config)
@@ -501,7 +573,13 @@ def create_app(
     # and the SPA itself. All additive — the bearer API above is unchanged.
     app.include_router(build_public_router(app.state.config))
     app.include_router(
-        build_private_router(app.state.config, app.state.store, app.state.artifacts, verify_token)
+        build_private_router(
+            app.state.config,
+            app.state.store,
+            app.state.artifacts,
+            verify_token,
+            service=app.state.service,
+        )
     )
 
     # -- request-id middleware (T15) ------------------------------------------
@@ -609,6 +687,15 @@ def create_app(
             )
         if request.analysis_yaml:
             analysis = _parse_analysis_yaml(request.analysis_yaml)
+            if analysis.expected_results is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "analysis.yaml declares expected_results, but an HTTP "
+                        "submission has no manifest directory; use the CLI/reproduce "
+                        "path for file-backed expected results or inline ground_truth"
+                    ),
+                )
             if analysis.pipeline is None and not (request.task_text or session.get("task_text")):
                 # Selector path (WP1) without any natural-language task.
                 raise HTTPException(
@@ -679,7 +766,9 @@ def create_app(
             after_seq = after
         else:
             try:
-                after_seq = int(last_event_id) if last_event_id else 0
+                # The header is as untrusted as the query parameter: a value
+                # above SQLite's integer range would be a 500 on the stream.
+                after_seq = min(max(0, int(last_event_id or 0)), MAX_SEQ)
             except ValueError:
                 after_seq = 0
 

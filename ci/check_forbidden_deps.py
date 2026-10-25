@@ -84,6 +84,43 @@ def find_violations(data: dict) -> list[str]:
     return violations
 
 
+#: Directories scanned for forbidden imports (project code, not deps).
+SCAN_ROOTS: tuple[str, ...] = ("loom", "tests", "ci")
+
+_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+([A-Za-z0-9_.]+)")
+
+
+def find_import_violations(roots: tuple[str, ...] = SCAN_ROOTS) -> list[str]:
+    """Return forbidden imports found in the project's Python sources.
+
+    The previous workflow grep only matched a column-0 ``import biomni`` and
+    passed silently when a scanned path did not exist (grep exit 2). This
+    walker checks real files and every indented import.
+    """
+    violations: list[str] = []
+    for root_name in roots:
+        root = Path(root_name)
+        if not root.is_dir():
+            violations.append(f"  {root_name}: scan root does not exist")
+            continue
+        for path in sorted(root.rglob("*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeError) as exc:
+                violations.append(f"  {path}: cannot read: {exc}")
+                continue
+            for number, line in enumerate(lines, start=1):
+                match = _IMPORT_RE.match(line)
+                if match is None:
+                    continue
+                module = match.group(1).split(".")[0].lower().replace("_", "-")
+                if module in FORBIDDEN:
+                    violations.append(f"  {path}:{number}: forbidden import '{module}'")
+    return violations
+
+
 def main(argv: list[str]) -> int:
     """Entry point: parse pyproject, print OK or violations, return exit code.
 
@@ -104,17 +141,17 @@ def main(argv: list[str]) -> int:
         print(f"ERROR: invalid TOML in {pyproject_path}: {e}")
         return 1
 
-    violations = find_violations(data)
+    violations = find_violations(data) + find_import_violations()
     if violations:
-        print(f"FORBIDDEN DEPENDENCIES FOUND in {pyproject_path}:")
+        print("FORBIDDEN DEPENDENCIES OR IMPORTS FOUND:")
         print("\n".join(violations))
         print(
             "\nBiomed-stack and nest-asyncio are banned (tech-spec §2.4). "
-            "Remove them from pyproject.toml."
+            "Remove them from pyproject.toml and the Python sources."
         )
         return 1
 
-    print(f"OK: no forbidden dependencies in {pyproject_path}")
+    print(f"OK: no forbidden dependencies in {pyproject_path} and no forbidden imports")
     return 0
 
 

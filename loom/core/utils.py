@@ -75,6 +75,9 @@ def run_r_code(code: str, timeout_s: int | None = None) -> str:
             capture_output=True,
             text=True,
             check=False,
+            # Same secret hygiene as the bash runner (audit №3).
+            env=_sanitized_env(),
+            cwd=os.getcwd(),
             timeout=timeout_s,
         )
 

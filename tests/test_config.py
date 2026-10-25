@@ -44,8 +44,10 @@ class TestLoomConfigDefaults:
         assert d["nextflow"]["profile"] == "docker"
         assert d["nextflow"]["max_concurrent_runs"] == 2
 
-    def test_to_dict_exposes_paths_and_masks_api_token(self):
+    def test_to_dict_exposes_paths_and_masks_api_token(self, monkeypatch):
         """T11.1: db_path/artifact_root are exposed; the api_token secret is not."""
+        # The autouse isolation fixture points the artefact root at tmp_path.
+        monkeypatch.delenv("LOOM_ARTIFACT_ROOT", raising=False)
         config = LoomConfig(
             db_path="/tmp/loom.db", artifact_root="/tmp/artifacts", api_token="secret-token"
         )

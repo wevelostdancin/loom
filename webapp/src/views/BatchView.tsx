@@ -1,10 +1,15 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "../api/client";
 import type { BatchItem, BatchSummary, SessionStatus } from "../api/types";
 import { Icon } from "../components/Icons";
 import { formatRelative, plural, shortId, STATUS_LABEL, STATUS_TONE } from "../lib/format";
 import { actions } from "../store/appStore";
+import { Badge, badgeTone } from "../ui/Badge";
+import { Button } from "../ui/Button";
+import { EmptyState } from "../ui/EmptyState";
+import { IconButton } from "../ui/IconButton";
+import { PageHeader } from "../ui/PageHeader";
 
 import "./BatchView.css";
 
@@ -51,14 +56,12 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function InlineError({ message, onRetry }: { message: string; onRetry: () => void }) {
+function SkeletonRows() {
   return (
-    <div className="bv-error" role="alert">
-      <Icon name="alert" size={15} />
-      <span className="bv-error-text">{message}</span>
-      <button type="button" className="btn btn-sm" onClick={onRetry}>
-        Повторить
-      </button>
+    <div className="bv-skeletons" aria-hidden="true">
+      {[0, 1, 2].map((index) => (
+        <div className="skeleton bv-skeleton-row" key={index} />
+      ))}
     </div>
   );
 }
@@ -66,6 +69,7 @@ function InlineError({ message, onRetry }: { message: string; onRetry: () => voi
 export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
   const [yamlText, setYamlText] = useState("");
   const [sending, setSending] = useState(false);
+  const yamlRef = useRef<HTMLTextAreaElement | null>(null);
 
   const [batches, setBatches] = useState<BatchSummary[]>([]);
   const [batchesLoading, setBatchesLoading] = useState(true);
@@ -153,7 +157,7 @@ export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
   const cancelSelected = async () => {
     if (!selectedId || cancelling) return;
     const confirmed = window.confirm(
-      `Отменить незавершённые сессии партии ${shortId(selectedId)}? Завершённые сессии останутся без изменений.`,
+      `Отменить незавершённые анализы партии ${shortId(selectedId)}? Завершённые анализы останутся без изменений.`,
     );
     if (!confirmed) return;
     setCancelling(true);
@@ -162,8 +166,8 @@ export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
       const result = await api.cancelBatch(selectedId);
       actions.toast(
         result.cancelled > 0
-          ? `Отменено сессий: ${result.cancelled}`
-          : "Незавершённых сессий не осталось",
+          ? `Отменено анализов: ${result.cancelled}`
+          : "Незавершённых анализов не осталось",
         result.cancelled > 0 ? "success" : "info",
       );
       setItemsReloadKey((key) => key + 1);
@@ -177,28 +181,36 @@ export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
     }
   };
 
+  const focusCreate = () => {
+    yamlRef.current?.focus();
+  };
+
   const cancelDisabled = itemsLoading || cancelling || activeItems === 0;
   const cancelTitle = itemsLoading
-    ? "Дождитесь загрузки списка сессий"
+    ? "Дождитесь загрузки списка анализов"
     : activeItems === 0
-      ? "Все сессии партии уже завершены"
-      : "Отменить сессии в очередях и выполнении";
+      ? "Все анализы партии уже завершены"
+      : "Отменить анализы в очередях и выполнении";
 
   return (
     <div className="content-wide bv">
-      <header className="bv-head">
-        <h2 className="bv-title">Батч</h2>
-        <p className="bv-sub">
-          Вставьте несколько документов <code>analysis.yaml</code> — Loom создаст по сессии на
-          каждый документ и запустит их одной партией. Документы разделяются строкой{" "}
-          <code>---</code>. Пайплайны требуют запиненного <code>reference</code> в{" "}
-          <code>references/registry.yaml</code>.
-        </p>
-      </header>
+      <PageHeader
+        title="Партии"
+        description={
+          <>
+            Вставьте несколько документов <code>analysis.yaml</code> — Loom создаст по анализу на
+            каждый документ и запустит их одной партией. Документы разделяются строкой{" "}
+            <code>---</code>. Пайплайны требуют запиненного <code>reference</code> в{" "}
+            <code>references/registry.yaml</code>.
+          </>
+        }
+      />
 
       <section className="panel" aria-labelledby="batch-create-title">
         <div className="panel-head">
-          <span id="batch-create-title">Новая партия</span>
+          <h2 className="bv-panel-title" id="batch-create-title">
+            Новая партия
+          </h2>
           <span className="bv-doc-count" aria-live="polite">
             {documents.length} {plural(documents.length, "документ", "документа", "документов")}
           </span>
@@ -208,6 +220,7 @@ export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
             <label htmlFor="batch-yaml">Документы analysis.yaml</label>
             <textarea
               id="batch-yaml"
+              ref={yamlRef}
               className="bv-textarea"
               value={yamlText}
               onChange={(event) => setYamlText(event.target.value)}
@@ -226,59 +239,67 @@ export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
                 ? "Вставьте свой analysis.yaml — пример показан в подсказке."
                 : `Будет создано ${documents.length} ${plural(
                     documents.length,
-                    "сессия",
-                    "сессии",
-                    "сессий",
+                    "анализ",
+                    "анализа",
+                    "анализов",
                   )}.`}
             </span>
-            <button
-              type="button"
-              className="btn btn-primary"
+            <Button
+              variant="primary"
               onClick={() => void createBatch()}
               disabled={sending || documents.length === 0}
             >
               {sending ? "Создаю…" : "Создать партию"}
-            </button>
+            </Button>
           </div>
         </div>
       </section>
 
       <section className="panel" aria-labelledby="batch-list-title">
         <div className="panel-head">
-          <span id="batch-list-title">Последние партии</span>
-          <span className="bv-count">{batches.length}</span>
+          <h2 className="bv-panel-title" id="batch-list-title">
+            Последние партии
+          </h2>
+          <Badge>{batches.length}</Badge>
           <span className="bv-spacer" />
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label="Обновить список партий"
-            title="Обновить"
+          <IconButton
+            label="Обновить список партий"
+            size="sm"
+            spinning={batchesLoading}
             onClick={() => setBatchesReloadKey((key) => key + 1)}
             disabled={batchesLoading}
           >
-            <Icon name="refresh" size={15} className={batchesLoading ? "bv-spin" : undefined} />
-          </button>
+            <Icon name="refresh" size={15} />
+          </IconButton>
         </div>
         <div className="panel-body bv-list-body" aria-busy={batchesLoading}>
           {batchesLoading && batches.length === 0 ? (
-            <div className="bv-skeletons" aria-hidden="true">
-              {[0, 1, 2].map((index) => (
-                <div className="skeleton bv-skeleton-row" key={index} />
-              ))}
-            </div>
+            <SkeletonRows />
           ) : batchesError ? (
-            <InlineError
-              message={batchesError}
-              onRetry={() => setBatchesReloadKey((key) => key + 1)}
+            <EmptyState
+              compact
+              tone="error"
+              icon={<Icon name="alert" size={18} />}
+              title="Не удалось загрузить партии"
+              description={batchesError}
+              action={
+                <Button size="sm" onClick={() => setBatchesReloadKey((key) => key + 1)}>
+                  Повторить
+                </Button>
+              }
             />
           ) : batches.length === 0 ? (
-            <div className="bv-empty">
-              <Icon name="batch" size={20} />
-              <div>
-                <div className="bv-empty-title">Партий пока нет</div>
-                <div>Создайте первую партию из документов analysis.yaml.</div>
-              </div>
-            </div>
+            <EmptyState
+              compact
+              icon={<Icon name="batch" size={20} />}
+              title="Партий пока нет"
+              description="Создайте первую партию из документов analysis.yaml."
+              action={
+                <Button size="sm" onClick={focusCreate}>
+                  Создать партию
+                </Button>
+              }
+            />
           ) : (
             <div className="bv-batches">
               {batches.map((batch) => {
@@ -288,14 +309,13 @@ export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
                     key={batch.batch_id}
                     type="button"
                     className="bv-batch"
-                    data-active={isSelected ? "true" : undefined}
                     aria-pressed={isSelected}
                     onClick={() => setSelectedId(batch.batch_id)}
                   >
                     <span className="bv-batch-main">
                       <span className="mono bv-batch-id">{shortId(batch.batch_id)}</span>
                       <span className="bv-batch-meta">
-                        {batch.total} {plural(batch.total, "сессия", "сессии", "сессий")}
+                        {batch.total} {plural(batch.total, "анализ", "анализа", "анализов")}
                         {batch.created_at ? ` · ${formatRelative(batch.created_at)}` : ""}
                       </span>
                     </span>
@@ -304,9 +324,9 @@ export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
                         const count = batch.counts[status] ?? 0;
                         if (count === 0) return null;
                         return (
-                          <span key={status} className="chip" data-tone={STATUS_TONE[status]}>
+                          <Badge key={status} tone={badgeTone(STATUS_TONE[status])}>
                             {STATUS_LABEL[status]} {count}
-                          </span>
+                          </Badge>
                         );
                       })}
                     </span>
@@ -322,40 +342,43 @@ export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
       {selectedId ? (
         <section className="panel" aria-labelledby="batch-items-title">
           <div className="panel-head">
-            <span id="batch-items-title">
-              Сессии партии <span className="mono bv-detail-id">{shortId(selectedId)}</span>
-            </span>
-            <span className="bv-count">{selected?.total ?? items.length}</span>
+            <h2 className="bv-panel-title" id="batch-items-title">
+              Анализы партии <span className="mono bv-detail-id">{shortId(selectedId)}</span>
+            </h2>
+            <Badge>{selected?.total ?? items.length}</Badge>
             <span className="bv-spacer" />
-            <button
-              type="button"
-              className="btn btn-danger btn-sm"
+            <Button
+              variant="danger"
+              size="sm"
               onClick={() => void cancelSelected()}
               disabled={cancelDisabled}
               title={cancelTitle}
             >
               {cancelling ? "Отменяю…" : "Отменить незавершённые"}
-            </button>
+            </Button>
           </div>
           <div className="panel-body" aria-busy={itemsLoading}>
             {itemsLoading ? (
-              <div className="bv-skeletons" aria-hidden="true">
-                {[0, 1, 2].map((index) => (
-                  <div className="skeleton bv-skeleton-row" key={index} />
-                ))}
-              </div>
+              <SkeletonRows />
             ) : itemsError ? (
-              <InlineError
-                message={itemsError}
-                onRetry={() => setItemsReloadKey((key) => key + 1)}
+              <EmptyState
+                compact
+                tone="error"
+                icon={<Icon name="alert" size={18} />}
+                title="Не удалось загрузить анализы"
+                description={itemsError}
+                action={
+                  <Button size="sm" onClick={() => setItemsReloadKey((key) => key + 1)}>
+                    Повторить
+                  </Button>
+                }
               />
             ) : items.length === 0 ? (
-              <div className="bv-empty bv-empty-sm">
-                <div>
-                  <div className="bv-empty-title">В партии нет сессий</div>
-                  <div>Возможно, партия была очищена.</div>
-                </div>
-              </div>
+              <EmptyState
+                compact
+                title="В партии нет анализов"
+                description="Возможно, партия была очищена."
+              />
             ) : (
               <ul className="bv-items">
                 {items.map((item) => (
@@ -363,17 +386,17 @@ export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
                     <span className="mono bv-item-id" title={item.session_id}>
                       {shortId(item.session_id)}
                     </span>
-                    <span className="chip" data-tone={STATUS_TONE[item.status]}>
+                    <Badge tone={badgeTone(STATUS_TONE[item.status])}>
                       {STATUS_LABEL[item.status]}
-                    </span>
-                    <button
-                      type="button"
-                      className="bv-open"
+                    </Badge>
+                    <Button
+                      variant="ghost"
+                      size="sm"
                       onClick={() => onOpen(item.session_id)}
-                      aria-label={`Открыть сессию ${shortId(item.session_id)}`}
+                      aria-label={`Открыть анализ ${shortId(item.session_id)}`}
                     >
-                      открыть
-                    </button>
+                      Открыть
+                    </Button>
                   </li>
                 ))}
               </ul>

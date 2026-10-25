@@ -1,19 +1,62 @@
-import type { CostSummary } from "../api/types";
+import type { CostSummary, ProviderCost } from "../api/types";
 import { Icon } from "../components/Icons";
 import { formatDuration, formatTokens } from "../lib/format";
+import { DataTable, type DataTableColumn } from "../ui/DataTable";
+import { EmptyState } from "../ui/EmptyState";
+import { PageHeader } from "../ui/PageHeader";
+
 import "./CostView.css";
+
+const COLUMNS: readonly DataTableColumn<ProviderCost>[] = [
+  {
+    id: "provider",
+    header: "Провайдер",
+    rowHeader: true,
+    className: "cost-provider",
+    cell: (provider) => provider.llm_provider || "не указан",
+    sortValue: (provider) => provider.llm_provider || "не указан",
+  },
+  {
+    id: "input",
+    header: "Вход",
+    numeric: true,
+    cell: (provider) => formatTokens(provider.input_tokens),
+    sortValue: (provider) => provider.input_tokens,
+  },
+  {
+    id: "output",
+    header: "Выход",
+    numeric: true,
+    cell: (provider) => formatTokens(provider.output_tokens),
+    sortValue: (provider) => provider.output_tokens,
+  },
+  {
+    id: "calls",
+    header: "Вызовы",
+    numeric: true,
+    cell: (provider) => formatTokens(provider.calls),
+    sortValue: (provider) => provider.calls,
+  },
+];
 
 export function CostView({ cost }: { cost: CostSummary | null }) {
   const providers = cost?.by_provider ?? [];
 
   if (!cost || providers.length === 0) {
     return (
-      <div className="empty">
-        <div>
-          <div className="empty-title">Расход токенов</div>
-          Данных о токенах пока нет. Статистика появится после первых вызовов моделей.
+      <section className="cost-view">
+        <PageHeader
+          title="Расход токенов"
+          description="Вызовы LLM и время вычислений за текущий анализ"
+        />
+        <div className="panel">
+          <EmptyState
+            icon={<Icon name="cost" size={20} />}
+            title="Данных о токенах пока нет"
+            description="Статистика появится после первых вызовов моделей."
+          />
         </div>
-      </div>
+      </section>
     );
   }
 
@@ -24,12 +67,11 @@ export function CostView({ cost }: { cost: CostSummary | null }) {
 
   return (
     <section className="cost-view" aria-labelledby="cost-title">
-      <header className="cost-head">
-        <h2 className="cost-title" id="cost-title">
-          Расход токенов
-        </h2>
-        <p className="cost-meta">Вызовы LLM и время вычислений за текущую сессию</p>
-      </header>
+      <PageHeader
+        id="cost-title"
+        title="Расход токенов"
+        description="Вызовы LLM и время вычислений за текущий анализ"
+      />
 
       <dl className="cost-kpis">
         <div className="cost-kpi">
@@ -66,44 +108,21 @@ export function CostView({ cost }: { cost: CostSummary | null }) {
         </div>
       </dl>
 
-      <div className="cost-table-wrap">
-        <table className="cost-table" aria-label="Токены и вызовы по провайдерам">
-          <thead>
-            <tr>
-              <th scope="col">Провайдер</th>
-              <th scope="col" className="cost-num">
-                Вход
-              </th>
-              <th scope="col" className="cost-num">
-                Выход
-              </th>
-              <th scope="col" className="cost-num">
-                Вызовы
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {providers.map((provider, index) => (
-              <tr key={`${provider.llm_provider}-${index}`}>
-                <th scope="row" className="cost-provider">
-                  {provider.llm_provider || "не указан"}
-                </th>
-                <td className="cost-num">{formatTokens(provider.input_tokens)}</td>
-                <td className="cost-num">{formatTokens(provider.output_tokens)}</td>
-                <td className="cost-num">{formatTokens(provider.calls)}</td>
-              </tr>
-            ))}
-          </tbody>
-          <tfoot>
-            <tr>
-              <th scope="row">Итого</th>
-              <td className="cost-num">{formatTokens(totalInput)}</td>
-              <td className="cost-num">{formatTokens(totalOutput)}</td>
-              <td className="cost-num">{formatTokens(totalCalls)}</td>
-            </tr>
-          </tfoot>
-        </table>
-      </div>
+      <DataTable
+        label="Токены и вызовы по провайдерам"
+        columns={COLUMNS}
+        rows={providers}
+        rowKey={(provider, index) => `${provider.llm_provider}-${index}`}
+        containerClassName="cost-table"
+        footerRow={
+          <tr>
+            <th scope="row">Итого</th>
+            <td data-numeric="true">{formatTokens(totalInput)}</td>
+            <td data-numeric="true">{formatTokens(totalOutput)}</td>
+            <td data-numeric="true">{formatTokens(totalCalls)}</td>
+          </tr>
+        }
+      />
 
       <p className="cost-note">
         Loom учитывает только токены и время вычислений — денежная оценка в USD не рассчитывается.

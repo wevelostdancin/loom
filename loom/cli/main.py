@@ -167,6 +167,7 @@ def run(
         config,
         analysis_yaml=analysis.read_text(encoding="utf-8"),
         task_text=task,
+        manifest_dir=analysis.parent.resolve(),
     )
 
 
@@ -176,6 +177,7 @@ def _execute_analysis(
     *,
     analysis_yaml: str,
     task_text: str | None,
+    manifest_dir: Path,
 ) -> None:
     """Run the session through ``SessionRunnerService`` — the server's single path.
 
@@ -205,7 +207,11 @@ def _execute_analysis(
             runner_fn=_build_runner_fn(config),
         )
         store.create_session(
-            session_id, source="cli", task_text=task_text, analysis_yaml=analysis_yaml
+            session_id,
+            source="cli",
+            task_text=task_text,
+            analysis_yaml=analysis_yaml,
+            manifest_dir=str(manifest_dir),
         )
         store.enqueue(session_id, INTERACTIVE_PRIORITY)
         run_once(store, service, config)  # worker dispatch — same as the server

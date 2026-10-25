@@ -332,3 +332,16 @@ def test_inputs_cannot_override_a_validated_parameter(tmp_path):
     )
     content = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert content["contrast"] == "stress_vs_control"
+
+
+def test_build_params_file_rejects_unresolved_reference_params(tmp_path):
+    """A declared reference data plane must be resolved before launch (6.5).
+
+    Otherwise the pipeline receives metadata only and silently uses its own
+    default reference — the run would claim a reference it never used.
+    """
+    pipeline = make_pipeline(reference_required=True)
+    reference = make_reference().model_copy(update={"params": {"fasta": "genome.fa"}})
+
+    with pytest.raises(ValueError, match="reference data plane not resolved"):
+        build_params_file(pipeline, {"contrast": "c"}, {}, reference, tmp_path)

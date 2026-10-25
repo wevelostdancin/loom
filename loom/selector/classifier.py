@@ -44,6 +44,7 @@ answer counts as a vote *against* (§7).
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass, field
@@ -51,6 +52,8 @@ from typing import Any, Final, Literal
 
 from loom.registry.index import RegistryIndex
 from loom.selector.fallback import build_candidates
+
+logger = logging.getLogger(__name__)
 
 #: Number of independent LLM samples (self-consistency votes, §7).
 NUM_SAMPLES = 3
@@ -182,7 +185,15 @@ def _sample(llm: Any, prompt: str, valid_names: set[str]) -> tuple[str | None, s
     rationale = ""
     explicit_null = False
     for attempt in range(MAX_PARSE_ATTEMPTS):
-        response = llm.invoke(prompt)
+        try:
+            response = llm.invoke(prompt)
+        except Exception as exc:  # transient provider/network error
+            # An abstention is a legitimate vote: a failed sample must pull
+            # the agreement down into the HITL fallback, not fail the session.
+            logger.warning("selector sample failed: %s", exc)
+            if attempt + 1 < MAX_PARSE_ATTEMPTS:
+                continue
+            return None, rationale, explicit_null
         name, rationale, explicit_null = _parse_vote(_content_text(response), valid_names)
         if name is not None:
             return name, rationale, False

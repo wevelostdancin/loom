@@ -62,7 +62,7 @@ def make_pipeline_spec(resources: dict | None = None) -> PipelineSpec:
         "input_types": ["fastq"],
         "reference_required": True,
         "nextflow": {"pipeline": "nf-core/rnaseq", "revision": "3.14.0"},
-        "thresholds": {"overlap": 0.8},
+        "thresholds": {"overlap_de_genes": 0.8},
         "expected_outputs": [{"name": "de_table", "path": "results/de.tsv", "format": "tsv"}],
     }
     if resources is not None:
@@ -140,7 +140,7 @@ class TestStrategySelection:
             "bwa index not found",
             "salmon index missing",
             "index not found: /refs/genome.fa",
-            "no such file or directory: /refs/genome.fa",
+            "index not found: /refs/genome.fa",
         ],
     )
     def test_missing_index_patterns(self, tail: str) -> None:

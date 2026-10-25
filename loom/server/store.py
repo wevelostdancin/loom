@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   source TEXT,
   task_text TEXT,
   analysis_yaml TEXT,
+  manifest_dir TEXT,    -- anchor for file-backed analysis.yaml expected_results
   status TEXT,
   created_at TEXT,
   updated_at TEXT
@@ -108,6 +109,17 @@ def _migrate_costs_drop_cost_usd(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE costs DROP COLUMN cost_usd")
 
 
+def _migrate_sessions_add_manifest_dir(conn: sqlite3.Connection) -> None:
+    """Add sessions.manifest_dir to databases created before it existed.
+
+    CREATE TABLE IF NOT EXISTS leaves an existing table untouched, so a
+    database from an earlier release needs the explicit column migration.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+    if "manifest_dir" not in columns:
+        conn.execute("ALTER TABLE sessions ADD COLUMN manifest_dir TEXT")
+
+
 def _now() -> str:
     """Current time as an ISO-8601 UTC string."""
     return datetime.now(UTC).isoformat()
@@ -137,6 +149,7 @@ class SessionStore:
             # WAL for file databases; silently a no-op ("memory") for :memory:.
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(_SCHEMA)
+            _migrate_sessions_add_manifest_dir(self._conn)
             _migrate_costs_drop_cost_usd(self._conn)
             self._conn.commit()
 
@@ -149,15 +162,26 @@ class SessionStore:
         task_text: str | None = None,
         analysis_yaml: str | None = None,
         batch_id: str | None = None,
+        manifest_dir: str | None = None,
     ) -> None:
         """Insert a new session row with ``status='pending'``."""
         now = _now()
         with self._lock:
             self._conn.execute(
                 "INSERT INTO sessions (session_id, batch_id, source, task_text,"
-                " analysis_yaml, status, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (session_id, batch_id, source, task_text, analysis_yaml, "pending", now, now),
+                " analysis_yaml, manifest_dir, status, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    batch_id,
+                    source,
+                    task_text,
+                    analysis_yaml,
+                    manifest_dir,
+                    "pending",
+                    now,
+                    now,
+                ),
             )
             self._conn.commit()
 
@@ -245,6 +269,42 @@ class SessionStore:
             )
             self._conn.commit()
         return True
+
+    def create_batch_sessions(
+        self, entries: list[tuple[str, str]], *, batch_id: str, priority: int
+    ) -> None:
+        """Insert N sessions and their queue rows in ONE transaction (§9.1).
+
+        A failure halfway through a batch must not leave orphaned sessions in
+        the queue: either the whole batch exists or none of it does.
+        """
+        now = _now()
+        with self._lock:
+            try:
+                for session_id, analysis_yaml in entries:
+                    self._conn.execute(
+                        "INSERT INTO sessions (session_id, batch_id, source, task_text,"
+                        " analysis_yaml, status, created_at, updated_at)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            session_id,
+                            batch_id,
+                            "batch",
+                            None,
+                            analysis_yaml,
+                            "pending",
+                            now,
+                            now,
+                        ),
+                    )
+                    self._conn.execute(
+                        "INSERT INTO queue (session_id, priority, enqueued_at) VALUES (?, ?, ?)",
+                        (session_id, priority, now),
+                    )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def update_status(self, session_id: str, status: str) -> None:
         """Set ``sessions.status`` (one of SESSION_STATUSES) and bump updated_at.

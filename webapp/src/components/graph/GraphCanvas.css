@@ -1,0 +1,801 @@
+/* Graph 2.0 — HTML cards on a transformed layer, SVG for edges only.
+   Semantic tokens only: status colour always sits on a dot/mark next to a word. */
+
+.graph-canvas {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  min-width: 0;
+}
+
+.graph-canvas :focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: 2px;
+}
+
+/* ------------------------------------------------------------ toolbar */
+
+.graph-toolbar-row {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  min-width: 0;
+}
+
+.graph-toolbar,
+.graph-toolbar-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.graph-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--loom-border-2);
+  border-radius: var(--loom-r-pill);
+  background: var(--loom-bg-l1);
+  color: var(--loom-label-3);
+  font-family: var(--loom-font-ui);
+  font-size: var(--loom-fs-caption);
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background var(--loom-t-fast) var(--loom-ease),
+    color var(--loom-t-fast) var(--loom-ease),
+    border-color var(--loom-t-fast) var(--loom-ease);
+}
+
+.graph-toggle:hover {
+  border-color: var(--loom-border-3);
+  color: var(--loom-label-1);
+}
+
+.graph-toggle[aria-pressed="true"] {
+  background: var(--loom-active);
+  border-color: var(--loom-border-3);
+  color: var(--loom-label-1);
+}
+
+.graph-toggle-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--loom-label-caption);
+}
+
+.graph-toggle-dot[data-live="true"] {
+  background: var(--loom-accent);
+}
+
+.graph-zoom {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  border: 1px solid var(--loom-border-2);
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l1);
+  overflow: hidden;
+}
+
+.graph-zoom-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--loom-label-2);
+  font-family: var(--loom-font-ui);
+  font-size: var(--loom-fs-ui);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.graph-zoom-btn:hover:not(:disabled) {
+  background: var(--loom-bg-l3);
+  color: var(--loom-label-1);
+}
+
+.graph-zoom-btn:disabled {
+  color: var(--loom-label-caption);
+  cursor: default;
+  opacity: 0.55;
+}
+
+.graph-zoom-readout {
+  width: 58px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--loom-border-1);
+  border-right: 1px solid var(--loom-border-1);
+  background: transparent;
+  color: var(--loom-label-2);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-micro);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.graph-zoom-readout:hover {
+  background: var(--loom-bg-l3);
+  color: var(--loom-label-1);
+}
+
+.graph-zoom-fit {
+  color: var(--loom-label-3);
+}
+
+/* ------------------------------------------------------------- legend */
+
+.graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.graph-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: var(--loom-r-sm);
+  background: transparent;
+  color: var(--loom-label-3);
+  font-family: var(--loom-font-ui);
+  font-size: var(--loom-fs-micro);
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.graph-legend-item:hover {
+  background: var(--loom-hover);
+  color: var(--loom-label-1);
+}
+
+.graph-legend-item[aria-pressed="true"] {
+  background: var(--loom-active);
+  border-color: var(--loom-border-2);
+  color: var(--loom-label-caption);
+}
+
+.graph-legend-item[aria-pressed="true"] .graph-legend-label {
+  text-decoration: line-through;
+}
+
+.graph-legend-count {
+  color: var(--loom-label-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.graph-legend-item[aria-pressed="true"] .graph-legend-count {
+  color: var(--loom-label-dimmed);
+}
+
+.graph-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--loom-label-caption);
+}
+
+.graph-dot[data-status="running"] {
+  background: var(--loom-accent);
+}
+
+.graph-dot[data-status="done"] {
+  background: var(--loom-success);
+}
+
+.graph-dot[data-status="waiting_hitl"] {
+  background: var(--loom-warn);
+}
+
+.graph-dot[data-status="error"] {
+  background: var(--loom-error);
+}
+
+.graph-dot[data-status="skipped"] {
+  background: var(--loom-label-3);
+}
+
+/* --------------------------------------------------------------- stage */
+
+.graph-stage-wrap {
+  position: relative;
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 240px;
+  border-radius: var(--loom-r-lg);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-panel);
+  overflow: hidden;
+}
+
+.graph-stage {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  touch-action: none;
+  cursor: grab;
+  background-color: var(--loom-bg-l1);
+  background-image: radial-gradient(circle, var(--loom-border-1) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+.graph-stage:active {
+  cursor: grabbing;
+}
+
+.graph-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+.graph-canvas-empty {
+  margin: 0;
+  padding: 24px;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-ui);
+  line-height: var(--loom-lh-ui);
+}
+
+/* ---------------------------------------------------------------- edges */
+
+.graph-edges {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.graph-edge {
+  fill: none;
+  stroke: var(--loom-border-4);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.graph-edge-reject {
+  stroke: var(--loom-label-caption);
+  stroke-dasharray: 2 4;
+  stroke-linecap: round;
+}
+
+.graph-edge-shortcut {
+  stroke: var(--loom-label-3);
+  stroke-dasharray: 6 4;
+}
+
+.graph-arrowhead {
+  fill: var(--loom-border-4);
+}
+
+.graph-arrowhead-reject {
+  fill: var(--loom-label-caption);
+}
+
+.graph-arrowhead-shortcut {
+  fill: var(--loom-label-3);
+}
+
+/* ---------------------------------------------------------------- cards */
+
+.gnode {
+  position: absolute;
+  display: grid;
+  box-sizing: border-box;
+  grid-template-areas:
+    "mark title"
+    "mark meta";
+  grid-template-columns: 12px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) 16px;
+  align-content: start;
+  column-gap: 5px;
+  padding: 4px 10px;
+  border: 1px solid var(--loom-border-2);
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l2);
+  box-shadow: var(--loom-elev-stroke);
+  color: var(--loom-label-1);
+  cursor: pointer;
+  overflow: hidden;
+  transition:
+    background var(--loom-t-fast) var(--loom-ease),
+    border-color var(--loom-t-fast) var(--loom-ease),
+    opacity var(--loom-t-base) var(--loom-ease);
+}
+
+.gnode[data-kind="stage"] {
+  padding-block: 6px;
+}
+
+.gnode-gate {
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l3);
+}
+
+.gnode-sub {
+  grid-template-columns: 9px minmax(0, 1fr);
+  grid-template-rows: 16px 16px;
+  padding: 4px 8px;
+  border-radius: var(--loom-r-xs);
+}
+
+.gnode:hover {
+  z-index: 2;
+  border-color: var(--loom-border-3);
+  background: var(--loom-bg-l3);
+}
+
+.gnode-title {
+  grid-area: title;
+  align-self: center;
+  color: var(--loom-label-1);
+  font-family: var(--loom-font-ui);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.gnode-gate .gnode-title {
+  font-weight: 600;
+}
+
+.gnode-sub .gnode-title {
+  align-self: end;
+  font-family: var(--loom-font-code);
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.gnode-meta {
+  grid-area: meta;
+  align-self: end;
+  color: var(--loom-label-3);
+  font-family: var(--loom-font-ui);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.gnode-sub .gnode-meta {
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.gnode-dot,
+.gnode-diamond {
+  grid-area: mark;
+  align-self: start;
+  justify-self: start;
+  margin-top: 7px;
+}
+
+.gnode-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--loom-label-caption);
+}
+
+.gnode-diamond {
+  width: 7px;
+  height: 7px;
+  border: 1.5px solid var(--loom-label-caption);
+  transform: rotate(45deg);
+}
+
+.gnode-sub .gnode-dot {
+  margin-top: 5px;
+  width: 6px;
+  height: 6px;
+}
+
+/* status: colour on the mark + the status word in the meta line */
+.gnode[data-status="running"] .gnode-dot,
+.gnode[data-status="running"] .gnode-diamond {
+  border-color: var(--loom-accent);
+  background: var(--loom-accent);
+}
+
+.gnode[data-status="done"] .gnode-dot {
+  background: var(--loom-success);
+}
+
+.gnode[data-status="done"] .gnode-diamond {
+  border-color: var(--loom-success);
+}
+
+.gnode[data-status="waiting_hitl"] .gnode-dot,
+.gnode[data-status="waiting_hitl"] .gnode-diamond {
+  border-color: var(--loom-warn);
+  background: var(--loom-warn);
+}
+
+.gnode[data-status="error"] .gnode-dot,
+.gnode[data-status="error"] .gnode-diamond {
+  border-color: var(--loom-error);
+  background: var(--loom-error);
+}
+
+.gnode[data-status="error"] {
+  border-color: var(--loom-error);
+  box-shadow:
+    0 0 0 1px var(--loom-error),
+    var(--loom-elev-stroke);
+}
+
+.gnode[data-status="running"] {
+  border-color: var(--loom-accent);
+}
+
+.gnode[data-status="skipped"] .gnode-dot {
+  background: var(--loom-label-3);
+}
+
+.gnode[data-status="skipped"] .gnode-diamond {
+  border-color: var(--loom-label-3);
+}
+
+.gnode[data-settled="true"] {
+  background: var(--loom-bg-l1);
+}
+
+.gnode[data-settled="true"] .gnode-title {
+  color: var(--loom-label-2);
+}
+
+.gnode[data-dimmed="true"],
+.gnode[data-dimmed="true"]:hover,
+.gnode[data-dimmed="true"]:focus-visible,
+.gnode[data-dimmed="true"][data-selected="true"] {
+  opacity: 0.26;
+}
+
+/* selection = accent fill + left bar; focus = outline with offset (below) */
+.gnode[data-selected="true"] {
+  z-index: 3;
+  border-color: var(--loom-accent);
+  background: var(--loom-accent-weak);
+  box-shadow:
+    inset 2px 0 0 var(--loom-accent),
+    var(--loom-elev-stroke);
+}
+
+.gnode:focus-visible {
+  z-index: 4;
+  outline: 2px solid var(--loom-focus);
+  outline-offset: 2px;
+}
+
+.gnode-sweep {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 2px;
+  overflow: hidden;
+  background: var(--loom-border-1);
+}
+
+.gnode-sweep::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 40%;
+  background: var(--loom-accent);
+  content: "";
+  animation: gnode-sweep 1.4s var(--loom-ease) infinite;
+}
+
+@keyframes gnode-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+
+  to {
+    transform: translateX(350%);
+  }
+}
+
+/* Below 0.85 the secondary line stops being legible; hide it rather than
+   render 9px text. The title is 14px, so it stays above 11px at this scale. */
+.graph-layer[data-compact-scale="true"] .gnode-meta {
+  display: none;
+}
+
+.graph-layer[data-compact-scale="true"] .gnode {
+  grid-template-rows: minmax(0, 1fr);
+  align-content: center;
+}
+
+/* ------------------------------------------------------- follow pill */
+
+.graph-follow-pill {
+  position: absolute;
+  bottom: 12px;
+  left: 12px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--loom-accent);
+  border-radius: var(--loom-r-pill);
+  background: var(--loom-bg-l2);
+  color: var(--loom-label-1);
+  font-family: var(--loom-font-ui);
+  font-size: var(--loom-fs-caption);
+  line-height: 1;
+  box-shadow: var(--loom-elev-prominent);
+  cursor: pointer;
+}
+
+.graph-follow-pill:hover {
+  background: var(--loom-bg-l3);
+}
+
+/* ---------------------------------------------------------- inspector */
+
+.graph-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  min-height: 0;
+  padding: 14px 16px 16px;
+  border-left: var(--loom-hairline) solid var(--loom-border-2);
+  background: var(--loom-bg-l1);
+  overflow-y: auto;
+}
+
+@media (min-width: 1100px) {
+  .graph-canvas[data-inspector="true"] .graph-stage-wrap {
+    grid-template-columns: minmax(0, 1fr) 304px;
+  }
+}
+
+@media (max-width: 1099.98px) {
+  .graph-canvas[data-inspector="true"] .graph-stage-wrap {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+
+  .graph-canvas[data-inspector="true"] .graph-inspector {
+    max-height: 40%;
+    border-top: var(--loom-hairline) solid var(--loom-border-2);
+    border-left: 0;
+    border-radius: 0;
+    box-shadow: var(--loom-elev-prominent);
+  }
+}
+
+.graph-inspector-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.graph-inspector-heading {
+  min-width: 0;
+}
+
+.graph-inspector-kind {
+  margin: 0 0 2px;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  line-height: 16px;
+}
+
+.graph-inspector-title {
+  margin: 0;
+  color: var(--loom-label-1);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 22px;
+  overflow-wrap: anywhere;
+}
+
+.graph-icon-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-left: auto;
+  border: 1px solid transparent;
+  border-radius: var(--loom-r-sm);
+  background: transparent;
+  color: var(--loom-label-3);
+  cursor: pointer;
+}
+
+.graph-icon-btn:hover {
+  background: var(--loom-hover);
+  border-color: var(--loom-border-2);
+  color: var(--loom-label-1);
+}
+
+.graph-inspector-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.graph-inspector-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--loom-label-caption);
+}
+
+.graph-inspector-status[data-status="running"] .graph-inspector-dot {
+  background: var(--loom-accent);
+}
+
+.graph-inspector-status[data-status="done"] .graph-inspector-dot {
+  background: var(--loom-success);
+}
+
+.graph-inspector-status[data-status="waiting_hitl"] .graph-inspector-dot {
+  background: var(--loom-warn);
+}
+
+.graph-inspector-status[data-status="error"] .graph-inspector-dot {
+  background: var(--loom-error);
+}
+
+.graph-inspector-status[data-status="skipped"] .graph-inspector-dot {
+  background: var(--loom-label-3);
+}
+
+.graph-inspector-facts {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+}
+
+.graph-fact {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+  font-size: var(--loom-fs-micro);
+  line-height: 16px;
+}
+
+.graph-fact dt {
+  color: var(--loom-label-caption);
+}
+
+.graph-fact dd {
+  margin: 0;
+  color: var(--loom-label-2);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.graph-inspector-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.graph-inspector-label {
+  margin: 0;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  line-height: 16px;
+}
+
+.graph-inspector-raw {
+  display: block;
+  padding: 8px 10px;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-code-bg);
+  color: var(--loom-label-2);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-code);
+  line-height: var(--loom-lh-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.graph-inspector-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+}
+
+.graph-action-primary {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--loom-border-2);
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l2);
+  color: var(--loom-label-1);
+  font-family: var(--loom-font-ui);
+  font-size: var(--loom-fs-ui);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.graph-action-primary:hover {
+  border-color: var(--loom-border-3);
+  background: var(--loom-bg-l3);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gnode-sweep::after {
+    width: 100%;
+    animation: none;
+    opacity: 0.55;
+  }
+
+  .gnode {
+    transition: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .graph-toolbar-row {
+    align-items: flex-start;
+  }
+
+  .graph-legend {
+    order: 3;
+  }
+
+  .graph-stage-wrap {
+    min-height: 200px;
+  }
+}

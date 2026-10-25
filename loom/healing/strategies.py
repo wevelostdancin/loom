@@ -98,10 +98,19 @@ def build_failure_context(work_dir: str | Path, exit_code: int | None) -> Failur
     log_text = ""
     for name in _LOG_FILE_NAMES:
         candidate = work_dir / name
-        if candidate.exists():
-            log_text = candidate.read_text(encoding="utf-8", errors="replace")
-            if log_text.strip():
-                break
+        if not candidate.exists():
+            continue
+        try:
+            # Only the tail is needed: a real .nextflow.log is tens of
+            # megabytes, and this runs on every failure and retry.
+            size = candidate.stat().st_size
+            with candidate.open("rb") as handle:
+                handle.seek(max(0, size - _STDERR_TAIL_CHARS * 4))
+                log_text = handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            log_text = ""
+        if log_text.strip():
+            break
     return FailureContext(
         exit_code=exit_code,
         stderr_tail=log_text[-_STDERR_TAIL_CHARS:],
@@ -249,13 +258,15 @@ class MissingIndexStrategy:
     #: Log patterns of a missing index (plan §2 WP4); matched case-insensitively.
     #: The bare word "index" is deliberately excluded (T4): it matches unrelated
     #: logs (e.g. "column index out of range") and caused false interventions.
+    # "no such file or directory" is deliberately NOT here: it is the generic
+    # text of any missing path (the most common failure of all), so matching it
+    # burned a full pipeline re-run on a typo in an input path (audit T4).
     PATTERNS = (
         "reference not found",
         "index not found",
         "bwa index",
         "bowtie2-build",
         "salmon index",
-        "no such file or directory",
     )
 
     def matches(self, failure: FailureContext) -> bool:

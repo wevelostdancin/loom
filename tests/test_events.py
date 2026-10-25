@@ -290,13 +290,26 @@ def test_format_sse_chunk() -> None:
 # --- SSE endpoint integration (api.py + runner_service, WP3 §8) ------------------
 
 
-def tracing_runner_fn(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
-    """Fake launch that writes a trace file so the tail poller emits progress."""
-    work_dir = Path(work_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    (work_dir / "trace.txt").write_text(HEADER + ROW_FASTQC, encoding="utf-8")
-    time.sleep(0.3)  # let the background tail_trace poller pick the row up
-    return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
+def make_tracing_runner(store: SessionStore):
+    """Fake launch that writes a trace file and waits for its progress event.
+
+    Waiting for the published event (instead of sleeping a guessed delay)
+    keeps the SSE progress test deterministic on a loaded CI runner.
+    """
+
+    def runner(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
+        work_dir = Path(work_dir)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        (work_dir / "trace.txt").write_text(HEADER + ROW_FASTQC, encoding="utf-8")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            kinds = [row["kind"] for row in store.get_events(request.session_id)]
+            if "pipeline_progress" in kinds:
+                break
+            time.sleep(0.01)
+        return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
+
+    return runner
 
 
 @pytest.fixture()
@@ -313,7 +326,7 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        runner_fn=tracing_runner_fn,
+        runner_fn=make_tracing_runner(app.state.store),
         trace_interval_s=0.05,
     )
     return TestClient(app)
@@ -444,7 +457,7 @@ def test_sse_events_survive_server_restart(tmp_path: Path, monkeypatch: pytest.M
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        runner_fn=tracing_runner_fn,
+        runner_fn=make_tracing_runner(app.state.store),
         trace_interval_s=0.05,
     )
     client = TestClient(app)

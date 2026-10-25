@@ -96,7 +96,7 @@ pyproject.toml              # packaging, dependencies, extras, console script
 
 | Requirement | Needed for | Notes |
 |---|---|---|
-| **Python >= 3.11** + `pip` (or `uv`) | every path | the Docker image uses Python 3.12; CI covers 3.11 and 3.13 |
+| **Python >= 3.11** + `pip` (or `uv`) | every path | the Docker image uses Python 3.12, which CI also tests (plus 3.11) |
 | **Docker + Docker Compose** | the container path | Compose v2 (`docker compose ...`) |
 | **JVM + Nextflow** | native **non-Docker** real runs | only if you run outside the container; the image already includes a headless JVM + Nextflow 24.10.0 |
 | **An LLM provider key** | planning/selection/interpretation | Anthropic, OpenAI, Azure OpenAI, Gemini, Groq, Bedrock, a local Ollama, or any OpenAI-compatible endpoint |
@@ -134,7 +134,8 @@ Configuration is read from environment variables (with `LoomConfig` defaults). T
 | `LOOM_REGISTRY_PATH` | pipeline registry directory | `./pipelines` |
 | `LOOM_REFERENCES_PATH` | reference registry file or directory | `./references` |
 | `LOOM_AGENT_FALLBACK` | enable the agent-only answer path (`1/true/yes/on`) | `true` |
-| `LOOM_TEMPERATURE` / `LOOM_TIMEOUT_SECONDS` | LLM temperature / run timeout | `0.7` / `600` |
+| `LOOM_TEMPERATURE` / `LOOM_TIMEOUT_SECONDS` | LLM temperature / code-execution timeout | `0.7` / `600` |
+| `LOOM_RUN_TIMEOUT_SECONDS` | Optional wall-clock cap on one Nextflow run (unset = no limit) | — |
 
 Other recognized variables (see [`loom/core/config.py`](loom/core/config.py) for the full list):
 `LOOM_PATH`, `LOOM_DATA_PATH`.
@@ -190,7 +191,7 @@ LOOM_UI_USER=loom
 LOOM_UI_PASSWORD=<another-long-random-string>
 EOF
 
-# 3. Build the image (installs [web,dev,llm-openai,provenance])
+# 3. Build the image (installs [web,llm-openai,llm-anthropic,provenance]; no dev tools)
 docker compose build
 
 # 4. Start api + worker + ui
@@ -668,7 +669,7 @@ curl -s -H "Authorization: Bearer <token>" http://127.0.0.1:8000/pipelines
 ## Testing & CI
 
 ```bash
-uv sync --frozen --extra dev --extra web --extra llm-openai --extra provenance
+uv sync --frozen --extra dev --extra web --extra llm-openai --extra llm-anthropic --extra provenance
 uv run ruff check loom web tests ci benchmarks
 uv run ruff format --check loom web tests ci benchmarks
 uv run mypy loom
@@ -682,16 +683,20 @@ dependencies skip themselves via `importorskip`, and [`tests/conftest.py`](tests
 scripted `FakeLLM` and strips ambient environment variables so runs are hermetic and offline.
 
 CI is [`.github/workflows/regression.yml`](.github/workflows/regression.yml) (GitHub Actions,
-`ubuntu-latest`, `uv`-based). It runs four jobs:
+`ubuntu-latest`, `uv`/`npm`-based). It runs these jobs:
 
-1. `quality` (matrix: Python 3.11 **and** 3.13) — `uv lock --check`, `uv sync --frozen`, `ruff check`,
+1. `quality` (matrix: Python 3.11 **and** 3.12) — `uv lock --check`, `uv sync --frozen`, `ruff check`,
    `ruff format --check`, `mypy loom`, `pytest --cov=loom --cov-fail-under=85`.
-2. `guards` — no `biomni`/`nest_asyncio` imports, [`ci/check_forbidden_deps.py`](ci/check_forbidden_deps.py)
-   (forbids `scanpy`, `biopython`, `cobra`, `biom-format`, `langchain`, `langchain-community`,
-   `langchain-text-splitters`, `nest-asyncio`) and [`ci/check_mcp_isolation.py`](ci/check_mcp_isolation.py)
-   (no `loom.mcp` imports from `loom/core`, `loom/server`, `loom/app`).
-3. `eval-selector` — offline selector accuracy gate (`--threshold 0.8`).
-4. `docker` — builds the image from the frozen lock and smoke-tests `loom --version` (no push).
+2. `webapp` — token sync, biome format, `tsc --noEmit`, `vitest`, the WCAG-AA token contrast check
+   and the production build.
+3. `webapp-visual` — Playwright smoke run with the axe WCAG A/AA assertions (`--ignore-snapshots`:
+   image baselines are per-platform).
+4. `guards` — [`ci/check_forbidden_deps.py`](ci/check_forbidden_deps.py) (forbidden packages in
+   `pyproject.toml` **and** forbidden imports in `loom/`, `tests/`, `ci/`) and
+   [`ci/check_mcp_isolation.py`](ci/check_mcp_isolation.py) (no `loom.mcp` imports from `loom/core`,
+   `loom/server`, `loom/app`).
+5. `eval-selector` — offline selector accuracy gate (`--threshold 0.8`).
+6. `docker` — builds the image from the frozen lock and smoke-tests `loom --version` (no push).
 
 **Selector benchmark:** [`benchmarks/eval_selector/run_eval.py`](benchmarks/eval_selector/run_eval.py)
 scores 24 cases (12 RNA-seq DE, 12 16S soil) against the offline keyword fallback with an accuracy gate

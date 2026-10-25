@@ -548,7 +548,12 @@ class TestAgentOnlyRocrate:
             }
         )
 
-    def test_agent_only_session_writes_minimal_crate(self, tmp_path: Path) -> None:
+    def test_agent_only_session_writes_minimal_crate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The autouse isolation fixture points LOOM_ARTIFACT_ROOT at tmp_path;
+        # this test asserts the explicit constructor value instead.
+        monkeypatch.delenv("LOOM_ARTIFACT_ROOT", raising=False)
         from loom.provenance.finalize import finalize_provenance
         from loom.registry.index import RegistryIndex
         from loom.registry.loader import AnalysisSpec

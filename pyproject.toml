@@ -116,7 +116,7 @@ follow_imports = "skip"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # A hung test must fail the job instead of stalling CI (post-review, P1-7).
-timeout = 1800
+timeout = 180
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 

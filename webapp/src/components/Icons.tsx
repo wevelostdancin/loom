@@ -21,10 +21,20 @@ export type IconName =
   | "cpu"
   | "terminal"
   | "graph"
+  | "list"
   | "report"
   | "cost"
   | "chevron"
-  | "alert";
+  | "chevronRight"
+  | "alert"
+  | "stop"
+  | "retry"
+  | "more"
+  | "pin"
+  | "external"
+  | "copy"
+  | "keyboard"
+  | "filter";
 
 const PATHS: Record<Exclude<IconName, "logo">, string> = {
   sessions: "M3 4.5h10A2.5 2.5 0 0 1 15.5 7v3.5A2.5 2.5 0 0 1 13 13H7l-4 2.5V4.5Z",
@@ -46,12 +56,23 @@ const PATHS: Record<Exclude<IconName, "logo">, string> = {
   clock: "M8 2.8a5.2 5.2 0 1 0 0 10.4A5.2 5.2 0 0 0 8 2.8ZM8 5v3.2l2 1.4",
   cpu: "M5 3h6a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm1.6 3h2.8v4H6.6V6ZM5 1v2M11 1v2M5 13v2M11 13v2M1 5h2M1 11h2M13 5h2M13 11h2",
   terminal: "M2.6 3.4h10.8v9.2H2.6V3.4Zm2.2 2.8 2 1.8-2 1.8M8.4 10.2h3",
+  list: "M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01",
   graph:
     "M2.6 10.6h2.6v2.6H2.6v-2.6ZM6.7 2.8h2.6v2.6H6.7V2.8Zm4.1 5h2.6v2.6h-2.6V7.8Zm0 0M9.3 5.4v2.4M6.7 11.9H5.2v-1.3",
   report: "M4 2.4h5.4L12.6 5.6v8H4v-11.2Zm5.2 0v3.4h3.4M5.8 8h5M5.8 10.4h5",
   cost: "M8 2.6a5.4 5.4 0 1 0 0 10.8A5.4 5.4 0 0 0 8 2.6Zm1.8 4.2c0-.9-.8-1.5-1.8-1.5s-1.7.6-1.7 1.4c0 .9.6 1.2 1.7 1.5 1.2.3 1.9.6 1.9 1.6 0 .9-.8 1.5-1.9 1.5s-1.9-.6-1.9-1.5M8 3.8v1.1M8 10.2v1.1",
   chevron: "M5.4 6.4 8 9l2.6-2.6",
+  chevronRight: "M6.4 4.6 9.8 8l-3.4 3.4",
   alert: "M8 2.4 14 13H2L8 2.4ZM8 6.2v3.4M8 11.2v.4",
+  stop: "M4.4 4.4h7.2v7.2H4.4z",
+  retry: "M3.2 8a4.8 4.8 0 1 0 1.5-3.5M3.2 2.8v2.8h2.8",
+  more: "M4 8h.01M8 8h.01M12 8h.01",
+  pin: "M9.6 2.4 13.6 6.4M8.2 3.8l4 4M6.4 9.6l-3.2 3.2M5 4.6l6.4 6.4-2.2 2.2-3.4-.6-2-2-.6-3.4L5 4.6Z",
+  external:
+    "M9.4 2.6H13.4V6.6M13.4 2.6 8 8M11.4 10.4v2.4a1 1 0 0 1-1 1H3.6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h2.6",
+  copy: "M5.6 5.6h7v7h-7v-7ZM3.4 10.6v-7h7",
+  keyboard: "M2 5h12v6H2V5Zm2 1.5h.01M6.5 6.5h.01M9 6.5h.01M11.5 6.5h.01M4 9h8",
+  filter: "M2.6 3.4h10.8l-4.2 5v3.8L6.8 11V8.4L2.6 3.4Z",
 };
 
 export function Icon({

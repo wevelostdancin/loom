@@ -32,6 +32,7 @@ background ``tail_trace`` poller during the Nextflow run (§8),
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import threading
@@ -46,7 +47,7 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 
 from loom.app.checkpointer import make_checkpointer
-from loom.app.references import resolve_reference
+from loom.app.references import resolve_reference, resolve_reference_inputs
 from loom.app.runner import default_runner_fn
 from loom.app.session_graph import RunResult, build_session_graph, make_stage_nodes
 from loom.core.agent_graph import AgentState, HitlConfig
@@ -73,6 +74,10 @@ __all__ = ["RunResult", "SessionRunnerService", "build_session_graph", "make_sta
 _MODE_START = "start"
 _MODE_RESUME = "resume"
 _MODE_REJECT = "reject"
+
+#: Hard cap on graph super-steps: LangGraph's own default (10007 in current
+#: releases) would let a misbehaving loop pay for thousands of LLM calls.
+_GRAPH_RECURSION_LIMIT = 200
 
 #: Graph nodes that are agent steps rather than pipeline stages (§8 kinds).
 _AGENT_STEP_NODES = frozenset({"generate", "execute", "self_critic"})
@@ -286,8 +291,22 @@ class SessionRunnerService:
         """Graph nodes executed so far for the session (in-memory step log)."""
         return list(self._step_log.get(session_id, []))
 
+    def _is_cancelled(self, session_id: str) -> bool:
+        """Whether the session was cancelled (in-memory flag or store status)."""
+        if session_id in self._cancelled:
+            return True
+        session = self.store.get_session(session_id) or {}
+        return session.get("status") == "cancelled"
+
     def shutdown(self, wait: bool = True) -> None:
         """Stop the worker pool and close the owned checkpointer (server shutdown)."""
+        # A hung Nextflow run would make executor.shutdown(wait=True) block the
+        # whole process stop: terminate the live runs first (they escalate to
+        # SIGKILL on a daemon thread).
+        for run_id in list(self._active_run_ids.values()):
+            handle = nextflow_runner.get_active_run(run_id)
+            if handle is not None:
+                nextflow_runner.cancel(handle)
         self._executor.shutdown(wait=wait)
         if self._checkpointer is not None:
             self._checkpointer.conn.close()
@@ -462,6 +481,26 @@ class SessionRunnerService:
         reference: ReferenceEntry | None,
         registry: RegistryIndex,
     ) -> Any:
+        # Reference data plane (6.5): when the registry entry declares Nextflow
+        # params, resolve the verified files and feed their absolute paths into
+        # the run inputs. Without this the pipeline receives reference metadata
+        # only and silently falls back to its own default reference.
+        reference_inputs = resolve_reference_inputs(self.config, reference)
+        if reference_inputs:
+            conflicts = sorted(
+                key
+                for key, value in reference_inputs.items()
+                if key in analysis.inputs and analysis.inputs[key] != value
+            )
+            if conflicts:
+                raise ValueError(
+                    "analysis.inputs collides with the resolved reference data for "
+                    f"nextflow parameter(s): {', '.join(conflicts)}"
+                )
+            analysis = analysis.model_copy(
+                update={"inputs": {**reference_inputs, **analysis.inputs}}
+            )
+
         llm = self._injected_llm
         if llm is None:
             from loom.llm.factory import get_llm
@@ -479,6 +518,17 @@ class SessionRunnerService:
             """WP4: one intervention record → SSE event kind ``intervention``."""
             self.events.publish(session_id, "intervention", record)
 
+        # Optional wall-clock cap for the launch (LOOM_RUN_TIMEOUT_SECONDS):
+        # unset keeps the historical unbounded wait, but a configured cap
+        # stops a hung Nextflow from owning its slot forever.
+        graph_config = dataclasses.replace(
+            self.config,
+            nextflow=dataclasses.replace(
+                self.config.nextflow,
+                run_timeout_s=self.config.run_timeout_seconds,
+            ),
+        )
+
         return build_session_graph(
             analysis=analysis,
             pipeline=pipeline,
@@ -488,7 +538,7 @@ class SessionRunnerService:
             runner_fn=runner_fn,
             checkpointer=checkpointer,
             hitl_config=self._hitl_config(analysis),
-            config=self.config,
+            config=graph_config,
             session_id=session_id,
             self_critic=self._self_critic,
             registry=registry,
@@ -548,6 +598,10 @@ class SessionRunnerService:
             work_dir: str | Path,
             resume: bool,
         ) -> RunResult:
+            if self._is_cancelled(session_id):
+                # The cancel arrived while the agent was still thinking: do not
+                # launch the hours-long pipeline, abort the drive instead.
+                raise RuntimeError(f"session {session_id} was cancelled")
             stop = threading.Event()
             tail = threading.Thread(
                 target=self._tail_trace,
@@ -635,9 +689,21 @@ class SessionRunnerService:
         approve_content: dict | None = None,
     ) -> None:
         """Drive the graph (see :meth:`_execute` for the WP6 timing hook)."""
-        analysis, pipeline, reference, registry = self._load_context(session_id)
-        graph = self._build_graph(session_id, analysis, pipeline, reference, registry)
-        run_config: RunnableConfig = {"configurable": {"thread_id": session_id}}
+        run_config: RunnableConfig = {
+            "configurable": {"thread_id": session_id},
+            "recursion_limit": _GRAPH_RECURSION_LIMIT,
+        }
+        if self._is_cancelled(session_id):
+            return
+        # Context loading and graph construction are part of the run: a failure
+        # here (missing provider package, unreadable DB, stale registry entry)
+        # must end in a terminal status, not in a Future nobody reads.
+        try:
+            analysis, pipeline, reference, registry = self._load_context(session_id)
+            graph = self._build_graph(session_id, analysis, pipeline, reference, registry)
+        except Exception as exc:
+            self._fail_session(session_id, exc)
+            return
         try:
             with self._session_lock(session_id):
                 if mode == _MODE_START:
@@ -687,12 +753,26 @@ class SessionRunnerService:
             else:
                 self._finish(session_id, snapshot, (analysis, pipeline, registry))
         except Exception as exc:
-            logger.exception("session %s: graph execution failed", session_id)
-            # Publish BEFORE the terminal status: the SSE stream stops on the
-            # status, so the terminal event must already be in the store (§8).
-            self.events.publish(session_id, "error", {"error": str(exc)})
-            self.store.update_status(session_id, "failed")
+            self._fail_session(session_id, exc)
+
+    def _fail_session(self, session_id: str, exc: Exception) -> None:
+        """Terminal status for a failed drive, honouring a concurrent cancel.
+
+        The graph can also abort because the session was cancelled while it
+        was still running LLM nodes: a cancel is a terminal status of its
+        own, never an "error".
+        """
+        if session_id in self._cancelled:
+            self.events.publish(session_id, "done", {"status": "cancelled"})
+            self.store.update_status(session_id, "cancelled")
             self._cleanup_session(session_id)
+            return
+        logger.exception("session %s: graph execution failed", session_id)
+        # Publish BEFORE the terminal status: the SSE stream stops on the
+        # status, so the terminal event must already be in the store (§8).
+        self.events.publish(session_id, "error", {"error": str(exc)})
+        self.store.update_status(session_id, "failed")
+        self._cleanup_session(session_id)
 
     def _cleanup_session(self, session_id: str) -> None:
         """Release per-session in-memory resources at a terminal status (T5.4, T5.8)."""
@@ -746,37 +826,54 @@ class SessionRunnerService:
             self.store.update_status(session_id, "cancelled")
             return
         run_result = (snapshot.values or {}).get("run_result") or {}
-        if run_result.get("exit_code", 0) != 0:
+        exit_code = run_result.get("exit_code", 0)
+        failed_run = exit_code not in (None, 0)
+        # WP5 (§12): every terminal run leaves provenance, including a failed
+        # pipeline. Finalize BEFORE the status so SSE clients never observe a
+        # terminal state whose report is not yet written.
+        provenance_ok = self._finalize_provenance(session_id, snapshot, context)
+        if failed_run:
             # Publish BEFORE the terminal status (see _execute error path, §8).
-            self.events.publish(session_id, "error", {"exit_code": run_result.get("exit_code")})
+            self.events.publish(session_id, "error", {"exit_code": exit_code})
             self.store.update_status(session_id, "failed")
-        else:
-            # WP5 (§12): verdict + artifacts + report BEFORE the terminal
-            # status, so SSE clients see ``done`` only once the report exists.
-            self._finalize_provenance(session_id, snapshot, context)
-            self.events.publish(session_id, "done", {"status": "done"})
-            self.store.update_status(session_id, "done")
+            return
+        if not provenance_ok:
+            # A successful pipeline without its audit trail is not a
+            # verifiable success. Mark it failed rather than serving done
+            # with a missing report.
+            self.events.publish(
+                session_id,
+                "error",
+                {
+                    "code": "provenance_failed",
+                    "error": "provenance finalization failed; report unavailable",
+                },
+            )
+            self.store.update_status(session_id, "failed")
+            return
+        self.events.publish(session_id, "done", {"status": "done"})
+        self.store.update_status(session_id, "done")
 
     def _finalize_provenance(
         self,
         session_id: str,
         snapshot: Any,
         context: tuple[AnalysisSpec, PipelineSpec | None, RegistryIndex],
-    ) -> None:
+    ) -> bool:
         """WP5 hook: verdict → ``verdicts``, artifacts → LocalStore, report (§12, §14).
 
-        Best-effort by design: a provenance failure must never flip a
-        SUCCESSFUL run to failed — it is logged and skipped, and the report
-        endpoint then honestly 404s. Runs whose analysis.yaml has no
-        ``ground_truth`` get no verdict at all (a verdict without expected
-        results would be meaningless, §12).
+        Returns `True` when the audit trail was written. Exceptions are
+        logged here (a worker-thread finalizer must not escape), but the
+        caller still decides the terminal status: a successful pipeline whose
+        provenance failed cannot be reported as done. Runs without expected
+        results get no verdict, but still get their report/crate.
         """
         try:
             self._finalize_provenance_inner(session_id, snapshot, context)
         except Exception:
-            # Worker-thread finalizer: log and keep the run's success —
-            # re-raising would route into _execute's error path (§13.1).
             logger.exception("session %s: provenance finalization failed", session_id)
+            return False
+        return True
 
     def _finalize_provenance_inner(
         self,
@@ -791,4 +888,13 @@ class SessionRunnerService:
         The implementation lives in
         [loom/provenance/finalize.py](loom/provenance/finalize.py) (T14).
         """
-        finalize_provenance(self.store, self.events, self.config, session_id, snapshot, context)
+        session = self.store.get_session(session_id) or {}
+        finalize_provenance(
+            self.store,
+            self.events,
+            self.config,
+            session_id,
+            snapshot,
+            context,
+            manifest_dir=session.get("manifest_dir"),
+        )

@@ -446,8 +446,15 @@ def make_stage_nodes(
         )
         # Graceful shutdown (§13.1): a work dir with run artefacts means a
         # previous process was interrupted — attach via -resume instead of
-        # launching a second run.
-        resume = detect_run_state(work_dir) != "none"
+        # launching a second run. A LIVE process is never a reason to launch:
+        # a duplicate Nextflow on the same work dir corrupts the run state.
+        run_state = detect_run_state(work_dir)
+        if run_state == "live":
+            raise RuntimeError(
+                f"a Nextflow process is already running in {work_dir}; refusing "
+                "to launch a duplicate (resolve the orphan process first)"
+            )
+        resume = run_state == "finished"
         try:
             result = runner_fn(
                 request,

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { api } from "../api/client";
-import type { AppState } from "../store/appStore";
+import type { AppState, Density } from "../store/appStore";
 import { actions } from "../store/appStore";
 import { Icon } from "./Icons";
 
@@ -9,20 +9,23 @@ export function SettingsDialog({
   state,
   theme,
   onTheme,
+  density,
+  onDensity,
+  onShortcuts,
   onClose,
 }: {
   state: AppState;
   theme: "dark" | "light";
   onTheme: (theme: "dark" | "light") => void;
+  density: Density;
+  onDensity: (density: Density) => void;
+  onShortcuts: () => void;
   onClose: () => void;
 }) {
   const [batching, setBatching] = useState(false);
   const [batchStatus, setBatchStatus] = useState<string | null>(null);
   const [version, setVersion] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
-  // The dialog is controlled by App, which recreates ``onClose`` every render.
-  // Keep the latest callback in a ref so the Escape listener below is mounted
-  // once (re-subscribing on every parent render would also steal focus).
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
@@ -30,6 +33,7 @@ export function SettingsDialog({
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     panelRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
       if (event.key === "Escape") {
         event.stopPropagation();
         closeRef.current();
@@ -63,65 +67,77 @@ export function SettingsDialog({
 
   return (
     <div
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 60,
-        background: "var(--loom-bg-mask)",
-        display: "grid",
-        placeItems: "center",
-      }}
-      onClick={onClose}
+      className="dialog-backdrop"
       role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
     >
       <div
         ref={panelRef}
-        className="panel"
-        style={{ width: "min(100%, 460px)", margin: 20 }}
+        className="dialog"
         role="dialog"
         aria-modal="true"
         aria-label="Настройки"
         tabIndex={-1}
-        onClick={(event) => event.stopPropagation()}
       >
-        <div className="panel-head">
+        <div className="dialog-head">
           Настройки
-          <button
-            type="button"
-            className="icon-btn"
-            style={{ marginLeft: "auto" }}
-            onClick={onClose}
-            aria-label="Закрыть"
-          >
+          <button type="button" className="icon-btn ml-auto" onClick={onClose} aria-label="Закрыть">
             <Icon name="close" />
           </button>
         </div>
-        <div className="panel-body" style={{ display: "grid", gap: 14 }}>
-          <div>
-            <div className="sidebar-title" style={{ marginBottom: 6 }}>
-              Тема
+        <div className="dialog-body">
+          <section className="settings-section">
+            <div className="settings-label">Внешний вид</div>
+            <div className="settings-row">
+              <div className="segmented" role="group" aria-label="Тема">
+                <button
+                  type="button"
+                  data-active={theme === "dark"}
+                  aria-pressed={theme === "dark"}
+                  onClick={() => onTheme("dark")}
+                >
+                  Тёмная
+                </button>
+                <button
+                  type="button"
+                  data-active={theme === "light"}
+                  aria-pressed={theme === "light"}
+                  onClick={() => onTheme("light")}
+                >
+                  Светлая
+                </button>
+              </div>
             </div>
-            <div className="segmented">
-              <button type="button" data-active={theme === "dark"} onClick={() => onTheme("dark")}>
-                Тёмная
-              </button>
-              <button
-                type="button"
-                data-active={theme === "light"}
-                onClick={() => onTheme("light")}
-              >
-                Светлая
-              </button>
+            <div className="settings-row">
+              <div className="segmented" role="group" aria-label="Плотность">
+                <button
+                  type="button"
+                  data-active={density === "comfortable"}
+                  aria-pressed={density === "comfortable"}
+                  onClick={() => onDensity("comfortable")}
+                >
+                  Комфорт
+                </button>
+                <button
+                  type="button"
+                  data-active={density === "compact"}
+                  aria-pressed={density === "compact"}
+                  onClick={() => onDensity("compact")}
+                >
+                  Компакт
+                </button>
+              </div>
             </div>
-          </div>
-          <div>
-            <div className="sidebar-title" style={{ marginBottom: 6 }}>
-              Сервер
-            </div>
-            <div style={{ fontSize: 12, color: "var(--loom-label-3)", lineHeight: "18px" }}>
+          </section>
+
+          <section className="settings-section">
+            <div className="settings-label">Сервер</div>
+            <div className="settings-text">
               Режим доступа: {state.auth?.open_mode ? "без токена (локальный)" : "по токену"}
               <br />
-              Сессий в базе: {state.sessionsTotal}
+              Анализов в базе: {state.sessionsTotal}
               {version ? (
                 <>
                   <br />
@@ -129,56 +145,62 @@ export function SettingsDialog({
                 </>
               ) : null}
             </div>
-            <button
-              type="button"
-              className="btn btn-sm"
-              style={{ marginTop: 8 }}
-              onClick={async () => {
-                try {
-                  const response = await fetch("/health");
-                  const body = (await response.json()) as { version?: string };
-                  setVersion(body.version ?? "—");
-                } catch {
-                  setVersion("недоступен");
-                }
-              }}
-            >
-              Проверить /health
-            </button>
-          </div>
-          <div>
-            <div className="sidebar-title" style={{ marginBottom: 6 }}>
-              Батч
+            <div className="settings-row">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={async () => {
+                  try {
+                    const response = await fetch("/health");
+                    const body = (await response.json()) as { version?: string };
+                    setVersion(body.version ?? "—");
+                  } catch {
+                    setVersion("недоступен");
+                  }
+                }}
+              >
+                Проверить /health
+              </button>
             </div>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={batching}
-              onClick={async () => {
-                setBatching(true);
-                try {
-                  const batches = await api.batches(1);
-                  setBatchStatus(
-                    batches.items[0]
-                      ? `Последний батч: ${batches.items[0].batch_id}`
-                      : "Батчей нет",
-                  );
-                } catch (error) {
-                  setBatchStatus(error instanceof Error ? error.message : String(error));
-                } finally {
-                  setBatching(false);
-                }
-              }}
-            >
-              {batching ? "Проверяю…" : "Последний батч"}
-            </button>
-            {batchStatus ? <div style={{ marginTop: 6, fontSize: 12 }}>{batchStatus}</div> : null}
-          </div>
-          <div style={{ borderTop: "0.5px solid var(--loom-border-1)", paddingTop: 12 }}>
+          </section>
+
+          <section className="settings-section">
+            <div className="settings-label">Партии</div>
+            <div className="settings-row">
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={batching}
+                onClick={async () => {
+                  setBatching(true);
+                  try {
+                    const batches = await api.batches(1);
+                    setBatchStatus(
+                      batches.items[0]
+                        ? `Последняя партия: ${batches.items[0].batch_id}`
+                        : "Партий нет",
+                    );
+                  } catch (error) {
+                    setBatchStatus(error instanceof Error ? error.message : String(error));
+                  } finally {
+                    setBatching(false);
+                  }
+                }}
+              >
+                {batching ? "Проверяю…" : "Последняя партия"}
+              </button>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={onShortcuts}>
+                <Icon name="keyboard" size={14} /> Клавиши
+              </button>
+            </div>
+            {batchStatus ? <div className="settings-text">{batchStatus}</div> : null}
+          </section>
+
+          <section className="settings-section settings-section-danger">
             <button type="button" className="btn btn-danger" onClick={() => void actions.logout()}>
               Выйти из сессии
             </button>
-          </div>
+          </section>
         </div>
       </div>
     </div>

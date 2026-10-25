@@ -276,3 +276,5 @@ webapp/coverage/
 .loom-references/
 # Paper runs (work dirs, reports, RO-Crates are evidence, not source)
 papers/*/runs/
+webapp/test-results/
+webapp/playwright-report/

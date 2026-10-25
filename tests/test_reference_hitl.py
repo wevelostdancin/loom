@@ -103,6 +103,34 @@ def test_run_node_reraises_unrelated_value_error(tmp_path: Path) -> None:
         nodes.run_pipeline_fn(_state(tmp_path))
 
 
+def test_run_node_refuses_duplicate_launch_when_a_run_is_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A live Nextflow in the work dir must never get a second launcher (13.1)."""
+    from loom.app import session_graph
+
+    monkeypatch.setattr(session_graph, "detect_run_state", lambda _work_dir: "live")
+    analysis = AnalysisSpec.model_validate(yaml.safe_load(ANALYSIS_YAML))
+    calls: list[dict] = []
+
+    def runner(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
+        calls.append({"run_id": run_id, "resume": resume})
+        raise AssertionError("a duplicate launch must never happen")
+
+    nodes = make_stage_nodes(
+        analysis,
+        make_pipeline_spec(),
+        None,
+        NextflowConfig(work_dir=str(tmp_path)),
+        runner,
+        "sess-live",
+    )
+
+    with pytest.raises(RuntimeError, match="already running"):
+        nodes.run_pipeline_fn(_state(tmp_path))
+    assert calls == []
+
+
 def test_session_reaches_waiting_hitl_without_error_event(tmp_path: Path) -> None:
     """End-to-end: PLACEHOLDER sha256 → waiting_hitl (manual_review), no error."""
     config = LoomConfig(db_path=str(tmp_path / "loom.db"))

@@ -11,12 +11,16 @@ export function Composer({
   onSend,
   busy,
   disabled,
+  initialValue = "",
+  autoFocus = false,
 }: {
-  onSend: (input: ComposerInput) => void;
+  onSend: (input: ComposerInput) => Promise<boolean>;
   busy: boolean;
   disabled?: boolean;
+  initialValue?: string;
+  autoFocus?: boolean;
 }) {
-  const [value, setValue] = useState("");
+  const [value, setValue] = useState(initialValue);
   const [mode, setMode] = useState<"task" | "yaml">("task");
   const ref = useRef<HTMLTextAreaElement | null>(null);
 
@@ -27,11 +31,19 @@ export function Composer({
     textarea.style.height = `${Math.min(textarea.scrollHeight, 220)}px`;
   }, [value]);
 
-  const submit = () => {
+  useEffect(() => {
+    if (!autoFocus) return;
+    const timer = window.setTimeout(() => ref.current?.focus(), 0);
+    return () => window.clearTimeout(timer);
+  }, [autoFocus]);
+
+  const submit = async () => {
     const text = value.trim();
     if (!text || busy || disabled) return;
-    onSend(mode === "yaml" ? { analysisYaml: text } : { taskText: text });
-    setValue("");
+    const accepted = await onSend(mode === "yaml" ? { analysisYaml: text } : { taskText: text });
+    // Keep the draft on failure: a rejected analysis.yaml or an expired
+    // session must not destroy what the operator just pasted.
+    if (accepted) setValue("");
   };
 
   return (
@@ -40,7 +52,7 @@ export function Composer({
         className="composer"
         onSubmit={(event) => {
           event.preventDefault();
-          submit();
+          void submit();
         }}
       >
         <textarea
@@ -51,12 +63,13 @@ export function Composer({
           placeholder={
             mode === "yaml"
               ? "Вставьте analysis.yaml (schema_version, pipeline, params…)"
-              : "Опишите задачу: данные, организм, контрасты — Loom подберёт пайплайн и проведёт анализ"
+              : "Опишите задачу: данные, организм, контрасты"
           }
           aria-label="Текст задачи"
+          aria-describedby="composer-hint"
           onChange={(event) => setValue(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault();
               submit();
             }
@@ -67,6 +80,7 @@ export function Composer({
             <button
               type="button"
               data-active={mode === "task"}
+              aria-pressed={mode === "task"}
               onClick={() => setMode("task")}
               title="Свободная формулировка задачи"
             >
@@ -75,22 +89,24 @@ export function Composer({
             <button
               type="button"
               data-active={mode === "yaml"}
+              aria-pressed={mode === "yaml"}
               onClick={() => setMode("yaml")}
               title="Готовый analysis.yaml"
             >
               analysis.yaml
             </button>
           </div>
-          <span className="composer-hint">⌘↵ — отправить</span>
+          <span className="composer-hint" id="composer-hint">
+            ↵ отправить · ⇧↵ строка
+          </span>
           <button
             type="submit"
-            className="btn btn-primary btn-sm"
-            style={{ height: 28, paddingInline: 10 }}
+            className="btn btn-primary btn-sm composer-send"
             disabled={busy || disabled || !value.trim()}
             aria-label="Запустить анализ"
           >
             <Icon name="send" size={14} />
-            {busy ? "Ставлю в очередь…" : "Запустить"}
+            <span className="btn-label">{busy ? "Ставлю…" : "Запустить"}</span>
           </button>
         </div>
       </form>

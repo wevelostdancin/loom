@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { SessionStatus, SessionSummary } from "../api/types";
 import { STATUS_LABEL, STATUS_TONE, formatRelative, taskTitle } from "../lib/format";
@@ -41,8 +41,9 @@ function SessionRow({
       className="session-item"
       data-active={active}
       onClick={() => onOpen(session.session_id)}
+      aria-current={active ? "page" : undefined}
     >
-      <span className="status-dot" data-tone={tone} aria-label={STATUS_LABEL[session.status]} />
+      <span className="status-dot" data-tone={tone} aria-hidden="true" />
       <span>
         <span className="session-item-title">
           {taskTitle(session.task_text, session.session_id)}
@@ -51,7 +52,7 @@ function SessionRow({
           <span>{STATUS_LABEL[session.status]}</span>
           <span aria-hidden="true">·</span>
           <span>{formatRelative(session.updated_at ?? session.created_at)}</span>
-          {session.batch_id ? <span className="chip">батч</span> : null}
+          {session.batch_id ? <span className="chip">партия</span> : null}
         </span>
       </span>
     </button>
@@ -65,6 +66,9 @@ export function Sidebar({
   onFilter,
   onQuery,
   onClose,
+  onLoadMore,
+  onClearFilters,
+  inert = false,
 }: {
   state: AppState;
   onOpen: (id: string) => void;
@@ -72,8 +76,25 @@ export function Sidebar({
   onFilter: (status?: SessionStatus) => void;
   onQuery: (q: string) => void;
   onClose: () => void;
+  onLoadMore: () => void;
+  onClearFilters: () => void;
+  inert?: boolean;
 }) {
   const [draft, setDraft] = useState(state.filter.q);
+  const timer = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    setDraft(state.filter.q);
+  }, [state.filter.q]);
+
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  const changeQuery = (value: string) => {
+    setDraft(value);
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => onQuery(value), 320);
+  };
+
   const groups = useMemo(() => {
     const buckets = new Map<string, SessionSummary[]>();
     for (const session of state.sessions) {
@@ -85,8 +106,17 @@ export function Sidebar({
     return [...buckets.entries()];
   }, [state.sessions]);
 
+  const filtered = Boolean(state.filter.q || state.filter.status);
+  const hasMore = state.sessionsOffset < state.sessionsTotal;
+
   return (
-    <aside className="sidebar" data-open={state.sidebarOpen}>
+    <aside
+      className="sidebar"
+      id="session-sidebar"
+      data-open={state.sidebarOpen}
+      aria-label="Список анализов"
+      {...(inert ? { inert: "" } : {})}
+    >
       <div className="sidebar-head">
         <span className="sidebar-title">Анализы</span>
         <button
@@ -98,48 +128,64 @@ export function Sidebar({
         >
           <Icon name="close" />
         </button>
-        <button
-          type="button"
-          className="icon-btn"
-          title="Обновить"
-          aria-label="Обновить список"
-          onClick={() => onQuery(state.filter.q)}
-        >
-          <Icon name="refresh" size={15} />
-        </button>
       </div>
       <div className="sidebar-actions">
-        <button type="button" className="btn btn-primary" style={{ flex: 1 }} onClick={onNew}>
+        <button
+          type="button"
+          className="btn btn-primary btn-sm"
+          onClick={onNew}
+          title="Новый анализ (N)"
+        >
           <Icon name="plus" size={14} /> Новый анализ
         </button>
       </div>
-      <div style={{ padding: "0 10px 6px" }}>
+      <div className="sidebar-search">
         <form
           className="search"
+          role="search"
           onSubmit={(event) => {
             event.preventDefault();
+            window.clearTimeout(timer.current);
             onQuery(draft);
           }}
         >
           <Icon name="search" size={14} />
           <input
+            id="session-search"
             value={draft}
             placeholder="Поиск по задачам"
             aria-label="Поиск по задачам"
-            onChange={(event) => setDraft(event.target.value)}
-            onBlur={() => onQuery(draft)}
+            onChange={(event) => changeQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (!event.nativeEvent.isComposing && event.key === "Escape" && draft) {
+                event.stopPropagation();
+                changeQuery("");
+              }
+            }}
           />
+          {draft ? (
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Очистить поиск"
+              onClick={() => {
+                changeQuery("");
+                onQuery("");
+              }}
+            >
+              <Icon name="close" size={13} />
+            </button>
+          ) : null}
         </form>
       </div>
-      <div className="filters" role="tablist" aria-label="Фильтр по статусу">
+      <div className="filters" role="group" aria-label="Фильтр по статусу">
         {FILTERS.map((filter) => (
           <button
             key={filter.label}
             type="button"
-            role="tab"
             className="filter-chip"
             data-active={state.filter.status === filter.value}
-            aria-selected={state.filter.status === filter.value}
+            aria-pressed={state.filter.status === filter.value}
             onClick={() => onFilter(filter.value)}
           >
             {filter.label}
@@ -148,13 +194,23 @@ export function Sidebar({
       </div>
       <div className="session-list">
         {state.sessionsLoading && state.sessions.length === 0 ? (
-          <div className="empty-hint">Загружаю сессии…</div>
+          <div className="empty-hint">Загружаю анализы…</div>
         ) : null}
         {!state.sessionsLoading && state.sessions.length === 0 ? (
           <div className="empty-hint">
-            {state.filter.q || state.filter.status
-              ? "Ничего не найдено — ослабьте фильтр."
-              : "Пока нет анализов. Опишите задачу в поле ниже — Loom соберёт пайплайн и доведёт его до отчёта."}
+            {filtered ? (
+              <>
+                <div>Ничего не найдено.</div>
+                <button type="button" className="btn btn-sm" onClick={onClearFilters}>
+                  Сбросить фильтры
+                </button>
+              </>
+            ) : (
+              <>
+                <div>Пока нет анализов.</div>
+                <div>Начните с задачи — Loom подберёт пайплайн и доведёт её до отчёта.</div>
+              </>
+            )}
           </div>
         ) : null}
         {groups.map(([label, items]) => (
@@ -170,6 +226,18 @@ export function Sidebar({
             ))}
           </div>
         ))}
+        {hasMore ? (
+          <div className="sidebar-foot">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm btn-block"
+              disabled={state.sessionsLoadingMore}
+              onClick={onLoadMore}
+            >
+              {state.sessionsLoadingMore ? "Загружаю…" : "Показать ещё"}
+            </button>
+          </div>
+        ) : null}
       </div>
     </aside>
   );

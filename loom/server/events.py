@@ -20,6 +20,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from loom.server.store import SessionStore
@@ -67,10 +68,16 @@ class Event:
 
 
 def format_sse(event: Event) -> str:
-    """Render one event as an SSE chunk: ``id``/``event``/``data`` (§8)."""
+    """Render one event as an SSE chunk: ``id``/``event``/``ts``/``data`` (§8).
+
+    ``ts`` carries the store timestamp so a live stream and a journal replay
+    render the same transcript (timestamps and step durations).
+    """
+    timestamp = f"ts: {event.created_at}\n" if event.created_at else ""
     return (
         f"id: {event.seq}\n"
         f"event: {event.kind}\n"
+        f"{timestamp}"
         f"data: {json.dumps(event.payload, ensure_ascii=False)}\n\n"
     )
 
@@ -104,13 +111,14 @@ class EventBus:
             The stored :class:`Event` (with its assigned ``seq``).
 
         """
+        created_at = datetime.now(UTC).isoformat()
         seq = self._store.append_event(session_id, kind, json.dumps(payload, ensure_ascii=False))
         event = Event(
             session_id=session_id,
             seq=seq,
             kind=kind,
             payload=payload,
-            created_at="",
+            created_at=created_at,
         )
         with self._lock:
             queues = list(self._subscribers.get(session_id, ()))
@@ -178,11 +186,14 @@ class EventBus:
         last_seq = after_seq
         q: queue.Queue[Event] | None = None
         try:
+            # Subscribe BEFORE replaying: events published in the gap between
+            # the replay query and the subscription would otherwise be lost,
+            # and the next live event would silently skip their seq.
+            if live:
+                q = self.subscribe(session_id)
             for event in self.replay(session_id, after_seq):
                 last_seq = event.seq
                 yield event
-            if live:
-                q = self.subscribe(session_id)
             while not should_stop():
                 next_event = self._next_event(session_id, q, last_seq)
                 if next_event is None:

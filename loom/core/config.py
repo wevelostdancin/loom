@@ -25,6 +25,9 @@ class NextflowConfig:
     profile: str = "docker"  # docker | singularity | conda (HPC-сервер лабы)
     work_dir: str = "./loom_work"
     max_concurrent_runs: int = 2  # лимит параллельных прогонов (§9)
+    #: Wall-clock cap for one Nextflow run (seconds). None waits forever;
+    #: the runner service fills it from LoomConfig.timeout_seconds.
+    run_timeout_s: float | None = None
 
 
 @dataclass
@@ -49,6 +52,11 @@ class LoomConfig:
     # Data and execution settings
     path: str = "./data"
     timeout_seconds: int = 600
+
+    #: Wall-clock cap for one Nextflow pipeline run (seconds). ``None`` keeps
+    #: the historical behaviour (no limit): real genomic pipelines run for
+    #: hours, so this is opt-in. A hung run otherwise owns its queue slot.
+    run_timeout_seconds: float | None = None
 
     # LLM settings (API keys still from environment)
     llm: str = "claude-sonnet-4-5"
@@ -144,6 +152,9 @@ class LoomConfig:
         env_timeout = os.getenv("LOOM_TIMEOUT_SECONDS")
         if env_timeout:
             self.timeout_seconds = int(env_timeout)
+        env_run_timeout = os.getenv("LOOM_RUN_TIMEOUT_SECONDS")
+        if env_run_timeout:
+            self.run_timeout_seconds = float(env_run_timeout)
         env_llm = os.getenv("LOOM_LLM") or os.getenv("LOOM_LLM_MODEL")
         if env_llm:
             self.llm = env_llm

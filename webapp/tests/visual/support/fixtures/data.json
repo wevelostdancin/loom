@@ -1,0 +1,133 @@
+{
+  "sessions": [
+    {
+      "session_id": "demo-done-0001",
+      "status": "done",
+      "source": "web",
+      "batch_id": null,
+      "task_text": "Дифференциальная экспрессия риса: 12 образцов, контраст salt_vs_control",
+      "created_at": "2026-10-20T09:12:00Z",
+      "updated_at": "2026-10-20T09:41:00Z",
+      "pending_type": null,
+      "has_report": true
+    },
+    {
+      "session_id": "demo-wait-0002",
+      "status": "waiting_hitl",
+      "source": "web",
+      "batch_id": null,
+      "task_text": "Проверьте параметры запуска для образца S1",
+      "created_at": "2026-10-20T09:12:00Z",
+      "updated_at": "2026-10-20T09:41:00Z",
+      "pending_type": "params",
+      "has_report": false
+    },
+    {
+      "session_id": "demo-running-0003",
+      "status": "running",
+      "source": "web",
+      "batch_id": "batch-7f21",
+      "task_text": "16S-метагеномика почвы, парные риды, 3 биогруппы",
+      "created_at": "2026-10-19T18:04:00Z",
+      "updated_at": "2026-10-20T09:41:00Z",
+      "pending_type": null,
+      "has_report": false
+    },
+    {
+      "session_id": "demo-failed-0004",
+      "status": "failed",
+      "source": "web",
+      "batch_id": "batch-7f21",
+      "task_text": "Сборка референса ASM465v1 без маскирования",
+      "created_at": "2026-10-19T18:04:00Z",
+      "updated_at": "2026-10-20T09:41:00Z",
+      "pending_type": null,
+      "has_report": false
+    }
+  ],
+  "events": {
+    "demo-done-0001": [
+      { "seq": 1, "kind": "stage", "payload": { "node": "select_pipeline" } },
+      { "seq": 2, "kind": "stage", "payload": { "node": "plan" } },
+      { "seq": 3, "kind": "stage", "payload": { "node": "prepare_params" } },
+      { "seq": 4, "kind": "stage", "payload": { "node": "run_pipeline" } },
+      {
+        "seq": 5,
+        "kind": "pipeline_progress",
+        "payload": { "process": "FASTQC", "status": "completed", "tag": "S1", "percent_cpu": 92 }
+      },
+      {
+        "seq": 6,
+        "kind": "pipeline_progress",
+        "payload": { "process": "STAR", "status": "completed", "tag": "S1", "percent_cpu": 88 }
+      },
+      { "seq": 7, "kind": "stage", "payload": { "node": "interpret" } },
+      {
+        "seq": 8,
+        "kind": "verdict",
+        "payload": { "verdict": "supported", "interventions_count": 1 }
+      },
+      { "seq": 9, "kind": "done", "payload": { "status": "done" } }
+    ],
+    "demo-wait-0002": [
+      { "seq": 1, "kind": "stage", "payload": { "node": "select_pipeline" } },
+      { "seq": 2, "kind": "stage", "payload": { "node": "plan" } },
+      {
+        "seq": 3,
+        "kind": "hitl_pending",
+        "payload": { "type": "params", "content": { "threads": 8, "memory": "32GB" } }
+      }
+    ]
+  },
+  "cost": {
+    "by_provider": [
+      { "llm_provider": "deepseek", "input_tokens": 184320, "output_tokens": 21744, "calls": 37 },
+      { "llm_provider": "openai", "input_tokens": 12004, "output_tokens": 3118, "calls": 4 }
+    ],
+    "total_compute_seconds": 1842
+  },
+  "verdict": { "verdict": "supported", "interventions_count": 1 },
+  "pending": { "type": "params", "content": { "threads": 8, "memory": "32GB" } },
+  "pipelines": [
+    {
+      "name": "rnaseq-de",
+      "version": "1.4.2",
+      "description": "Дифференциальная экспрессия: FASTQC → STAR → DESeq2",
+      "analysis_type": "differential_expression",
+      "input_types": ["fastq"],
+      "organism_scope": ["Oryza sativa"],
+      "reference_required": true
+    },
+    {
+      "name": "metabarcoding-16s",
+      "version": "2.0.1",
+      "description": "16S-метагеномика: QIIME2, таксономия SILVA",
+      "analysis_type": "metagenomics",
+      "input_types": ["fastq"],
+      "organism_scope": ["soil"],
+      "reference_required": false
+    },
+    {
+      "name": "assembly-spades",
+      "version": "0.9.0",
+      "description": "Сборка de novo для коротких ридов",
+      "analysis_type": "assembly",
+      "input_types": ["fastq"],
+      "organism_scope": ["bacteria"],
+      "reference_required": false
+    }
+  ],
+  "batches": [
+    {
+      "batch_id": "batch-7f21",
+      "total": 3,
+      "created_at": "2026-10-19T18:04:00Z",
+      "counts": { "done": 1, "running": 1, "failed": 1 }
+    }
+  ],
+  "batchItems": [
+    { "session_id": "demo-done-0001", "status": "done" },
+    { "session_id": "demo-running-0003", "status": "running" },
+    { "session_id": "demo-failed-0004", "status": "failed" }
+  ]
+}

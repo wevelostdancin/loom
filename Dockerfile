@@ -90,27 +90,32 @@ RUN curl -fsSL -o /usr/local/bin/nextflow \
 # Dependency layer first (cached): the lock is the single source of versions.
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project \
-        --extra web --extra dev --extra llm-openai --extra provenance
+        --extra web --extra llm-openai --extra llm-anthropic --extra provenance
 
 COPY loom ./loom
 COPY web ./web
 COPY pipelines ./pipelines
 COPY references ./references
-# tests/ plus the on-disk fixtures the suite resolves relative to the repo root
-# (benchmarks/ for test_registry_loader + test_eval_selector, ci/ for
-# test_ci_guards) — without them `pytest tests/` cannot run inside the image.
-COPY tests ./tests
-COPY benchmarks ./benchmarks
-COPY ci ./ci
+# The runtime image carries production code only: the test suite is run in CI
+# (and locally), not inside the shipped container (dev extras are absent).
 # Built SPA (static files only; the SPA talks to this same origin, no CORS).
 COPY --from=webapp /webapp/dist ./webapp/dist
 
 # Second sync installs the project itself (editable-free) into /app/.venv.
-# Extras: web (gradio UI, `loom ui`), dev (pytest/ruff/mypy — the suite is meant
-# to be runnable inside the image), llm-openai (OpenAI-compatible client) and
-# provenance (rocrate — the RO-Crate ETL and the import smoke check need it).
-RUN uv sync --frozen --extra web --extra dev --extra llm-openai --extra provenance
+# Extras: web (gradio UI, `loom ui`), llm-openai/llm-anthropic (provider
+# clients; Anthropic is the default model) and provenance (rocrate — the
+# RO-Crate ETL needs it).
+RUN uv sync --frozen --extra web --extra llm-openai --extra llm-anthropic --extra provenance
+
+# The agent executes generated code: the container must not run as root.
+RUN useradd --create-home --uid 10001 loom \
+    && chown -R loom:loom /app /opt/nxf-home
+USER loom
 
 EXPOSE 8000 7860
+
+# Liveness only (process + event loop); /ready stays a deliberate probe.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
+    CMD curl -fsS http://localhost:8000/health >/dev/null || exit 1
 
 CMD ["loom", "serve", "--host", "0.0.0.0", "--port", "8000"]

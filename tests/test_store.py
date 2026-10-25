@@ -333,6 +333,28 @@ class TestClaimTaskAndEnqueue:
         assert session["status"] == "pending"
         assert session["analysis_yaml"] in payloads
 
+    def test_legacy_sessions_table_gets_manifest_dir(self, tmp_path) -> None:
+        """An existing DB must gain the new column instead of breaking on insert."""
+        db = str(tmp_path / "legacy.db")
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE sessions ("
+            "session_id TEXT PRIMARY KEY, batch_id TEXT, source TEXT,"
+            "task_text TEXT, analysis_yaml TEXT, status TEXT,"
+            "created_at TEXT, updated_at TEXT)"
+        )
+        conn.commit()
+        conn.close()
+
+        store = SessionStore(db)
+        try:
+            store.create_session("legacy", source="cli", manifest_dir="/tmp/paper")
+            assert store.get_session("legacy")["manifest_dir"] == "/tmp/paper"
+            columns = {row[1] for row in store._conn.execute("PRAGMA table_info(sessions)")}
+            assert "manifest_dir" in columns
+        finally:
+            store.close()
+
     def test_dequeue_from_other_store_blocks_claim(self, tmp_path) -> None:
         """Compose topology: api and worker are separate processes on one file."""
         db = str(tmp_path / "shared.db")

@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import io
 import threading
+import traceback
 from collections.abc import Callable
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field
@@ -29,6 +30,11 @@ from loom.core.utils import (
 )
 
 MAX_OUTPUT_CHARS = 10_000
+
+#: Hard cap on what is buffered during one execution (4x the context limit):
+#: the truncation shown to the model happens later, but an endless print
+#: loop must not grow the process until the OOM killer fires.
+_STDOUT_CAP_CHARS = MAX_OUTPUT_CHARS * 4
 
 _TOO_LONG_PREFIX = (
     "The output is too long to be added to context. Here are the first 10K characters...\n"
@@ -93,6 +99,22 @@ class ExecutionResult:
     error: str | None = None
 
 
+class _CappedStdout(StringIO):
+    """StringIO that silently drops output past a hard cap (OOM guard)."""
+
+    truncated = False
+
+    def write(self, text: str) -> int:
+        remaining = _STDOUT_CAP_CHARS - self.tell()
+        if remaining <= 0:
+            self.truncated = True
+            return len(text)
+        if len(text) > remaining:
+            self.truncated = True
+            text = text[:remaining]
+        return super().write(text)
+
+
 def run_python_repl(command: str, context: ExecutionContext | None = None) -> str:
     """Execute Python code in a persistent environment and return the output.
 
@@ -126,7 +148,7 @@ def run_python_repl(command: str, context: ExecutionContext | None = None) -> st
             "(a previous execution timed out or is in progress)"
         )
     try:
-        mystdout = StringIO()
+        mystdout = _CappedStdout()
         global _current_context
         _current_context = context
         try:
@@ -136,11 +158,16 @@ def run_python_repl(command: str, context: ExecutionContext | None = None) -> st
                 exec(command, context.namespace)
             output = mystdout.getvalue()
         except Exception as e:
-            output = f"Error: {e!s}"
+            # Keep what was printed before the failure and add a traceback:
+            # the self-correction loop is the product, and a bare error string
+            # leaves the model guessing.
+            output = f"Error: {e!r}\n{traceback.format_exc(limit=5)}\n{mystdout.getvalue()}"
         finally:
             _current_context = None
     finally:
         _EXEC_LOCK.release()
+    if mystdout.truncated:
+        output += "\n[stdout truncated: the execution produced too much output]"
     return output
 
 

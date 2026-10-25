@@ -39,6 +39,29 @@ function summary(id: string) {
   return detail(id).session;
 }
 
+describe("nextPendingSeed", () => {
+  const gate = { type: "plan", content: null, created_at: null };
+
+  it("lets a new hitl_pending frame rebuild the gate", async () => {
+    const { nextPendingSeed } = await import("./appStore");
+    expect(nextPendingSeed(gate, "hitl_pending")).toBeUndefined();
+  });
+
+  it("clears a resolved gate when the graph moves on", async () => {
+    const { nextPendingSeed } = await import("./appStore");
+    for (const kind of ["stage", "agent_step", "done", "error"]) {
+      expect(nextPendingSeed(gate, kind)).toBeNull();
+    }
+  });
+
+  it("keeps the gate for frames that a paused graph can still emit", async () => {
+    const { nextPendingSeed } = await import("./appStore");
+    expect(nextPendingSeed(gate, "pipeline_progress")).toBe(gate);
+    expect(nextPendingSeed(gate, "intervention")).toBe(gate);
+    expect(nextPendingSeed(gate, "verdict")).toBe(gate);
+  });
+});
+
 describe("openSession races", () => {
   beforeEach(() => {
     vi.stubGlobal("window", {
@@ -213,5 +236,23 @@ describe("session list pagination", () => {
     expect(getState().sessions.map((item) => item.session_id)).toEqual(["A", "B"]);
     expect(getState().sessionsOffset).toBe(2);
     expect(getState().sessionsLoadingMore).toBe(false);
+  });
+});
+
+describe("HITL candidate names", () => {
+  it("reads object candidates by name or pipeline, not only strings", async () => {
+    const { candidates, firstCandidate } = await import("./appStore");
+    const pending = {
+      type: "pipeline_choice",
+      content: {
+        candidates: [
+          { name: "rnaseq-de", confidence: 0.91 },
+          { pipeline: "metabarcoding-16s", confidence: 0.4 },
+        ],
+      },
+    } as unknown as Parameters<typeof firstCandidate>[0];
+
+    expect(firstCandidate(pending)).toBe("rnaseq-de");
+    expect(candidates(pending)).toEqual(["rnaseq-de", "metabarcoding-16s"]);
   });
 });

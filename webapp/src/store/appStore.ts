@@ -31,6 +31,52 @@ export interface Toast {
   tone: "info" | "success" | "error";
 }
 
+export type Density = "comfortable" | "compact";
+
+/** Live events kept in memory (the journal replay is capped at 5 000 too). */
+const MAX_LIVE_EVENTS = 5000;
+
+/** Event kinds that can only follow a resolved approval gate. */
+const GATE_CLEARING_KINDS = new Set(["stage", "agent_step", "done", "error"]);
+
+/**
+ * Decide what the fold should treat as the authoritative pending gate.
+ *
+ * `undefined` lets the journal decide, `null` asserts "no gate", a gate
+ * object pins one. A new `hitl_pending` frame must rebuild the gate from
+ * scratch; a progress frame after a gate proves it was resolved elsewhere
+ * (another tab, the CLI) and clears it; everything else keeps the current
+ * state so a pause is not lost between the gate and the resume.
+ */
+export function nextPendingSeed(
+  previous: Pending | null | undefined,
+  kind: string,
+): Pending | null | undefined {
+  if (kind === "hitl_pending") return undefined;
+  if (GATE_CLEARING_KINDS.has(kind)) return null;
+  return previous ?? undefined;
+}
+
+function storedNumber(key: string, fallback: number, min: number, max: number): number {
+  if (typeof window === "undefined") return fallback;
+  try {
+    const raw = Number(window.localStorage?.getItem(key));
+    if (!Number.isFinite(raw) || raw <= 0) return fallback;
+    return Math.min(max, Math.max(min, raw));
+  } catch {
+    return fallback;
+  }
+}
+
+function storedDensity(): Density {
+  if (typeof window === "undefined") return "comfortable";
+  try {
+    return window.localStorage?.getItem("loom-density") === "compact" ? "compact" : "comfortable";
+  } catch {
+    return "comfortable";
+  }
+}
+
 export interface AppState {
   booted: boolean;
   auth: AuthMe | null;
@@ -51,6 +97,11 @@ export interface AppState {
   loadingSession: boolean;
   tab: TabKey;
   sidebarOpen: boolean;
+  sidebarWidth: number;
+  inspectorOpen: boolean;
+  density: Density;
+  paletteOpen: boolean;
+  graphNode: string | null;
   report: string | null;
   reportLoading: boolean;
   cost: CostSummary | null;
@@ -77,6 +128,11 @@ const initial: AppState = {
   loadingSession: false,
   tab: "transcript",
   sidebarOpen: false,
+  sidebarWidth: storedNumber("loom-sidebar-w", 280, 264, 420),
+  inspectorOpen: false,
+  density: storedDensity(),
+  paletteOpen: false,
+  graphNode: null,
   report: null,
   reportLoading: false,
   cost: null,
@@ -113,23 +169,42 @@ function toast(text: string, tone: Toast["tone"] = "info"): void {
   setTimeout(() => actions.dismissToast(id), tone === "error" ? 8000 : 4000);
 }
 
+function expireSession(): void {
+  set({
+    auth: { authenticated: false, open_mode: false, cookie: "loom_session" },
+    authError: "Сессия истекла — войдите снова",
+  });
+}
+
 function isTerminal(status: SessionStatus | undefined): boolean {
   return status === "done" || status === "failed" || status === "cancelled";
 }
 
 let stopStream: (() => void) | null = null;
 
-function parseHash(): { sessionId: string | null; tab: TabKey } {
-  const match = /^#\/s\/([^/?#]+)(?:\/(transcript|graph|report|cost))?/.exec(window.location.hash);
-  if (!match) return { sessionId: null, tab: "transcript" };
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function parseHash(): { sessionId: string | null; tab: TabKey; node: string | null } {
+  const match = /^#\/s\/([^/?#]+)(?:\/(transcript|graph|report|cost))?(?:\?node=([^&]+))?/.exec(
+    window.location.hash,
+  );
+  if (!match) return { sessionId: null, tab: "transcript", node: null };
   return {
-    sessionId: decodeURIComponent(match[1] ?? ""),
+    sessionId: safeDecode(match[1] ?? ""),
     tab: (match[2] as TabKey | undefined) ?? "transcript",
+    node: match[3] ? safeDecode(match[3]) : null,
   };
 }
 
-function writeHash(sessionId: string | null, tab: TabKey): void {
-  const next = sessionId ? `#/s/${encodeURIComponent(sessionId)}/${tab}` : "";
+function writeHash(sessionId: string | null, tab: TabKey, node: string | null = null): void {
+  const suffix = tab === "graph" && node ? `?node=${encodeURIComponent(node)}` : "";
+  const next = sessionId ? `#/s/${encodeURIComponent(sessionId)}/${tab}${suffix}` : "";
   if (window.location.hash !== next) {
     window.history.replaceState(null, "", next || window.location.pathname);
   }
@@ -154,7 +229,7 @@ const BOOTSTRAP_PREFIX = "#token=";
 function takeBootstrapToken(): string | null {
   const hash = window.location.hash;
   if (!hash.startsWith(BOOTSTRAP_PREFIX)) return null;
-  const token = decodeURIComponent(hash.slice(BOOTSTRAP_PREFIX.length));
+  const token = safeDecode(hash.slice(BOOTSTRAP_PREFIX.length));
   window.history.replaceState(null, "", window.location.pathname + window.location.search);
   return token || null;
 }
@@ -175,11 +250,16 @@ export const actions = {
         void actions.login(bootstrap);
         return;
       }
-      const { sessionId, tab } = parseHash();
+      const { sessionId, tab, node } = parseHash();
       if (sessionId && sessionId !== getState().currentId) {
-        void actions.openSession(sessionId, { tab });
+        void actions.openSession(sessionId, { tab, node });
       } else if (tab !== getState().tab) {
+        // Select before setTab: setTab writes the hash and would otherwise
+        // snapshot the previous node and strip `?node=` from the URL.
+        set({ graphNode: node });
         void actions.setTab(tab);
+      } else if (node !== getState().graphNode) {
+        set({ graphNode: node });
       }
     });
 
@@ -197,8 +277,8 @@ export const actions = {
       set({ auth, booted: true });
       if (!auth.authenticated) return;
       await actions.refreshSessions();
-      const { sessionId, tab } = parseHash();
-      if (sessionId) await actions.openSession(sessionId, { tab });
+      const { sessionId, tab, node } = parseHash();
+      if (sessionId) await actions.openSession(sessionId, { tab, node });
       else set({ tab });
     } catch (error) {
       set({
@@ -238,7 +318,13 @@ export const actions = {
     } catch {
       // Logging out locally is enough; the cookie is HttpOnly and expires.
     }
-    set({ ...initial, booted: true });
+    set({
+      ...initial,
+      booted: true,
+      sidebarWidth: getState().sidebarWidth,
+      density: getState().density,
+      inspectorOpen: getState().inspectorOpen,
+    });
     writeHash(null, "transcript");
   },
 
@@ -263,7 +349,7 @@ export const actions = {
     } catch (error) {
       if (generation !== listGeneration) return;
       if (error instanceof ApiError && error.status === 401) {
-        set({ auth: { authenticated: false, open_mode: false, cookie: "loom_session" } });
+        expireSession();
       } else {
         toast(error instanceof Error ? error.message : String(error), "error");
       }
@@ -303,7 +389,7 @@ export const actions = {
     } catch (error) {
       if (generation !== listGeneration) return;
       if (error instanceof ApiError && error.status === 401) {
-        set({ auth: { authenticated: false, open_mode: false, cookie: "loom_session" } });
+        expireSession();
       } else {
         toast(error instanceof Error ? error.message : String(error), "error");
       }
@@ -316,6 +402,40 @@ export const actions = {
     set((previous) => ({ sidebarOpen: open ?? !previous.sidebarOpen }));
   },
 
+  setSidebarWidth(width: number): void {
+    const next = Math.min(420, Math.max(264, Math.round(width)));
+    set({ sidebarWidth: next });
+    try {
+      window.localStorage?.setItem("loom-sidebar-w", String(next));
+    } catch {
+      // Persistence is a convenience; the in-memory value still applies.
+    }
+  },
+
+  setDensity(density: Density): void {
+    set({ density });
+    try {
+      window.localStorage?.setItem("loom-density", density);
+    } catch {
+      // Persistence is a convenience; the in-memory value still applies.
+    }
+  },
+
+  toggleInspector(open?: boolean): void {
+    set((previous) => ({ inspectorOpen: open ?? !previous.inspectorOpen }));
+  },
+
+  togglePalette(open?: boolean): void {
+    set((previous) => ({ paletteOpen: open ?? !previous.paletteOpen }));
+  },
+
+  setGraphNode(node: string | null): void {
+    const { currentId, tab, graphNode } = getState();
+    if (node === graphNode) return;
+    set({ graphNode: node });
+    if (currentId) writeHash(currentId, tab, tab === "graph" ? node : null);
+  },
+
   setQuery(q: string): void {
     set((previous) => ({ filter: { ...previous.filter, q } }));
     void actions.refreshSessions();
@@ -323,6 +443,11 @@ export const actions = {
 
   setStatusFilter(status?: SessionStatus): void {
     set((previous) => ({ filter: { ...previous.filter, status } }));
+    void actions.refreshSessions();
+  },
+
+  clearFilters(): void {
+    set({ filter: { q: "" } });
     void actions.refreshSessions();
   },
 
@@ -343,10 +468,14 @@ export const actions = {
       artifacts: [],
       tab: "transcript",
       sidebarOpen: false,
+      graphNode: null,
     });
   },
 
-  async openSession(sessionId: string, options: { tab?: TabKey } = {}): Promise<void> {
+  async openSession(
+    sessionId: string,
+    options: { tab?: TabKey; node?: string | null } = {},
+  ): Promise<void> {
     const generation = ++openGeneration;
     // Any await below may outlive the click that started it; every commit
     // checks that this session is still the one on screen.
@@ -355,7 +484,8 @@ export const actions = {
     stopStream?.();
     stopStream = null;
     const tab = options.tab ?? getState().tab;
-    writeHash(sessionId, tab);
+    const graphNode = options.node ?? null;
+    writeHash(sessionId, tab, graphNode);
     set({
       sidebarOpen: false,
       currentId: sessionId,
@@ -365,9 +495,14 @@ export const actions = {
       fold: null,
       loadingSession: true,
       report: null,
+      // Reset the loading flag too: a still-in-flight loadReport() of the
+      // previous session is stale and never clears it, leaving this session
+      // stuck on a spinner.
+      reportLoading: false,
       cost: null,
       artifacts: [],
       tab,
+      graphNode,
       connected: false,
     });
     try {
@@ -413,7 +548,7 @@ export const actions = {
       if (stale()) return;
       set({ loadingSession: false });
       if (error instanceof ApiError && error.status === 401) {
-        set({ auth: { authenticated: false, open_mode: false, cookie: "loom_session" } });
+        expireSession();
       } else if (error instanceof ApiError && error.status === 404) {
         toast(`Сессия ${sessionId.slice(0, 8)} не найдена`, "error");
       } else {
@@ -440,8 +575,17 @@ export const actions = {
         if (!isCurrent()) return;
         const previous = getState();
         if (event.seq <= previous.lastSeq) return;
-        const events = [...previous.events, event];
-        const fold = foldEvents(events, previous.current?.pending);
+        // The journal is unbounded on the server: keep the live window bounded
+        // so a long run cannot grow the tab forever.
+        const events = [...previous.events, event].slice(-MAX_LIVE_EVENTS);
+        // The fold owns the live gate: the detail snapshot is only a seed at
+        // open time. Reusing `current.pending` here would pin the UI to the
+        // gate state from the moment the session was opened.
+        // Keep a resolved gate suppressed for ordinary events, but let a new
+        // `hitl_pending` frame build the next gate from scratch. A gate that
+        // is still open produces no further graph frames, so any progress
+        // frame is proof that it was resolved elsewhere (another tab, CLI).
+        const fold = foldEvents(events, nextPendingSeed(previous.fold?.pending, event.kind));
         const status: SessionStatus =
           event.kind === "done"
             ? fold.error
@@ -469,7 +613,7 @@ export const actions = {
         if (!isCurrent()) return;
         set({ connected: false });
         if (reason === "forbidden") {
-          set({ auth: { authenticated: false, open_mode: false, cookie: "loom_session" } });
+          expireSession();
           return;
         }
         void actions.refreshDetail();
@@ -485,12 +629,20 @@ export const actions = {
     try {
       const detail = await api.session(sessionId);
       if (generation !== openGeneration || getState().currentId !== sessionId) return;
+      const events = getState().events;
       set({
         current: detail,
         artifacts: detail.artifacts,
         cost: detail.cost,
+        // Reconcile the gate: a cancel/approve that happened elsewhere must
+        // remove it even when the journal replay is truncated.
+        fold: foldEvents(events, detail.pending),
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        expireSession();
+        return;
+      }
       // The detail refresh is a reconciliation step; the stream stays usable.
     }
   },
@@ -498,14 +650,16 @@ export const actions = {
   async setTab(tab: TabKey): Promise<void> {
     const sessionId = getState().currentId;
     const generation = openGeneration;
-    set({ tab });
-    writeHash(sessionId, tab);
+    const node = tab === "graph" ? getState().graphNode : null;
+    set({ tab, graphNode: node });
+    writeHash(sessionId, tab, node);
     if (tab === "report" && !getState().report) await actions.loadReport();
     if (tab === "cost" && !getState().cost && sessionId) {
       try {
         const cost = await api.cost(sessionId);
         if (generation === openGeneration && getState().currentId === sessionId) set({ cost });
-      } catch {
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) expireSession();
         // Cost is optional until the run settles.
       }
     }
@@ -523,6 +677,10 @@ export const actions = {
       if (stale()) return;
       set({ report });
     } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        expireSession();
+        return;
+      }
       if (error instanceof ApiError && error.status === 404) {
         set({ report: null });
       } else {
@@ -533,7 +691,7 @@ export const actions = {
     }
   },
 
-  async sendTask(input: { taskText?: string; analysisYaml?: string }): Promise<void> {
+  async sendTask(input: { taskText?: string; analysisYaml?: string }): Promise<boolean> {
     try {
       const created = await api.createSession({
         task_text: input.taskText,
@@ -546,8 +704,10 @@ export const actions = {
       await actions.refreshSessions();
       await actions.openSession(created.session_id);
       toast("Анализ поставлен в очередь", "success");
+      return true;
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), "error");
+      return false;
     }
   },
 
@@ -582,6 +742,29 @@ export const actions = {
     }
   },
 
+  async stopSession(): Promise<void> {
+    const { currentId } = getState();
+    if (!currentId) return;
+    try {
+      const result = await api.cancelSession(currentId);
+      toast(result.status === "cancelled" ? "Запуск остановлен" : "Сессия уже завершена", "info");
+      await actions.refreshDetail();
+      await actions.refreshSessions();
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), "error");
+    }
+  },
+
+  async retrySession(): Promise<void> {
+    const { current } = getState();
+    const text = current?.session.task_text?.trim();
+    if (!text) {
+      toast("Нет текста задачи для повтора", "error");
+      return;
+    }
+    await actions.sendTask({ taskText: text });
+  },
+
   async batchCreate(yamlText: string): Promise<string | null> {
     const documents = yamlText
       .split(/^---$/m)
@@ -612,11 +795,22 @@ export const actions = {
 };
 
 /** First candidate of a `pipeline_choice` gate (the Gradio default too). */
+function candidateName(item: unknown): string | null {
+  if (typeof item === "string" && item.length > 0) return item;
+  if (!item || typeof item !== "object") return null;
+  const record = item as Record<string, unknown>;
+  for (const key of ["name", "pipeline", "id"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return null;
+}
+
 export function firstCandidate(pending: Pending): string {
   const content = pending.content;
   if (content && typeof content === "object" && "candidates" in content) {
     const candidates = (content as { candidates?: unknown }).candidates;
-    if (Array.isArray(candidates) && typeof candidates[0] === "string") return candidates[0];
+    if (Array.isArray(candidates)) return candidateName(candidates[0]) ?? "";
   }
   return "";
 }
@@ -625,8 +819,9 @@ export function candidates(pending: Pending): string[] {
   const content = pending.content;
   if (content && typeof content === "object" && "candidates" in content) {
     const value = (content as { candidates?: unknown }).candidates;
-    if (Array.isArray(value))
-      return value.filter((item): item is string => typeof item === "string");
+    if (Array.isArray(value)) {
+      return value.map(candidateName).filter((item): item is string => item !== null);
+    }
   }
   return [];
 }

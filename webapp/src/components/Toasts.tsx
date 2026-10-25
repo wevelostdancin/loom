@@ -11,7 +11,6 @@ export function Toasts({ items, onDismiss }: { items: Toast[]; onDismiss: (id: n
           className="toast"
           data-tone={toast.tone}
           onClick={() => onDismiss(toast.id)}
-          style={{ border: 0, textAlign: "left", cursor: "pointer" }}
         >
           {toast.text}
         </button>

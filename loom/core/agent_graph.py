@@ -204,7 +204,13 @@ def make_generate_node(
         elif execute_match:
             state["next_step"] = "execute"
         elif think_match:
-            state["next_step"] = "generate"
+            # A response truncated between the think tags has no execute/solution
+            # block: without a counter it loops generate -> generate forever.
+            state["error_count"] = state.get("error_count", 0) + 1
+            if state["error_count"] >= MAX_PARSING_ERROR_RETRIES:
+                state["next_step"] = "end"
+            else:
+                state["next_step"] = "generate"
         else:
             # Count previous correction attempts (HumanMessages appended by
             # this node). a1.py counted AIMessages, but neither model outputs
@@ -481,7 +487,16 @@ def build_graph(
     workflow.add_node("execute", make_execute_node(execute_fn, timeout_s))
 
     if self_critic:
-        workflow.add_node("self_critic", make_self_critic_node(llm, self_critic_rounds))
+        workflow.add_node(
+            "self_critic",
+            make_self_critic_node(
+                llm,
+                self_critic_rounds,
+                system_prompt=system_prompt,
+                recent_turns=context_recent_turns,
+                max_observation_chars=context_max_observation_chars,
+            ),
+        )
         workflow.add_conditional_edges(
             "generate",
             lambda state: state.get("next_step"),

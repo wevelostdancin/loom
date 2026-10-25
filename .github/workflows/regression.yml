@@ -20,7 +20,7 @@ on:
 env:
   UV_VERSION: "0.12.17"
   # Keep the dependency set identical to the lock file across every job.
-  SYNC_EXTRAS: "--extra dev --extra web --extra llm-openai --extra provenance"
+  SYNC_EXTRAS: "--extra dev --extra web --extra llm-openai --extra llm-anthropic --extra provenance"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -30,10 +30,12 @@ jobs:
   quality:
     name: quality (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.13"]
+        # 3.12 is what the runtime image ships; 3.11 is the documented floor.
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
 
@@ -78,6 +80,7 @@ jobs:
   webapp:
     name: webapp (typecheck / test / build)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -111,8 +114,41 @@ jobs:
         run: npm test
         working-directory: webapp
 
+      # Token pairs carry every text colour: a contrast regression must fail
+      # the build, not ship. Dependency-free, runs in seconds.
+      - name: Contrast (WCAG AA token pairs)
+        run: npm run check:contrast
+        working-directory: webapp
+
       - name: Build (vite)
         run: npm run build
+        working-directory: webapp
+
+  webapp-visual:
+    name: webapp (visual smoke + axe)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: webapp/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+        working-directory: webapp
+
+      - name: Install browser
+        run: npx playwright install --with-deps chromium
+        working-directory: webapp
+
+      # Image baselines are platform-specific (committed for darwin): run the
+      # suite with snapshots ignored so the axe/WCAG assertions are the gate.
+      - name: Visual smoke + accessibility (axe)
+        run: npx playwright test --ignore-snapshots
         working-directory: webapp
 
   guards:
@@ -126,13 +162,8 @@ jobs:
           python-version: "3.11"
 
       # Biomed stack must not leak into loom code (tech-spec §2.4).
-      - name: No biomni imports in loom/tests/cli
-        run: |
-          if grep -rnE "^(from|import) biomni" loom/ tests/ cli/ 2>/dev/null; then
-            echo "::error::Found forbidden 'biomni' imports (tech-spec §2.4)"
-            exit 1
-          fi
-          echo "OK: no biomni imports"
+      - name: Forbidden deps and imports (single guard)
+        run: uv run --frozen python ci/check_forbidden_deps.py
 
       # nest-asyncio is forbidden (spike T0.1 decision).
       - name: No nest_asyncio imports in loom/

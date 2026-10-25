@@ -3,8 +3,8 @@ import { Icon, type IconName } from "./Icons";
 export type ShellView = "sessions" | "batch" | "pipelines" | "history";
 
 const NAV: { view: ShellView; icon: IconName; label: string }[] = [
-  { view: "sessions", icon: "sessions", label: "Сессии" },
-  { view: "batch", icon: "batch", label: "Батч" },
+  { view: "sessions", icon: "sessions", label: "Анализы" },
+  { view: "batch", icon: "batch", label: "Партии" },
   { view: "pipelines", icon: "pipelines", label: "Пайплайны" },
   { view: "history", icon: "history", label: "История" },
 ];

@@ -46,7 +46,10 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
     The session service is wired with a fake LLM and a fake runner so tests
     never touch a real provider or Nextflow.
     """
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    # Every supported install ships the OpenAI-compatible client; /ready also
+    # verifies that the provider package is importable.
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("LOOM_SOURCE", "OpenAI")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
     config = LoomConfig(db_path=str(tmp_path / "loom.db"))
     app = create_app(config)
@@ -91,25 +94,23 @@ def test_ready_ok_with_mocked_nextflow(client: TestClient) -> None:
     assert body["minio"] == "not_configured"
 
 
-def test_ready_503_without_nextflow(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_ready_503_without_nextflow(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
 
     def _boom(config: object) -> str:
         raise RuntimeError("nextflow binary not found in PATH")
 
     monkeypatch.setattr(api_module, "check_nextflow", _boom, raising=True)
-    client = TestClient(create_app())
+    client = TestClient(create_app(LoomConfig(db_path=str(tmp_path / "loom.db"))))
     response = client.get("/ready")
     assert response.status_code == 503
     assert "nextflow" in response.json()["detail"]
 
 
-def test_ready_503_without_llm_key(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ready_503_without_llm_key(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
-    client = TestClient(create_app())
+    client = TestClient(create_app(LoomConfig(db_path=str(tmp_path / "loom.db"))))
     response = client.get("/ready")
     assert response.status_code == 503
     assert "ANTHROPIC_API_KEY" in response.json()["detail"]
@@ -134,6 +135,20 @@ def test_llm_config_status_azure_accepts_legacy_fallback(
     monkeypatch.setenv("OPENAI_API_KEY", "legacy-key")
     config = LoomConfig(llm="azure-my-deployment", source=None)
     assert api_module._llm_config_status(config) == "ok"
+
+
+def test_llm_config_status_reports_missing_provider_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key without its langchain client must not look ready (first call would fail)."""
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    monkeypatch.setitem(api_module._LLM_PACKAGES, "OpenAI", "loom_package_that_is_not_installed")
+    config = LoomConfig(llm="gpt-4o", source="OpenAI")
+
+    assert (
+        api_module._llm_config_status(config)
+        == "missing_package:loom_package_that_is_not_installed"
+    )
 
 
 def test_pipelines_lists_registry(client: TestClient) -> None:
@@ -280,6 +295,20 @@ def test_submit_task_invalid_analysis_yaml_422(client: TestClient) -> None:
         f"/sessions/{session_id}/task", json={"analysis_yaml": "schema_version: 1"}
     )
     assert response.status_code == 422
+
+
+def test_submit_task_file_expected_results_without_manifest_422(
+    client: TestClient,
+) -> None:
+    """HTTP has no manifest directory: never resolve expected files against cwd."""
+    analysis_yaml = ANALYSIS_YAML.replace(
+        "follow_up: null",
+        "expected_results:\n  de_genes: expected/genes.txt\nfollow_up: null",
+    )
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    response = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": analysis_yaml})
+    assert response.status_code == 422
+    assert "manifest" in response.json()["detail"].lower()
 
 
 def test_submit_task_text_only_runs_selector_path(
@@ -538,7 +567,8 @@ def test_batch_endpoints_real(client: TestClient) -> None:
 @pytest.fixture()
 def token_client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
     """App client with ``api_token`` set (same mocks as ``client``)."""
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("LOOM_SOURCE", "OpenAI")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
     config = LoomConfig(db_path=str(tmp_path / "loom.db"), api_token="secret-token")
     app = create_app(config)
@@ -732,7 +762,18 @@ def test_secure_bind_refuses_public_bind_without_token() -> None:
 def test_secure_bind_allows_public_bind_with_token() -> None:
     from loom.server.api import require_secure_bind
 
-    require_secure_bind("0.0.0.0", LoomConfig(api_token="s3cret"))  # must not raise
+    token = "0123456789abcdef0123456789abcdef"
+    require_secure_bind("0.0.0.0", LoomConfig(api_token=token))  # must not raise
+
+
+def test_secure_bind_rejects_placeholder_token() -> None:
+    """The token shipped in .env.example must not satisfy the gate (P0-1)."""
+    from loom.server.api import require_secure_bind
+
+    with pytest.raises(ValueError, match="placeholder"):
+        require_secure_bind("0.0.0.0", LoomConfig(api_token="change-me-to-a-long-random-string"))
+    with pytest.raises(ValueError, match="placeholder"):
+        require_secure_bind("0.0.0.0", LoomConfig(api_token="short"))
 
 
 def test_secure_bind_allows_loopback_without_token() -> None:

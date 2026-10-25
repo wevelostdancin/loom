@@ -1,8 +1,8 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import type { Pending } from "../api/types";
-import { candidates } from "../store/appStore";
 import { Icon } from "./Icons";
+import { CopyButton, payloadText } from "./transcript/PayloadBlock";
 
 const TITLES: Record<string, string> = {
   pipeline_choice: "Выберите пайплайн",
@@ -20,81 +20,312 @@ const HINTS: Record<string, string> = {
   manual_review: "Пайплайн требует решения оператора.",
 };
 
-function contentText(content: unknown): string {
-  if (content == null) return "";
-  if (typeof content === "string") return content;
-  return JSON.stringify(content, null, 2);
+/** Keys with their own UI (radio cards) — never repeated in the value grid. */
+const HIDDEN_KEYS = new Set(["candidates"]);
+
+export interface HitlCardProps {
+  pending: Pending;
+  busy: boolean;
+  onApprove: (choice?: string) => void;
+  onReject: (comment: string) => void;
+  /** Require a comment before rejecting (default: optional). */
+  commentRequired?: boolean;
 }
 
+interface Candidate {
+  name: string;
+  confidence: number | null;
+}
+
+function str(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function num(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/** Candidates are either names, `{name|pipeline, confidence}` objects or a map. */
+function readCandidates(content: unknown): Candidate[] {
+  if (!content || typeof content !== "object" || Array.isArray(content)) return [];
+  const top = num((content as Record<string, unknown>).confidence);
+  const raw = (content as Record<string, unknown>).candidates;
+  if (Array.isArray(raw)) {
+    const out: Candidate[] = [];
+    for (const entry of raw) {
+      if (typeof entry === "string" && entry.length > 0) {
+        out.push({ name: entry, confidence: top });
+      } else if (entry && typeof entry === "object") {
+        const record = entry as Record<string, unknown>;
+        const name = str(record.name) ?? str(record.pipeline) ?? str(record.id);
+        if (name) out.push({ name, confidence: num(record.confidence) ?? top });
+      }
+    }
+    return out;
+  }
+  if (raw && typeof raw === "object") {
+    return Object.entries(raw as Record<string, unknown>).flatMap(([name, value]) =>
+      name ? [{ name, confidence: num(value) }] : [],
+    );
+  }
+  return [];
+}
+
+function displayValue(value: unknown): string {
+  if (value == null) return "—";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value) && value.every((item) => item == null || typeof item !== "object")) {
+    return value.map((item) => (item == null ? "—" : String(item))).join(", ");
+  }
+  try {
+    return JSON.stringify(value, null, 2) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+interface KvEntry {
+  key: string;
+  value: string;
+  long: boolean;
+}
+
+function readEntries(content: unknown): KvEntry[] {
+  if (!content || typeof content !== "object" || Array.isArray(content)) return [];
+  return Object.entries(content as Record<string, unknown>)
+    .filter(([key]) => !HIDDEN_KEYS.has(key))
+    .map(([key, value]) => {
+      const text = displayValue(value);
+      return { key, value: text, long: text.length > 160 || text.includes("\n") };
+    });
+}
+
+const isTypingTarget = (target: EventTarget | null): boolean => {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  return /^(input|textarea|select)$/i.test(target.tagName);
+};
+
+/**
+ * HITL v2: a gate that can be read, decided and dismissed from the keyboard.
+ *
+ * The card never owns the request lifecycle — `busy` comes from the caller and
+ * errors are surfaced by it (toast). What the card does own is the double-click
+ * guard: a decision is sent at most once until the gate changes.
+ */
 export function HitlCard({
   pending,
   busy,
   onApprove,
   onReject,
-}: {
-  pending: Pending;
-  busy: boolean;
-  onApprove: (choice?: string) => void;
-  onReject: (comment: string) => void;
-}) {
-  const options = useMemo(() => candidates(pending), [pending]);
-  const [choice, setChoice] = useState(options[0] ?? "");
+  commentRequired = false,
+}: HitlCardProps) {
+  const headingId = useId();
+  const descriptionId = useId();
+  const commentId = useId();
+  const commentHintId = useId();
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const commentRef = useRef<HTMLTextAreaElement>(null);
+
+  const options = useMemo(() => readCandidates(pending.content), [pending.content]);
+  const entries = useMemo(() => readEntries(pending.content), [pending.content]);
+  const raw = useMemo(() => payloadText(pending.content).trim(), [pending.content]);
+
+  const [choice, setChoice] = useState(() => options[0]?.name ?? "");
   const [comment, setComment] = useState("");
   const [rejecting, setRejecting] = useState(false);
-  const payload = contentText(pending.content);
-  const bodyPayload = options.length > 0 ? "" : payload;
+  const [locked, setLocked] = useState(false);
+  const submittedRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+
+  const title = TITLES[pending.type] ?? pending.type;
+  const hint = HINTS[pending.type] ?? "Требуется решение оператора.";
+
+  // A new gate is a new decision: drop the previous lock and comment.
+  useEffect(() => {
+    submittedRef.current = false;
+    setLocked(false);
+    setChoice(options[0]?.name ?? "");
+    setComment("");
+    setRejecting(false);
+    if (timerRef.current != null) window.clearTimeout(timerRef.current);
+  }, [options]);
+
+  // Focus only when the user is not already busy elsewhere: a gate arriving
+  // mid-typing must not yank the caret out of the search field.
+  useEffect(() => {
+    if (document.activeElement === document.body || document.activeElement === null) {
+      headingRef.current?.focus({ preventScroll: true });
+    }
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current != null) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (rejecting) commentRef.current?.focus({ preventScroll: true });
+  }, [rejecting]);
+
+  const guard = useCallback((): boolean => {
+    if (submittedRef.current) return false;
+    submittedRef.current = true;
+    setLocked(true);
+    timerRef.current = window.setTimeout(() => {
+      submittedRef.current = false;
+      setLocked(false);
+    }, 5000);
+    return true;
+  }, []);
+
+  const disabled = busy || locked;
+
+  const approve = useCallback(() => {
+    if (disabled) return;
+    if (options.length > 0 && !choice) return;
+    if (!guard()) return;
+    onApprove(options.length > 0 ? choice : undefined);
+  }, [choice, disabled, guard, onApprove, options.length]);
+
+  const reject = useCallback(() => {
+    if (disabled) return;
+    const trimmed = comment.trim();
+    if (commentRequired && !trimmed) return;
+    if (!guard()) return;
+    onReject(trimmed);
+  }, [comment, commentRequired, disabled, guard, onReject]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.isComposing ||
+        event.defaultPrevented ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey
+      )
+        return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]'))
+        return;
+      if (isTypingTarget(event.target)) return;
+      const key = event.key.toLowerCase();
+      if (key === "y" || key === "н") {
+        event.preventDefault();
+        approve();
+      } else if (key === "n" || key === "т") {
+        event.preventDefault();
+        if (rejecting) reject();
+        else if (!disabled) setRejecting(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [approve, disabled, reject, rejecting]);
 
   return (
-    <section className="hitl" aria-label="Точка утверждения">
-      <div className="hitl-head">
-        <Icon name="clock" size={16} />
-        {TITLES[pending.type] ?? pending.type}
-        <span className="chip chip-warn">HITL</span>
+    <section
+      className="tx-hitl"
+      aria-labelledby={headingId}
+      aria-describedby={descriptionId}
+      aria-busy={disabled}
+    >
+      <div className="tx-hitl-head" role="alert">
+        <span className="tx-hitl-badge">HITL</span>
+        <h2 id={headingId} ref={headingRef} tabIndex={-1} className="tx-hitl-title">
+          {title}
+        </h2>
+        <span className="tx-hitl-state" data-tone="wait">
+          {disabled ? "отправка…" : "ожидает"}
+        </span>
       </div>
-      <div className="hitl-body">
-        {HINTS[pending.type] ?? "Требуется решение оператора."}
-        {options.length > 0 ? (
-          <div style={{ marginTop: 10, display: "grid", gap: 4 }}>
-            {options.map((option) => (
-              <label key={option} style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <input
-                  type="radio"
-                  name={`hitl-${pending.type}`}
-                  value={option}
-                  checked={choice === option}
-                  onChange={() => setChoice(option)}
-                />
-                <span className="mono">{option}</span>
-              </label>
-            ))}
-          </div>
-        ) : null}
-        {bodyPayload ? <pre>{bodyPayload}</pre> : null}
-      </div>
-      {rejecting ? (
-        <div className="hitl-choice">
-          <textarea
-            className="field"
-            style={{ minHeight: 64 }}
-            placeholder="Комментарий к отклонению (уйдёт агенту как замечание)"
-            value={comment}
-            onChange={(event) => setComment(event.target.value)}
-            aria-label="Комментарий к отклонению"
-          />
+
+      <p id={descriptionId} className="tx-hitl-desc">
+        {hint}
+      </p>
+
+      {options.length > 0 ? (
+        <div className="tx-hitl-cands" role="radiogroup" aria-label="Кандидаты">
+          {options.map((option) => (
+            <label
+              key={option.name}
+              className="tx-hitl-cand"
+              data-selected={choice === option.name ? "true" : undefined}
+            >
+              <input
+                type="radio"
+                name={`hitl-${pending.type}`}
+                value={option.name}
+                checked={choice === option.name}
+                onChange={() => setChoice(option.name)}
+              />
+              <span className="tx-mono tx-hitl-cand-name">{option.name}</span>
+              {option.confidence != null ? (
+                <span className="tx-hitl-cand-conf">{option.confidence.toFixed(2)}</span>
+              ) : null}
+            </label>
+          ))}
         </div>
       ) : null}
-      <div className="hitl-actions">
+
+      {entries.length > 0 ? (
+        <dl className="tx-hitl-kv">
+          {entries.map((entry) => (
+            <div className="tx-hitl-kv-row" key={entry.key}>
+              <dt className="tx-hitl-kv-key">{entry.key}</dt>
+              <dd className="tx-hitl-kv-value" data-long={entry.long ? "true" : undefined}>
+                {entry.value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      ) : raw && options.length === 0 ? (
+        <div className="tx-hitl-raw">
+          <div className="tx-hitl-raw-head">
+            <span className="tx-hitl-raw-label">payload</span>
+            <CopyButton text={raw} label="Скопировать payload" />
+          </div>
+          <pre className="tx-hitl-pre">{raw}</pre>
+        </div>
+      ) : null}
+
+      {rejecting ? (
+        <div className="tx-hitl-reject">
+          <label className="tx-hitl-label" htmlFor={commentId}>
+            Комментарий к отклонению
+          </label>
+          <textarea
+            id={commentId}
+            ref={commentRef}
+            className="tx-hitl-comment"
+            value={comment}
+            aria-describedby={commentHintId}
+            onChange={(event) => setComment(event.target.value)}
+          />
+          <p id={commentHintId} className="tx-hitl-hint">
+            {commentRequired
+              ? "Обязателен: агент получит его как замечание."
+              : "Необязателен — по умолчанию агент получит «Отклонено оператором»."}
+          </p>
+        </div>
+      ) : null}
+
+      <div className="tx-hitl-actions">
         {rejecting ? (
           <>
             <button
               type="button"
-              className="btn btn-danger"
-              disabled={busy || !comment.trim()}
-              onClick={() => onReject(comment)}
+              className="tx-btn tx-btn-danger"
+              disabled={disabled || (commentRequired && !comment.trim())}
+              onClick={reject}
+              aria-keyshortcuts="N"
             >
               Отправить отклонение
             </button>
-            <button type="button" className="btn btn-ghost" onClick={() => setRejecting(false)}>
+            <button type="button" className="tx-btn" onClick={() => setRejecting(false)}>
               Назад
             </button>
           </>
@@ -102,20 +333,23 @@ export function HitlCard({
           <>
             <button
               type="button"
-              className="btn btn-primary"
-              disabled={busy || (options.length > 0 && !choice)}
-              onClick={() => onApprove(options.length > 0 ? choice : undefined)}
+              className="tx-btn tx-btn-primary"
+              disabled={disabled || (options.length > 0 && !choice)}
+              onClick={approve}
+              aria-keyshortcuts="Y"
             >
               <Icon name="check" size={14} /> Утвердить
             </button>
             <button
               type="button"
-              className="btn btn-danger"
-              disabled={busy}
+              className="tx-btn tx-btn-danger-ghost"
+              disabled={disabled}
               onClick={() => setRejecting(true)}
+              aria-keyshortcuts="N"
             >
               Отклонить…
             </button>
+            <span className="tx-hitl-keys">Y — утвердить · N — отклонить</span>
           </>
         )}
       </div>

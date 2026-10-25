@@ -1,16 +1,30 @@
-/* Execution graph — inline SVG, one column of stages with optional Nextflow
- * processes fanned out to the right. Status is always colour plus text. */
+/* Graph tab shell. The canvas, toolbar and inspector carry their own CSS;
+   this file owns the view header, the empty state and the height contract. */
 
 .graph-view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
   min-width: 0;
+  min-height: 0;
+  /* `.graph-page` gives the tab a definite height; 100% lets fit/zoom use the
+     real canvas box instead of a guess. min-height keeps old auto-height
+     hosts (and short windows) usable. */
+  height: 100%;
+  min-height: 420px;
+}
+
+.graph-view[data-compact="true"] {
+  height: auto;
 }
 
 .graph-head {
   display: flex;
+  flex: none;
+  flex-wrap: wrap;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
+  gap: 12px 16px;
 }
 
 .graph-heading {
@@ -19,575 +33,38 @@
 
 .graph-title {
   margin: 0;
-  font-size: 16px;
-  line-height: 24px;
+  color: var(--loom-label-1);
+  font-size: 18px;
+  font-weight: 600;
   letter-spacing: -0.01em;
+  line-height: 26px;
 }
 
 .graph-meta {
   margin: 2px 0 0;
   color: var(--loom-label-caption);
   font-size: var(--loom-fs-caption);
+  font-variant-numeric: tabular-nums;
   line-height: var(--loom-lh-caption);
 }
 
-.graph-counts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 14px;
-  color: var(--loom-label-3);
-  font-size: var(--loom-fs-micro);
-  line-height: var(--loom-lh-micro);
-}
-
-.graph-count {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
-}
-
-.graph-count::before {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--loom-label-caption);
-}
-
-.graph-count strong {
-  color: var(--loom-label-1);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
-.graph-count[data-status="done"]::before {
-  background: var(--loom-success);
-}
-
-.graph-count[data-status="running"]::before {
-  background: var(--loom-accent);
-}
-
-.graph-count[data-status="waiting_hitl"]::before {
-  background: var(--loom-warn);
-}
-
-.graph-count[data-status="error"]::before {
-  background: var(--loom-error);
-}
-
-.graph-canvas {
-  margin-top: 14px;
-  padding: 10px 8px;
+.graph-empty {
+  margin: 0;
+  padding: 32px 24px;
   border-radius: var(--loom-r-lg);
   background: var(--loom-bg-l1);
   box-shadow: var(--loom-elev-panel);
-  overflow: auto;
-  overscroll-behavior: contain;
-}
-
-.graph-svg {
-  display: block;
-  width: 100%;
-  height: auto;
-}
-
-/* ---- edges ---------------------------------------------------------- */
-
-.graph-edge {
-  fill: none;
-  stroke: var(--loom-border-4);
-  stroke-width: 0.8;
-}
-
-.graph-edge-reject {
-  stroke: var(--loom-label-caption);
-  stroke-dasharray: 3 3;
-  opacity: 0.85;
-}
-
-.graph-edge-sub {
-  opacity: 0.7;
-}
-
-.graph-arrow-head {
-  fill: var(--loom-border-4);
-}
-
-.graph-arrow-head-reject {
-  fill: var(--loom-label-caption);
-}
-
-/* ---- main nodes ----------------------------------------------------- */
-
-.graph-node-bg {
-  fill: var(--loom-bg-l2);
-  stroke: var(--loom-border-2);
-  stroke-width: 0.5;
-}
-
-.graph-node[data-kind="gate"] .graph-node-bg {
-  fill: var(--loom-bg-l3);
-  stroke: var(--loom-border-3);
-}
-
-.graph-node-label {
-  fill: var(--loom-label-1);
-  font-family: var(--loom-font-ui);
-  font-size: 12px;
-}
-
-.graph-node-status {
-  fill: var(--loom-label-caption);
-  font-family: var(--loom-font-ui);
-  font-size: 9.5px;
-}
-
-.graph-node-dot {
-  fill: var(--loom-label-caption);
-}
-
-.graph-gate-mark {
-  fill: none;
-  stroke: var(--loom-label-caption);
-  stroke-width: 1;
-}
-
-.graph-node[data-status="running"] .graph-node-bg {
-  stroke: var(--loom-accent);
-  stroke-width: 1;
-}
-
-.graph-node[data-status="running"] .graph-node-dot {
-  fill: var(--loom-accent);
-}
-
-.graph-node[data-status="running"] .graph-gate-mark {
-  fill: var(--loom-accent);
-  stroke: var(--loom-accent);
-}
-
-.graph-node[data-status="running"] .graph-node-status {
-  fill: var(--loom-accent);
-}
-
-.graph-node[data-status="done"] .graph-node-dot {
-  fill: var(--loom-success);
-}
-
-.graph-node[data-status="done"] .graph-gate-mark {
-  fill: var(--loom-success);
-  stroke: var(--loom-success);
-}
-
-.graph-node[data-status="done"] .graph-node-status {
-  fill: var(--loom-success);
-}
-
-.graph-node[data-status="waiting_hitl"] .graph-node-bg {
-  stroke: var(--loom-warn);
-  stroke-width: 1;
-}
-
-.graph-node[data-status="waiting_hitl"] .graph-node-dot {
-  fill: var(--loom-warn);
-}
-
-.graph-node[data-status="waiting_hitl"] .graph-gate-mark {
-  fill: var(--loom-warn);
-  stroke: var(--loom-warn);
-}
-
-.graph-node[data-status="waiting_hitl"] .graph-node-status {
-  fill: var(--loom-warn);
-}
-
-.graph-node[data-status="error"] .graph-node-bg {
-  stroke: var(--loom-error);
-  stroke-width: 1;
-}
-
-.graph-node[data-status="error"] .graph-node-dot {
-  fill: var(--loom-error);
-}
-
-.graph-node[data-status="error"] .graph-gate-mark {
-  fill: var(--loom-error);
-  stroke: var(--loom-error);
-}
-
-.graph-node[data-status="error"] .graph-node-status {
-  fill: var(--loom-error);
-}
-
-.graph-node[data-status="skipped"] .graph-node-label,
-.graph-node[data-status="skipped"] .graph-node-status,
-.graph-node[data-status="skipped"] .graph-node-dot {
-  fill: var(--loom-label-3);
-}
-
-.graph-node[data-status="skipped"] .graph-gate-mark {
-  fill: none;
-  stroke: var(--loom-label-3);
-}
-
-/* ---- Nextflow subprocesses ------------------------------------------ */
-
-.graph-sub-bg {
-  fill: var(--loom-bg-l2);
-  stroke: var(--loom-border-2);
-  stroke-width: 0.5;
-}
-
-.graph-sub-label {
-  fill: var(--loom-label-1);
-  font-family: var(--loom-font-code);
-  font-size: 10.5px;
-}
-
-.graph-sub-status {
-  fill: var(--loom-label-caption);
-  font-family: var(--loom-font-ui);
-  font-size: 9.5px;
-}
-
-.graph-sub-detail {
-  fill: var(--loom-label-caption);
-  font-family: var(--loom-font-code);
-  font-size: 9px;
-}
-
-.graph-sub[data-status="running"] .graph-sub-bg {
-  stroke: var(--loom-accent);
-  stroke-width: 1;
-}
-
-.graph-sub[data-status="running"] .graph-sub-status {
-  fill: var(--loom-accent);
-}
-
-.graph-sub[data-status="done"] .graph-sub-status {
-  fill: var(--loom-success);
-}
-
-.graph-sub[data-status="error"] .graph-sub-bg {
-  stroke: var(--loom-error);
-  stroke-width: 1;
-}
-
-.graph-sub[data-status="error"] .graph-sub-status {
-  fill: var(--loom-error);
-}
-
-/* ---- legend --------------------------------------------------------- */
-
-.graph-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 16px;
-  margin: 12px 0 0;
-  padding: 0;
-  list-style: none;
-  color: var(--loom-label-3);
-  font-size: var(--loom-fs-caption);
-  line-height: var(--loom-lh-caption);
-}
-
-.graph-legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.graph-legend-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--loom-label-caption);
-}
-
-.graph-legend-item[data-status="running"] .graph-legend-dot {
-  background: var(--loom-accent);
-}
-
-.graph-legend-item[data-status="done"] .graph-legend-dot {
-  background: var(--loom-success);
-}
-
-.graph-legend-item[data-status="waiting_hitl"] .graph-legend-dot {
-  background: var(--loom-warn);
-}
-
-.graph-legend-item[data-status="error"] .graph-legend-dot {
-  background: var(--loom-error);
-}
-
-.graph-legend-item[data-status="skipped"] .graph-legend-dot {
-  background: var(--loom-label-3);
-}
-
-.graph-caption {
-  max-width: 660px;
-  margin: 6px 0 0;
   color: var(--loom-label-caption);
-  font-size: var(--loom-fs-micro);
-  line-height: var(--loom-lh-micro);
+  font-size: var(--loom-fs-ui);
+  line-height: var(--loom-lh-ui);
 }
 
 @media (max-width: 720px) {
-  .graph-canvas {
-    padding: 6px 2px;
+  .graph-view {
+    min-height: 360px;
   }
 
   .graph-head {
     align-items: flex-start;
-    gap: 8px;
   }
-}
-
-/* ---- interaction: zoom, returns, node details ----------------------- */
-
-.graph-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-left: auto;
-}
-
-.graph-action {
-  height: 24px;
-  padding: 0 9px;
-  border: 1px solid var(--loom-border-2);
-  border-radius: var(--loom-r-sm);
-  background: var(--loom-bg-l1);
-  color: var(--loom-label-3);
-  font-family: var(--loom-font-ui);
-  font-size: 10px;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.graph-action:hover {
-  color: var(--loom-label-1);
-  border-color: var(--loom-border-3);
-}
-
-.graph-action[aria-pressed="true"] {
-  color: var(--loom-accent);
-  border-color: var(--loom-accent);
-  background: var(--loom-bg-l3);
-}
-
-.graph-zoom {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--loom-border-2);
-  border-radius: var(--loom-r-sm);
-  background: var(--loom-bg-l1);
-  overflow: hidden;
-}
-
-.graph-zoom button {
-  min-width: 24px;
-  height: 24px;
-  padding: 0 5px;
-  border: 0;
-  background: transparent;
-  color: var(--loom-label-2);
-  font-family: var(--loom-font-ui);
-  font-size: 11px;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.graph-zoom button + button {
-  border-left: 1px solid var(--loom-border-1);
-}
-
-.graph-zoom button:hover:not(:disabled) {
-  color: var(--loom-label-1);
-  background: var(--loom-bg-l3);
-}
-
-.graph-zoom button:disabled {
-  color: var(--loom-label-caption);
-  opacity: 0.45;
-  cursor: default;
-}
-
-.graph-node,
-.graph-sub {
-  cursor: pointer;
-}
-
-.graph-node:focus-visible .graph-node-bg,
-.graph-sub:focus-visible .graph-sub-bg {
-  stroke: var(--loom-accent);
-  stroke-width: 1.6;
-}
-
-.graph-node[data-selected="true"] .graph-node-bg,
-.graph-sub[data-selected="true"] .graph-sub-bg {
-  stroke: var(--loom-accent);
-  stroke-width: 1.6;
-}
-
-.graph-view:not([data-compact="true"]) .graph-canvas {
-  max-width: 600px;
-  margin-inline: auto;
-}
-
-.graph-detail {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  min-width: 0;
-  margin: 0 0 10px;
-  padding: 8px 10px;
-  border-radius: var(--loom-r-sm);
-  background: var(--loom-bg-l1);
-  box-shadow: var(--loom-elev-stroke);
-}
-
-.graph-detail-text {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-  font-size: var(--loom-fs-micro);
-  line-height: var(--loom-lh-micro);
-}
-
-.graph-detail-text strong {
-  color: var(--loom-label-1);
-  font-size: var(--loom-fs-caption);
-  overflow-wrap: anywhere;
-}
-
-.graph-detail-text span {
-  color: var(--loom-label-3);
-}
-
-.graph-detail-text code {
-  color: var(--loom-label-3);
-  font-family: var(--loom-font-code);
-  font-size: 9.5px;
-  overflow-wrap: anywhere;
-}
-
-.graph-detail-text small {
-  color: var(--loom-label-caption);
-  font-size: 9px;
-}
-
-.graph-detail-close {
-  flex: none;
-  margin-left: auto;
-  width: 22px;
-  height: 22px;
-  border: 0;
-  border-radius: var(--loom-r-xs);
-  background: transparent;
-  color: var(--loom-label-3);
-  font-size: 15px;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.graph-detail-close:hover {
-  color: var(--loom-label-1);
-  background: var(--loom-bg-l3);
-}
-
-/* ---- compact live panel --------------------------------------------- */
-
-.graph-view[data-compact="true"] .graph-head {
-  align-items: flex-start;
-  gap: 6px;
-}
-
-.graph-view[data-compact="true"] .graph-title {
-  font-size: 14px;
-  line-height: 20px;
-}
-
-.graph-view[data-compact="true"] .graph-meta {
-  font-size: 10px;
-  line-height: 14px;
-}
-
-.graph-view[data-compact="true"] .graph-counts,
-.graph-view[data-compact="true"] .graph-caption {
-  display: none;
-}
-
-.graph-view[data-compact="true"] .graph-canvas {
-  margin-top: 8px;
-  padding: 4px;
-}
-
-.graph-view[data-compact="true"] .graph-node-label {
-  font-size: 9px;
-}
-
-.graph-view[data-compact="true"] .graph-node-status {
-  font-size: 8px;
-}
-
-.graph-view[data-compact="true"] .graph-sub-label {
-  font-size: 8.5px;
-}
-
-.graph-view[data-compact="true"] .graph-sub-status {
-  font-size: 8px;
-}
-
-.graph-view[data-compact="true"] .graph-legend {
-  gap: 4px 10px;
-  margin-top: 8px;
-  font-size: 9px;
-  line-height: 13px;
-}
-
-/* Live status must remain perceivable without relying on colour alone. */
-@keyframes graph-pulse {
-  0%,
-  100% {
-    stroke-opacity: 1;
-  }
-  50% {
-    stroke-opacity: 0.45;
-  }
-}
-
-.graph-node[data-status="running"] .graph-node-bg,
-.graph-sub[data-status="running"] .graph-sub-bg {
-  animation: graph-pulse 1.8s ease-in-out infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .graph-node[data-status="running"] .graph-node-bg,
-  .graph-sub[data-status="running"] .graph-sub-bg {
-    animation: none;
-  }
-}
-
-/* Actual bypass of declared stages (agent-only path): dotted, not dashed, so it
-   stays distinguishable from a return edge when "Возвраты" is on. */
-.graph-edge-shortcut {
-  stroke-dasharray: 1.5 2.5;
-  opacity: 0.75;
-}
-
-.graph-empty {
-  margin: 10px 0 0;
-  font-size: var(--loom-fs-micro);
-  line-height: var(--loom-lh-micro);
-  color: var(--loom-label-caption);
-}
-
-.graph-view[data-compact="true"] .graph-empty {
-  margin-top: 8px;
-  font-size: 10px;
 }

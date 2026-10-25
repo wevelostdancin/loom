@@ -1,0 +1,502 @@
+/* Shared view primitives — buttons, badges, headers, toolbars, empty states and
+ * the data table. Rules read semantic tokens only: no hex, no magic colours,
+ * controls are 28/32, and every interactive element keeps a visible focus ring.
+ */
+
+.ui-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* -------------------------------------------------------------- buttons */
+
+.ui-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--loom-control-md);
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l3);
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-ui);
+  line-height: var(--loom-lh-ui);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: var(--loom-elev-stroke);
+  transition:
+    background var(--loom-t-fast) var(--loom-ease),
+    color var(--loom-t-fast) var(--loom-ease),
+    opacity var(--loom-t-fast) var(--loom-ease);
+}
+
+.ui-btn:hover:not(:disabled) {
+  background: var(--loom-hover);
+}
+
+.ui-btn:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: 2px;
+}
+
+.ui-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ui-btn-primary {
+  background: var(--loom-brand-fill);
+  color: var(--loom-label-on-primary);
+  font-weight: 600;
+}
+
+.ui-btn-primary:hover:not(:disabled) {
+  background: var(--loom-brand-fill-hover);
+}
+
+.ui-btn-ghost {
+  background: transparent;
+  color: var(--loom-label-2);
+  box-shadow: none;
+}
+
+.ui-btn-ghost:hover:not(:disabled) {
+  background: var(--loom-hover);
+  color: var(--loom-label-1);
+}
+
+.ui-btn-danger {
+  background: transparent;
+  color: var(--loom-error);
+  box-shadow: var(--loom-elev-stroke);
+}
+
+.ui-btn-danger:hover:not(:disabled) {
+  background: var(--loom-hover-danger);
+}
+
+.ui-btn-sm {
+  height: var(--loom-control-sm);
+  padding: 0 10px;
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.ui-icon-btn {
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--loom-r-sm);
+  background: transparent;
+  color: var(--loom-label-2);
+  cursor: pointer;
+  transition:
+    background var(--loom-t-fast) var(--loom-ease),
+    color var(--loom-t-fast) var(--loom-ease),
+    opacity var(--loom-t-fast) var(--loom-ease);
+}
+
+.ui-icon-btn > span {
+  display: inline-flex;
+}
+
+.ui-icon-btn-md {
+  width: var(--loom-control-md);
+  height: var(--loom-control-md);
+}
+
+.ui-icon-btn-sm {
+  width: var(--loom-control-sm);
+  height: var(--loom-control-sm);
+}
+
+.ui-icon-btn:hover:not(:disabled) {
+  background: var(--loom-hover);
+  color: var(--loom-label-1);
+}
+
+.ui-icon-btn:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: 2px;
+}
+
+.ui-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ui-icon-spin {
+  animation: ui-spin 0.9s linear infinite;
+}
+
+@keyframes ui-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* --------------------------------------------------------------- badges */
+
+.ui-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--loom-r-pill);
+  background: var(--loom-tag-bg);
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ui-badge[data-tone="run"] {
+  background: var(--loom-accent-weak);
+  color: var(--loom-accent-text);
+}
+
+.ui-badge[data-tone="ok"] {
+  background: var(--loom-success-weak);
+  color: var(--loom-success);
+}
+
+.ui-badge[data-tone="err"] {
+  background: var(--loom-error-weak);
+  color: var(--loom-error);
+}
+
+.ui-badge[data-tone="wait"] {
+  background: var(--loom-warn-weak);
+  color: var(--loom-warn);
+}
+
+.ui-badge[data-tone="idle"] {
+  color: var(--loom-label-3);
+}
+
+/* ----------------------------------------------------------- page header */
+
+.ui-page-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.ui-page-header-text {
+  min-width: 0;
+}
+
+.ui-page-title {
+  margin: 0;
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-h2);
+  line-height: var(--loom-lh-h2);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.ui-page-description code,
+.ui-empty-text code,
+.ui-empty-extra code {
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.ui-page-description {
+  margin: 4px 0 0;
+  max-width: 760px;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-ui);
+  line-height: var(--loom-lh-ui);
+}
+
+.ui-page-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .ui-page-header {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .ui-page-actions {
+    width: 100%;
+  }
+}
+
+/* --------------------------------------------------------------- toolbar */
+
+.ui-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ui-toolbar-main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ui-toolbar-end {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ----------------------------------------------------------- empty state */
+
+.ui-empty {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  min-height: 220px;
+  padding: 32px 24px;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-ui);
+  line-height: var(--loom-lh-ui);
+  text-align: center;
+}
+
+.ui-empty-icon {
+  display: inline-flex;
+  margin-bottom: 2px;
+  color: var(--loom-label-3);
+}
+
+.ui-empty-title {
+  margin: 0;
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-body);
+  line-height: var(--loom-lh-body);
+  font-weight: 600;
+}
+
+.ui-empty-text {
+  margin: 0;
+  max-width: 52ch;
+}
+
+.ui-empty-extra {
+  width: 100%;
+  max-width: 640px;
+  margin-top: 10px;
+  text-align: left;
+}
+
+.ui-empty-action {
+  margin-top: 10px;
+}
+
+.ui-empty-compact {
+  justify-items: start;
+  min-height: 0;
+  padding: 18px 14px;
+  text-align: left;
+}
+
+.ui-empty[data-tone="error"] {
+  background: var(--loom-error-weak);
+  border-radius: var(--loom-r-md);
+}
+
+.ui-empty[data-tone="error"] .ui-empty-title,
+.ui-empty[data-tone="error"] .ui-empty-icon {
+  color: var(--loom-error);
+}
+
+.ui-empty[data-tone="warning"] {
+  background: var(--loom-warn-weak);
+  border-radius: var(--loom-r-md);
+}
+
+.ui-empty[data-tone="warning"] .ui-empty-title,
+.ui-empty[data-tone="warning"] .ui-empty-icon {
+  color: var(--loom-warn);
+}
+
+/* ----------------------------------------------------------- data table */
+
+.ui-table {
+  min-width: 0;
+  background: var(--loom-bg-l1);
+}
+
+.ui-table-scroll {
+  max-width: 100%;
+  overflow: auto;
+}
+
+.ui-table-scroll > table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--loom-fs-ui);
+  line-height: var(--loom-lh-ui);
+}
+
+.ui-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 8px 12px;
+  background: var(--loom-bg-l2);
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  box-shadow: inset 0 -0.5px 0 var(--loom-border-2);
+}
+
+.ui-table tbody td,
+.ui-table tbody th {
+  padding: 9px 12px;
+  border-bottom: var(--loom-hairline) solid var(--loom-border-1);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.ui-table tbody th[scope="row"] {
+  color: var(--loom-label-1);
+  font-weight: 500;
+}
+
+.ui-table tbody tr:last-child > td,
+.ui-table tbody tr:last-child > th {
+  border-bottom: 0;
+}
+
+.ui-table tfoot th,
+.ui-table tfoot td {
+  padding: 9px 12px;
+  border-top: var(--loom-hairline) solid var(--loom-border-2);
+  background: var(--loom-bg-l2);
+  color: var(--loom-label-1);
+  font-weight: 600;
+  text-align: left;
+}
+
+.ui-table [data-numeric="true"] {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-th-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.ui-th-sort:hover {
+  color: var(--loom-label-1);
+}
+
+.ui-th-sort:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: 2px;
+  border-radius: var(--loom-r-xs);
+}
+
+.ui-table th[data-numeric="true"] .ui-th-sort {
+  justify-content: flex-end;
+  width: 100%;
+}
+
+.ui-sort-arrow {
+  width: 0;
+  height: 0;
+  border-right: 3px solid transparent;
+  border-bottom: 4px solid currentColor;
+  border-left: 3px solid transparent;
+  opacity: 0.35;
+}
+
+.ui-table th[aria-sort="ascending"] .ui-sort-arrow,
+.ui-table th[aria-sort="descending"] .ui-sort-arrow {
+  opacity: 0.9;
+}
+
+.ui-table th[aria-sort="descending"] .ui-sort-arrow {
+  transform: rotate(180deg);
+}
+
+.ui-row-clickable {
+  cursor: pointer;
+}
+
+.ui-row-clickable:hover > td,
+.ui-row-clickable:hover > th {
+  background: var(--loom-hover);
+}
+
+.ui-row-clickable:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: -2px;
+}
+
+.ui-table tbody tr[data-active="true"] > td,
+.ui-table tbody tr[data-active="true"] > th {
+  background: var(--loom-tag-bg);
+}
+
+.ui-table tbody tr[data-active="true"] > *:first-child {
+  box-shadow: inset 2px 0 0 var(--loom-accent);
+}
+
+.ui-table tbody .ui-empty-row > td {
+  padding: 0;
+}
+
+.ui-skeleton-row > td {
+  padding: 9px 12px;
+}
+
+.ui-skeleton-line {
+  height: 18px;
+  opacity: 0.6;
+}
+
+.ui-table-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 10px 14px;
+  border-top: var(--loom-hairline) solid var(--loom-border-1);
+}

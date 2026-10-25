@@ -17,7 +17,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from loom.registry.enums import AnalysisType
 
@@ -55,8 +62,10 @@ class NextflowSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    pipeline: str
-    revision: str = Field(min_length=1)
+    #: Both values land in the Nextflow argv: a leading '-' or whitespace
+    #: would be parsed as a CLI option instead of a pipeline/revision name.
+    pipeline: str = Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_./-]*$")
+    revision: str = Field(min_length=1, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_./+-]*$")
 
 
 class ParamSpec(BaseModel):
@@ -64,7 +73,7 @@ class ParamSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    name: str
+    name: str = Field(pattern=r"^[A-Za-z0-9_.-]+$")
     type: Literal["int", "float", "str", "bool"]
     default: Any = None
     required: bool = False
@@ -73,7 +82,7 @@ class ParamSpec(BaseModel):
     #: Name the parameter takes in the Nextflow params file when it differs
     #: from ``name`` (e.g. loom-side ``min_quality`` -> nf-core's
     #: ``min_trimmed_reads``). ``None`` means "same name".
-    maps_to: str | None = None
+    maps_to: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]+$")
 
     @model_validator(mode="after")
     def _default_within_range(self) -> ParamSpec:
@@ -135,6 +144,33 @@ class PipelineSpec(BaseModel):
     #: modelled here; declared parameters still get type/range validation.
     passthrough_params: bool = False
 
+    @field_validator("thresholds")
+    @classmethod
+    def _threshold_keys_are_metrics(
+        cls, value: dict[str, float], info: ValidationInfo
+    ) -> dict[str, float]:
+        """Reject threshold keys no metric of this analysis_type consumes.
+
+        A typo (e.g. overlap_de_gene) would otherwise pass validation, match
+        no metric, and persist a negative verdict for every run of the
+        pipeline (12) — a configuration mistake becomes an audit record.
+        """
+        analysis_type = (info.data or {}).get("analysis_type")
+        if not value or analysis_type is None:
+            return value
+        # Lazy import: loom.provenance.verdict imports this module's enum.
+        from loom.provenance.verdict import metrics_for
+
+        known = {metric.threshold_key for metric in metrics_for(analysis_type)}
+        unknown = sorted(set(value) - known)
+        if unknown:
+            raise ValueError(
+                f"unknown threshold key(s): {', '.join(unknown)}; for "
+                f"analysis_type '{analysis_type}' known keys are: "
+                f"{', '.join(sorted(known)) or 'none'}"
+            )
+        return value
+
     @field_validator("schema_version")
     @classmethod
     def _validate_schema_version(cls, value: int) -> int:
@@ -146,6 +182,17 @@ class PipelineSpec(BaseModel):
         duplicates = sorted({n for n in names if names.count(n) > 1})
         if duplicates:
             raise ValueError(f"duplicate parameter names: {', '.join(duplicates)}")
+        # Two parameters mapping to the same Nextflow key silently collapse
+        # (last one wins) in the params file.
+        mapped = [p.maps_to or p.name for p in self.parameters]
+        collisions = sorted({key for key in mapped if mapped.count(key) > 1})
+        if collisions:
+            raise ValueError(f"duplicate nextflow parameter keys: {', '.join(collisions)}")
+        reserved = sorted(set(mapped) & {"outdir", "reference"})
+        if reserved:
+            raise ValueError(
+                f"parameter name(s) {', '.join(reserved)} are reserved by the params-file builder"
+            )
         return self
 
 
@@ -261,46 +308,21 @@ def validate_analysis_against_pipeline(analysis: AnalysisSpec, pipeline: Pipelin
     unknown parameter names, missing required parameters, value types,
     numeric ranges, and reference presence when the pipeline requires one.
     """
+    from loom.runner.params import validate_params
+
     errors: list[str] = []
-    declared = {p.name: p for p in pipeline.parameters}
-
-    for name in analysis.parameters:
-        if name not in declared:
-            errors.append(f"unknown parameter '{name}'")
-
-    for name, spec in declared.items():
-        if spec.required and name not in analysis.parameters:
-            errors.append(f"missing required parameter '{name}'")
-
-    for name, value in analysis.parameters.items():
-        param = declared.get(name)
-        if param is None:
-            continue
-        if param.type == "bool":
-            if not isinstance(value, bool):
-                errors.append(f"parameter '{name}': expected bool, got {type(value).__name__}")
-        elif param.type == "int":
-            if isinstance(value, bool) or not isinstance(value, int):
-                errors.append(f"parameter '{name}': expected int, got {type(value).__name__}")
-        elif param.type == "float":
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                errors.append(f"parameter '{name}': expected float, got {type(value).__name__}")
-        elif param.type == "str" and not isinstance(value, str):
-            errors.append(f"parameter '{name}': expected str, got {type(value).__name__}")
-        if (
-            param.range is not None
-            and isinstance(value, (int, float))
-            and not isinstance(value, bool)
-        ):
-            low, high = param.range
-            if not (low <= value <= high):
-                errors.append(f"parameter '{name}': value {value} is outside range [{low}, {high}]")
-
     if pipeline.reference_required and analysis.reference is None:
         errors.append(
             f"pipeline '{pipeline.name}' requires a reference, but analysis.reference is null"
         )
-
+    try:
+        validate_params(pipeline, analysis.parameters)
+    except ValueError as exc:
+        message = str(exc)
+        prefix = "parameter validation failed: "
+        if message.startswith(prefix):
+            message = message[len(prefix) :]
+        errors.extend(part for part in message.split("; ") if part)
     return errors
 
 

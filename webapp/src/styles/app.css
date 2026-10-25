@@ -218,6 +218,11 @@ pre,
   color: var(--loom-label-caption);
 }
 
+/* The input resets its own outline (above), so the wrapper carries the ring. */
+.search:focus-within {
+  box-shadow: 0 0 0 2px var(--loom-focus);
+}
+
 .filters {
   display: flex;
   gap: 4px;
@@ -397,36 +402,6 @@ pre,
   color: var(--loom-label-caption);
 }
 
-.tabs {
-  display: flex;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--loom-r-sm);
-  background: var(--loom-bg-l1);
-  box-shadow: var(--loom-elev-stroke);
-}
-
-.tab {
-  height: 26px;
-  padding: 0 12px;
-  border: 0;
-  border-radius: var(--loom-r-xs);
-  background: transparent;
-  color: var(--loom-label-3);
-  font-size: var(--loom-fs-caption);
-  cursor: pointer;
-}
-
-.tab:hover {
-  color: var(--loom-label-1);
-}
-
-.tab[data-active="true"] {
-  background: var(--loom-bg-l3);
-  color: var(--loom-label-1);
-  box-shadow: var(--loom-elev-stroke);
-}
-
 .main-body {
   flex: 1;
   min-height: 0;
@@ -444,224 +419,6 @@ pre,
   width: min(100%, 1120px);
   margin: 0 auto;
   padding: 22px 20px;
-}
-
-/* --------------------------------------------------------- transcript */
-
-.transcript {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.ev {
-  display: grid;
-  grid-template-columns: 52px 20px minmax(0, 1fr);
-  gap: 8px;
-  align-items: start;
-  padding: 1px 0;
-}
-
-.ev-time {
-  padding-top: 2px;
-  font-family: var(--loom-font-code);
-  font-size: var(--loom-fs-micro);
-  line-height: var(--loom-lh-row);
-  color: var(--loom-label-caption);
-  text-align: right;
-  user-select: none;
-}
-
-.ev-icon {
-  display: grid;
-  place-items: center;
-  height: var(--loom-lh-row);
-  color: var(--loom-label-3);
-}
-
-.ev-body {
-  min-width: 0;
-  font-size: var(--loom-fs-row);
-  line-height: var(--loom-lh-row);
-  color: var(--loom-label-2);
-}
-
-.ev-body strong {
-  color: var(--loom-label-1);
-  font-weight: 600;
-}
-
-.ev-code {
-  font-family: var(--loom-font-code);
-  font-size: var(--loom-fs-code);
-  padding: 1px 5px;
-  border-radius: var(--loom-r-xs);
-  background: var(--loom-code-inline);
-  color: var(--loom-label-1);
-}
-
-.ev[data-tone="error"] .ev-body {
-  color: var(--loom-error);
-}
-
-.ev[data-tone="warn"] .ev-body {
-  color: var(--loom-warn);
-}
-
-.ev[data-tone="success"] .ev-body {
-  color: var(--loom-success);
-}
-
-/* intervention / user message bubbles */
-.bubble {
-  max-width: 100%;
-  padding: 10px 14px;
-  border-radius: var(--loom-r-xl) var(--loom-r-xl) var(--loom-r-xl) var(--loom-r-xs);
-  background: var(--loom-bubble);
-  color: var(--loom-label-1);
-  font-size: var(--loom-fs-body);
-  line-height: var(--loom-lh-body);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.user-row {
-  display: flex;
-  justify-content: flex-end;
-  padding: 16px 0 6px;
-}
-
-.user-row .bubble {
-  max-width: min(78%, 620px);
-  background: var(--loom-bubble-hl);
-}
-
-/* run / process card */
-.card {
-  margin: 10px 0;
-  border-radius: var(--loom-r-md);
-  background: var(--loom-bg-l1);
-  box-shadow: var(--loom-elev-panel);
-  overflow: hidden;
-}
-
-.card-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 34px;
-  padding: 0 12px;
-  border-bottom: var(--loom-hairline) solid var(--loom-border-1);
-  background: var(--loom-code-banner);
-  font-size: var(--loom-fs-caption);
-  color: var(--loom-label-2);
-}
-
-.card-head .mono {
-  color: var(--loom-label-1);
-}
-
-.card-body {
-  padding: 10px 12px;
-  font-size: var(--loom-fs-row);
-  line-height: var(--loom-lh-row);
-}
-
-.proc-list {
-  display: grid;
-  gap: 2px;
-}
-
-.proc-row {
-  display: grid;
-  grid-template-columns: 18px minmax(0, 1fr) auto auto;
-  gap: 10px;
-  align-items: center;
-  padding: 3px 0;
-  font-family: var(--loom-font-code);
-  font-size: var(--loom-fs-code);
-  line-height: var(--loom-lh-code);
-  color: var(--loom-label-2);
-}
-
-.proc-name {
-  color: var(--loom-label-1);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.proc-status {
-  font-family: var(--loom-font-ui);
-  font-size: var(--loom-fs-micro);
-  color: var(--loom-label-3);
-}
-
-.proc-status[data-state="running"] {
-  color: var(--loom-accent);
-}
-
-.proc-status[data-state="completed"] {
-  color: var(--loom-success);
-}
-
-.proc-status[data-state="failed"] {
-  color: var(--loom-error);
-}
-
-/* HITL */
-.hitl {
-  margin: 14px 0;
-  border-radius: var(--loom-r-lg);
-  background: var(--loom-bg-l1);
-  box-shadow: var(--loom-elev-prominent);
-  overflow: hidden;
-}
-
-.hitl-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 12px 14px 0;
-  font-size: var(--loom-fs-body);
-  font-weight: 600;
-  color: var(--loom-label-1);
-}
-
-.hitl-head .chip-warn {
-  margin-left: auto;
-  font-weight: 500;
-}
-
-.hitl-body {
-  padding: 8px 14px 12px;
-  font-size: var(--loom-fs-row);
-  line-height: var(--loom-lh-row);
-  color: var(--loom-label-2);
-  overflow-wrap: anywhere;
-}
-
-.hitl-body pre {
-  margin: 8px 0 0;
-  padding: 10px 12px;
-  border-radius: var(--loom-r-sm);
-  background: var(--loom-code-bg);
-  color: var(--loom-label-2);
-  overflow: auto;
-  max-height: 320px;
-}
-
-.hitl-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 0 14px 14px;
-}
-
-.hitl-choice {
-  display: grid;
-  gap: 6px;
-  padding: 0 14px 12px;
 }
 
 /* ----------------------------------------------------------- composer */
@@ -718,7 +475,7 @@ pre,
 .composer-hint {
   margin-left: auto;
   font-size: var(--loom-fs-micro);
-  color: var(--loom-label-caption);
+  color: var(--loom-label-2);
 }
 
 .segmented {
@@ -730,8 +487,8 @@ pre,
 }
 
 .segmented button {
-  height: 22px;
-  padding: 0 9px;
+  height: 26px;
+  padding: 0 10px;
   border: 0;
   border-radius: var(--loom-r-xs);
   background: transparent;
@@ -874,7 +631,7 @@ pre,
 }
 
 .chip[data-tone="run"] {
-  color: var(--loom-accent);
+  color: var(--loom-accent-text);
   background: var(--loom-accent-weak);
 }
 
@@ -1066,162 +823,12 @@ pre,
 
 /* ---------------------------------------------------------- responsive */
 
-.sidebar-toggle,
-.sidebar-close {
-  display: none;
-}
-
-@media (max-width: 1100px) {
-  .app {
-    grid-template-columns: var(--loom-rail-w) minmax(0, 1fr);
-  }
-
-  .sidebar {
-    position: fixed;
-    left: var(--loom-rail-w);
-    top: 0;
-    bottom: 0;
-    z-index: 20;
-    width: min(var(--loom-sidebar-w), 84vw);
-    transform: translateX(-102%);
-    transition: transform var(--loom-t-base) var(--loom-ease);
-    box-shadow: var(--loom-shadow-3);
-  }
-
-  .sidebar[data-open="true"] {
-    transform: none;
-  }
-
-  .sidebar-toggle,
-  .sidebar-close {
-    display: grid;
-  }
-
-  .composer-wrap,
-  .content {
-    width: min(100%, calc(100% - 40px));
-  }
-
-  .composer-wrap {
-    margin: 0 auto;
-  }
-}
-
-@media (max-width: 720px) {
-  .app {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .rail {
-    display: none;
-  }
-
-  .sidebar {
-    left: 0;
-    width: min(320px, 88vw);
-  }
-
-  .main-head {
-    padding: 0 12px;
-  }
-
-  .ev {
-    grid-template-columns: 18px minmax(0, 1fr);
-  }
-
-  .ev-time {
-    display: none;
-  }
-
-  .statusbar {
-    gap: 8px;
-    padding: 0 10px;
-  }
-
-  .statusbar .hide-sm {
-    display: none;
-  }
-}
+/* Drawer, mobile nav and header reflow live in shell.css (loaded after this
+   file) so the legacy grid rules cannot win by source order. */
 
 @media (prefers-reduced-motion: reduce) {
   * {
     animation-duration: 0.001ms !important;
     transition-duration: 0.001ms !important;
-  }
-}
-
-/* ------------------------------------------------------------- split view */
-
-.split {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
-  gap: 20px;
-  align-items: start;
-}
-
-.split > aside {
-  position: sticky;
-  top: 0;
-}
-
-@media (max-width: 1180px) {
-  .split {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .split > aside {
-    position: static;
-  }
-}
-
-/* ------------------------------------------------- live graph aside */
-
-.main-body.with-graph {
-  overflow: hidden;
-}
-
-.graph-split {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(280px, 26vw, 340px);
-  height: 100%;
-  min-height: 0;
-}
-
-.graph-split-main {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  padding-inline: 20px;
-  overflow: hidden;
-}
-
-.graph-split-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-}
-
-.graph-split-main > .composer-wrap {
-  flex: none;
-}
-
-.live-graph {
-  min-width: 0;
-  overflow-y: auto;
-  padding: 14px 12px 18px;
-  border-left: var(--loom-hairline) solid var(--loom-border-1);
-  background: var(--loom-bg-l1);
-}
-
-/* The aside needs room to stay readable; below this the Graph tab takes over.
-   The transcript column keeps its own scroll area so the composer stays pinned. */
-@media (max-width: 1099.98px) {
-  .graph-split {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .live-graph {
-    display: none;
   }
 }

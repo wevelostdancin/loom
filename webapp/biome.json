@@ -4,6 +4,7 @@
     "includes": [
       "src/**",
       "scripts/**",
+      "tests/**",
       "*.json",
       "*.ts",
       "*.html",

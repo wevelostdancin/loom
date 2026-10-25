@@ -52,7 +52,7 @@ nextflow:
   pipeline: nf-core/{nf}
   revision: "3.14.0"
 thresholds:
-  overlap_de_genes: 0.8
+{thresholds}
 expected_outputs:
   - name: out
     path: results/out.tsv
@@ -97,6 +97,12 @@ def make_registry(tmp_path) -> RegistryIndex:
                 analysis_type=analysis_type,
                 input_types=input_types,
                 nf=nf,
+                # Threshold keys must be metrics of this analysis_type (12).
+                thresholds=(
+                    "  overlap_taxa_genus: 0.8"
+                    if analysis_type == "metagenomics_16s"
+                    else "  overlap_de_genes: 0.8"
+                ),
             ),
             encoding="utf-8",
         )

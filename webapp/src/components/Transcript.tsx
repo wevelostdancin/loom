@@ -1,42 +1,79 @@
-import type { SessionEvent } from "../api/types";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+
 import type { FoldResult } from "../lib/events";
-import { formatClock } from "../lib/format";
+import { plural } from "../lib/format";
+import {
+  activeStage,
+  buildTranscript,
+  type StageGroupItem,
+  type TranscriptItem,
+  type VerdictItem,
+} from "../lib/transcript/group";
 import type { AppState } from "../store/appStore";
 import { HitlCard } from "./HitlCard";
-import { Icon, type IconName } from "./Icons";
+import { Icon } from "./Icons";
+import { CompletionCard, ProcessCard } from "./transcript/CompletionCard";
+import { NewEventsPill } from "./transcript/NewEventsPill";
+import { StepGroup } from "./transcript/StepGroup";
+import { Turn } from "./transcript/Turn";
+import { findScroller, useStickToBottom } from "./transcript/useStickToBottom";
 
-const KIND_ICON: Record<string, IconName> = {
-  stage: "cpu",
-  agent_step: "graph",
-  intervention: "alert",
-  hitl_pending: "clock",
-  verdict: "check",
-  error: "alert",
-  done: "check",
-};
+import "./transcript/transcript.css";
 
-const NOISY = new Set(["pipeline_progress"]);
+export interface TranscriptProps {
+  state: AppState;
+  fold: FoldResult;
+  busy: boolean;
+  onApprove: (choice?: string) => void;
+  onReject: (comment: string) => void;
+  /** Deep link from a tool row into the graph view. */
+  onOpenGraph?: (nodeId: string | null) => void;
+  onRetry?: () => void;
+  onOpenReport?: () => void;
+}
 
-function rowText(event: SessionEvent): string {
-  const payload = event.payload ?? {};
-  const node = typeof payload.node === "string" ? payload.node : null;
-  switch (event.kind) {
+/** Above this many blocks the list is virtualised; below it a plain map wins. */
+const VIRTUALIZE_ABOVE = 200;
+const STAGE_HEADER = 32;
+const STEP_ROW = 28;
+const ROW_GAP = 20;
+
+const VerdictRow = memo(function VerdictRow({ item }: { item: VerdictItem }) {
+  return (
+    <div className="tx-verdict-row">
+      <span className="tx-verdict-icon" aria-hidden="true">
+        <Icon name="check" size={14} />
+      </span>
+      <span className="tx-verdict-label">Вердикт</span>
+      <span className="tx-mono tx-verdict-value">{item.verdict}</span>
+      {item.interventions != null ? (
+        <span className="tx-verdict-meta">
+          {item.interventions}{" "}
+          {plural(item.interventions, "вмешательство", "вмешательства", "вмешательств")}
+        </span>
+      ) : null}
+      {item.clock ? <time className="tx-verdict-meta">{item.clock}</time> : null}
+    </div>
+  );
+});
+
+function estimateItem(item: TranscriptItem, expanded: ReadonlySet<string>): number {
+  switch (item.type) {
     case "stage":
-      return `Этап · ${node ?? "?"}`;
-    case "agent_step":
-      return `Шаг агента · ${node ?? "?"}${payload.mode ? ` (${String(payload.mode)})` : ""}`;
-    case "intervention":
-      return `Вмешательство self-healing · ${String(payload.strategy ?? "зарегистрировано")}`;
-    case "hitl_pending":
-      return `Ожидает утверждения · ${String(payload.type ?? "?")}`;
+      return STAGE_HEADER + (expanded.has(item.id) ? item.stepCount * STEP_ROW : 0) + ROW_GAP;
+    case "hitl":
+      return 360 + ROW_GAP;
+    case "processes":
+      return 48 + Math.min(item.processes.length, 24) * 22 + ROW_GAP;
+    case "completion":
+      return 140 + ROW_GAP;
     case "verdict":
-      return `Вердикт · ${String(payload.verdict ?? "?")}`;
-    case "error":
-      return `Ошибка · ${String(payload.error ?? payload.exit_code ?? "?")}`;
-    case "done":
-      return `Сессия завершена · ${String(payload.status ?? "done")}`;
+      return 32 + ROW_GAP;
+    case "user":
+      return 84 + ROW_GAP;
     default:
-      return event.kind;
+      return 72;
   }
 }
 
@@ -46,102 +83,257 @@ export function Transcript({
   busy,
   onApprove,
   onReject,
-}: {
-  state: AppState;
-  fold: FoldResult;
-  busy: boolean;
-  onApprove: (choice?: string) => void;
-  onReject: (comment: string) => void;
-}) {
-  const task = state.current?.session.task_text;
-  const rows = state.events.filter((event) => !NOISY.has(event.kind) && event.kind !== "done");
-  const processes = fold.processes;
-  const running = processes.filter((item) => ["running", "submitted"].includes(item.status)).length;
+  onOpenGraph,
+  onRetry,
+  onOpenReport,
+}: TranscriptProps) {
+  const session = state.current?.session ?? null;
+  const items = useMemo(
+    () => buildTranscript(state.events, fold, session),
+    [state.events, fold, session],
+  );
+
+  const [overrides, setOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map());
+  const toggle = useCallback((id: string) => {
+    setOverrides((previous) => {
+      const next = new Map(previous);
+      next.set(id, !next.get(id));
+      return next;
+    });
+  }, []);
+
+  const lastStageId = useMemo(() => {
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      const item = items[index];
+      if (item?.type === "stage") return item.id;
+    }
+    return null;
+  }, [items]);
+
+  const isExpanded = useCallback(
+    (item: StageGroupItem): boolean =>
+      overrides.get(item.id) ?? (item.active || item.status === "error" || item.id === lastStageId),
+    [lastStageId, overrides],
+  );
+
+  const expandedIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of items) if (item.type === "stage" && isExpanded(item)) set.add(item.id);
+    return set;
+  }, [items, isExpanded]);
+
+  const rootRef = useRef<HTMLDivElement>(null);
+  const { newCount, scrollTo, scrollToBottom } = useStickToBottom(rootRef, items.length);
+
+  // Session data can land after the first paint (and StrictMode remounts the
+  // scroller), which resets scrollTop to 0. While the reader is pinned, keep
+  // landing on the end until layout settles.
+  useEffect(() => {
+    if (items.length === 0 || newCount > 0) return;
+    const pin = () => {
+      const el = findScroller(rootRef.current);
+      if (el) el.scrollTop = el.scrollHeight;
+    };
+    const timers = [0, 120, 400].map((delay) => window.setTimeout(pin, delay));
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
+  }, [items.length, newCount]);
+  const activeGroup = useMemo(() => activeStage(items), [items]);
+
+  // Stage changes go through one throttled polite region: the log itself is
+  // aria-live="off" so a burst of SSE events cannot flood the screen reader.
+  const [announcement, setAnnouncement] = useState("");
+  const announcedRef = useRef({ text: "", at: 0 });
+  useEffect(() => {
+    if (!activeGroup) return;
+    const text = `Этап: ${activeGroup.label} · ${activeGroup.statusLabel}`;
+    if (text === announcedRef.current.text) return;
+    const wait = Math.max(0, 5000 - (Date.now() - announcedRef.current.at));
+    const timer = window.setTimeout(() => {
+      announcedRef.current = { text, at: Date.now() };
+      setAnnouncement(text);
+    }, wait);
+    return () => window.clearTimeout(timer);
+  }, [activeGroup]);
+
+  // Virtualisation needs the element that actually scrolls; resolving it after
+  // mount keeps the log portable between shells (own scroller or `.main-body`).
+  const listRef = useRef<HTMLDivElement>(null);
+  const [scroller, setScroller] = useState<HTMLElement | null>(null);
+  const [scrollMargin, setScrollMargin] = useState(0);
+  useEffect(() => {
+    setScroller(findScroller(rootRef.current));
+  }, []);
+  const virtualize = items.length > VIRTUALIZE_ABOVE && scroller !== null;
+
+  useEffect(() => {
+    if (!virtualize || !scroller || !listRef.current) return;
+    const offset =
+      listRef.current.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top +
+      scroller.scrollTop;
+    setScrollMargin(Math.max(0, offset));
+  }, [virtualize, scroller, items.length]);
+
+  const virtualizer = useVirtualizer({
+    count: virtualize ? items.length : 0,
+    getScrollElement: () => scroller,
+    estimateSize: (index) => {
+      const item = items[index];
+      return item ? estimateItem(item, expandedIds) : 72;
+    },
+    getItemKey: (index) => items[index]?.id ?? index,
+    overscan: 6,
+    scrollMargin,
+  });
+
+  const onChipClick = useCallback(() => {
+    if (!activeGroup) return;
+    const target = rootRef.current?.querySelector<HTMLElement>(`[data-tx-id="${activeGroup.id}"]`);
+    if (target) {
+      scrollTo(target);
+      return;
+    }
+    // Virtualisation can drop the row from the DOM; ask the virtualiser for
+    // its index instead of silently doing nothing.
+    const index = items.findIndex((item) => item.id === activeGroup.id);
+    if (index >= 0 && virtualize) virtualizer.scrollToIndex(index, { align: "start" });
+  }, [activeGroup, items, scrollTo, virtualize, virtualizer]);
+
+  const tokens = useMemo(
+    () =>
+      state.cost
+        ? state.cost.by_provider.reduce(
+            (sum, provider) => sum + provider.input_tokens + provider.output_tokens,
+            0,
+          )
+        : null,
+    [state.cost],
+  );
+  const computeSeconds = state.cost?.total_compute_seconds ?? null;
+
+  const renderItem = useCallback(
+    (item: TranscriptItem) => {
+      switch (item.type) {
+        case "user":
+          return <Turn item={item} />;
+        case "stage":
+          return (
+            <StepGroup
+              item={item}
+              expanded={isExpanded(item)}
+              onToggle={toggle}
+              onOpenGraph={onOpenGraph}
+            />
+          );
+        case "hitl":
+          return (
+            <HitlCard
+              pending={item.pending}
+              busy={busy}
+              onApprove={onApprove}
+              onReject={onReject}
+            />
+          );
+        case "verdict":
+          return <VerdictRow item={item} />;
+        case "processes":
+          return <ProcessCard item={item} />;
+        case "completion":
+          return (
+            <CompletionCard
+              item={item}
+              tokens={tokens}
+              computeSeconds={computeSeconds}
+              onOpenReport={onOpenReport}
+              onRetry={onRetry}
+            />
+          );
+        default:
+          return null;
+      }
+    },
+    [
+      busy,
+      computeSeconds,
+      isExpanded,
+      onApprove,
+      onOpenGraph,
+      onOpenReport,
+      onReject,
+      onRetry,
+      tokens,
+      toggle,
+    ],
+  );
+
+  const virtualItems = virtualize ? virtualizer.getVirtualItems() : [];
 
   return (
-    <div className="transcript">
-      {task ? (
-        <div className="user-row">
-          <div className="bubble">{task}</div>
-        </div>
-      ) : null}
-      {rows.map((event) => (
-        <div key={event.seq} className="ev" data-tone={toneOf(event)}>
-          <span className="ev-time">{formatClock(event.created_at ?? undefined)}</span>
-          <span className="ev-icon">
-            <Icon name={KIND_ICON[event.kind] ?? "terminal"} size={14} />
-          </span>
-          <span className="ev-body">{rowText(event)}</span>
-        </div>
-      ))}
-      {processes.length > 0 ? (
-        <div className="card">
-          <div className="card-head">
-            <Icon name="terminal" size={14} />
-            <span className="mono">nextflow</span>
-            <span>
-              {processes.length} процессов{running > 0 ? ` · ${running} в работе` : ""}
+    <div className="tx" ref={rootRef} role="log" aria-label="Ход анализа" aria-live="off">
+      {activeGroup ? (
+        <div className="tx-now-wrap">
+          <button type="button" className="tx-now" onClick={onChipClick}>
+            <span className="tx-now-dot" aria-hidden="true" />
+            <span className="tx-now-text">
+              Сейчас: {activeGroup.label} · {activeGroup.statusLabel}
             </span>
-          </div>
-          <div className="card-body">
-            <div className="proc-list">
-              {processes.slice(-24).map((process) => (
-                <div key={process.process} className="proc-row">
-                  <Icon
-                    name={process.status === "failed" ? "alert" : "check"}
-                    size={12}
-                    className="proc-status"
-                  />
-                  <span className="proc-name">{process.process}</span>
-                  <span className="proc-status" data-state={process.status}>
-                    {process.status}
-                    {process.tag ? ` · ${process.tag}` : ""}
-                  </span>
-                  <span className="proc-status">
-                    {process.cpu ? `${process.cpu.toFixed(0)}%` : ""}
-                  </span>
+          </button>
+        </div>
+      ) : null}
+
+      {items.length === 0 ? (
+        <div className="tx-empty" aria-busy={state.loadingSession}>
+          {state.loadingSession ? "Загружаем журнал…" : "Пока нет событий — анализ ещё не начался."}
+        </div>
+      ) : null}
+
+      {virtualize ? (
+        <div ref={listRef} className="tx-list tx-list-virtual">
+          <div
+            className="tx-virtual"
+            style={{ height: Math.max(0, virtualizer.getTotalSize() - scrollMargin) }}
+          >
+            {virtualItems.map((row) => {
+              const item = items[row.index];
+              if (!item) return null;
+              return (
+                <div
+                  key={row.key}
+                  data-index={row.index}
+                  data-tx-id={item.id}
+                  ref={virtualizer.measureElement}
+                  className="tx-row"
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    transform: `translateY(${row.start - scrollMargin}px)`,
+                  }}
+                >
+                  {renderItem(item)}
                 </div>
-              ))}
+              );
+            })}
+          </div>
+        </div>
+      ) : (
+        <div ref={listRef} className="tx-list">
+          {items.map((item) => (
+            <div key={item.id} data-tx-id={item.id} className="tx-row">
+              {renderItem(item)}
             </div>
-          </div>
+          ))}
         </div>
-      ) : null}
-      {fold.error ? (
-        <div className="panel" style={{ marginTop: 12 }}>
-          <div className="panel-body" style={{ color: "var(--loom-error)" }}>
-            <strong>Ошибка выполнения:</strong> {fold.error}
-          </div>
-        </div>
-      ) : null}
-      {fold.pending ? (
-        <HitlCard pending={fold.pending} busy={busy} onApprove={onApprove} onReject={onReject} />
-      ) : null}
-      {!fold.pending &&
-      state.current &&
-      ["done", "failed", "cancelled"].includes(state.current.session.status) ? (
-        <div
-          className="ev"
-          data-tone={state.current.session.status === "failed" ? "error" : "success"}
-          style={{ marginTop: 10 }}
-        >
-          <span className="ev-time" />
-          <span className="ev-icon">
-            <Icon name="check" size={14} />
-          </span>
-          <span className="ev-body">
-            {state.current.session.status === "done"
-              ? "Анализ завершён — откройте вкладку «Отчёт»."
-              : `Сессия завершена со статусом «${state.current.session.status}».`}
-          </span>
-        </div>
-      ) : null}
+      )}
+
+      <div className="tx-pill-wrap">
+        <NewEventsPill count={newCount} onClick={scrollToBottom} />
+      </div>
+
+      <span className="tx-sr-only" role="status" aria-live="polite">
+        {announcement}
+      </span>
     </div>
   );
-}
-
-function toneOf(event: SessionEvent): string {
-  if (event.kind === "error") return "error";
-  if (event.kind === "intervention") return "warn";
-  if (event.kind === "verdict") return "success";
-  return "neutral";
 }

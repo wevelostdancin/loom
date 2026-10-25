@@ -78,18 +78,11 @@ def create_batch(
 
     """
     batch_id = uuid.uuid4().hex
-    session_ids: list[str] = []
-    for analysis_yaml in analysis_yamls:
-        session_id = uuid.uuid4().hex
-        store.create_session(
-            session_id,
-            source="batch",
-            analysis_yaml=analysis_yaml,
-            batch_id=batch_id,
-        )
-        store.enqueue(session_id, priority=priority)
-        session_ids.append(session_id)
-    return Batch(batch_id=batch_id, session_ids=session_ids)
+    entries = [(uuid.uuid4().hex, analysis_yaml) for analysis_yaml in analysis_yamls]
+    # One transaction: a mid-batch failure must not leave sessions queued under
+    # a batch id the client never received.
+    store.create_batch_sessions(entries, batch_id=batch_id, priority=priority)
+    return Batch(batch_id=batch_id, session_ids=[session_id for session_id, _ in entries])
 
 
 def batch_summary(store: SessionStore, batch_id: str) -> dict | None:

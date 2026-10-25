@@ -126,6 +126,14 @@ def _server_params(server_name: str, server_cfg: Mapping[str, Any]) -> StdioServ
     return StdioServerParameters(command=cmd, args=args, env=env or None)
 
 
+#: A hung MCP server (accepted stdin, never answers) must not wedge the
+#: caller: every request and the sync bridge are bounded by this default.
+_DEFAULT_CALL_TIMEOUT_SECONDS = 60.0
+
+#: Tool results longer than this are truncated before entering an LLM prompt.
+_MAX_RESULT_CHARS = 200_000
+
+
 def _extract_tool_result(result: CallToolResult) -> Any:
     """Extract a python value from an MCP ``CallToolResult``."""
     if result.is_error:
@@ -136,7 +144,10 @@ def _extract_tool_result(result: CallToolResult) -> Any:
         return structured
     parts = [getattr(item, "text", "") for item in result.content]
     parts = [p for p in parts if p]
-    return "\n".join(parts) if parts else None
+    joined = "\n".join(parts) if parts else None
+    if joined is not None and len(joined) > _MAX_RESULT_CHARS:
+        return joined[:_MAX_RESULT_CHARS] + "\n[result truncated]"
+    return joined
 
 
 #: Upper bound on waiting for transport threads (anyio reader threads, MCP
@@ -171,7 +182,9 @@ def _join_transport_threads(threads_before: set[threading.Thread]) -> None:
         thread.join(remaining)
 
 
-def _run_async_in_thread(coro: Coroutine[Any, Any, Any]) -> Any:
+def _run_async_in_thread(
+    coro: Coroutine[Any, Any, Any], timeout_s: float = _DEFAULT_CALL_TIMEOUT_SECONDS
+) -> Any:
     """Run ``coro`` to completion in a fresh thread with its own event loop.
 
     ``asyncio.run`` inside a live event loop requires ``nest_asyncio``, which
@@ -205,9 +218,12 @@ def _run_async_in_thread(coro: Coroutine[Any, Any, Any]) -> Any:
             outcome["error"] = e
         _join_transport_threads(threads_before)
 
-    thread = threading.Thread(target=_runner, name="loom-mcp-async-run")
+    # Daemon: a wedged server leaves the worker behind without blocking exit.
+    thread = threading.Thread(target=_runner, name="loom-mcp-async-run", daemon=True)
     thread.start()
-    thread.join()
+    thread.join(timeout_s)
+    if thread.is_alive():
+        raise TimeoutError(f"MCP call did not finish within {timeout_s}s")
     if "error" in outcome:
         raise outcome["error"]
     return outcome.get("result")
@@ -232,7 +248,12 @@ class McpClient:
 
     """
 
-    def __init__(self, config: str | Path | Mapping[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        config: str | Path | Mapping[str, Any] | None = None,
+        timeout_s: float = _DEFAULT_CALL_TIMEOUT_SECONDS,
+    ) -> None:
+        self.timeout_s = timeout_s
         normalized = load_mcp_config(config or {})
         self._servers: dict[str, StdioServerParameters] = {}
         self._manual_tools: dict[str, list[dict[str, Any]]] = {}
@@ -263,8 +284,8 @@ class McpClient:
             stdio_client(params) as (reader, writer),
             ClientSession(reader, writer) as session,
         ):
-            await session.initialize()
-            tools_result = await session.list_tools()
+            await asyncio.wait_for(session.initialize(), self.timeout_s)
+            tools_result = await asyncio.wait_for(session.list_tools(), self.timeout_s)
             tools = tools_result.tools
             return [
                 ToolInfo(
@@ -337,8 +358,10 @@ class McpClient:
             stdio_client(params) as (reader, writer),
             ClientSession(reader, writer) as session,
         ):
-            await session.initialize()
-            result = await session.call_tool(tool_name, arguments or {})
+            await asyncio.wait_for(session.initialize(), self.timeout_s)
+            result = await asyncio.wait_for(
+                session.call_tool(tool_name, arguments or {}), self.timeout_s
+            )
             return _extract_tool_result(result)
 
     async def register_tools(
@@ -403,7 +426,7 @@ class McpClient:
 
     def discover_tools_sync(self, server_name: str | None = None) -> dict[str, list[ToolInfo]]:
         """Sync counterpart of :meth:`discover_tools`."""
-        return _run_async_in_thread(self.discover_tools(server_name))
+        return _run_async_in_thread(self.discover_tools(server_name), self.timeout_s)
 
     def call_tool_sync(
         self,
@@ -416,7 +439,9 @@ class McpClient:
         Safe to call from a sync context even inside a live event loop
         (the loop runs in a separate thread).
         """
-        return _run_async_in_thread(self.call_tool(server_name, tool_name, arguments))
+        return _run_async_in_thread(
+            self.call_tool(server_name, tool_name, arguments), self.timeout_s
+        )
 
     def register_tools_sync(
         self,
@@ -424,7 +449,7 @@ class McpClient:
         server_name: str | None = None,
     ) -> list[str]:
         """Sync counterpart of :meth:`register_tools`."""
-        return _run_async_in_thread(self.register_tools(registry, server_name))
+        return _run_async_in_thread(self.register_tools(registry, server_name), self.timeout_s)
 
 
 def create_mcp_server(tools: Mapping[str, Callable[..., Any]], name: str = "loom-tools") -> Any:

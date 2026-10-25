@@ -1,0 +1,255 @@
+import { describe, expect, it } from "vitest";
+
+import type { Pending, SessionEvent } from "../../api/types";
+import { foldEvents } from "../events";
+import {
+  activeStage,
+  buildTranscript,
+  formatSeconds,
+  stepsLabel,
+  type StageGroupItem,
+  type TranscriptItem,
+} from "./group";
+
+const T0 = "2026-01-01T10:00:00.000Z";
+const T1 = "2026-01-01T10:00:00.400Z";
+const T2 = "2026-01-01T10:00:01.500Z";
+
+function ev(
+  seq: number,
+  kind: string,
+  payload: Record<string, unknown> = {},
+  at: string | null = T0,
+): SessionEvent {
+  return { seq, kind, payload, created_at: at };
+}
+
+function types(items: TranscriptItem[]): string[] {
+  return items.map((item) => item.type);
+}
+
+function group(items: TranscriptItem[], index = 0): StageGroupItem {
+  const item = items[index];
+  if (item?.type !== "stage") throw new Error(`item ${index} is ${item?.type ?? "missing"}`);
+  return item;
+}
+
+describe("buildTranscript — shapes", () => {
+  it("returns nothing for an empty journal", () => {
+    expect(buildTranscript([], foldEvents([]), null)).toEqual([]);
+    expect(buildTranscript([], foldEvents([]), { status: "pending" })).toEqual([]);
+  });
+
+  it("keeps the task as a user turn", () => {
+    const items = buildTranscript([], foldEvents([]), {
+      status: "running",
+      task_text: "Найди дифференциально экспрессированные гены",
+      created_at: T0,
+    });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      type: "user",
+      text: "Найди дифференциально экспрессированные гены",
+    });
+    expect(items[0]?.type === "user" && items[0].clock).toBeTruthy();
+  });
+
+  it("turns one event into one single-step group without a duration", () => {
+    const events = [ev(1, "stage", { node: "plan" }, T0)];
+    const items = buildTranscript(events, foldEvents(events), null);
+    expect(types(items)).toEqual(["stage"]);
+    const plan = group(items);
+    expect(plan.id).toBe("stage-1");
+    expect(plan.label).toBe("План");
+    expect(plan.stepCount).toBe(1);
+    expect(plan.stepsLabel).toBe("1 шаг");
+    expect(plan.durationLabel).toBeNull();
+    expect(plan.steps[0]?.durationLabel).toBeNull();
+    expect(plan.steps[0]?.clock).toBeTruthy();
+  });
+
+  it("merges consecutive events of the same node into one group", () => {
+    const events = [
+      ev(1, "stage", { node: "plan" }, T0),
+      ev(2, "agent_step", { node: "plan", mode: "react" }, T1),
+      ev(3, "stage", { node: "prepare_params" }, T2),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    expect(types(items)).toEqual(["stage", "stage"]);
+    expect(group(items, 0).steps).toHaveLength(2);
+    expect(group(items, 1).label).toBe("Параметры");
+  });
+});
+
+describe("buildTranscript — durations", () => {
+  it("derives row and group durations from consecutive timestamps", () => {
+    const events = [
+      ev(1, "stage", { node: "plan" }, T0),
+      ev(2, "stage", { node: "prepare_params" }, T1),
+      ev(3, "verdict", { verdict: "supported" }, T2),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "done" });
+    const plan = group(items);
+    expect(plan.steps[0]?.durationLabel).toBe("0.4 s");
+    expect(plan.durationLabel).toBe("0.4 s");
+    expect(group(items, 1).steps[0]?.durationLabel).toBe("1.1 s");
+    expect(items[items.length - 1]).toMatchObject({ type: "completion" });
+  });
+
+  it("omits durations when timestamps are missing", () => {
+    const events = [
+      ev(1, "stage", { node: "plan" }, null),
+      ev(2, "stage", { node: "prepare_params" }, null),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    expect(group(items, 0).steps[0]?.durationLabel).toBeNull();
+    expect(group(items, 0).durationLabel).toBeNull();
+    expect(group(items, 1).steps[0]?.durationLabel).toBeNull();
+  });
+
+  it("uses the final event's trailing gap for the last row when a timestamp is known", () => {
+    const events = [ev(1, "stage", { node: "plan" }, T0), ev(2, "done", {}, T1)];
+    const items = buildTranscript(events, foldEvents(events), {
+      status: "done",
+      created_at: T0,
+      updated_at: T1,
+    });
+    expect(group(items).steps[0]?.durationLabel).toBe("0.4 s");
+    const completion = items[items.length - 1];
+    expect(completion).toMatchObject({ type: "completion", durationLabel: "0.4 s" });
+  });
+});
+
+describe("buildTranscript — journal edge cases", () => {
+  it("ignores a duplicate seq", () => {
+    const events = [
+      ev(1, "stage", { node: "plan" }, T0),
+      ev(1, "stage", { node: "plan" }, T0),
+      ev(2, "verdict", { verdict: "supported" }, T1),
+    ];
+    const items = buildTranscript(events, foldEvents(events), null);
+    expect(types(items)).toEqual(["stage", "verdict"]);
+    expect(group(items).steps).toHaveLength(1);
+  });
+
+  it("ignores unknown kinds and keeps pipeline ticks out of the log", () => {
+    const events = [
+      ev(1, "stage", { node: "run_pipeline" }, T0),
+      ev(2, "telemetry", { whatever: true }, T0),
+      ev(3, "pipeline_progress", { process: "FASTQC", status: "running" }, T1),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    expect(types(items)).toEqual(["stage", "processes"]);
+    expect(group(items).steps).toHaveLength(1);
+    expect(items[1]).toMatchObject({ type: "processes", running: 1 });
+  });
+
+  it("orders errors inside the group and keeps the verdict after them", () => {
+    const events = [
+      ev(1, "stage", { node: "run_pipeline" }, T0),
+      ev(2, "error", { error: "STAR failed" }, T1),
+      ev(3, "stage", { node: "interpret" }, T2),
+      ev(4, "verdict", { verdict: "inconclusive" }, T2),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "failed" });
+    expect(types(items)).toEqual(["stage", "stage", "verdict", "completion"]);
+    const failed = group(items, 0);
+    expect(failed.status).toBe("error");
+    expect(failed.statusLabel).toBe("ошибка");
+    expect(failed.steps.map((step) => step.status)).toEqual(["done", "error"]);
+    expect(failed.steps[1]?.label).toContain("STAR failed");
+    expect(items[2]).toMatchObject({ type: "verdict", verdict: "inconclusive" });
+    expect(items[3]).toMatchObject({ type: "completion", status: "failed" });
+  });
+
+  it("marks the last stage of an unfinished session as active", () => {
+    const events = [ev(1, "stage", { node: "plan" }, T0)];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    expect(group(items).active).toBe(true);
+    expect(group(items).status).toBe("running");
+    expect(activeStage(items)?.id).toBe("stage-1");
+    expect(activeStage(buildTranscript(events, foldEvents(events), { status: "done" }))).toBeNull();
+    const paused = buildTranscript(events, foldEvents(events), { status: "waiting_hitl" });
+    expect(group(paused).statusLabel).toBe("ожидает решения");
+    expect(group(paused).active).toBe(true);
+  });
+});
+
+describe("buildTranscript — gates", () => {
+  const pending: Pending = {
+    type: "params",
+    content: { threads: 8, memory: "32GB" },
+    created_at: T1,
+  };
+
+  it("renders the current gate as a hitl card at its event position", () => {
+    const events = [
+      ev(1, "stage", { node: "prepare_params" }, T0),
+      ev(2, "hitl_pending", { type: "params", content: pending.content }, T1),
+    ];
+    const items = buildTranscript(events, foldEvents(events, pending), { status: "waiting_hitl" });
+    expect(types(items)).toEqual(["stage", "hitl"]);
+    expect(items[1]).toMatchObject({ type: "hitl", id: "hitl-2", gateType: "params" });
+  });
+
+  it("keeps a resolved gate as a chronological row instead of a dead card", () => {
+    const events = [ev(1, "hitl_pending", { type: "params", content: {} }, T0)];
+    const items = buildTranscript(events, foldEvents(events, null), { status: "running" });
+    expect(types(items)).toEqual(["stage"]);
+    expect(group(items).statusLabel).toBe("ожидает решения");
+    expect(group(items).steps[0]?.kind).toBe("hitl_pending");
+  });
+
+  it("appends a gate that only exists in the server snapshot", () => {
+    const items = buildTranscript([], foldEvents([], pending), { status: "waiting_hitl" });
+    expect(types(items)).toEqual(["hitl"]);
+  });
+});
+
+describe("buildTranscript — completion", () => {
+  it("adds a completion card for terminal sessions with process count", () => {
+    const events = [
+      ev(1, "stage", { node: "run_pipeline" }, T0),
+      ev(2, "pipeline_progress", { process: "FASTQC", status: "completed" }, T1),
+      ev(3, "verdict", { verdict: "supported" }, T1),
+      ev(4, "done", { status: "done" }, T2),
+    ];
+    const items = buildTranscript(events, foldEvents(events), {
+      status: "done",
+      created_at: T0,
+      updated_at: T2,
+    });
+    expect(items[items.length - 1]).toMatchObject({
+      type: "completion",
+      status: "done",
+      verdict: "supported",
+      processCount: 1,
+      durationLabel: "1.5 s",
+    });
+  });
+
+  it("maps a cancelled done event to a cancelled completion", () => {
+    const events = [ev(1, "done", { status: "cancelled" }, T1)];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    expect(items[0]).toMatchObject({ type: "completion", status: "cancelled" });
+  });
+});
+
+describe("formatting helpers", () => {
+  it("formats durations in seconds and minutes", () => {
+    expect(formatSeconds(null)).toBeNull();
+    expect(formatSeconds(0)).toBeNull();
+    expect(formatSeconds(0.04)).toBe("0 s");
+    expect(formatSeconds(0.42)).toBe("0.4 s");
+    expect(formatSeconds(3.24)).toBe("3.2 s");
+    expect(formatSeconds(42.4)).toBe("42 s");
+    expect(formatSeconds(125)).toBe("2:05");
+    expect(formatSeconds(Number.NaN)).toBeNull();
+  });
+
+  it("pluralises the step count", () => {
+    expect(stepsLabel(1)).toBe("1 шаг");
+    expect(stepsLabel(3)).toBe("3 шага");
+    expect(stepsLabel(5)).toBe("5 шагов");
+  });
+});

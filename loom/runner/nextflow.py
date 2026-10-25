@@ -16,6 +16,7 @@ a ``list[str]`` passed to :class:`subprocess.Popen` without a shell):
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -23,6 +24,7 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -406,29 +408,61 @@ def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
         process.kill()
 
 
+def _signal_group(process: subprocess.Popen[bytes], sig: int) -> None:
+    """Send ``sig`` to the launcher's process group (fallback: the process)."""
+    try:
+        os.killpg(os.getpgid(process.pid), sig)
+    except (OSError, ProcessLookupError):  # ProcessLookupError ⊂ OSError
+        process.send_signal(sig)  # signal to the launcher only
+
+
+def _escalate_kill(run_handle: RunHandle) -> None:
+    """Wait out the SIGTERM grace period, then SIGKILL the process group."""
+    process = run_handle.process
+    if process is None:
+        return
+    try:
+        process.wait(timeout=CANCEL_GRACE_S)
+    except subprocess.TimeoutExpired:
+        logger.warning(
+            "cancel: run_id=%s ignored SIGTERM for %.0fs — sending SIGKILL",
+            run_handle.run_id,
+            CANCEL_GRACE_S,
+        )
+        _kill_process_group(process)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=10)
+    finally:
+        _ACTIVE_RUNS.pop(run_handle.run_id, None)
+
+
 def cancel(run_handle: RunHandle) -> None:
-    """Cancel a running pipeline: SIGTERM to the nextflow process group.
+    """Cancel a running pipeline: SIGTERM now, SIGKILL after the grace period.
 
     The process is started with ``start_new_session=True`` (see
     :func:`run_pipeline`), so the launcher is its own process-group leader —
     signalling the group reaches the launcher *and* its children (e.g. the
-    JVM). Falls back to ``process.terminate()`` (launcher only) if the group
-    signal fails. No-op if the process already exited. The handle is removed
-    from the active-runs registry either way.
+    JVM). Escalation runs on a daemon thread so the API call stays
+    non-blocking, and the handle stays registered until the process is gone
+    so a second ``cancel`` can escalate again. No-op if it already exited.
 
     """
     process = run_handle.process
-    if process is not None and process.poll() is None:
-        try:
-            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-        except (OSError, ProcessLookupError):  # ProcessLookupError ⊂ OSError
-            process.terminate()  # SIGTERM to the launcher only
-        logger.info(
-            "cancel requested: run_id=%s (SIGTERM sent, pid=%s)",
-            run_handle.run_id,
-            process.pid,
-        )
-    _ACTIVE_RUNS.pop(run_handle.run_id, None)
+    if process is None or process.poll() is not None:
+        _ACTIVE_RUNS.pop(run_handle.run_id, None)
+        return
+    _signal_group(process, signal.SIGTERM)
+    logger.info(
+        "cancel requested: run_id=%s (SIGTERM sent, pid=%s)",
+        run_handle.run_id,
+        process.pid,
+    )
+    threading.Thread(
+        target=_escalate_kill,
+        args=(run_handle,),
+        daemon=True,
+        name=f"loom-cancel-{run_handle.run_id}",
+    ).start()
 
 
 def get_active_run(run_id: str) -> RunHandle | None:
@@ -486,7 +520,12 @@ def wait(run_handle: RunHandle, timeout_s: float | None = None) -> int:
             run_handle.process.wait(timeout=CANCEL_GRACE_S)
         except subprocess.TimeoutExpired:
             _kill_process_group(run_handle.process)
-            run_handle.process.wait(timeout=10)
+            try:
+                run_handle.process.wait(timeout=10)
+            except subprocess.TimeoutExpired as still:
+                raise TimeoutError(
+                    f"run {run_handle.run_id} could not be killed after cancellation"
+                ) from still
         _ACTIVE_RUNS.pop(run_handle.run_id, None)
         raise TimeoutError(
             f"run {run_handle.run_id} did not finish within {timeout_s}s — cancelled"

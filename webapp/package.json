@@ -9,11 +9,14 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:visual": "playwright test",
+    "test:visual:update": "playwright test --update-snapshots",
     "preview": "vite preview",
     "sync-tokens": "node scripts/sync-tokens.mjs",
     "sync-tokens:check": "node scripts/sync-tokens.mjs --check",
     "format": "biome format --write .",
-    "format:check": "biome format ."
+    "format:check": "biome format .",
+    "check:contrast": "node scripts/check-contrast.mjs"
   },
   "dependencies": {
     "@tanstack/react-virtual": "3.13.12",
@@ -23,7 +26,9 @@
     "remark-gfm": "4.0.1"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.0",
     "@biomejs/biome": "2.3.10",
+    "@playwright/test": "1.64.1",
     "@types/node": "22.19.1",
     "@types/react": "18.3.27",
     "@types/react-dom": "18.3.7",

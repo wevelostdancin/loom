@@ -32,9 +32,17 @@ services:
     env_file: .env
     environment:
       - LOOM_ARTIFACT_ROOT=/data/runs
+      # Nextflow intermediates on the shared volume: a container restart must
+      # find the run markers and attach via -resume instead of starting over.
+      - LOOM_NEXTFLOW_WORK_DIR=/data/loom_work
       # Shared sqlite queue DB on the loom-data volume so the API and the
       # worker operate on the SAME file (overrides any .env value).
       - LOOM_DB_PATH=/data/loom.db
+      # Recovery belongs to the worker process: without this flag the API's
+      # startup hook would re-drive the worker's running sessions too and
+      # launch a second Nextflow on the same work dir. Enable it only for a
+      # single-process deployment (no separate worker).
+      - LOOM_RESUME_ON_START=0
       # P0-1: a non-loopback bind requires a bearer token (fail-closed). The
       # `:?` form makes compose itself refuse to start with a clear message.
       - LOOM_API_TOKEN=${LOOM_API_TOKEN:?set LOOM_API_TOKEN in .env — the API binds 0.0.0.0 and the agent executes generated code}
@@ -58,6 +66,7 @@ services:
     env_file: .env
     environment:
       - LOOM_ARTIFACT_ROOT=/data/runs
+      - LOOM_NEXTFLOW_WORK_DIR=/data/loom_work
       # Same shared sqlite queue DB as the api service (see above).
       - LOOM_DB_PATH=/data/loom.db
     volumes:

@@ -21,11 +21,7 @@ export function StatusBar({
   return (
     <footer className="statusbar" aria-label="Статус">
       <span className="conn">
-        <span
-          className="status-dot"
-          data-tone={connected ? "run" : "idle"}
-          style={{ marginTop: 0 }}
-        />
+        <span className="status-dot" data-tone={connected ? "run" : "idle"} />
         <span>{connected ? "поток подключён" : "поток отключён"}</span>
       </span>
       {status ? (

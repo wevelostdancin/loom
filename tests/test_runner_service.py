@@ -9,7 +9,8 @@ Nextflow process; session status transitions in every branch.
 from __future__ import annotations
 
 import json
-import os
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -70,8 +71,14 @@ class FakeRunner:
         work_dir = Path(work_dir)
         if not resume:
             work_dir.mkdir(parents=True, exist_ok=True)
-            # Live-run markers, as written by the real run_pipeline (WP2).
-            (work_dir / "nextflow.pid").write_text(str(os.getpid()), encoding="utf-8")
+            # Run markers, as written by the real run_pipeline (WP2). The pid
+            # must belong to a process that is GONE: a real restart finds the
+            # markers of a dead process, and a live pid correctly makes the
+            # run node refuse a duplicate launch (detect_run_state == "live").
+            probe = subprocess.Popen([sys.executable, "-c", ""])
+            probe.wait()
+            dead_pid = probe.pid
+            (work_dir / "nextflow.pid").write_text(str(dead_pid), encoding="utf-8")
             (work_dir / ".nextflow.log").write_text("nextflow log", encoding="utf-8")
             if self.block:
                 self.release.wait(timeout=30)  # blocks the "old server" mid-run
@@ -177,6 +184,61 @@ class TestEndToEnd:
         service.start_session(session_id, analysis)
         assert wait_for_status(store, session_id, {"failed"}) == "failed"
         assert runner.calls[0]["resume"] is False
+
+    def test_failed_run_still_finalizes_provenance(self, tmp_path, monkeypatch) -> None:
+        """A failed pipeline must leave its report/crate, not only a status."""
+        _config, store, service, _runner, _llm, analysis = make_service(tmp_path, exit_code=1)
+        session_id = "sess-failed-provenance"
+        calls: list[dict] = []
+        original = service._finalize_provenance
+
+        def spy(*args, **kwargs):
+            calls.append(kwargs)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(service, "_finalize_provenance", spy)
+        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        service.start_session(session_id, analysis)
+
+        assert wait_for_status(store, session_id, {"failed"}) == "failed"
+        assert len(calls) == 1
+        assert any(row["kind"] == "ro_crate" for row in store.get_artifacts(session_id))
+
+    def test_provenance_failure_marks_session_failed(self, tmp_path, monkeypatch) -> None:
+        """A done run without a report would falsely look auditable."""
+        _config, store, service, _runner, _llm, analysis = make_service(tmp_path)
+        session_id = "sess-provenance-failure"
+        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("audit: provenance write failed")
+
+        monkeypatch.setattr(service, "_finalize_provenance_inner", boom)
+        service.start_session(session_id, analysis)
+
+        assert wait_for_status(store, session_id, {"done", "failed"}) == "failed"
+
+    def test_manifest_dir_reaches_provenance_finalizer(self, tmp_path, monkeypatch) -> None:
+        """File-backed expected results must resolve against their manifest."""
+        _config, store, service, _runner, _llm, analysis = make_service(tmp_path)
+        session_id = "sess-manifest-dir"
+        captured: dict = {}
+
+        def fake_finalize(*_args, **kwargs):
+            captured.update(kwargs)
+            return True
+
+        monkeypatch.setattr("loom.server.runner_service.finalize_provenance", fake_finalize)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            manifest_dir=str(tmp_path),
+        )
+        service.start_session(session_id, analysis)
+
+        assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
+        assert captured["manifest_dir"] == str(tmp_path)
 
     def test_task_text_only_accepted_selector_path(self, tmp_path) -> None:
         """T11.6: text-only submission is accepted and runs the selector (WP1).
@@ -760,6 +822,25 @@ class TestResourceCleanup:
         # T5.8: a paused session never drains through _finish, so it must not
         # be recorded in _cancelled.
         assert session_id not in service._cancelled
+
+    def test_graph_build_failure_ends_the_session(self, tmp_path, monkeypatch) -> None:
+        """A failure before streaming starts must not leave the session running.
+
+        Graph construction happens on the worker thread (provider package
+        missing, unreadable DB): without handling it the session would stay
+        in `running` forever and burn a concurrency slot.
+        """
+        _config, store, service, _runner, _llm, analysis = make_service(tmp_path)
+        session_id = "sess-build-failure"
+        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("provider package is not installed")
+
+        monkeypatch.setattr(service, "_build_graph", boom)
+        service.start_session(session_id, analysis)
+        assert wait_for_status(store, session_id, {"failed"}) == "failed"
+        assert session_id not in service._futures
 
     def test_cancelled_running_session_entry_discarded_after_drain(self, tmp_path) -> None:
         _config, store, service, runner, _llm, analysis = make_service(tmp_path, block=True)
