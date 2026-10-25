@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 
 import pytest
 import yaml
@@ -25,6 +26,7 @@ from loom.selector import (
     Selection,
     build_candidates,
     build_fallback,
+    candidate_details,
     select_pipeline,
 )
 from loom.server.runner_service import SessionRunnerService
@@ -433,9 +435,20 @@ class TestFallback:
         pending = build_fallback(task, index)
 
         assert pending["type"] == "pipeline_choice"
-        assert set(pending["content"]) == {"candidates", "task"}
+        assert set(pending["content"]) == {"candidates", "candidate_details", "task"}
         assert pending["content"]["task"] == task
         assert pending["content"]["candidates"] == build_candidates(task, index)
+        assert [detail["name"] for detail in pending["content"]["candidate_details"]] == (
+            pending["content"]["candidates"]
+        )
+
+    def test_candidate_details_surface_sarek_blockers(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        details = candidate_details(RegistryIndex(repo_root / "pipelines"), ["sarek"])
+
+        assert details[0]["reference_required"] is True
+        assert details[0]["verdict_capable"] is False
+        assert any("референс" in warning for warning in details[0]["warnings"])
 
     def test_all_null_vote_marks_no_pipeline(self, tmp_path) -> None:
         """Every sample explicitly says ``null`` → reason ``no_pipeline``."""

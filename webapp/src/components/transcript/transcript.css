@@ -741,8 +741,9 @@
 
 .tx-hitl-cand {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 6px 10px;
   min-height: 36px;
   padding: 6px 10px;
   border-radius: var(--loom-r-sm);
@@ -787,6 +788,19 @@
   font-size: var(--loom-fs-micro);
   line-height: 16px;
   font-variant-numeric: tabular-nums;
+}
+
+.tx-hitl-cand-warnings {
+  display: grid;
+  flex-basis: 100%;
+  gap: 2px;
+  padding-left: 26px;
+}
+
+.tx-hitl-cand-warning {
+  color: var(--loom-warn-text);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
 }
 
 .tx-hitl-kv {

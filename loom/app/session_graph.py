@@ -35,7 +35,7 @@ from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec, PipelineSpec
 from loom.registry.references import ReferenceEntry
 from loom.runner.nextflow import PipelineRunRequest, detect_run_state
-from loom.selector import build_fallback
+from loom.selector import build_fallback, candidate_details
 from loom.selector import select_pipeline as classify_pipeline
 from loom.selector.classifier import REASON_REGISTRY_EMPTY, _content_text
 
@@ -326,6 +326,7 @@ def make_stage_nodes(
                     "content": {
                         "pipeline": selection.pipeline,
                         "candidates": [selection.pipeline],
+                        "candidate_details": candidate_details(registry, [selection.pipeline]),
                         "confidence": selection.confidence,
                         "reason": "explore mode requires pipeline confirmation",
                     },

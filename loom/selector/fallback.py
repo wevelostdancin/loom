@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 
+from loom.registry.enums import AnalysisType
 from loom.registry.index import PipelineSummary, RegistryIndex
 
 #: Number of candidates offered to the human on fallback (§7).
@@ -59,16 +60,54 @@ def build_candidates(task: str, index: RegistryIndex, limit: int = FALLBACK_LIMI
     return [name for _neg_score, _position, name in scored[:limit]]
 
 
+def candidate_details(index: RegistryIndex, names: list[str]) -> list[dict]:
+    """Per-candidate readiness warnings for the HITL pipeline choice (§4, §7).
+
+    The card cannot fetch the registry, and a bare name hides the blockers the
+    operator is about to approve. Keep the original name list intact for
+    existing clients and attach details under a separate key.
+    """
+    details: list[dict] = []
+    for name in names:
+        try:
+            spec = index.get(name)
+        except KeyError:
+            continue
+        warnings: list[str] = []
+        if spec.status == "draft":
+            warnings.append("Черновик: запуск заблокирован до утверждения.")
+        if spec.reference_required:
+            warnings.append("Нужен запиненный референс — иначе pre-flight остановит запуск.")
+        if not spec.verdict_capable and spec.analysis_type != AnalysisType.DATA_RETRIEVAL:
+            warnings.append("Вердикт не будет рассчитан: thresholds/expected_outputs не настроены.")
+        details.append(
+            {
+                "name": spec.name,
+                "reference_required": spec.reference_required,
+                "parameter_count": len(spec.parameters),
+                "verdict_capable": spec.verdict_capable,
+                "warnings": warnings,
+            }
+        )
+    return details
+
+
 def build_fallback(task: str, index: RegistryIndex) -> dict:
     """Build the ``hitl_pending`` structure for a human pipeline choice (§4, §7).
 
     Returns:
         ``{"type": "pipeline_choice", "content": {"candidates": [...],
-        "task": ...}}`` — the same shape the runner service persists into the
-        ``hitl_pending`` table and the API exposes via ``GET .../pending``.
+        "candidate_details": [...], "task": ...}}`` — the same shape the runner
+        service persists into the ``hitl_pending`` table and the API exposes
+        via ``GET .../pending``.
 
     """
+    candidates = build_candidates(task, index)
     return {
         "type": "pipeline_choice",
-        "content": {"candidates": build_candidates(task, index), "task": task},
+        "content": {
+            "candidates": candidates,
+            "candidate_details": candidate_details(index, candidates),
+            "task": task,
+        },
     }

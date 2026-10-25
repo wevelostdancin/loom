@@ -25,7 +25,7 @@ const HINTS: Record<string, string> = {
 };
 
 /** Keys with their own UI (radio cards) — never repeated in the value grid. */
-const HIDDEN_KEYS = new Set(["candidates", "outputs", "work_dir"]);
+const HIDDEN_KEYS = new Set(["candidates", "candidate_details", "outputs", "work_dir"]);
 
 export interface HitlCardProps {
   pending: Pending;
@@ -39,6 +39,7 @@ export interface HitlCardProps {
 interface Candidate {
   name: string;
   confidence: number | null;
+  warnings: string[];
 }
 
 function str(value: unknown): string | null {
@@ -49,27 +50,50 @@ function num(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function readWarnings(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string" && item.length > 0);
+}
+
 /** Candidates are either names, `{name|pipeline, confidence}` objects or a map. */
 function readCandidates(content: unknown): Candidate[] {
   if (!content || typeof content !== "object" || Array.isArray(content)) return [];
   const top = num((content as Record<string, unknown>).confidence);
   const raw = (content as Record<string, unknown>).candidates;
+  const details = new Map<string, string[]>();
+  const detailRows = (content as Record<string, unknown>).candidate_details;
+  if (Array.isArray(detailRows)) {
+    for (const row of detailRows) {
+      if (!row || typeof row !== "object") continue;
+      const record = row as Record<string, unknown>;
+      const name = str(record.name);
+      if (name) details.set(name, readWarnings(record.warnings));
+    }
+  }
   if (Array.isArray(raw)) {
     const out: Candidate[] = [];
     for (const entry of raw) {
       if (typeof entry === "string" && entry.length > 0) {
-        out.push({ name: entry, confidence: top });
+        out.push({ name: entry, confidence: top, warnings: details.get(entry) ?? [] });
       } else if (entry && typeof entry === "object") {
         const record = entry as Record<string, unknown>;
         const name = str(record.name) ?? str(record.pipeline) ?? str(record.id);
-        if (name) out.push({ name, confidence: num(record.confidence) ?? top });
+        if (name) {
+          out.push({
+            name,
+            confidence: num(record.confidence) ?? top,
+            warnings: readWarnings(record.warnings).length
+              ? readWarnings(record.warnings)
+              : (details.get(name) ?? []),
+          });
+        }
       }
     }
     return out;
   }
   if (raw && typeof raw === "object") {
     return Object.entries(raw as Record<string, unknown>).flatMap(([name, value]) =>
-      name ? [{ name, confidence: num(value) }] : [],
+      name ? [{ name, confidence: num(value), warnings: details.get(name) ?? [] }] : [],
     );
   }
   return [];
@@ -290,6 +314,15 @@ export function HitlCard({
               <span className="tx-mono tx-hitl-cand-name">{option.name}</span>
               {option.confidence != null ? (
                 <span className="tx-hitl-cand-conf">{option.confidence.toFixed(2)}</span>
+              ) : null}
+              {option.warnings.length > 0 ? (
+                <span className="tx-hitl-cand-warnings">
+                  {option.warnings.map((warning) => (
+                    <span className="tx-hitl-cand-warning" key={warning}>
+                      {warning}
+                    </span>
+                  ))}
+                </span>
               ) : null}
             </label>
           ))}

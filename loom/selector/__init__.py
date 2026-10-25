@@ -11,7 +11,12 @@ Public API:
 """
 
 from loom.selector.classifier import NUM_SAMPLES, Selection, select_pipeline
-from loom.selector.fallback import FALLBACK_LIMIT, build_candidates, build_fallback
+from loom.selector.fallback import (
+    FALLBACK_LIMIT,
+    build_candidates,
+    build_fallback,
+    candidate_details,
+)
 
 __all__ = [
     "FALLBACK_LIMIT",
@@ -19,5 +24,6 @@ __all__ = [
     "Selection",
     "build_candidates",
     "build_fallback",
+    "candidate_details",
     "select_pipeline",
 ]
