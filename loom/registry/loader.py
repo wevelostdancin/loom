@@ -30,6 +30,12 @@ from loom.registry.enums import AnalysisType
 
 SCHEMA_VERSION = 1
 
+#: Whether the selector may consider a pipeline at all.
+PipelineTier = Literal["core", "optional"]
+
+#: Lifecycle of an on-demand pipeline: drafts are refused at execution time.
+PipelineStatus = Literal["approved", "draft"]
+
 # Registry of migrations: {from_version: callable(dict) -> dict}.
 # Populated when schema v2 appears (registry/migrations/); empty for now.
 MIGRATIONS: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] = {}
@@ -139,6 +145,11 @@ class PipelineSpec(BaseModel):
     organism_scope: list[str]
     input_types: list[str]
     reference_required: bool
+    #: Curated core pipelines are visible to the selector; optional ones are
+    #: runnable only from an explicit analysis.yaml.
+    tier: PipelineTier = "core"
+    #: A draft was requested on demand and is not runnable until approved.
+    status: PipelineStatus = "approved"
     nextflow: NextflowSpec
     parameters: list[ParamSpec] = Field(default_factory=list)
     thresholds: dict[str, float]
@@ -149,6 +160,25 @@ class PipelineSpec(BaseModel):
     #: reproduce a published pipeline whose full parameter surface is not
     #: modelled here; declared parameters still get type/range validation.
     passthrough_params: bool = False
+
+    @property
+    def selector_visible(self) -> bool:
+        """Whether the LLM selector may choose this pipeline."""
+        return self.tier == "core" and self.status == "approved"
+
+    @property
+    def runnable(self) -> bool:
+        """Whether an explicit analysis.yaml may launch this pipeline."""
+        return self.status == "approved"
+
+    @property
+    def verdict_capable(self) -> bool:
+        """Whether the pipeline declares both thresholds and output globs.
+
+        Thresholds alone are not enough: without expected_outputs the
+        provenance extractor has no files to read a metric from.
+        """
+        return bool(self.thresholds) and bool(self.expected_outputs)
 
     @field_validator("thresholds")
     @classmethod
@@ -342,6 +372,8 @@ __all__ = [
     "NextflowSpec",
     "ParamSpec",
     "PipelineSpec",
+    "PipelineStatus",
+    "PipelineTier",
     "ReferenceKey",
     "ResourcesSpec",
     "SchemaVersionError",

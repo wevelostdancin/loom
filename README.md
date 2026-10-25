@@ -23,11 +23,11 @@ Loom is an internal laboratory platform that turns a natural-language analysis r
 The stated design principle is *"one core, many pipelines, the agent is the selector"*: adding a new
 pipeline means adding a registry entry, not rewriting the core.
 
-**Status:** MVP, version **0.1.0**. The platform is functional end-to-end with two reference-based
-pipelines, a reference-free QC pipeline and a tiny synthetic RNA-seq fixture used for real end-to-end
-tests. Real production runs of reference-based pipelines still require reference-data pinning (see
-[MVP status & known limitations](#mvp-status--known-limitations) and
-[Reference registry](#reference-registry)).
+**Status:** MVP, version **0.1.0**. The platform is functional end-to-end with a curated
+five-pipeline core (QC, data retrieval, RNA-seq, variant calling, 16S) and a tiny synthetic RNA-seq
+fixture used for real end-to-end tests. Real production runs of reference-based pipelines still
+require reference-data pinning (see [MVP status & known limitations](#mvp-status--known-limitations)
+and [Reference registry](#reference-registry)).
 
 ---
 
@@ -39,9 +39,11 @@ Implemented in the current MVP:
 - **LLM pipeline selector** — classifies a task against the registry, escalates to a 3-sample vote when
   the first answer is ambiguous, falls back to a keyword-ranked top-3 for HITL, and supports an
   **agent-only answer path** when no registry pipeline fits.
-- **Pipeline registry** with three entries: `rnaseq-de-rice` (RNA-seq differential expression),
-  `ampliseq-16s-soil` (16S soil amplicon metagenomics) and `qc-fastq` (reference-free FASTQ QC),
-  plus a separate `synthetic-rnaseq` fixture registry for real end-to-end tests.
+- **Curated pipeline registry** with five core entries: `qc-fastq` (reference-free FASTQ QC),
+  `fetchngs` (SRA/ENA data retrieval), `rnaseq-de-rice` (RNA-seq differential expression),
+  `sarek` (variant calling) and `ampliseq-16s-soil` (16S soil amplicon metagenomics), plus a
+  separate `synthetic-rnaseq` fixture registry for real end-to-end tests. The selector never sees
+  optional or draft pipelines; they can be requested on demand and approved explicitly.
 - **Shell-free Nextflow runner** — the pipeline is invoked via `subprocess.Popen` with an argument
   list and a params-file (never a shell string), with pydantic parameter validation.
 - **Durable SQLite store** (WAL) + a **queue worker** + a **batch API** for many analyses at once.
@@ -233,6 +235,56 @@ make demo                              # create the same synthetic run from the 
 > The legacy Gradio UI is opt-in: `docker compose --profile legacy up -d` (port 7860).
 > It is not part of the pilot surface and is hidden from the quick start on purpose.
 
+### Curated registry: core, optional, drafts
+
+The selector is deliberately small. Every `pipeline.yaml` carries two lifecycle fields:
+
+| Field | Values | Meaning |
+|---|---|---|
+| `tier` | `core`, `optional` | `core` is eligible for the selector; `optional` is explicit-run only |
+| `status` | `approved`, `draft` | drafts are neither selectable nor runnable |
+
+Only `tier: core` **and** `status: approved` pipelines enter the selector prompt. Adding all ~157
+nf-core pipelines would degrade selection accuracy and promise resources Loom does not have; the
+core is intentionally five pipelines and is guarded by a test.
+
+**Core is the selector-visible curated set; "production-ready Core" is the bar, not a claim about
+every current entry.** A production-ready entry needs an owner, a pinned reference where applicable,
+calibrated thresholds where the analysis type has metrics, verified expected outputs and a
+known-good run. The current five are the initial coverage set: reference-dependent entries remain
+blocked until their references are pinned, and `fetchngs`/`sarek` are execution-only entries still
+pending a known-good run. Optional is the normal home for specialized pipelines: same execution
+path, but explicit-only. The `≤ 7` test is a review trigger, not a selector cliff. To add an eighth
+entry, first audit the existing set; if it still meets the bar, raise the limit deliberately in the
+same change with the owner and justification. Do not rotate pipelines silently: old runs must stay
+reproducible.
+
+Requesting a non-core pipeline never makes it selectable automatically:
+
+1. In **Пайплайны → Запросить пайплайн** (or `POST /pipelines/requests`) enter
+   `nf-core/chipseq`. Loom checks the curated discovery index, requires a pinned semver tag or
+   commit SHA and writes `pipelines/chipseq/pipeline.yaml` with `tier: optional`,
+   `status: draft`. If the same upstream pipeline already exists for another organism, pass a
+   disjoint `organism_scope` to create a distinct explicit-run variant; overlapping or
+   unspecified scopes are refused with an explanation.
+2. A draft starts with an empty parameter schema (`passthrough_params: true`) and no calibrated
+   thresholds. Until an expert fills `parameters`, `thresholds` and `expected_outputs`, it runs
+   with Nextflow defaults and produces execution provenance, **not a reproducibility verdict**.
+   The UI shows both capabilities explicitly. Data-retrieval pipelines such as `nf-core/fetchngs`
+   are execution-only by design: they have no reproducibility metric.
+3. A domain expert fills the schema and clicks **Утвердить**
+   (`POST /pipelines/chipseq/approve`). The draft is re-validated first.
+4. The approved pipeline is runnable from an explicit `analysis.yaml` (`pipeline: chipseq`), but
+   the selector still does not see it.
+5. **Добавить в Core** (`POST /pipelines/chipseq/promote`) is the separate decision that makes it
+   selector-visible.
+
+`GET /pipelines/catalog?q=...` is discovery only: it lists known nf-core pipelines, their known
+release and whether one is installed, and never chooses a pipeline for the user. Container images
+are inherited from the pinned nf-core project; the request warns that their digests still need
+domain verification during approval. Compose keeps the writable registry on the shared
+`loom-pipelines` volume so a draft/approval survives restarts and the separate worker sees it.
+
 ### Two modes, two contracts
 
 The mode is chosen explicitly in the composer and fixed at session creation:
@@ -407,7 +459,7 @@ version-mismatch), then **one agent retry**, then the **manual-review** HITL gat
 |---|---|
 | `loom --version` | print the version |
 | `loom validate <path>` | validate a `pipeline.yaml` or `analysis.yaml` (`schema_version: 1`) |
-| `loom pipelines` | list the registry (name, version, analysis_type, description) |
+| `loom pipelines` | list the registry (name, tier, status, version, analysis_type, description) |
 | `loom references [--registry PATH]` | list reference entries, flag unpinned `sha256` |
 | `loom run <analysis.yaml> [--db PATH] [--task TEXT]` | run an analysis via the server's execution path |
 | `loom serve [--host] [--port] [--registry-path PATH] [--no-worker]` | FastAPI + queue worker |
@@ -533,7 +585,11 @@ Endpoints:
 | GET | `/health` | liveness, always 200 (open) |
 | GET | `/ready` | readiness: Nextflow version + LLM key + sqlite writable; 503 on failure (open) |
 | GET | `/metrics` | Prometheus text exposition |
-| GET | `/pipelines` | registry listing (entries + errors) |
+| GET | `/pipelines` | full registry listing, including optional/drafts (entries + errors) |
+| GET | `/pipelines/catalog` | curated nf-core discovery (`q`), installed flag; no auto-selection |
+| POST | `/pipelines/requests` | request an nf-core pipeline → optional draft (201) |
+| POST | `/pipelines/{name}/approve` | approve a reviewed draft (stays optional) |
+| POST | `/pipelines/{name}/promote` | promote an approved optional pipeline to the core |
 | POST | `/sessions` | create a session → `{session_id}` (201) |
 | POST | `/sessions/{id}/task` | submit `task_text` or `analysis_yaml`; enqueues the session |
 | GET | `/sessions/{id}/events` | SSE stream (replay + live + keep-alive) |

@@ -1,14 +1,19 @@
 """Registry index for the pipeline selector (tech-spec §7).
 
-The selector classifies a task against the pipeline registry using
+The selector classifies a task against the curated **core** registry using
 ``name + description + analysis_type + input_types``. :class:`RegistryIndex`
 scans the pipelines directory, validates every ``pipeline.yaml`` via
 :func:`loom.registry.loader.load_pipeline`, and exposes compact summaries
 for the LLM prompt plus full specs for execution.
 
+Only pipelines with ``tier: core`` **and** ``status: approved`` are visible
+to the selector. Optional pipelines can be run explicitly from
+``analysis.yaml``; drafts cannot run at all. The full catalog stays available
+through :meth:`all_entries` for the management UI.
+
 Error policy: one invalid ``pipeline.yaml`` must not destroy the whole
 index — it is collected into ``errors()`` and the pipeline is simply absent
-from ``entries()``. A duplicate pipeline *name*, however, is a registry
+from ``all_entries()``. A duplicate pipeline *name*, however, is a registry
 integrity violation and raises immediately.
 """
 
@@ -22,7 +27,7 @@ from pydantic import BaseModel, ConfigDict
 
 from loom.core.config import LoomConfig
 from loom.registry.enums import AnalysisType
-from loom.registry.loader import PipelineSpec, load_pipeline
+from loom.registry.loader import PipelineSpec, PipelineStatus, PipelineTier, load_pipeline
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +36,7 @@ PIPELINE_FILENAME = "pipeline.yaml"
 
 
 class PipelineSummary(BaseModel):
-    """Selector-facing projection of a pipeline (§7 classification fields)."""
+    """Selector/UI-facing projection of a pipeline (§7 classification fields)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -42,6 +47,12 @@ class PipelineSummary(BaseModel):
     input_types: list[str]
     organism_scope: list[str]
     reference_required: bool
+    tier: PipelineTier
+    status: PipelineStatus
+    selector_visible: bool
+    parameter_count: int
+    passthrough_params: bool
+    verdict_capable: bool
 
     @classmethod
     def from_spec(cls, spec: PipelineSpec) -> PipelineSummary:
@@ -53,6 +64,12 @@ class PipelineSummary(BaseModel):
             input_types=spec.input_types,
             organism_scope=spec.organism_scope,
             reference_required=spec.reference_required,
+            tier=spec.tier,
+            status=spec.status,
+            selector_visible=spec.selector_visible,
+            parameter_count=len(spec.parameters),
+            passthrough_params=spec.passthrough_params,
+            verdict_capable=spec.verdict_capable,
         )
 
 
@@ -103,12 +120,24 @@ class RegistryIndex:
         """Collected ``(path, error message)`` for invalid pipeline.yaml files."""
         return list(self._errors)
 
-    def entries(self) -> list[PipelineSummary]:
-        """Summaries of all valid pipelines, sorted by name."""
+    def all_entries(self) -> list[PipelineSummary]:
+        """Summaries of every valid pipeline, including optional and draft ones."""
         return [PipelineSummary.from_spec(spec) for spec in self._specs.values()]
 
+    def all_specs(self) -> list[PipelineSpec]:
+        """Full specs of every valid pipeline, including optional and draft ones."""
+        return list(self._specs.values())
+
+    def entries(self) -> list[PipelineSummary]:
+        """Selector-visible summaries: curated core pipelines that are approved."""
+        return [
+            PipelineSummary.from_spec(spec)
+            for spec in self._specs.values()
+            if spec.selector_visible
+        ]
+
     def get(self, name: str) -> PipelineSpec:
-        """Full spec by pipeline name.
+        """Full spec by pipeline name (drafts included; use require_runnable to run).
 
         Raises:
             KeyError: No pipeline with this name in the index.
@@ -119,12 +148,28 @@ class RegistryIndex:
         except KeyError:
             raise KeyError(f"pipeline '{name}' not found in registry index") from None
 
+    def require_runnable(self, name: str) -> PipelineSpec:
+        """Full spec for an explicit run; drafts are refused.
+
+        Raises:
+            KeyError: No pipeline with this name in the index.
+            ValueError: The pipeline is still a draft and must be approved first.
+
+        """
+        spec = self.get(name)
+        if not spec.runnable:
+            raise ValueError(
+                f"pipeline '{name}' is a draft and cannot run; approve it first "
+                "(POST /pipelines/{name}/approve)"
+            )
+        return spec
+
     def by_analysis_type(self, analysis_type: AnalysisType) -> list[PipelineSummary]:
-        """Summaries filtered by the centralized AnalysisType enum (§6.4)."""
+        """Selector-visible summaries filtered by the centralized enum (§6.4)."""
         return [e for e in self.entries() if e.analysis_type == analysis_type]
 
     def summary_for_llm(self) -> str:
-        """Compact text representation of the registry for the selector prompt.
+        """Compact text representation of the curated core registry for the selector.
 
         One line per pipeline: ``name + analysis_type + description +
         input_types`` — exactly the fields the selector classifies on (§7).

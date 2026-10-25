@@ -1,0 +1,29 @@
+# pipelines/fetchngs/pipeline.yaml — priority 1: data retrieval, no reference.
+schema_version: 1
+name: fetchngs
+version: 1.0.0
+description: >
+  Загрузка FASTQ и метаданных из SRA/ENA/DDBJ по списку accession-номеров.
+  На базе nf-core/fetchngs; запускается без референса.
+analysis_type: data_retrieval
+organism_scope: []
+input_types: [accession_list]
+reference_required: false
+tier: core
+status: approved
+passthrough_params: true
+nextflow:
+  pipeline: nf-core/fetchngs
+  revision: "1.12.0"
+parameters: []
+thresholds: {}
+expected_outputs:
+  - name: samplesheet
+    path: results/samplesheet/*.csv
+    format: csv
+  - name: fastq
+    path: results/fastq/*.fastq.gz
+    format: fastq
+resources:
+  cpus: 2
+  memory_gb: 8

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { api } from "../api/client";
+import { PipelineRequestDialog } from "../components/PipelineRequestDialog";
 import type { PipelineEstimate, PipelineListResponse, PipelineSummary } from "../api/types";
 import { Icon } from "../components/Icons";
 import { formatDuration, plural } from "../lib/format";
@@ -37,6 +38,7 @@ const COLUMNS: readonly DataTableColumn<PipelineSummary>[] = [
   {
     id: "name",
     header: "Пайплайн",
+    headerClassName: "pv-name-cell",
     className: "pv-name-cell",
     cell: (entry) => (
       <span className="mono pv-name" title={entry.name}>
@@ -44,6 +46,26 @@ const COLUMNS: readonly DataTableColumn<PipelineSummary>[] = [
       </span>
     ),
     sortValue: (entry) => entry.name,
+  },
+  {
+    id: "tier",
+    header: "Уровень",
+    headerClassName: "pv-col-tier",
+    cell: (entry) =>
+      entry.tier === "core" ? <Badge tone="ok">core</Badge> : <Badge>optional</Badge>,
+    sortValue: (entry) => entry.tier,
+  },
+  {
+    id: "status",
+    header: "Статус",
+    headerClassName: "pv-col-status",
+    cell: (entry) =>
+      entry.status === "approved" ? (
+        <Badge tone="ok">утверждён</Badge>
+      ) : (
+        <Badge tone="wait">черновик</Badge>
+      ),
+    sortValue: (entry) => entry.status,
   },
   {
     id: "version",
@@ -101,6 +123,9 @@ export function PipelinesView() {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [estimate, setEstimate] = useState<PipelineEstimate | null>(null);
   const [estimateLoading, setEstimateLoading] = useState(false);
+  const [requestOpen, setRequestOpen] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -170,26 +195,47 @@ export function PipelinesView() {
       : `${entries.length} ${plural(entries.length, "пайплайн", "пайплайна", "пайплайнов")}`;
   const retry = () => setReloadKey((key) => key + 1);
 
+  const mutate = async (name: string, action: "approve" | "promote") => {
+    setActionBusy(true);
+    setActionError(null);
+    try {
+      if (action === "approve") await api.approvePipeline(name);
+      else await api.promotePipeline(name);
+      setReloadKey((key) => key + 1);
+    } catch (cause) {
+      setActionError(errorMessage(cause));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
   return (
     <div className="content-wide pv">
       <PageHeader
         title="Реестр пайплайнов"
         description={
           <>
-            Пайплайны из каталога <code>pipelines/</code>, доступные Loom. Пайплайн и параметры
-            запуска утверждаются оператором до старта. Выберите строку, чтобы увидеть детали.
+            Курируемый реестр Loom. Селектор видит только <strong>core</strong> +
+            <strong> approved</strong>; остальные пайплайны запускаются только явно из
+            <code> analysis.yaml</code>. Черновики не запускаются до утверждения.
           </>
         }
         actions={
-          <IconButton
-            label="Обновить реестр"
-            size="sm"
-            spinning={loading}
-            onClick={retry}
-            disabled={loading}
-          >
-            <Icon name="refresh" size={15} />
-          </IconButton>
+          <div className="pv-actions">
+            <Button size="sm" variant="primary" onClick={() => setRequestOpen(true)}>
+              <Icon name="plus" size={14} />
+              Запросить пайплайн
+            </Button>
+            <IconButton
+              label="Обновить реестр"
+              size="sm"
+              spinning={loading}
+              onClick={retry}
+              disabled={loading}
+            >
+              <Icon name="refresh" size={15} />
+            </IconButton>
+          </div>
         }
       />
 
@@ -352,6 +398,36 @@ export function PipelinesView() {
                     <dd>{chips(selected.organism_scope, "не ограничен")}</dd>
                   </div>
                   <div className="pv-fact">
+                    <dt>Уровень</dt>
+                    <dd>
+                      {selected.tier === "core" ? (
+                        <Badge tone="ok">core · виден селектору</Badge>
+                      ) : (
+                        <Badge>optional · только явный запуск</Badge>
+                      )}
+                    </dd>
+                  </div>
+                  <div className="pv-fact">
+                    <dt>Статус</dt>
+                    <dd>
+                      {selected.status === "approved" ? (
+                        <Badge tone="ok">утверждён</Badge>
+                      ) : (
+                        <Badge tone="wait">черновик · запуск заблокирован</Badge>
+                      )}
+                    </dd>
+                  </div>
+                  <div className="pv-fact">
+                    <dt>Запуск</dt>
+                    <dd>
+                      {selected.status === "draft"
+                        ? "заблокирован: черновик"
+                        : selected.reference_required
+                          ? "нужен запиненный референс; иначе pre-flight остановит"
+                          : "готов к явному запуску"}
+                    </dd>
+                  </div>
+                  <div className="pv-fact">
                     <dt>Референс</dt>
                     <dd>
                       {selected.reference_required ? (
@@ -359,6 +435,25 @@ export function PipelinesView() {
                       ) : (
                         <Badge>без референса</Badge>
                       )}
+                    </dd>
+                  </div>
+                  <div className="pv-fact">
+                    <dt>Параметры</dt>
+                    <dd>
+                      {selected.parameter_count === 0
+                        ? "не заданы — запуск с дефолтами"
+                        : `${selected.parameter_count} объявлено`}
+                      {selected.passthrough_params ? " · passthrough" : ""}
+                    </dd>
+                  </div>
+                  <div className="pv-fact">
+                    <dt>Пороги вердикта</dt>
+                    <dd>
+                      {selected.analysis_type === "data_retrieval"
+                        ? "не применимы — загрузка данных"
+                        : selected.verdict_capable
+                          ? "настроены"
+                          : "не настроены — verdict не будет рассчитан"}
                     </dd>
                   </div>
                   <div className="pv-fact">
@@ -390,10 +485,55 @@ export function PipelinesView() {
                     </dd>
                   </div>
                 </dl>
+                {actionError ? (
+                  <p className="form-error" role="alert">
+                    {actionError}
+                  </p>
+                ) : null}
+                <div className="pv-detail-actions">
+                  {selected.status === "draft" ? (
+                    <>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={actionBusy}
+                        onClick={() => void mutate(selected.name, "approve")}
+                      >
+                        {actionBusy ? "Утверждаю…" : "Утвердить"}
+                      </Button>
+                      <span className="pv-muted">
+                        Проверьте parameters, thresholds и expected_outputs в pipeline.yaml.
+                      </span>
+                    </>
+                  ) : selected.tier === "optional" ? (
+                    <>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={actionBusy}
+                        onClick={() => void mutate(selected.name, "promote")}
+                      >
+                        {actionBusy ? "Добавляю…" : "Добавить в Core"}
+                      </Button>
+                      <span className="pv-muted">
+                        После этого пайплайн станет доступен селектору.
+                      </span>
+                    </>
+                  ) : (
+                    <span className="pv-muted">Доступен селектору в составе Core.</span>
+                  )}
+                </div>
               </div>
             </section>
           ) : null}
         </>
+      ) : null}
+
+      {requestOpen ? (
+        <PipelineRequestDialog
+          onClose={() => setRequestOpen(false)}
+          onCreated={() => setReloadKey((key) => key + 1)}
+        />
       ) : null}
     </div>
   );

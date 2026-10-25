@@ -3,9 +3,11 @@
 from pathlib import Path
 
 import pytest
+import yaml
 
 from loom.registry.enums import AnalysisType
 from loom.registry.index import RegistryIndex
+from loom.registry.loader import PipelineSpec
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PIPELINES_PATH = REPO_ROOT / "pipelines"
@@ -20,7 +22,7 @@ def index() -> RegistryIndex:
 class TestRegistryIndexOnRealPipelines:
     def test_entries_contains_rnaseq_de_rice(self, index: RegistryIndex) -> None:
         entries = index.entries()
-        assert len(entries) == 3
+        assert len(entries) == 5
         qc = index.get("qc-fastq")
         assert qc.analysis_type == AnalysisType.QC_ASSESSMENT
         assert qc.reference_required is False
@@ -37,6 +39,21 @@ class TestRegistryIndexOnRealPipelines:
         assert spec.input_types == ["fastq"]
         assert spec.reference_required is True
         assert spec.nextflow.pipeline == "nf-core/ampliseq"
+
+    def test_entries_contains_reference_free_fetchngs(self, index: RegistryIndex) -> None:
+        spec = index.get("fetchngs")
+        assert spec.analysis_type == AnalysisType.DATA_RETRIEVAL
+        assert spec.reference_required is False
+        assert spec.tier == "core"
+        assert spec.selector_visible is True
+        assert spec.nextflow.pipeline == "nf-core/fetchngs"
+
+    def test_entries_contains_sarek_variant_calling(self, index: RegistryIndex) -> None:
+        spec = index.get("sarek")
+        assert spec.analysis_type == AnalysisType.VARIANT_CALLING
+        assert spec.reference_required is True
+        assert spec.tier == "core"
+        assert spec.nextflow.pipeline == "nf-core/sarek"
 
     def test_no_errors_on_valid_registry(self, index: RegistryIndex) -> None:
         assert index.errors() == []
@@ -60,6 +77,16 @@ class TestRegistryIndexOnRealPipelines:
         assert "rnaseq_de" in summary
         assert "Дифференциальная экспрессия" in summary
         assert "fastq" in summary
+
+    def test_verdict_capability_requires_thresholds_and_output_globs(
+        self, index: RegistryIndex
+    ) -> None:
+        assert index.get("qc-fastq").verdict_capable is True
+        assert index.get("sarek").verdict_capable is False
+
+        payload = yaml.safe_load(RICE_PIPELINE.read_text(encoding="utf-8"))
+        payload["expected_outputs"] = []
+        assert PipelineSpec.model_validate(payload).verdict_capable is False
 
 
 class TestRegistryIndexErrorPolicy:

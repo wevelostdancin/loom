@@ -196,16 +196,47 @@ def finalize_provenance(
             text = f"{notice}\n\n{report_md}" if notice else str(report_md)
             key = artifacts.put_bytes(session_id, "report.md", text.encode("utf-8"))
             store.add_artifact(session_id, "report", key)
-        # Minimal RO-Crate (§14) for the agent-only path: no pipeline ran, so
-        # there is no trace — record the generated code and the execution
-        # outputs extracted from the agent message history instead.
-        messages = list(values.get("messages") or [])
-        crate = build_crate(
-            session_id,
-            [],
-            code=_extract_generated_code(messages) or None,
-            outputs=_extract_agent_outputs(messages) or None,
-        )
+
+        if pipeline is None:
+            # Agent-only path: no pipeline ran, so there is no trace — record
+            # the generated code and execution outputs from the message history.
+            messages = list(values.get("messages") or [])
+            crate = build_crate(
+                session_id,
+                [],
+                code=_extract_generated_code(messages) or None,
+                outputs=_extract_agent_outputs(messages) or None,
+            )
+            log_message = (
+                "session %s: no usable ground truth — verdict skipped, "
+                "minimal agent-only RO-Crate written (WP5, §12, §14)"
+            )
+        else:
+            # A real pipeline ran (e.g. data retrieval): keep its trace and
+            # params in the crate. This is execution provenance, not a
+            # reproducibility verdict — data-retrieval pipelines have no metric.
+            work_dir = run_result.get("work_dir") or values.get("work_dir")
+            trace_path = Path(work_dir) / "trace.txt" if work_dir else None
+            trace_events = (
+                read_trace(trace_path) if trace_path is not None and trace_path.is_file() else []
+            )
+            if trace_path is not None and trace_path.is_file():
+                trace_key = artifacts.put_file(session_id, "trace.txt", trace_path)
+                store.add_artifact(session_id, "trace", trace_key)
+            crate = build_crate(
+                session_id,
+                trace_events,
+                params=dict(values.get("params") or {}),
+                interventions=list(values.get("interventions") or []),
+                files=[trace_path] if trace_path is not None and trace_path.is_file() else None,
+                verdict=None,
+                thresholds=dict(pipeline.thresholds),
+            )
+            log_message = (
+                "session %s: pipeline '%s' ran without expected results — "
+                "verdict skipped, execution-only RO-Crate written"
+            )
+
         with tempfile.TemporaryDirectory(prefix="loom-crate-") as tmp:
             crate_dir = save_crate(crate, tmp)
             key = artifacts.put_file(
@@ -216,11 +247,10 @@ def finalize_provenance(
             except Exception as exc:
                 logger.warning("session %s: RO-Crate validation failed: %s", session_id, exc)
         store.add_artifact(session_id, "ro_crate", key)
-        logger.info(
-            "session %s: no usable ground truth (ground_truth/expected_results) "
-            "— verdict skipped, minimal RO-Crate written (WP5, §12, §14)",
-            session_id,
-        )
+        if pipeline is None:
+            logger.info(log_message, session_id)
+        else:
+            logger.info(log_message, session_id, pipeline.name)
         return
     if pipeline is None:
         # T10.10: selector path — the chosen pipeline lives in the graph

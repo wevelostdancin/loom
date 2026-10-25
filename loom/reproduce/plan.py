@@ -296,7 +296,7 @@ def build_plan(
         )
     else:
         try:
-            pipeline = registry.get(name)
+            pipeline = registry.require_runnable(name)
             checks.append(Check("pipeline", True, f"'{name}' found in {registry.path}"))
             checks.append(_check_nextflow_pin(pipeline))
         except KeyError as exc:
@@ -307,6 +307,8 @@ def build_plan(
                     f"'{name}' is not in the registry ({registry.path}): {exc}",
                 )
             )
+        except ValueError as exc:
+            checks.append(Check("pipeline", False, str(exc)))
 
     if pipeline is None:
         # Everything below needs a pipeline; report the rest as not checked.

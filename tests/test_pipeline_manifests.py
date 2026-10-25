@@ -25,8 +25,25 @@ RESERVED_PARAMS = {"outdir", "input", "input_samplesheet"}
 UNPINNED_REVISIONS = {"latest", "main", "master", "dev", "develop", "head"}
 
 
+CORE_PIPELINES = {"qc-fastq", "fetchngs", "rnaseq-de-rice", "sarek", "ampliseq-16s-soil"}
+
+
 def test_there_is_something_to_check():
     assert MANIFESTS, "no pipeline manifests found — the registry check would be vacuous"
+
+
+def test_core_registry_is_curated_and_selector_ready():
+    """The selector is deliberately small; every shipped core entry is approved."""
+    specs = [load_pipeline(manifest) for manifest in MANIFESTS]
+    core = [spec for spec in specs if spec.tier == "core"]
+
+    assert {spec.name for spec in core} >= CORE_PIPELINES
+    # 7 is a review trigger, not a selector cliff: Core is a production-readiness
+    # promise. To exceed it, re-check the existing entries and raise the limit in
+    # the same change with an explicit justification (see README).
+    assert len(core) <= 7, "the curated core must stay in the selector-safe range"
+    assert all(spec.status == "approved" for spec in core)
+    assert all(spec.selector_visible for spec in core)
 
 
 @pytest.mark.parametrize("manifest", MANIFESTS, ids=lambda path: path.parent.name)

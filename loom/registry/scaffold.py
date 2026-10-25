@@ -28,7 +28,15 @@ MANIFEST_NAME = "pipeline.yaml"
 DEFAULT_PIPELINES_DIR = "pipelines"
 
 #: Fields a scaffold always resets instead of inheriting from the template.
-_FRESH_FIELDS = ("name", "description", "analysis_type", "organism_scope", "nextflow")
+_FRESH_FIELDS = (
+    "name",
+    "description",
+    "analysis_type",
+    "organism_scope",
+    "nextflow",
+    "tier",
+    "status",
+)
 
 _README = """# {slug}
 
@@ -45,6 +53,9 @@ _README = """# {slug}
 4. `expected_outputs` — глобы файлов, из которых считаются метрики.
 5. `thresholds` — пороги из статьи (ключ: `overlap_de_genes`,
    `log2fc_correlation`, `overlap_taxa_genus` — по типу анализа).
+6. После проверки утвердить черновик (кнопка «Утвердить» в UI или
+   `POST /pipelines/{slug}/approve`). В Core — только осознанно:
+   `POST /pipelines/{slug}/promote`.
 
 ## Проверка
 
@@ -146,6 +157,10 @@ def scaffold_pipeline(
             "description": description or f"{slug}: TODO — одна строка о том, что считает пайплайн",
             "analysis_type": analysis_type.value,
             "organism_scope": list(organism_scope),
+            # A new manifest is not trusted yet: it is invisible to the
+            # selector and cannot run until it is reviewed and approved.
+            "tier": "optional",
+            "status": "draft",
             "nextflow": {
                 "pipeline": nextflow or template.get("nextflow", {}).get("pipeline", ""),
                 "revision": revision or template.get("nextflow", {}).get("revision", ""),

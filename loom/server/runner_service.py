@@ -487,7 +487,7 @@ class SessionRunnerService:
                     "requires task_text on the session"
                 )
             return analysis, None, None, registry
-        pipeline = registry.get(analysis.pipeline)
+        pipeline = registry.require_runnable(analysis.pipeline)
         reference = self._resolve_reference(analysis, session.get("manifest_dir"))
         return analysis, pipeline, reference, registry
 

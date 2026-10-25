@@ -10,8 +10,12 @@ import type {
   CostSummary,
   InboxResponse,
   JournalPage,
+  PipelineCatalogResponse,
   PipelineEstimate,
   PipelineListResponse,
+  PipelineMutationResult,
+  PipelineRequestInput,
+  PipelineRequestResult,
   PilotStatus,
   RetentionManifest,
   SessionDetail,
@@ -230,6 +234,27 @@ export const api = {
   cost: (id: string) => request<CostSummary>(`/sessions/${encodeURIComponent(id)}/cost`),
 
   pipelines: () => request<PipelineListResponse>("/pipelines"),
+
+  pipelineCatalog: (q = "") =>
+    request<PipelineCatalogResponse>("/pipelines/catalog" + query({ q })),
+
+  requestPipeline: (body: PipelineRequestInput) =>
+    request<PipelineRequestResult>("/pipelines/requests", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  approvePipeline: (name: string) =>
+    request<PipelineMutationResult>(
+      "/pipelines/" + encodeURIComponent(name) + "/approve",
+      { method: "POST" },
+    ),
+
+  promotePipeline: (name: string) =>
+    request<PipelineMutationResult>(
+      "/pipelines/" + encodeURIComponent(name) + "/promote",
+      { method: "POST" },
+    ),
 
   batches: (limit = 20) => request<{ items: BatchSummary[] }>(`/batches${query({ limit })}`),
 

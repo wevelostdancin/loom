@@ -52,6 +52,10 @@ services:
       - LOOM_ACTOR=${LOOM_ACTOR:-pilot}
     volumes:
       - loom-data:/data
+      # On-demand drafts are written into the registry: keep it on a shared
+      # volume so the operator's approval survives a container restart and the
+      # separate worker can execute a pipeline the API just approved.
+      - loom-pipelines:/app/pipelines
     # Liveness probe: /health is always 200 (process + event loop up). The
     # deeper readiness probe (/ready: nextflow version + LLM key present) is
     # intentionally NOT used here so a missing LLM key cannot flap the
@@ -75,6 +79,7 @@ services:
       - LOOM_DB_PATH=/data/loom.db
     volumes:
       - loom-data:/data
+      - loom-pipelines:/app/pipelines
     depends_on:
       api:
         condition: service_healthy
@@ -129,3 +134,4 @@ services:
 
 volumes:
   loom-data:
+  loom-pipelines:

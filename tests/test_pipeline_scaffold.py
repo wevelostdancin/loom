@@ -22,6 +22,9 @@ def test_minimal_scaffold_validates_and_explains_itself(tmp_path):
     spec = load_pipeline(manifest)
     assert spec.name == "demo-gwas"
     assert spec.analysis_type is AnalysisType.GWAS
+    # A fresh scaffold is not trusted yet: no selector visibility, no runs.
+    assert spec.tier == "optional"
+    assert spec.status == "draft"
     text = manifest.read_text(encoding="utf-8")
     assert "TODO" in text
     readme = manifest.parent / "README.md"

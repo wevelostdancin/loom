@@ -13,7 +13,11 @@ class AnalysisType(StrEnum):
 
     RNASEQ_DE = "rnaseq_de"
     METAGENOMICS_16S = "metagenomics_16s"
+    METAGENOMICS_ASSEMBLY = "metagenomics_assembly"
     VARIANT_CALLING = "variant_calling"
     GWAS = "gwas"
     QC_ASSESSMENT = "qc_assessment"
+    DATA_RETRIEVAL = "data_retrieval"
+    SCRNA_SEQ = "scrnaseq"
+    EPIGENOMICS = "epigenomics"
     # расширяется по карте разнообразия; пайплайн ссылается только на enum

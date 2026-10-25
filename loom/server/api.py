@@ -55,8 +55,16 @@ from loom.queue.batch import (
     create_batch,
 )
 from loom.queue.worker import INTERACTIVE_PRIORITY
-from loom.registry.index import RegistryIndex
-from loom.registry.loader import AnalysisSpec
+from loom.registry.catalog import normalize_pipeline_name, search_catalog
+from loom.registry.enums import AnalysisType
+from loom.registry.index import PipelineSummary, RegistryIndex
+from loom.registry.loader import AnalysisSpec, PipelineSpec
+from loom.registry.on_demand import (
+    PipelineStateError,
+    approve_pipeline,
+    promote_pipeline,
+    request_pipeline,
+)
 from loom.runner.nextflow import check_nextflow
 from loom.server.assistant import build_assistant_router
 from loom.server.events import format_sse
@@ -254,15 +262,64 @@ class ReadyResponse(BaseModel):
 
 
 class PipelineListResponse(BaseModel):
-    """Registry listing: valid pipelines + collected loader errors.
+    """Registry listing: all valid pipelines + collected loader errors.
 
     The pipeline list is exposed under ``entries`` (checklist gate 4) — the
     same name as :meth:`loom.registry.index.RegistryIndex.entries`, so the
     response mirrors the registry API instead of inventing a parallel key.
+    Unlike the selector-facing ``entries()``, this listing includes optional
+    and draft manifests so the UI can manage them.
     """
 
     entries: list[dict]
     errors: list[dict]
+
+
+class PipelineCatalogItem(BaseModel):
+    """One nf-core pipeline in the discovery index."""
+
+    name: str
+    slug: str
+    description: str
+    latest_version: str
+    analysis_type: str
+    input_types: list[str]
+    reference_required: bool
+    installed: bool
+
+
+class PipelineCatalogResponse(BaseModel):
+    """Discovery results; never an automatic selection."""
+
+    entries: list[PipelineCatalogItem]
+
+
+class PipelineRequestModel(BaseModel):
+    """Body of POST /pipelines/requests (on-demand nf-core draft)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    revision: str | None = Field(default=None, max_length=80)
+    analysis_type: AnalysisType | None = None
+    description: str | None = Field(default=None, max_length=2000)
+    input_types: list[str] | None = None
+    reference_required: bool | None = None
+    organism_scope: list[str] | None = Field(default=None, max_length=20)
+
+
+class PipelineRequestResponse(BaseModel):
+    """Created draft plus the checks the operator must review."""
+
+    entry: dict
+    checks: dict[str, str]
+    warnings: list[str]
+
+
+class PipelineMutationResponse(BaseModel):
+    """Updated registry entry after approve/promote."""
+
+    entry: dict
 
 
 class SessionCreated(BaseModel):
@@ -448,6 +505,28 @@ def _get_registry(app: FastAPI) -> RegistryIndex:
         registry = RegistryIndex(app.state.config.registry_path)
         app.state.registry = registry
     return registry
+
+
+def _invalidate_registry(app: FastAPI) -> None:
+    """Drop the cached index after a manifest mutation (next request rebuilds)."""
+    app.state.registry = None
+
+
+def _pipeline_entry(spec: PipelineSpec) -> dict:
+    """Serialize one pipeline spec through the shared summary projection."""
+    return PipelineSummary.from_spec(spec).model_dump(mode="json")
+
+
+def _installed_nfcore_slugs(registry: RegistryIndex) -> set[str]:
+    """Slugs already present in the registry (including local variants)."""
+    installed: set[str] = set()
+    for spec in registry.all_specs():
+        installed.add(spec.name)
+        project = spec.nextflow.pipeline
+        if project.startswith("nf-core/"):
+            with contextlib.suppress(ValueError):
+                installed.add(normalize_pipeline_name(project))
+    return installed
 
 
 def _get_session(app: FastAPI, session_id: str) -> dict:
@@ -651,9 +730,7 @@ def create_app(
     )
     # Pilot surface (modes, data roots, inbox, sharing, export, retention,
     # audit, demo). Public share pages are separate and read-only.
-    app.include_router(
-        build_pilot_public_router(app.state.store, app.state.artifacts)
-    )
+    app.include_router(build_pilot_public_router(app.state.store, app.state.artifacts))
     app.include_router(
         build_pilot_router(
             app.state.config,
@@ -744,9 +821,134 @@ def create_app(
     async def pipelines() -> PipelineListResponse:
         registry = _get_registry(app)
         return PipelineListResponse(
-            entries=[e.model_dump(mode="json") for e in registry.entries()],
+            entries=[e.model_dump(mode="json") for e in registry.all_entries()],
             errors=[{"path": str(path), "error": message} for path, message in registry.errors()],
         )
+
+    @app.get(
+        "/pipelines/catalog",
+        response_model=PipelineCatalogResponse,
+        dependencies=secure,
+    )
+    async def pipeline_catalog(
+        q: str = Query(default="", max_length=120),
+    ) -> PipelineCatalogResponse:
+        """Search the curated nf-core index; discovery never selects automatically."""
+        installed = _installed_nfcore_slugs(_get_registry(app))
+        return PipelineCatalogResponse(
+            entries=[
+                PipelineCatalogItem(
+                    name=entry.name,
+                    slug=entry.slug,
+                    description=entry.description,
+                    latest_version=entry.latest_version,
+                    analysis_type=entry.analysis_type.value,
+                    input_types=list(entry.input_types),
+                    reference_required=entry.reference_required,
+                    installed=entry.slug in installed,
+                )
+                for entry in search_catalog(q)
+            ]
+        )
+
+    @app.post(
+        "/pipelines/requests",
+        response_model=PipelineRequestResponse,
+        status_code=201,
+        dependencies=secure,
+    )
+    async def create_pipeline_request(request: PipelineRequestModel) -> PipelineRequestResponse:
+        """Create a non-selectable draft for an nf-core pipeline.
+
+        The draft is written with ``tier: optional`` and ``status: draft``.
+        Approval is a separate human decision; promotion to the selector core is
+        another one.
+        """
+        try:
+            result = request_pipeline(
+                app.state.config.registry_path,
+                request.name,
+                revision=request.revision,
+                analysis_type=request.analysis_type,
+                description=request.description,
+                input_types=request.input_types,
+                reference_required=request.reference_required,
+                organism_scope=request.organism_scope,
+                requested_by=app.state.config.actor,
+            )
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=503, detail=f"registry unavailable: {exc}") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail=f"registry is not writable: {exc}") from exc
+
+        _invalidate_registry(app)
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "pipeline.request",
+            None,
+            f"name={result.spec.name} revision={result.spec.nextflow.revision}",
+        )
+        return PipelineRequestResponse(
+            entry=_pipeline_entry(result.spec),
+            checks=result.checks,
+            warnings=result.warnings,
+        )
+
+    @app.post(
+        "/pipelines/{name}/approve",
+        response_model=PipelineMutationResponse,
+        dependencies=secure,
+    )
+    async def approve_pipeline_route(name: str) -> PipelineMutationResponse:
+        """Approve a reviewed draft; it remains optional until promoted."""
+        try:
+            spec = approve_pipeline(
+                app.state.config.registry_path, name, actor=app.state.config.actor
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PipelineStateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail=f"registry is not writable: {exc}") from exc
+
+        _invalidate_registry(app)
+        app.state.store.add_audit(
+            app.state.config.actor, "pipeline.approve", None, f"name={spec.name}"
+        )
+        return PipelineMutationResponse(entry=_pipeline_entry(spec))
+
+    @app.post(
+        "/pipelines/{name}/promote",
+        response_model=PipelineMutationResponse,
+        dependencies=secure,
+    )
+    async def promote_pipeline_route(name: str) -> PipelineMutationResponse:
+        """Add an approved optional pipeline to the curated selector core."""
+        try:
+            spec = promote_pipeline(
+                app.state.config.registry_path, name, actor=app.state.config.actor
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PipelineStateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail=f"registry is not writable: {exc}") from exc
+
+        _invalidate_registry(app)
+        app.state.store.add_audit(
+            app.state.config.actor, "pipeline.promote", None, f"name={spec.name}"
+        )
+        return PipelineMutationResponse(entry=_pipeline_entry(spec))
 
     # -- sessions (durable store §11; graph execution — Этап 1) ----------------
 
@@ -764,9 +966,7 @@ def create_app(
         pipeline_name: str | None = None
         if request.analysis_yaml:
             if request.mode == "reproduce":
-                analysis = _validated_reproduce_manifest(
-                    app.state.config, request.analysis_yaml
-                )
+                analysis = _validated_reproduce_manifest(app.state.config, request.analysis_yaml)
             else:
                 analysis = _parse_analysis_yaml(request.analysis_yaml)
                 try:

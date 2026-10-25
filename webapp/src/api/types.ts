@@ -131,11 +131,52 @@ export interface PipelineSummary {
   input_types: string[];
   organism_scope: string[];
   reference_required: boolean;
+  tier: "core" | "optional";
+  status: "approved" | "draft";
+  selector_visible: boolean;
+  parameter_count: number;
+  passthrough_params: boolean;
+  verdict_capable: boolean;
 }
 
 export interface PipelineListResponse {
   entries: PipelineSummary[];
   errors: { path: string; error: string }[];
+}
+
+export interface PipelineCatalogEntry {
+  name: string;
+  slug: string;
+  description: string;
+  latest_version: string;
+  analysis_type: string;
+  input_types: string[];
+  reference_required: boolean;
+  installed: boolean;
+}
+
+export interface PipelineCatalogResponse {
+  entries: PipelineCatalogEntry[];
+}
+
+export interface PipelineRequestInput {
+  name: string;
+  revision?: string;
+  analysis_type?: string;
+  description?: string;
+  input_types?: string[];
+  reference_required?: boolean;
+  organism_scope?: string[];
+}
+
+export interface PipelineRequestResult {
+  entry: PipelineSummary;
+  checks: Record<string, string>;
+  warnings: string[];
+}
+
+export interface PipelineMutationResult {
+  entry: PipelineSummary;
 }
 
 export interface AuthMe {

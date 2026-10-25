@@ -1,0 +1,29 @@
+# pipelines/sarek/pipeline.yaml — priority 2: germline/somatic variant calling.
+schema_version: 1
+name: sarek
+version: 1.0.0
+description: >
+  Germline и somatic variant calling для WGS/WES (FASTQ/BAM/CRAM):
+  выравнивание, calling, фильтрация и QC. На базе nf-core/sarek.
+analysis_type: variant_calling
+organism_scope: []
+input_types: [fastq, bam, cram]
+reference_required: true
+tier: core
+status: approved
+passthrough_params: true
+nextflow:
+  pipeline: nf-core/sarek
+  revision: "3.5.0"
+parameters: []
+thresholds: {}
+expected_outputs:
+  - name: variant_calls
+    path: results/variant_calling/**/*.vcf.gz
+    format: vcf
+  - name: multiqc_report
+    path: results/multiqc/*.html
+    format: html
+resources:
+  cpus: 16
+  memory_gb: 64

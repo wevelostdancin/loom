@@ -618,3 +618,135 @@ class TestAgentOnlyRocrate:
             entity["@type"] == "PropertyValue" and entity["@id"].startswith("#output-")
             for entity in graph
         )
+
+
+class TestPipelineRunWithoutGroundTruth:
+    """A real pipeline run with no expected results is execution-only provenance.
+
+    Data-retrieval and metric-less analytical pipelines (variant calling today)
+    must not be misclassified as the agent-only path: that crate drops the
+    Nextflow trace and claims generated code instead.
+    """
+
+    @pytest.mark.parametrize("pipeline_name", ["fetchngs", "sarek"])
+    def test_trace_and_params_are_kept_but_no_verdict_is_written(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pipeline_name: str
+    ) -> None:
+        from types import SimpleNamespace
+
+        from loom.provenance.finalize import finalize_provenance
+        from loom.registry.index import RegistryIndex
+        from loom.registry.loader import AnalysisSpec, load_pipeline
+        from loom.server.events import EventBus
+        from loom.server.store import SessionStore
+
+        monkeypatch.delenv("LOOM_ARTIFACT_ROOT", raising=False)
+        repo_root = Path(__file__).resolve().parents[1]
+        pipeline = load_pipeline(repo_root / "pipelines" / pipeline_name / "pipeline.yaml")
+        session_id = f"sess-{pipeline_name}"
+        config = LoomConfig(db_path=str(tmp_path / "loom.db"), artifact_root=str(tmp_path))
+        store = SessionStore(config.db_path)
+        try:
+            store.create_session(session_id, source="interactive", mode="explore")
+            analysis = AnalysisSpec(
+                schema_version=1,
+                pipeline=pipeline_name,
+                session=session_id,
+                inputs={},
+            )
+            work_dir = tmp_path / "work"
+            work_dir.mkdir()
+            (work_dir / "trace.txt").write_text(
+                "task_id\tprocess\ttag\tstatus\t%cpu\tpeak_rss_mib\ttime\n"
+                "1\tFASTQC\tS1\tCOMPLETED\t100\t128\t1m\n",
+                encoding="utf-8",
+            )
+            snapshot = SimpleNamespace(
+                values={
+                    "messages": [],
+                    "report": f"# {pipeline_name} report\n",
+                    "run_result": {
+                        "run_id": "run-1",
+                        "work_dir": str(work_dir),
+                        "exit_code": 0,
+                    },
+                    "params": {"input": "/data/input"},
+                }
+            )
+
+            finalize_provenance(
+                store,
+                EventBus(store),
+                config,
+                session_id,
+                snapshot,
+                (analysis, pipeline, RegistryIndex(repo_root / "pipelines")),
+            )
+
+            assert store.get_latest_verdict(session_id) is None
+            kinds = {row["kind"] for row in store.get_artifacts(session_id)}
+            assert {"report", "ro_crate", "trace"} <= kinds
+
+            crate_path = tmp_path / "runs" / session_id / "ro-crate-metadata.json"
+            crate = json.loads(crate_path.read_text(encoding="utf-8"))
+            assert any(
+                entity.get("@type") == "CreateAction" and entity.get("name") == "FASTQC"
+                for entity in crate["@graph"]
+            )
+            assert not any(
+                entity.get("@type") == "SoftwareSourceCode" for entity in crate["@graph"]
+            )
+        finally:
+            store.close()
+
+    def test_qc_pipeline_without_ground_truth_uses_the_quality_branch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """QC is not execution-only: no outputs still yields qc_unverifiable."""
+        from types import SimpleNamespace
+
+        from loom.provenance.finalize import finalize_provenance
+        from loom.registry.index import RegistryIndex
+        from loom.registry.loader import AnalysisSpec, load_pipeline
+        from loom.server.events import EventBus
+        from loom.server.store import SessionStore
+
+        monkeypatch.delenv("LOOM_ARTIFACT_ROOT", raising=False)
+        repo_root = Path(__file__).resolve().parents[1]
+        pipeline = load_pipeline(repo_root / "pipelines" / "qc-fastq" / "pipeline.yaml")
+        session_id = "sess-qc-no-outputs"
+        config = LoomConfig(db_path=str(tmp_path / "loom.db"), artifact_root=str(tmp_path))
+        store = SessionStore(config.db_path)
+        try:
+            store.create_session(session_id, source="interactive", mode="explore")
+            analysis = AnalysisSpec(
+                schema_version=1, pipeline="qc-fastq", session=session_id, inputs={}
+            )
+            snapshot = SimpleNamespace(
+                values={
+                    "messages": [],
+                    "report": "# QC report\n",
+                    "run_result": {"run_id": "run-qc", "work_dir": str(tmp_path), "exit_code": 0},
+                    "outputs": {},
+                }
+            )
+
+            finalize_provenance(
+                store,
+                EventBus(store),
+                config,
+                session_id,
+                snapshot,
+                (analysis, pipeline, RegistryIndex(repo_root / "pipelines")),
+            )
+
+            verdict = store.get_latest_verdict(session_id)
+            assert verdict is not None
+            assert verdict["verdict"] == "qc_unverifiable"
+            crate_path = tmp_path / "runs" / session_id / "ro-crate-metadata.json"
+            crate = json.loads(crate_path.read_text(encoding="utf-8"))
+            assert not any(
+                entity.get("@type") == "SoftwareSourceCode" for entity in crate["@graph"]
+            )
+        finally:
+            store.close()

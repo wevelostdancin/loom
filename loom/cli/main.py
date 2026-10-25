@@ -360,10 +360,10 @@ def validate(
 def pipelines() -> None:
     """List the pipeline registry (name, version, analysis_type, description)."""
     index = RegistryIndex(LoomConfig().registry_path)
-    for entry in index.entries():
+    for entry in index.all_entries():
         typer.echo(
-            f"{entry.name:<24} {entry.version:<10} {entry.analysis_type.value:<16} "
-            f"{entry.description}"
+            f"{entry.name:<24} {entry.tier:<9} {entry.status:<9} {entry.version:<10} "
+            f"{entry.analysis_type.value:<16} {entry.description}"
         )
     for path, message in index.errors():
         typer.echo(f"invalid pipeline skipped: {path}: {message}", err=True)
@@ -416,6 +416,10 @@ def pipeline_new(
     typer.echo(f"created {manifest}")
     typer.echo(f"created {manifest.parent / 'README.md'}")
     typer.echo(f"next: fill the TODO fields, then `loom validate {manifest}`")
+    typer.echo(
+        "the manifest is a draft: approve it in the UI or "
+        f"POST /pipelines/{manifest.parent.name}/approve"
+    )
 
 
 @app.command("references")
