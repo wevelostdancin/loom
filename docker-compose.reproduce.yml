@@ -23,14 +23,12 @@ services:
       # profile the paper documents, e.g. `docker` or `singularity`.
       - LOOM_NEXTFLOW_PROFILE=${LOOM_NEXTFLOW_PROFILE:-test,docker}
       - LOOM_NEXTFLOW_WORK_DIR=${PWD}/loom_work
+      # Nextflow stages module/bin files from NXF_HOME into task containers.
+      # The daemon must see that path too, so it cannot live in /opt/nxf-home
+      # or a named volume; use the host-shared checkout instead.
+      - NXF_HOME=${PWD}/.nxhome
     volumes:
       - loom-data:/data
       - ${PWD}:${PWD}
       # Docker client → host daemon. The CLI is baked into the image.
       - /var/run/docker.sock:/var/run/docker.sock
-      # Nextflow framework/plugin cache survives container restarts (it lives
-      # outside the image's writable layer otherwise).
-      - loom-nxf:/opt/nxf-home
-
-volumes:
-  loom-nxf:

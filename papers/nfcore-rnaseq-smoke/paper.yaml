@@ -26,3 +26,16 @@ analysis:
   # irrelevant for the test profile (the samplesheet comes from nf-core).
   parameters:
     contrast: smoke
+    # Keep the official test profile real, but fit it into the 4 GB Docker VM
+    # on an 8 GB laptop. Optional QC branches that add Java/R memory are off;
+    # FastQC, trimming, STAR, Salmon, featureCounts and MultiQC still run.
+    max_cpus: 2
+    max_memory: "2.GB"
+    max_time: "1.h"
+    skip_bbsplit: true
+    skip_stringtie: true
+    skip_qualimap: true
+    skip_rseqc: true
+    skip_dupradar: true
+    skip_deseq2_qc: true
+    skip_bigwig: true

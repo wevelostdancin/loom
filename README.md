@@ -716,6 +716,10 @@ docker run --rm -v "$PWD:/workspace" -w /workspace \
   'PYTHONPATH=/workspace /app/.venv/bin/loom reproduce examples/synthetic-rnaseq/paper.yaml --profile local'
 ```
 
+Real nf-core runs and their laptop resource envelope are documented in
+[`docs/nf-core-runbook.md`](docs/nf-core-runbook.md) (official test profile plus a
+2-sample local GSE110004 subset).
+
 **Selector benchmark:** [`benchmarks/eval_selector/run_eval.py`](benchmarks/eval_selector/run_eval.py)
 scores 24 cases (12 RNA-seq DE, 12 16S soil) against the offline keyword fallback with an accuracy gate
 of `0.8`.

@@ -158,6 +158,11 @@ daemon to bind-mount absolute paths):
 docker compose -f docker-compose.yml -f docker-compose.reproduce.yml up -d worker
 ```
 
+The overlay also sets `NXF_HOME=${PWD}/.nxhome`. This is required: Nextflow
+stages module `bin` files from `NXF_HOME` into task containers, and the Docker
+daemon can only bind-mount paths that exist on the host. A `/opt/nxf-home`
+path or an unshared named volume fails with `docker: mounts denied`.
+
 ## What the verdict means
 
 Metrics are computed only when their data exists; a metric with no data counts

@@ -359,13 +359,15 @@ def test_run_unknown_pipeline_fails(tmp_path: Path) -> None:
 
 
 def test_run_param_mismatch_fails(tmp_path: Path) -> None:
+    # The real manifest enables nf-core passthrough; a declared parameter still
+    # keeps its type contract, so use a wrong type rather than an unknown name.
     spec = yaml.safe_load(VALID_ANALYSIS_YAML)
-    spec["parameters"] = {"bogus_param": 1}
+    spec["parameters"] = {"contrast": 42}
     path = tmp_path / "analysis.yaml"
     path.write_text(yaml.safe_dump(spec), encoding="utf-8")
     result = runner.invoke(app, ["run", str(path)])
     assert result.exit_code == 1
-    assert "unknown parameter 'bogus_param'" in result.output
+    assert "expected str" in result.output and "'contrast'" in result.output
 
 
 # ---------------------------------------------------------------------------

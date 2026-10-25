@@ -1,0 +1,43 @@
+# A real, tiny nf-core/rnaseq run on two local samples from GSE110004.
+# This is deliberately smoke:true: it proves the real pipeline execution path
+# with local FASTQ + FASTA + GTF, but does not claim biological reproduction.
+# Run prepare_samplesheet.py first (the generated CSV uses absolute paths).
+schema_version: 1
+
+paper:
+  title: "nf-core/rnaseq minimal local dataset (GSE110004 subset)"
+  url: "https://www.ebi.ac.uk/ena/browser/view/PRJNA427242"
+  authors: ["nf-core test-datasets"]
+  year: 2026
+
+smoke: true
+
+analysis:
+  pipeline: rnaseq-de-rice
+  session: nfcore-rnaseq-mini
+  inputs:
+    input: data/samplesheet.absolute.csv
+    fasta: data/reference/genome.fasta
+    gtf: data/reference/genes.gtf
+  parameters:
+    contrast: WT_vs_RAP1
+    max_cpus: 2
+    max_memory: "2.GB"
+    max_time: "1.h"
+    skip_bbsplit: true
+    skip_stringtie: true
+    skip_qualimap: true
+    skip_rseqc: true
+    skip_dupradar: true
+    skip_deseq2_qc: true
+    skip_bigwig: true
+  hitl:
+    approve_plan: false
+    approve_params: false
+    approve_conclusion: false
+
+notes: >
+  Two paired-end samples (WT_REP1 and RAP1_IAA_30M_REP1) from the public
+  nf-core test dataset, with the tiny genome/GTF shipped alongside this
+  manifest. Optional Java/R-heavy QC branches are disabled to fit a 4 GB
+  Docker VM. FastQC, trimming, STAR, featureCounts and MultiQC still run.

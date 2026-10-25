@@ -158,7 +158,9 @@ def test_validate_params_missing_required():
 
 
 def test_validate_params_unknown_parameter():
-    pipeline = load_pipeline(PIPELINE_YAML)
+    # The real rnaseq manifest enables passthrough for paper flags; use the
+    # strict contract for this test (the passthrough path has its own test).
+    pipeline = load_pipeline(PIPELINE_YAML).model_copy(update={"passthrough_params": False})
     analysis = AnalysisSpec.model_validate(
         _analysis_dict(parameters={"contrast": "x", "no_such_param": 1})
     )
