@@ -106,10 +106,10 @@ describe("layoutRunGraph", () => {
   it("handles a single node", () => {
     const laid = layoutRunGraph([node("only", 0)], []);
     expect(laid.nodes).toHaveLength(1);
-    expect(laid.nodes[0]).toMatchObject({ id: "only", w: 200, h: 48, x: 38, y: 24 });
+    expect(laid.nodes[0]).toMatchObject({ id: "only", w: 240, h: 48, x: 30, y: 16 });
     expect(laid.edges).toEqual([]);
-    expect(laid.width).toBe(262);
-    expect(laid.height).toBe(96);
+    expect(laid.width).toBe(286);
+    expect(laid.height).toBe(80);
     expectFiniteGraph(laid);
   });
 
@@ -120,10 +120,10 @@ describe("layoutRunGraph", () => {
     );
     const gate = laid.nodes.find((entry) => entry.id === "gate");
     const sub = laid.nodes.find((entry) => entry.id === "FASTQC");
-    expect(gate?.h).toBe(44);
+    expect(gate?.h).toBe(48);
     expect(sub).toMatchObject({ w: 168, h: 40 });
     expect(sub ? sub.x : 0).toBeGreaterThan(
-      (laid.nodes.find((n) => n.id === "run_pipeline")?.x ?? 0) + 200,
+      (laid.nodes.find((n) => n.id === "run_pipeline")?.x ?? 0) + 240,
     );
   });
 
@@ -161,107 +161,107 @@ describe("layoutRunGraph", () => {
     expect(
       first.nodes.map((entry) => [entry.id, entry.x, entry.y, entry.w, entry.h]),
     ).toMatchInlineSnapshot(`
+      [
         [
-          [
-            "select_pipeline",
-            38,
-            24,
-            200,
-            48,
-          ],
-          [
-            "approve_pipeline_choice",
-            38,
-            84,
-            200,
-            44,
-          ],
-          [
-            "plan",
-            38,
-            140,
-            200,
-            48,
-          ],
-          [
-            "approve_plan",
-            38,
-            200,
-            200,
-            44,
-          ],
-          [
-            "prepare_params",
-            38,
-            256,
-            200,
-            48,
-          ],
-          [
-            "approve_params",
-            38,
-            316,
-            200,
-            44,
-          ],
-          [
-            "run_pipeline",
-            38,
-            372,
-            200,
-            48,
-          ],
-          [
-            "manual_review",
-            38,
-            432,
-            200,
-            44,
-          ],
-          [
-            "generate",
-            38,
-            488,
-            200,
-            48,
-          ],
-          [
-            "execute",
-            38,
-            548,
-            200,
-            48,
-          ],
-          [
-            "interpret",
-            38,
-            608,
-            200,
-            48,
-          ],
-          [
-            "approve_conclusion",
-            38,
-            668,
-            200,
-            44,
-          ],
-          [
-            "FASTQC",
-            278,
-            372,
-            168,
-            40,
-          ],
-          [
-            "STAR",
-            278,
-            420,
-            168,
-            40,
-          ],
-        ]
-      `);
+          "select_pipeline",
+          30,
+          16,
+          240,
+          48,
+        ],
+        [
+          "approve_pipeline_choice",
+          30,
+          72,
+          240,
+          48,
+        ],
+        [
+          "plan",
+          30,
+          128,
+          240,
+          48,
+        ],
+        [
+          "approve_plan",
+          30,
+          184,
+          240,
+          48,
+        ],
+        [
+          "prepare_params",
+          30,
+          240,
+          240,
+          48,
+        ],
+        [
+          "approve_params",
+          30,
+          296,
+          240,
+          48,
+        ],
+        [
+          "run_pipeline",
+          30,
+          352,
+          240,
+          48,
+        ],
+        [
+          "manual_review",
+          30,
+          408,
+          240,
+          48,
+        ],
+        [
+          "generate",
+          30,
+          464,
+          240,
+          48,
+        ],
+        [
+          "execute",
+          30,
+          520,
+          240,
+          48,
+        ],
+        [
+          "interpret",
+          30,
+          576,
+          240,
+          48,
+        ],
+        [
+          "approve_conclusion",
+          30,
+          632,
+          240,
+          48,
+        ],
+        [
+          "FASTQC",
+          310,
+          352,
+          168,
+          40,
+        ],
+        [
+          "STAR",
+          310,
+          400,
+          168,
+          40,
+        ],
+      ]
+    `);
   });
 
   it("routes a forward jump around the card column", () => {
@@ -276,7 +276,7 @@ describe("layoutRunGraph", () => {
     // Starts on the right edge, not the bottom centre: the straight path would
     // cross the skipped card.
     expect(jump?.x1).toBe((middle?.x ?? 0) + (middle?.w ?? 0));
-    expect(jump?.d).toContain("C 262");
+    expect(jump?.d).toContain("C 294");
     expect(laid.width).toBeGreaterThan((middle?.x ?? 0) + (middle?.w ?? 0));
   });
 

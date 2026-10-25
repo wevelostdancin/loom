@@ -499,9 +499,9 @@ Docker image builds the SPA in a separate `node:22` stage and ships only the sta
 image stays Python-only. `LOOM_WEBAPP_DIST` overrides the served directory.
 
 Screens: **Сессии** (list + transcript with live SSE, HITL cards, process card, composer), **Граф** (live
-node statuses derived from the event journal), **Отчёт** (Markdown + artifact downloads), **Стоимость**,
-**Батч** (create/list batches, cancel, drill down), **Пайплайны** (registry with loader errors) and
-**История**.
+node statuses derived from the event journal), **Отчёт** (Markdown + artifact downloads), **Токены**
+(token/compute spend), **Партии** (create/list batches, cancel, drill down), **Пайплайны** (registry with
+loader errors) and **История**.
 
 The Gradio UI (`loom ui`, port 7860) is kept as a **legacy** view of the same API for one release; the SPA
 is the default from now on. It needs `loom[web]`, reads `LOOM_API_TOKEN` and

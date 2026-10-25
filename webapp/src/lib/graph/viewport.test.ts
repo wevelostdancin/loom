@@ -109,6 +109,13 @@ describe("viewport math", () => {
     expect(huge.scale).toBeLessThanOrEqual(FIT_MAX_SCALE);
   });
 
+  it("shrinks an oversized graph instead of clipping it", () => {
+    const content = { x: 0, y: 0, width: 500, height: 1200 };
+    const fitted = fitTo(content, AREA);
+    expect(fitted.scale).toBeLessThan(0.95);
+    expect(content.height * fitted.scale).toBeLessThanOrEqual(AREA.height - FIT_PADDING * 2 + 0.01);
+  });
+
   it("survives an empty content box", () => {
     const fitted = fitTo({ x: 0, y: 0, width: 0, height: 0 }, AREA);
     expect(Number.isFinite(fitted.scale)).toBe(true);

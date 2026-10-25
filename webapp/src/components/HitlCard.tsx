@@ -133,6 +133,10 @@ export function HitlCard({
   const raw = useMemo(() => payloadText(pending.content).trim(), [pending.content]);
 
   const [choice, setChoice] = useState(() => options[0]?.name ?? "");
+  // The gate heading is focused for screen readers on mount; the ring it would
+  // paint makes the title look like a text field, so suppress it until the
+  // operator actually reaches for the keyboard.
+  const [autoFocusRing, setAutoFocusRing] = useState(true);
   const [comment, setComment] = useState("");
   const [rejecting, setRejecting] = useState(false);
   const [locked, setLocked] = useState(false);
@@ -159,6 +163,17 @@ export function HitlCard({
       headingRef.current?.focus({ preventScroll: true });
     }
   }, []);
+
+  useEffect(() => {
+    if (!autoFocusRing) return;
+    const clear = () => setAutoFocusRing(false);
+    window.addEventListener("keydown", clear, { capture: true, once: true });
+    window.addEventListener("pointerdown", clear, { capture: true, once: true });
+    return () => {
+      window.removeEventListener("keydown", clear, true);
+      window.removeEventListener("pointerdown", clear, true);
+    };
+  }, [autoFocusRing]);
 
   useEffect(
     () => () => {
@@ -235,7 +250,13 @@ export function HitlCard({
     >
       <div className="tx-hitl-head" role="alert">
         <span className="tx-hitl-badge">HITL</span>
-        <h2 id={headingId} ref={headingRef} tabIndex={-1} className="tx-hitl-title">
+        <h2
+          id={headingId}
+          ref={headingRef}
+          tabIndex={-1}
+          className="tx-hitl-title"
+          data-autofocus={autoFocusRing ? "true" : undefined}
+        >
           {title}
         </h2>
         <span className="tx-hitl-state" data-tone="wait">

@@ -80,11 +80,11 @@ export interface LaidGraph {
 }
 
 const DEFAULTS = {
-  padding: 24,
-  gap: 12,
-  mainWidth: 200,
+  padding: 16,
+  gap: 8,
+  mainWidth: 240,
   stageHeight: 48,
-  gateHeight: 44,
+  gateHeight: 48,
   subWidth: 168,
   subHeight: 40,
   subGap: 8,
@@ -359,7 +359,7 @@ export function layoutRunGraph(
     return edgeRank(left.kind) - edgeRank(right.kind);
   });
 
-  // Long forward jumps bow through this lane, clear of the 200px card column
+  // Long forward jumps bow through this lane, clear of the 240px card column
   // and of the subprocess band (which starts at +40).
   const rightLane = mainX + options.mainWidth + 24;
   const leftLane = Math.max(4, mainX - 20);

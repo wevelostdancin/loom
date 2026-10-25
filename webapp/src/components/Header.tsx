@@ -6,7 +6,7 @@ export const TABS: { key: TabKey; label: string }[] = [
   { key: "transcript", label: "Ход" },
   { key: "graph", label: "Граф" },
   { key: "report", label: "Отчёт" },
-  { key: "cost", label: "Стоимость" },
+  { key: "cost", label: "Токены" },
 ];
 
 export function Header({
@@ -26,6 +26,7 @@ export function Header({
   onStop,
   stopping,
   busy,
+  onJumpToNow,
 }: {
   title: string | null;
   status: SessionStatus | null;
@@ -43,8 +44,11 @@ export function Header({
   onStop?: () => void;
   stopping?: boolean;
   busy: boolean;
+  /** Present only while the transcript is on screen and a stage is active. */
+  onJumpToNow?: () => void;
 }) {
   const canStop = status === "running" || status === "waiting_hitl" || status === "pending";
+  const canJump = canStop;
   return (
     <header className="main-head">
       <button
@@ -74,10 +78,33 @@ export function Header({
             <>
               <span className="mono">{sessionId.slice(0, 8)}</span>
               {status ? (
-                <span className="chip" data-tone={STATUS_TONE[status]}>
-                  <span className="status-dot" data-tone={STATUS_TONE[status]} aria-hidden="true" />
-                  {STATUS_LABEL[status]}
-                </span>
+                canJump && onJumpToNow ? (
+                  <button
+                    type="button"
+                    className="chip chip-jump"
+                    data-tone={STATUS_TONE[status]}
+                    onClick={onJumpToNow}
+                    aria-label={`${STATUS_LABEL[status]}. Перейти к текущему этапу`}
+                    title="Перейти к текущему этапу"
+                  >
+                    <span
+                      className="status-dot"
+                      data-tone={STATUS_TONE[status]}
+                      aria-hidden="true"
+                    />
+                    {STATUS_LABEL[status]}
+                    <Icon name="chevron" size={12} />
+                  </button>
+                ) : (
+                  <span className="chip" data-tone={STATUS_TONE[status]}>
+                    <span
+                      className="status-dot"
+                      data-tone={STATUS_TONE[status]}
+                      aria-hidden="true"
+                    />
+                    {STATUS_LABEL[status]}
+                  </span>
+                )
               ) : null}
               {updatedAt ? <span className="hide-sm">{formatRelative(updatedAt)}</span> : null}
               <span
@@ -85,7 +112,7 @@ export function Header({
                 title={connected ? "Поток событий подключён" : "Поток событий отключён"}
               >
                 <span className="status-dot" data-tone={connected ? "run" : "idle"} />
-                <span className="hide-sm">{connected ? "live" : "offline"}</span>
+                <span className="hide-sm">{connected ? "на связи" : "нет связи"}</span>
               </span>
             </>
           ) : (

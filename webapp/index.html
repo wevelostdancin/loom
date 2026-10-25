@@ -4,6 +4,21 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark light" />
+    <script>
+      // Pre-paint: the first frame must already match the stored theme, or a
+      // light-theme operator sees a dark flash on every load.
+      (() => {
+        const root = document.documentElement;
+        try {
+          const theme = localStorage.getItem("loom-theme");
+          if (theme === "light" || theme === "dark") root.dataset.theme = theme;
+          const density = localStorage.getItem("loom-density");
+          if (density === "compact" || density === "comfortable") root.dataset.density = density;
+        } catch {
+          /* storage blocked: stay on the dark default */
+        }
+      })();
+    </script>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <title>Loom</title>
   </head>

@@ -36,7 +36,7 @@
 }
 
 .pv-col-type {
-  width: 160px;
+  width: 220px;
 }
 
 .pv-col-inputs,
@@ -73,7 +73,15 @@
   color: var(--loom-label-2);
   font-size: var(--loom-fs-caption);
   line-height: var(--loom-lh-caption);
-  overflow-wrap: anywhere;
+}
+
+/* A machine identifier is not prose: keep it on one line and ellipsize, with
+ * the full value in the title, instead of breaking mid-word. */
+.ui-table .pv-type {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pv-chips {

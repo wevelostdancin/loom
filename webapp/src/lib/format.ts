@@ -20,6 +20,17 @@ export const STATUS_TONE: Record<SessionStatus, string> = {
   cancelled: "idle",
 };
 
+const VERDICT_LABEL: Record<string, string> = {
+  supported: "подтверждено",
+  refuted: "опровергнуто",
+  inconclusive: "недостаточно данных",
+};
+
+/** Translate a machine verdict; unknown values stay visible rather than vanish. */
+export function formatVerdict(value: string): string {
+  return VERDICT_LABEL[value] ?? value;
+}
+
 export function formatRelative(iso: string | null | undefined, now = Date.now()): string {
   if (!iso) return "";
   const time = Date.parse(iso);

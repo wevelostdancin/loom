@@ -10,10 +10,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 export const MIN_SCALE = 0.4;
 export const MAX_SCALE = 2;
+/** Fit shares the zoom floor: an oversized graph shrinks rather than clips. */
+export const FIT_MIN_SCALE = MIN_SCALE;
 /** Fit never zooms in more than this — a two-node graph would look absurd. */
-export const FIT_MIN_SCALE = 0.7;
 export const FIT_MAX_SCALE = 1.15;
-export const FIT_PADDING = 32;
+export const FIT_PADDING = 12;
 export const ZOOM_STEP = 1.2;
 
 export interface ViewportState {
@@ -94,8 +95,8 @@ export function panBy(state: ViewportState, dx: number, dy: number): ViewportSta
 
 /**
  * Fit a content box into a viewport area, with padding. Scale is clamped to
- * 0.7–1.15; centring uses the *clamped* scale so the result stays centred even
- * when the content is tiny.
+ * MIN_SCALE–FIT_MAX_SCALE; centring uses the *clamped* scale so the result stays
+ * centred even when the content is tiny.
  */
 export function fitTo(bounds: Bounds, area: Size, padding = FIT_PADDING): ViewportState {
   const width = Math.max(0, Number.isFinite(bounds.width) ? bounds.width : 0);

@@ -31,8 +31,8 @@
 .progress-sub {
   margin: 2px 0 0;
   color: var(--loom-label-caption);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
 }
 
 .progress-open {
@@ -111,9 +111,9 @@
 
 .progress-meta {
   color: var(--loom-label-caption);
-  font-size: 11px;
+  font-size: var(--loom-fs-micro);
   font-variant-numeric: tabular-nums;
-  line-height: 16px;
+  line-height: var(--loom-lh-micro);
   white-space: nowrap;
 }
 
@@ -161,8 +161,8 @@
 .progress-empty {
   margin: 0;
   color: var(--loom-label-caption);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
 }
 
 @media (max-width: 360px) {

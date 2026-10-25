@@ -17,7 +17,7 @@ npm run format:check  # biome, the same formatter as the pre-commit hook
 npm run build         # typecheck + vite build → dist/
 npm run sync-tokens            # regenerate src/styles/tokens.css from web/design/tokens.css
 npm run sync-tokens:check      # CI guard: fails on drift
-npm run test:visual            # Playwright: 12 screenshots + axe, 6 responsive, 15 interaction, 9 light-theme axe
+npm run test:visual            # Playwright: 12 screenshots + axe, 7 responsive, 20 interaction, 9 light-theme axe
 npm run test:visual:update     # accept new screenshots/axe baseline after an intended change
 npm run check:contrast         # WCAG AA for semantic token pairs, both themes
 ```
@@ -31,8 +31,11 @@ full-page screenshot with the committed baseline in `tests/visual/ui.spec.ts-sna
 `responsive.spec.ts` checks geometry at 390/768/1024/1280/1440 (drawer fully offscreen and inert,
 no horizontal scroll, composer clears the inspector dock when it is open, filters inside the viewport);
 `interactions.spec.ts` covers the palette, `?` shortcuts, `g` sequences, the skip link, graph
-selection/deep link, density persistence and the stop confirmation. `light.spec.ts` repeats the
-axe scan for every screen in the light theme.
+selection/deep link, density persistence, the stop confirmation, the header jump to the active stage,
+first-paint theme (no dark flash), placeholder contrast in both themes, one-line pipeline identifiers
+and the fact that the HITL heading never renders as a text field. `responsive.spec.ts` additionally
+proves the run brief is never covered by chrome and that the mobile send target is 44×44.
+`light.spec.ts` repeats the axe scan for every screen in the light theme.
 
 The axe results are stored as baselines too: known violations are visible debt, and any *new* rule,
 node or target fails the run. Screenshots are compared exactly (`maxDiffPixels: 0`), so the clock is

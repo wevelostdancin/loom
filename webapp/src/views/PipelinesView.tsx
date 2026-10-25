@@ -57,8 +57,12 @@ const COLUMNS: readonly DataTableColumn<PipelineSummary>[] = [
     id: "analysis_type",
     header: "Тип анализа",
     headerClassName: "pv-col-type",
-    className: "pv-type mono",
-    cell: (entry) => entry.analysis_type,
+    className: "pv-type-cell",
+    cell: (entry) => (
+      <span className="pv-type mono" title={entry.analysis_type}>
+        {entry.analysis_type}
+      </span>
+    ),
     sortValue: (entry) => entry.analysis_type,
   },
   {

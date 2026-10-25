@@ -5,6 +5,7 @@ import {
   formatBytes,
   formatDuration,
   formatTokens,
+  formatVerdict,
   plural,
   shortId,
   taskTitle,
@@ -15,6 +16,13 @@ describe("format helpers", () => {
   it("labels every lifecycle status", () => {
     expect(STATUS_LABEL.waiting_hitl).toBe("ждёт подтверждения");
     expect(Object.keys(STATUS_LABEL)).toHaveLength(6);
+  });
+
+  it("translates machine verdicts and preserves unknown values", () => {
+    expect(formatVerdict("supported")).toBe("подтверждено");
+    expect(formatVerdict("refuted")).toBe("опровергнуто");
+    expect(formatVerdict("inconclusive")).toBe("недостаточно данных");
+    expect(formatVerdict("custom")).toBe("custom");
   });
 
   it("formats durations", () => {

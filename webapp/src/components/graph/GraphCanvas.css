@@ -334,7 +334,7 @@
 }
 
 .gnode[data-kind="stage"] {
-  padding-block: 6px;
+  padding-block: 4px;
 }
 
 .gnode-gate {
@@ -360,13 +360,11 @@
   align-self: center;
   color: var(--loom-label-1);
   font-family: var(--loom-font-ui);
-  font-size: 14px;
+  font-size: var(--loom-fs-ui);
   font-weight: 500;
   line-height: 20px;
-  overflow-wrap: anywhere;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   overflow: hidden;
 }
 
@@ -389,7 +387,7 @@
   align-self: end;
   color: var(--loom-label-3);
   font-family: var(--loom-font-ui);
-  font-size: 11px;
+  font-size: var(--loom-fs-micro);
   font-variant-numeric: tabular-nums;
   line-height: 16px;
   white-space: nowrap;
@@ -398,7 +396,7 @@
 }
 
 .gnode-sub .gnode-meta {
-  font-size: 11px;
+  font-size: var(--loom-fs-micro);
   line-height: 16px;
 }
 

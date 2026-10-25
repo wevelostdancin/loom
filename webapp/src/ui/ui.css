@@ -413,8 +413,9 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  margin: 0;
-  padding: 0;
+  /* Text is 18px tall; the padding grows the hit area to 24px without moving it. */
+  margin: -3px 0;
+  padding: 3px 0;
   border: 0;
   background: none;
   color: inherit;

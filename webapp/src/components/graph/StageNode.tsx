@@ -1,6 +1,6 @@
 /**
  * Stage card. HTML inside the transformed layer — text stays real text, which
- * is what buys us 11px minimum sizes, line clamping and tabular numbers.
+ * keeps the 12px floor, one-line ellipsis and tabular numbers accessible.
  */
 
 import { NODE_STATUS_LABEL, type GraphNode } from "../../lib/events";

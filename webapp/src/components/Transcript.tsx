@@ -1,8 +1,16 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
 import type { FoldResult } from "../lib/events";
-import { plural } from "../lib/format";
+import { formatVerdict, plural } from "../lib/format";
 import {
   activeStage,
   buildTranscript,
@@ -31,6 +39,8 @@ export interface TranscriptProps {
   onOpenGraph?: (nodeId: string | null) => void;
   onRetry?: () => void;
   onOpenReport?: () => void;
+  /** Lets the header status chip jump to the stage that is running right now. */
+  jumpRef?: MutableRefObject<(() => void) | null>;
 }
 
 /** Above this many blocks the list is virtualised; below it a plain map wins. */
@@ -46,7 +56,7 @@ const VerdictRow = memo(function VerdictRow({ item }: { item: VerdictItem }) {
         <Icon name="check" size={14} />
       </span>
       <span className="tx-verdict-label">Вердикт</span>
-      <span className="tx-mono tx-verdict-value">{item.verdict}</span>
+      <span className="tx-verdict-value">{formatVerdict(item.verdict)}</span>
       {item.interventions != null ? (
         <span className="tx-verdict-meta">
           {item.interventions}{" "}
@@ -71,7 +81,7 @@ function estimateItem(item: TranscriptItem, expanded: ReadonlySet<string>): numb
     case "verdict":
       return 32 + ROW_GAP;
     case "user":
-      return 84 + ROW_GAP;
+      return 104 + ROW_GAP;
     default:
       return 72;
   }
@@ -86,6 +96,7 @@ export function Transcript({
   onOpenGraph,
   onRetry,
   onOpenReport,
+  jumpRef,
 }: TranscriptProps) {
   const session = state.current?.session ?? null;
   const items = useMemo(
@@ -186,7 +197,7 @@ export function Transcript({
     scrollMargin,
   });
 
-  const onChipClick = useCallback(() => {
+  const onJumpClick = useCallback(() => {
     if (!activeGroup) return;
     const target = rootRef.current?.querySelector<HTMLElement>(`[data-tx-id="${activeGroup.id}"]`);
     if (target) {
@@ -198,6 +209,16 @@ export function Transcript({
     const index = items.findIndex((item) => item.id === activeGroup.id);
     if (index >= 0 && virtualize) virtualizer.scrollToIndex(index, { align: "start" });
   }, [activeGroup, items, scrollTo, virtualize, virtualizer]);
+
+  // The jump affordance lives in the header chrome, not as a pill floating over
+  // the log: an overlay covered the first block and duplicated the header state.
+  useEffect(() => {
+    if (!jumpRef) return;
+    jumpRef.current = onJumpClick;
+    return () => {
+      jumpRef.current = null;
+    };
+  }, [jumpRef, onJumpClick]);
 
   const tokens = useMemo(
     () =>
@@ -270,17 +291,6 @@ export function Transcript({
 
   return (
     <div className="tx" ref={rootRef} role="log" aria-label="Ход анализа" aria-live="off">
-      {activeGroup ? (
-        <div className="tx-now-wrap">
-          <button type="button" className="tx-now" onClick={onChipClick}>
-            <span className="tx-now-dot" aria-hidden="true" />
-            <span className="tx-now-text">
-              Сейчас: {activeGroup.label} · {activeGroup.statusLabel}
-            </span>
-          </button>
-        </div>
-      ) : null}
-
       {items.length === 0 ? (
         <div className="tx-empty" aria-busy={state.loadingSession}>
           {state.loadingSession ? "Загружаем журнал…" : "Пока нет событий — анализ ещё не начался."}

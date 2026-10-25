@@ -83,8 +83,8 @@ function Welcome({
       <div className="welcome-head">
         <h1 className="welcome-title">Что проанализируем?</h1>
         <p className="welcome-sub">
-          Опишите задачу словами — Loom подберёт пайплайн из реестра, покажет план и параметры на
-          утверждение, запустит Nextflow и соберёт отчёт с провенансом.
+          Опишите задачу словами — Loom покажет план и параметры, запустит анализ и соберёт отчёт с
+          проверяемыми результатами.
         </p>
       </div>
       <Composer
@@ -133,6 +133,8 @@ export function App() {
   const [seedKey, setSeedKey] = useState(0);
   const [announcement, setAnnouncement] = useState("");
   const [confirmStop, setConfirmStop] = useState(false);
+  // Filled by Transcript while the log is mounted; the header chip calls it.
+  const transcriptJump = useRef<(() => void) | null>(null);
 
   const overlay = useMediaQuery("(max-width: 1099.98px)");
   const mobile = useMediaQuery("(max-width: 719.98px)");
@@ -346,7 +348,7 @@ export function App() {
       {
         id: "cost",
         group: "Сессия",
-        label: "Стоимость",
+        label: "Токены",
         icon: "cost",
         run: () => {
           setView("sessions");
@@ -451,7 +453,7 @@ export function App() {
     const parts = [title ?? "Loom"];
     if (status) parts.push(STATUS_LABEL[status]);
     if (state.tab !== "transcript") {
-      parts.push(state.tab === "graph" ? "Граф" : state.tab === "report" ? "Отчёт" : "Стоимость");
+      parts.push(state.tab === "graph" ? "Граф" : state.tab === "report" ? "Отчёт" : "Токены");
     }
     setAnnouncement(parts.join(". "));
   }, [title, status, state.tab, view]);
@@ -552,6 +554,7 @@ export function App() {
               }}
               onRetry={() => void actions.retrySession()}
               onOpenReport={() => void actions.setTab("report")}
+              jumpRef={transcriptJump}
             />
           </div>
         );
@@ -643,6 +646,11 @@ export function App() {
           onStop={() => setConfirmStop(true)}
           stopping={stopping}
           busy={state.loadingSession}
+          onJumpToNow={
+            state.tab === "transcript" && state.currentId
+              ? () => transcriptJump.current?.()
+              : undefined
+          }
         />
         <div
           className={`main-body${
@@ -662,14 +670,7 @@ export function App() {
           />
         ) : null}
         {composer}
-        <StatusBar
-          status={status}
-          connected={state.connected}
-          lastSeq={state.lastSeq}
-          eventCount={state.events.length}
-          cost={state.cost}
-          theme={theme}
-        />
+        <StatusBar status={status} connected={state.connected} cost={state.cost} />
       </main>
       {mobile ? <MobileNav view={view} onView={navigate} onMore={() => setSettings(true)} /> : null}
       <CommandPalette

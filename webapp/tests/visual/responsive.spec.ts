@@ -8,7 +8,7 @@
 
 import { expect, test, type Page } from "@playwright/test";
 
-import { DONE_ID, stubApi } from "./support/api";
+import { DONE_ID, WAIT_ID, stubApi } from "./support/api";
 
 const FROZEN_NOW = new Date("2026-10-23T12:00:00Z");
 
@@ -141,6 +141,18 @@ test.describe("responsive shell", () => {
     await expectInsideViewport(page, ".composer");
     await expectNoPageOverflow(page);
 
+    const send = await page.getByRole("button", { name: "Запустить анализ" }).boundingBox();
+    expect(send, "send button has a box").not.toBeNull();
+    expect(send?.width, "send target width").toBeGreaterThanOrEqual(44);
+    expect(send?.height, "send target height").toBeGreaterThanOrEqual(44);
+
+    const composerBox = await page.locator(".composer").boundingBox();
+    const navBox = await nav.boundingBox();
+    expect(
+      (navBox?.y ?? 0) - ((composerBox?.y ?? 0) + (composerBox?.height ?? 0)),
+      "composer clears the nav",
+    ).toBeGreaterThanOrEqual(8);
+
     await nav.getByRole("button", { name: "Партии" }).click();
     await expect(page.getByRole("heading", { level: 1, name: "Партии" })).toBeVisible();
     await expectNoPageOverflow(page);
@@ -152,6 +164,27 @@ test.describe("responsive shell", () => {
     const first = page.locator(".welcome-example").first();
     await first.click();
     await expect(page.getByLabel("Текст задачи")).toHaveValue(/Дифференциальная/);
+    await expectNoPageOverflow(page);
+  });
+
+  test("390: the run brief is never covered by chrome", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await open(page, `#/s/${WAIT_ID}/transcript`);
+    const brief = page.locator(".tx-brief");
+    await expect(brief).toBeVisible();
+    const hits = await brief.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      const points: [number, number][] = [
+        [rect.left + 12, rect.top + 12],
+        [rect.left + rect.width / 2, rect.top + rect.height / 2],
+        [rect.right - 12, rect.top + 12],
+      ];
+      return points.map(([x, y]) => {
+        const hit = document.elementFromPoint(x, y) as HTMLElement | null;
+        return { inside: hit ? element.contains(hit) : false, hit: hit?.className ?? null };
+      });
+    });
+    for (const hit of hits) expect(hit, `overlapped by ${hit.hit}`).toMatchObject({ inside: true });
     await expectNoPageOverflow(page);
   });
 });

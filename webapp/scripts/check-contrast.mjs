@@ -100,6 +100,8 @@ const PAIRS = [
   { fg: "--loom-label-caption", bg: "--loom-bg-base", min: 4.5 },
   { fg: "--loom-label-caption", bg: "--loom-bg-l1", min: 4.5 },
   { fg: "--loom-label-caption", bg: "--loom-sidebar-fill", min: 4.5 },
+  { fg: "--loom-placeholder", bg: "--loom-input-bg", min: 4.5 },
+  { fg: "--loom-placeholder", bg: "--loom-sidebar-fill", min: 4.5 },
   { fg: "--loom-label-on-active", bg: "--loom-active", over: "--loom-bg-base", min: 4.5 },
   { fg: "--loom-success-text", bg: "--loom-bg-base", min: 4.5 },
   { fg: "--loom-success-text", bg: "--loom-bg-l1", min: 4.5 },

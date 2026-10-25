@@ -104,15 +104,15 @@
   --loom-lh-reading: 26px;
   --loom-fs-meta: 12px;
   --loom-lh-meta: 18px;
-  --loom-fs-ui: 13px;
+  --loom-fs-ui: 14px;
   --loom-lh-ui: 20px;
-  /* Tool rows are a size 13 but a 24px rhythm (they sit on the message grid). */
-  --loom-fs-row: 13px;
+  /* Tool rows use the UI size on the message grid's 24px rhythm. */
+  --loom-fs-row: 14px;
   --loom-lh-row: 24px;
   --loom-fs-caption: 12px;
   --loom-lh-caption: 18px;
-  --loom-fs-micro: 11px;
-  --loom-lh-micro: 16px;
+  --loom-fs-micro: 12px;
+  --loom-lh-micro: 18px;
   --loom-fs-code: calc(var(--loom-code-font-size) + var(--loom-code-delta));
   --loom-lh-code: calc(19px + var(--loom-code-delta));
 
@@ -175,6 +175,8 @@
   --loom-label-2: var(--loom-bluish-300);
   --loom-label-3: var(--loom-bluish-400);
   --loom-label-caption: var(--loom-bluish-625);
+  /* Placeholder text sits on --loom-input-bg, not on the page: label-3 keeps it ≥ AA. */
+  --loom-placeholder: var(--loom-label-3);
   --loom-label-dimmed: var(--loom-bluish-750);
   --loom-label-on-primary: var(--loom-bluish-1000);
   --loom-label-on-active: #c9cdd4;
@@ -246,6 +248,7 @@
   --loom-label-2: var(--loom-bluish-700);
   --loom-label-3: #4b5563;
   --loom-label-caption: #6b7280;
+  --loom-placeholder: var(--loom-label-3);
   --loom-label-dimmed: #9ca3af;
   --loom-label-on-primary: #fff;
   --loom-label-on-active: #374151;

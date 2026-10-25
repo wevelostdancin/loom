@@ -90,6 +90,7 @@ export function SettingsDialog({
         <div className="dialog-body">
           <section className="settings-section">
             <div className="settings-label">Внешний вид</div>
+            <p className="settings-help">Тема и плотность интерфейса.</p>
             <div className="settings-row">
               <div className="segmented" role="group" aria-label="Тема">
                 <button
@@ -134,17 +135,23 @@ export function SettingsDialog({
 
           <section className="settings-section">
             <div className="settings-label">Сервер</div>
-            <div className="settings-text">
-              Режим доступа: {state.auth?.open_mode ? "без токена (локальный)" : "по токену"}
-              <br />
-              Анализов в базе: {state.sessionsTotal}
+            <p className="settings-help">Подключение и объём локальных данных.</p>
+            <dl className="settings-facts">
+              <div>
+                <dt>Доступ</dt>
+                <dd>{state.auth?.open_mode ? "без токена" : "по токену"}</dd>
+              </div>
+              <div>
+                <dt>Анализов</dt>
+                <dd>{state.sessionsTotal}</dd>
+              </div>
               {version ? (
-                <>
-                  <br />
-                  Версия: {version}
-                </>
+                <div>
+                  <dt>Версия</dt>
+                  <dd>{version}</dd>
+                </div>
               ) : null}
-            </div>
+            </dl>
             <div className="settings-row">
               <button
                 type="button"
@@ -159,13 +166,14 @@ export function SettingsDialog({
                   }
                 }}
               >
-                Проверить /health
+                Проверить подключение
               </button>
             </div>
           </section>
 
           <section className="settings-section">
             <div className="settings-label">Партии</div>
+            <p className="settings-help">Служебная сводка о последней партии.</p>
             <div className="settings-row">
               <button
                 type="button"
@@ -187,7 +195,7 @@ export function SettingsDialog({
                   }
                 }}
               >
-                {batching ? "Проверяю…" : "Последняя партия"}
+                {batching ? "Проверяю…" : "Показать последнюю партию"}
               </button>
               <button type="button" className="btn btn-ghost btn-sm" onClick={onShortcuts}>
                 <Icon name="keyboard" size={14} /> Клавиши
@@ -197,9 +205,17 @@ export function SettingsDialog({
           </section>
 
           <section className="settings-section settings-section-danger">
-            <button type="button" className="btn btn-danger" onClick={() => void actions.logout()}>
-              Выйти из сессии
-            </button>
+            <div className="settings-label">Сессия</div>
+            <p className="settings-help">Выйти из Loom на этом устройстве.</p>
+            <div className="settings-row">
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => void actions.logout()}
+              >
+                Выйти из сессии
+              </button>
+            </div>
           </section>
         </div>
       </div>

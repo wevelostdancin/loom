@@ -1,7 +1,7 @@
 import { memo } from "react";
 
 import { formatSeconds, type CompletionItem, type ProcessesItem } from "../../lib/transcript/group";
-import { formatTokens, plural } from "../../lib/format";
+import { formatTokens, formatVerdict, plural } from "../../lib/format";
 import { Icon } from "../Icons";
 
 export interface CompletionCardProps {
@@ -45,6 +45,10 @@ export const CompletionCard = memo(function CompletionCard({
       ? `${item.processCount} ${plural(item.processCount, "процесс", "процесса", "процессов")}`
       : null,
     item.durationLabel,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const details = [
     tokens ? `${formatTokens(tokens)} ток.` : null,
     computeSeconds ? `${formatSeconds(computeSeconds)} CPU` : null,
   ]
@@ -60,12 +64,18 @@ export const CompletionCard = memo(function CompletionCard({
         <h3 className="tx-done-title">{title}</h3>
         {item.verdict ? (
           <span className="tx-verdict" data-tone={item.verdict === "supported" ? "ok" : "neutral"}>
-            вердикт <span className="tx-mono">{item.verdict}</span>
+            вердикт <span>{formatVerdict(item.verdict)}</span>
           </span>
         ) : null}
       </div>
       {meta ? <p className="tx-done-meta">{meta}</p> : null}
       <p className="tx-done-status">{STATUS_TEXT[item.status]}</p>
+      {details ? (
+        <details className="tx-done-details">
+          <summary>Подробности</summary>
+          <p className="tx-done-details-body">{details}</p>
+        </details>
+      ) : null}
       {item.error ? <p className="tx-done-error">{item.error}</p> : null}
       {onOpenReport || onRetry ? (
         <div className="tx-done-actions">

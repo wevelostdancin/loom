@@ -214,8 +214,11 @@ pre,
   font-size: var(--loom-fs-ui);
 }
 
-.search input::placeholder {
-  color: var(--loom-label-caption);
+/* Placeholder ink is a token: the default UA grey sat below AA on --loom-input-bg. */
+input::placeholder,
+textarea::placeholder {
+  color: var(--loom-placeholder);
+  opacity: 1;
 }
 
 /* The input resets its own outline (above), so the wrapper carries the ring. */
@@ -237,8 +240,8 @@ pre,
 
 .filter-chip {
   flex: 0 0 auto;
-  height: 24px;
-  padding: 0 9px;
+  height: 28px;
+  padding: 0 10px;
   border: 0;
   border-radius: var(--loom-r-pill);
   background: var(--loom-tag-bg);
@@ -271,9 +274,9 @@ pre,
 .session-group {
   padding: 12px 8px 4px;
   font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+  font-weight: 500;
   color: var(--loom-label-caption);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
 }
 
 .session-item {
@@ -281,7 +284,7 @@ pre,
   grid-template-columns: 8px minmax(0, 1fr);
   gap: 8px;
   width: 100%;
-  padding: 8px 8px;
+  padding: 6px 8px;
   border: 0;
   border-radius: var(--loom-r-sm);
   background: transparent;
@@ -459,10 +462,6 @@ pre,
   color: var(--loom-label-1);
   font-size: var(--loom-fs-body);
   line-height: var(--loom-lh-body);
-}
-
-.composer textarea::placeholder {
-  color: var(--loom-label-caption);
 }
 
 .composer-tools {
@@ -643,6 +642,24 @@ pre,
 .chip[data-tone="err"] {
   color: var(--loom-error);
   background: var(--loom-error-weak);
+}
+
+.chip-jump {
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  font-family: var(--loom-font-ui);
+  font-size: var(--loom-fs-micro);
+  cursor: pointer;
+  transition: background var(--loom-t-fast) var(--loom-ease);
+}
+
+.chip-jump:hover {
+  background: var(--loom-hover-accent);
+}
+
+.chip-jump svg {
+  opacity: 0.7;
 }
 
 .chip[data-tone="wait"],

@@ -19,7 +19,8 @@ if (!existsSync(source)) {
   console.error(`missing token source: ${source}`);
   process.exit(1);
 }
-const expected = banner + readFileSync(source, "utf8");
+const sourceText = readFileSync(source, "utf8");
+const expected = banner + (sourceText.endsWith("\n") ? sourceText : `${sourceText}\n`);
 
 if (check) {
   const actual = existsSync(target) ? readFileSync(target, "utf8") : "";
