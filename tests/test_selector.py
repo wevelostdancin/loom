@@ -118,7 +118,11 @@ def make_selector_service(tmp_path, selector_responses: list[str]):
     """
     make_registry(tmp_path)
     config = LoomConfig(
-        db_path=str(tmp_path / "loom.db"), registry_path=str(tmp_path / "pipelines")
+        db_path=str(tmp_path / "loom.db"),
+        registry_path=str(tmp_path / "pipelines"),
+        # The explore-mode human confirmation has its own test (test_pilot.py);
+        # these tests pin selector mechanics, not the pilot gate.
+        explore_requires_pipeline_approval=False,
     )
     store = SessionStore(config.db_path)
     runner = FakeRunner()

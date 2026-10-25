@@ -15,4 +15,5 @@ class AnalysisType(StrEnum):
     METAGENOMICS_16S = "metagenomics_16s"
     VARIANT_CALLING = "variant_calling"
     GWAS = "gwas"
+    QC_ASSESSMENT = "qc_assessment"
     # расширяется по карте разнообразия; пайплайн ссылается только на enum

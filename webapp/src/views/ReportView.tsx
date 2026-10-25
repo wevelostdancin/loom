@@ -2,8 +2,10 @@ import { useEffect, useMemo, useState, type ComponentProps } from "react";
 import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
-import { artifactPath } from "../api/client";
+import { api, artifactPath } from "../api/client";
+import { AssistantDialog } from "../components/AssistantDialog";
 import { Icon } from "../components/Icons";
+import { ShareDialog } from "../components/ShareDialog";
 import type { AppState } from "../store/appStore";
 import { Button, buttonClassName } from "../ui/Button";
 import { EmptyState } from "../ui/EmptyState";
@@ -26,6 +28,8 @@ type HeadingProps = ComponentProps<"h2"> & ExtraProps;
 export function ReportView({ state, onReload }: { state: AppState; onReload: () => void }) {
   const [copyState, setCopyState] = useState<CopyState>("idle");
   const [sectionCopy, setSectionCopy] = useState<{ id: string; ok: boolean } | null>(null);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [assistantKind, setAssistantKind] = useState<"design" | "biology" | null>(null);
   const report = state.report;
   const sessionId = state.current?.session.session_id ?? null;
   const hasReport = state.current?.session.has_report ?? false;
@@ -139,13 +143,48 @@ export function ReportView({ state, onReload }: { state: AppState; onReload: () 
         id="report-title"
         className="report-header"
         title="Отчёт"
-        description={hasReport ? "Markdown · сформирован" : "Markdown · ещё не готов"}
+        description={hasReport ? "Markdown · готов" : "Markdown · ещё не готов"}
         actions={
           <div className="report-actions">
             <Button variant="ghost" size="sm" onClick={onReload} disabled={state.reportLoading}>
               <Icon name="refresh" size={14} />
               {state.reportLoading ? "Обновляю…" : "Обновить"}
             </Button>
+            {sessionId ? (
+              <a
+                className={buttonClassName({ variant: "ghost", size: "sm" })}
+                href={api.exportUrl(sessionId)}
+                download={`loom-${sessionId.slice(0, 8)}.zip`}
+                title="Скачать пакет: отчёт, verdict, RO-Crate, аудит и manifest"
+              >
+                <Icon name="download" size={14} />
+                Экспорт
+              </a>
+            ) : null}
+            {sessionId ? (
+              <Button variant="ghost" size="sm" onClick={() => setAssistantKind("design")}>
+                <Icon name="list" size={14} />
+                Дизайн
+              </Button>
+            ) : null}
+            {sessionId ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setAssistantKind("biology")}
+                disabled={!hasReport}
+                title={hasReport ? "Биологическая интерпретация" : "Сначала нужен отчёт"}
+              >
+                <Icon name="report" size={14} />
+                Биология
+              </Button>
+            ) : null}
+            {sessionId ? (
+              <Button variant="ghost" size="sm" onClick={() => setShareOpen(true)}>
+                <Icon name="share" size={14} />
+                Поделиться
+              </Button>
+            ) : null}
             {downloadHref ? (
               <a
                 className={buttonClassName({ variant: "ghost", size: "sm" })}
@@ -240,6 +279,19 @@ export function ReportView({ state, onReload }: { state: AppState; onReload: () 
           />
         )}
       </div>
+      {shareOpen && sessionId ? (
+        <ShareDialog sessionId={sessionId} onClose={() => setShareOpen(false)} />
+      ) : null}
+      {assistantKind && sessionId ? (
+        <AssistantDialog
+          sessionId={sessionId}
+          initialKind={assistantKind}
+          taskText={state.current?.session.task_text ?? null}
+          analysisYaml={state.current?.analysis_yaml ?? null}
+          dataDir={state.current?.session.data_dir ?? null}
+          onClose={() => setAssistantKind(null)}
+        />
+      ) : null}
     </section>
   );
 }

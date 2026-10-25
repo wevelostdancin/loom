@@ -28,8 +28,9 @@ from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import MemorySaver
 
 from loom.core.agent_graph import HitlConfig, build_graph, run
-from loom.core.execution import execute
+from loom.core.execution import ExecutionContext, execute
 from loom.core.prompts.system import SYSTEM_PROMPT
+from loom.core.sandbox import SandboxPolicy
 from tests.conftest import FakeLLM
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -65,11 +66,11 @@ def _passthrough(state):
     return state
 
 
-def _make_graph(llm: FakeLLM):
+def _make_graph(llm: FakeLLM, execute_fn=execute):
     return build_graph(
         llm=llm,
         system_prompt=SYSTEM_PROMPT,
-        execute_fn=execute,  # real code execution in the persistent REPL
+        execute_fn=execute_fn,  # real sandboxed code execution
         run_pipeline_fn=_passthrough,  # no pipeline in this scenario
         select_pipeline_fn=_passthrough,
         plan_fn=_passthrough,
@@ -105,7 +106,14 @@ def test_csv_stats_end_to_end(tmp_path):
             AIMessage(content=f"Done.\n<solution>{solution_text}</solution>"),
         ]
     )
-    graph = _make_graph(llm)
+    # The CSV is outside the default sandbox workspace; explicitly allow the
+    # test directory as a read-only root, mirroring a mounted data volume.
+    context = ExecutionContext(
+        SandboxPolicy(read_roots=(tmp_path,), workspace=tmp_path / "sandbox")
+    )
+    graph = _make_graph(
+        llm, lambda code, timeout_s: execute(code, timeout_s=timeout_s, context=context)
+    )
 
     updates = list(run(graph, SESSION_ID, "Посчитай описательную статистику по CSV"))
 

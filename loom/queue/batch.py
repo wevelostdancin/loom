@@ -64,6 +64,9 @@ def create_batch(
     analysis_yamls: Sequence[str],
     *,
     priority: int = BATCH_PRIORITY,
+    modes: Sequence[str] | None = None,
+    pipelines: Sequence[str | None] | None = None,
+    actor: str | None = None,
 ) -> Batch:
     """Create one session per analysis.yaml and enqueue it (§9.1).
 
@@ -81,7 +84,14 @@ def create_batch(
     entries = [(uuid.uuid4().hex, analysis_yaml) for analysis_yaml in analysis_yamls]
     # One transaction: a mid-batch failure must not leave sessions queued under
     # a batch id the client never received.
-    store.create_batch_sessions(entries, batch_id=batch_id, priority=priority)
+    store.create_batch_sessions(
+        entries,
+        batch_id=batch_id,
+        priority=priority,
+        modes=list(modes) if modes is not None else None,
+        pipelines=list(pipelines) if pipelines is not None else None,
+        actor=actor,
+    )
     return Batch(batch_id=batch_id, session_ids=[session_id for session_id, _ in entries])
 
 

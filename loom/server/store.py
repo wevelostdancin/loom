@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS verdicts (
   verdict TEXT,
   thresholds TEXT,
   interventions_count INTEGER,
+  category TEXT DEFAULT 'reproducibility',
   created_at TEXT
 );
 
@@ -88,6 +89,42 @@ CREATE TABLE IF NOT EXISTS costs (
   output_tokens INTEGER,
   compute_seconds REAL
 );
+
+-- Pilot collaboration: a read-only, expiring link to one report. Only the
+-- SHA-256 of the bearer token is stored, so a database leak does not leak links.
+CREATE TABLE IF NOT EXISTS share_links (
+  token_hash TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  actor TEXT,
+  created_at TEXT,
+  expires_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_share_session ON share_links (session_id);
+
+-- Pilot audit trail: one row per human action, attributed to the configured
+-- actor. Single-user today, but the structure is the RBAC-ready audit record.
+CREATE TABLE IF NOT EXISTS audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor TEXT,
+  action TEXT,
+  session_id TEXT,
+  detail TEXT,
+  created_at TEXT
+);
+
+-- On-demand assistant outputs: experiment design and biological
+-- interpretation. session_id is NULL for a standalone design draft.
+CREATE TABLE IF NOT EXISTS assistant_outputs (
+  id TEXT PRIMARY KEY,
+  session_id TEXT,
+  kind TEXT,
+  content TEXT,
+  actor TEXT,
+  created_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_assistant_session ON assistant_outputs (session_id);
 """
 
 
@@ -120,6 +157,34 @@ def _migrate_sessions_add_manifest_dir(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sessions ADD COLUMN manifest_dir TEXT")
 
 
+#: Columns added by the pilot release. ``mode`` defaults to ``explore`` for
+#: pre-existing rows: nothing that already ran can claim a reproduce verdict.
+_PILOT_COLUMNS: dict[str, str] = {
+    "mode": "TEXT NOT NULL DEFAULT 'explore'",
+    "data_dir": "TEXT",
+    "actor": "TEXT",
+    "pipeline_name": "TEXT",
+    "legal_hold": "INTEGER NOT NULL DEFAULT 0",
+}
+
+
+def _migrate_verdicts_add_category(conn: sqlite3.Connection) -> None:
+    """Add verdicts.category to databases created before QC verdicts."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(verdicts)")}
+    if "category" not in columns:
+        conn.execute(
+            "ALTER TABLE verdicts ADD COLUMN category TEXT DEFAULT 'reproducibility'"
+        )
+
+
+def _migrate_sessions_add_pilot_columns(conn: sqlite3.Connection) -> None:
+    """Add the pilot columns to a database created by an earlier release."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+    for name, declaration in _PILOT_COLUMNS.items():
+        if name not in columns:
+            conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} {declaration}")
+
+
 def _now() -> str:
     """Current time as an ISO-8601 UTC string."""
     return datetime.now(UTC).isoformat()
@@ -150,6 +215,8 @@ class SessionStore:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(_SCHEMA)
             _migrate_sessions_add_manifest_dir(self._conn)
+            _migrate_sessions_add_pilot_columns(self._conn)
+            _migrate_verdicts_add_category(self._conn)
             _migrate_costs_drop_cost_usd(self._conn)
             self._conn.commit()
 
@@ -163,14 +230,25 @@ class SessionStore:
         analysis_yaml: str | None = None,
         batch_id: str | None = None,
         manifest_dir: str | None = None,
+        *,
+        mode: str = "explore",
+        data_dir: str | None = None,
+        actor: str | None = None,
+        pipeline_name: str | None = None,
     ) -> None:
-        """Insert a new session row with ``status='pending'``."""
+        """Insert a new session row with ``status='pending'``.
+
+        ``mode`` is the pilot's trust contract: ``reproduce`` runs an explicit
+        manifest and may carry an authoritative verdict; ``explore`` runs are
+        explicitly non-authoritative.
+        """
         now = _now()
         with self._lock:
             self._conn.execute(
                 "INSERT INTO sessions (session_id, batch_id, source, task_text,"
-                " analysis_yaml, manifest_dir, status, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " analysis_yaml, manifest_dir, status, created_at, updated_at,"
+                " mode, data_dir, actor, pipeline_name)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     session_id,
                     batch_id,
@@ -181,6 +259,10 @@ class SessionStore:
                     "pending",
                     now,
                     now,
+                    mode,
+                    data_dir,
+                    actor,
+                    pipeline_name,
                 ),
             )
             self._conn.commit()
@@ -271,7 +353,14 @@ class SessionStore:
         return True
 
     def create_batch_sessions(
-        self, entries: list[tuple[str, str]], *, batch_id: str, priority: int
+        self,
+        entries: list[tuple[str, str]],
+        *,
+        batch_id: str,
+        priority: int,
+        modes: list[str] | None = None,
+        pipelines: list[str | None] | None = None,
+        actor: str | None = None,
     ) -> None:
         """Insert N sessions and their queue rows in ONE transaction (§9.1).
 
@@ -281,11 +370,11 @@ class SessionStore:
         now = _now()
         with self._lock:
             try:
-                for session_id, analysis_yaml in entries:
+                for index, (session_id, analysis_yaml) in enumerate(entries):
                     self._conn.execute(
                         "INSERT INTO sessions (session_id, batch_id, source, task_text,"
-                        " analysis_yaml, status, created_at, updated_at)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        " analysis_yaml, status, created_at, updated_at, mode, actor,"
+                        " pipeline_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             session_id,
                             batch_id,
@@ -295,6 +384,9 @@ class SessionStore:
                             "pending",
                             now,
                             now,
+                            (modes[index] if modes else "explore"),
+                            actor,
+                            pipelines[index] if pipelines else None,
                         ),
                     )
                     self._conn.execute(
@@ -395,6 +487,251 @@ class SessionStore:
                 f"SELECT COUNT(*) AS n FROM sessions s{where}", tuple(params)
             ).fetchone()["n"]
         return [dict(row) for row in rows], int(total)
+
+    # -- pilot: modes, sharing, retention, audit ---------------------------------
+
+    def set_manifest_dir(self, session_id: str, manifest_dir: str | None) -> None:
+        """Persist the anchor for relative analysis paths (selected data folder)."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE sessions SET manifest_dir = ?, updated_at = ? WHERE session_id = ?",
+                (manifest_dir, _now(), session_id),
+            )
+            self._conn.commit()
+        if cursor.rowcount == 0:
+            raise ValueError(f"unknown session: {session_id}")
+
+    def set_data_dir(self, session_id: str, data_dir: str | None) -> None:
+        """Persist the folder picked from a configured data root."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE sessions SET data_dir = ?, updated_at = ? WHERE session_id = ?",
+                (data_dir, _now(), session_id),
+            )
+            self._conn.commit()
+        if cursor.rowcount == 0:
+            raise ValueError(f"unknown session: {session_id}")
+
+    def set_pipeline_name(self, session_id: str, pipeline_name: str) -> None:
+        """Remember the pipeline a session runs (used by the estimate endpoint)."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sessions SET pipeline_name = ?, updated_at = ? WHERE session_id = ?",
+                (pipeline_name, _now(), session_id),
+            )
+            self._conn.commit()
+
+    def set_legal_hold(self, session_id: str, held: bool) -> None:
+        """Pin a session against retention deletion.
+
+        Deliberately does not bump updated_at: pinning a run is a policy
+        action, not run activity, and must not reset its retention age.
+        """
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE sessions SET legal_hold = ? WHERE session_id = ?",
+                (1 if held else 0, session_id),
+            )
+            self._conn.commit()
+        if cursor.rowcount == 0:
+            raise ValueError(f"unknown session: {session_id}")
+
+    def list_hitl_inbox(self) -> list[dict]:
+        """Every run waiting for a human, oldest first (pilot HITL inbox).
+
+        Returns:
+            Session rows decorated with pending_type, pending_content
+            (JSON string) and waiting_since.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT s.*, p.type AS pending_type, p.content AS pending_content,"
+                " p.created_at AS waiting_since"
+                " FROM sessions s JOIN hitl_pending p ON p.session_id = s.session_id"
+                " WHERE s.status = 'waiting_hitl'"
+                " ORDER BY p.created_at ASC, s.session_id ASC"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def estimate_for_pipeline(self, pipeline_name: str) -> list[float]:
+        """Historical wall-clock seconds for finished runs of one pipeline.
+
+        Only completed drives with a positive compute_seconds row count: a run
+        that died before spending compute must not lower the estimate.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT s.session_id, SUM(c.compute_seconds) AS seconds"
+                " FROM sessions s LEFT JOIN costs c ON c.session_id = s.session_id"
+                " WHERE s.pipeline_name = ? AND s.status IN ('done', 'failed')"
+                " GROUP BY s.session_id"
+                " HAVING SUM(c.compute_seconds) > 0",
+                (pipeline_name,),
+            ).fetchall()
+        return [float(row["seconds"]) for row in rows]
+
+    def create_share_link(
+        self, session_id: str, token_hash: str, expires_at: str, actor: str | None
+    ) -> None:
+        """Persist a read-only share link (the token itself is never stored)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO share_links (token_hash, session_id, actor, created_at, expires_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (token_hash, session_id, actor, _now(), expires_at),
+            )
+            self._conn.commit()
+
+    def find_share_link(self, token_hash: str, *, now_iso: str) -> dict | None:
+        """Active (unexpired) share link by token hash, or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM share_links WHERE token_hash = ? AND expires_at > ?",
+                (token_hash, now_iso),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_share_links(self, session_id: str) -> list[dict]:
+        """Share links of one session, newest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM share_links WHERE session_id = ? ORDER BY created_at DESC",
+                (session_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def revoke_share_links(self, session_id: str) -> int:
+        """Drop every share link of a session; returns the deleted row count."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "DELETE FROM share_links WHERE session_id = ?", (session_id,)
+            )
+            self._conn.commit()
+        return int(cursor.rowcount)
+
+    def add_audit(
+        self,
+        actor: str,
+        action: str,
+        session_id: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        """Append one attributed human action (pilot audit trail)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO audit (actor, action, session_id, detail, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (actor, action, session_id, detail, _now()),
+            )
+            self._conn.commit()
+
+    def add_assistant_output(
+        self,
+        output_id: str,
+        kind: str,
+        content_json: str,
+        actor: str | None,
+        session_id: str | None = None,
+    ) -> None:
+        """Persist an on-demand design/biological-interpretation result."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO assistant_outputs (id, session_id, kind, content, actor, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (output_id, session_id, kind, content_json, actor, _now()),
+            )
+            self._conn.commit()
+
+    def get_assistant_output(self, output_id: str) -> dict | None:
+        """One assistant result by id."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM assistant_outputs WHERE id = ?", (output_id,)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_assistant_outputs(
+        self,
+        *,
+        session_id: str | None = None,
+        kind: str | None = None,
+        limit: int = 20,
+    ) -> list[dict]:
+        """Newest assistant results, optionally filtered by session/kind."""
+        clauses: list[str] = []
+        params: list[object] = []
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM assistant_outputs{where} ORDER BY created_at DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_audit(self, *, limit: int = 100, session_id: str | None = None) -> list[dict]:
+        """Newest audit rows, optionally for one session."""
+        query = "SELECT * FROM audit"
+        params: tuple = ()
+        if session_id is not None:
+            query += " WHERE session_id = ?"
+            params = (session_id,)
+        query += " ORDER BY id DESC LIMIT ?"
+        with self._lock:
+            rows = self._conn.execute(query, (*params, limit)).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_retention_candidates(self, *, before_iso: str, now_iso: str) -> list[dict]:
+        """Terminal sessions whose last update is older than the cutoff.
+
+        Each row carries active_shares: the retention service refuses to
+        delete a run that someone can still open through a live link.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT s.*,"
+                " (SELECT COUNT(*) FROM share_links l WHERE l.session_id = s.session_id"
+                "   AND l.expires_at > ?) AS active_shares"
+                " FROM sessions s"
+                " WHERE s.status IN ('done', 'failed', 'cancelled')"
+                "   AND s.updated_at < ?"
+                " ORDER BY s.updated_at ASC",
+                (now_iso, before_iso),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_session(self, session_id: str) -> bool:
+        """Delete every row of a session (artifacts are removed by the caller).
+
+        Audit rows are intentionally kept: deleting a run must not erase the
+        record that it existed and who removed it.
+        """
+        with self._lock:
+            try:
+                for table in (
+                    "queue",
+                    "hitl_pending",
+                    "verdicts",
+                    "artifacts",
+                    "costs",
+                    "events",
+                    "share_links",
+                    "assistant_outputs",
+                ):
+                    self._conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
+                cursor = self._conn.execute(
+                    "DELETE FROM sessions WHERE session_id = ?", (session_id,)
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return cursor.rowcount > 0
 
     def list_batches(self, *, limit: int = 20) -> list[dict]:
         """Recent batches with per-status counts (web UI «Батч» view).
@@ -556,14 +893,26 @@ class SessionStore:
     # -- verdicts ----------------------------------------------------------------
 
     def save_verdict(
-        self, session_id: str, verdict: str, thresholds_json: str, interventions_count: int
+        self,
+        session_id: str,
+        verdict: str,
+        thresholds_json: str,
+        interventions_count: int,
+        category: str = "reproducibility",
     ) -> None:
         """Append a verdict row (audit trail, §11)."""
         with self._lock:
             self._conn.execute(
                 "INSERT INTO verdicts (session_id, verdict, thresholds,"
-                " interventions_count, created_at) VALUES (?, ?, ?, ?, ?)",
-                (session_id, verdict, thresholds_json, interventions_count, _now()),
+                " interventions_count, category, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    verdict,
+                    thresholds_json,
+                    interventions_count,
+                    category,
+                    _now(),
+                ),
             )
             self._conn.commit()
 

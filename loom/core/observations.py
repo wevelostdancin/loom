@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 __all__ = ["STAGES", "STATUSES", "StageResult", "render_stage_observation"]
 
 #: Allowed stage names (plan §2.1).
-STAGES = ("plan", "params", "run", "interpret")
+STAGES = ("plan", "params", "qc_preflight", "run", "interpret")
 
 #: Allowed stage statuses (plan §2.1).
 STATUSES = ("ok", "needs_hitl", "failed")

@@ -68,6 +68,14 @@ _API_PREFIXES = (
     "docs",
     "redoc",
     "openapi.json",
+    "inbox",
+    "data",
+    "retention",
+    "audit",
+    "demo",
+    "pilot",
+    "share",
+    "assistant",
 )
 
 
@@ -142,6 +150,12 @@ class SessionSummary(BaseModel):
     updated_at: str | None = None
     pending_type: str | None = None
     has_report: bool = False
+    #: Pilot trust contract: reproduce (authoritative) or explore.
+    mode: str | None = None
+    actor: str | None = None
+    pipeline_name: str | None = None
+    data_dir: str | None = None
+    legal_hold: bool = False
 
 
 class SessionListResponse(BaseModel):
@@ -300,6 +314,11 @@ def _summary(row: dict[str, Any]) -> SessionSummary:
         updated_at=row.get("updated_at"),
         pending_type=row.get("pending_type"),
         has_report=bool(row.get("has_report")),
+        mode=row.get("mode"),
+        actor=row.get("actor"),
+        pipeline_name=row.get("pipeline_name"),
+        data_dir=row.get("data_dir"),
+        legal_hold=bool(row.get("legal_hold")),
     )
 
 
@@ -381,6 +400,9 @@ def build_public_router(config: LoomConfig) -> APIRouter:
             "authenticated": authenticated,
             "open_mode": open_mode,
             "cookie": SESSION_COOKIE,
+            # Explicit pilot contract: one trusted user, not an admin role.
+            "mode": "pilot_single_user",
+            "actor": config.actor,
         }
 
     @router.post("/auth/session")
@@ -440,7 +462,6 @@ def build_private_router(
         ``POST /sessions/{session_id}/cancel``.
 
     """
-    del config  # reserved for feature flags; keeps the call site explicit
     router = APIRouter(tags=["web"], dependencies=[Depends(verify)])
 
     @router.get("/sessions", response_model=SessionListResponse)
@@ -516,6 +537,7 @@ def build_private_router(
             status = runner.cancel_session(session_id)
         except ValueError:  # deleted between the 404 check and the service call
             raise HTTPException(status_code=404, detail=f"unknown session: {session_id}") from None
+        store.add_audit(config.actor, "session.cancel", session_id, f"status={status}")
         return SessionCancelResponse(session_id=session_id, status=status)
 
     @router.get("/sessions/{session_id}/journal", response_model=JournalPage)

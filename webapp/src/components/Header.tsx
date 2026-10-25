@@ -1,5 +1,6 @@
-import type { SessionStatus, TabKey } from "../api/types";
+import type { RunMode, SessionStatus, TabKey } from "../api/types";
 import { STATUS_LABEL, STATUS_TONE, formatRelative, taskTitle } from "../lib/format";
+import { MODE_LABEL, modeOf } from "../lib/mode";
 import { Icon } from "./Icons";
 
 export const TABS: { key: TabKey; label: string }[] = [
@@ -27,10 +28,12 @@ export function Header({
   stopping,
   busy,
   onJumpToNow,
+  mode,
 }: {
   title: string | null;
   status: SessionStatus | null;
   sessionId: string | null;
+  mode?: RunMode | null;
   updatedAt: string | null;
   connected: boolean;
   tab: TabKey;
@@ -105,6 +108,19 @@ export function Header({
                     {STATUS_LABEL[status]}
                   </span>
                 )
+              ) : null}
+              {mode ? (
+                <span
+                  className="chip chip-mode"
+                  data-mode={modeOf(mode)}
+                  title={
+                    modeOf(mode) === "reproduce"
+                      ? "Авторитетное воспроизведение: verdict и RO-Crate имеют силу"
+                      : "Исследовательский запуск: воспроизводимость не заявляется"
+                  }
+                >
+                  {MODE_LABEL[modeOf(mode)]}
+                </span>
               ) : null}
               {updatedAt ? <span className="hide-sm">{formatRelative(updatedAt)}</span> : null}
               <span

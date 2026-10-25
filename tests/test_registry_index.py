@@ -20,7 +20,10 @@ def index() -> RegistryIndex:
 class TestRegistryIndexOnRealPipelines:
     def test_entries_contains_rnaseq_de_rice(self, index: RegistryIndex) -> None:
         entries = index.entries()
-        assert len(entries) == 2
+        assert len(entries) == 3
+        qc = index.get("qc-fastq")
+        assert qc.analysis_type == AnalysisType.QC_ASSESSMENT
+        assert qc.reference_required is False
         entry = next(e for e in entries if e.name == "rnaseq-de-rice")
         assert entry.version == "1.0.0"
         assert entry.analysis_type == AnalysisType.RNASEQ_DE

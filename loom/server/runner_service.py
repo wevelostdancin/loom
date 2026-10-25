@@ -32,6 +32,7 @@ background ``tail_trace`` poller during the Nextflow run (§8),
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import logging
@@ -53,6 +54,7 @@ from loom.app.session_graph import RunResult, build_session_graph, make_stage_no
 from loom.core.agent_graph import AgentState, HitlConfig
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.core.execution import ExecutionContext, make_execute_fn
+from loom.core.sandbox import sandbox_policy_for
 from loom.llm.cost import (
     CostTrackingLLM,
     detect_provider,
@@ -262,7 +264,12 @@ class SessionRunnerService:
                     )
             self.store.clear_pending(session_id)
             self.store.update_status(session_id, "running")
-            self._submit(session_id, _MODE_RESUME, approve_content=content)
+            payload = dict(content or {})
+            if type == "qc_gate":
+                # Human override: the QC gate is acknowledged, the main run
+                # proceeds even when the QC verdict was warn/fail.
+                payload["qc_approved"] = True
+            self._submit(session_id, _MODE_RESUME, approve_content=payload)
 
     def reject(self, session_id: str, type: str, comment: str) -> None:
         """Reject the pending step: comment → HumanMessage → previous stage (§4).
@@ -462,8 +469,16 @@ class SessionRunnerService:
                 )
             else:
                 analysis = AnalysisSpec.model_validate(yaml.safe_load(stored))
-        analysis = _resolve_manifest_inputs(analysis, session.get("manifest_dir"))
-        registry = RegistryIndex(self.config.registry_path)
+        manifest_dir = session.get("manifest_dir")
+        analysis = _resolve_manifest_inputs(analysis, manifest_dir)
+        registry_path = self.config.registry_path
+        if manifest_dir:
+            # A self-contained bundle may carry its own registry (the demo
+            # fixture does); the global registry remains the fallback.
+            local_registry = Path(manifest_dir) / "registry"
+            if local_registry.is_dir():
+                registry_path = str(local_registry)
+        registry = RegistryIndex(registry_path)
         if analysis.pipeline is None:
             # Selector path (WP1, §7): the select node classifies task_text.
             if not session.get("task_text"):
@@ -473,11 +488,24 @@ class SessionRunnerService:
                 )
             return analysis, None, None, registry
         pipeline = registry.get(analysis.pipeline)
-        reference = self._resolve_reference(analysis)
+        reference = self._resolve_reference(analysis, session.get("manifest_dir"))
         return analysis, pipeline, reference, registry
 
-    def _resolve_reference(self, analysis: AnalysisSpec) -> ReferenceEntry | None:
-        return resolve_reference(self.config, analysis)
+    def _resolve_reference(
+        self, analysis: AnalysisSpec, manifest_dir: str | None = None
+    ) -> ReferenceEntry | None:
+        """Resolve the reference, preferring a references.yaml next to the manifest.
+
+        A self-contained manifest directory (the synthetic demo, a paper
+        bundle) ships its own reference registry; the global one remains the
+        fallback, so existing deployments are unchanged.
+        """
+        config = self.config
+        if manifest_dir:
+            local = Path(manifest_dir) / "references.yaml"
+            if local.is_file():
+                config = dataclasses.replace(config, references_path=str(local))
+        return resolve_reference(config, analysis)
 
     def _hitl_config(self, analysis: AnalysisSpec) -> HitlConfig:
         defaults = self.config.hitl_defaults
@@ -538,7 +566,11 @@ class SessionRunnerService:
         llm = self._wrap_llm_with_cost(session_id, llm)
         # Audit №2: per-session execution context (isolated REPL namespace +
         # plots); the graph signature stays ``(code, timeout_s)``.
-        execute_fn = self._injected_execute_fn or make_execute_fn(session_id, self._exec_contexts)
+        execute_fn = self._injected_execute_fn or make_execute_fn(
+            session_id,
+            self._exec_contexts,
+            sandbox_policy=self._sandbox_policy(session_id),
+        )
         runner_fn = self._wrap_runner_fn(session_id, self._injected_runner_fn or default_runner_fn)
         checkpointer = self._get_checkpointer()
 
@@ -556,6 +588,13 @@ class SessionRunnerService:
                 run_timeout_s=self.config.run_timeout_seconds,
             ),
         )
+        session = self.store.get_session(session_id) or {}
+        require_pipeline_approval = (
+            (session.get("mode") or "explore") == "explore"
+            and self.config.explore_requires_pipeline_approval
+            and analysis.pipeline is None
+            and pipeline is None
+        )
 
         return build_session_graph(
             analysis=analysis,
@@ -571,6 +610,8 @@ class SessionRunnerService:
             self_critic=self._self_critic,
             registry=registry,
             on_intervention=_publish_intervention,
+            require_pipeline_approval=require_pipeline_approval,
+            preflight_qc=self.config.preflight_qc,
         )
 
     def _wrap_llm_with_cost(self, session_id: str, llm: Any) -> Any:
@@ -683,10 +724,14 @@ class SessionRunnerService:
     def _prompt_for(self, session_id: str, analysis: AnalysisSpec) -> str:
         session = self.store.get_session(session_id) or {}
         task_text = session.get("task_text")
+        data_dir = session.get("data_dir")
+        # The folder picked in the UI is validated to live under a configured
+        # mounted root; the agent must know where the selected data is.
+        data_context = f"Selected data directory (mounted): {data_dir}\n\n" if data_dir else ""
         if task_text:
-            return str(task_text)
+            return f"{data_context}{task_text}"
         return (
-            f"Run the '{analysis.pipeline}' analysis with inputs "
+            f"{data_context}Run the '{analysis.pipeline}' analysis with inputs "
             f"{list(analysis.inputs)} and parameters {analysis.parameters}."
         )
 
@@ -759,10 +804,15 @@ class SessionRunnerService:
                         graph.update_state(run_config, {"reject_comment": reject_comment})
                     elif mode == _MODE_RESUME and approve_content:
                         chosen = approve_content.get("pipeline")
+                        update: dict[str, Any] = {}
                         if chosen:
                             # HITL pipeline_choice (WP1): fix the human's
                             # choice in the checkpointed state before resume.
-                            graph.update_state(run_config, {"pipeline": str(chosen)})
+                            update["pipeline"] = str(chosen)
+                        if approve_content.get("qc_approved"):
+                            update["qc_approved"] = True
+                        if update:
+                            graph.update_state(run_config, update)
                     iterator = graph.stream(None, run_config, stream_mode="updates")
 
                 steps = self._step_log.setdefault(session_id, [])
@@ -802,9 +852,37 @@ class SessionRunnerService:
         self.store.update_status(session_id, "failed")
         self._cleanup_session(session_id)
 
+    def _sandbox_policy(self, session_id: str) -> Any:
+        """Filesystem and resource policy for this session's code executor.
+
+        Read-only roots are the mounted data, registry, references, artifacts
+        and Nextflow work dirs; writes go only to the session sandbox
+        workspace. The repository root is deliberately NOT a read root: it
+        contains .env and the SQLite database.
+        """
+        references = Path(self.config.references_path)
+        read_roots: list[str] = [
+            self.config.path,
+            self.config.registry_path,
+            self.config.artifact_root,
+            self.config.nextflow.work_dir,
+            str(references if references.is_dir() else references.parent),
+            *self.config.data_roots,
+        ]
+        workspace = Path(self.config.artifact_root) / "sandbox" / session_id
+        return sandbox_policy_for(
+            read_roots=tuple(root for root in read_roots if root),
+            workspace=workspace,
+            allow_shell=self.config.sandbox_allow_shell,
+            memory_mb=self.config.sandbox_memory_mb,
+            enabled=self.config.sandbox_enabled,
+        )
+
     def _cleanup_session(self, session_id: str) -> None:
         """Release per-session in-memory resources at a terminal status (T5.4, T5.8)."""
-        self._exec_contexts.pop(session_id, None)
+        context = self._exec_contexts.pop(session_id, None)
+        if context is not None:
+            context.close()
         self._session_locks.pop(session_id, None)
         self._futures.pop(session_id, None)
         self._step_log.pop(session_id, None)
@@ -853,6 +931,12 @@ class SessionRunnerService:
             self.events.publish(session_id, "done", {"status": "cancelled"})
             self.store.update_status(session_id, "cancelled")
             return
+        selected_pipeline = (snapshot.values or {}).get("pipeline")
+        if selected_pipeline:
+            # Keep the session row useful for estimates and the UI header when
+            # the selector chose the pipeline (explicit manifests already set it).
+            with contextlib.suppress(ValueError):
+                self.store.set_pipeline_name(session_id, str(selected_pipeline))
         run_result = (snapshot.values or {}).get("run_result") or {}
         exit_code = run_result.get("exit_code", 0)
         failed_run = exit_code not in (None, 0)

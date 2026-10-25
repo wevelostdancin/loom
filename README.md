@@ -23,9 +23,9 @@ Loom is an internal laboratory platform that turns a natural-language analysis r
 The stated design principle is *"one core, many pipelines, the agent is the selector"*: adding a new
 pipeline means adding a registry entry, not rewriting the core.
 
-**Status:** MVP, version **0.1.0**. The platform is functional end-to-end with two real
-registered pipelines and a tiny synthetic RNA-seq fixture used for real end-to-end tests.
-Real production runs still require reference-data pinning (see
+**Status:** MVP, version **0.1.0**. The platform is functional end-to-end with two reference-based
+pipelines, a reference-free QC pipeline and a tiny synthetic RNA-seq fixture used for real end-to-end
+tests. Real production runs of reference-based pipelines still require reference-data pinning (see
 [MVP status & known limitations](#mvp-status--known-limitations) and
 [Reference registry](#reference-registry)).
 
@@ -39,21 +39,36 @@ Implemented in the current MVP:
 - **LLM pipeline selector** — classifies a task against the registry, escalates to a 3-sample vote when
   the first answer is ambiguous, falls back to a keyword-ranked top-3 for HITL, and supports an
   **agent-only answer path** when no registry pipeline fits.
-- **Pipeline registry** with **two real** entry types: `rnaseq-de-rice` (RNA-seq differential
-  expression) and `ampliseq-16s-soil` (16S soil amplicon metagenomics), plus a separate
-  `synthetic-rnaseq` fixture registry for real end-to-end tests.
+- **Pipeline registry** with three entries: `rnaseq-de-rice` (RNA-seq differential expression),
+  `ampliseq-16s-soil` (16S soil amplicon metagenomics) and `qc-fastq` (reference-free FASTQ QC),
+  plus a separate `synthetic-rnaseq` fixture registry for real end-to-end tests.
 - **Shell-free Nextflow runner** — the pipeline is invoked via `subprocess.Popen` with an argument
   list and a params-file (never a shell string), with pydantic parameter validation.
 - **Durable SQLite store** (WAL) + a **queue worker** + a **batch API** for many analyses at once.
 - **SSE streaming** of graph progress, with replay via `Last-Event-ID` and keep-alive.
 - **Self-healing v0** — OOM (memory doubling up to 64 GB), missing index, and version-mismatch
   strategies, one agent retry, then a manual-review HITL gate.
-- **Provenance** — 5 verdict types, RO-Crate 1.1 ETL, and a Markdown report per run.
+- **Provenance** — reproducibility and QC verdict categories, RO-Crate 1.1 ETL, and a Markdown
+  report per run.
 - **Cost tracking** — per-provider token counts and compute time (no USD estimate), exposed via
   `GET /sessions/{id}/cost`.
 - **Browser web UI** — React SPA served by `loom serve` at `/` (transcript, live graph, HITL cards,
-  report, cost, batches, pipelines, history); same API, same auth.
-- **Gradio web UI** — legacy view of the same API (`loom ui`).
+  report, cost, batches, pipelines, history, HITL inbox, data picker); same API, same auth.
+- **Explicit pilot trust modes** — reproduce (authoritative) vs explore (non-authoritative), with a
+  human confirmation of the selector's pipeline in explore mode.
+- **Pilot operations** — expiring read-only share links, portable export zip, retention dry-run with
+  shared/legal-hold protection, attributed audit trail, mounted-root data picker, historical runtime
+  estimates, and a one-click synthetic demo.
+- **On-demand assistant** — structured experiment design (hypothesis, groups, contrasts, controls,
+  sample-size assumptions, confounders) and biological interpretation of completed results, available
+  as buttons and as an explicit question in the UI; both are stored, attributed and exported.
+- **QC-first path** — `qc-fastq` in the registry (no reference required), `qc_pass/qc_warn/qc_fail/
+  qc_unverifiable` quality verdicts, and an optional pre-flight QC gate (`LOOM_PREFLIGHT_QC`) before
+  the main pipeline.
+- **Process-level code sandbox** — isolated Python worker with resource limits, a private workspace,
+  an audit hook denying network/process creation/out-of-root file access; shell/R disabled by default
+  and fail-closed without a working platform sandbox.
+- **Gradio web UI** — legacy, opt-in `legacy` compose profile (`loom ui`); not part of the pilot UI.
 - **Typer CLI** (`loom run / validate / pipelines / references / serve / worker / ui`).
 - **HTTP API** with optional bearer auth, JSON logging, request ids and a Prometheus `/metrics`.
 - **Selector accuracy benchmark + CI guards**, and a **Docker/compose** bring-up with a headless JVM +
@@ -140,14 +155,26 @@ Configuration is read from environment variables (with `LoomConfig` defaults). T
 | `LOOM_AGENT_FALLBACK` | enable the agent-only answer path (`1/true/yes/on`) | `true` |
 | `LOOM_TEMPERATURE` / `LOOM_TIMEOUT_SECONDS` | LLM temperature / code-execution timeout | `0.7` / `600` |
 | `LOOM_RUN_TIMEOUT_SECONDS` | Optional wall-clock cap on one Nextflow run (unset = no limit) | — |
+| `LOOM_ACTOR` | audit/session attribution (pilot single-user; not authentication) | OS user or `pilot` |
+| `LOOM_DATA_ROOTS` | comma-separated directories the browser may browse (compose: `/data`) | *(empty — picker disabled)* |
+| `LOOM_RETENTION_DAYS` | retention window for terminal runs | `30` |
+| `LOOM_SHARE_TTL_DAYS` | default read-only share link lifetime | `7` |
+| `LOOM_HITL_REMINDER_HOURS` / `LOOM_HITL_TIMEOUT_HOURS` | inbox escalation thresholds | `2` / `24` |
+| `LOOM_HITL_AUTO_CANCEL_HOURS` | optional worker sweep cancelling overdue waits | *(off)* |
+| `LOOM_EXPLORE_REQUIRE_APPROVAL` | explore mode always confirms the selector's pipeline | `true` |
+| `LOOM_DEMO_PATH` | synthetic demo fixture | `./examples/synthetic-rnaseq` |
+| `LOOM_SANDBOX` | run agent Python in an isolated worker (`0` is an unsafe local escape hatch) | `true` |
+| `LOOM_SANDBOX_ALLOW_SHELL` | permit bash/R behind the platform sandbox (fail-closed if unavailable) | `false` |
+| `LOOM_SANDBOX_MEMORY_MB` | address-space limit for the code worker | `4096` |
+| `LOOM_PREFLIGHT_QC` | run `qc-fastq` before the main pipeline and gate non-passing data | `false` |
 
 Other recognized variables (see [`loom/core/config.py`](loom/core/config.py) for the full list):
 `LOOM_PATH`, `LOOM_DATA_PATH`.
 
-> **Docker Compose prerequisite:** `docker compose up -d` requires a **project-root `.env` file**.
-> It is `.gitignore`d and is **not** committed, so a fresh checkout must create it first. The compose
-> `environment:` blocks (container-internal paths such as `LOOM_ARTIFACT_ROOT=/data/runs` and
-> `LOOM_DB_PATH=/data/loom.db`) take precedence over any value in `.env`.
+> **First run:** `make init` creates the **project-root `.env`** (gitignored, not committed) with a
+> random `LOOM_API_TOKEN`, and creates `./data`. Edit the LLM model/key, then `make up`. The compose
+> `environment:` blocks (container paths such as `LOOM_ARTIFACT_ROOT=/data/runs`,
+> `LOOM_DB_PATH=/data/loom.db`, `LOOM_DATA_ROOTS=/data`) take precedence over `.env`.
 
 **Never commit real keys.** Create `.env` with placeholders and fill in your own values locally:
 
@@ -160,9 +187,9 @@ LOOM_CUSTOM_API_KEY=<your-key>
 
 # Required by compose (the API binds 0.0.0.0 and executes generated code):
 LOOM_API_TOKEN=<a-long-random-string>
-# Required by the legacy Gradio UI on a non-loopback bind:
-LOOM_UI_USER=loom
-LOOM_UI_PASSWORD=<another-long-random-string>
+# Pilot attribution and mounted data (compose already sets /data):
+LOOM_ACTOR=pilot
+LOOM_DATA_ROOTS=./data
 
 # Alternatives:
 # ANTHROPIC_API_KEY=<your-key>      # then set LOOM_LLM_MODEL=claude-sonnet-4-5
@@ -171,68 +198,132 @@ LOOM_UI_PASSWORD=<another-long-random-string>
 
 ---
 
-## Quick start — Docker (recommended)
+## Quick start — pilot (Docker)
 
-The image already ships a headless JVM and Nextflow 24.10.0, so the container path needs no host-side
-bioinformatics toolchain.
+The image already ships a headless JVM and Nextflow 24.10.0, so there is no host-side
+bioinformatics toolchain to install. The pilot has **one user and no RBAC**: the token is
+authentication of that trusted operator, not an admin role.
 
 ```bash
-# 1. Clone
 git clone <your-repo-url> loom
 cd loom
-
-# 2. Create the project-root .env (required by compose; see Configuration above)
-cat > .env <<'EOF'
-LOOM_LLM_MODEL=<your-model-name>
-LOOM_SOURCE=Custom
-LOOM_CUSTOM_BASE_URL=https://<your-openai-compatible-endpoint>
-LOOM_CUSTOM_API_KEY=<your-key>
-
-# Required by compose: the API binds 0.0.0.0 and executes generated code.
-LOOM_API_TOKEN=<a-long-random-string>
-# Required by the legacy Gradio UI (basic auth on a non-loopback bind).
-LOOM_UI_USER=loom
-LOOM_UI_PASSWORD=<another-long-random-string>
-EOF
-
-# 3. Build the image (installs [web,llm-openai,llm-anthropic,provenance]; no dev tools)
-docker compose build
-
-# 4. Start api + worker + ui
-docker compose up -d
+make init      # writes .env with a random LOOM_API_TOKEN, creates ./data
+# edit .env: set LOOM_LLM_MODEL and the provider key (see Configuration)
+make up        # builds and starts api + worker; the legacy Gradio UI is NOT started
+make open      # prints http://localhost:8000/#token=<token>
 ```
+
+The first ten minutes should look like this:
+
+1. open the printed `#token=…` link once — it is exchanged for an HttpOnly cookie and
+   disappears from the address bar;
+2. on the Welcome screen press **Загрузить синтетический демо-запуск** — it creates a
+   `reproduce` run from `examples/synthetic-rnaseq` (known reads, expected DE genes);
+3. watch the transcript and the report: the demo ends with a verdict and an RO-Crate;
+4. press **Экспорт** for a portable zip, or **Поделиться** for an expiring read-only link.
 
 Verify the stack:
 
 ```bash
-# Liveness — always 200 once the process + event loop are up
-curl -s http://localhost:8000/health
-
-# Readiness — Nextflow version + LLM key present + sqlite writable
-curl -s http://localhost:8000/ready
+curl -s http://localhost:8000/health   # liveness
+curl -s http://localhost:8000/ready    # Nextflow + LLM key + sqlite
+make demo                              # create the same synthetic run from the CLI
 ```
 
-> Running the image **without** compose? The default command is
-> `loom serve --host 0.0.0.0`, and that bind now fails closed without a token:
-> `docker run --rm -e LOOM_API_TOKEN=<token> -e OPENAI_API_KEY=<key> -p 8000:8000 loom:ci`.
-> A bare `docker run loom:ci` exits with code 1 and explains why.
+> The legacy Gradio UI is opt-in: `docker compose --profile legacy up -d` (port 7860).
+> It is not part of the pilot surface and is hidden from the quick start on purpose.
 
-Open:
+### Two modes, two contracts
 
-- **Web UI (SPA):** <http://localhost:8000/> — with `LOOM_API_TOKEN` set, open
-  <http://localhost:8000/#token=<token>> once to get the session cookie.
-- **Legacy Gradio UI:** <http://localhost:7860>
-- **API docs (Swagger):** <http://localhost:8000/docs>
+The mode is chosen explicitly in the composer and fixed at session creation:
 
-Tail logs and manage the stack:
+| Mode | Input | Guarantees |
+|---|---|---|
+| **Reproduce** | `analysis.yaml` with an explicit pipeline | authoritative verdict, RO-Crate, audit; the selector does not choose the pipeline |
+| **Explore** | natural-language task (or a manifest) | no reproducibility verdict; the selector's pipeline is confirmed by a human before compute |
+
+The report starts with a trust banner, the header shows the mode, and the verdict event carries
+`authoritative: true|false`. A run created before modes existed is treated as `explore`.
+
+### Data: big files by CLI, selection only inside mounted roots
+
+FASTQ/BAM/reference data do **not** go through the browser. Put them on the mounted volume
+(`loom-data` → `/data` in compose) with `rsync`/`scp`/`docker cp`; the UI lists only configured
+roots and never accepts a free-form host path:
 
 ```bash
-docker compose logs -f            # all services
-docker compose logs -f api        # just the API
-docker compose ps                 # service status + health
-docker compose down               # stop and remove containers (keeps the data volume)
-docker compose down -v            # stop and remove the named volume too (destructive)
+rsync -av ./fastq/ lab-server:/srv/loom/data/study-42/fastq/
+# compose sets LOOM_DATA_ROOTS=/data; a native run can set LOOM_DATA_ROOTS=./data
 ```
+
+The **Данные** button in the composer opens the mounted-root picker; the selected path is
+validated for containment on the server (symlinks and `..` cannot escape). With
+`LOOM_DATA_ROOTS` set, absolute paths in `analysis.yaml.inputs` are checked against the same
+roots. Browser input is limited to small text: the task and `analysis.yaml`.
+
+### HITL inbox
+
+A paused run cannot be forgotten: the rail shows a badge, **Ждут меня** lists every
+`waiting_hitl` run oldest-first with its age and escalation state. Defaults: reminder after
+2 h, overdue after 24 h; `LOOM_HITL_AUTO_CANCEL_HOURS` (off by default) optionally cancels
+overdue runs in the worker. Every approve/reject/cancel is attributed in the audit trail.
+
+### Share, export, retention
+
+- **Share** creates a read-only page for one report with an unguessable token and an expiry
+  (1/7/30 days). Only the token hash is stored; the page grants no API access and is `noindex`.
+- **Export** builds a zip with `report.md`, `verdict.json`, `session.json`, `analysis.yaml`,
+  `audit.json`, RO-Crate, trace and a SHA-256 `manifest.json` — portable evidence, not a link.
+- **Retention** always starts with a dry-run manifest: candidates, sizes and protected reasons.
+  Runs with an active share link or `legal_hold` are never deleted. Apply only with
+  `confirm=true` (`Settings → Хранение` or `POST /retention/sweep`). The sweep covers session
+  artifacts and database rows; Nextflow work directories under `LOOM_NEXTFLOW_WORK_DIR` remain the
+  operator's responsibility (`nextflow clean` or the cluster's cleanup policy).
+
+### Pilot, not admin
+
+`GET /auth/me` and `GET /pilot` report `mode: pilot_single_user` and the audit actor
+(`LOOM_ACTOR`). There are no roles yet by design; the audit table already records who did what,
+so RBAC can be added without rewriting the history.
+
+### Assistant: design and interpretation
+
+Two bounded LLM actions are available on demand:
+
+- **Design experiment** (Welcome button, report action, or a question in the assistant dialog):
+  returns a structured draft — hypothesis, groups/replicates, contrasts, controls, sample-size
+  assumptions, sequencing depth, randomization, confounders, risks. It never runs a pipeline.
+- **Biological interpretation** (report action after results exist): separates observations from
+  hypotheses, cites metric evidence, and refuses to invent pathway enrichment that was not measured.
+
+Both are stored in `assistant_outputs`, written as session artifacts when a session is involved,
+attributed in the audit trail, and included in the export package. The UI labels them as drafts.
+
+### Sandbox for agent-generated code
+
+The generate/execute loop no longer runs code in the API process:
+
+- Python executes in a separate interpreter with a private workspace, resource limits and a
+  persistent namespace; a timeout kills the whole process group.
+- An audit hook denies network access, process creation, ctypes/dlopen, and file access outside the
+  mounted data roots/artifacts or the workspace. `.env`-like files are always read-denied.
+- Bash/R are **disabled by default**. If explicitly enabled, they run under macOS `sandbox-exec` or
+  Linux `bwrap`; without a working wrapper they fail closed. The real analysis work belongs in
+  Nextflow pipelines, not in shell escape hatches.
+- This is a process sandbox, not a hypervisor/container-per-run boundary; the worker still shares the
+  kernel. It is the pilot safety contract until a container executor exists.
+
+### QC first: `qc-fastq`
+
+`pipelines/qc-fastq/` is a self-contained local Nextflow pipeline with no reference requirement. It
+computes Q30 fraction, mean Phred quality, duplication and adapter contamination over a bounded read
+sample, and writes `results/qc_summary.json` plus an HTML report.
+
+- Verdicts: `qc_pass`, `qc_warn`, `qc_fail`, `qc_unverifiable` (category `quality`; never mixed
+  with reproducibility verdicts).
+- `LOOM_PREFLIGHT_QC=true` runs QC before the main pipeline and pauses with a `qc_gate` HITL if the
+  data do not pass; an operator can still force the run. Off by default.
+- Thresholds live in `pipeline.yaml` (platform-specific; an Illumina Q30 bar is not a Nanopore bar).
 
 ### About `/ready` returning 503
 
@@ -299,7 +390,7 @@ START
   → prepare_run                # build the Nextflow invocation
   → run_pipeline               # shell-free runner
       → [manual_review]              # HITL after self-healing is exhausted
-  → generate ⇄ execute         # agent produces + runs code (REPL, unsandboxed)
+  → generate ⇄ execute         # agent produces + runs code in the sandboxed worker
   → interpret                  # metrics vs thresholds → verdicts
       → [approve_conclusion?]        # HITL gate
   → END
@@ -502,15 +593,17 @@ If `webapp/dist` is missing, `/` answers **503** with the build command — the 
 Docker image builds the SPA in a separate `node:22` stage and ships only the static files, so the runtime
 image stays Python-only. `LOOM_WEBAPP_DIST` overrides the served directory.
 
-Screens: **Сессии** (list + transcript with live SSE, HITL cards, process card, composer), **Граф** (live
-node statuses derived from the event journal), **Отчёт** (Markdown + artifact downloads), **Токены**
-(token/compute spend), **Партии** (create/list batches, cancel, drill down), **Пайплайны** (registry with
-loader errors) and **История**.
+Screens: **Сессии** (list + transcript with live SSE, HITL cards, process card, composer with explicit
+reproduce/explore modes and the mounted-root data picker), **Ждут меня** (HITL inbox with badge and
+escalation), **Граф** (live node statuses derived from the event journal), **Отчёт** (Markdown, verdict,
+share link, export zip), **Токены** (token/compute spend), **Партии** (create/list batches, cancel, drill
+down), **Пайплайны** (registry with loader errors and historical runtime ranges) and **История**. The
+Welcome screen carries the one-click synthetic demo and the first-run checklist.
 
-The Gradio UI (`loom ui`, port 7860) is kept as a **legacy** view of the same API for one release; the SPA
-is the default from now on. It needs `loom[web]`, reads `LOOM_API_TOKEN` and
-`LOOM_UI_USER`/`LOOM_UI_PASSWORD` (basic auth for a non-loopback bind, see
-[HTTP API authentication](#http-api-authentication)), and never imports the core.
+The Gradio UI (`loom ui`, port 7860) is kept as a **legacy** view of the same API for one release; it is
+not part of the pilot surface and compose starts it only with `docker compose --profile legacy up -d`.
+It needs `loom[web]`, reads `LOOM_API_TOKEN` and `LOOM_UI_USER`/`LOOM_UI_PASSWORD` (basic auth for a
+non-loopback bind, see [HTTP API authentication](#http-api-authentication)), and never imports the core.
 
 Legacy Gradio screens: an **activity bar** (Сессия · Batch · История · Пайплайны) switches a contextual
 sidebar; the **Граф** tab renders a live node graph with [Plotly](https://plotly.com/python/) (nodes are
@@ -738,7 +831,11 @@ of `0.8`.
 - SSE streaming; self-healing v0.
 - Provenance: verdicts, RO-Crate 1.1, Markdown report.
 - Cost tracking + `GET /sessions/{id}/cost`.
-- Gradio demo, CLI, HTTP API (bearer auth, fail-closed non-loopback bind, JSON logging, request ids, Prometheus `/metrics`).
+- React SPA (modes, data picker, HITL inbox, share/export, retention panel), legacy Gradio under a
+  compose profile, CLI, HTTP API (bearer auth, fail-closed non-loopback bind, JSON logging, request ids,
+  Prometheus `/metrics`).
+- Pilot operations: reproduce/explore contracts, expiring read-only links, portable export zip, retention
+  dry-run with shared/legal-hold protection, audit attribution, one-click synthetic demo.
 - Selector eval + CI guards + Docker/compose with a JVM **and** Nextflow baked into the image.
 
 ### Not yet implemented (and honest limitations)
@@ -750,16 +847,27 @@ of `0.8`.
   holds one `sqlite3.connect` handle guarded by a process-local lock. WAL mode lets a couple of
   processes (e.g. the compose `api` + `worker` pair) share the file, but this does **not** scale to
   many processes or a client/server database; a production deployment needs a real DBMS.
-- **Unsandboxed `exec()`** — [`loom/core/execution.py`](loom/core/execution.py) runs the agent's
-  generated Python in-process (REPL by design, no sandbox). Only run Loom against trusted
-  models/tasks, and containerize/isolate the worker before exposing the API to untrusted input.
-- **Not implemented:** Postgres durable workflows and multi-process scale-out; a process-based code
-  sandbox; a custom web client; an R SDK; report export/DOI; diagnostic reports; threshold
-  calibration; reproducing third-party papers and a tool-defaults registry; pipeline chaining
-  (`follow_up` must be `null`); an embedding-retrieval selector; OAuth/RBAC on top of the bearer token; MinIO backup;
-  MCP wired into the graph (currently stdio-only, planned for v2.0 and guarded against core imports);
-  notifications/webhooks; polyploids/lab equipment/local-LLM planning. The Gradio provider/model and
-  API-key fields are display-only.
+- **Process sandbox, not a hypervisor** — [`loom/core/execution.py`](loom/core/execution.py)
+  runs generated Python in a separate worker with resource limits, a private workspace and an audit
+  hook (network/process/file escape denial). It shares the kernel; a container-per-run executor is
+  still future work. Keep the API behind a token and a trusted network.
+- **Pilot is explicitly single-user** — no roles or RBAC; `LOOM_ACTOR` is attribution, not
+  authentication. Colleagues get expiring read-only links or export packages, not accounts.
+- **No outbound notifications** — the in-app HITL inbox/badge is the contract; email/Slack/webhooks are
+  not implemented. Auto-cancel on timeout is opt-in and off by default.
+- **No browser upload for run data** — the browser only takes small text (task, `analysis.yaml`) and
+  selects a folder inside a configured mounted root; FASTQ/BAM/reference files go in via `rsync`/`scp`.
+- **The code sandbox is process-level, not container-per-run** — it blocks network/process/file
+  escapes and enforces limits, but shares the kernel; a dedicated container executor is still future work.
+- **Shell/R are off by default** — intentionally: the real work belongs in Nextflow pipelines. A
+  trusted host can opt in, but the platform sandbox must be available or execution fails closed.
+- **Not implemented:** Postgres durable workflows and multi-process scale-out; a container-per-run
+  sandbox; an R SDK; DOI minting; diagnostic reports; threshold calibration; reproducing third-party
+  papers and a tool-defaults registry; pipeline chaining (`follow_up` must be `null`); an
+  embedding-retrieval selector; OAuth/RBAC on top of the bearer token; MinIO backup; MCP wired into the
+  graph (currently stdio-only, planned for v2.0 and guarded against core imports); notifications/webhooks;
+  polyploids/lab equipment/local-LLM planning. The Gradio provider/model and API-key fields are
+  display-only.
 
 ---
 

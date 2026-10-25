@@ -24,8 +24,10 @@ export function LoginView({
             <h1 className="login-title">Loom</h1>
           </div>
           <p className="login-hint">
-            Сервер работает без токена (<code>LOOM_API_TOKEN</code> не задан). Доступ открыт всем,
-            кто видит порт, — так задумано для локальной разработки.
+            Pilot single-user режим: сервер работает без токена (<code>LOOM_API_TOKEN</code> не
+            задан). Доступ открыт всем, кто видит порт, — только для доверенной машины или
+            локальной сети. Коллегам передавайте экспортированный пакет или ссылку с сроком
+            действия.
           </p>
           <button
             type="button"
@@ -62,8 +64,9 @@ export function LoginView({
           <h1 className="login-title">Loom</h1>
         </div>
         <p className="login-hint">
-          Токен доступа выдаёт администратор сервера (<code>LOOM_API_TOKEN</code>). Он обменивается
-          на защищённую сессию и не остаётся в адресной строке.
+          Pilot single-user режим: один доверенный пользователь, без ролей и RBAC. Токен задаёт
+          оператор развёртывания (<code>LOOM_API_TOKEN</code>); он обменивается на защищённую
+          сессию и не остаётся в адресной строке.
         </p>
         <div className="field">
           <label htmlFor="token">Токен доступа</label>
@@ -89,9 +92,8 @@ export function LoginView({
           {busy ? "Проверяю…" : "Войти"}
         </button>
         <p className="login-hint login-foot">
-          Локальная работа без токена: запустите <code>loom serve</code> без{" "}
-          <code>LOOM_API_TOKEN</code> или откройте ссылку с <code>#token=…</code> из консоли — этот
-          фрагмент не попадает в логи сервера.
+          Первый запуск: <code>make init</code>, затем <code>make up</code>. Ссылка с{" "}
+          <code>#token=…</code> из консоли не попадает в логи сервера.
         </p>
       </form>
     </div>

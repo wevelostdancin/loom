@@ -34,7 +34,11 @@ export type IconName =
   | "external"
   | "copy"
   | "keyboard"
-  | "filter";
+  | "filter"
+  | "inbox"
+  | "share"
+  | "folder"
+  | "archive";
 
 const PATHS: Record<Exclude<IconName, "logo">, string> = {
   sessions: "M3 4.5h10A2.5 2.5 0 0 1 15.5 7v3.5A2.5 2.5 0 0 1 13 13H7l-4 2.5V4.5Z",
@@ -73,6 +77,10 @@ const PATHS: Record<Exclude<IconName, "logo">, string> = {
   copy: "M5.6 5.6h7v7h-7v-7ZM3.4 10.6v-7h7",
   keyboard: "M2 5h12v6H2V5Zm2 1.5h.01M6.5 6.5h.01M9 6.5h.01M11.5 6.5h.01M4 9h8",
   filter: "M2.6 3.4h10.8l-4.2 5v3.8L6.8 11V8.4L2.6 3.4Z",
+  inbox: "M2.4 9.2 4.4 3.2h7.2l2 6v3.4H2.4V9.2Zm0 0h3.2l.8 1.4h3.2l.8-1.4h3.2",
+  share: "M6 8.2 10 6M6 9.8l4 2.2M12 4.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6ZM4 7.4a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Zm8 5.6a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z",
+  folder: "M2.4 4.2h4l1.2 1.4h5.8v7.2H2.4V4.2Z",
+  archive: "M2.4 3.4h11.2v3H2.4v-3Zm1 3h9.2v7.2H3.4V6.4Zm3 2h3.2",
 };
 
 export function Icon({

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { api } from "../api/client";
+import type { RetentionManifest } from "../api/types";
 import type { AppState, Density } from "../store/appStore";
 import { actions } from "../store/appStore";
 import { Icon } from "./Icons";
@@ -25,6 +26,10 @@ export function SettingsDialog({
   const [batching, setBatching] = useState(false);
   const [batchStatus, setBatchStatus] = useState<string | null>(null);
   const [version, setVersion] = useState<string | null>(null);
+  const [retention, setRetention] = useState<RetentionManifest | null>(null);
+  const [retentionBusy, setRetentionBusy] = useState(false);
+  const [retentionError, setRetentionError] = useState<string | null>(null);
+  const [confirmApply, setConfirmApply] = useState(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -142,6 +147,32 @@ export function SettingsDialog({
                 <dd>{state.auth?.open_mode ? "без токена" : "по токену"}</dd>
               </div>
               <div>
+                <dt>Режим</dt>
+                <dd>pilot single-user</dd>
+              </div>
+              <div>
+                <dt>Актор аудита</dt>
+                <dd className="mono">{state.pilot?.actor ?? state.auth?.actor ?? "—"}</dd>
+              </div>
+              <div>
+                <dt>Каталогов данных</dt>
+                <dd>{state.pilot?.data_roots.length ?? 0}</dd>
+              </div>
+              <div>
+                <dt>Sandbox кода</dt>
+                <dd>
+                  {state.pilot?.sandbox.enabled
+                    ? state.pilot.sandbox.allow_shell
+                      ? "включён · shell разрешён"
+                      : "включён · shell запрещён"
+                    : "выключен (небезопасно)"}
+                </dd>
+              </div>
+              <div>
+                <dt>Pre-flight QC</dt>
+                <dd>{state.pilot?.preflight_qc ? "включён" : "выключен"}</dd>
+              </div>
+              <div>
                 <dt>Анализов</dt>
                 <dd>{state.sessionsTotal}</dd>
               </div>
@@ -202,6 +233,104 @@ export function SettingsDialog({
               </button>
             </div>
             {batchStatus ? <div className="settings-text">{batchStatus}</div> : null}
+          </section>
+
+          <section className="settings-section">
+            <div className="settings-label">Хранение</div>
+            <p className="settings-help">
+              Политика: {state.pilot?.retention_days ?? 30} дней. Сначала dry-run manifest;
+              запуски с активной ссылкой или legal hold не удаляются.
+            </p>
+            <div className="settings-row">
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={retentionBusy}
+                onClick={async () => {
+                  setRetentionBusy(true);
+                  setRetentionError(null);
+                  setConfirmApply(false);
+                  try {
+                    setRetention(await api.retention());
+                  } catch (error) {
+                    setRetentionError(error instanceof Error ? error.message : String(error));
+                  } finally {
+                    setRetentionBusy(false);
+                  }
+                }}
+              >
+                <Icon name="archive" size={14} />
+                {retentionBusy ? "Считаю…" : "Показать dry-run"}
+              </button>
+              {retention && retention.items.some((item) => !item.protected) ? (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={async () => {
+                    if (!confirmApply) {
+                      setConfirmApply(true);
+                      return;
+                    }
+                    setRetentionBusy(true);
+                    try {
+                      const result = await api.retentionSweep({
+                        dry_run: false,
+                        confirm: true,
+                      });
+                      setRetention(result);
+                      setConfirmApply(false);
+                      actions.toast("Удалено по политике: " + (result.deleted?.length ?? 0), "info");
+                      await actions.refreshSessions();
+                    } catch (error) {
+                      setRetentionError(error instanceof Error ? error.message : String(error));
+                    } finally {
+                      setRetentionBusy(false);
+                    }
+                  }}
+                  disabled={retentionBusy}
+                >
+                  {confirmApply ? "Точно удалить?" : "Применить политику"}
+                </button>
+              ) : null}
+            </div>
+            {retentionError ? (
+              <p className="form-error" role="alert">
+                {retentionError}
+              </p>
+            ) : null}
+            {retention ? (
+              <div className="retention-result">
+                <dl className="settings-facts">
+                  <div>
+                    <dt>Кандидатов</dt>
+                    <dd>{retention.total}</dd>
+                  </div>
+                  <div>
+                    <dt>Под защитой</dt>
+                    <dd>{retention.protected}</dd>
+                  </div>
+                  <div>
+                    <dt>Освободится</dt>
+                    <dd>{(retention.reclaimable_bytes / 1024 / 1024).toFixed(1)} МБ</dd>
+                  </div>
+                </dl>
+                {retention.items.filter((item) => item.protected).length > 0 ? (
+                  <ul className="retention-list">
+                    {retention.items
+                      .filter((item) => item.protected)
+                      .slice(0, 5)
+                      .map((item) => (
+                        <li key={item.session_id}>
+                          <span className="mono">{item.session_id.slice(0, 8)}</span>
+                          <span>
+                            {item.reasons.includes("legal_hold") ? "legal hold" : "активная ссылка"}
+                          </span>
+                        </li>
+                      ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
           </section>
 
           <section className="settings-section settings-section-danger">

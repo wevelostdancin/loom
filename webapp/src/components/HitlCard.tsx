@@ -10,18 +10,22 @@ const TITLES: Record<string, string> = {
   params: "Утвердить параметры запуска?",
   conclusion: "Утвердить вывод анализа?",
   manual_review: "Нужна ручная проверка",
+  qc_gate: "QC не пройден: продолжить?",
 };
 
 const HINTS: Record<string, string> = {
-  pipeline_choice: "Уверенность selector'а ниже порога — решение за вами.",
+  pipeline_choice:
+    "Подтвердите пайплайн: selector не уверен или включён explore-режим — решение за вами.",
   plan: "Агент составил план; выполнение начнётся после подтверждения.",
   params: "Проверьте параметры и образцы перед запуском Nextflow.",
   conclusion: "Проверьте итоговый отчёт перед публикацией.",
   manual_review: "Пайплайн требует решения оператора.",
+  qc_gate:
+    "Данные не прошли pre-flight QC. Продолжить основной анализ можно, но риск потратить compute на плохие данные.",
 };
 
 /** Keys with their own UI (radio cards) — never repeated in the value grid. */
-const HIDDEN_KEYS = new Set(["candidates"]);
+const HIDDEN_KEYS = new Set(["candidates", "outputs", "work_dir"]);
 
 export interface HitlCardProps {
   pending: Pending;

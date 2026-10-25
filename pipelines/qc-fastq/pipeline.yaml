@@ -1,0 +1,41 @@
+# pipelines/qc-fastq/pipeline.yaml — first production-safe entry: no reference.
+schema_version: 1
+name: qc-fastq
+version: 1.0.0
+description: >
+  FASTQ quality assessment: Q30 fraction, mean per-base quality, duplication,
+  adapter contamination. Self-contained local Nextflow process; no reference,
+  no external bioinformatics binaries.
+analysis_type: qc_assessment
+organism_scope: []
+input_types: [fastq]
+reference_required: false
+nextflow:
+  pipeline: pipelines/qc-fastq/main.nf
+  revision: "qc-v1"
+parameters:
+  - name: min_read_length
+    type: int
+    default: 30
+    range: [0, 10000]
+    description: Reads shorter than this are counted but excluded from quality metrics
+  - name: sample_reads
+    type: int
+    default: 20000
+    range: [100, 1000000]
+    description: Maximum reads sampled per FASTQ for the quality estimate
+thresholds:
+  q30_fraction_min: 0.8
+  per_base_quality_min: 20
+  duplication_rate_max: 0.5
+  adapter_contamination_max: 0.05
+expected_outputs:
+  - name: qc_summary
+    path: results/qc_summary.json
+    format: json
+  - name: qc_report
+    path: results/qc_report.html
+    format: html
+resources:
+  cpus: 2
+  memory_gb: 4

@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 
+import type { RunMode } from "../api/types";
+import { DataPicker } from "./DataPicker";
 import { Icon } from "./Icons";
 
 export interface ComposerInput {
   taskText?: string;
   analysisYaml?: string;
+  mode: RunMode;
+  dataDir?: string;
 }
 
 export function Composer({
@@ -21,7 +25,10 @@ export function Composer({
   autoFocus?: boolean;
 }) {
   const [value, setValue] = useState(initialValue);
-  const [mode, setMode] = useState<"task" | "yaml">("task");
+  const [mode, setMode] = useState<RunMode>("explore");
+  const [inputMode, setInputMode] = useState<"task" | "yaml">("task");
+  const [dataDir, setDataDir] = useState<string | null>(null);
+  const [picker, setPicker] = useState(false);
   const ref = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
@@ -37,10 +44,22 @@ export function Composer({
     return () => window.clearTimeout(timer);
   }, [autoFocus]);
 
+  const chooseMode = (next: RunMode) => {
+    setMode(next);
+    if (next === "reproduce") setInputMode("yaml");
+  };
+
+  const canSubmit =
+    value.trim().length > 0 && !busy && !disabled && (mode === "explore" || inputMode === "yaml");
+
   const submit = async () => {
     const text = value.trim();
-    if (!text || busy || disabled) return;
-    const accepted = await onSend(mode === "yaml" ? { analysisYaml: text } : { taskText: text });
+    if (!text || !canSubmit) return;
+    const accepted = await onSend({
+      mode,
+      dataDir: dataDir ?? undefined,
+      ...(inputMode === "yaml" ? { analysisYaml: text } : { taskText: text }),
+    });
     // Keep the draft on failure: a rejected analysis.yaml or an expired
     // session must not destroy what the operator just pasted.
     if (accepted) setValue("");
@@ -48,6 +67,28 @@ export function Composer({
 
   return (
     <div className="composer-wrap">
+      <div className="mode-switch" role="group" aria-label="Режим запуска">
+        <button
+          type="button"
+          className="mode-option"
+          data-active={mode === "reproduce"}
+          aria-pressed={mode === "reproduce"}
+          onClick={() => chooseMode("reproduce")}
+        >
+          <span className="mode-option-title">Воспроизвести</span>
+          <span className="mode-option-hint">analysis.yaml · авторитетный verdict</span>
+        </button>
+        <button
+          type="button"
+          className="mode-option"
+          data-active={mode === "explore"}
+          aria-pressed={mode === "explore"}
+          onClick={() => chooseMode("explore")}
+        >
+          <span className="mode-option-title">Исследовать</span>
+          <span className="mode-option-hint">свободная задача · HITL · без verdict</span>
+        </button>
+      </div>
       <form
         className="composer"
         onSubmit={(event) => {
@@ -61,7 +102,7 @@ export function Composer({
           rows={1}
           disabled={disabled}
           placeholder={
-            mode === "yaml"
+            inputMode === "yaml"
               ? "Вставьте analysis.yaml (schema_version, pipeline, params…)"
               : "Опишите задачу: данные, организм, контрасты"
           }
@@ -75,25 +116,54 @@ export function Composer({
             }
           }}
         />
-        <div className="composer-tools">
-          <div className="segmented" role="group" aria-label="Формат входа">
+        {dataDir ? (
+          <div className="composer-data">
+            <Icon name="folder" size={14} />
+            <span className="mono">{dataDir}</span>
             <button
               type="button"
-              data-active={mode === "task"}
-              aria-pressed={mode === "task"}
-              onClick={() => setMode("task")}
-              title="Свободная формулировка задачи"
+              className="icon-btn"
+              aria-label="Убрать выбранный каталог"
+              onClick={() => setDataDir(null)}
             >
-              Задача
+              <Icon name="close" size={12} />
             </button>
+          </div>
+        ) : null}
+        <div className="composer-tools">
+          <div className="composer-tools-left">
+            <div className="segmented" role="group" aria-label="Формат входа">
+              <button
+                type="button"
+                data-active={inputMode === "task"}
+                aria-pressed={inputMode === "task"}
+                disabled={mode === "reproduce"}
+                title={
+                  mode === "reproduce"
+                    ? "Reproduce требует analysis.yaml"
+                    : "Свободная формулировка задачи"
+                }
+                onClick={() => setInputMode("task")}
+              >
+                Задача
+              </button>
+              <button
+                type="button"
+                data-active={inputMode === "yaml"}
+                aria-pressed={inputMode === "yaml"}
+                onClick={() => setInputMode("yaml")}
+                title="Готовый analysis.yaml"
+              >
+                analysis.yaml
+              </button>
+            </div>
             <button
               type="button"
-              data-active={mode === "yaml"}
-              aria-pressed={mode === "yaml"}
-              onClick={() => setMode("yaml")}
-              title="Готовый analysis.yaml"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setPicker(true)}
+              title="Выбрать смонтированный каталог с данными"
             >
-              analysis.yaml
+              <Icon name="folder" size={14} /> Данные
             </button>
           </div>
           <span className="composer-hint" id="composer-hint">
@@ -102,14 +172,17 @@ export function Composer({
           <button
             type="submit"
             className="btn btn-primary btn-sm composer-send"
-            disabled={busy || disabled || !value.trim()}
-            aria-label="Запустить анализ"
+            disabled={!canSubmit}
+            aria-label={mode === "reproduce" ? "Запустить воспроизведение" : "Запустить исследование"}
           >
             <Icon name="send" size={14} />
-            <span className="btn-label">{busy ? "Ставлю…" : "Запустить"}</span>
+            <span className="btn-label">
+              {busy ? "Ставлю…" : mode === "reproduce" ? "Воспроизвести" : "Запустить"}
+            </span>
           </button>
         </div>
       </form>
+      {picker ? <DataPicker onSelect={setDataDir} onClose={() => setPicker(false)} /> : null}
     </div>
   );
 }

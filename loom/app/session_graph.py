@@ -29,6 +29,8 @@ from loom.healing.orchestration import heal_with_strategies
 from loom.healing.strategies import build_failure_context, build_failure_payload
 from loom.provenance.outputs import extract_metric_outputs
 from loom.provenance.report import render_interpretation_report
+from loom.provenance.verdict import Verdict, compute_qc_verdict
+from loom.registry.enums import AnalysisType
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec, PipelineSpec
 from loom.registry.references import ReferenceEntry
@@ -64,6 +66,7 @@ class StageNodes:
     prepare_run_fn: Callable[..., Any]
     run_pipeline_fn: Callable[..., Any]
     interpret_fn: Callable[[AgentState], AgentState]
+    qc_preflight_fn: Callable[[AgentState], AgentState] | None = None
 
 
 #: Checkpointed state key holding the interpret node's explanation (§12):
@@ -206,6 +209,8 @@ def make_stage_nodes(
     selector_first_pass_samples: int = 1,
     stage_llm: Any = None,
     agent_fallback: bool = True,
+    require_pipeline_approval: bool = False,
+    preflight_qc: bool = False,
 ) -> StageNodes:
     """Create the real stage nodes for one session (WP2, plan §2 WP1/WP2).
 
@@ -312,6 +317,27 @@ def make_stage_nodes(
                     )
                 )
             )
+            if require_pipeline_approval:
+                # Explore mode: the selector's choice is only a proposal. A
+                # human confirms it before any compute is spent; approving
+                # with another candidate fixes that choice in the graph state.
+                state["hitl_pending"] = {
+                    "type": "pipeline_choice",
+                    "content": {
+                        "pipeline": selection.pipeline,
+                        "candidates": [selection.pipeline],
+                        "confidence": selection.confidence,
+                        "reason": "explore mode requires pipeline confirmation",
+                    },
+                }
+                state["messages"].append(
+                    AIMessage(
+                        content=(
+                            "Explore mode: pipeline choice is waiting for human "
+                            "confirmation before execution."
+                        )
+                    )
+                )
             return state
         if selection.reason == REASON_REGISTRY_EMPTY:
             # Hard configuration error (typo'd --registry-path, a container
@@ -675,6 +701,142 @@ def make_stage_nodes(
         )
         return state
 
+    def qc_preflight(state: AgentState) -> AgentState:
+        """Optional QC gate: run qc-fastq and pause on non-passing data.
+
+        The main pipeline never starts until the QC result is a pass, or a
+        human explicitly forces it. The QC work dir lives under the session
+        work dir, so a restart can reuse a finished QC summary.
+        """
+        if not preflight_qc:
+            return state
+        main_pipeline = _pipeline_of(state)
+        if main_pipeline.analysis_type == AnalysisType.QC_ASSESSMENT:
+            return state
+        if state.get("qc_approved"):
+            state["hitl_pending"] = None
+            return state
+        if registry is None:
+            raise ValueError("QC preflight requires a pipeline registry")
+        try:
+            qc_spec = registry.get("qc-fastq")
+        except KeyError:
+            state["qc_preflight"] = {
+                "verdict": "qc_unverifiable",
+                "reason": "qc-fastq pipeline is not in the registry",
+            }
+            state["hitl_pending"] = {
+                "type": "qc_gate",
+                "content": dict(state.get("qc_preflight") or {}),
+            }
+            state["messages"].append(
+                AIMessage(
+                    content=render_stage_observation(
+                        StageResult(
+                            stage="qc_preflight",
+                            status="failed",
+                            summary=dict(state.get("qc_preflight") or {}),
+                            escalation_hint="qc_gate",
+                        )
+                    )
+                )
+            )
+            return state
+        run_id = state.get("run_id")
+        work_dir_raw = state.get("work_dir")
+        if run_id is None or work_dir_raw is None:
+            raise ValueError("run_id/work_dir missing from state: prepare_run must run first")
+        qc_run_id = f"{run_id}-qc"
+        qc_work_dir = Path(work_dir_raw) / "qc_preflight"
+        summary_path = qc_work_dir / "results" / "qc_summary.json"
+        outputs: dict[str, Any] = {}
+        qc_error: str | None = None
+        if summary_path.is_file():
+            outputs = _extract_metric_outputs(qc_spec, qc_work_dir)
+        else:
+            params = {
+                parameter.name: parameter.default
+                for parameter in qc_spec.parameters
+                if parameter.default is not None
+            }
+            request = PipelineRunRequest(
+                pipeline=qc_spec,
+                params=params,
+                inputs=dict(analysis.inputs),
+                reference=None,
+                session_id=session_id,
+            )
+            run_state = detect_run_state(qc_work_dir)
+            if run_state == "live":
+                raise RuntimeError(
+                    f"a QC process is already running in {qc_work_dir}; refusing to launch a duplicate"
+                )
+            try:
+                result = runner_fn(
+                    request,
+                    nextflow_config,
+                    run_id=qc_run_id,
+                    work_dir=qc_work_dir,
+                    resume=run_state == "finished",
+                )
+                if result.exit_code != 0:
+                    qc_error = f"QC run exited with code {result.exit_code}"
+                else:
+                    outputs = _extract_metric_outputs(qc_spec, qc_work_dir)
+            except Exception as exc:
+                qc_error = f"QC run failed: {exc}"
+        verdict = compute_qc_verdict(outputs, qc_spec.thresholds)
+        content: dict[str, Any] = {
+            "verdict": verdict.verdict.value,
+            "category": verdict.category.value,
+            "metrics": [
+                {
+                    "name": item.name,
+                    "value": item.value,
+                    "threshold": item.threshold,
+                    "passed": item.passed,
+                    "direction": item.direction,
+                }
+                for item in verdict.metrics
+            ],
+            "outputs": {
+                key: value
+                for key, value in outputs.items()
+                if isinstance(value, (bool, int, float, str))
+            },
+            "work_dir": str(qc_work_dir),
+        }
+        if qc_error:
+            content["error"] = qc_error
+        state["qc_preflight"] = content
+        if verdict.verdict is Verdict.QC_PASS:
+            state["messages"].append(
+                AIMessage(
+                    content=render_stage_observation(
+                        StageResult(
+                            stage="qc_preflight",
+                            status="ok",
+                            summary=content,
+                        )
+                    )
+                )
+            )
+            return state
+        state["hitl_pending"] = {"type": "qc_gate", "content": content}
+        state["messages"].append(
+            AIMessage(
+                content=render_stage_observation(
+                    StageResult(
+                        stage="qc_preflight",
+                        status="failed",
+                        summary=content,
+                        escalation_hint="qc_gate",
+                    )
+                )
+            )
+        )
+        return state
+
     return StageNodes(
         select_pipeline_fn=select_pipeline,
         plan_fn=plan,
@@ -682,6 +844,7 @@ def make_stage_nodes(
         prepare_run_fn=prepare_run,
         run_pipeline_fn=run_pipeline_node,
         interpret_fn=interpret,
+        qc_preflight_fn=qc_preflight,
     )
 
 
@@ -700,6 +863,8 @@ def build_session_graph(
     *,
     registry: RegistryIndex | None = None,
     on_intervention: Callable[[dict], None] | None = None,
+    require_pipeline_approval: bool = False,
+    preflight_qc: bool = False,
 ) -> Any:
     """Assemble the agent graph for one session (WP2, plan §2 WP1/WP2).
 
@@ -722,6 +887,8 @@ def build_session_graph(
             ``None`` (selector path, §7); ignored otherwise.
         on_intervention: WP4 callback publishing one intervention record
             (dict) — wired to the event bus (SSE kind ``intervention``).
+        require_pipeline_approval: Explore mode — pause for a human even when
+            the selector is confident. Reproduce runs never take this path.
 
     Returns:
         Compiled LangGraph with ``thread_id = session_id`` semantics.
@@ -742,6 +909,8 @@ def build_session_graph(
         selector_first_pass_samples=config.selector_first_pass_samples,
         stage_llm=llm,
         agent_fallback=config.agent_fallback_enabled,
+        require_pipeline_approval=require_pipeline_approval,
+        preflight_qc=preflight_qc,
     )
     return build_graph(
         llm=llm,
@@ -759,5 +928,7 @@ def build_session_graph(
         prepare_params_fn=stages.prepare_params_fn,
         prepare_run_fn=stages.prepare_run_fn,
         interpret_fn=stages.interpret_fn,
+        qc_preflight_fn=stages.qc_preflight_fn,
+        preflight_qc=preflight_qc,
         selector_mode=analysis.pipeline is None,
     )

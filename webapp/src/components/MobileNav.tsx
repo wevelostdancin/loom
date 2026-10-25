@@ -3,6 +3,7 @@ import type { ShellView } from "./Rail";
 
 const ITEMS: { view: ShellView; icon: IconName; label: string }[] = [
   { view: "sessions", icon: "sessions", label: "Анализы" },
+  { view: "inbox", icon: "inbox", label: "Ждут" },
   { view: "batch", icon: "batch", label: "Партии" },
   { view: "pipelines", icon: "pipelines", label: "Пайплайны" },
   { view: "history", icon: "history", label: "История" },

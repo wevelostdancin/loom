@@ -18,6 +18,7 @@ pass.
 from __future__ import annotations
 
 import csv
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,26 @@ def extract_metric_outputs(pipeline: PipelineSpec, work_dir: str | Path) -> dict
     outputs: dict[str, Any] = {}
     base = Path(work_dir)
     for entry in pipeline.expected_outputs:
+        if entry.format == "json":
+            matches = sorted(base.glob(entry.path))
+            if not matches:
+                logger.warning(
+                    "expected output %r (%s): no JSON file produced under %s",
+                    entry.name,
+                    entry.path,
+                    base,
+                )
+                continue
+            try:
+                payload = json.loads(matches[0].read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning("expected JSON output %r not parsed: %s", entry.name, exc)
+                continue
+            if isinstance(payload, dict):
+                for key, value in payload.items():
+                    if isinstance(value, (bool, int, float, str)):
+                        outputs[str(key)] = value
+            continue
         if entry.format != "tsv":
             continue
         matches = sorted(base.glob(entry.path))

@@ -1,9 +1,10 @@
 import { Icon, type IconName } from "./Icons";
 
-export type ShellView = "sessions" | "batch" | "pipelines" | "history";
+export type ShellView = "sessions" | "inbox" | "batch" | "pipelines" | "history";
 
 const NAV: { view: ShellView; icon: IconName; label: string }[] = [
   { view: "sessions", icon: "sessions", label: "Анализы" },
+  { view: "inbox", icon: "inbox", label: "Ждут меня" },
   { view: "batch", icon: "batch", label: "Партии" },
   { view: "pipelines", icon: "pipelines", label: "Пайплайны" },
   { view: "history", icon: "history", label: "История" },
@@ -16,6 +17,8 @@ export function Rail({
   onToggleTheme,
   live,
   onOpenSettings,
+  inboxCount,
+  overdueCount,
 }: {
   view: ShellView;
   onView: (view: ShellView) => void;
@@ -23,6 +26,8 @@ export function Rail({
   onToggleTheme: () => void;
   live: boolean;
   onOpenSettings: () => void;
+  inboxCount: number;
+  overdueCount: number;
 }) {
   return (
     <nav className="rail" aria-label="Основная навигация">
@@ -40,6 +45,11 @@ export function Rail({
           onClick={() => onView(item.view)}
         >
           <Icon name={item.icon} size={18} />
+          {item.view === "inbox" && inboxCount > 0 ? (
+            <span className="rail-badge" data-overdue={overdueCount > 0 || undefined}>
+              {inboxCount}
+            </span>
+          ) : null}
         </button>
       ))}
       <div className="rail-spacer" />

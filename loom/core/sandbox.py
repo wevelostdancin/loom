@@ -1,0 +1,378 @@
+"""Process-level sandbox for agent-generated code.
+
+This is the safety boundary around the generate/execute loop:
+
+- Python runs in a separate interpreter with a persistent namespace, resource
+  limits, a private workspace and an audit hook that denies network access,
+  process creation and file access outside the configured read roots;
+- shell and R are disabled by default; when explicitly enabled they run through
+  the platform sandbox if one is available (macOS sandbox-exec / Linux bwrap),
+  otherwise they fail closed;
+- a timeout kills the whole process group, so a runaway execution cannot keep
+  burning CPU or mutate the next request.
+
+It is not a hypervisor: the worker still shares the kernel and the Python
+runtime. It is, however, a real boundary around the common agent failure modes
+and is the intended pilot contract until a container-per-run executor exists.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import queue
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+
+__all__ = [
+    "SandboxPolicy",
+    "SandboxedPython",
+    "sandbox_available",
+    "sandbox_policy_for",
+]
+
+
+def _system_read_roots() -> tuple[Path, ...]:
+    roots: set[Path] = set()
+    for raw in (sys.prefix, sys.base_prefix, "/usr", "/System", "/Library", "/opt/homebrew"):
+        try:
+            path = Path(raw).resolve(strict=False)
+        except OSError:
+            continue
+        if path.exists():
+            roots.add(path)
+    try:
+        import site
+
+        for item in site.getsitepackages():
+            path = Path(item).resolve(strict=False)
+            if path.exists():
+                roots.add(path)
+    except Exception:
+        pass
+    return tuple(sorted(roots, key=str))
+
+
+@dataclass(frozen=True)
+class SandboxPolicy:
+    """What the child process may read, write and run.
+
+    Args:
+        read_roots: Additional read-only roots (mounted data, references,
+            registry, artifacts). Python runtime paths are always added.
+        workspace: Private writable directory for this session; None creates a
+            per-execution temp directory.
+        allow_shell: Run bash/R through the platform sandbox when available.
+            Disabled by default; there is no safe shell on a platform without
+            sandbox-exec/bwrap.
+        memory_mb: Address-space limit for the child.
+        file_size_mb: Maximum file size a child may create.
+    """
+
+    read_roots: tuple[Path, ...] = ()
+    workspace: Path | None = None
+    allow_shell: bool = False
+    memory_mb: int = 4096
+    file_size_mb: int = 256
+    enabled: bool = True
+
+    def resolved_read_roots(self) -> tuple[Path, ...]:
+        roots = {Path(item).resolve(strict=False) for item in self.read_roots}
+        roots.update(_system_read_roots())
+        if self.workspace is not None:
+            roots.add(self.workspace.resolve(strict=False))
+        return tuple(sorted(roots, key=str))
+
+
+@dataclass
+class SandboxResponse:
+    output: str
+    plots: list[str] = field(default_factory=list)
+    exit_code: int = 0
+    timed_out: bool = False
+
+
+class SandboxStartError(RuntimeError):
+    """The child process could not be started (fail closed)."""
+
+
+class SandboxedPython:
+    """A long-lived, isolated Python REPL process."""
+
+    def __init__(self, policy: SandboxPolicy) -> None:
+        self.policy = policy
+        self.workspace = Path(
+            policy.workspace
+            if policy.workspace is not None
+            else tempfile.mkdtemp(prefix="loom-sandbox-")
+        ).resolve(strict=False)
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        self._process: subprocess.Popen[bytes] | None = None
+        self._command_fd: int | None = None
+        self._response_fd: int | None = None
+        self._reader: threading.Thread | None = None
+        self._lines: queue.Queue[bytes | None] = queue.Queue()
+        self._buffer = b""
+
+    # -- lifecycle ------------------------------------------------------------
+
+    def _start(self) -> None:
+        if self._process is not None and self._process.poll() is None:
+            return
+        self.close()
+        command_r, command_w = os.pipe()
+        response_r, response_w = os.pipe()
+        config_path = self.workspace / ".loom-sandbox.json"
+        config = {
+            "command_fd": command_r,
+            "response_fd": response_w,
+            "workspace": str(self.workspace),
+            "read_roots": [str(item) for item in self.policy.resolved_read_roots()],
+            "write_roots": [str(self.workspace)],
+            "memory_mb": self.policy.memory_mb,
+            "file_size_mb": self.policy.file_size_mb,
+        }
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(self.workspace),
+            "TMPDIR": str(self.workspace / "tmp"),
+            "MPLCONFIGDIR": str(self.workspace / ".mpl"),
+            "MPLBACKEND": "Agg",
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "LANG": "C.UTF-8",
+        }
+        (self.workspace / "tmp").mkdir(parents=True, exist_ok=True)
+        worker = Path(__file__).with_name("sandbox_worker.py")
+        try:
+            self._process = subprocess.Popen(
+                [sys.executable, "-I", str(worker), str(config_path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                cwd=str(self.workspace),
+                env=env,
+                pass_fds=(command_r, response_w),
+                start_new_session=True,
+            )
+        except OSError as exc:
+            os.close(command_r)
+            os.close(command_w)
+            os.close(response_r)
+            os.close(response_w)
+            raise SandboxStartError(f"cannot start sandbox worker: {exc}") from exc
+        os.close(command_r)
+        os.close(response_w)
+        self._command_fd = command_w
+        self._response_fd = response_r
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+        try:
+            ready = self._read_line(timeout_s=10.0)
+        except TimeoutError as exc:
+            self.close()
+            raise SandboxStartError("sandbox worker did not become ready") from exc
+        if ready is None:
+            self.close()
+            raise SandboxStartError("sandbox worker exited before becoming ready")
+        # The worker has consumed its config; do not leave the fd numbers in a
+        # file the user code can read.
+        with contextlib.suppress(OSError):
+            config_path.unlink(missing_ok=True)
+
+    def _read_loop(self) -> None:
+        assert self._response_fd is not None
+        while True:
+            try:
+                chunk = os.read(self._response_fd, 65536)
+            except OSError:
+                self._lines.put(None)
+                return
+            if not chunk:
+                self._lines.put(None)
+                return
+            self._buffer += chunk
+            while b"\n" in self._buffer:
+                line, self._buffer = self._buffer.split(b"\n", 1)
+                self._lines.put(line)
+
+    def _read_line(self, timeout_s: float) -> bytes | None:
+        try:
+            return self._lines.get(timeout=timeout_s)
+        except queue.Empty as exc:
+            raise TimeoutError("sandbox response timed out") from exc
+
+    # -- execution ------------------------------------------------------------
+
+    def run(self, code: str, timeout_s: float = 600) -> SandboxResponse:
+        if not self.policy.enabled:
+            raise SandboxStartError("sandbox is disabled")
+        self._start()
+        assert self._command_fd is not None
+        payload = json.dumps({"code": code}).encode() + b"\n"
+        try:
+            os.write(self._command_fd, payload)
+        except OSError as exc:
+            self.close()
+            return SandboxResponse(output=f"Error: sandbox worker is unavailable: {exc}", exit_code=1)
+        try:
+            raw = self._read_line(timeout_s=timeout_s)
+        except TimeoutError:
+            self.close()
+            return SandboxResponse(
+                output=(
+                    f"ERROR: Code execution timed out after {timeout_s} seconds. "
+                    "Please try with simpler inputs or break your task into smaller steps."
+                ),
+                exit_code=1,
+                timed_out=True,
+            )
+        if raw is None:
+            self.close()
+            return SandboxResponse(
+                output="Error: sandbox worker exited unexpectedly (the code may have called os._exit)",
+                exit_code=1,
+            )
+        try:
+            message = json.loads(raw)
+        except json.JSONDecodeError:
+            return SandboxResponse(output=f"Error: invalid sandbox response: {raw[:500]!r}", exit_code=1)
+        return SandboxResponse(
+            output=str(message.get("output") or ""),
+            plots=[str(item) for item in message.get("plots") or []],
+            exit_code=int(message.get("exit_code") or 0),
+        )
+
+    def close(self) -> None:
+        process = self._process
+        self._process = None
+        if self._command_fd is not None:
+            with contextlib.suppress(OSError):
+                os.write(self._command_fd, b'{"shutdown": true}\n')
+            with contextlib.suppress(OSError):
+                os.close(self._command_fd)
+            self._command_fd = None
+        if self._response_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self._response_fd)
+            self._response_fd = None
+        if self._reader is not None:
+            self._reader.join(timeout=1.0)
+            self._reader = None
+        if process is not None:
+            try:
+                process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                self._kill(process)
+        self._lines = queue.Queue()
+        self._buffer = b""
+        config = self.workspace / ".loom-sandbox.json"
+        with contextlib.suppress(OSError):
+            config.unlink(missing_ok=True)
+
+    def __del__(self) -> None:  # pragma: no cover - defensive finalizer
+        with contextlib.suppress(Exception):
+            self.close()
+
+    @staticmethod
+    def _kill(process: subprocess.Popen[bytes]) -> None:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            process.kill()
+
+
+# -- shell / R -----------------------------------------------------------------
+
+
+def _sandbox_profile(policy: SandboxPolicy) -> str | None:
+    if sys.platform != "darwin" or shutil.which("sandbox-exec") is None:
+        return None
+    read_rules = " ".join(
+        f'(subpath "{root!s}")' for root in policy.resolved_read_roots()
+    )
+    workspace = str(policy.workspace or Path.cwd().resolve())
+    return (
+        "(version 1)\n"
+        "(deny default)\n"
+        "(allow process*)\n"
+        "(allow signal)\n"
+        "(allow sysctl-read)\n"
+        "(allow mach-lookup)\n"
+        f"(allow file-read* {read_rules})\n"
+        f'(allow file-write* (subpath "{workspace}"))\n'
+        "(deny network*)\n"
+    )
+
+
+def sandboxed_command(argv: list[str], policy: SandboxPolicy) -> list[str] | None:
+    """Wrap argv in the platform sandbox, or return None (fail closed)."""
+    profile = _sandbox_profile(policy)
+    if profile is not None:
+        return ["sandbox-exec", "-p", profile, *argv]
+    if shutil.which("bwrap") is not None:
+        workspace = str(policy.workspace or Path.cwd().resolve())
+        command = [
+            "bwrap",
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--chdir",
+            workspace,
+            "--bind",
+            workspace,
+            workspace,
+        ]
+        for root in policy.resolved_read_roots():
+            command.extend(["--ro-bind", str(root), str(root)])
+        return [*command, *argv]
+    return None
+
+
+def sandbox_available(policy: SandboxPolicy) -> bool:
+    """Whether the platform wrapper can actually run a trivial command."""
+    argv = sandboxed_command(["/usr/bin/true"], policy)
+    if argv is None:
+        return False
+    try:
+        completed = subprocess.run(
+            argv,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+            start_new_session=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.returncode == 0
+
+
+def sandbox_policy_for(
+    *,
+    read_roots: tuple[str | Path, ...] = (),
+    workspace: str | Path | None = None,
+    allow_shell: bool = False,
+    memory_mb: int = 4096,
+    enabled: bool = True,
+) -> SandboxPolicy:
+    """Build a policy from app config without importing the server layer."""
+    return SandboxPolicy(
+        read_roots=tuple(Path(item) for item in read_roots),
+        workspace=Path(workspace) if workspace is not None else None,
+        allow_shell=allow_shell,
+        memory_mb=memory_mb,
+        enabled=enabled,
+    )

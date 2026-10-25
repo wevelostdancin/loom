@@ -9,6 +9,7 @@ from loom.core.execution import (
     ExecutionContext,
     execute,
 )
+from loom.core.sandbox import SandboxPolicy, sandbox_available
 
 
 class TestExecutePython:
@@ -45,11 +46,24 @@ class TestExecutePython:
 
 
 class TestExecuteBash:
-    def test_bash_marker(self):
+    def test_bash_is_disabled_by_default(self):
         result = execute("#!BASH\necho hello-from-bash")
 
-        assert "hello-from-bash" in result.output
-        assert result.exit_code == 0
+        assert result.exit_code == 1
+        assert "sandbox" in result.error
+        assert "LOOM_SANDBOX_ALLOW_SHELL" in result.error
+
+    def test_bash_runs_only_behind_a_working_platform_sandbox(self, tmp_path):
+        policy = SandboxPolicy(workspace=tmp_path / "ws", allow_shell=True)
+        result = execute("#!BASH\necho hello-from-bash", context=ExecutionContext(policy))
+
+        if sandbox_available(policy):
+            assert "hello-from-bash" in result.output
+            assert result.exit_code == 0
+        else:
+            # Fail closed: no working sandbox-exec/bwrap on this host.
+            assert result.exit_code == 1
+            assert "sandbox" in result.error
 
     def test_bash_error_exit_code(self):
         result = execute("#!BASH\nexit 3")
@@ -72,8 +86,11 @@ class TestExecuteBash:
         assert result.exit_code == 1
         assert "must-not-print" not in result.output
 
-    def test_bash_timeout_returns_error(self):
-        result = execute("#!BASH\nsleep 5", timeout_s=1)
+    def test_bash_timeout_returns_error(self, tmp_path):
+        policy = SandboxPolicy(workspace=tmp_path / "ws", allow_shell=True)
+        if not sandbox_available(policy):
+            pytest.skip("no working platform sandbox for shell")
+        result = execute("#!BASH\nsleep 5", timeout_s=1, context=ExecutionContext(policy))
 
         assert result.exit_code == 1
         assert result.error is not None

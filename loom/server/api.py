@@ -33,7 +33,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import yaml
@@ -44,6 +44,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from loom import __version__
 from loom.core.config import LoomConfig
 from loom.llm.cost import detect_provider
+from loom.pilot import validate_analysis_inputs, validate_data_dir
 from loom.provenance.artifacts import ArtifactStore, LocalStore
 from loom.queue.batch import (
     batch_items as list_batch_items,
@@ -57,8 +58,10 @@ from loom.queue.worker import INTERACTIVE_PRIORITY
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec
 from loom.runner.nextflow import check_nextflow
+from loom.server.assistant import build_assistant_router
 from loom.server.events import format_sse
 from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
+from loom.server.pilot import build_pilot_public_router, build_pilot_router
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from loom.server.web_ui import (
@@ -267,12 +270,21 @@ class SessionCreated(BaseModel):
 
 
 class TaskRequest(BaseModel):
-    """Task submission: natural-language text or a full analysis.yaml."""
+    """Task submission: natural-language text or a full analysis.yaml.
+
+    mode is the pilot trust contract, not a UI hint: reproduce requires an
+    explicit pipeline in analysis.yaml and may carry an authoritative verdict;
+    explore is explicitly non-authoritative, and the selector pipeline is
+    confirmed by a human before compute is spent.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     task_text: str | None = None
     analysis_yaml: str | None = None
+    mode: Literal["reproduce", "explore"] = "explore"
+    #: Folder picked from a configured data root (never a free-form host path).
+    data_dir: str | None = None
 
     @model_validator(mode="after")
     def _one_of(self) -> TaskRequest:
@@ -454,6 +466,54 @@ def _parse_analysis_yaml(text: str) -> AnalysisSpec:
         raise HTTPException(status_code=422, detail=f"invalid analysis_yaml: {exc}") from exc
 
 
+def _validated_data_dir(config: LoomConfig, value: str | None) -> str | None:
+    """Validate a picked data folder, turning the policy error into a 422."""
+    try:
+        return validate_data_dir(config, value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _validate_expected_files(analysis: AnalysisSpec, base_dir: str) -> None:
+    """Reject a reproduce manifest whose expected files are not in the folder.
+
+    The data picker selects the manifest folder; resolving here turns a
+    missing file into an immediate 422 instead of a late provenance failure.
+    """
+    if analysis.expected_results is None:
+        return
+    for field in ("de_genes", "log2fc", "taxa_genus"):
+        value = getattr(analysis.expected_results, field)
+        if not value:
+            continue
+        path = Path(value)
+        if not path.is_absolute():
+            path = Path(base_dir) / path
+        if not path.is_file():
+            raise HTTPException(
+                status_code=422,
+                detail=f"expected_results.{field} is not in the selected folder: {path}",
+            )
+
+
+def _validated_reproduce_manifest(config: LoomConfig, text: str) -> AnalysisSpec:
+    """A reproduce run must carry an explicit pipeline and allowed inputs."""
+    analysis = _parse_analysis_yaml(text)
+    if analysis.pipeline is None:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "reproduce mode requires an explicit pipeline in analysis.yaml; "
+                "use explore mode when the pipeline is chosen by the selector"
+            ),
+        )
+    try:
+        validate_analysis_inputs(config, analysis.inputs)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return analysis
+
+
 # ---------------------------------------------------------------------------
 # App factory
 # ---------------------------------------------------------------------------
@@ -573,7 +633,29 @@ def create_app(
     # and the SPA itself. All additive — the bearer API above is unchanged.
     app.include_router(build_public_router(app.state.config))
     app.include_router(
+        build_assistant_router(
+            app.state.config,
+            app.state.store,
+            app.state.artifacts,
+            verify_token,
+        )
+    )
+    app.include_router(
         build_private_router(
+            app.state.config,
+            app.state.store,
+            app.state.artifacts,
+            verify_token,
+            service=app.state.service,
+        )
+    )
+    # Pilot surface (modes, data roots, inbox, sharing, export, retention,
+    # audit, demo). Public share pages are separate and read-only.
+    app.include_router(
+        build_pilot_public_router(app.state.store, app.state.artifacts)
+    )
+    app.include_router(
+        build_pilot_router(
             app.state.config,
             app.state.store,
             app.state.artifacts,
@@ -598,10 +680,16 @@ def create_app(
             request_id_var.reset(token)
         response.headers["X-Request-ID"] = request_id
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        # A share token is a bearer secret: never write it to the access log.
+        log_path = (
+            "/share/<redacted>"
+            if request.url.path == "/share" or request.url.path.startswith("/share/")
+            else request.url.path
+        )
         logger.info(
             "http_request method=%s path=%s status=%s duration_ms=%.1f",
             request.method,
-            request.url.path,
+            log_path,
             response.status_code,
             (time.perf_counter() - started) * 1000.0,
         )
@@ -664,12 +752,47 @@ def create_app(
 
     @app.post("/sessions", response_model=SessionCreated, status_code=201, dependencies=secure)
     async def create_session(request: TaskRequest) -> SessionCreated:
+        if request.mode == "reproduce" and not request.analysis_yaml:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "reproduce mode requires analysis.yaml with an explicit pipeline; "
+                    "explore mode is the natural-language path"
+                ),
+            )
+        data_dir = _validated_data_dir(app.state.config, request.data_dir)
+        pipeline_name: str | None = None
+        if request.analysis_yaml:
+            if request.mode == "reproduce":
+                analysis = _validated_reproduce_manifest(
+                    app.state.config, request.analysis_yaml
+                )
+            else:
+                analysis = _parse_analysis_yaml(request.analysis_yaml)
+                try:
+                    validate_analysis_inputs(app.state.config, analysis.inputs)
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+            pipeline_name = analysis.pipeline
+            if request.mode == "reproduce" and data_dir:
+                _validate_expected_files(analysis, data_dir)
         session_id = uuid.uuid4().hex
         app.state.store.create_session(
             session_id,
             source="interactive",
             task_text=request.task_text,
             analysis_yaml=request.analysis_yaml,
+            manifest_dir=data_dir if request.mode == "reproduce" else None,
+            mode=request.mode,
+            data_dir=data_dir,
+            actor=app.state.config.actor,
+            pipeline_name=pipeline_name,
+        )
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "session.create",
+            session_id,
+            f"mode={request.mode} source=interactive",
         )
         # T9.4: do NOT enqueue here. A session created without `analysis_yaml`
         # must stay `pending` until POST /task — enqueueing it now lets the
@@ -685,15 +808,42 @@ def create_app(
                 status_code=409,
                 detail=f"session {session_id} is {session['status']!r}, expected 'pending'",
             )
+        # The mode is fixed at creation: a client cannot turn a reproduce run
+        # into an exploratory one (or vice versa) after the fact.
+        session_mode = session.get("mode") or "explore"
+        selected_dir: str | None = None
+        if request.data_dir is not None:
+            selected_dir = _validated_data_dir(app.state.config, request.data_dir)
+            app.state.store.set_data_dir(session_id, selected_dir)
+            if session_mode == "reproduce" and selected_dir:
+                # The selected folder anchors relative inputs and expected files.
+                app.state.store.set_manifest_dir(session_id, selected_dir)
+        manifest_dir = selected_dir or session.get("manifest_dir")
+        if session_mode == "reproduce":
+            manifest_text = request.analysis_yaml or session.get("analysis_yaml")
+            if not manifest_text:
+                raise HTTPException(
+                    status_code=422,
+                    detail="reproduce mode requires analysis.yaml with an explicit pipeline",
+                )
+            analysis = _validated_reproduce_manifest(app.state.config, manifest_text)
+            if manifest_dir:
+                _validate_expected_files(analysis, manifest_dir)
+            if analysis.pipeline:
+                app.state.store.set_pipeline_name(session_id, analysis.pipeline)
         if request.analysis_yaml:
             analysis = _parse_analysis_yaml(request.analysis_yaml)
-            if analysis.expected_results is not None:
+            try:
+                validate_analysis_inputs(app.state.config, analysis.inputs)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if analysis.expected_results is not None and not manifest_dir:
                 raise HTTPException(
                     status_code=422,
                     detail=(
-                        "analysis.yaml declares expected_results, but an HTTP "
-                        "submission has no manifest directory; use the CLI/reproduce "
-                        "path for file-backed expected results or inline ground_truth"
+                        "analysis.yaml declares expected_results, but no folder was "
+                        "selected; choose the manifest folder with the data picker "
+                        "(or use the CLI/reproduce path, or inline ground_truth)"
                     ),
                 )
             if analysis.pipeline is None and not (request.task_text or session.get("task_text")):
@@ -740,6 +890,12 @@ def create_app(
                 status_code=409,
                 detail=f"session {session_id} is {current['status']!r}, expected 'pending'",
             )
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "session.submit",
+            session_id,
+            f"mode={session_mode}",
+        )
         return TaskAccepted()
 
     @app.get("/sessions/{session_id}/events", dependencies=secure)
@@ -816,6 +972,12 @@ def create_app(
             app.state.service.approve(session_id, request.type, request.content)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "hitl.approve",
+            session_id,
+            f"type={request.type}",
+        )
         return ResumeResponse()
 
     @app.post("/sessions/{session_id}/reject", response_model=ResumeResponse, dependencies=secure)
@@ -825,6 +987,12 @@ def create_app(
             app.state.service.reject(session_id, request.type, request.comment)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "hitl.reject",
+            session_id,
+            f"type={request.type}",
+        )
         return ResumeResponse()
 
     # -- report / cost (Этап 1: provenance) ------------------------------------
@@ -884,9 +1052,31 @@ def create_app(
         priority (10). The queue worker
         ([loom/queue/worker.py](loom/queue/worker.py)) drains them.
         """
+        modes: list[str] = []
+        pipelines: list[str | None] = []
         for analysis_yaml in request.analysis_yamls:
-            _parse_analysis_yaml(analysis_yaml)  # 422 on invalid input
-        batch = create_batch(app.state.store, request.analysis_yamls)
+            analysis = _parse_analysis_yaml(analysis_yaml)  # 422 on invalid input
+            try:
+                validate_analysis_inputs(app.state.config, analysis.inputs)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            # A manifest with an explicit pipeline is a reproduce batch; a
+            # pipeline: null entry stays exploratory (the selector runs).
+            modes.append("reproduce" if analysis.pipeline else "explore")
+            pipelines.append(analysis.pipeline)
+        batch = create_batch(
+            app.state.store,
+            request.analysis_yamls,
+            modes=modes,
+            pipelines=pipelines,
+            actor=app.state.config.actor,
+        )
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "batch.create",
+            None,
+            f"batch_id={batch.batch_id} count={len(batch.session_ids)}",
+        )
         return BatchCreated(batch_id=batch.batch_id, session_ids=batch.session_ids)
 
     @app.get("/batch/{batch_id}", response_model=BatchStatusResponse, dependencies=secure)

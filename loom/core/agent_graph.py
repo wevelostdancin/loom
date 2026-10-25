@@ -80,6 +80,8 @@ class AgentState(_AgentStateCore, total=False):
     outputs: dict | None  # produced results for the WP5 verdict (§12)
     error_count: int  # consecutive LLM-call failures in generate (audit №5)
     last_error: str | None  # last LLM-call error message for UI/report (audit №6)
+    qc_preflight: dict | None  # optional QC gate result before the main run
+    qc_approved: bool  # human forced the main run past a non-passing QC gate
 
 
 @dataclass
@@ -384,6 +386,8 @@ def build_graph(
     self_critic_rounds: int = 1,
     timeout_s: int = 600,
     prepare_run_fn: Callable[[AgentState], AgentState] | None = None,
+    qc_preflight_fn: Callable[[AgentState], AgentState] | None = None,
+    preflight_qc: bool = False,
     selector_mode: bool = False,
     context_recent_turns: int = 3,
     context_max_observation_chars: int = 800,
@@ -408,9 +412,13 @@ def build_graph(
         self_critic_rounds: Max critique rounds when ``self_critic`` is on.
         timeout_s: Default code execution timeout.
         prepare_run_fn: Run-preparation node (WP2 graceful shutdown): fixes
-            ``run_id``/``work_dir`` in the state BEFORE ``run_pipeline`` blocks
-            on the Nextflow process, so a server restart resumes instead of
-            launching a second run (§13.1). None → no node (direct edge).
+            run_id/work_dir in the state BEFORE run_pipeline blocks on the
+            Nextflow process, so a server restart resumes instead of launching
+            a second run (§13.1). None → no node (direct edge).
+        qc_preflight_fn: Optional QC gate node between prepare_run and the
+            main run. It sets hitl_pending type qc_gate when data quality does
+            not pass; the human can still force the run.
+        preflight_qc: Enable the qc_gate interrupt (LOOM_PREFLIGHT_QC).
         context_recent_turns: Bounded context (plan §1.1): trailing messages
             kept verbatim in the generate prompt
             (``LoomConfig.context_recent_turns``).
@@ -468,11 +476,13 @@ def build_graph(
     after_params = "prepare_run" if prepare_run_fn is not None else "run_pipeline"
     approve_params, route_params = _make_approve_node("params", "prepare_params", after_params)
     approve_conclusion, route_conclusion = _make_approve_node("conclusion", "interpret", END)
+    approve_qc, route_qc = _make_approve_node("qc_gate", "qc_preflight", "run_pipeline")
 
     workflow.add_node("approve_pipeline_choice", approve_pc)
     workflow.add_node("approve_plan", approve_plan)
     workflow.add_node("approve_params", approve_params)
     workflow.add_node("approve_conclusion", approve_conclusion)
+    workflow.add_node("approve_qc", approve_qc)
 
     # Ordinary generate/execute glue loop
     workflow.add_node(
@@ -563,7 +573,28 @@ def build_graph(
             route_params,
             path_map={"prepare_run": "prepare_run", "prepare_params": "prepare_params"},
         )
-        workflow.add_edge("prepare_run", "run_pipeline")
+        if qc_preflight_fn is not None:
+            workflow.add_node("qc_preflight", qc_preflight_fn)
+
+            def _qc_route(state: AgentState) -> str:
+                pending = state.get("hitl_pending")
+                if pending and pending.get("type") == "qc_gate":
+                    return "approve_qc"
+                return "run_pipeline"
+
+            workflow.add_edge("prepare_run", "qc_preflight")
+            workflow.add_conditional_edges(
+                "qc_preflight",
+                _qc_route,
+                path_map={"approve_qc": "approve_qc", "run_pipeline": "run_pipeline"},
+            )
+            workflow.add_conditional_edges(
+                "approve_qc",
+                route_qc,
+                path_map={"run_pipeline": "run_pipeline", "qc_preflight": "qc_preflight"},
+            )
+        else:
+            workflow.add_edge("prepare_run", "run_pipeline")
     else:
         workflow.add_conditional_edges(
             "approve_params",
@@ -605,6 +636,8 @@ def build_graph(
         )
         if enabled
     ]
+    if preflight_qc and qc_preflight_fn is not None:
+        interrupt_before.append("approve_qc")
     # WP4: manual review of an unhealable failed run always pauses (§13.1).
     interrupt_before.append("manual_review")
 

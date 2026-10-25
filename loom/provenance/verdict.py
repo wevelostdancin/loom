@@ -44,21 +44,35 @@ __all__ = [
     "OverlapDeGenesMetric",
     "TaxonGenusOverlapMetric",
     "Verdict",
+    "VerdictCategory",
     "VerdictResult",
+    "compute_qc_verdict",
     "compute_verdict",
     "metrics_for",
     "register_metric",
 ]
 
 
+class VerdictCategory(StrEnum):
+    """What question a verdict answers (§12 extension for QC)."""
+
+    REPRODUCIBILITY = "reproducibility"
+    QUALITY = "quality"
+
+
 class Verdict(StrEnum):
-    """The five reproducibility verdicts (§12)."""
+    """Reproducibility and data-quality verdicts (§12)."""
 
     REPRODUCED = "reproduced"
     REPRODUCED_WITH_INTERVENTIONS = "reproduced_with_interventions"
     REQUIRES_HUMAN_CONFIRMATION = "requires_human_confirmation"
     NOT_REPRODUCED_EXPLAINED = "not_reproduced_explained"
     NOT_REPRODUCED_UNEXPLAINED = "not_reproduced_unexplained"
+    #: Data-quality verdicts (QC pipeline): never mixed with reproducibility.
+    QC_PASS = "qc_pass"
+    QC_WARN = "qc_warn"
+    QC_FAIL = "qc_fail"
+    QC_UNVERIFIABLE = "qc_unverifiable"
 
 
 @dataclass(frozen=True)
@@ -78,6 +92,8 @@ class MetricResult:
     value: float | None
     threshold: float
     passed: bool
+    #: min = higher is better; max = lower is better (duplication, adapters).
+    direction: str = "min"
 
 
 @dataclass(frozen=True)
@@ -97,6 +113,7 @@ class VerdictResult:
     metrics: tuple[MetricResult, ...]
     interventions_count: int
     explanation: str | None = None
+    category: VerdictCategory = VerdictCategory.REPRODUCIBILITY
 
 
 @runtime_checkable
@@ -244,6 +261,60 @@ class TaxonGenusOverlapMetric:
         return len(expected & produced) / len(expected)
 
 
+class Q30FractionMetric:
+    """Fraction of bases at Phred >= 30 (min threshold)."""
+
+    name = "q30_fraction"
+    threshold_key = "q30_fraction_min"
+    direction = "min"
+
+    def compute(self, ground_truth: Mapping[str, Any], outputs: Mapping[str, Any]) -> float | None:
+        value = outputs.get("q30_fraction")
+        return _as_float(value)
+
+
+class PerBaseQualityMetric:
+    """Mean per-base quality (min threshold)."""
+
+    name = "per_base_quality"
+    threshold_key = "per_base_quality_min"
+    direction = "min"
+
+    def compute(self, ground_truth: Mapping[str, Any], outputs: Mapping[str, Any]) -> float | None:
+        return _as_float(outputs.get("per_base_quality"))
+
+
+class DuplicationRateMetric:
+    """Read duplication fraction (max threshold)."""
+
+    name = "duplication_rate"
+    threshold_key = "duplication_rate_max"
+    direction = "max"
+
+    def compute(self, ground_truth: Mapping[str, Any], outputs: Mapping[str, Any]) -> float | None:
+        return _as_float(outputs.get("duplication_rate"))
+
+
+class AdapterContaminationMetric:
+    """Adapter contamination fraction (max threshold)."""
+
+    name = "adapter_contamination"
+    threshold_key = "adapter_contamination_max"
+    direction = "max"
+
+    def compute(self, ground_truth: Mapping[str, Any], outputs: Mapping[str, Any]) -> float | None:
+        return _as_float(outputs.get("adapter_contamination"))
+
+
+def _as_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _pearson(xs: list[float], ys: list[float]) -> float | None:
     """Pearson correlation coefficient; ``None`` for zero variance."""
     n = len(xs)
@@ -260,6 +331,22 @@ def _pearson(xs: list[float], ys: list[float]) -> float | None:
 register_metric(OverlapDeGenesMetric(), (AnalysisType.RNASEQ_DE,))
 register_metric(Log2FcCorrelationMetric(), (AnalysisType.RNASEQ_DE,))
 register_metric(TaxonGenusOverlapMetric(), (AnalysisType.METAGENOMICS_16S,))
+register_metric(
+    Q30FractionMetric(),
+    (AnalysisType.QC_ASSESSMENT,),
+)
+register_metric(
+    PerBaseQualityMetric(),
+    (AnalysisType.QC_ASSESSMENT,),
+)
+register_metric(
+    DuplicationRateMetric(),
+    (AnalysisType.QC_ASSESSMENT,),
+)
+register_metric(
+    AdapterContaminationMetric(),
+    (AnalysisType.QC_ASSESSMENT,),
+)
 
 
 # --- verdict computation (§12) ---------------------------------------------------
@@ -283,6 +370,95 @@ def _intervention_types(interventions: Sequence[Mapping[str, Any]]) -> set[Inter
             logger.warning("unknown intervention type %r — treated as structural", raw)
             types.add(InterventionType.STRUCTURAL)
     return types
+
+
+# --- QC verdicts (data quality, disabled by default in the pilot) -------------
+
+
+_QC_MIN_READS = 1000
+
+
+def _is_qc(analysis_type: str | AnalysisType | None) -> bool:
+    if analysis_type is None:
+        return False
+    value = analysis_type.value if isinstance(analysis_type, AnalysisType) else str(analysis_type)
+    return value == AnalysisType.QC_ASSESSMENT.value
+
+
+def _severely_failed(metric: Metric, value: float, threshold: float) -> bool:
+    direction = str(getattr(metric, "direction", "min"))
+    if direction == "max":
+        return value > threshold * 1.1
+    return value < threshold * 0.9
+
+
+def compute_qc_verdict(
+    outputs: Mapping[str, Any],
+    thresholds: Mapping[str, float],
+) -> VerdictResult:
+    """Quality verdict: pass / warn / fail / unverifiable (§12 extension).
+
+    QC asks whether the data are usable, not whether a published result was
+    reproduced. The two categories never share a verdict value.
+    """
+    results: list[MetricResult] = []
+    for metric in metrics_for(AnalysisType.QC_ASSESSMENT):
+        threshold = thresholds.get(metric.threshold_key)
+        if threshold is None:
+            continue
+        value = metric.compute({}, outputs)
+        direction = str(getattr(metric, "direction", "min"))
+        passed = (
+            value is not None
+            and (value >= threshold if direction == "min" else value <= threshold)
+        )
+        results.append(
+            MetricResult(
+                name=metric.name,
+                value=value,
+                threshold=float(threshold),
+                passed=passed,
+                direction=direction,
+            )
+        )
+
+    reads = _as_float(outputs.get("reads_total"))
+    rows = tuple(results)
+    if reads is not None and reads < _QC_MIN_READS:
+        return VerdictResult(
+            verdict=Verdict.QC_UNVERIFIABLE,
+            metrics=rows,
+            interventions_count=0,
+            category=VerdictCategory.QUALITY,
+        )
+    computed = [row for row in rows if row.value is not None]
+    if not computed:
+        return VerdictResult(
+            verdict=Verdict.QC_UNVERIFIABLE,
+            metrics=rows,
+            interventions_count=0,
+            category=VerdictCategory.QUALITY,
+        )
+    metrics_by_name = {metric.name: metric for metric in metrics_for(AnalysisType.QC_ASSESSMENT)}
+    severe = any(
+        not row.passed
+        and row.value is not None
+        and row.name in metrics_by_name
+        and _severely_failed(metrics_by_name[row.name], row.value, row.threshold)
+        for row in rows
+    )
+    if all(row.passed for row in rows) and len(computed) == len(rows):
+        verdict = Verdict.QC_PASS
+    elif all(not row.passed for row in rows) or severe:
+        verdict = Verdict.QC_FAIL
+    else:
+        verdict = Verdict.QC_WARN
+    return VerdictResult(
+        verdict=verdict,
+        metrics=rows,
+        interventions_count=0,
+        category=VerdictCategory.QUALITY,
+    )
 
 
 def compute_verdict(
@@ -332,8 +508,14 @@ def compute_verdict(
             truth would be meaningless (§12).
 
     """
-    if not ground_truth:
+    qc = _is_qc(analysis_type)
+    if not ground_truth and not qc:
         raise ValueError("ground_truth is empty: a verdict requires expected results (§12)")
+    if qc:
+        effective_qc_thresholds = dict(thresholds)
+        if metric_overrides:
+            effective_qc_thresholds.update(metric_overrides)
+        return compute_qc_verdict(outputs, effective_qc_thresholds)
 
     types = _intervention_types(interventions or [])
     if InterventionType.STRUCTURAL in types:

@@ -182,7 +182,10 @@ def test_cookie_garbage_is_rejected(value: str | None) -> None:
 def test_open_mode_auth_me_reports_authenticated(client: TestClient) -> None:
     """Without LOOM_API_TOKEN every caller is authenticated (open dev mode)."""
     body = client.get("/auth/me").json()
-    assert body == {"authenticated": True, "open_mode": True, "cookie": SESSION_COOKIE}
+    assert body["authenticated"] is True
+    assert body["open_mode"] is True
+    assert body["cookie"] == SESSION_COOKIE
+    assert body["mode"] == "pilot_single_user"
 
 
 def test_open_mode_login_succeeds_without_token(client: TestClient) -> None:
@@ -197,7 +200,10 @@ def test_token_mode_auth_me_is_unauthenticated(make_app: Callable[..., FastAPI])
     """With a token configured, /auth/me is false until a cookie is presented."""
     client = TestClient(make_app(api_token=TOKEN))
     body = client.get("/auth/me").json()
-    assert body == {"authenticated": False, "open_mode": False, "cookie": SESSION_COOKIE}
+    assert body["authenticated"] is False
+    assert body["open_mode"] is False
+    assert body["cookie"] == SESSION_COOKIE
+    assert body["mode"] == "pilot_single_user"
 
 
 def test_token_mode_login_with_wrong_token_is_401(make_app: Callable[..., FastAPI]) -> None:

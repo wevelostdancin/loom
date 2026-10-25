@@ -212,6 +212,9 @@ def _execute_analysis(
             task_text=task_text,
             analysis_yaml=analysis_yaml,
             manifest_dir=str(manifest_dir),
+            mode="reproduce" if spec.pipeline else "explore",
+            actor=config.actor,
+            pipeline_name=spec.pipeline,
         )
         store.enqueue(session_id, INTERACTIVE_PRIORITY)
         run_once(store, service, config)  # worker dispatch — same as the server

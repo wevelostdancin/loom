@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { api } from "../api/client";
-import type { PipelineListResponse, PipelineSummary } from "../api/types";
+import type { PipelineEstimate, PipelineListResponse, PipelineSummary } from "../api/types";
 import { Icon } from "../components/Icons";
-import { plural } from "../lib/format";
+import { formatDuration, plural } from "../lib/format";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { DataTable, type DataTableColumn } from "../ui/DataTable";
@@ -99,6 +99,8 @@ export function PipelinesView() {
   const [reloadKey, setReloadKey] = useState(0);
   const [query, setQuery] = useState("");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [estimate, setEstimate] = useState<PipelineEstimate | null>(null);
+  const [estimateLoading, setEstimateLoading] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -136,6 +138,29 @@ export function PipelinesView() {
     () => filtered.find((entry) => keyOf(entry) === selectedKey) ?? null,
     [filtered, selectedKey],
   );
+
+  useEffect(() => {
+    if (!selected) {
+      setEstimate(null);
+      return;
+    }
+    let active = true;
+    setEstimateLoading(true);
+    void api
+      .estimate(selected.name)
+      .then((value) => {
+        if (active) setEstimate(value);
+      })
+      .catch(() => {
+        if (active) setEstimate(null);
+      })
+      .finally(() => {
+        if (active) setEstimateLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selected]);
 
   const hasQuery = query.trim() !== "";
   const countLabel = loading
@@ -334,6 +359,34 @@ export function PipelinesView() {
                       ) : (
                         <Badge>без референса</Badge>
                       )}
+                    </dd>
+                  </div>
+                  <div className="pv-fact">
+                    <dt>Время прошлых запусков</dt>
+                    <dd aria-live="polite">
+                      {estimateLoading
+                        ? "Считаю по истории…"
+                        : estimate?.available
+                          ? formatDuration(estimate.seconds_min) +
+                            " – " +
+                            formatDuration(estimate.seconds_max) +
+                            " (" +
+                            estimate.samples +
+                            " " +
+                            plural(estimate.samples, "запуск", "запуска", "запусков") +
+                            ")"
+                          : "Нет истории — первый запуск, оценка недоступна"}
+                    </dd>
+                  </div>
+                  <div className="pv-fact">
+                    <dt>Ресурсы манифеста</dt>
+                    <dd>
+                      {estimate?.resources
+                        ? estimate.resources.cpus +
+                          " CPU · " +
+                          estimate.resources.memory_gb +
+                          " ГБ RAM"
+                        : "не указаны"}
                     </dd>
                   </div>
                 </dl>

@@ -96,6 +96,8 @@ COPY loom ./loom
 COPY web ./web
 COPY pipelines ./pipelines
 COPY references ./references
+# One-click synthetic demo (POST /demo reads examples/synthetic-rnaseq).
+COPY examples ./examples
 # The runtime image carries production code only: the test suite is run in CI
 # (and locally), not inside the shipped container (dev extras are absent).
 # Built SPA (static files only; the SPA talks to this same origin, no CORS).

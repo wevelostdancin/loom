@@ -15,6 +15,9 @@ export type SessionStatus =
 
 export type TabKey = "transcript" | "graph" | "report" | "cost";
 
+/** Pilot trust contract: reproduce is authoritative, explore is not. */
+export type RunMode = "reproduce" | "explore";
+
 export interface SessionSummary {
   session_id: string;
   status: SessionStatus;
@@ -25,6 +28,11 @@ export interface SessionSummary {
   updated_at: string | null;
   pending_type: string | null;
   has_report: boolean;
+  mode: RunMode | null;
+  actor: string | null;
+  pipeline_name: string | null;
+  data_dir: string | null;
+  legal_hold: boolean;
 }
 
 export interface SessionListResponse {
@@ -66,6 +74,7 @@ export interface Verdict {
   verdict: string;
   thresholds?: unknown;
   interventions_count?: number;
+  category?: "reproducibility" | "quality";
   created_at?: string | null;
 }
 
@@ -133,6 +142,152 @@ export interface AuthMe {
   authenticated: boolean;
   open_mode: boolean;
   cookie: string;
+  mode: "pilot_single_user";
+  actor: string;
+}
+
+export interface PilotStatus {
+  mode: "pilot_single_user";
+  actor: string;
+  data_roots: DataRoot[];
+  retention_days: number;
+  share_ttl_days: number;
+  hitl_reminder_hours: number;
+  hitl_timeout_hours: number;
+  hitl_auto_cancel_hours: number | null;
+  preflight_qc: boolean;
+  sandbox: {
+    enabled: boolean;
+    allow_shell: boolean;
+    memory_mb: number;
+  };
+}
+
+export type AssistantKind = "design" | "biology";
+
+export interface AssistantGroup {
+  name: string;
+  role: string;
+  n: number | null;
+  notes: string;
+}
+
+export interface AssistantFinding {
+  finding: string;
+  evidence: string;
+  confidence: string;
+}
+
+export interface ExperimentDesign {
+  summary: string;
+  hypothesis: string;
+  design_type: string;
+  groups: AssistantGroup[];
+  contrasts: string[];
+  controls: string[];
+  sample_size_rationale: string;
+  sequencing_depth: string;
+  randomization: string;
+  confounders: string[];
+  pipeline: string | null;
+  parameters: Record<string, string>;
+  risks: string[];
+  caveats: string[];
+}
+
+export interface BiologicalInterpretation {
+  summary: string;
+  key_findings: AssistantFinding[];
+  biological_mechanisms: string[];
+  pathways: string[];
+  caveats: string[];
+  next_experiments: string[];
+}
+
+export interface AssistantOutput {
+  id: string;
+  session_id: string | null;
+  kind: AssistantKind;
+  content: ExperimentDesign | BiologicalInterpretation;
+  created_at: string | null;
+}
+
+export interface InboxItem {
+  session_id: string;
+  status: SessionStatus;
+  mode: RunMode | null;
+  task_text: string | null;
+  actor: string | null;
+  pending_type: string | null;
+  content: unknown;
+  waiting_since: string | null;
+  age_hours: number;
+  escalation: "ok" | "reminder" | "overdue";
+}
+
+export interface InboxResponse {
+  items: InboxItem[];
+  waiting: number;
+  overdue: number;
+  reminder_after_hours: number;
+  timeout_after_hours: number;
+}
+
+export interface DataRoot {
+  label: string;
+  path: string;
+  exists: boolean;
+  writable: boolean;
+}
+
+export interface DataListing {
+  root: string;
+  relative: string;
+  path: string;
+  entries: { name: string; relative: string; path: string }[];
+}
+
+export interface PipelineEstimate {
+  pipeline: string;
+  available: boolean;
+  samples: number;
+  seconds_min: number | null;
+  seconds_max: number | null;
+  seconds_median: number | null;
+  source: string;
+  note: string;
+  version?: string;
+  resources?: { cpus: number; memory_gb: number } | null;
+}
+
+export interface ShareLink {
+  created_at: string;
+  expires_at: string;
+  actor: string | null;
+  active: boolean;
+}
+
+export interface RetentionItem {
+  session_id: string;
+  status: SessionStatus;
+  mode: RunMode | null;
+  updated_at: string | null;
+  size_bytes: number;
+  protected: boolean;
+  reasons: string[];
+}
+
+export interface RetentionManifest {
+  dry_run: boolean;
+  older_than_days: number;
+  cutoff: string;
+  items: RetentionItem[];
+  total: number;
+  protected: number;
+  reclaimable_bytes: number;
+  protected_bytes: number;
+  deleted?: string[];
+  failed?: { session_id: string; error: string }[];
 }
 
 export interface TaskAcceptance {
@@ -149,6 +304,7 @@ export const EVENT_KINDS = [
   "verdict",
   "error",
   "done",
+  "assistant",
 ] as const;
 
 export type EventKind = (typeof EVENT_KINDS)[number];

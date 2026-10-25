@@ -2,6 +2,7 @@ import type { CSSProperties } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { Command } from "./components/CommandPalette";
+import { AssistantDialog } from "./components/AssistantDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer, type ComposerInput } from "./components/Composer";
 import { ConfirmDialog } from "./components/ConfirmDialog";
@@ -27,6 +28,7 @@ import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
 import { GraphView } from "./views/GraphView";
 import { HistoryView } from "./views/HistoryView";
+import { InboxView } from "./views/InboxView";
 import { LoginView } from "./views/LoginView";
 import { PipelinesView } from "./views/PipelinesView";
 import { ReportView } from "./views/ReportView";
@@ -35,6 +37,7 @@ type Theme = "dark" | "light";
 
 const VIEW_TITLE: Record<ShellView, string> = {
   sessions: "Loom",
+  inbox: "Ждут меня",
   batch: "Партии",
   pipelines: "Пайплайны",
   history: "История",
@@ -68,23 +71,34 @@ function useTheme(): [Theme, (theme: Theme) => void] {
 function Welcome({
   onSend,
   onPick,
+  onDemo,
+  onAssistant,
   busy,
+  demoBusy,
   seed,
   seedKey,
+  ready,
+  dataRoots,
 }: {
   onSend: (input: ComposerInput) => Promise<boolean>;
   onPick: (text: string) => void;
+  onDemo: () => void;
+  onAssistant: () => void;
   busy: boolean;
+  demoBusy: boolean;
   seed: string;
   seedKey: number;
+  ready: { ok: boolean; detail: string } | null;
+  dataRoots: number;
 }) {
   return (
     <div className="content welcome">
       <div className="welcome-head">
         <h1 className="welcome-title">Что проанализируем?</h1>
         <p className="welcome-sub">
-          Опишите задачу словами — Loom покажет план и параметры, запустит анализ и соберёт отчёт с
-          проверяемыми результатами.
+          Выберите режим: авторитетное воспроизведение по analysis.yaml или исследование, где
+          пайплайн подтверждаете вы. Loom покажет план, выполнит анализ и соберёт отчёт с
+          RO-Crate и аудитом.
         </p>
       </div>
       <Composer
@@ -94,6 +108,46 @@ function Welcome({
         initialValue={seed}
         autoFocus={Boolean(seed)}
       />
+      <div className="welcome-demo">
+        <div>
+          <div className="welcome-demo-title">Проверить платформу за 10 минут</div>
+          <p className="welcome-demo-text">
+            Синтетический RNA-seq: известные данные, ожидаемые результаты, verdict и RO-Crate.
+            Ничего не нужно загружать.
+          </p>
+        </div>
+        <div className="welcome-demo-actions">
+          <button type="button" className="btn btn-sm" onClick={onAssistant}>
+            <Icon name="list" size={14} />
+            Дизайн эксперимента
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={demoBusy}
+            onClick={onDemo}
+          >
+            <Icon name="pipelines" size={14} />
+            {demoBusy ? "Создаю демо…" : "Загрузить демо"}
+          </button>
+        </div>
+      </div>
+      <div className="welcome-checks" aria-label="Готовность первого запуска">
+        <span data-ok="true">
+          <Icon name="check" size={12} /> Стек и токен
+        </span>
+        <span data-ok={ready ? ready.ok : undefined} title={ready?.detail}>
+          <Icon name={ready?.ok ? "check" : "alert"} size={12} />
+          LLM и Nextflow{ready ? (ready.ok ? " готовы" : " не готовы — проверьте /ready") : ""}
+        </span>
+        <span data-ok={dataRoots > 0} title="LOOM_DATA_ROOTS">
+          <Icon name={dataRoots > 0 ? "check" : "alert"} size={12} />
+          Данные: {dataRoots > 0 ? `каталогов: ${dataRoots}` : "каталоги не заданы"}
+        </span>
+        <span data-ok="true">
+          <Icon name="check" size={12} /> Демо-запуск доступен
+        </span>
+      </div>
       <div className="welcome-examples">
         <div className="welcome-label">Например</div>
         {EXAMPLES.map((hint) => (
@@ -127,6 +181,8 @@ export function App() {
   const [settings, setSettings] = useState(false);
   const [shortcuts, setShortcuts] = useState(false);
   const [sending, setSending] = useState(false);
+  const [demoBusy, setDemoBusy] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(false);
   const [answering, setAnswering] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [seed, setSeed] = useState("");
@@ -142,6 +198,14 @@ export function App() {
   useEffect(() => {
     void actions.boot();
   }, []);
+
+  // The HITL inbox must survive a closed tab: poll so the badge and the list
+  // reflect runs that started waiting elsewhere (another tab, the CLI).
+  useEffect(() => {
+    if (!state.auth?.authenticated) return;
+    const timer = window.setInterval(() => void actions.refreshInbox(), 20_000);
+    return () => window.clearInterval(timer);
+  }, [state.auth?.authenticated]);
 
   useEffect(() => {
     document.documentElement.dataset.density = state.density;
@@ -253,6 +317,16 @@ export function App() {
     }
   };
 
+  const startDemo = async () => {
+    setDemoBusy(true);
+    try {
+      const accepted = await actions.startDemo();
+      if (accepted) setView("sessions");
+    } finally {
+      setDemoBusy(false);
+    }
+  };
+
   const answer = async (
     decision: "approve" | "reject",
     options: { comment?: string; choice?: string },
@@ -310,6 +384,17 @@ export function App() {
         icon: "sessions",
         hint: "G S",
         run: () => navigate("sessions"),
+      },
+      {
+        id: "inbox",
+        group: "Перейти",
+        label: "Ждут меня",
+        icon: "inbox",
+        hint: "G I",
+        run: () => {
+          navigate("inbox");
+          void actions.refreshInbox();
+        },
       },
       {
         id: "batch",
@@ -380,6 +465,13 @@ export function App() {
         run: () => actions.setDensity(state.density === "comfortable" ? "compact" : "comfortable"),
       },
       {
+        id: "assistant",
+        group: "Действия",
+        label: "Ассистент: дизайн эксперимента",
+        icon: "list",
+        run: () => setAssistantOpen(true),
+      },
+      {
         id: "settings",
         group: "Настройки",
         label: "Настройки",
@@ -418,6 +510,10 @@ export function App() {
         if (overlay && state.sidebarOpen) actions.toggleSidebar(false);
       },
       "g s": () => navigate("sessions"),
+      "g i": () => {
+        navigate("inbox");
+        void actions.refreshInbox();
+      },
       "g b": () => navigate("batch"),
       "g p": () => navigate("pipelines"),
       "g h": () => navigate("history"),
@@ -486,6 +582,20 @@ export function App() {
     ) : null;
 
   const body = () => {
+    if (view === "inbox")
+      return (
+        <InboxView
+          items={state.inbox}
+          loading={state.inboxLoading}
+          reminderHours={state.pilot?.hitl_reminder_hours ?? 2}
+          timeoutHours={state.pilot?.hitl_timeout_hours ?? 24}
+          onOpen={(id) => {
+            setView("sessions");
+            void actions.openSession(id);
+          }}
+          onRefresh={() => void actions.refreshInbox()}
+        />
+      );
     if (view === "batch")
       return <BatchView onOpen={(id) => (id ? void actions.openSession(id) : undefined)} />;
     if (view === "pipelines") return <PipelinesView />;
@@ -499,9 +609,14 @@ export function App() {
             setSeed(text);
             setSeedKey((key) => key + 1);
           }}
+          onDemo={() => void startDemo()}
+          onAssistant={() => setAssistantOpen(true)}
           busy={sending}
+          demoBusy={demoBusy}
           seed={seed}
           seedKey={seedKey}
+          ready={state.ready}
+          dataRoots={state.pilot?.data_roots.length ?? 0}
         />
       );
     if (state.loadingSession && !current) {
@@ -589,6 +704,8 @@ export function App() {
         onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
         live={state.connected}
         onOpenSettings={openSettings}
+        inboxCount={state.inbox.length}
+        overdueCount={state.inbox.filter((item) => item.escalation === "overdue").length}
       />
       {overlay && state.sidebarOpen ? (
         <button
@@ -651,6 +768,7 @@ export function App() {
               ? () => transcriptJump.current?.()
               : undefined
           }
+          mode={current?.session.mode ?? null}
         />
         <div
           className={`main-body${
@@ -679,6 +797,12 @@ export function App() {
         commands={commands}
       />
       <ShortcutsDialog open={shortcuts} onClose={() => setShortcuts(false)} />
+      {assistantOpen ? (
+        <AssistantDialog
+          taskText={seed || null}
+          onClose={() => setAssistantOpen(false)}
+        />
+      ) : null}
       {settings ? (
         <SettingsDialog
           state={state}

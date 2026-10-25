@@ -1,4 +1,5 @@
-# Loom API (with the browser SPA on :8000) + queue worker + legacy Gradio UI (T15).
+# Loom pilot: API (browser SPA on :8000) + queue worker. The legacy Gradio UI
+# is opt-in under the "legacy" profile and is not part of the pilot surface.
 #
 # Build status: `docker compose build` succeeds against Docker Engine 29.8.0 and
 # every service was verified running its compose command standalone (api
@@ -46,6 +47,9 @@ services:
       # P0-1: a non-loopback bind requires a bearer token (fail-closed). The
       # `:?` form makes compose itself refuse to start with a clear message.
       - LOOM_API_TOKEN=${LOOM_API_TOKEN:?set LOOM_API_TOKEN in .env — the API binds 0.0.0.0 and the agent executes generated code}
+      # Pilot: the browser may browse only mounted roots; never a host path.
+      - LOOM_DATA_ROOTS=/data
+      - LOOM_ACTOR=${LOOM_ACTOR:-pilot}
     volumes:
       - loom-data:/data
     # Liveness probe: /health is always 200 (process + event loop up). The
@@ -86,7 +90,10 @@ services:
       start_period: 15s
     restart: unless-stopped
 
+  # Legacy Gradio demo. Deliberately NOT started by the pilot quick start:
+  # `docker compose --profile legacy up -d` is required. The SPA is the UI.
   ui:
+    profiles: ["legacy"]
     build: .
     ports:
       - "7860:7860"
@@ -103,9 +110,11 @@ services:
     environment:
       # The UI proxies to the token-protected API, so it must hold the token.
       - LOOM_API_TOKEN=${LOOM_API_TOKEN:?set LOOM_API_TOKEN in .env — the UI calls the authenticated API}
-      # A non-loopback Gradio bind requires basic auth (loom ui fails closed).
-      - LOOM_UI_USER=${LOOM_UI_USER:?set LOOM_UI_USER in .env — the UI binds 0.0.0.0}
-      - LOOM_UI_PASSWORD=${LOOM_UI_PASSWORD:?set LOOM_UI_PASSWORD in .env}
+      # A non-loopback Gradio bind requires basic auth. Empty credentials are
+      # allowed at interpolation time (so the pilot quick start parses), and
+      # `loom ui` itself fails closed when the password is empty.
+      - LOOM_UI_USER=${LOOM_UI_USER:-loom}
+      - LOOM_UI_PASSWORD=${LOOM_UI_PASSWORD:-}
     depends_on:
       api:
         condition: service_healthy

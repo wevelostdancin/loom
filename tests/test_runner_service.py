@@ -118,7 +118,12 @@ def make_service(
     tmp_path, analysis_yaml: str = ANALYSIS_YAML, exit_code: int = 0, block: bool = False
 ):
     """Build (store, service, fake runner, fake llm, analysis) on a tmp db."""
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    config = LoomConfig(
+        db_path=str(tmp_path / "loom.db"),
+        # Selector gating is covered by test_pilot.py; these tests cover the
+        # execution path itself.
+        explore_requires_pipeline_approval=False,
+    )
     store = SessionStore(config.db_path)
     runner = FakeRunner(exit_code=exit_code, block=block)
     llm = FakeLLM([AIMessage(content="<solution>done</solution>")])
@@ -281,7 +286,9 @@ class TestEndToEnd:
         (registry / "pipeline.yaml").write_text(PIPELINE_YAML, encoding="utf-8")
 
         config = LoomConfig(
-            db_path=str(tmp_path / "loom.db"), registry_path=str(tmp_path / "pipelines")
+            db_path=str(tmp_path / "loom.db"),
+            registry_path=str(tmp_path / "pipelines"),
+            explore_requires_pipeline_approval=False,
         )
         store = SessionStore(config.db_path)
         selector_json = '{"pipeline": "rnaseq-de-rice", "rationale": "rna-seq DE"}'
@@ -476,7 +483,9 @@ class TestVerdictFromOutputs:
         (registry / "pipeline.yaml").write_text(PIPELINE_YAML, encoding="utf-8")
 
         config = LoomConfig(
-            db_path=str(tmp_path / "loom.db"), registry_path=str(tmp_path / "pipelines")
+            db_path=str(tmp_path / "loom.db"),
+            registry_path=str(tmp_path / "pipelines"),
+            explore_requires_pipeline_approval=False,
         )
         store = SessionStore(config.db_path)
         selector_json = '{"pipeline": "rnaseq-de-rice", "rationale": "rna-seq DE"}'
@@ -762,6 +771,34 @@ class TestGracefulShutdown:
         service1.start_session(session_id, analysis)
         # The fresh launch happened and the "old server" is blocked mid-run.
         wait_until(lambda: len(runner.calls) == 1, message="fresh launch never started")
+        # The runner call is recorded before the graph has necessarily
+        # checkpointed the run node; wait for the live run registration so the
+        # "restart" sees a resumable checkpoint under full-suite load.
+        wait_until(
+            lambda: session_id in service1._active_run_ids,
+            message="run node never registered the active run",
+        )
+        # The run node can start before the prepare_run checkpoint is visible
+        # to a second connection. Wait for the checkpointed work_dir/run_id so
+        # the "restart" sees a genuinely resumable state.
+        saver = service1._get_checkpointer()
+
+        def _checkpoint_ready() -> bool:
+            snapshot = saver.get_tuple({"configurable": {"thread_id": session_id}})
+            values = (snapshot.checkpoint or {}).get("channel_values", {}) if snapshot else {}
+            return bool(values.get("work_dir") and values.get("run_id"))
+
+        wait_until(_checkpoint_ready, message="prepare_run checkpoint is not visible")
+        # The FakeRunner records its call before it writes the run markers;
+        # a restart that sees no markers would (correctly) launch a fresh run
+        # and block. Wait for the markers, which is what a real crashed run
+        # leaves behind.
+        work_dir = Path(runner.calls[0]["work_dir"])
+        wait_until(
+            lambda: (work_dir / "nextflow.pid").is_file()
+            and (work_dir / ".nextflow.log").is_file(),
+            message="run markers were not written",
+        )
         assert runner.calls[0]["resume"] is False
         first_run_id = runner.calls[0]["run_id"]
 
@@ -769,7 +806,7 @@ class TestGracefulShutdown:
         service2 = SessionRunnerService(store, config, llm=llm, runner_fn=runner)
         assert service2.resume_running_sessions() == [session_id]
 
-        assert wait_for_status(store, session_id, {"done"}) == "done"
+        assert wait_for_status(store, session_id, {"done"}, timeout=30.0) == "done"
         # Exactly one fresh launch + one resume attach with the SAME run_id —
         # no second Nextflow process on the same data.
         assert len(runner.calls) == 2

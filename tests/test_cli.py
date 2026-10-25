@@ -256,6 +256,9 @@ def test_run_selector_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
     import loom.cli.main as cli_main
 
+    # The explore-mode confirmation gate is tested in test_pilot.py; keep this
+    # test on the selector dispatch path.
+    monkeypatch.setenv("LOOM_EXPLORE_REQUIRE_APPROVAL", "0")
     monkeypatch.setattr(cli_main, "_build_llm", lambda config: llm)
     monkeypatch.setattr(cli_main, "_build_runner_fn", lambda config: FakeRunner())
 

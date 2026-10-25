@@ -2,13 +2,22 @@
 
 import type {
   ArtifactItem,
+  AssistantKind,
+  AssistantOutput,
   AuthMe,
   BatchItem,
   BatchSummary,
   CostSummary,
+  InboxResponse,
   JournalPage,
+  PipelineEstimate,
   PipelineListResponse,
+  PilotStatus,
+  RetentionManifest,
   SessionDetail,
+  DataListing,
+  DataRoot,
+  ShareLink,
   SessionListResponse,
   SessionState,
   SessionStatus,
@@ -99,14 +108,101 @@ export const api = {
   artifacts: (id: string) =>
     request<{ items: ArtifactItem[] }>(`/sessions/${encodeURIComponent(id)}/artifacts`),
 
-  createSession: (body: { task_text?: string; analysis_yaml?: string }) =>
+  createSession: (body: {
+    task_text?: string;
+    analysis_yaml?: string;
+    mode?: "reproduce" | "explore";
+    data_dir?: string;
+  }) =>
     request<{ session_id: string }>("/sessions", {
       method: "POST",
       body: JSON.stringify(body),
     }),
 
-  submitTask: (id: string, body: { task_text?: string; analysis_yaml?: string }) =>
+  submitTask: (
+    id: string,
+    body: {
+      task_text?: string;
+      analysis_yaml?: string;
+      mode?: "reproduce" | "explore";
+      data_dir?: string;
+    },
+  ) =>
     request<TaskAcceptance>(`/sessions/${encodeURIComponent(id)}/task`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  pilot: () => request<PilotStatus>("/pilot"),
+
+  inbox: () => request<InboxResponse>("/inbox"),
+
+  dataRoots: () => request<{ roots: DataRoot[]; enabled: boolean }>("/data/roots"),
+
+  browseData: (root: string, path = "") =>
+    request<DataListing>(
+      "/data/browse" + query({ root, path }),
+    ),
+
+  estimate: (name: string) =>
+    request<PipelineEstimate>("/pipelines/" + encodeURIComponent(name) + "/estimate"),
+
+  demo: () => request<{ session_id: string }>("/demo", { method: "POST" }),
+
+  createShare: (id: string, ttlDays = 0) =>
+    request<{ token: string; url_path: string; expires_at: string; ttl_days: number }>(
+      "/sessions/" + encodeURIComponent(id) + "/share",
+      { method: "POST", body: JSON.stringify({ ttl_days: ttlDays }) },
+    ),
+
+  shares: (id: string) =>
+    request<{ items: ShareLink[] }>("/sessions/" + encodeURIComponent(id) + "/shares"),
+
+  revokeShares: (id: string) =>
+    request<{ revoked: number }>("/sessions/" + encodeURIComponent(id) + "/shares", {
+      method: "DELETE",
+    }),
+
+  exportUrl: (id: string) => "/sessions/" + encodeURIComponent(id) + "/export",
+
+  assistantDesign: (body: {
+    task_text?: string;
+    analysis_yaml?: string;
+    data_dir?: string;
+    question?: string;
+  }) =>
+    request<AssistantOutput>("/assistant/design", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  sessionAssistant: (
+    id: string,
+    kind: AssistantKind,
+    body: { task_text?: string; analysis_yaml?: string; data_dir?: string; question?: string },
+  ) =>
+    request<AssistantOutput>(
+      "/sessions/" + encodeURIComponent(id) + "/assistant/" + kind,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+
+  assistantOutputs: (id: string) =>
+    request<{ items: AssistantOutput[] }>(
+      "/sessions/" + encodeURIComponent(id) + "/assistant",
+    ),
+
+  assistantOutput: (id: string) =>
+    request<AssistantOutput>("/assistant/" + encodeURIComponent(id)),
+
+  retention: (olderThanDays = 0) =>
+    request<RetentionManifest>("/retention" + query({ older_than_days: olderThanDays })),
+
+  retentionSweep: (body: {
+    older_than_days?: number;
+    dry_run?: boolean;
+    confirm?: boolean;
+  }) =>
+    request<RetentionManifest>("/retention/sweep", {
       method: "POST",
       body: JSON.stringify(body),
     }),

@@ -14,7 +14,10 @@ import type {
   ArtifactItem,
   AuthMe,
   CostSummary,
+  InboxItem,
   Pending,
+  PilotStatus,
+  RunMode,
   SessionDetail,
   SessionEvent,
   SessionStatus,
@@ -87,6 +90,10 @@ export interface AppState {
   sessionsOffset: number;
   sessionsLoading: boolean;
   sessionsLoadingMore: boolean;
+  inbox: InboxItem[];
+  inboxLoading: boolean;
+  pilot: PilotStatus | null;
+  ready: { ok: boolean; detail: string } | null;
   filter: { status?: SessionStatus; q: string };
   currentId: string | null;
   current: SessionDetail | null;
@@ -118,6 +125,10 @@ const initial: AppState = {
   sessionsOffset: 0,
   sessionsLoading: false,
   sessionsLoadingMore: false,
+  inbox: [],
+  inboxLoading: false,
+  pilot: null,
+  ready: null,
   filter: { q: "" },
   currentId: null,
   current: null,
@@ -171,7 +182,13 @@ function toast(text: string, tone: Toast["tone"] = "info"): void {
 
 function expireSession(): void {
   set({
-    auth: { authenticated: false, open_mode: false, cookie: "loom_session" },
+    auth: {
+      authenticated: false,
+      open_mode: false,
+      cookie: "loom_session",
+      mode: "pilot_single_user",
+      actor: "",
+    },
     authError: "Сессия истекла — войдите снова",
   });
 }
@@ -277,13 +294,22 @@ export const actions = {
       set({ auth, booted: true });
       if (!auth.authenticated) return;
       await actions.refreshSessions();
+      void actions.refreshInbox();
+      void actions.refreshPilot();
+      void actions.refreshReady();
       const { sessionId, tab, node } = parseHash();
       if (sessionId) await actions.openSession(sessionId, { tab, node });
       else set({ tab });
     } catch (error) {
       set({
         booted: true,
-        auth: { authenticated: false, open_mode: false, cookie: "loom_session" },
+        auth: {
+          authenticated: false,
+          open_mode: false,
+          cookie: "loom_session",
+          mode: "pilot_single_user",
+          actor: "",
+        },
         authError: error instanceof Error ? error.message : String(error),
       });
     }
@@ -293,8 +319,27 @@ export const actions = {
     set({ authError: null });
     try {
       const result = await api.login(token);
-      set({ auth: { authenticated: true, open_mode: result.open_mode, cookie: "loom_session" } });
+      set({
+        auth: {
+          authenticated: true,
+          open_mode: result.open_mode,
+          cookie: "loom_session",
+          mode: "pilot_single_user",
+          actor: "",
+        },
+      });
+      // The actor is attribution for the audit trail; the login itself already
+      // succeeded, so a failed probe must not turn into a login failure.
+      try {
+        const me = await api.me();
+        if (me?.authenticated) set({ auth: me });
+      } catch {
+        // Keep the synthesized auth state above.
+      }
       await actions.refreshSessions();
+      void actions.refreshInbox();
+      void actions.refreshPilot();
+      void actions.refreshReady();
       const { sessionId } = parseHash();
       if (sessionId) await actions.openSession(sessionId);
       return true;
@@ -618,6 +663,7 @@ export const actions = {
         }
         void actions.refreshDetail();
         void actions.refreshSessions();
+        void actions.refreshInbox();
       },
     });
   },
@@ -691,19 +737,89 @@ export const actions = {
     }
   },
 
-  async sendTask(input: { taskText?: string; analysisYaml?: string }): Promise<boolean> {
+  async sendTask(input: {
+    taskText?: string;
+    analysisYaml?: string;
+    mode?: RunMode;
+    dataDir?: string;
+  }): Promise<boolean> {
     try {
       const created = await api.createSession({
         task_text: input.taskText,
         analysis_yaml: input.analysisYaml,
+        mode: input.mode,
+        data_dir: input.dataDir,
       });
       await api.submitTask(created.session_id, {
         task_text: input.taskText,
         analysis_yaml: input.analysisYaml,
+        mode: input.mode,
+        data_dir: input.dataDir,
       });
       await actions.refreshSessions();
+      void actions.refreshInbox();
       await actions.openSession(created.session_id);
-      toast("Анализ поставлен в очередь", "success");
+      toast(
+        input.mode === "reproduce"
+          ? "Reproduce-запуск поставлен в очередь"
+          : "Explore-запуск поставлен в очередь",
+        "success",
+      );
+      return true;
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), "error");
+      return false;
+    }
+  },
+
+  async refreshReady(): Promise<void> {
+    try {
+      const response = await fetch("/ready", { headers: { Accept: "application/json" } });
+      const body = (await response.json()) as {
+        status?: string;
+        detail?: string;
+        nextflow?: string;
+        llm?: string;
+      };
+      set({
+        ready: {
+          ok: response.ok,
+          detail: response.ok
+            ? `Nextflow ${body.nextflow ?? "?"} · LLM ${body.llm ?? "ok"}`
+            : (body.detail ?? `HTTP ${response.status}`),
+        },
+      });
+    } catch (error) {
+      set({ ready: { ok: false, detail: error instanceof Error ? error.message : String(error) } });
+    }
+  },
+
+  async refreshPilot(): Promise<void> {
+    try {
+      const pilot = await api.pilot();
+      set({ pilot });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) expireSession();
+    }
+  },
+
+  async refreshInbox(): Promise<void> {
+    set({ inboxLoading: true });
+    try {
+      const inbox = await api.inbox();
+      set({ inbox: inbox.items, inboxLoading: false });
+    } catch (error) {
+      set({ inboxLoading: false });
+      if (error instanceof ApiError && error.status === 401) expireSession();
+    }
+  },
+
+  async startDemo(): Promise<boolean> {
+    try {
+      const result = await api.demo();
+      toast("Синтетический демо-запуск создан", "success");
+      await actions.refreshSessions();
+      await actions.openSession(result.session_id);
       return true;
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), "error");
@@ -733,6 +849,7 @@ export const actions = {
         );
       }
       await actions.refreshDetail();
+      void actions.refreshInbox();
       set((previous) => ({
         fold: previous.fold ? { ...previous.fold, pending: null } : previous.fold,
       }));
@@ -750,6 +867,7 @@ export const actions = {
       toast(result.status === "cancelled" ? "Запуск остановлен" : "Сессия уже завершена", "info");
       await actions.refreshDetail();
       await actions.refreshSessions();
+      void actions.refreshInbox();
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), "error");
     }
@@ -757,12 +875,19 @@ export const actions = {
 
   async retrySession(): Promise<void> {
     const { current } = getState();
-    const text = current?.session.task_text?.trim();
-    if (!text) {
-      toast("Нет текста задачи для повтора", "error");
+    const session = current?.session;
+    const text = session?.task_text?.trim();
+    const analysisYaml = current?.analysis_yaml ?? undefined;
+    if (!text && !analysisYaml) {
+      toast("Нет задачи или манифеста для повтора", "error");
       return;
     }
-    await actions.sendTask({ taskText: text });
+    await actions.sendTask({
+      taskText: text || undefined,
+      analysisYaml,
+      mode: session?.mode ?? "explore",
+      dataDir: session?.data_dir ?? undefined,
+    });
   },
 
   async batchCreate(yamlText: string): Promise<string | null> {

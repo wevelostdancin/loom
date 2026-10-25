@@ -24,6 +24,15 @@ const VERDICT_LABEL: Record<string, string> = {
   supported: "подтверждено",
   refuted: "опровергнуто",
   inconclusive: "недостаточно данных",
+  reproduced: "воспроизведено",
+  reproduced_with_interventions: "воспроизведено с вмешательствами",
+  requires_human_confirmation: "нужно подтверждение человека",
+  not_reproduced_explained: "не воспроизведено (объяснено)",
+  not_reproduced_unexplained: "не воспроизведено (без объяснения)",
+  qc_pass: "QC: данные пригодны",
+  qc_warn: "QC: на границе",
+  qc_fail: "QC: данные некачественные",
+  qc_unverifiable: "QC: недостаточно данных",
 };
 
 /** Translate a machine verdict; unknown values stay visible rather than vanish. */

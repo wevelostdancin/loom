@@ -1,0 +1,49 @@
+# Loom pilot: one-time init, then up. No manual Nextflow/JVM setup.
+SHELL := /bin/bash
+
+.PHONY: init up down logs check open demo test lint
+
+init:
+	@if [ ! -f .env ]; then \
+		token=$$(python3 -c 'import secrets; print(secrets.token_hex(32))'); \
+		sed "s|^LOOM_API_TOKEN=.*|LOOM_API_TOKEN=$$token|" .env.example > .env; \
+		printf '\n# Pilot defaults (make init)\nLOOM_ACTOR=pilot\nLOOM_DATA_ROOTS=./data\n' >> .env; \
+		echo "created .env with a random LOOM_API_TOKEN"; \
+	else \
+		echo ".env already exists (left untouched)"; \
+	fi
+	@mkdir -p data
+	@echo "next: edit .env (LLM model/key), then run make up"
+
+up: init
+	docker compose up -d --build
+	@echo ""
+	@echo "Open the UI:"
+	@echo "  make open"
+
+down:
+	docker compose down
+
+logs:
+	docker compose logs -f
+
+check:
+	@curl -fsS http://localhost:8000/health && echo
+	@curl -fsS http://localhost:8000/ready && echo
+
+open:
+	@token=$$(grep '^LOOM_API_TOKEN=' .env | cut -d= -f2-); \
+	echo "http://localhost:8000/#token=$$token"
+
+# Create the synthetic reproduce demo through the authenticated API.
+demo:
+	@token=$$(grep '^LOOM_API_TOKEN=' .env | cut -d= -f2-); \
+	curl -fsS -X POST -H "Authorization: Bearer $$token" http://localhost:8000/demo; \
+	echo ""
+
+test:
+	python3 -m pytest -q
+
+lint:
+	python3 -m ruff check loom tests
+	npm --prefix webapp run typecheck

@@ -15,7 +15,7 @@ from typing import Any
 
 from loom.provenance.verdict import MetricResult, VerdictResult
 
-__all__ = ["generate_report", "render_interpretation_report"]
+__all__ = ["generate_report", "mode_notice", "render_interpretation_report"]
 
 #: Usage section placeholder until WP6 lands (plan §2 WP5: «стоимость (WP6)»).
 _USAGE_PLACEHOLDER = "_Usage accounting is not implemented yet (WP6)._"
@@ -34,7 +34,33 @@ _VERDICT_SUMMARY: dict[str, str] = {
     "not_reproduced_unexplained": (
         "Thresholds not met; no explanation found — diagnostic report is v1.0 (§12)."
     ),
+    "qc_pass": "All declared quality thresholds met; the data are suitable for downstream analysis.",
+    "qc_warn": "At least one quality metric is outside its declared threshold; review before analysis.",
+    "qc_fail": "Quality is outside the declared thresholds; downstream analysis is not advised.",
+    "qc_unverifiable": "Too few reads or no computable QC metric; quality cannot be verified.",
 }
+
+
+def mode_notice(mode: str | None) -> str:
+    """Trust banner for a run report: no ambiguity between modes.
+
+    Reproduce runs state that their verdict is authoritative; explore runs
+    state the opposite in the first lines of the report. Reports written
+    before modes existed (mode=None) get no banner.
+    """
+    if mode == "reproduce":
+        return (
+            "> **Authoritative reproduction.** The pipeline and parameters come "
+            "from an explicit analysis manifest; a verdict in this report is "
+            "authoritative."
+        )
+    if mode == "explore":
+        return (
+            "> **Exploratory run — no reproducibility verdict.** The pipeline "
+            "may have been proposed by the selector; treat the findings as an "
+            "investigation, not as evidence that a published result was reproduced."
+        )
+    return ""
 
 
 def _format_value(value: float | None) -> str:
@@ -54,6 +80,23 @@ def _metrics_table(metrics: Sequence[MetricResult]) -> list[str]:
         lines.append(
             f"| {metric.name} | {_format_value(metric.value)} | {metric.threshold} "
             f"| {'yes' if metric.passed else 'no'} |"
+        )
+    return lines
+
+
+def _qc_section(qc: Mapping[str, Any] | None) -> list[str]:
+    if not qc:
+        return ["_No pre-flight QC gate was run._"]
+    verdict = str(qc.get("verdict") or "unknown")
+    lines = [f"- verdict: **{verdict}** (category: quality)"]
+    if qc.get("error"):
+        lines.append(f"- error: {qc['error']}")
+    for metric in qc.get("metrics") or []:
+        if not isinstance(metric, Mapping):
+            continue
+        lines.append(
+            f"- {metric.get('name')}: value={metric.get('value')} "
+            f"threshold={metric.get('threshold')} passed={metric.get('passed')}"
         )
     return lines
 
@@ -86,6 +129,8 @@ def generate_report(
     pipeline: str | None = None,
     run_id: str | None = None,
     cost: str | None = None,
+    mode: str | None = None,
+    qc_preflight: Mapping[str, Any] | None = None,
 ) -> str:
     """Render the Markdown provenance report (plan §2 WP5).
 
@@ -103,6 +148,8 @@ def generate_report(
         run_id: Nextflow run id, when known.
         cost: Pre-rendered usage section body (WP6 aggregate, see
             :func:`loom.llm.cost.render_usage_summary`); ``None`` → placeholder.
+        mode: Run mode (reproduce or explore) for the trust banner.
+        qc_preflight: Optional QC gate result included in the report.
 
     Returns:
         The full Markdown report.
@@ -117,11 +164,18 @@ def generate_report(
         f"- run_id: `{run_id}`" if run_id else "- run_id: n/a",
         f"- generated: {datetime.now(UTC).isoformat(timespec='seconds')}",
         "",
+    ]
+    notice = mode_notice(mode)
+    if notice:
+        lines.extend([notice, ""])
+    lines.extend(
+        [
         "## Verdict",
         "",
         f"**{verdict_value}** — {_VERDICT_SUMMARY.get(verdict_value, '')}",
         "",
-    ]
+        ]
+    )
     if result.explanation is not None:
         lines.extend(["Explanation:", "", f"> {result.explanation}", ""])
     lines.extend(
@@ -129,6 +183,10 @@ def generate_report(
             "## Metrics vs thresholds",
             "",
             *_metrics_table(result.metrics),
+            "",
+            "## Pre-flight QC",
+            "",
+            *_qc_section(qc_preflight),
             "",
             "## Interventions",
             "",

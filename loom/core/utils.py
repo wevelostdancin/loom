@@ -8,10 +8,14 @@ and code-marker detection/cleanup.
 
 import logging
 import os
+import signal
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
+
+from loom.core.sandbox import SandboxPolicy, sandboxed_command
 
 logger = logging.getLogger(__name__)
 
@@ -49,113 +53,163 @@ def _cleanup_temp_file(temp_file: str | None) -> None:
         logger.warning("failed to remove temp script %s", temp_file)
 
 
-def run_r_code(code: str, timeout_s: int | None = None) -> str:
+def _sandbox_env(policy: SandboxPolicy) -> dict[str, str]:
+    env = _sanitized_env()
+    if policy.workspace is not None:
+        env.update(
+            {
+                "HOME": str(policy.workspace),
+                "TMPDIR": str(policy.workspace / "tmp"),
+            }
+        )
+    return env
+
+
+def _run_subprocess(
+    argv: list[str],
+    *,
+    timeout_s: float | None,
+    policy: SandboxPolicy | None,
+) -> tuple[int, str, str, bool]:
+    """Run a command inside the policy sandbox (or legacy mode) with a real timeout.
+
+    Returns (returncode, stdout, stderr, timed_out). The child is a new process
+    group so a timeout also kills grandchildren: a shell that started a
+    long-lived child cannot outlive the request.
+    """
+    if policy is not None and policy.enabled:
+        wrapped = sandboxed_command(argv, policy)
+        if wrapped is None:
+            return (
+                126,
+                "",
+                "sandbox: no platform sandbox is available for shell/R execution "
+                "(install bwrap on Linux or set LOOM_SANDBOX_ALLOW_SHELL=0)",
+                False,
+            )
+        argv = wrapped
+        cwd = str(policy.workspace or Path.cwd())
+        env = _sandbox_env(policy)
+    else:
+        cwd = os.getcwd()
+        env = _sanitized_env()
+    try:
+        process = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            cwd=cwd,
+            start_new_session=True,
+        )
+    except FileNotFoundError as exc:
+        return 127, "", str(exc), False
+    try:
+        stdout, stderr = process.communicate(timeout=timeout_s)
+        return process.returncode or 0, stdout, stderr, False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            process.kill()
+        stdout, stderr = process.communicate()
+        return -1, stdout or "", stderr or "", True
+
+
+
+def run_r_code(
+    code: str, timeout_s: int | None = None, *, policy: SandboxPolicy | None = None
+) -> str:
     """Run R code using subprocess.
 
     Args:
         code: R code to run.
-        timeout_s: Subprocess timeout in seconds; ``None`` means no timeout.
-            On expiry the Rscript process is killed and an error message is
-            returned (audit №19).
+        timeout_s: Subprocess timeout in seconds; None means no timeout.
+        policy: Sandbox policy. When enabled, shell/R must be explicitly
+            allowed and the process runs inside the platform sandbox.
 
     Returns:
-        Output of the R code, or an ``Error ...`` message on failure/timeout.
-
+        Output of the R code, or an Error ... message on failure/timeout.
     """
+    if policy is not None and policy.enabled and not policy.allow_shell:
+        return (
+            "Error running R code: execution is disabled by the sandbox policy "
+            "(set LOOM_SANDBOX_ALLOW_SHELL=1 only on a trusted host)"
+        )
+    workspace = Path(policy.workspace) if policy is not None and policy.workspace else None
+    if workspace is not None:
+        workspace.mkdir(parents=True, exist_ok=True)
     temp_file = None
     try:
-        # Create a temporary file to store the R code
-        with tempfile.NamedTemporaryFile(suffix=".R", mode="w", delete=False) as f:
-            f.write(code)
-            temp_file = f.name
-
-        # Run the R code using Rscript
-        result = subprocess.run(
-            ["Rscript", temp_file],
-            capture_output=True,
-            text=True,
-            check=False,
-            # Same secret hygiene as the bash runner (audit №3).
-            env=_sanitized_env(),
-            cwd=os.getcwd(),
-            timeout=timeout_s,
+        with tempfile.NamedTemporaryFile(
+            suffix=".R", mode="w", delete=False, dir=workspace
+        ) as handle:
+            handle.write(code)
+            temp_file = handle.name
+        returncode, stdout, stderr, timed_out = _run_subprocess(
+            ["Rscript", temp_file], timeout_s=timeout_s, policy=policy
         )
-
-        # Return the output
-        if result.returncode != 0:
-            return f"Error running R code:\n{result.stderr}"
-        else:
-            return result.stdout
-    except subprocess.TimeoutExpired:
-        return f"Error running R code: timed out after {timeout_s} seconds"
-    except Exception as e:
-        return f"Error running R code: {e!s}"
+        if timed_out:
+            return f"Error running R code: timed out after {timeout_s} seconds"
+        if returncode != 0:
+            return f"Error running R code:\n{stderr}"
+        return stdout
+    except Exception as exc:
+        return f"Error running R code: {exc!s}"
     finally:
         _cleanup_temp_file(temp_file)
 
 
-def run_bash_script(script: str, timeout_s: int | None = None) -> str:
+def run_bash_script(
+    script: str, timeout_s: int | None = None, *, policy: SandboxPolicy | None = None
+) -> str:
     """Run a Bash script using subprocess.
 
     The script runs with a sanitized environment: variables whose name looks
-    like a secret (``KEY``/``TOKEN``/``SECRET``/``PASSWORD``) are removed
-    (audit №3). ``set -e`` is prepended unless the script already contains a
-    line starting with ``set -e`` (checked per line, not by substring — a
-    comment mentioning ``set -e`` must not suppress the flag).
+    like a secret (KEY/TOKEN/SECRET/PASSWORD) are removed (audit №3). set -e
+    is prepended unless the script already contains a line starting with
+    set -e (checked per line, not by substring).
 
     Args:
         script: Bash script to run.
-        timeout_s: Subprocess timeout in seconds; ``None`` means no timeout.
-            On expiry the process is killed and an error message is returned.
-
-    Returns:
-        Output of the Bash script, or an ``Error ...`` message on failure.
-
+        timeout_s: Subprocess timeout in seconds; None means no timeout.
+        policy: Sandbox policy. When enabled, shell must be explicitly allowed
+            and the process runs inside the platform sandbox.
     """
+    if policy is not None and policy.enabled and not policy.allow_shell:
+        return (
+            "Error running Bash script: execution is disabled by the sandbox "
+            "policy (set LOOM_SANDBOX_ALLOW_SHELL=1 only on a trusted host)"
+        )
+    workspace = Path(policy.workspace) if policy is not None and policy.workspace else None
+    if workspace is not None:
+        workspace.mkdir(parents=True, exist_ok=True)
     temp_file = None
     try:
-        # Trim any leading/trailing whitespace
         script = script.strip()
-
-        # If the script is empty, return an error
         if not script:
             return "Error: Empty script"
-
-        # Create a temporary file to store the Bash script
-        with tempfile.NamedTemporaryFile(suffix=".sh", mode="w", delete=False) as f:
-            # Add shebang if not present
+        with tempfile.NamedTemporaryFile(
+            suffix=".sh", mode="w", delete=False, dir=workspace
+        ) as handle:
             if not script.startswith("#!/"):
-                f.write("#!/bin/bash\n")
-            # Add set -e to exit on error (per-line check, not substring)
+                handle.write("#!/bin/bash\n")
             if not any(line.strip().startswith("set -e") for line in script.splitlines()):
-                f.write("set -e\n")
-            f.write(script)
-            temp_file = f.name
-
-        # Make the script executable
+                handle.write("set -e\n")
+            handle.write(script)
+            temp_file = handle.name
         os.chmod(temp_file, 0o755)
-
-        # Run the Bash script directly (executable, has a shebang) —
-        # no shell involved: the script path is a single fixed argument.
-        result = subprocess.run(
-            [temp_file],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=_sanitized_env(),
-            cwd=os.getcwd(),
-            timeout=timeout_s,
+        returncode, stdout, stderr, timed_out = _run_subprocess(
+            [temp_file], timeout_s=timeout_s, policy=policy
         )
-
-        # Return the output
-        if result.returncode != 0:
-            return f"Error running Bash script (exit code {result.returncode}):\n{result.stderr}"
-        else:
-            return result.stdout
-    except subprocess.TimeoutExpired:
-        return f"Error running Bash script: timed out after {timeout_s} seconds"
-    except Exception as e:
-        return f"Error running Bash script: {e!s}"
+        if timed_out:
+            return f"Error running Bash script: timed out after {timeout_s} seconds"
+        if returncode != 0:
+            return f"Error running Bash script (exit code {returncode}):\n{stderr}"
+        return stdout
+    except Exception as exc:
+        return f"Error running Bash script: {exc!s}"
     finally:
         _cleanup_temp_file(temp_file)
 

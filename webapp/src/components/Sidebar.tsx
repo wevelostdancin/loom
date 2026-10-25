@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { SessionStatus, SessionSummary } from "../api/types";
 import { STATUS_LABEL, STATUS_TONE, formatRelative, taskTitle } from "../lib/format";
+import { MODE_LABEL, modeOf } from "../lib/mode";
 import type { AppState } from "../store/appStore";
 import { Icon } from "./Icons";
 
@@ -52,6 +53,9 @@ function SessionRow({
           <span>{STATUS_LABEL[session.status]}</span>
           <span aria-hidden="true">·</span>
           <span>{formatRelative(session.updated_at ?? session.created_at)}</span>
+          <span className="chip" data-mode={modeOf(session.mode)}>
+            {MODE_LABEL[modeOf(session.mode)]}
+          </span>
           {session.batch_id ? <span className="chip">партия</span> : null}
         </span>
       </span>

@@ -16,17 +16,21 @@ import io
 import threading
 import traceback
 from collections.abc import Callable
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 from dataclasses import dataclass, field
 from io import StringIO
 from typing import Any
 
+from loom.core.sandbox import (
+    SandboxedPython,
+    SandboxPolicy,
+    SandboxStartError,
+)
 from loom.core.utils import (
     clean_code_content,
     detect_code_language_and_tool,
     run_bash_script,
     run_r_code,
-    run_with_timeout,
 )
 
 MAX_OUTPUT_CHARS = 10_000
@@ -66,19 +70,45 @@ class ExecutionContext:
     creates a one-shot context (backward compatibility for tests/CLI).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, sandbox_policy: SandboxPolicy | None = None) -> None:
         self.namespace: dict = {}
         self.plots: list[str] = []
         #: Set when an execution in this context timed out: its worker thread
         #: may still be running and mutating the namespace, so the context is
         #: "poisoned" and reset before the next execution.
         self.poisoned: bool = False
+        self.sandbox_policy = sandbox_policy or SandboxPolicy()
+        self._sandbox: SandboxedPython | None = None
+
+    def sandbox(self) -> SandboxedPython:
+        """Lazily start the isolated worker for this context."""
+        if self._sandbox is None:
+            self._sandbox = SandboxedPython(self.sandbox_policy)
+        return self._sandbox
+
+    def set_sandbox_policy(self, policy: SandboxPolicy) -> None:
+        """Attach a policy before the first execution starts a worker."""
+        if self._sandbox is not None:
+            self._sandbox.close()
+            self._sandbox = None
+        self.sandbox_policy = policy
 
     def reset(self) -> None:
         """Drop all state (recreates a poisoned context in place)."""
+        if self._sandbox is not None:
+            self._sandbox.close()
+            self._sandbox = None
         self.namespace = {}
         self.plots = []
         self.poisoned = False
+
+    def close(self) -> None:
+        """Stop the worker process and release its pipes."""
+        self.reset()
+
+    def __del__(self) -> None:  # pragma: no cover - defensive finalizer
+        with suppress(Exception):
+            self.close()
 
 
 @dataclass
@@ -115,24 +145,25 @@ class _CappedStdout(StringIO):
         return super().write(text)
 
 
-def run_python_repl(command: str, context: ExecutionContext | None = None) -> str:
+def run_python_repl(
+    command: str, context: ExecutionContext | None = None, timeout_s: int = 600
+) -> str:
     """Execute Python code in a persistent environment and return the output.
 
     Variables defined in one execution remain available in subsequent
-    executions **within the same** :class:`ExecutionContext`. Without a
+    executions within the same :class:`ExecutionContext`. Without a
     ``context`` a fresh one-shot context is used.
 
-    Concurrency note (audit №2): stdout capture (``redirect_stdout``) is
-    process-global, so Python executions are serialized by a module-level
-    lock. The lock is acquired with a timeout: if a previous execution timed
-    out and its thread hangs holding the lock, this call fails fast with a
-    "still running" error instead of blocking forever. Full stdout isolation
-    requires a process-based executor (v1.0).
+    With the sandbox enabled (the default) the namespace lives in an isolated
+    child process; a timeout kills the worker and its process group. The legacy
+    in-process path is used only when ``LOOM_SANDBOX=0`` (explicit local
+    escape hatch); that path is serialized by a module-level lock.
 
     Args:
         command: Python source code to execute.
         context: Execution context providing the namespace and plot buffer;
             ``None`` → a new one-shot context.
+        timeout_s: Wall-clock cap for this execution.
 
     Returns:
         Captured stdout, or an ``Error: ...`` message on failure.
@@ -141,6 +172,19 @@ def run_python_repl(command: str, context: ExecutionContext | None = None) -> st
     if context is None:
         context = ExecutionContext()
     command = command.strip("`").strip()
+
+    if context.sandbox_policy.enabled:
+        try:
+            response = context.sandbox().run(command, timeout_s=timeout_s)
+        except SandboxStartError as exc:
+            return f"Error: sandbox unavailable: {exc}"
+        if response.timed_out:
+            context.poisoned = True
+        if response.plots:
+            for plot in response.plots:
+                if plot not in context.plots:
+                    context.plots.append(plot)
+        return response.output
 
     if not _EXEC_LOCK.acquire(timeout=_EXEC_LOCK_TIMEOUT_S):
         return (
@@ -267,15 +311,26 @@ def execute(
 
     """
     language, _tool_name = detect_code_language_and_tool(code)
+    own_context = context is None
+    if context is None:
+        context = ExecutionContext()
 
     if language == "r":
         r_code = clean_code_content(code.strip(), "r")
-        # subprocess timeout is real (kills the process) — no thread wrapper.
-        result = run_r_code(r_code, timeout_s=timeout_s)
+        # subprocess timeout is real (kills the process group).
+        result = run_r_code(
+            r_code,
+            timeout_s=timeout_s,
+            policy=context.sandbox_policy if context is not None else None,
+        )
         plots: list[str] = []
     elif language == "bash":
         bash_code = clean_code_content(code.strip(), "bash")
-        result = run_bash_script(bash_code, timeout_s=timeout_s)
+        result = run_bash_script(
+            bash_code,
+            timeout_s=timeout_s,
+            policy=context.sandbox_policy if context is not None else None,
+        )
         plots = []
     else:
         if context is None:
@@ -284,7 +339,7 @@ def execute(
             # A previous execution in this context timed out; its thread may
             # still be mutating the namespace — start clean (audit №2).
             context.reset()
-        result = run_with_timeout(run_python_repl, [code, context], timeout=timeout_s)
+        result = run_python_repl(code, context, timeout_s=timeout_s)
         if isinstance(result, str) and "timed out" in result:
             context.poisoned = True
         plots = list(context.plots)
@@ -300,12 +355,18 @@ def execute(
     if len(output) > MAX_OUTPUT_CHARS:
         output = _TOO_LONG_PREFIX + output[:MAX_OUTPUT_CHARS]
 
+    if own_context:
+        # A one-shot execution must not leave a sandbox process behind; a
+        # persistent context is owned by the caller and closed explicitly.
+        context.close()
     return ExecutionResult(output=output, plots=plots, exit_code=exit_code, error=error)
 
 
 def make_execute_fn(
     session_id: str,
     contexts: dict[str, ExecutionContext] | None = None,
+    *,
+    sandbox_policy: SandboxPolicy | None = None,
 ) -> Callable[[str, int], ExecutionResult]:
     """Build a per-session ``execute_fn`` with an isolated execution context.
 
@@ -327,9 +388,13 @@ def make_execute_fn(
 
     def _execute(code: str, timeout_s: int = 600) -> ExecutionResult:
         if contexts is None:
-            context = ExecutionContext()
+            context = ExecutionContext(sandbox_policy=sandbox_policy)
         else:
-            context = contexts.setdefault(session_id, ExecutionContext())
+            context = contexts.setdefault(
+                session_id, ExecutionContext(sandbox_policy=sandbox_policy)
+            )
+            if sandbox_policy is not None:
+                context.set_sandbox_policy(sandbox_policy)
         return execute(code, timeout_s=timeout_s, context=context)
 
     return _execute

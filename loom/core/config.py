@@ -143,6 +143,51 @@ class LoomConfig:
     # LLM source (auto-detected if None)
     source: str | None = None
 
+    # -- Pilot (single-user) policy -------------------------------------------
+    #: Human-readable actor recorded in sessions and the audit trail. This is
+    #: NOT authentication: the pilot deployment is explicitly single-user.
+    actor: str = ""
+
+    #: Directories a browser path picker may browse. Empty → the picker is
+    #: disabled and only the CLI/manifest path can name data. Compose sets
+    #: LOOM_DATA_ROOTS=/data; the containment check applies to data_dir and
+    #: (when the roots are explicitly configured) to absolute analysis inputs.
+    data_roots: list[str] = field(default_factory=list)
+
+    #: Retention policy for terminal sessions (days). Deletion always runs as
+    #: a dry-run manifest first; shared/held runs are never candidates.
+    retention_days: int = 30
+
+    #: Lifetime of a read-only share link (days).
+    share_ttl_days: int = 7
+
+    #: HITL inbox escalation: remind after N hours, flag overdue after M.
+    hitl_reminder_hours: float = 2.0
+    hitl_timeout_hours: float = 24.0
+    #: Auto-cancel a waiting run after N hours (0/None disables). Off by
+    #: default: dropping a run is a human decision unless explicitly configured.
+    hitl_auto_cancel_hours: float | None = None
+    #: In Explore mode the selector's pipeline is always confirmed by a human
+    #: before compute is spent (spec: exploratory runs have no verdict, so the
+    #: choice must be explicit).
+    explore_requires_pipeline_approval: bool = True
+
+    #: Synthetic demo fixture root for the one-click first-run demo.
+    demo_path: str = "./examples/synthetic-rnaseq"
+
+    # -- Sandbox (agent-generated code) --------------------------------------
+    #: Run Python code in an isolated child process with an audit hook and
+    #: resource limits. Disabling this is a deliberate local-only escape hatch.
+    sandbox_enabled: bool = True
+    #: Shell/R execution stays off unless explicitly allowed; it then runs
+    #: through the platform sandbox (sandbox-exec/bwrap) or fails closed.
+    sandbox_allow_shell: bool = False
+    sandbox_memory_mb: int = 4096
+
+    #: Optional pre-flight QC gate before the main pipeline (off by default:
+    #: it adds a QC run and a human decision for borderline data).
+    preflight_qc: bool = False
+
     def __post_init__(self) -> None:
         """Load any environment variable overrides if they exist."""
         # Check for environment variable overrides (optional)
@@ -226,6 +271,65 @@ class LoomConfig:
                 "on",
             }
 
+        # -- pilot policy ------------------------------------------------------
+        # Actor is attribution, not authentication: the pilot is one trusted
+        # user, and the audit trail still needs a name.
+        if not self.actor:
+            self.actor = os.getenv("LOOM_ACTOR") or os.getenv("USER") or "pilot"
+        env_roots = os.getenv("LOOM_DATA_ROOTS")
+        if env_roots:
+            self.data_roots = [
+                part.strip()
+                for part in env_roots.replace(os.pathsep, ",").split(",")
+                if part.strip()
+            ]
+        env_retention = os.getenv("LOOM_RETENTION_DAYS")
+        if env_retention:
+            self.retention_days = int(env_retention)
+        env_share_ttl = os.getenv("LOOM_SHARE_TTL_DAYS")
+        if env_share_ttl:
+            self.share_ttl_days = int(env_share_ttl)
+        env_hitl_reminder = os.getenv("LOOM_HITL_REMINDER_HOURS")
+        if env_hitl_reminder:
+            self.hitl_reminder_hours = float(env_hitl_reminder)
+        env_hitl_timeout = os.getenv("LOOM_HITL_TIMEOUT_HOURS")
+        if env_hitl_timeout:
+            self.hitl_timeout_hours = float(env_hitl_timeout)
+        env_hitl_cancel = os.getenv("LOOM_HITL_AUTO_CANCEL_HOURS")
+        if env_hitl_cancel is not None:
+            value = float(env_hitl_cancel)
+            self.hitl_auto_cancel_hours = value if value > 0 else None
+        env_explore_approval = os.getenv("LOOM_EXPLORE_REQUIRE_APPROVAL")
+        if env_explore_approval is not None:
+            self.explore_requires_pipeline_approval = (
+                env_explore_approval.strip().lower() in {"1", "true", "yes", "on"}
+            )
+        env_demo = os.getenv("LOOM_DEMO_PATH")
+        if env_demo:
+            self.demo_path = env_demo
+        env_sandbox = os.getenv("LOOM_SANDBOX")
+        if env_sandbox is not None:
+            self.sandbox_enabled = env_sandbox.strip().lower() not in {"0", "false", "no", "off"}
+        env_shell = os.getenv("LOOM_SANDBOX_ALLOW_SHELL")
+        if env_shell is not None:
+            self.sandbox_allow_shell = env_shell.strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+        env_sandbox_mem = os.getenv("LOOM_SANDBOX_MEMORY_MB")
+        if env_sandbox_mem:
+            self.sandbox_memory_mb = int(env_sandbox_mem)
+        env_preflight_qc = os.getenv("LOOM_PREFLIGHT_QC")
+        if env_preflight_qc is not None:
+            self.preflight_qc = env_preflight_qc.strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+
     def to_dict(self) -> dict:
         """Convert config to dictionary for easy access."""
         return {
@@ -256,4 +360,16 @@ class LoomConfig:
             "api_token_set": self.api_token is not None,
             "allow_insecure_bind": self.allow_insecure_bind,
             "source": self.source,
+            "actor": self.actor,
+            "data_roots": list(self.data_roots),
+            "retention_days": self.retention_days,
+            "share_ttl_days": self.share_ttl_days,
+            "hitl_reminder_hours": self.hitl_reminder_hours,
+            "hitl_timeout_hours": self.hitl_timeout_hours,
+            "hitl_auto_cancel_hours": self.hitl_auto_cancel_hours,
+            "explore_requires_pipeline_approval": self.explore_requires_pipeline_approval,
+            "sandbox_enabled": self.sandbox_enabled,
+            "sandbox_allow_shell": self.sandbox_allow_shell,
+            "sandbox_memory_mb": self.sandbox_memory_mb,
+            "preflight_qc": self.preflight_qc,
         }

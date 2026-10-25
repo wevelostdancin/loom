@@ -348,7 +348,11 @@ expected_outputs:
         encoding="utf-8",
     )
     config = LoomConfig(
-        db_path=str(tmp_path / "loom.db"), registry_path=str(tmp_path / "pipelines")
+        db_path=str(tmp_path / "loom.db"),
+        registry_path=str(tmp_path / "pipelines"),
+        # This test pins the selector dispatch path; the explore-mode HITL
+        # confirmation has its own test (test_pilot.py).
+        explore_requires_pipeline_approval=False,
     )
     app = create_app(config)
     selector_json = '{"pipeline": "rnaseq-de-rice", "rationale": "rna-seq DE"}'

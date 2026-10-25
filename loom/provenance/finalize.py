@@ -22,8 +22,9 @@ from loom.llm.cost import render_usage_summary
 from loom.provenance.artifacts import LocalStore
 from loom.provenance.etl import build_crate, save_crate, validate_crate
 from loom.provenance.expected import load_expected_results
-from loom.provenance.report import generate_report
+from loom.provenance.report import generate_report, mode_notice
 from loom.provenance.verdict import compute_verdict
+from loom.registry.enums import AnalysisType
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec, PipelineSpec
 from loom.runner.stream import read_trace
@@ -158,6 +159,8 @@ def finalize_provenance(
     """
     values = snapshot.values or {}
     analysis, pipeline, registry = context
+    session = store.get_session(session_id) or {}
+    mode = str(session.get("mode") or "explore")
     run_result = values.get("run_result") or {}
     exit_code = run_result.get("exit_code", 0)
     failed_run = exit_code not in (None, 0)
@@ -180,7 +183,8 @@ def finalize_provenance(
                 "falling back to analysis.ground_truth",
                 session_id,
             )
-    if not ground_truth:
+    is_qc = pipeline is not None and pipeline.analysis_type == AnalysisType.QC_ASSESSMENT
+    if not ground_truth and not is_qc:
         # No verdict is possible without expected results (§12) — but a
         # session that produced an interpretation still has a report to serve
         # (agent-only answer path: the ``interpret`` node renders it, and the
@@ -188,7 +192,9 @@ def finalize_provenance(
         artifacts = LocalStore(config.artifact_root)
         report_md = values.get("report")
         if report_md:
-            key = artifacts.put_bytes(session_id, "report.md", str(report_md).encode("utf-8"))
+            notice = mode_notice(mode)
+            text = f"{notice}\n\n{report_md}" if notice else str(report_md)
+            key = artifacts.put_bytes(session_id, "report.md", text.encode("utf-8"))
             store.add_artifact(session_id, "report", key)
         # Minimal RO-Crate (§14) for the agent-only path: no pipeline ran, so
         # there is no trace — record the generated code and the execution
@@ -244,7 +250,7 @@ def finalize_provenance(
     if explained is None and failed_run:
         explained = f"pipeline failed (exit_code={exit_code})"
     result = compute_verdict(
-        ground_truth,
+        ground_truth or {},
         outputs,
         thresholds,
         interventions,
@@ -257,11 +263,17 @@ def finalize_provenance(
             result.verdict.value,
             json.dumps(thresholds, ensure_ascii=False),
             len(interventions),
+            category=result.category.value,
         )
         events.publish(
             session_id,
             "verdict",
-            {"verdict": result.verdict.value, "interventions_count": len(interventions)},
+            {
+                "verdict": result.verdict.value,
+                "category": result.category.value,
+                "interventions_count": len(interventions),
+                "authoritative": mode == "reproduce",
+            },
         )
     else:
         # No threshold produced a metric: persisting a negative verdict would
@@ -275,6 +287,15 @@ def finalize_provenance(
 
     artifacts = LocalStore(config.artifact_root)
     artifact_refs: dict[str, str] = {}
+    qc_preflight = values.get("qc_preflight")
+    if isinstance(qc_preflight, Mapping):
+        qc_key = artifacts.put_bytes(
+            session_id,
+            "qc_preflight.json",
+            json.dumps(dict(qc_preflight), ensure_ascii=False).encode("utf-8"),
+        )
+        store.add_artifact(session_id, "qc_preflight", qc_key)
+        artifact_refs["qc_preflight"] = qc_key
     work_dir = run_result.get("work_dir") or values.get("work_dir")
     trace_path = Path(work_dir) / "trace.txt" if work_dir else None
 
@@ -326,6 +347,8 @@ def finalize_provenance(
         pipeline=pipeline.name if pipeline is not None else None,
         run_id=run_result.get("run_id"),
         cost=render_usage_summary(store.get_cost_summary(session_id)),
+        mode=mode,
+        qc_preflight=qc_preflight if isinstance(qc_preflight, Mapping) else None,
     )
     key = artifacts.put_bytes(session_id, "report.md", report_md.encode("utf-8"))
     store.add_artifact(session_id, "report", key)
