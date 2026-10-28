@@ -9,7 +9,7 @@ asserting checks can, exactly like `derive_verification_status`.
 
 ```python
 checks = evaluate_rules(load_multiqc(multiqc_json), ECOLI_WGS_RULES)
-verification = build_verification(checks, not_checked=["busco"])
+verification = build_verification(checks, expected_checks=["genome_size", "n50"])
 ```
 """
 
@@ -105,20 +105,43 @@ def evaluate_rules(
     return results
 
 
+#: Structural marker for mandatory checks that produced no result.
+_REQUIRED_CHECKS = "required_checks"
+
+
 def build_verification(
     checks: Iterable[VerificationCheck],
-    not_checked: Iterable[str] = (),
+    *,
+    expected_checks: Iterable[str] = (),
 ) -> Verification:
     """Bundle checks into a routine verification with the derived status.
 
-    `not_checked` names the checks that were deliberately skipped; callers
-    that want them visible in `checks` add a `NOT_RUN` check themselves.
+    `expected_checks` is the complete list of checks the routine must run,
+    in profile order. A name with no check, or with a `NOT_RUN` one, was
+    not measured: it lands in `not_checked` and the routine cannot pass
+    (docs/pilot.md B5, D8, adversarial test 12).
+
+    `Verification` re-derives its status from `checks` and rejects a
+    contradiction, so a mandatory gap is recorded as a failing structural
+    check instead of forcing the status. The caller's checks are never
+    rewritten; the marker disappears once every expected check has run.
     """
     result = list(checks)
+    ran = {check.check for check in result if check.status is not CheckStatus.NOT_RUN}
+    not_checked = [name for name in expected_checks if name not in ran]
+    if not_checked:
+        result.append(
+            VerificationCheck(
+                check=_REQUIRED_CHECKS,
+                status=CheckStatus.FAIL,
+                kind="structural",
+                message="required checks not run: " + ", ".join(not_checked),
+            )
+        )
     return Verification(
         status=derive_verification_status(result),
         checks=result,
-        not_checked=list(not_checked),
+        not_checked=not_checked,
     )
 
 

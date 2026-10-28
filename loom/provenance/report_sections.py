@@ -92,9 +92,17 @@ def _decision_section(decision: Decision) -> list[str]:
     lines = [
         "## Decision",
         "",
-        f"- action: {decision.action.value} (confidence {decision.confidence:.0%}, "
-        f"policy {decision.policy})",
+        f"- gate: {decision.gate}",
+        f"- action: {decision.action.value} (policy {decision.policy})",
     ]
+    if decision.declared_organism:
+        lines.append(f"- declared organism: {decision.declared_organism}")
+    if decision.sequence_compatibility is not None:
+        lines.append(f"- sequence compatibility: {decision.sequence_compatibility.value}")
+    if decision.attestation_id:
+        lines.append(f"- attestation: {decision.attestation_id}")
+    if decision.snapshot_id:
+        lines.append(f"- snapshot: {decision.snapshot_id}")
     if decision.reference_tier is not None:
         lines.append(f"- reference tier: {decision.reference_tier.value}")
     if decision.blocked_on:

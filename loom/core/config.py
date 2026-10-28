@@ -176,8 +176,6 @@ class LoomConfig:
     #: user-provided references only; "tofu" additionally offers downloads that
     #: are marked unverified. TOFU never auto-runs: the decision gate asks.
     reference_policy: str = "curated"
-    #: Minimum top organism-match confidence for an unattended (auto) run.
-    explore_min_confidence: float = 0.8
 
     #: Synthetic demo fixture root for the one-click first-run demo.
     demo_path: str = "./examples/synthetic-rnaseq"
@@ -323,9 +321,6 @@ class LoomConfig:
                     f"got {env_reference_policy!r}"
                 )
             self.reference_policy = policy
-        env_min_confidence = os.getenv("LOOM_EXPLORE_MIN_CONFIDENCE")
-        if env_min_confidence:
-            self.explore_min_confidence = float(env_min_confidence)
         env_demo = os.getenv("LOOM_DEMO_PATH")
         if env_demo:
             self.demo_path = env_demo
@@ -391,7 +386,6 @@ class LoomConfig:
             "hitl_auto_cancel_hours": self.hitl_auto_cancel_hours,
             "explore_requires_pipeline_approval": self.explore_requires_pipeline_approval,
             "reference_policy": self.reference_policy,
-            "explore_min_confidence": self.explore_min_confidence,
             "sandbox_enabled": self.sandbox_enabled,
             "sandbox_allow_shell": self.sandbox_allow_shell,
             "sandbox_memory_mb": self.sandbox_memory_mb,

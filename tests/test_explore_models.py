@@ -23,17 +23,22 @@ from loom.explore.models import (
 
 def test_refused_decision_must_name_the_blocker() -> None:
     with pytest.raises(ValidationError):
-        Decision(action=DecisionAction.REFUSE, confidence=0.9, reasons=["no reference"])
+        Decision(action=DecisionAction.REFUSE, reasons=["no reference"])
 
 
 def test_refused_decision_keeps_the_reason() -> None:
     decision = Decision(
         action=DecisionAction.REFUSE,
-        confidence=0.9,
         reasons=["organism outside the panel"],
         blocked_on="reference",
     )
     assert decision.blocked_on == "reference"
+
+
+def test_decisions_carry_no_numeric_confidence() -> None:
+    """Uncalibrated confidence is not evidence (docs/pilot.md D2, §6.6)."""
+    with pytest.raises(ValidationError):
+        Decision(action=DecisionAction.AUTO, reasons=["ok"], confidence=0.9)  # type: ignore[call-arg]
 
 
 def test_verified_reference_requires_a_hash() -> None:

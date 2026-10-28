@@ -1,316 +1,245 @@
-"""Tests for the decision gate (docs/pilot.md, D6)."""
+"""Admission gate on a single ExecutionPlan (docs/pilot.md D6, D7, B1)."""
 
 from __future__ import annotations
 
 import pytest
 
-from loom.decision.gate import GatePolicy, decide
-from loom.explore.models import (
-    ChainSpec,
-    ChainStep,
-    DataKind,
-    DataProfile,
-    DecisionAction,
-    Evidence,
-    OrganismMatch,
-    PipelineValidation,
-    ReadLayout,
-    ReferenceChoice,
-    ReferenceTier,
-    ValidationStatus,
+from loom.decision.gate import GatePolicy, SnapshotCheck, decide_plan
+from loom.decision.plan import (
+    CheckOutcome,
+    DatabaseRequirement,
+    Envelope,
+    ExecutionPlan,
+    PreflightCheck,
+    ReferenceOrigin,
+    ReferenceRole,
 )
+from loom.explore.models import Decision, DecisionAction, ReferenceTier, SequenceCompatibility
+from tests.plan_fixtures import make_attestation, make_plan, make_reference, snapshot
 
-MATCH = OrganismMatch(
-    organism="Escherichia coli",
-    assembly="GCF_000005845.2",
-    pack="ecoli_k12",
-    confidence=0.93,
-    margin=0.03,
-    method="kmer",
-)
+_AUTO = object()
 
 
-def make_profile(**overrides: object) -> DataProfile:
+def decide(
+    plan: ExecutionPlan | None = None,
+    *,
+    attestation: object = _AUTO,
+    snapshot_check: SnapshotCheck | None = None,
+    policy: GatePolicy | None = None,
+) -> Decision:
+    plan = plan or make_plan()
+    if attestation is _AUTO:
+        attestation = make_attestation(plan) if plan.attestation_id is not None else None
+    return decide_plan(
+        plan,
+        snapshot=snapshot_check or snapshot(),
+        attestation=attestation,  # type: ignore[arg-type]
+        policy=policy,
+    )
+
+
+def text(decision: Decision) -> str:
+    return " | ".join(decision.reasons)
+
+
+def experimental_plan(**overrides: object) -> ExecutionPlan:
     fields: dict[str, object] = {
-        "data_dir": "/data/run",
-        "kind": DataKind.WGS,
-        "layout": ReadLayout.PAIRED,
-        "n_samples": 2,
-        "samples": ["S1_R1", "S1_R2"],
-        "organism_matches": [MATCH],
-        "evidence": [Evidence(source="files", detail="2 fastq.gz files")],
+        "envelope": Envelope.BACTERIAL_WGS_EXPERIMENTAL,
+        "attestation_id": None,
+        "reference": make_reference(
+            origin=ReferenceOrigin.USER,
+            pack=None,
+            identity="declared_only",
+        ),
+        "sanity_profile": "smoke",
+        "sequence_compatibility": SequenceCompatibility.NOT_RUN,
+        "organism_scope": [],
+        "databases": [],
+        "required_checks": ["files_present"],
+        "preflight": [PreflightCheck(check="files_present", outcome=CheckOutcome.PASS)],
     }
     fields.update(overrides)
-    return DataProfile(**fields)
+    return make_plan(**fields)
 
 
-def make_reference(
-    tier: ReferenceTier = ReferenceTier.CURATED, *, verified: bool = True
-) -> ReferenceChoice:
-    return ReferenceChoice(
-        tier=tier,
-        organism="Escherichia coli",
-        assembly="GCF_000005845.2",
-        source="RefSeq",
-        source_release="2024-01",
-        sha256="a" * 64 if verified else None,
-        verified=verified,
-    )
-
-
-def make_chain() -> ChainSpec:
-    return ChainSpec(
-        id="ecoli_wgs",
-        data_kind=DataKind.WGS,
-        organism_scope=["Escherichia coli"],
-        steps=[ChainStep(id="assemble", pipeline="bacass")],
-    )
-
-
-def make_validation(
-    status: ValidationStatus = ValidationStatus.VALIDATED,
-) -> PipelineValidation:
-    return PipelineValidation(
-        pipeline="bacass",
-        organism_pack="ecoli_k12",
-        data_kind=DataKind.WGS,
-        status=status,
-        evidence_session_id="session-1",
-    )
-
-
-def decide_with(**overrides: object):
-    kwargs: dict[str, object] = {
-        "profile": make_profile(),
-        "reference": make_reference(),
-        "chain": make_chain(),
-        "validation": make_validation(),
-        "qc_passed": True,
-    }
-    kwargs.update(overrides)
-    return decide(**kwargs)  # type: ignore[arg-type]
-
-
-def joined(decision) -> str:
-    """Reasons and risks lowercased into one string for substring assertions."""
-    return " | ".join([*decision.reasons, *decision.risks]).lower()
-
-
-def test_policy_defaults() -> None:
-    policy = GatePolicy()
-    assert policy.min_confidence == 0.8
-    assert policy.allow_tofu is False
-    assert policy.require_validated_combo is True
-
-
-def test_auto_when_every_check_passes() -> None:
-    decision = decide_with()
+def test_the_clean_ecoli_plan_is_auto() -> None:
+    decision = decide()
 
     assert decision.action is DecisionAction.AUTO
-    assert decision.confidence == pytest.approx(0.93)
+    assert decision.gate == "admission"
+    assert decision.attestation_id == "att-ecoli-001"
+    assert decision.snapshot_id == "snap-1"
+    assert decision.declared_organism == "Escherichia coli"
+    assert decision.sequence_compatibility is SequenceCompatibility.COMPATIBLE
     assert decision.reference_tier is ReferenceTier.CURATED
-    assert decision.blocked_on is None
-    assert decision.policy == "explore-v1"
-    assert decision.risks == []
-    assert "organism match" in joined(decision)
-    assert "reference tier curated" in joined(decision)
-    assert "combo validated" in joined(decision)
-    assert "chain ecoli_wgs" in joined(decision)
-    assert "qc passed" in joined(decision)
-    assert "profile complete" in joined(decision)
+    assert not hasattr(decision, "confidence")
 
 
-def test_auto_accepts_a_verified_user_reference() -> None:
-    reference = make_reference(ReferenceTier.USER_PROVIDED, verified=True)
-    decision = decide_with(reference=reference)
+def test_the_decision_is_keyword_only_after_the_plan() -> None:
+    with pytest.raises(TypeError):
+        decide_plan(make_plan(), snapshot(), make_attestation(make_plan()))  # type: ignore[misc]
 
-    assert decision.action is DecisionAction.AUTO
+
+def test_the_four_object_gate_is_gone() -> None:
+    import loom.decision.gate as gate
+
+    assert not hasattr(gate, "decide")
+
+
+def test_a_changed_snapshot_invalidates_the_plan_and_asks() -> None:
+    decision = decide(snapshot_check=SnapshotCheck(unchanged=False))
+
+    assert decision.action is DecisionAction.ASK
+    assert "snapshot" in text(decision)
+
+
+def test_two_samples_never_auto() -> None:
+    decision = decide(make_plan(sample_ids=["S1", "S2"]))
+
+    assert decision.action is DecisionAction.ASK
+    assert "sample" in text(decision)
+
+
+def test_an_empty_snapshot_is_refused() -> None:
+    decision = decide(make_plan(sample_ids=[]))
+
+    assert decision.action is DecisionAction.REFUSE
+    assert decision.blocked_on is not None
+    assert "sample" in text(decision)
+
+
+def test_incompatible_and_ambiguous_compatibility_are_not_auto() -> None:
+    for value in (SequenceCompatibility.INCOMPATIBLE, SequenceCompatibility.AMBIGUOUS):
+        decision = decide(make_plan(sequence_compatibility=value))
+        assert decision.action is DecisionAction.ASK
+        assert "sequence compatibility" in text(decision)
+
+
+def test_not_run_compatibility_is_not_auto() -> None:
+    decision = decide(make_plan(sequence_compatibility=SequenceCompatibility.NOT_RUN))
+
+    assert decision.action is DecisionAction.ASK
+
+
+def test_a_user_reference_is_experimental_and_asks() -> None:
+    decision = decide(experimental_plan())
+
+    assert decision.action is DecisionAction.ASK
+    assert "user-provided reference" in text(decision)
+    assert "unverified reference" in decision.risks
     assert decision.reference_tier is ReferenceTier.USER_PROVIDED
-    assert "user_provided" in joined(decision)
 
 
-def test_unverified_user_reference_asks_and_is_never_auto() -> None:
-    reference = make_reference(ReferenceTier.USER_PROVIDED, verified=False)
-    decision = decide_with(reference=reference)
-
-    assert decision.action is DecisionAction.ASK
-    assert decision.reference_tier is ReferenceTier.USER_PROVIDED
-    assert "unverified reference" in decision.risks
-    assert "not been verified" in joined(decision)
-
-
-def test_auto_with_qc_not_run_but_not_failed() -> None:
-    decision = decide_with(qc_passed=None)
-    assert decision.action is DecisionAction.AUTO
-
-
-@pytest.mark.parametrize("confidence", [0.0, 0.5, 0.79])
-def test_low_confidence_asks(confidence: float) -> None:
-    match = MATCH.model_copy(update={"confidence": confidence})
-    decision = decide_with(profile=make_profile(organism_matches=[match]))
+def test_a_required_experimental_step_forbids_auto() -> None:
+    steps = list(make_plan().steps)
+    steps[2] = steps[2].model_copy(update={"experimental": True})
+    decision = decide(make_plan(steps=steps))
 
     assert decision.action is DecisionAction.ASK
-    assert decision.confidence == pytest.approx(confidence)
-    assert "threshold" in joined(decision)
+    assert "experimental" in text(decision)
 
 
-def test_no_organism_match_has_zero_confidence_and_asks() -> None:
-    decision = decide_with(profile=make_profile(organism_matches=[]))
-
-    assert decision.action is DecisionAction.ASK
-    assert decision.confidence == 0.0
-    assert "no organism match" in joined(decision)
-
-
-@pytest.mark.parametrize("kind", [DataKind.UNKNOWN])
-def test_unknown_kind_asks(kind: DataKind) -> None:
-    decision = decide_with(profile=make_profile(kind=kind))
-    assert decision.action is DecisionAction.ASK
-    assert "data kind is unknown" in joined(decision)
-
-
-@pytest.mark.parametrize("layout", [ReadLayout.UNKNOWN, ReadLayout.MIXED])
-def test_unknown_or_mixed_layout_asks(layout: ReadLayout) -> None:
-    decision = decide_with(profile=make_profile(layout=layout))
-    assert decision.action is DecisionAction.ASK
-    assert f"read layout is {layout.value}" in joined(decision)
-
-
-@pytest.mark.parametrize("blocker", ["no_samplesheet", "unknown_kind"])
-def test_profile_blockers_ask(blocker: str) -> None:
-    decision = decide_with(profile=make_profile(blockers=[blocker]))
-    assert decision.action is DecisionAction.ASK
-    assert blocker in joined(decision)
-
-
-def test_missing_chain_asks() -> None:
-    decision = decide_with(chain=None)
-    assert decision.action is DecisionAction.ASK
-    assert "no chain" in joined(decision)
-
-
-def test_missing_validation_asks_when_required() -> None:
-    decision = decide_with(validation=None)
-    assert decision.action is DecisionAction.ASK
-    assert "not been validated" in joined(decision)
-
-
-def test_experimental_combo_asks() -> None:
-    decision = decide_with(validation=make_validation(ValidationStatus.EXPERIMENTAL))
-    assert decision.action is DecisionAction.ASK
-    assert "experimental" in joined(decision)
-
-
-def test_policy_can_relax_validation_requirement() -> None:
-    policy = GatePolicy(require_validated_combo=False)
-    decision = decide_with(validation=make_validation(ValidationStatus.EXPERIMENTAL), policy=policy)
-    assert decision.action is DecisionAction.AUTO
-    assert "allowed by policy" in joined(decision)
-
-
-def test_policy_can_accept_missing_validation() -> None:
-    decision = decide_with(validation=None, policy=GatePolicy(require_validated_combo=False))
-    assert decision.action is DecisionAction.AUTO
-
-
-def test_failed_qc_asks() -> None:
-    decision = decide_with(qc_passed=False)
-    assert decision.action is DecisionAction.ASK
-    assert "qc failed" in joined(decision)
-
-
-def test_relative_genus_reference_asks() -> None:
-    reference = make_reference(ReferenceTier.RELATIVE_GENUS, verified=False)
-    decision = decide_with(reference=reference)
-
-    assert decision.action is DecisionAction.ASK
-    assert "relative reference" in decision.risks
-    assert "relative reference" in joined(decision)
-
-
-def test_relative_genus_is_never_auto_even_with_a_permissive_policy() -> None:
-    reference = make_reference(ReferenceTier.RELATIVE_GENUS, verified=False)
-    policy = GatePolicy(min_confidence=0.0, allow_tofu=True)
-    decision = decide_with(reference=reference, policy=policy)
-
-    assert decision.action is DecisionAction.ASK
-
-
-def test_tofu_reference_asks_when_policy_forbids_it() -> None:
-    reference = make_reference(ReferenceTier.TOFU, verified=False)
-    decision = decide_with(reference=reference)
-
-    assert decision.action is DecisionAction.ASK
-    assert "unverified reference" in decision.risks
-    assert "disabled by policy" in joined(decision)
-
-
-def test_tofu_reference_still_asks_when_policy_allows_it() -> None:
-    reference = make_reference(ReferenceTier.TOFU, verified=False)
-    decision = decide_with(reference=reference, policy=GatePolicy(allow_tofu=True))
-
-    assert decision.action is DecisionAction.ASK
-    assert "unverified reference" in decision.risks
-    assert "explicit approval" in joined(decision)
-
-
-def test_refuses_without_fastq() -> None:
-    decision = decide_with(profile=make_profile(blockers=["no_fastq"]))
+def test_a_missing_required_database_refuses_before_compute() -> None:
+    decision = decide(
+        make_plan(
+            databases=[DatabaseRequirement(name="amrfinderplus", version="0", available=False)]
+        )
+    )
 
     assert decision.action is DecisionAction.REFUSE
-    assert decision.blocked_on == "data"
-    assert "fastq" in joined(decision)
-    assert decision.reference_tier is None
+    assert decision.blocked_on == "required_database_missing"
+    assert "amrfinderplus" in text(decision)
 
 
-def test_refuses_without_a_reference() -> None:
-    decision = decide_with(reference=None)
-
-    assert decision.action is DecisionAction.REFUSE
-    assert decision.blocked_on == "reference"
-    assert decision.reference_tier is None
-    assert decision.confidence == pytest.approx(0.93)
-    assert "no acceptable reference" in joined(decision)
-
-
-def test_data_refusal_wins_over_a_missing_reference() -> None:
-    decision = decide_with(profile=make_profile(blockers=["no_fastq"]), reference=None)
+def test_a_reference_of_another_organism_refuses() -> None:
+    plan = make_plan(
+        organism_scope=["Escherichia coli", "Bacillus subtilis"],
+        reference=make_reference(organism="Bacillus subtilis", pack="bsub"),
+    )
+    decision = decide(plan)
 
     assert decision.action is DecisionAction.REFUSE
-    assert decision.blocked_on == "data"
-    assert "no acceptable reference" in joined(decision)
+    assert "reference" in text(decision)
 
 
-def test_refusal_keeps_match_evidence_and_no_risks() -> None:
-    decision = decide_with(profile=make_profile(blockers=["no_fastq"]), reference=None)
+def test_a_validated_envelope_outside_ecoli_refuses() -> None:
+    plan = make_plan(
+        declared_organism="Bacillus subtilis",
+        organism_scope=["Bacillus subtilis"],
+        reference=make_reference(organism="Bacillus subtilis", pack="bsub"),
+    )
+    decision = decide(plan)
 
-    assert "organism match" in joined(decision)
-    assert decision.risks == []
-    assert "no organism match" not in joined(decision)
+    assert decision.action is DecisionAction.REFUSE
+    assert "E. coli" in text(decision)
 
 
-def test_ask_lists_both_positives_and_blockers() -> None:
-    decision = decide_with(profile=make_profile(layout=ReadLayout.UNKNOWN), chain=None)
+def test_a_missing_attestation_asks() -> None:
+    decision = decide(attestation=None)
 
     assert decision.action is DecisionAction.ASK
-    assert any("organism match" in reason for reason in decision.reasons)
-    assert any("read layout" in reason for reason in decision.reasons)
-    assert any("no chain" in reason for reason in decision.reasons)
+    assert "attestation" in text(decision)
 
 
-def test_policy_threshold_is_respected() -> None:
-    match = MATCH.model_copy(update={"confidence": 0.6})
-    profile = make_profile(organism_matches=[match])
+def test_a_stale_attestation_asks() -> None:
+    plan = make_plan()
+    decision = decide(plan, attestation=make_attestation(plan, bundle_digest="f" * 64))
 
-    assert decide_with(profile=profile).action is DecisionAction.ASK
-    relaxed = GatePolicy(min_confidence=0.6)
-    assert decide_with(profile=profile, policy=relaxed).action is DecisionAction.AUTO
+    assert decision.action is DecisionAction.ASK
+    assert "bundle digest" in text(decision)
 
 
-def test_confidence_comes_from_the_top_match_not_the_first() -> None:
-    weak = MATCH.model_copy(update={"organism": "Shigella", "confidence": 0.4, "margin": 0.01})
-    profile = make_profile(organism_matches=[weak, MATCH])
-    decision = decide_with(profile=profile)
+def test_a_revoked_attestation_refuses() -> None:
+    plan = make_plan()
+    decision = decide(plan, attestation=make_attestation(plan, revoked=True))
 
-    assert decision.confidence == pytest.approx(0.93)
+    assert decision.action is DecisionAction.REFUSE
+    assert "revoked" in text(decision)
+
+
+def test_a_policy_mismatch_asks() -> None:
+    plan = make_plan(policy_version="pilot-v2.0")
+    decision = decide(plan, attestation=make_attestation(plan))
+
+    assert decision.action is DecisionAction.ASK
+    assert "policy" in text(decision)
+
+
+def test_a_smoke_sanity_profile_asks() -> None:
+    plan = make_plan(sanity_profile="smoke")
+    decision = decide(plan, attestation=make_attestation(plan))
+
+    assert decision.action is DecisionAction.ASK
+    assert "sanity" in text(decision)
+
+
+def test_preflight_must_be_run_and_passed() -> None:
+    plan = make_plan(preflight=[PreflightCheck(check="qc_reads_ok", outcome=CheckOutcome.NOT_RUN)])
+    decision = decide(plan, attestation=make_attestation(plan))
+
+    assert decision.action is DecisionAction.ASK
+    assert "preflight" in text(decision)
+
+
+def test_a_missing_required_preflight_check_asks() -> None:
+    plan = make_plan(preflight=[])
+    decision = decide(plan, attestation=make_attestation(plan))
+
+    assert decision.action is DecisionAction.ASK
+    assert "preflight" in text(decision)
+
+
+def test_a_reference_registered_but_not_used_is_a_risk() -> None:
+    plan = make_plan(reference=make_reference(role=ReferenceRole.NOT_USED))
+    decision = decide(plan, attestation=make_attestation(plan))
+
     assert decision.action is DecisionAction.AUTO
+    assert "reference registered but not used" in decision.risks
+
+
+def test_a_snapshot_manifest_mismatch_asks() -> None:
+    decision = decide(snapshot_check=SnapshotCheck(unchanged=True, manifest_sha256="0" * 64))
+
+    assert decision.action is DecisionAction.ASK
+    assert "snapshot" in text(decision)
+    assert decision.snapshot_id == "snap-1"

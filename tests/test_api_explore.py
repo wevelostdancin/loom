@@ -21,14 +21,14 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
 def test_session_facts_roundtrip(client: TestClient) -> None:
     store = client.app.state.store
     store.create_session("s1", source="interactive", task_text="E. coli WGS")
-    store.set_fact("s1", "decision", {"action": "auto", "confidence": 0.93})
+    store.set_fact("s1", "decision", {"action": "auto", "reasons": ["all checks passed"]})
 
     response = client.get("/sessions/s1/facts")
 
     assert response.status_code == 200
     assert response.json() == {
         "session_id": "s1",
-        "facts": {"decision": {"action": "auto", "confidence": 0.93}},
+        "facts": {"decision": {"action": "auto", "reasons": ["all checks passed"]}},
     }
 
 
@@ -86,7 +86,7 @@ def test_explore_report_renders_five_sections_from_facts(client: TestClient) -> 
     store.set_fact(
         "s1",
         "decision",
-        {"action": "auto", "confidence": 0.9, "reasons": ["panel match"]},
+        {"action": "auto", "reasons": ["panel match"]},
     )
     store.set_fact(
         "s1",

@@ -1,5 +1,9 @@
-"""Decision gate for the data-first explore pipeline (docs/pilot.md, D6)."""
+"""Admission/release decisions for the pilot (docs/pilot.md D6).
 
-from loom.decision.gate import POLICY_NAME, GatePolicy, decide
+The gate takes one ExecutionPlan, an immutable attestation and the snapshot
+re-check; it no longer takes independent loose objects (B1).
+"""
 
-__all__ = ["POLICY_NAME", "GatePolicy", "decide"]
+from loom.decision.gate import POLICY_NAME, GatePolicy, SnapshotCheck, decide_plan
+
+__all__ = ["POLICY_NAME", "GatePolicy", "SnapshotCheck", "decide_plan"]

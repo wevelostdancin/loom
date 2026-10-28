@@ -143,16 +143,13 @@ class TestLoomConfigEnvOverrides:
         config = LoomConfig()
 
         assert config.reference_policy == "curated"
-        assert config.explore_min_confidence == 0.8
 
     def test_reference_policy_tofu_override(self, monkeypatch):
         monkeypatch.setenv("LOOM_REFERENCE_POLICY", "TOFU")
-        monkeypatch.setenv("LOOM_EXPLORE_MIN_CONFIDENCE", "0.9")
 
         config = LoomConfig()
 
         assert config.reference_policy == "tofu"
-        assert config.explore_min_confidence == 0.9
         assert config.to_dict()["reference_policy"] == "tofu"
 
     def test_reference_policy_rejects_unknown_value(self, monkeypatch):

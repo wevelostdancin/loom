@@ -53,9 +53,9 @@ def test_report_has_all_five_sections_and_trust_label() -> None:
         profile=_profile(),
         decision=Decision(
             action=DecisionAction.AUTO,
-            confidence=0.93,
-            reasons=["organism match 93%", "reference tier curated"],
+            reasons=["all required checks passed", "reference origin curated"],
             reference_tier=ReferenceTier.CURATED,
+            attestation_id="att-ecoli-001",
         ),
         reference=ReferenceChoice(
             tier=ReferenceTier.CURATED,
@@ -97,6 +97,8 @@ def test_report_has_all_five_sections_and_trust_label() -> None:
     ):
         assert heading in text
     assert "execution completed · required checks passed" in text
+    assert "gate: admission" in text
+    assert "attestation: att-ecoli-001" in text
     assert "Escherichia coli" in text
     assert "4.62e+06" in text
     assert "busco" in text
@@ -132,7 +134,7 @@ def test_trust_label_is_derived_from_verification(
     text = render_explore_report(
         session_id="s4",
         profile=_profile(),
-        decision=Decision(action=DecisionAction.ASK, confidence=0.4, reasons=["low confidence"]),
+        decision=Decision(action=DecisionAction.ASK, reasons=["decision needs a human"]),
         verification=verification,
     )
 
@@ -146,7 +148,6 @@ def test_refusal_is_explicit_and_has_no_chain() -> None:
         profile=_profile(),
         decision=Decision(
             action=DecisionAction.REFUSE,
-            confidence=0.0,
             reasons=["no public reference for this organism"],
             blocked_on="reference",
         ),
@@ -163,7 +164,7 @@ def test_missing_verification_is_not_silently_passed() -> None:
     text = render_explore_report(
         session_id="s3",
         profile=_profile(),
-        decision=Decision(action=DecisionAction.ASK, confidence=0.4, reasons=["low confidence"]),
+        decision=Decision(action=DecisionAction.ASK, reasons=["decision needs a human"]),
     )
 
     assert "Not run." in text

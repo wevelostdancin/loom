@@ -1,232 +1,306 @@
-"""Decision gate: auto / ask / refuse for an explore run (docs/pilot.md, D6).
+"""Admission gate over one ExecutionPlan (docs/pilot.md D6, D7, B1).
 
-The gate turns the evidence collected before compute into one of three
-outcomes:
+The gate receives exactly three things: the plan, an immutable attestation and
+the result of re-checking the snapshot. It never accepts loose reference
+strings, organism guesses or check lists — that is what made contradictory
+auto-runs possible before (B1).
 
-- `auto` — every check passed; the run may proceed unattended;
-- `ask` — a human has to choose something named in `reasons`;
-- `refuse` — there is no acceptable data or reference at all (D9: terminal,
-  no compute, reported as `refused` rather than `failed`).
-
-Why TOFU never reaches `auto`
-------------------------------
-`GatePolicy.allow_tofu` mirrors `LOOM_REFERENCE_POLICY=tofu`: it only says
-whether the download path may be **offered** at all. Even when it is allowed,
-an unverified download is not evidence that the reference is the organism in
-the tube — that is exactly the "silent wrong reference = 0" invariant
-(docs/pilot.md §6). So a TOFU reference always produces `ask` with the risk
-"unverified reference", and `allow_tofu=True` merely changes the wording
-("needs explicit approval" instead of "disabled by policy"). A relative
-(genus-level) reference behaves the same way: it is never auto.
-
-An unverified `user_provided` reference (D3 path A before validation) is
-also never auto. Curated tiers are trusted by their curation record, so a
-missing optional sha256 does not, by itself, block `auto`.
+Every refusal is terminal and carries a machine code in `blocked_on`; every
+"ask" names the human choice that is missing. Auto requires all of D7's
+conditions at once.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from dataclasses import dataclass
+from enum import StrEnum
 
+from loom.decision.plan import (
+    POLICY_VERSION,
+    CheckOutcome,
+    Envelope,
+    ExecutionPlan,
+    ReferenceOrigin,
+    ReferenceRole,
+    is_ecoli,
+    normalize_organism,
+)
 from loom.explore.models import (
-    ChainSpec,
-    DataKind,
-    DataProfile,
     Decision,
     DecisionAction,
-    OrganismMatch,
-    PipelineValidation,
-    ReadLayout,
-    ReferenceChoice,
     ReferenceTier,
-    ValidationStatus,
+    SequenceCompatibility,
 )
+from loom.registry.attestation import Attestation
 
-__all__ = ["POLICY_NAME", "GatePolicy", "decide"]
+__all__ = ["POLICY_NAME", "GatePolicy", "SnapshotCheck", "decide_plan"]
 
-#: Recorded on every decision (docs/pilot.md §5, invariant 7).
-POLICY_NAME = "explore-v1"
-
-#: Tiers that are trusted by their own provenance record.
-_TRUSTED_TIERS = frozenset({ReferenceTier.CURATED, ReferenceTier.CURATED_DEFAULT_ASSEMBLY})
-
-#: Profile blockers that make the gate ask instead of refuse.
-_ASK_BLOCKERS = frozenset({"no_samplesheet", "unknown_kind"})
-
-#: Profile blockers that make the gate refuse: there is nothing to run.
-_REFUSE_BLOCKERS = frozenset({"no_fastq"})
-
-_BLOCKER_TEXT = {
-    "no_samplesheet": "profile blocker no_samplesheet: a multi-sample run needs a samplesheet",
-    "unknown_kind": "profile blocker unknown_kind: the data kind could not be inferred",
-}
+#: Recorded on every decision (docs/pilot.md §5, invariant 14).
+POLICY_NAME = POLICY_VERSION
 
 
 @dataclass(frozen=True)
 class GatePolicy:
-    """Thresholds and permissions for the gate.
+    """The policy that decides; its version must match the plan and attestation."""
 
-    `allow_tofu` does not make a TOFU reference auto-eligible; it only lets
-    the gate offer that option to a human (see the module docstring).
-    """
-
-    min_confidence: float = 0.8
-    allow_tofu: bool = False
-    require_validated_combo: bool = True
+    policy_version: str = POLICY_NAME
 
 
-def decide(
+@dataclass(frozen=True)
+class SnapshotCheck:
+    """Result of re-hashing the input after admission (D1, invariant 7)."""
+
+    unchanged: bool
+    manifest_sha256: str | None = None
+
+
+class _Action(StrEnum):
+    """Internal label so each blocker carries its own gate outcome."""
+
+    ASK = "ask"
+    REFUSE = "refuse"
+
+
+@dataclass(frozen=True)
+class _Blocker:
+    action: _Action
+    code: str
+    text: str
+
+
+def _unique(items: list[str]) -> list[str]:
+    return list(dict.fromkeys(items))
+
+
+def decide_plan(
+    plan: ExecutionPlan,
     *,
-    profile: DataProfile,
-    reference: ReferenceChoice | None,
-    chain: ChainSpec | None,
-    validation: PipelineValidation | None,
-    qc_passed: bool | None = None,
+    snapshot: SnapshotCheck,
+    attestation: Attestation | None = None,
     policy: GatePolicy | None = None,
 ) -> Decision:
-    """Return the gate decision for a profiled dataset.
+    """Decide auto / ask / refuse for one plan (docs/pilot.md D7).
 
-    `reasons` lists what passed first, then every blocker; `risks` lists the
-    caveats that must survive into the report's "boundary" section.
+    Args:
+        plan: The immutable ExecutionPlan to admit.
+        snapshot: Re-check of the input; a changed snapshot invalidates the plan.
+        attestation: The immutable record that covers the plan, when it claims one.
+        policy: Acting policy; its version must match the plan.
+
+    Returns:
+        A Decision whose `reasons` list what passed and what blocked, and whose
+        `blocked_on` names the first refusing code.
+
     """
     policy = policy or GatePolicy()
-    top = _top_match(profile)
-    confidence = top.confidence if top is not None else 0.0
-
-    # Refusal is terminal (D9) and comes first: no compute is attempted.
-    data_blockers = [blocker for blocker in profile.blockers if blocker in _REFUSE_BLOCKERS]
-    if data_blockers or reference is None:
-        refuse_reasons: list[str] = []
-        if top is not None:
-            refuse_reasons.append(_match_reason(top))
-        else:
-            refuse_reasons.append("no organism match against the panel")
-        if data_blockers:
-            refuse_reasons.append("no FASTQ reads found")
-        if reference is None:
-            refuse_reasons.append("no acceptable reference for the organism")
-        return Decision(
-            action=DecisionAction.REFUSE,
-            confidence=confidence,
-            reasons=refuse_reasons,
-            policy=POLICY_NAME,
-            reference_tier=None,
-            blocked_on="data" if data_blockers else "reference",
-        )
-
     reasons: list[str] = []
-    blockers: list[str] = []
     risks: list[str] = []
+    blockers: list[_Blocker] = []
 
-    # Positives first: what the gate understood about the data.
-    if top is not None:
-        reasons.append(_match_reason(top))
-    if _profile_is_complete(profile):
-        reasons.append(
-            "profile complete "
-            f"({profile.kind.value}, {profile.layout.value}, {profile.n_samples} samples)"
+    def block(action: _Action, code: str, text: str) -> None:
+        blockers.append(_Blocker(action=action, code=code, text=text))
+
+    # 1. The input must still be the snapshot the plan was built from.
+    if not snapshot.unchanged:
+        block(
+            _Action.ASK,
+            "snapshot_changed",
+            "snapshot changed after admission: the plan is invalidated and a new decision "
+            "is required",
+        )
+    elif (
+        snapshot.manifest_sha256 is not None
+        and snapshot.manifest_sha256 != plan.snapshot_manifest_sha256
+    ):
+        block(
+            _Action.ASK,
+            "snapshot_manifest_mismatch",
+            "snapshot manifest does not match the plan's snapshot: a new decision is required",
+        )
+    else:
+        reasons.append("snapshot unchanged")
+
+    # 2. Exactly one isolate per automatic run (D7 condition 3).
+    if not plan.sample_ids:
+        block(
+            _Action.REFUSE,
+            "no_samples",
+            "the snapshot contains no sample: nothing to analyse",
+        )
+    elif len(plan.sample_ids) > 1:
+        block(
+            _Action.ASK,
+            "multiple_samples",
+            f"the snapshot holds {len(plan.sample_ids)} samples: one isolate per run "
+            "(choose one or split the data)",
+        )
+    else:
+        reasons.append(f"single sample {plan.sample_ids[0]}")
+
+    # 3. Organism and envelope (D4, conditions 4 and 6).
+    if plan.envelope is Envelope.ECOLI_WGS_VALIDATED:
+        if not is_ecoli(plan.declared_organism):
+            block(
+                _Action.REFUSE,
+                "organism_outside_validated_envelope",
+                "the validated envelope is E. coli only; declared organism is "
+                f"{plan.declared_organism!r}",
+            )
+        else:
+            reasons.append("declared organism Escherichia coli")
+    else:
+        block(
+            _Action.ASK,
+            "experimental_envelope",
+            "experimental bacterial envelope: one human confirmation is required before compute",
         )
 
-    # Reference tier (D3/D6): only trusted or explicitly verified tiers count.
-    if reference.tier in _TRUSTED_TIERS:
-        reasons.append(f"reference tier {reference.tier.value}")
-    elif reference.tier is ReferenceTier.USER_PROVIDED:
-        if reference.verified:
-            reasons.append("reference tier user_provided (verified)")
-        else:
-            blockers.append("user-provided reference has not been verified")
-            risks.append("unverified reference")
-    elif reference.tier is ReferenceTier.RELATIVE_GENUS:
-        blockers.append("relative reference: genus-level match, not the same organism")
-        risks.append("relative reference")
-    elif reference.tier is ReferenceTier.TOFU:
-        if policy.allow_tofu:
-            blockers.append("TOFU reference needs explicit approval")
-        else:
-            blockers.append("TOFU reference disabled by policy")
+    # 4. Sequence compatibility (D2, condition 5).
+    if plan.sequence_compatibility is SequenceCompatibility.COMPATIBLE:
+        reasons.append("sequence compatibility compatible")
+    else:
+        block(
+            _Action.ASK,
+            "sequence_compatibility_not_compatible",
+            f"sequence compatibility is {plan.sequence_compatibility.value}: "
+            "auto requires compatible",
+        )
+
+    # 5. Reference axes and role (D3, condition 14/15 of the invariants).
+    if plan.reference.origin is ReferenceOrigin.USER:
+        block(
+            _Action.ASK,
+            "user_reference",
+            "user-provided reference: experimental path, never auto",
+        )
         risks.append("unverified reference")
-    else:  # pragma: no cover - every ReferenceTier is handled above
-        blockers.append(f"unsupported reference tier {reference.tier.value}")
-
-    # Profile completeness.
-    if profile.kind is DataKind.UNKNOWN and "unknown_kind" not in profile.blockers:
-        blockers.append("data kind is unknown")
-    if profile.layout in {ReadLayout.UNKNOWN, ReadLayout.MIXED}:
-        blockers.append(f"read layout is {profile.layout.value}")
-    for blocker in profile.blockers:
-        if blocker in _ASK_BLOCKERS:
-            blockers.append(_BLOCKER_TEXT[blocker])
-
-    # Panel confidence (D2: "matched against the panel", not "identified").
-    if top is None:
-        blockers.append("no organism match against the panel")
-    elif top.confidence < policy.min_confidence:
-        blockers.append(
-            f"organism match {top.confidence:.0%} below the {policy.min_confidence:.0%} threshold"
+    else:
+        reasons.append("reference origin curated")
+    if plan.reference.role is ReferenceRole.NOT_USED:
+        risks.append("reference registered but not used")
+    if normalize_organism(plan.reference.organism) != normalize_organism(plan.declared_organism):
+        block(
+            _Action.REFUSE,
+            "reference_organism_mismatch",
+            f"the reference belongs to {plan.reference.organism}, not to the declared "
+            f"{plan.declared_organism}",
         )
 
-    # Chain and validated combination (D5).
-    if chain is None:
-        blockers.append(f"no chain for data kind {profile.kind.value}")
-    else:
-        reasons.append(f"chain {chain.id}")
-
-    if validation is None:
-        if policy.require_validated_combo:
-            blockers.append("combination has not been validated")
-    elif validation.status is ValidationStatus.VALIDATED:
-        reasons.append("combo validated")
-    elif policy.require_validated_combo:
-        blockers.append(f"combination is {validation.status.value}, not validated")
-    else:
-        reasons.append(f"combination is {validation.status.value} (allowed by policy)")
-
-    # QC: only an explicit failure stops auto; "not run" is honest rather
-    # than a pass and is reported by the verification section instead.
-    if qc_passed is False:
-        blockers.append("QC failed")
-    elif qc_passed is True:
-        reasons.append("QC passed")
-
-    if blockers:
-        return Decision(
-            action=DecisionAction.ASK,
-            confidence=confidence,
-            reasons=_unique([*reasons, *blockers]),
-            risks=_unique(risks),
-            policy=POLICY_NAME,
-            reference_tier=reference.tier,
+    # 6. No required step may be experimental (B4, condition 11).
+    experimental = [step.id for step in plan.steps if step.experimental and not step.optional]
+    if experimental:
+        block(
+            _Action.ASK,
+            "required_step_experimental",
+            "required step(s) are experimental: " + ", ".join(experimental),
         )
+    else:
+        reasons.append("all required steps are non-experimental")
 
-    return Decision(
-        action=DecisionAction.AUTO,
-        confidence=confidence,
-        reasons=_unique(reasons),
-        risks=_unique(risks),
-        policy=POLICY_NAME,
-        reference_tier=reference.tier,
+    # 7. All required preflight checks ran and passed (B5, condition 9).
+    passed = {check.check for check in plan.preflight if check.outcome is CheckOutcome.PASS}
+    missing = [name for name in plan.required_checks if name not in passed]
+    if missing:
+        block(
+            _Action.ASK,
+            "required_preflight_not_passed",
+            "required preflight checks were not run and passed: " + ", ".join(missing),
+        )
+    elif plan.required_checks:
+        reasons.append("all required preflight checks passed")
+
+    # 8. Required databases are available and pinned (condition 10).
+    unavailable = [database.name for database in plan.databases if not database.available]
+    if unavailable:
+        block(
+            _Action.REFUSE,
+            "required_database_missing",
+            "required database(s) unavailable: " + ", ".join(unavailable),
+        )
+    elif plan.databases:
+        reasons.append("all required databases available")
+
+    # 9. The acting policy must be the one the plan was built under (condition 12).
+    if plan.policy_version != policy.policy_version:
+        block(
+            _Action.ASK,
+            "policy_version_mismatch",
+            f"policy version {plan.policy_version} does not match the acting policy "
+            f"{policy.policy_version}: re-validation is required",
+        )
+    else:
+        reasons.append(f"policy {plan.policy_version}")
+
+    # 10. Only a corpus-backed sanity profile may feed auto (condition 13).
+    if plan.sanity_profile != "corpus_backed_engineering":
+        block(
+            _Action.ASK,
+            "sanity_profile_not_corpus_backed",
+            f"sanity profile {plan.sanity_profile!r} is not corpus_backed_engineering: "
+            "auto stays off",
+        )
+    else:
+        reasons.append("sanity profile corpus_backed_engineering")
+
+    # 11. An immutable attestation must cover every pinned component (B3, B4).
+    if plan.attestation_id is not None:
+        if attestation is None:
+            block(
+                _Action.ASK,
+                "attestation_missing",
+                f"the plan names attestation {plan.attestation_id} but it is not available",
+            )
+        elif attestation.revoked:
+            block(
+                _Action.REFUSE,
+                "attestation_revoked",
+                f"attestation {attestation.attestation_id} is revoked",
+            )
+        elif attestation.attestation_id != plan.attestation_id:
+            block(
+                _Action.ASK,
+                "attestation_mismatch",
+                f"attestation id mismatch: {attestation.attestation_id} does not cover "
+                f"{plan.attestation_id}",
+            )
+        else:
+            mismatches = attestation.covers(plan)
+            if mismatches:
+                block(
+                    _Action.ASK,
+                    "attestation_mismatch",
+                    "attestation does not cover the plan: " + "; ".join(mismatches),
+                )
+            else:
+                reasons.append(f"attestation {attestation.attestation_id} covers the plan")
+
+    if any(blocker.action is _Action.REFUSE for blocker in blockers):
+        action = DecisionAction.REFUSE
+        blocked_on: str | None = next(
+            blocker.code for blocker in blockers if blocker.action is _Action.REFUSE
+        )
+    elif blockers:
+        action = DecisionAction.ASK
+        blocked_on = None
+    else:
+        action = DecisionAction.AUTO
+        blocked_on = None
+
+    tier = (
+        ReferenceTier.CURATED
+        if plan.reference.origin is ReferenceOrigin.CURATED
+        else ReferenceTier.USER_PROVIDED
     )
-
-
-def _top_match(profile: DataProfile) -> OrganismMatch | None:
-    """Best panel match, independent of the order intake produced."""
-    if not profile.organism_matches:
-        return None
-    return max(profile.organism_matches, key=lambda match: (match.confidence, match.margin))
-
-
-def _match_reason(match: OrganismMatch) -> str:
-    return f"organism match {match.confidence:.0%} vs {match.margin:.0%}"
-
-
-def _profile_is_complete(profile: DataProfile) -> bool:
-    return profile.kind is not DataKind.UNKNOWN and profile.layout in {
-        ReadLayout.SINGLE,
-        ReadLayout.PAIRED,
-    }
-
-
-def _unique(items: Iterable[str]) -> list[str]:
-    """Drop duplicate reasons while keeping the deterministic order."""
-    return list(dict.fromkeys(items))
+    return Decision(
+        gate="admission",
+        action=action,
+        reasons=_unique([*reasons, *(blocker.text for blocker in blockers)]),
+        risks=_unique(risks),
+        policy=policy.policy_version,
+        declared_organism=plan.declared_organism,
+        sequence_compatibility=plan.sequence_compatibility,
+        attestation_id=plan.attestation_id,
+        snapshot_id=plan.snapshot_id,
+        reference_tier=tier,
+        blocked_on=blocked_on,
+    )

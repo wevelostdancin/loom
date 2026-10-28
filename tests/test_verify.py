@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from loom.explore.models import CheckStatus, Verification, VerificationStatus
+from loom.explore.models import CheckStatus, Verification, VerificationCheck, VerificationStatus
 from loom.provenance.verify import (
     ECOLI_WGS_RULES,
     RuleSpec,
@@ -308,15 +308,90 @@ def test_build_verification_with_no_asserting_checks_is_review() -> None:
     assert build_verification([]).status is VerificationStatus.REVIEW
 
 
-def test_build_verification_keeps_not_checked_and_scope() -> None:
+def test_build_verification_derives_not_checked_and_keeps_scope() -> None:
     passive = RuleSpec(check="reads", metric="reads")
     checks = evaluate_rules({"S1": {"reads": 10}}, [passive])
 
-    verification = build_verification(checks, not_checked=["busco"])
+    verification = build_verification(checks, expected_checks=["reads:S1"])
 
-    assert verification.not_checked == ["busco"]
+    assert verification.not_checked == []
     assert verification.scope == "routine"
     assert verification.status is VerificationStatus.REVIEW
+
+
+def test_a_missing_expected_check_makes_the_routine_review() -> None:
+    checks = evaluate_rules({"S1": {"genome_size": 4_620_000}}, [SIZE_RULE])
+
+    verification = build_verification(checks, expected_checks=["genome_size:S1", "busco"])
+
+    assert verification.status is VerificationStatus.REVIEW
+    assert verification.not_checked == ["busco"]
+    assert any(
+        check.check == "genome_size:S1" and check.status is CheckStatus.PASS
+        for check in verification.checks
+    )
+
+
+def test_a_not_run_expected_check_is_review_and_not_checked() -> None:
+    checks = [
+        *evaluate_rules({"S1": {"genome_size": 4_620_000}}, [SIZE_RULE]),
+        VerificationCheck(check="busco", status=CheckStatus.NOT_RUN),
+    ]
+
+    verification = build_verification(checks, expected_checks=["genome_size:S1", "busco"])
+
+    assert verification.status is VerificationStatus.REVIEW
+    assert verification.not_checked == ["busco"]
+
+
+def test_all_expected_checks_passing_is_pass() -> None:
+    n50 = RuleSpec(check="n50", metric="n50", warn_below=20_000)
+    checks = evaluate_rules({"S1": {"genome_size": 4_620_000, "n50": 120_000}}, [SIZE_RULE, n50])
+
+    verification = build_verification(checks, expected_checks=["genome_size:S1", "n50:S1"])
+
+    assert verification.status is VerificationStatus.PASS
+    assert verification.not_checked == []
+    assert len(verification.checks) == 2
+
+
+def test_warn_survives_a_complete_expected_list() -> None:
+    checks = evaluate_rules({"S1": {"genome_size": 3_500_000}}, [SIZE_RULE])
+
+    verification = build_verification(checks, expected_checks=["genome_size:S1"])
+
+    assert verification.status is VerificationStatus.WARN
+    assert verification.not_checked == []
+
+
+def test_a_failure_is_review_even_when_every_expected_check_ran() -> None:
+    checks = evaluate_rules({"S1": {"genome_size": 2_500_000}}, [SIZE_RULE])
+
+    verification = build_verification(checks, expected_checks=["genome_size:S1"])
+
+    assert verification.status is VerificationStatus.REVIEW
+    assert verification.not_checked == []
+
+
+def test_not_checked_follows_the_expected_order() -> None:
+    checks = [
+        *evaluate_rules({"S1": {"genome_size": 4_620_000}}, [SIZE_RULE]),
+        VerificationCheck(check="mlst", status=CheckStatus.NOT_RUN),
+    ]
+
+    verification = build_verification(
+        checks, expected_checks=["busco", "mlst", "genome_size:S1", "assembly"]
+    )
+
+    assert verification.not_checked == ["busco", "mlst", "assembly"]
+
+
+def test_a_review_bundle_survives_a_round_trip_through_storage() -> None:
+    checks = evaluate_rules({"S1": {"genome_size": 4_620_000}}, [SIZE_RULE])
+
+    verification = build_verification(checks, expected_checks=["genome_size:S1", "busco"])
+
+    assert Verification.model_validate(verification.model_dump()) == verification
 
 
 def test_a_status_that_contradicts_the_checks_is_rejected() -> None:

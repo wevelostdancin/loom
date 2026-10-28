@@ -20,6 +20,7 @@ __all__ = [
     "DataProfile",
     "Decision",
     "DecisionAction",
+    "Envelope",
     "Evidence",
     "OrganismMatch",
     "OrganismRef",
@@ -28,6 +29,7 @@ __all__ = [
     "ReferenceChoice",
     "ReferenceTier",
     "ResultsDigest",
+    "SequenceCompatibility",
     "ValidationStatus",
     "Verification",
     "VerificationCheck",
@@ -177,14 +179,38 @@ class ReferenceChoice(_Strict):
         return self
 
 
-class Decision(_Strict):
-    """auto / ask / refuse, with the evidence that drove it."""
+class SequenceCompatibility(StrEnum):
+    """Outcome of the pinned sequence probe (docs/pilot.md D2, §7.4)."""
 
+    COMPATIBLE = "compatible"
+    INCOMPATIBLE = "incompatible"
+    AMBIGUOUS = "ambiguous"
+    NOT_RUN = "not_run"
+
+
+class Envelope(StrEnum):
+    """Which autonomy envelope an ExecutionPlan claims (docs/pilot.md D4)."""
+
+    ECOLI_WGS_VALIDATED = "ecoli_wgs_validated"
+    BACTERIAL_WGS_EXPERIMENTAL = "bacterial_wgs_experimental"
+
+
+class Decision(_Strict):
+    """auto / ask / refuse for one gate, with the evidence that drove it.
+
+    No numeric confidence: it is not evidence until the classifier is
+    calibrated and the calibration is part of the attestation (D2, §6.6).
+    """
+
+    gate: Literal["admission", "release"] = "admission"
     action: DecisionAction
-    confidence: float = Field(ge=0.0, le=1.0)
     reasons: list[str] = Field(min_length=1)
     risks: list[str] = Field(default_factory=list)
-    policy: str = "explore-v1"
+    policy: str = "pilot-v2.1"
+    declared_organism: str | None = None
+    sequence_compatibility: SequenceCompatibility | None = None
+    attestation_id: str | None = None
+    snapshot_id: str | None = None
     reference_tier: ReferenceTier | None = None
     blocked_on: str | None = None
     approved_by: str | None = None

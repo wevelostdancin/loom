@@ -137,6 +137,8 @@ was started.
 |---|---|
 | **Agent core** (`loom/core`) | LangGraph graph, planning, self-critique, context and observations, sandboxed code execution |
 | **Selector** (`loom/selector`) | LLM classifier, confidence escalation, keyword fallback, agent-only answer path |
+| **Explore** (`loom/explore`, `loom/intake`, `loom/chains`) | pilot contracts: data profile, sequence compatibility, typed chain execution |
+| **Decision** (`loom/decision`, `loom/registry/attestation.py`) | ExecutionPlan, admission gate (auto/ask/refuse), immutable capability attestation |
 | **Registry** (`loom/registry`) | pipeline and paper manifests, lifecycle tiers, reference registry, discovery catalog |
 | **Runner** (`loom/runner`) | shell-free Nextflow invocation, parameter validation, trace streaming |
 | **Healing** (`loom/healing`) | OOM / missing index / version-mismatch strategies and orchestration |
