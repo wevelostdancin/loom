@@ -43,6 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from loom import __version__
 from loom.core.config import LoomConfig
+from loom.core.hitl import interaction_type_for
 from loom.explore.models import (
     ChainSpec,
     DataProfile,
@@ -1167,9 +1168,11 @@ def create_app(
         _get_session(app, session_id)
         pending = app.state.store.get_pending(session_id)
         if pending is not None:
-            # Enrich with the parsed content of what is being approved (WP2).
+            # Enrich with the parsed content of what is being approved (WP2)
+            # and with the kind of interaction the human is asked for (D10).
             with contextlib.suppress(TypeError, json.JSONDecodeError):
                 pending["content"] = json.loads(pending["content"])
+            pending["interaction_type"] = interaction_type_for(pending["type"]).value
         return {"pending": pending}
 
     @app.post("/sessions/{session_id}/approve", response_model=ResumeResponse, dependencies=secure)

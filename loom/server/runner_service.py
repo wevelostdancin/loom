@@ -54,6 +54,7 @@ from loom.app.session_graph import RunResult, build_session_graph, make_stage_no
 from loom.core.agent_graph import AgentState, HitlConfig
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.core.execution import ExecutionContext, make_execute_fn
+from loom.core.hitl import pending_payload
 from loom.core.sandbox import sandbox_policy_for
 from loom.decision.preflight import refuse_unless_analysable
 from loom.explore.models import Decision
@@ -965,7 +966,7 @@ class SessionRunnerService:
             content = dict(pending["content"])
         self.store.set_pending(session_id, hitl_type, json.dumps(content, ensure_ascii=False))
         self.store.update_status(session_id, "waiting_hitl")
-        self.events.publish(session_id, "hitl_pending", {"type": hitl_type, "content": content})
+        self.events.publish(session_id, "hitl_pending", pending_payload(hitl_type, content))
         logger.info("session %s: waiting for HITL approval (type=%s)", session_id, hitl_type)
 
     def _finish(

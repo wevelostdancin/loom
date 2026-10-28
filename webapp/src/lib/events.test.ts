@@ -131,6 +131,18 @@ describe("foldEvents", () => {
     expect(done.graph.nodes.find((node) => node.id === "interpret")?.status).toBe("done");
   });
 
+  it("keeps the HITL interaction kind from the event payload", () => {
+    const fold = foldEvents([
+      event(1, "hitl_pending", {
+        type: "pipeline_choice",
+        interaction_type: "choice",
+        content: { candidates: ["bacass"] },
+      }),
+    ]);
+    expect(fold.pending?.type).toBe("pipeline_choice");
+    expect(fold.pending?.interaction_type).toBe("choice");
+  });
+
   it("treats a refused done as a neutral terminal, not an error", () => {
     const fold = foldEvents([
       event(1, "stage", { node: "select_pipeline" }),

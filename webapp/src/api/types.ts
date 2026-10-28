@@ -64,8 +64,13 @@ export interface SessionState {
   verdict: Verdict | null;
 }
 
+/** What a human is asked to do at a HITL stop (docs/pilot.md D10). */
+export type InteractionType = "approval" | "choice" | "correction";
+
 export interface Pending {
   type: string;
+  /** Kind of interaction; older sessions may not carry it (defaults to approval). */
+  interaction_type?: InteractionType;
   content: unknown;
   created_at?: string | null;
 }

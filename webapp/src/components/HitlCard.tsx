@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import type { Pending } from "../api/types";
+import { INTERACTION_LABEL } from "../lib/format";
 import { Icon } from "./Icons";
 import { CopyButton, payloadText } from "./transcript/PayloadBlock";
 
@@ -173,6 +174,8 @@ export function HitlCard({
 
   const title = TITLES[pending.type] ?? pending.type;
   const hint = HINTS[pending.type] ?? "Требуется решение оператора.";
+  // Older payloads predate the interaction kind; approval is the honest default.
+  const interaction = pending.interaction_type ?? "approval";
 
   // A new gate is a new decision: drop the previous lock and comment.
   useEffect(() => {
@@ -277,7 +280,9 @@ export function HitlCard({
       aria-busy={disabled}
     >
       <div className="tx-hitl-head" role="alert">
-        <span className="tx-hitl-badge">HITL</span>
+        <span className="tx-hitl-badge" data-interaction={interaction}>
+          HITL · {INTERACTION_LABEL[interaction]}
+        </span>
         <h2
           id={headingId}
           ref={headingRef}

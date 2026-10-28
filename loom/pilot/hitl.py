@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from loom.core.config import LoomConfig
+from loom.core.hitl import interaction_type_for
 from loom.server.store import SessionStore
 
 __all__ = ["enforce_hitl_timeouts", "inbox_items"]
@@ -57,6 +58,7 @@ def inbox_items(store: SessionStore, config: LoomConfig) -> list[dict]:
                 "task_text": row.get("task_text"),
                 "actor": row.get("actor"),
                 "pending_type": row.get("pending_type"),
+                "interaction_type": interaction_type_for(str(row.get("pending_type") or "")).value,
                 "content": _decode(row.get("pending_content")),
                 "waiting_since": row.get("waiting_since"),
                 "age_hours": round(age, 2),

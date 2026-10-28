@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  INTERACTION_LABEL,
   STATUS_LABEL,
   STATUS_TONE,
   formatBytes,
@@ -19,6 +20,12 @@ describe("format helpers", () => {
     expect(STATUS_LABEL.refused).toBe("отказ");
     expect(Object.keys(STATUS_LABEL)).toHaveLength(7);
     expect(STATUS_TONE.refused).toBe("idle");
+  });
+
+  it("labels every HITL interaction kind", () => {
+    expect(INTERACTION_LABEL.approval).toBe("подтверждение");
+    expect(INTERACTION_LABEL.choice).toBe("выбор");
+    expect(INTERACTION_LABEL.correction).toBe("исправление");
   });
 
   it("translates machine verdicts and preserves unknown values", () => {

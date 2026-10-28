@@ -30,6 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from loom.core.config import LoomConfig
+from loom.core.hitl import interaction_type_for
 from loom.provenance.artifacts import LocalStore
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SESSION_STATUSES, SessionStore
@@ -289,6 +290,7 @@ def _pending(store: SessionStore, session_id: str) -> dict[str, Any] | None:
         return None
     with_decoded = dict(pending)
     with_decoded["content"] = _decode_json(pending.get("content"))
+    with_decoded["interaction_type"] = interaction_type_for(str(pending["type"])).value
     return with_decoded
 
 

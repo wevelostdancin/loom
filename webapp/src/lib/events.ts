@@ -266,8 +266,13 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
       }
       case "hitl_pending": {
         const gate = GATE_NODES[str(payload.type) ?? ""] ?? "manual_review";
+        const interaction = str(payload.interaction_type);
         eventPending = {
           type: str(payload.type) ?? "manual_review",
+          interaction_type:
+            interaction === "choice" || interaction === "correction" || interaction === "approval"
+              ? interaction
+              : undefined,
           content: payload.content ?? null,
           created_at: event.created_at ?? null,
         };

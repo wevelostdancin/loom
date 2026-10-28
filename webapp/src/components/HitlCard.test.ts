@@ -29,4 +29,26 @@ describe("HitlCard pipeline choice", () => {
     expect(html).toContain("Нужен запиненный референс");
     expect(html).not.toContain("candidate_details");
   });
+
+  it("shows what the human is asked to do", () => {
+    const correction = renderToStaticMarkup(
+      createElement(HitlCard, {
+        pending: { type: "qc_gate", interaction_type: "correction", content: {} },
+        busy: false,
+        onApprove: () => {},
+        onReject: () => {},
+      }),
+    );
+    expect(correction).toContain("HITL · исправление");
+
+    const approval = renderToStaticMarkup(
+      createElement(HitlCard, {
+        pending: { type: "plan", interaction_type: "approval", content: {} },
+        busy: false,
+        onApprove: () => {},
+        onReject: () => {},
+      }),
+    );
+    expect(approval).toContain("HITL · подтверждение");
+  });
 });

@@ -1,6 +1,6 @@
 /** Display formatting shared by the shell and the views. */
 
-import type { SessionStatus } from "../api/types";
+import type { InteractionType, SessionStatus } from "../api/types";
 
 export const STATUS_LABEL: Record<SessionStatus, string> = {
   pending: "в очереди",
@@ -20,6 +20,13 @@ export const STATUS_TONE: Record<SessionStatus, string> = {
   failed: "err",
   refused: "idle",
   cancelled: "idle",
+};
+
+/** What a HITL stop asks the human to do, in plain Russian (D10). */
+export const INTERACTION_LABEL: Record<InteractionType, string> = {
+  approval: "подтверждение",
+  choice: "выбор",
+  correction: "исправление",
 };
 
 const VERDICT_LABEL: Record<string, string> = {
