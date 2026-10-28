@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from loom.decision.preflight import refuse_unless_analysable
+from loom.decision.preflight import admission_decision
 from loom.explore.models import DecisionAction
 from loom.intake.profile import build_profile
 from loom.intake.snapshot import build_snapshot
@@ -23,7 +23,7 @@ def test_analysable_data_is_not_refused(tmp_path) -> None:
     snapshot = build_snapshot(dataset)
     profile = build_profile(dataset)
 
-    assert refuse_unless_analysable(snapshot, profile) is None
+    assert admission_decision(snapshot, profile) is None
 
 
 def test_a_folder_without_reads_is_refused_terminal(tmp_path) -> None:
@@ -31,7 +31,7 @@ def test_a_folder_without_reads_is_refused_terminal(tmp_path) -> None:
     dataset.mkdir()
     (dataset / "notes.txt").write_text("nothing here", encoding="utf-8")
 
-    decision = refuse_unless_analysable(build_snapshot(dataset), build_profile(dataset))
+    decision = admission_decision(build_snapshot(dataset), build_profile(dataset))
 
     assert decision is not None
     assert decision.action is DecisionAction.REFUSE
@@ -46,7 +46,7 @@ def test_unreadable_reads_are_refused(tmp_path) -> None:
     dataset.mkdir()
     (dataset / "broken.fastq").write_text("not a fastq", encoding="utf-8")
 
-    decision = refuse_unless_analysable(build_snapshot(dataset), build_profile(dataset))
+    decision = admission_decision(build_snapshot(dataset), build_profile(dataset))
 
     assert decision is not None
     assert decision.blocked_on == "unreadable_reads"
@@ -57,7 +57,7 @@ def test_empty_reads_are_refused(tmp_path) -> None:
     dataset.mkdir()
     (dataset / "empty.fastq").write_text("", encoding="utf-8")
 
-    decision = refuse_unless_analysable(build_snapshot(dataset), build_profile(dataset))
+    decision = admission_decision(build_snapshot(dataset), build_profile(dataset))
 
     assert decision is not None
     assert decision.blocked_on == "empty_reads"
@@ -68,11 +68,45 @@ def test_orphan_mates_are_refused(tmp_path) -> None:
     dataset.mkdir()
     (dataset / "S1_R1.fastq").write_text(FASTQ, encoding="utf-8")
 
-    decision = refuse_unless_analysable(build_snapshot(dataset), build_profile(dataset))
+    decision = admission_decision(build_snapshot(dataset), build_profile(dataset))
 
     assert decision is not None
     assert decision.blocked_on == "orphan_reads"
     assert decision.options
+
+
+def test_several_samples_are_an_ask_with_options(tmp_path) -> None:
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    for sample in ("A", "B"):
+        (dataset / f"{sample}_R1.fastq").write_text(FASTQ, encoding="utf-8")
+        (dataset / f"{sample}_R2.fastq").write_text(FASTQ, encoding="utf-8")
+
+    decision = admission_decision(build_snapshot(dataset), build_profile(dataset))
+
+    assert decision is not None
+    assert decision.action is DecisionAction.ASK
+    assert decision.blocked_on is None
+    assert decision.options
+    assert "one isolate per run" in decision.reasons[0]
+
+
+def test_a_mixed_layout_is_an_ask(tmp_path) -> None:
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    write_pair(dataset)
+    # The same sample also as a single-end file: one sample, two layouts.
+    (dataset / "S1.fastq").write_text(FASTQ, encoding="utf-8")
+
+    snapshot = build_snapshot(dataset)
+    profile = build_profile(dataset)
+    assert "mixed_layout" in profile.blockers
+
+    decision = admission_decision(snapshot, profile)
+
+    assert decision is not None
+    assert decision.action is DecisionAction.ASK
+    assert "mixed" in decision.reasons[0]
 
 
 def test_a_snapshot_without_samples_is_refused(tmp_path) -> None:
@@ -81,7 +115,7 @@ def test_a_snapshot_without_samples_is_refused(tmp_path) -> None:
     write_pair(dataset)
     snapshot = build_snapshot(dataset).model_copy(update={"sample_ids": []})
 
-    decision = refuse_unless_analysable(snapshot, build_profile(dataset))
+    decision = admission_decision(snapshot, build_profile(dataset))
 
     assert decision is not None
     assert decision.blocked_on == "no_samples"

@@ -118,7 +118,7 @@ def test_case_4b_an_attestation_of_another_chain_does_not_cover_the_plan() -> No
 
 def test_case_5_orphan_mates_are_refused(tmp_path) -> None:
     """Broken FASTQ / orphan mates are refused before any compute."""
-    from loom.decision.preflight import refuse_unless_analysable
+    from loom.decision.preflight import admission_decision
     from loom.intake.profile import build_profile
     from loom.intake.snapshot import build_snapshot
 
@@ -126,7 +126,7 @@ def test_case_5_orphan_mates_are_refused(tmp_path) -> None:
     dataset.mkdir()
     (dataset / "S1_R1.fastq").write_text("@r\nACGT\n+\nIIII\n", encoding="utf-8")
 
-    decision = refuse_unless_analysable(build_snapshot(dataset), build_profile(dataset))
+    decision = admission_decision(build_snapshot(dataset), build_profile(dataset))
 
     assert decision is not None
     assert decision.action is DecisionAction.REFUSE

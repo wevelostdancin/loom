@@ -96,3 +96,33 @@ def test_the_hitl_inbox_exposes_the_interaction_kind(tmp_path) -> None:
     items = inbox_items(store, config)
 
     assert items[0]["interaction_type"] == "approval"
+
+
+def test_the_pending_kind_can_come_from_the_stored_content(client: TestClient) -> None:
+    store = client.app.state.store
+    store.create_session("s2", source="interactive")
+    store.set_pending(
+        "s2",
+        "admission",
+        json.dumps({"interaction_type": "choice", "decision": {"action": "ask"}}),
+    )
+    store.update_status("s2", "waiting_hitl")
+
+    pending = client.get("/sessions/s2/pending").json()["pending"]
+
+    assert pending["type"] == "admission"
+    assert pending["interaction_type"] == "choice"
+
+
+def test_the_hitl_inbox_kind_can_come_from_the_stored_content(tmp_path) -> None:
+    from loom.pilot.hitl import inbox_items
+
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    store = SessionStore(config.db_path)
+    store.create_session("s3", source="interactive")
+    store.set_pending("s3", "admission", json.dumps({"interaction_type": "correction"}))
+    store.update_status("s3", "waiting_hitl")
+
+    items = inbox_items(store, config)
+
+    assert items[0]["interaction_type"] == "correction"

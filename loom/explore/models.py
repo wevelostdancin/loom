@@ -218,6 +218,8 @@ class Decision(_Strict):
     attestation_id: str | None = None
     snapshot_id: str | None = None
     reference_tier: ReferenceTier | None = None
+    #: Machine-readable reason code (the first blocker), for audit and filters.
+    code: str | None = None
     blocked_on: str | None = None
     approved_by: str | None = None
 

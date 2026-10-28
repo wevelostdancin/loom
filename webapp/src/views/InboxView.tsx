@@ -16,6 +16,7 @@ const PENDING_LABEL: Record<string, string> = {
   conclusion: "Вывод",
   manual_review: "Ручная проверка",
   qc_gate: "QC-контроль",
+  admission: "Допуск к запуску",
 };
 
 export function InboxView({

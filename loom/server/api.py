@@ -43,7 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from loom import __version__
 from loom.core.config import LoomConfig
-from loom.core.hitl import interaction_type_for
+from loom.core.hitl import interaction_type_of
 from loom.explore.models import (
     ChainSpec,
     DataProfile,
@@ -1173,7 +1173,9 @@ def create_app(
             # and with the kind of interaction the human is asked for (D10).
             with contextlib.suppress(TypeError, json.JSONDecodeError):
                 pending["content"] = json.loads(pending["content"])
-            pending["interaction_type"] = interaction_type_for(pending["type"]).value
+            pending["interaction_type"] = interaction_type_of(
+                pending["type"], pending.get("content")
+            ).value
         return {"pending": pending}
 
     @app.post("/sessions/{session_id}/approve", response_model=ResumeResponse, dependencies=secure)

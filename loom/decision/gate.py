@@ -302,5 +302,27 @@ def decide_plan(
         attestation_id=plan.attestation_id,
         snapshot_id=plan.snapshot_id,
         reference_tier=tier,
+        options=_options_for(blockers),
+        code=blockers[0].code if blockers else None,
         blocked_on=blocked_on,
     )
+
+
+def _options_for(blockers: list[_Blocker]) -> list[str]:
+    """What a human can do about the first blocker (D10: refusal has options)."""
+    if not blockers:
+        return []
+    code = blockers[0].code
+    if code in {"multiple_samples", "no_samples"}:
+        return ["isolate one sample and submit a new session", "cancel the session"]
+    if code in {
+        "required_database_missing",
+        "attestation_missing",
+        "attestation_mismatch",
+        "policy_version_mismatch",
+        "sanity_profile_not_corpus_backed",
+    }:
+        return ["re-validate the bundle or supply the missing database", "cancel the session"]
+    if code in {"snapshot_changed", "snapshot_manifest_mismatch"}:
+        return ["re-submit with the current data", "cancel the session"]
+    return ["review the plan evidence and submit a new session", "cancel the session"]

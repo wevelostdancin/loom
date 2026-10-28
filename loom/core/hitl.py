@@ -15,7 +15,12 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any
 
-__all__ = ["InteractionType", "interaction_type_for", "pending_payload"]
+__all__ = [
+    "InteractionType",
+    "interaction_type_for",
+    "interaction_type_of",
+    "pending_payload",
+]
 
 
 class InteractionType(StrEnum):
@@ -42,10 +47,36 @@ def interaction_type_for(hitl_type: str) -> InteractionType:
     return _BY_TYPE.get(hitl_type, InteractionType.APPROVAL)
 
 
-def pending_payload(hitl_type: str, content: dict[str, Any] | None) -> dict[str, Any]:
+def interaction_type_of(hitl_type: str, content: Any) -> InteractionType:
+    """Kind of an existing pending row: the stored content wins over the type.
+
+    One HITL type can ask for different things (admission may be a choice or a
+    correction), so the kind is part of the stored content.
+    """
+    if isinstance(content, dict):
+        stored = content.get("interaction_type")
+        if isinstance(stored, str):
+            try:
+                return InteractionType(stored)
+            except ValueError:
+                pass
+    return interaction_type_for(hitl_type)
+
+
+def pending_payload(
+    hitl_type: str,
+    content: dict[str, Any] | None,
+    *,
+    interaction_type: InteractionType | str | None = None,
+) -> dict[str, Any]:
     """Payload of a HITL point: its type, interaction kind and content."""
+    kind = (
+        InteractionType(interaction_type)
+        if interaction_type is not None
+        else interaction_type_for(hitl_type)
+    )
     return {
         "type": hitl_type,
-        "interaction_type": interaction_type_for(hitl_type).value,
+        "interaction_type": kind.value,
         "content": content or {},
     }

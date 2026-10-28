@@ -56,10 +56,10 @@ from loom.core.config import LoomConfig, NextflowConfig
 from loom.core.execution import ExecutionContext, make_execute_fn
 from loom.core.hitl import pending_payload
 from loom.core.sandbox import sandbox_policy_for
-from loom.decision.preflight import refuse_unless_analysable
-from loom.explore.models import Decision
+from loom.decision.preflight import admission_decision
+from loom.explore.models import POLICY_VERSION, Decision, DecisionAction
 from loom.intake.profile import build_profile
-from loom.intake.snapshot import build_snapshot
+from loom.intake.snapshot import DatasetSnapshot, build_snapshot, check_snapshot
 from loom.llm.cost import (
     CostTrackingLLM,
     detect_provider,
@@ -88,6 +88,32 @@ _GRAPH_RECURSION_LIMIT = 200
 
 #: Graph nodes that are agent steps rather than pipeline stages (§8 kinds).
 _AGENT_STEP_NODES = frozenset({"generate", "execute", "self_critic"})
+
+#: Interaction kind of an admission ask, by its blocker (docs/pilot.md D10).
+_ADMISSION_KINDS = {
+    "multiple_samples": "choice",
+    "mixed_layout": "correction",
+}
+
+
+class SnapshotChanged(RuntimeError):
+    """The input changed after admission: the run must not start (invariant 7)."""
+
+    def __init__(self, changed_paths: list[str], snapshot_id: str) -> None:
+        changed = ", ".join(changed_paths[:5]) or "unknown files"
+        super().__init__(f"the input changed after admission: {changed}")
+        self.decision = Decision(
+            gate="admission",
+            action=DecisionAction.REFUSE,
+            reasons=[str(self)],
+            options=[
+                "submit a new session with the current data",
+                "cancel the session",
+            ],
+            policy=POLICY_VERSION,
+            snapshot_id=snapshot_id,
+            blocked_on="snapshot_changed",
+        )
 
 
 def _resolve_manifest_inputs(
@@ -274,7 +300,10 @@ class SessionRunnerService:
                 # Human override: the QC gate is acknowledged, the main run
                 # proceeds even when the QC verdict was warn/fail.
                 payload["qc_approved"] = True
-            self._submit(session_id, _MODE_RESUME, approve_content=payload)
+            # An admission pause happens before the graph exists: approving it
+            # re-runs the snapshot check and only then starts the run.
+            mode = _MODE_START if type == "admission" else _MODE_RESUME
+            self._submit(session_id, mode, approve_content=payload)
 
     def reject(self, session_id: str, type: str, comment: str) -> None:
         """Reject the pending step: comment → HumanMessage → previous stage (§4).
@@ -290,6 +319,10 @@ class SessionRunnerService:
             self._require_waiting_hitl(session_id)
             self._check_pending(session_id, type)
             self.store.clear_pending(session_id)
+            if type == "admission":
+                self.store.update_status(session_id, "running")
+                self._refuse_admission(session_id, comment)
+                return
             self.store.update_status(session_id, "running")
             self._submit(session_id, _MODE_REJECT, reject_comment=comment)
 
@@ -676,6 +709,7 @@ class SessionRunnerService:
                 # The cancel arrived while the agent was still thinking: do not
                 # launch the hours-long pipeline, abort the drive instead.
                 raise RuntimeError(f"session {session_id} was cancelled")
+            self._verify_snapshot(session_id)
             stop = threading.Event()
             tail = threading.Thread(
                 target=self._tail_trace,
@@ -765,11 +799,69 @@ class SessionRunnerService:
         self.store.set_fact(session_id, "snapshot", snapshot.model_dump(mode="json"))
         profile = build_profile(data_dir, task_text=task_text)
         self.store.set_fact(session_id, "data_profile", profile.model_dump(mode="json"))
-        decision = refuse_unless_analysable(snapshot, profile)
+        decision = admission_decision(snapshot, profile)
         if decision is None:
             return True
+        if decision.action is DecisionAction.ASK:
+            self._pause_for_admission(session_id, decision)
+            return False
         self._refuse(session_id, decision)
         return False
+
+    def _pause_for_admission(self, session_id: str, decision: Decision) -> None:
+        """Pause before compute with what the human has to fix or confirm (D10).
+
+        The interaction kind is stored in the content: one HITL type asks for
+        a choice or a correction depending on the blocker. Approving re-runs
+        admission, so the human has to fix the folder for real; rejecting
+        refuses the session.
+        """
+        kind = _ADMISSION_KINDS.get(decision.code or "", "correction")
+        content = {
+            "decision": decision.model_dump(mode="json"),
+            "options": list(decision.options),
+            "interaction_type": kind,
+        }
+        self.store.set_fact(session_id, "decision", decision.model_dump(mode="json"))
+        self.store.set_pending(session_id, "admission", json.dumps(content, ensure_ascii=False))
+        self.store.update_status(session_id, "waiting_hitl")
+        self.events.publish(
+            session_id,
+            "hitl_pending",
+            pending_payload("admission", content, interaction_type=kind),
+        )
+        logger.info("session %s: admission asks for %s", session_id, decision.blocked_on)
+
+    def _refuse_admission(self, session_id: str, comment: str) -> None:
+        """The operator rejected the admission pause: the session is refused."""
+        decision = Decision(
+            gate="admission",
+            action=DecisionAction.REFUSE,
+            reasons=[f"admission rejected by the operator: {comment or 'no reason given'}"],
+            options=["submit a new session with corrected data"],
+            policy=POLICY_VERSION,
+            blocked_on="rejected_by_human",
+        )
+        self._refuse(session_id, decision)
+
+    def _verify_snapshot(self, session_id: str) -> None:
+        """Re-hash the input right before a launch (D1, invariant 7).
+
+        This is a second full hash of the folder — the price of provability:
+        the pipeline must not run on bytes other than the snapshot it was
+        admitted against.
+        """
+        if not self.config.pilot_admission:
+            return
+        session = self.store.get_session(session_id) or {}
+        data_dir = session.get("data_dir")
+        stored = self.store.get_fact(session_id, "snapshot")
+        if not data_dir or stored is None:
+            return
+        snapshot = DatasetSnapshot.model_validate(stored)
+        recheck = check_snapshot(snapshot, data_dir)
+        if not recheck.unchanged:
+            raise SnapshotChanged(recheck.changed_paths, snapshot.snapshot_id)
 
     def _refuse(self, session_id: str, decision: Decision) -> None:
         """Terminal refusal: facts first, then the event, then the status.
@@ -908,6 +1000,11 @@ class SessionRunnerService:
             self.events.publish(session_id, "done", {"status": "cancelled"})
             self.store.update_status(session_id, "cancelled")
             self._cleanup_session(session_id)
+            return
+        if isinstance(exc, SnapshotChanged):
+            # The input changed between admission and launch: the plan is
+            # invalidated, so this is a refusal, not a technical failure.
+            self._refuse(session_id, exc.decision)
             return
         logger.exception("session %s: graph execution failed", session_id)
         # Publish BEFORE the terminal status: the SSE stream stops on the

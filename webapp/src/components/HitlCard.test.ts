@@ -64,3 +64,18 @@ describe("HitlCard pipeline choice", () => {
     expect(legacy).toContain("HITL · подтверждение");
   });
 });
+
+describe("HitlCard admission", () => {
+  it("names the admission pause for what it is", () => {
+    const html = renderToStaticMarkup(
+      createElement(HitlCard, {
+        pending: { type: "admission", interaction_type: "choice", content: { options: [] } },
+        busy: false,
+        onApprove: () => {},
+        onReject: () => {},
+      }),
+    );
+    expect(html).toContain("Проверьте данные перед запуском");
+    expect(html).toContain("HITL · выбор");
+  });
+});
