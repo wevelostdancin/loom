@@ -20,4 +20,10 @@ class AnalysisType(StrEnum):
     DATA_RETRIEVAL = "data_retrieval"
     SCRNA_SEQ = "scrnaseq"
     EPIGENOMICS = "epigenomics"
+    #: Bacterial isolate assembly (bacass) and its functional screening
+    #: (funcscan) are not metagenomics: the data is one genome, not a community.
+    GENOME_ASSEMBLY = "genome_assembly"
+    FUNCTIONAL_SCREENING = "functional_screening"
+    #: Sequence typing (MLST) — a small custom step, not a variant-calling run.
+    TYPING = "typing"
     # расширяется по карте разнообразия; пайплайн ссылается только на enum

@@ -36,7 +36,12 @@ function DesignView({ content }: { content: ExperimentDesign }) {
         {content.groups.length > 0 ? (
           <table className="assistant-table">
             <thead>
-              <tr><th>Группа</th><th>Роль</th><th>n</th><th>Заметки</th></tr>
+              <tr>
+                <th>Группа</th>
+                <th>Роль</th>
+                <th>n</th>
+                <th>Заметки</th>
+              </tr>
             </thead>
             <tbody>
               {content.groups.map((group, index) => (
@@ -60,7 +65,9 @@ function DesignView({ content }: { content: ExperimentDesign }) {
         <h3>Размер выборки и глубина</h3>
         <p>{content.sample_size_rationale || "—"}</p>
         <p>{content.sequencing_depth || "—"}</p>
-        <p><strong>Рандомизация:</strong> {content.randomization || "—"}</p>
+        <p>
+          <strong>Рандомизация:</strong> {content.randomization || "—"}
+        </p>
       </section>
       <section>
         <h3>Конфаундеры и риски</h3>
@@ -208,7 +215,12 @@ export function AssistantDialog({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className="dialog dialog-assistant" role="dialog" aria-modal="true" aria-label="Ассистент">
+      <div
+        className="dialog dialog-assistant"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Ассистент"
+      >
         <div className="dialog-head">
           Ассистент
           <button type="button" className="icon-btn ml-auto" onClick={onClose} aria-label="Закрыть">

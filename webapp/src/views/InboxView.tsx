@@ -37,13 +37,20 @@ export function InboxView({
     <section className="content inbox-page" aria-labelledby="inbox-title">
       <div className="page-head">
         <div>
-          <h1 id="inbox-title" className="page-title">Ждут меня</h1>
+          <h1 id="inbox-title" className="page-title">
+            Ждут меня
+          </h1>
           <p className="page-sub">
-            Запуски, остановленные на решении человека. Напоминание через {reminderHours} ч,
-            пометка «просрочено» через {timeoutHours} ч.
+            Запуски, остановленные на решении человека. Напоминание через {reminderHours} ч, пометка
+            «просрочено» через {timeoutHours} ч.
           </p>
         </div>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={onRefresh} disabled={loading}>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          onClick={onRefresh}
+          disabled={loading}
+        >
           <Icon name="refresh" size={14} />
           {loading ? "Обновляю…" : "Обновить"}
         </button>
@@ -67,23 +74,36 @@ export function InboxView({
               <li key={item.session_id} className="inbox-row" data-escalation={item.escalation}>
                 <span className="status-dot" data-tone="wait" aria-hidden="true" />
                 <div className="inbox-main">
-                  <div className="inbox-title">
-                    {taskTitle(item.task_text, item.session_id)}
-                  </div>
+                  <div className="inbox-title">{taskTitle(item.task_text, item.session_id)}</div>
                   <div className="inbox-meta">
                     <span className="chip" data-tone={mode === "reproduce" ? "ok" : "wait"}>
                       {MODE_FULL_LABEL[mode]}
                     </span>
-                    <span>{PENDING_LABEL[item.pending_type ?? ""] ?? item.pending_type ?? "Решение"}</span>
+                    <span>
+                      {PENDING_LABEL[item.pending_type ?? ""] ?? item.pending_type ?? "Решение"}
+                    </span>
                     <span aria-hidden="true">·</span>
                     <span>{formatRelative(item.waiting_since)}</span>
                     <span className="inbox-age">{Math.round(item.age_hours)} ч</span>
                   </div>
                 </div>
-                <span className="chip inbox-escalation" data-tone={item.escalation === "overdue" ? "err" : item.escalation === "reminder" ? "wait" : "idle"}>
+                <span
+                  className="chip inbox-escalation"
+                  data-tone={
+                    item.escalation === "overdue"
+                      ? "err"
+                      : item.escalation === "reminder"
+                        ? "wait"
+                        : "idle"
+                  }
+                >
                   {ESCALATION_LABEL[item.escalation]}
                 </span>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => onOpen(item.session_id)}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => onOpen(item.session_id)}
+                >
                   Открыть
                 </button>
               </li>

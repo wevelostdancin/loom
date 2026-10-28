@@ -8,6 +8,7 @@ export const STATUS_LABEL: Record<SessionStatus, string> = {
   waiting_hitl: "ждёт подтверждения",
   done: "готово",
   failed: "ошибка",
+  refused: "отказ",
   cancelled: "отменено",
 };
 
@@ -17,6 +18,7 @@ export const STATUS_TONE: Record<SessionStatus, string> = {
   waiting_hitl: "wait",
   done: "ok",
   failed: "err",
+  refused: "idle",
   cancelled: "idle",
 };
 

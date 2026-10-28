@@ -1,10 +1,9 @@
-# Loom API + queue worker + Gradio UI image (T15).
+# Loom runtime image: HTTP API, queue worker and the legacy Gradio UI.
 #
-# Reproducible builds (post-review hardening, P1-4): dependencies are installed
-# from the committed `uv.lock` with `uv sync --frozen`, so the image contains
-# exactly the versions that were tested. `uv.lock` is no longer gitignored; if it
-# is missing or stale the build fails instead of silently resolving new versions
-# (`uv lock --check` in CI enforces freshness).
+# Dependencies are installed from the committed `uv.lock` with `uv sync --frozen`,
+# so the image contains exactly the versions that CI tested. A missing or stale
+# lock fails the build instead of silently resolving new versions (`uv lock
+# --check` in CI enforces freshness).
 #
 # Runtime dependencies: a headless JVM + Nextflow 24.10.0 are installed below
 # (Nextflow is required by /ready and by real pipeline runs); the release is

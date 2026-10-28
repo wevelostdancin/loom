@@ -89,9 +89,7 @@ class HoldRequest(BaseModel):
     held: bool
 
 
-def build_pilot_public_router(
-    store: SessionStore, artifacts: LocalStore
-) -> APIRouter:
+def build_pilot_public_router(store: SessionStore, artifacts: LocalStore) -> APIRouter:
     """Public read-only share pages (one report per unguessable token)."""
     router = APIRouter(tags=["share"])
 
@@ -265,7 +263,9 @@ def build_pilot_router(
         return {"session_id": session_id, "mode": "reproduce", "fixture": str(example)}
 
     @router.post("/sessions/{session_id}/share", status_code=201)
-    def create_share(session_id: str, request: Request, payload: ShareRequest | None = None) -> dict:
+    def create_share(
+        session_id: str, request: Request, payload: ShareRequest | None = None
+    ) -> dict:
         """Create a read-only, expiring link; the token is returned exactly once."""
         _session_or_404(store, session_id)
         ttl = payload.ttl_days if payload and payload.ttl_days else config.share_ttl_days
@@ -328,7 +328,10 @@ def build_pilot_router(
         _session_or_404(store, session_id)
         store.set_legal_hold(session_id, payload.held)
         store.add_audit(
-            _actor(config), "session.hold", session_id, "held=true" if payload.held else "held=false"
+            _actor(config),
+            "session.hold",
+            session_id,
+            "held=true" if payload.held else "held=false",
         )
         return {"session_id": session_id, "legal_hold": payload.held}
 

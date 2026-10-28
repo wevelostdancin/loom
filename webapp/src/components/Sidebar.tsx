@@ -12,6 +12,7 @@ const FILTERS: { value: SessionStatus | undefined; label: string }[] = [
   { value: "waiting_hitl", label: "Ждут решения" },
   { value: "done", label: "Готово" },
   { value: "failed", label: "Ошибки" },
+  { value: "refused", label: "Отказы" },
 ];
 
 function groupOf(iso: string | null): string {

@@ -170,10 +170,10 @@ def generate_report(
         lines.extend([notice, ""])
     lines.extend(
         [
-        "## Verdict",
-        "",
-        f"**{verdict_value}** — {_VERDICT_SUMMARY.get(verdict_value, '')}",
-        "",
+            "## Verdict",
+            "",
+            f"**{verdict_value}** — {_VERDICT_SUMMARY.get(verdict_value, '')}",
+            "",
         ]
     )
     if result.explanation is not None:

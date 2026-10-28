@@ -91,7 +91,7 @@
   --loom-fs-body: calc(var(--loom-content-font-size) + var(--loom-font-delta));
   --loom-lh-body: calc(22px + var(--loom-font-delta));
 
-  /* Type scale v2 — see plans/ui-ux-overhaul-plan.md §6.1. */
+  /* Type scale v2. */
   --loom-fs-display: 24px;
   --loom-lh-display: 32px;
   --loom-fs-h2: 18px;

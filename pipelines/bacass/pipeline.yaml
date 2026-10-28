@@ -1,0 +1,43 @@
+# pipelines/bacass/pipeline.yaml — bacterial isolate assembly + annotation.
+# DRAFT: the output globs are a placeholder until one real nf-core/bacass run
+# confirms the layout on this platform. Draft pipelines are invisible to the
+# selector and not runnable from an explicit manifest until approved.
+schema_version: 1
+name: bacass
+version: 1.0.0
+description: >
+  Bacterial isolate assembly and annotation on nf-core/bacass
+  (Unicycler/Flye + Prokka/DFAST). De novo, no reference genome required.
+analysis_type: genome_assembly
+organism_scope: [Escherichia coli]
+input_types: [fastq, samplesheet]
+reference_required: false
+tier: optional
+status: draft
+passthrough_params: true
+nextflow:
+  pipeline: nf-core/bacass
+  revision: "2.2.0"
+parameters:
+  - name: assembler
+    type: str
+    default: unicycler
+    description: unicycler | flye
+  - name: annotation_tool
+    type: str
+    default: prokka
+    description: prokka | dfast
+thresholds: {}
+expected_outputs:
+  - name: assembly
+    path: results/assembly/*.fasta
+    format: fasta
+  - name: annotation
+    path: results/annotation/*.gff
+    format: gff3
+  - name: multiqc_report
+    path: results/multiqc/*.html
+    format: html
+resources:
+  cpus: 8
+  memory_gb: 16

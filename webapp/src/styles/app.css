@@ -894,7 +894,9 @@ textarea::placeholder {
   color: var(--loom-label-2);
   text-align: left;
   cursor: pointer;
-  transition: background var(--loom-t-fast) var(--loom-ease), border-color var(--loom-t-fast) var(--loom-ease);
+  transition:
+    background var(--loom-t-fast) var(--loom-ease),
+    border-color var(--loom-t-fast) var(--loom-ease);
 }
 
 .mode-option:hover {

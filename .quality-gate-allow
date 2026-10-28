@@ -1,5 +1,0 @@
-# Local secrets file: gitignored, holds the developer's own provider keys; never committed.
-^\.env:
-
-# Vendored third-party packages (installed dependencies), not project code.
-^\.venv/

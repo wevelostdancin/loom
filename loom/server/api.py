@@ -43,9 +43,17 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from loom import __version__
 from loom.core.config import LoomConfig
+from loom.explore.models import (
+    ChainSpec,
+    DataProfile,
+    Decision,
+    ReferenceChoice,
+    Verification,
+)
 from loom.llm.cost import detect_provider
 from loom.pilot import validate_analysis_inputs, validate_data_dir
 from loom.provenance.artifacts import ArtifactStore, LocalStore
+from loom.provenance.report_sections import render_explore_report
 from loom.queue.batch import (
     batch_items as list_batch_items,
 )
@@ -1310,6 +1318,68 @@ def create_app(
         if result is None:
             raise HTTPException(status_code=404, detail=f"unknown batch: {batch_id}")
         return BatchCancelResponse(**result)
+
+    # -- explore facts / support matrix (docs/pilot.md §5) --------------------
+
+    @app.get("/sessions/{session_id}/facts", dependencies=secure)
+    async def get_session_facts(session_id: str) -> dict[str, Any]:
+        """Every explore fact stored for a session (profile, decision, verification)."""
+        _get_session(app, session_id)
+        return {"session_id": session_id, "facts": app.state.store.get_facts(session_id)}
+
+    @app.get("/sessions/{session_id}/report/explore", dependencies=secure)
+    async def get_explore_report(session_id: str) -> Response:
+        """Render the five explore sections from the facts stored on the session.
+
+        404 until the intake/decision/verification layers have written their
+        facts: an empty report would look like a passing one.
+        """
+        _get_session(app, session_id)
+        facts = app.state.store.get_facts(session_id)
+        if "data_profile" not in facts or "decision" not in facts:
+            raise HTTPException(
+                status_code=404,
+                detail="this session has no explore facts (profile/decision) yet",
+            )
+        try:
+            profile = DataProfile.model_validate(facts["data_profile"])
+            decision = Decision.model_validate(facts["decision"])
+            reference = (
+                ReferenceChoice.model_validate(facts["reference"])
+                if facts.get("reference")
+                else None
+            )
+            chain = ChainSpec.model_validate(facts["chain"]) if facts.get("chain") else None
+            verification = (
+                Verification.model_validate(facts["verification"])
+                if facts.get("verification")
+                else None
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=f"invalid explore facts: {exc}") from exc
+        text = render_explore_report(
+            session_id=session_id,
+            profile=profile,
+            decision=decision,
+            reference=reference,
+            chain=chain,
+            verification=verification,
+        )
+        return Response(content=text, media_type="text/markdown")
+
+    @app.get("/support/matrix", dependencies=secure)
+    async def get_support_matrix(status: str | None = None) -> dict[str, Any]:
+        """Validated/experimental (pipeline, organism pack, data kind) rows.
+
+        Read-only by design (docs/pilot.md B3, acceptance F): the write endpoint
+        was removed, and rows are only ever seeded by tests until immutable
+        attestations exist.
+        """
+        if status is not None and status not in {"experimental", "validated"}:
+            raise HTTPException(
+                status_code=422, detail="status must be 'experimental' or 'validated'"
+            )
+        return {"items": app.state.store.list_validations(status=status)}
 
     # Registered last: the SPA fallback must only see paths the API did not
     # claim, otherwise an unknown /sessions/... would answer HTML.

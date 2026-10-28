@@ -244,6 +244,73 @@ describe("session list pagination", () => {
   });
 });
 
+describe("terminal status frames", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("keeps a refused done frame distinct from done", async () => {
+    const { actions, getState } = await import("./appStore");
+    const encoder = new TextEncoder();
+    let detailCalls = 0;
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const frame = 'id: 2\nevent: done\ndata: {"status":"refused"}\n\n';
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(frame));
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events")) {
+          return new Response(body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/sessions/A")) {
+          detailCalls += 1;
+          // Hold the reconciliation fetch so the status under test is the one
+          // derived from the live frame, not the one the server repeats later.
+          if (detailCalls > 1) {
+            await held;
+            return json(detail("A", "refused"));
+          }
+          return json(detail("A", "running"));
+        }
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.openSession("A");
+    const deadline = Date.now() + 1000;
+    while (!getState().fold?.finished && Date.now() < deadline) await sleep(10);
+
+    expect(getState().fold?.finished).toBe(true);
+    expect(getState().current?.session.status).toBe("refused");
+
+    release();
+    await sleep(20);
+    actions.resetSession();
+  });
+});
+
 describe("HITL candidate names", () => {
   it("reads object candidates by name or pipeline, not only strings", async () => {
     const { candidates, firstCandidate } = await import("./appStore");

@@ -1,0 +1,27 @@
+# pipelines/mlst/pipeline.yaml — sequence typing of one bacterial assembly.
+# DRAFT: a small custom step, not an nf-core pipeline. The container is pinned
+# but the script still needs a real-run validation before it is trusted.
+schema_version: 1
+name: mlst
+version: 1.0.0
+description: >
+  MLST sequence typing of a bacterial assembly (mlst, Seemann).
+  One small local Nextflow process; consumes the bacass assembly.
+analysis_type: typing
+organism_scope: [Escherichia coli]
+input_types: [assembly]
+reference_required: false
+tier: optional
+status: draft
+nextflow:
+  pipeline: pipelines/mlst/main.nf
+  revision: "mlst-v1"
+parameters: []
+thresholds: {}
+expected_outputs:
+  - name: mlst_profile
+    path: results/mlst/mlst.tsv
+    format: tsv
+resources:
+  cpus: 1
+  memory_gb: 2

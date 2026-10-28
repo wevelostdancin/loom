@@ -222,7 +222,9 @@ class SandboxedPython:
             os.write(self._command_fd, payload)
         except OSError as exc:
             self.close()
-            return SandboxResponse(output=f"Error: sandbox worker is unavailable: {exc}", exit_code=1)
+            return SandboxResponse(
+                output=f"Error: sandbox worker is unavailable: {exc}", exit_code=1
+            )
         try:
             raw = self._read_line(timeout_s=timeout_s)
         except TimeoutError:
@@ -244,7 +246,9 @@ class SandboxedPython:
         try:
             message = json.loads(raw)
         except json.JSONDecodeError:
-            return SandboxResponse(output=f"Error: invalid sandbox response: {raw[:500]!r}", exit_code=1)
+            return SandboxResponse(
+                output=f"Error: invalid sandbox response: {raw[:500]!r}", exit_code=1
+            )
         return SandboxResponse(
             output=str(message.get("output") or ""),
             plots=[str(item) for item in message.get("plots") or []],
@@ -296,9 +300,7 @@ class SandboxedPython:
 def _sandbox_profile(policy: SandboxPolicy) -> str | None:
     if sys.platform != "darwin" or shutil.which("sandbox-exec") is None:
         return None
-    read_rules = " ".join(
-        f'(subpath "{root!s}")' for root in policy.resolved_read_roots()
-    )
+    read_rules = " ".join(f'(subpath "{root!s}")' for root in policy.resolved_read_roots())
     workspace = str(policy.workspace or Path.cwd().resolve())
     return (
         "(version 1)\n"

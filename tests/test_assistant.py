@@ -40,7 +40,11 @@ DESIGN = {
 BIOLOGY = {
     "summary": "Salt treatment is associated with ion-transport changes.",
     "key_findings": [
-        {"finding": "Ion transporters are up-regulated", "evidence": "overlap_de_genes=0.9", "confidence": "medium"}
+        {
+            "finding": "Ion transporters are up-regulated",
+            "evidence": "overlap_de_genes=0.9",
+            "confidence": "medium",
+        }
     ],
     "biological_mechanisms": ["osmotic stress response (hypothesis)"],
     "pathways": [],
@@ -113,10 +117,7 @@ def test_standalone_design_is_persisted(client: TestClient) -> None:
     fetched = client.get(f"/assistant/{body['id']}")
     assert fetched.status_code == 200
     assert fetched.json()["content"]["pipeline"] == "rnaseq-de-rice"
-    assert any(
-        row["action"] == "assistant.design"
-        for row in app.state.store.list_audit(limit=10)
-    )
+    assert any(row["action"] == "assistant.design" for row in app.state.store.list_audit(limit=10))
 
 
 def test_session_biology_uses_report_and_attaches_artifact(client: TestClient) -> None:
@@ -140,9 +141,7 @@ def test_session_biology_uses_report_and_attaches_artifact(client: TestClient) -
 
     listing = client.get(f"/sessions/{session_id}/assistant").json()
     assert listing["items"][0]["kind"] == "biology"
-    assert any(
-        row["kind"] == "biology" for row in app.state.store.get_artifacts(session_id)
-    )
+    assert any(row["kind"] == "biology" for row in app.state.store.get_artifacts(session_id))
 
 
 def test_biology_requires_a_report(client: TestClient) -> None:

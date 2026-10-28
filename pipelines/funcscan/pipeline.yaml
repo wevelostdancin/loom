@@ -1,0 +1,39 @@
+# pipelines/funcscan/pipeline.yaml — AMR / virulence / BGC screening.
+# DRAFT: consumes an assembly (+ annotation) produced by bacass and screens it.
+schema_version: 1
+name: funcscan
+version: 1.0.0
+description: >
+  Functional screening of bacterial contigs with nf-core/funcscan:
+  antimicrobial resistance, virulence factors and biosynthetic gene clusters.
+analysis_type: functional_screening
+organism_scope: [Escherichia coli]
+input_types: [assembly, gff]
+reference_required: false
+tier: optional
+status: draft
+passthrough_params: true
+nextflow:
+  pipeline: nf-core/funcscan
+  revision: "1.0.0"
+parameters:
+  - name: run_amrfinderplus
+    type: bool
+    default: true
+  - name: run_abricate
+    type: bool
+    default: true
+thresholds: {}
+expected_outputs:
+  - name: amr_hits
+    path: results/amrfinderplus/*.tsv
+    format: tsv
+  - name: virulence_hits
+    path: results/abricate/*.tsv
+    format: tsv
+  - name: multiqc_report
+    path: results/multiqc/*.html
+    format: html
+resources:
+  cpus: 4
+  memory_gb: 8

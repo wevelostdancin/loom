@@ -319,7 +319,11 @@ def test_pipeline_estimate_is_honest(pilot_app) -> None:
 
     session_id = "estimate-1"
     app.state.store.create_session(
-        session_id, source="interactive", task_text="t", mode="reproduce", pipeline_name="rnaseq-de-rice"
+        session_id,
+        source="interactive",
+        task_text="t",
+        mode="reproduce",
+        pipeline_name="rnaseq-de-rice",
     )
     app.state.store.update_status(session_id, "done")
     app.state.store.add_cost(session_id, "compute", 0, 0, 120.0)
@@ -356,9 +360,7 @@ expected_outputs:
     )
     registry = RegistryIndex(str(tmp_path / "pipelines"))
     analysis = AnalysisSpec(schema_version=1, session="pilot-selector", inputs={})
-    llm = FakeLLM(
-        [AIMessage(content='{"pipeline": "rnaseq-de-rice", "rationale": "RNA-seq DE"}')]
-    )
+    llm = FakeLLM([AIMessage(content='{"pipeline": "rnaseq-de-rice", "rationale": "RNA-seq DE"}')])
     nodes = make_stage_nodes(
         analysis,
         None,

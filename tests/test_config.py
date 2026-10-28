@@ -139,6 +139,30 @@ class TestLoomConfigEnvOverrides:
         assert config.path == "./data"
         assert config.llm == "claude-sonnet-4-5"
 
+    def test_reference_policy_defaults_to_curated(self):
+        config = LoomConfig()
+
+        assert config.reference_policy == "curated"
+        assert config.explore_min_confidence == 0.8
+
+    def test_reference_policy_tofu_override(self, monkeypatch):
+        monkeypatch.setenv("LOOM_REFERENCE_POLICY", "TOFU")
+        monkeypatch.setenv("LOOM_EXPLORE_MIN_CONFIDENCE", "0.9")
+
+        config = LoomConfig()
+
+        assert config.reference_policy == "tofu"
+        assert config.explore_min_confidence == 0.9
+        assert config.to_dict()["reference_policy"] == "tofu"
+
+    def test_reference_policy_rejects_unknown_value(self, monkeypatch):
+        import pytest
+
+        monkeypatch.setenv("LOOM_REFERENCE_POLICY", "yolo")
+
+        with pytest.raises(ValueError, match="LOOM_REFERENCE_POLICY"):
+            LoomConfig()
+
 
 class TestNextflowConfig:
     def test_defaults(self):

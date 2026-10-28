@@ -1,0 +1,25 @@
+# references/packs/ecoli_k12/pack.yaml — curated E. coli K-12 MG1655 pack.
+# Hashes were computed from the pinned RefSeq release (2026-10-27). The FASTA
+# and GFF themselves are downloaded on demand into the reference cache; only
+# their checksums and URLs live in the repository.
+schema_version: 1
+id: ecoli_k12
+organism: Escherichia coli
+assembly: GCF_000005845.2
+source: RefSeq
+source_release: ASM584v2
+urls:
+  fasta: https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/005/845/GCF_000005845.2_ASM584v2/GCF_000005845.2_ASM584v2_genomic.fna.gz
+  annotation: https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/005/845/GCF_000005845.2_ASM584v2/GCF_000005845.2_ASM584v2_genomic.gff.gz
+sha256:
+  fasta: a96d3cfa58c88d477013c768f90a11d2386d42a70d566abfb6d9013dcbd24255
+  annotation: afdf03dc1d06e423d874ee29d9e0df14f5d32baf893f4da9f93aa721eb5f495e
+params:
+  fasta: genome.fa
+  gtf: annotation.gff
+ranges:
+  genome_size: [4000000, 5200000]
+  n50: [50000, 5000000]
+  annotation_genes: [3500, 5000]
+test_data:
+  note: pin one real E. coli WGS run as calibration evidence

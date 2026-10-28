@@ -45,5 +45,6 @@ test:
 	python3 -m pytest -q
 
 lint:
-	python3 -m ruff check loom tests
+	python3 -m ruff check loom web tests ci benchmarks examples
+	python3 -m ruff format --check loom web tests ci benchmarks examples
 	npm --prefix webapp run typecheck

@@ -20,6 +20,7 @@ const STATUS_FILTERS: ReadonlyArray<{ label: string; value: SessionStatus | unde
   { label: "Ждут решения", value: "waiting_hitl" },
   { label: "Готово", value: "done" },
   { label: "Ошибки", value: "failed" },
+  { label: "Отказы", value: "refused" },
 ];
 
 const SOURCE_LABEL: Record<string, string> = {

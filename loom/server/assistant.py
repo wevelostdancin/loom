@@ -253,10 +253,7 @@ def build_assistant_router(
         """Assistant results of a session, newest first."""
         _session(session_id)
         return {
-            "items": [
-                _output(row)
-                for row in store.list_assistant_outputs(session_id=session_id)
-            ]
+            "items": [_output(row) for row in store.list_assistant_outputs(session_id=session_id)]
         }
 
     @router.get("/sessions/{session_id}/assistant/{kind}")

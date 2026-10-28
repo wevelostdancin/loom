@@ -101,7 +101,7 @@ export interface ProcessesItem {
 export interface CompletionItem {
   type: "completion";
   id: string;
-  status: "done" | "failed" | "cancelled";
+  status: "done" | "failed" | "cancelled" | "refused";
   verdict: string | null;
   durationSeconds: number | null;
   durationLabel: string | null;
@@ -131,6 +131,7 @@ const TERMINAL: ReadonlySet<SessionStatus> = new Set<SessionStatus>([
   "done",
   "failed",
   "cancelled",
+  "refused",
 ]);
 
 function str(value: unknown): string | null {
@@ -294,10 +295,13 @@ function completionStatus(
   done: SessionEvent | null,
 ): CompletionItem["status"] | null {
   const status = session?.status;
-  if (status === "done" || status === "failed" || status === "cancelled") return status;
+  if (status === "done" || status === "failed" || status === "cancelled" || status === "refused") {
+    return status;
+  }
   if (done) {
     const doneStatus = str((done.payload ?? {}).status);
     if (doneStatus === "cancelled") return "cancelled";
+    if (doneStatus === "refused") return "refused";
     if (doneStatus === "failed" || fold.error) return "failed";
     return "done";
   }

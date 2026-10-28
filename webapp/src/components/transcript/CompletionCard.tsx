@@ -17,18 +17,22 @@ const TITLES: Record<CompletionItem["status"], string> = {
   done: "Анализ завершён",
   failed: "Анализ завершён с ошибкой",
   cancelled: "Анализ отменён",
+  refused: "Запуск отклонён",
 };
 
 const STATUS_TEXT: Record<CompletionItem["status"], string> = {
   done: "Все этапы выполнены — итог опубликован в отчёте.",
   failed: "Сессия завершена со статусом «ошибка». Подробности — в журнале и отчёте.",
   cancelled: "Анализ отменён до завершения; промежуточные артефакты сохранены.",
+  refused:
+    "Данные или план вне допустимой области — тяжёлый анализ не запускался. Причина в отчёте.",
 };
 
 const TONE: Record<CompletionItem["status"], string> = {
   done: "ok",
   failed: "err",
   cancelled: "warn",
+  refused: "warn",
 };
 
 /** End-of-session summary: verdict, duration, cost, next actions. */
@@ -59,7 +63,10 @@ export const CompletionCard = memo(function CompletionCard({
     <section className="tx-done" data-tone={TONE[item.status]} aria-label={title}>
       <div className="tx-done-head">
         <span className="tx-done-icon" aria-hidden="true">
-          <Icon name={item.status === "failed" ? "alert" : "check"} size={16} />
+          <Icon
+            name={item.status === "failed" ? "alert" : item.status === "refused" ? "stop" : "check"}
+            size={16}
+          />
         </span>
         <h3 className="tx-done-title">{title}</h3>
         {item.verdict ? (

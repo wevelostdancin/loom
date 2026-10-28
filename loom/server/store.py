@@ -21,14 +21,36 @@ databases (sqlite keeps ``journal_mode=memory`` there, without error).
 from __future__ import annotations
 
 import contextlib
+import json
 import sqlite3
 import threading
+from collections.abc import Mapping
 from datetime import UTC, datetime
+from typing import Any
 
-__all__ = ["SESSION_STATUSES", "SessionStore"]
+__all__ = ["FACT_KINDS", "SESSION_STATUSES", "SessionStore"]
 
 # Allowed session lifecycle statuses (§11 sessions.status)
-SESSION_STATUSES = frozenset({"pending", "running", "waiting_hitl", "done", "failed", "cancelled"})
+SESSION_STATUSES = frozenset(
+    {"pending", "running", "waiting_hitl", "done", "failed", "cancelled", "refused"}
+)
+
+#: Fact kinds of the pilot's append-only session log (docs/pilot.md §6.3).
+FACT_KINDS = frozenset(
+    {
+        "snapshot",
+        "data_profile",
+        "sequence_compatibility",
+        "decision",
+        "reference",
+        "plan",
+        "chain",
+        "verification",
+        "results_digest",
+        "claims",
+        "attestation",
+    }
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -125,6 +147,33 @@ CREATE TABLE IF NOT EXISTS assistant_outputs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_assistant_session ON assistant_outputs (session_id);
+
+-- Explore facts: one JSON payload per (session, kind). Kinds are data_profile,
+-- decision, reference, chain, verification, results_digest (docs/pilot.md §5).
+-- A table instead of columns keeps the session schema stable while the explore
+-- layer evolves.
+CREATE TABLE IF NOT EXISTS session_facts (
+  session_id TEXT NOT NULL,
+  kind TEXT NOT NULL,          -- one of FACT_KINDS (docs/pilot.md §6.3)
+  revision INTEGER NOT NULL,   -- append-only: (session_id, kind, revision)
+  payload TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (session_id, kind, revision)
+);
+
+-- Validated (pipeline, organism pack, data kind) combinations. A pipeline has
+-- a global tier/status in the registry; "validated" for one combination is
+-- what routing trusts (docs/pilot.md D5).
+CREATE TABLE IF NOT EXISTS pipeline_validations (
+  pipeline TEXT NOT NULL,
+  organism_pack TEXT NOT NULL,
+  data_kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  evidence_session_id TEXT,
+  actor TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (pipeline, organism_pack, data_kind)
+);
 """
 
 
@@ -172,9 +221,35 @@ def _migrate_verdicts_add_category(conn: sqlite3.Connection) -> None:
     """Add verdicts.category to databases created before QC verdicts."""
     columns = {row[1] for row in conn.execute("PRAGMA table_info(verdicts)")}
     if "category" not in columns:
-        conn.execute(
-            "ALTER TABLE verdicts ADD COLUMN category TEXT DEFAULT 'reproducibility'"
-        )
+        conn.execute("ALTER TABLE verdicts ADD COLUMN category TEXT DEFAULT 'reproducibility'")
+
+
+def _migrate_session_facts_append_only(conn: sqlite3.Connection) -> None:
+    """Give session_facts a revision, so history survives (docs/pilot.md §6.3).
+
+    Older databases store one mutable row per (session_id, kind). The table is
+    rebuilt because SQLite cannot change a primary key in place; the existing
+    rows become revision 1 of their kind.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(session_facts)")}
+    if "revision" in columns:
+        return
+    conn.executescript(
+        """
+        CREATE TABLE session_facts_append_only (
+          session_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          revision INTEGER NOT NULL,
+          payload TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (session_id, kind, revision)
+        );
+        INSERT INTO session_facts_append_only (session_id, kind, revision, payload, created_at)
+          SELECT session_id, kind, 1, payload, created_at FROM session_facts;
+        DROP TABLE session_facts;
+        ALTER TABLE session_facts_append_only RENAME TO session_facts;
+        """
+    )
 
 
 def _migrate_sessions_add_pilot_columns(conn: sqlite3.Connection) -> None:
@@ -188,6 +263,18 @@ def _migrate_sessions_add_pilot_columns(conn: sqlite3.Connection) -> None:
 def _now() -> str:
     """Current time as an ISO-8601 UTC string."""
     return datetime.now(UTC).isoformat()
+
+
+def _fact_payload(text: str) -> dict:
+    """Decode a stored fact payload; a corrupt payload never crashes a read.
+
+    The raw text stays visible under "raw" so a hand-edited row can be
+    diagnosed instead of taking the report down with it.
+    """
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return {"raw": text}
 
 
 #: Pseudo-provider label of the costs row that carries only the session's
@@ -216,6 +303,7 @@ class SessionStore:
             self._conn.executescript(_SCHEMA)
             _migrate_sessions_add_manifest_dir(self._conn)
             _migrate_sessions_add_pilot_columns(self._conn)
+            _migrate_session_facts_append_only(self._conn)
             _migrate_verdicts_add_category(self._conn)
             _migrate_costs_drop_cost_usd(self._conn)
             self._conn.commit()
@@ -426,6 +514,145 @@ class SessionStore:
             query += " WHERE status = ?"
             params = (status,)
         query += " ORDER BY created_at DESC"
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [dict(row) for row in rows]
+
+    # -- explore facts / validations (docs/pilot.md §5) -----------------------
+
+    def set_fact(self, session_id: str, kind: str, payload: Mapping[str, object] | str) -> int:
+        """Append a new revision of one explore fact; return its revision.
+
+        Facts are append-only (docs/pilot.md §6.3): a second write for the same
+        kind keeps the previous value as an earlier revision. The current
+        value is read with get_fact / get_facts; the audit trail of revisions
+        with get_fact_history.
+
+        The payload is stored as JSON text; a string is stored verbatim (the
+        caller owns serialization). Facts are small (profile, decision,
+        digest) — bulk data belongs in artifacts.
+
+        Raises:
+            ValueError: If kind is not one of FACT_KINDS.
+        """
+        if kind not in FACT_KINDS:
+            raise ValueError(f"invalid fact kind {kind!r}: expected one of {sorted(FACT_KINDS)}")
+        text = (
+            payload
+            if isinstance(payload, str)
+            else json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        )
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT INTO session_facts (session_id, kind, revision, payload, created_at)"
+                " VALUES (?, ?, (SELECT COALESCE(MAX(revision), 0) + 1"
+                "                 FROM session_facts WHERE session_id = ? AND kind = ?), ?, ?)",
+                (session_id, kind, session_id, kind, text, _now()),
+            )
+            self._conn.commit()
+            return int(cursor.lastrowid or 0)
+
+    def get_fact(self, session_id: str, kind: str) -> dict | None:
+        """Return the latest revision of one fact, or None when never written."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload FROM session_facts WHERE session_id = ? AND kind = ?"
+                " ORDER BY revision DESC LIMIT 1",
+                (session_id, kind),
+            ).fetchone()
+        return None if row is None else _fact_payload(row["payload"])
+
+    def get_facts(self, session_id: str) -> dict[str, dict]:
+        """Latest revision of every fact of a session, keyed by kind."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT kind, payload FROM session_facts AS fact"
+                " WHERE fact.session_id = ?"
+                "   AND fact.revision = (SELECT MAX(latest.revision)"
+                "                        FROM session_facts AS latest"
+                "                        WHERE latest.session_id = fact.session_id"
+                "                          AND latest.kind = fact.kind)"
+                " ORDER BY fact.kind",
+                (session_id,),
+            ).fetchall()
+        return {row["kind"]: _fact_payload(row["payload"]) for row in rows}
+
+    def get_fact_history(self, session_id: str, kind: str) -> list[dict]:
+        """Every revision of one fact, oldest first (the audit trail)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT revision, payload, created_at FROM session_facts"
+                " WHERE session_id = ? AND kind = ? ORDER BY revision",
+                (session_id, kind),
+            ).fetchall()
+        return [
+            {
+                "revision": int(row["revision"]),
+                "payload": _fact_payload(row["payload"]),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def upsert_validation(self, validation: Any) -> None:
+        """Seed a (pipeline, pack, data kind) validation row — tests only.
+
+        Deprecated as a trust path: manual "validated" writes are forbidden by
+        the pilot (docs/pilot.md B3, acceptance F), so no request handler may
+        call this. The table is the read model behind the read-only
+        /support/matrix; real trust will come from immutable attestation files,
+        not from rows written here. Callers today are tests that seed the
+        matrix fixture.
+
+        Accepts a loom.explore.models.PipelineValidation. The parameter is typed
+        loosely so the store does not import the explore layer at module load.
+        """
+        pipeline = str(validation.pipeline)
+        organism_pack = str(validation.organism_pack)
+        data_kind = str(validation.data_kind)
+        status = str(validation.status)
+        if status not in {"experimental", "validated"}:
+            raise ValueError(f"invalid validation status {status!r}")
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO pipeline_validations"
+                " (pipeline, organism_pack, data_kind, status, evidence_session_id, actor, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(pipeline, organism_pack, data_kind) DO UPDATE SET"
+                " status = excluded.status,"
+                " evidence_session_id = excluded.evidence_session_id,"
+                " actor = excluded.actor,"
+                " created_at = excluded.created_at",
+                (
+                    pipeline,
+                    organism_pack,
+                    data_kind,
+                    status,
+                    getattr(validation, "evidence_session_id", None),
+                    str(getattr(validation, "actor", "pilot")),
+                    _now(),
+                ),
+            )
+            self._conn.commit()
+
+    def get_validation(self, pipeline: str, organism_pack: str, data_kind: str) -> dict | None:
+        """One validation row, or None if the combination was never tested."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM pipeline_validations"
+                " WHERE pipeline = ? AND organism_pack = ? AND data_kind = ?",
+                (pipeline, organism_pack, data_kind),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_validations(self, *, status: str | None = None) -> list[dict]:
+        """All validation rows, optionally filtered by status (stable order)."""
+        query = "SELECT * FROM pipeline_validations"
+        params: tuple = ()
+        if status is not None:
+            query += " WHERE status = ?"
+            params = (status,)
+        query += " ORDER BY pipeline, organism_pack, data_kind"
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]

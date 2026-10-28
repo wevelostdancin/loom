@@ -60,9 +60,7 @@ export function DataPicker({
   }
 
   const parent =
-    listing && listing.relative
-      ? listing.relative.split("/").slice(0, -1).join("/")
-      : null;
+    listing && listing.relative ? listing.relative.split("/").slice(0, -1).join("/") : null;
 
   return (
     <div

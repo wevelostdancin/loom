@@ -233,6 +233,18 @@ describe("buildTranscript — completion", () => {
     const items = buildTranscript(events, foldEvents(events), { status: "running" });
     expect(items[0]).toMatchObject({ type: "completion", status: "cancelled" });
   });
+
+  it("maps a refused session to a refusal completion, not a success", () => {
+    const events = [ev(1, "stage", { node: "select_pipeline" }, T0)];
+    const items = buildTranscript(events, foldEvents(events), { status: "refused" });
+    expect(items[items.length - 1]).toMatchObject({ type: "completion", status: "refused" });
+  });
+
+  it("reads the refusal from a done frame when the summary still says running", () => {
+    const events = [ev(1, "done", { status: "refused" }, T1)];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    expect(items[0]).toMatchObject({ type: "completion", status: "refused" });
+  });
 });
 
 describe("formatting helpers", () => {

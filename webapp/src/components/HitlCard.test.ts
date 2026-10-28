@@ -15,9 +15,7 @@ describe("HitlCard pipeline choice", () => {
             candidate_details: [
               {
                 name: "sarek",
-                warnings: [
-                  "Нужен запиненный референс — иначе pre-flight остановит запуск.",
-                ],
+                warnings: ["Нужен запиненный референс — иначе pre-flight остановит запуск."],
               },
             ],
           },

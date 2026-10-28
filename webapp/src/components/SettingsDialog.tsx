@@ -238,8 +238,8 @@ export function SettingsDialog({
           <section className="settings-section">
             <div className="settings-label">Хранение</div>
             <p className="settings-help">
-              Политика: {state.pilot?.retention_days ?? 30} дней. Сначала dry-run manifest;
-              запуски с активной ссылкой или legal hold не удаляются.
+              Политика: {state.pilot?.retention_days ?? 30} дней. Сначала dry-run manifest; запуски
+              с активной ссылкой или legal hold не удаляются.
             </p>
             <div className="settings-row">
               <button
@@ -279,7 +279,10 @@ export function SettingsDialog({
                       });
                       setRetention(result);
                       setConfirmApply(false);
-                      actions.toast("Удалено по политике: " + (result.deleted?.length ?? 0), "info");
+                      actions.toast(
+                        "Удалено по политике: " + (result.deleted?.length ?? 0),
+                        "info",
+                      );
                       await actions.refreshSessions();
                     } catch (error) {
                       setRetentionError(error instanceof Error ? error.message : String(error));

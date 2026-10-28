@@ -173,7 +173,9 @@ export function Composer({
             type="submit"
             className="btn btn-primary btn-sm composer-send"
             disabled={!canSubmit}
-            aria-label={mode === "reproduce" ? "Запустить воспроизведение" : "Запустить исследование"}
+            aria-label={
+              mode === "reproduce" ? "Запустить воспроизведение" : "Запустить исследование"
+            }
           >
             <Icon name="send" size={14} />
             <span className="btn-label">

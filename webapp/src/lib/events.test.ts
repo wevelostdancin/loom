@@ -131,6 +131,19 @@ describe("foldEvents", () => {
     expect(done.graph.nodes.find((node) => node.id === "interpret")?.status).toBe("done");
   });
 
+  it("treats a refused done as a neutral terminal, not an error", () => {
+    const fold = foldEvents([
+      event(1, "stage", { node: "select_pipeline" }),
+      event(2, "done", { status: "refused" }),
+    ]);
+    expect(fold.finished).toBe(true);
+    expect(fold.error).toBeNull();
+    expect(fold.graph.nodes.find((node) => node.id === "select_pipeline")?.status).toBe("done");
+    expect(fold.log.some((entry) => entry.tone === "success" || entry.tone === "error")).toBe(
+      false,
+    );
+  });
+
   it("builds a transcript log but keeps pipeline progress out of it (noise)", () => {
     const fold = foldEvents([
       event(1, "stage", { node: "plan" }),

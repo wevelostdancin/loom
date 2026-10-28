@@ -122,8 +122,6 @@ def test_qc_verdicts_are_separate_from_reproducibility() -> None:
     assert missing.verdict is Verdict.QC_UNVERIFIABLE
 
 
-
-
 def _qc_state(tmp_path: Path, *, approved: bool = False) -> dict:
     return {
         "messages": [],
@@ -209,6 +207,8 @@ def test_preflight_qc_pauses_for_bad_data_and_human_override_skips(tmp_path: Pat
     approved = nodes.qc_preflight_fn({**result, "qc_approved": True})
     assert approved.get("hitl_pending") is None
     assert len(calls) == 1
+
+
 def test_duplication_threshold_is_an_upper_bound() -> None:
     metrics = {
         "reads_total": 5000,

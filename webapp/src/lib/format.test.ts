@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   STATUS_LABEL,
+  STATUS_TONE,
   formatBytes,
   formatDuration,
   formatTokens,
@@ -15,7 +16,9 @@ import {
 describe("format helpers", () => {
   it("labels every lifecycle status", () => {
     expect(STATUS_LABEL.waiting_hitl).toBe("ждёт подтверждения");
-    expect(Object.keys(STATUS_LABEL)).toHaveLength(6);
+    expect(STATUS_LABEL.refused).toBe("отказ");
+    expect(Object.keys(STATUS_LABEL)).toHaveLength(7);
+    expect(STATUS_TONE.refused).toBe("idle");
   });
 
   it("translates machine verdicts and preserves unknown values", () => {

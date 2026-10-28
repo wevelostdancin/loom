@@ -144,9 +144,7 @@ export const api = {
   dataRoots: () => request<{ roots: DataRoot[]; enabled: boolean }>("/data/roots"),
 
   browseData: (root: string, path = "") =>
-    request<DataListing>(
-      "/data/browse" + query({ root, path }),
-    ),
+    request<DataListing>("/data/browse" + query({ root, path })),
 
   estimate: (name: string) =>
     request<PipelineEstimate>("/pipelines/" + encodeURIComponent(name) + "/estimate"),
@@ -185,27 +183,20 @@ export const api = {
     kind: AssistantKind,
     body: { task_text?: string; analysis_yaml?: string; data_dir?: string; question?: string },
   ) =>
-    request<AssistantOutput>(
-      "/sessions/" + encodeURIComponent(id) + "/assistant/" + kind,
-      { method: "POST", body: JSON.stringify(body) },
-    ),
+    request<AssistantOutput>("/sessions/" + encodeURIComponent(id) + "/assistant/" + kind, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   assistantOutputs: (id: string) =>
-    request<{ items: AssistantOutput[] }>(
-      "/sessions/" + encodeURIComponent(id) + "/assistant",
-    ),
+    request<{ items: AssistantOutput[] }>("/sessions/" + encodeURIComponent(id) + "/assistant"),
 
-  assistantOutput: (id: string) =>
-    request<AssistantOutput>("/assistant/" + encodeURIComponent(id)),
+  assistantOutput: (id: string) => request<AssistantOutput>("/assistant/" + encodeURIComponent(id)),
 
   retention: (olderThanDays = 0) =>
     request<RetentionManifest>("/retention" + query({ older_than_days: olderThanDays })),
 
-  retentionSweep: (body: {
-    older_than_days?: number;
-    dry_run?: boolean;
-    confirm?: boolean;
-  }) =>
+  retentionSweep: (body: { older_than_days?: number; dry_run?: boolean; confirm?: boolean }) =>
     request<RetentionManifest>("/retention/sweep", {
       method: "POST",
       body: JSON.stringify(body),
@@ -245,16 +236,14 @@ export const api = {
     }),
 
   approvePipeline: (name: string) =>
-    request<PipelineMutationResult>(
-      "/pipelines/" + encodeURIComponent(name) + "/approve",
-      { method: "POST" },
-    ),
+    request<PipelineMutationResult>("/pipelines/" + encodeURIComponent(name) + "/approve", {
+      method: "POST",
+    }),
 
   promotePipeline: (name: string) =>
-    request<PipelineMutationResult>(
-      "/pipelines/" + encodeURIComponent(name) + "/promote",
-      { method: "POST" },
-    ),
+    request<PipelineMutationResult>("/pipelines/" + encodeURIComponent(name) + "/promote", {
+      method: "POST",
+    }),
 
   batches: (limit = 20) => request<{ items: BatchSummary[] }>(`/batches${query({ limit })}`),
 

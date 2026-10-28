@@ -1,5 +1,4 @@
-# Build context exclusions (P1-6): run artefacts, caches and local state never
-# belong in the image build context (they are large and non-reproducible).
+# Build-context exclusions: runtime data, caches and development-only files.
 .git
 .github
 .venv
@@ -10,17 +9,33 @@
 .mypy_cache
 .ruff_cache
 .serena
+.superpowers
 loom_work
 runs
 data
 scratch
-plans
-webapp/node_modules
-webapp/dist
 *.db
 *.db-shm
 *.db-wal
 .env
+.env.*
+!.env.example
 .DS_Store
 .loom-references
+
+# Not copied into the image (runtime code + fixtures are enough).
+tests
+docs
+benchmarks
+ci
+papers
 papers/*/runs
+.pre-commit-config.yaml
+README.md
+
+# Web build inputs are consumed in the node stage; its outputs are rebuilt.
+webapp/node_modules
+webapp/dist
+webapp/coverage
+webapp/test-results
+webapp/playwright-report

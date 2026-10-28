@@ -140,7 +140,7 @@ export function streamSession(
       });
       if (!response.ok) return false;
       const body = (await response.json()) as { status?: string };
-      return ["done", "failed", "cancelled"].includes(body.status ?? "");
+      return ["done", "failed", "cancelled", "refused"].includes(body.status ?? "");
     } catch {
       return false;
     }

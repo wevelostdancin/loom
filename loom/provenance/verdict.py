@@ -408,9 +408,8 @@ def compute_qc_verdict(
             continue
         value = metric.compute({}, outputs)
         direction = str(getattr(metric, "direction", "min"))
-        passed = (
-            value is not None
-            and (value >= threshold if direction == "min" else value <= threshold)
+        passed = value is not None and (
+            value >= threshold if direction == "min" else value <= threshold
         )
         results.append(
             MetricResult(

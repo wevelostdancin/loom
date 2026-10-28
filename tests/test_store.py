@@ -57,7 +57,7 @@ def test_update_status_rejects_invalid(store: SessionStore) -> None:
     with pytest.raises(ValueError, match="unknown session"):
         store.update_status("nope", "running")
     assert (
-        frozenset({"pending", "running", "waiting_hitl", "done", "failed", "cancelled"})
+        frozenset({"pending", "running", "waiting_hitl", "done", "failed", "cancelled", "refused"})
         == SESSION_STATUSES
     )
 
@@ -380,3 +380,120 @@ class TestClaimTaskAndEnqueue:
         finally:
             api_store.close()
             worker_store.close()
+
+
+def test_refused_is_a_terminal_lifecycle_state(store: SessionStore) -> None:
+    """A refusal is an outcome of its own; it must not be recorded as failed."""
+    store.create_session("s1", source="interactive")
+    store.update_status("s1", "refused")
+
+    assert store.get_session("s1")["status"] == "refused"
+    assert [row["session_id"] for row in store.list_sessions(status="refused")] == ["s1"]
+
+
+def test_session_facts_are_append_only_with_a_latest_projection(store: SessionStore) -> None:
+    """Facts keep history: a second write is a new revision, not an overwrite."""
+    store.set_fact("s1", "data_profile", {"kind": "wgs", "n_samples": 12})
+    assert store.get_fact("s1", "data_profile") == {"kind": "wgs", "n_samples": 12}
+
+    store.set_fact("s1", "data_profile", {"kind": "rnaseq"})
+    store.set_fact("s1", "decision", '{"action": "auto"}')
+
+    # Current state is the latest revision per kind.
+    assert store.get_fact("s1", "data_profile") == {"kind": "rnaseq"}
+    assert store.get_facts("s1") == {
+        "data_profile": {"kind": "rnaseq"},
+        "decision": {"action": "auto"},
+    }
+    assert store.get_fact("s1", "missing") is None
+
+    # History is preserved in revision order (the audit trail of §6.3).
+    history = store.get_fact_history("s1", "data_profile")
+    assert [entry["revision"] for entry in history] == [1, 2]
+    assert [entry["payload"] for entry in history] == [
+        {"kind": "wgs", "n_samples": 12},
+        {"kind": "rnaseq"},
+    ]
+    assert all(entry["created_at"].endswith("+00:00") for entry in history)
+    assert store.get_fact_history("s1", "missing") == []
+
+
+def test_fact_kind_is_restricted_to_the_pilot_kinds(store: SessionStore) -> None:
+    with pytest.raises(ValueError, match="kind"):
+        store.set_fact("s1", "not_a_pilot_kind", {"x": 1})
+
+
+def test_old_session_facts_schema_is_migrated(tmp_path) -> None:
+    """A database created before revisions keeps its facts as revision 1."""
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        "CREATE TABLE session_facts ("
+        " session_id TEXT NOT NULL, kind TEXT NOT NULL,"
+        " payload TEXT NOT NULL, created_at TEXT NOT NULL,"
+        " PRIMARY KEY (session_id, kind));"
+    )
+    conn.execute(
+        "INSERT INTO session_facts VALUES ('s1', 'decision', '{\"action\": \"auto\"}',"
+        " '2026-01-01T00:00:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    legacy = SessionStore(str(db_path))
+    try:
+        assert legacy.get_fact("s1", "decision") == {"action": "auto"}
+        assert [entry["revision"] for entry in legacy.get_fact_history("s1", "decision")] == [1]
+
+        legacy.set_fact("s1", "decision", {"action": "ask"})
+        assert legacy.get_fact("s1", "decision") == {"action": "ask"}
+        assert [entry["revision"] for entry in legacy.get_fact_history("s1", "decision")] == [1, 2]
+    finally:
+        legacy.close()
+
+
+def test_corrupt_fact_payload_does_not_crash_a_read(store: SessionStore) -> None:
+    store.set_fact("s1", "verification", "{not json")
+    assert store.get_fact("s1", "verification") == {"raw": "{not json"}
+    assert store.get_facts("s1") == {"verification": {"raw": "{not json"}}
+    history = store.get_fact_history("s1", "verification")
+    assert [(entry["revision"], entry["payload"]) for entry in history] == [
+        (1, {"raw": "{not json"})
+    ]
+
+
+def test_pipeline_validation_upsert_and_filter(store: SessionStore) -> None:
+    from loom.explore.models import DataKind, PipelineValidation, ValidationStatus
+
+    validation = PipelineValidation(
+        pipeline="bacass",
+        organism_pack="ecoli_k12",
+        data_kind=DataKind.WGS,
+        status=ValidationStatus.EXPERIMENTAL,
+        evidence_session_id="s1",
+    )
+    store.upsert_validation(validation)
+
+    row = store.get_validation("bacass", "ecoli_k12", "wgs")
+    assert row is not None
+    assert row["status"] == "experimental"
+    assert row["evidence_session_id"] == "s1"
+
+    store.upsert_validation(validation.model_copy(update={"status": ValidationStatus.VALIDATED}))
+    assert store.get_validation("bacass", "ecoli_k12", "wgs")["status"] == "validated"
+    assert [row["pipeline"] for row in store.list_validations(status="validated")] == ["bacass"]
+    assert store.list_validations(status="experimental") == []
+
+
+def test_invalid_validation_status_is_rejected(store: SessionStore) -> None:
+    from types import SimpleNamespace
+
+    with pytest.raises(ValueError):
+        store.upsert_validation(
+            SimpleNamespace(
+                pipeline="bacass",
+                organism_pack="ecoli_k12",
+                data_kind="wgs",
+                status="trust-me",
+            )
+        )

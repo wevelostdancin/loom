@@ -172,6 +172,13 @@ class LoomConfig:
     #: choice must be explicit).
     explore_requires_pipeline_approval: bool = True
 
+    #: Reference trust policy (docs/pilot.md D3): "curated" allows curated and
+    #: user-provided references only; "tofu" additionally offers downloads that
+    #: are marked unverified. TOFU never auto-runs: the decision gate asks.
+    reference_policy: str = "curated"
+    #: Minimum top organism-match confidence for an unattended (auto) run.
+    explore_min_confidence: float = 0.8
+
     #: Synthetic demo fixture root for the one-click first-run demo.
     demo_path: str = "./examples/synthetic-rnaseq"
 
@@ -301,9 +308,24 @@ class LoomConfig:
             self.hitl_auto_cancel_hours = value if value > 0 else None
         env_explore_approval = os.getenv("LOOM_EXPLORE_REQUIRE_APPROVAL")
         if env_explore_approval is not None:
-            self.explore_requires_pipeline_approval = (
-                env_explore_approval.strip().lower() in {"1", "true", "yes", "on"}
-            )
+            self.explore_requires_pipeline_approval = env_explore_approval.strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+        env_reference_policy = os.getenv("LOOM_REFERENCE_POLICY")
+        if env_reference_policy:
+            policy = env_reference_policy.strip().lower()
+            if policy not in {"curated", "tofu"}:
+                raise ValueError(
+                    "LOOM_REFERENCE_POLICY must be 'curated' or 'tofu', "
+                    f"got {env_reference_policy!r}"
+                )
+            self.reference_policy = policy
+        env_min_confidence = os.getenv("LOOM_EXPLORE_MIN_CONFIDENCE")
+        if env_min_confidence:
+            self.explore_min_confidence = float(env_min_confidence)
         env_demo = os.getenv("LOOM_DEMO_PATH")
         if env_demo:
             self.demo_path = env_demo
@@ -368,6 +390,8 @@ class LoomConfig:
             "hitl_timeout_hours": self.hitl_timeout_hours,
             "hitl_auto_cancel_hours": self.hitl_auto_cancel_hours,
             "explore_requires_pipeline_approval": self.explore_requires_pipeline_approval,
+            "reference_policy": self.reference_policy,
+            "explore_min_confidence": self.explore_min_confidence,
             "sandbox_enabled": self.sandbox_enabled,
             "sandbox_allow_shell": self.sandbox_allow_shell,
             "sandbox_memory_mb": self.sandbox_memory_mb,

@@ -194,7 +194,14 @@ function expireSession(): void {
 }
 
 function isTerminal(status: SessionStatus | undefined): boolean {
-  return status === "done" || status === "failed" || status === "cancelled";
+  return status === "done" || status === "failed" || status === "refused" || status === "cancelled";
+}
+
+/** Status implied by a terminal `done` frame; a fold error still wins. */
+function doneStatus(payload: Record<string, unknown>, foldError: string | null): SessionStatus {
+  if (foldError) return "failed";
+  const hint = payload.status as SessionStatus | undefined;
+  return hint === "cancelled" || hint === "refused" ? hint : "done";
 }
 
 let stopStream: (() => void) | null = null;
@@ -633,11 +640,7 @@ export const actions = {
         const fold = foldEvents(events, nextPendingSeed(previous.fold?.pending, event.kind));
         const status: SessionStatus =
           event.kind === "done"
-            ? fold.error
-              ? "failed"
-              : (event.payload.status as SessionStatus) === "cancelled"
-                ? "cancelled"
-                : "done"
+            ? doneStatus(event.payload, fold.error)
             : event.kind === "error"
               ? "failed"
               : event.kind === "hitl_pending"

@@ -20,10 +20,11 @@ const LIFECYCLE: readonly SessionStatus[] = [
   "waiting_hitl",
   "done",
   "failed",
+  "refused",
   "cancelled",
 ];
 
-const TERMINAL: readonly SessionStatus[] = ["done", "failed", "cancelled"];
+const TERMINAL: readonly SessionStatus[] = ["done", "failed", "refused", "cancelled"];
 
 const PLACEHOLDER = `schema_version: 1
 pipeline: rnaseq-de-rice

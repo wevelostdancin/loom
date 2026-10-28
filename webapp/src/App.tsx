@@ -97,8 +97,8 @@ function Welcome({
         <h1 className="welcome-title">Что проанализируем?</h1>
         <p className="welcome-sub">
           Выберите режим: авторитетное воспроизведение по analysis.yaml или исследование, где
-          пайплайн подтверждаете вы. Loom покажет план, выполнит анализ и соберёт отчёт с
-          RO-Crate и аудитом.
+          пайплайн подтверждаете вы. Loom покажет план, выполнит анализ и соберёт отчёт с RO-Crate и
+          аудитом.
         </p>
       </div>
       <Composer
@@ -798,10 +798,7 @@ export function App() {
       />
       <ShortcutsDialog open={shortcuts} onClose={() => setShortcuts(false)} />
       {assistantOpen ? (
-        <AssistantDialog
-          taskText={seed || null}
-          onClose={() => setAssistantOpen(false)}
-        />
+        <AssistantDialog taskText={seed || null} onClose={() => setAssistantOpen(false)} />
       ) : null}
       {settings ? (
         <SettingsDialog

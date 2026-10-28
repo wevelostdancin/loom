@@ -6,13 +6,7 @@ import { actions } from "../store/appStore";
 import { Icon } from "./Icons";
 
 /** Create/revoke an expiring read-only link; the token is shown once. */
-export function ShareDialog({
-  sessionId,
-  onClose,
-}: {
-  sessionId: string;
-  onClose: () => void;
-}) {
+export function ShareDialog({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
   const [ttl, setTtl] = useState(7);
   const [busy, setBusy] = useState(false);
   const [created, setCreated] = useState<{ url: string; expires_at: string } | null>(null);

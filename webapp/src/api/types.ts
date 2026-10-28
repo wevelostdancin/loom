@@ -11,6 +11,7 @@ export type SessionStatus =
   | "waiting_hitl"
   | "done"
   | "failed"
+  | "refused"
   | "cancelled";
 
 export type TabKey = "transcript" | "graph" | "report" | "cost";

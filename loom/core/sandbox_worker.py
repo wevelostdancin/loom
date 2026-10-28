@@ -270,7 +270,9 @@ def main() -> None:
         try:
             message = json.loads(line)
         except json.JSONDecodeError:
-            _respond(responses, {"output": "Error: invalid sandbox protocol message", "exit_code": 1})
+            _respond(
+                responses, {"output": "Error: invalid sandbox protocol message", "exit_code": 1}
+            )
             continue
         if message.get("shutdown"):
             break

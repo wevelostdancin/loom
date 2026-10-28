@@ -117,7 +117,6 @@ def _run_subprocess(
         return -1, stdout or "", stderr or "", True
 
 
-
 def run_r_code(
     code: str, timeout_s: int | None = None, *, policy: SandboxPolicy | None = None
 ) -> str:

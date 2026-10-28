@@ -1,21 +1,15 @@
-# Loom pilot: API (browser SPA on :8000) + queue worker. The legacy Gradio UI
-# is opt-in under the "legacy" profile and is not part of the pilot surface.
+# Loom deployment: API + browser SPA on :8000 and a queue worker. The legacy
+# Gradio UI is opt-in under the "legacy" profile and is not part of the pilot
+# surface. Paper reproduction uses the overlay in docker-compose.reproduce.yml.
 #
-# Build status: `docker compose build` succeeds against Docker Engine 29.8.0 and
-# every service was verified running its compose command standalone (api
-# /health + /ready 200, worker liveness, ui serving :7860). `up -d` additionally
-# requires the project-root `.env` (see the Configuration note) — it is
-# gitignored and NOT in the repo, so a fresh checkout must create it first.
+# `docker compose up` requires the project-root `.env` (see `make init` and
+# `.env.example`). It is gitignored and never committed. Every service loads it
+# through `env_file`; the `environment:` blocks only carry container-internal
+# values (paths, service DNS) and take precedence over `.env`.
 #
-# uv.lock decision: uv.lock is .gitignore'd → not in the build context; the
-# image installs dependencies from pyproject.toml via pip (see the Dockerfile
-# header). Recommendation: un-ignore uv.lock and switch to
-# `uv sync --frozen --no-dev` for reproducible builds.
-#
-# Configuration: every service that needs LLM/provider config loads the project
-# root `.env` through `env_file` (secrets are never hardcoded here). The
-# `environment:` blocks only carry container-internal values (paths, service
-# DNS) and take precedence over `env_file`.
+# Dependencies are installed into the image from the committed `uv.lock` with
+# `uv sync --frozen` (see the Dockerfile header), so local and CI builds resolve
+# the same versions.
 #
 # Storage: all services share the `loom-data` volume, mounted at /data, which
 # holds the sqlite db, artifacts (LOOM_ARTIFACT_ROOT=/data/runs) and Nextflow
@@ -44,8 +38,8 @@ services:
       # launch a second Nextflow on the same work dir. Enable it only for a
       # single-process deployment (no separate worker).
       - LOOM_RESUME_ON_START=0
-      # P0-1: a non-loopback bind requires a bearer token (fail-closed). The
-      # `:?` form makes compose itself refuse to start with a clear message.
+      # A non-loopback bind requires a bearer token (fail-closed). The `:?`
+      # form makes compose itself refuse to start with a clear message.
       - LOOM_API_TOKEN=${LOOM_API_TOKEN:?set LOOM_API_TOKEN in .env — the API binds 0.0.0.0 and the agent executes generated code}
       # Pilot: the browser may browse only mounted roots; never a host path.
       - LOOM_DATA_ROOTS=/data

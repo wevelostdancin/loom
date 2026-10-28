@@ -795,8 +795,9 @@ class TestGracefulShutdown:
         # leaves behind.
         work_dir = Path(runner.calls[0]["work_dir"])
         wait_until(
-            lambda: (work_dir / "nextflow.pid").is_file()
-            and (work_dir / ".nextflow.log").is_file(),
+            lambda: (
+                (work_dir / "nextflow.pid").is_file() and (work_dir / ".nextflow.log").is_file()
+            ),
             message="run markers were not written",
         )
         assert runner.calls[0]["resume"] is False

@@ -108,6 +108,28 @@ describe("streamSession", () => {
     vi.unstubAllGlobals();
   });
 
+  it("closes the stream when the session was refused", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input.includes("/state")) return stateResponse("refused");
+        return sseResponse(["id: 1\nevent: stage\ndata: {}\n\n"]);
+      }),
+    );
+    let closed: string | null = null;
+    await new Promise<void>((resolve) => {
+      streamSession("s3", 0, {
+        onEvent: () => {},
+        onClose: (reason) => {
+          closed = reason;
+          resolve();
+        },
+      });
+    });
+    expect(closed).toBe("terminal");
+    vi.unstubAllGlobals();
+  });
+
   it("reconnects from the last applied seq after a dropped stream", async () => {
     const eventsCalls: string[] = [];
     let stream = 0;

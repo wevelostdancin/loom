@@ -165,8 +165,6 @@ def sweep(
     manifest["deleted"] = deleted
     manifest["failed"] = failed
     manifest["reclaimable_bytes"] = sum(
-        int(item["size_bytes"])
-        for item in manifest["items"]
-        if item["session_id"] in deleted
+        int(item["size_bytes"]) for item in manifest["items"] if item["session_id"] in deleted
     )
     return manifest
