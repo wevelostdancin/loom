@@ -88,6 +88,7 @@ def make_plan(**overrides: Any) -> ExecutionPlan:
         "snapshot_manifest_sha256": MANIFEST,
         "profile_sha256": PROFILE,
         "data_kind": DataKind.WGS,
+        "chain_data_kind": DataKind.WGS,
         "declared_organism": "Escherichia coli",
         "sequence_compatibility": SequenceCompatibility.COMPATIBLE,
         "envelope": Envelope.ECOLI_WGS_VALIDATED,
@@ -127,6 +128,7 @@ def make_attestation(plan: ExecutionPlan | None = None, **overrides: Any) -> Att
                 pipeline=step.pipeline,
                 pipeline_revision=step.pipeline_revision,
                 container_digest=step.container_digest,
+                database_versions=tuple(step.database_versions.items()),
                 experimental=step.experimental,
             )
             for step in plan.steps

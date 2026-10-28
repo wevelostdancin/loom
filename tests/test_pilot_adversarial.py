@@ -98,13 +98,13 @@ def test_case_3_a_wgs_profile_cannot_join_an_rnaseq_chain() -> None:
 
 
 def test_case_4_a_16s_attestation_does_not_cover_a_wgs_plan() -> None:
-    plan = make_plan()
+    plan = make_plan(attestation_id="att-16s")
     attestation = make_attestation(plan, attestation_id="att-16s", scope="amplicon_16s")
 
     decision = decide(plan, attestation=attestation)
 
     assert decision.action is DecisionAction.ASK
-    assert decision.attestation_id == "att-ecoli-001"
+    assert "scope" in text(decision)
 
 
 def test_case_4b_an_attestation_of_another_chain_does_not_cover_the_plan() -> None:
@@ -116,12 +116,21 @@ def test_case_4b_an_attestation_of_another_chain_does_not_cover_the_plan() -> No
     assert "chain" in text(decision)
 
 
-def test_case_5_unreadable_reads_leave_no_sample_and_are_refused() -> None:
-    """Broken FASTQ / orphan mates surface as a snapshot without a usable sample."""
-    decision = decide(make_plan(sample_ids=[]))
+def test_case_5_orphan_mates_are_refused(tmp_path) -> None:
+    """Broken FASTQ / orphan mates are refused before any compute."""
+    from loom.decision.preflight import refuse_unless_analysable
+    from loom.intake.profile import build_profile
+    from loom.intake.snapshot import build_snapshot
 
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    (dataset / "S1_R1.fastq").write_text("@r\nACGT\n+\nIIII\n", encoding="utf-8")
+
+    decision = refuse_unless_analysable(build_snapshot(dataset), build_profile(dataset))
+
+    assert decision is not None
     assert decision.action is DecisionAction.REFUSE
-    assert decision.blocked_on is not None
+    assert decision.blocked_on == "orphan_reads"
 
 
 def test_case_6_a_missing_amr_database_refuses_before_compute() -> None:
@@ -163,10 +172,10 @@ def test_case_10_a_component_version_change_invalidates_the_attestation() -> Non
     plan = make_plan()
     changed = plan.model_copy(
         update={
-            "steps": [
+            "steps": (
                 plan.steps[0].model_copy(update={"container_digest": "sha256:" + "e" * 64}),
                 *plan.steps[1:],
-            ]
+            )
         }
     )
 

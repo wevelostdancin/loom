@@ -7,6 +7,8 @@ reader can trace each line to a fact stored on the session.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from loom.explore.models import (
     ChainSpec,
     DataProfile,
@@ -49,12 +51,12 @@ def _data_section(profile: DataProfile) -> list[str]:
     lines = [
         "## What I understood about the data",
         "",
-        f"- directory: {profile.data_dir}",
+        f"- directory: {Path(profile.data_dir).name}",
         f"- kind: {profile.kind.value}; layout: {profile.layout.value}; "
         f"read length: {profile.read_length or 'n/a'}; samples: {profile.n_samples}",
     ]
     if profile.samplesheet:
-        lines.append(f"- samplesheet: {profile.samplesheet}")
+        lines.append(f"- samplesheet: {Path(profile.samplesheet).name}")
     if profile.samples:
         lines.append("- samples: " + ", ".join(profile.samples[:12]))
     if profile.organism_matches:
@@ -111,6 +113,9 @@ def _decision_section(decision: Decision) -> list[str]:
         lines.append(f"- approved by: {decision.approved_by}")
     lines.extend(["", "Reasons:"])
     lines.extend(f"- {reason}" for reason in decision.reasons)
+    if decision.options:
+        lines.extend(["", "Options:"])
+        lines.extend(f"- {option}" for option in decision.options)
     if decision.risks:
         lines.extend(["", "Risks:"])
         lines.extend(f"- {risk}" for risk in decision.risks)

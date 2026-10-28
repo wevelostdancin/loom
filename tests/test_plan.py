@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 
 import pytest
@@ -101,7 +100,7 @@ def test_bundle_digest_is_stable_and_order_independent_of_construction() -> None
 def test_bundle_digest_changes_when_a_component_changes() -> None:
     base = make_plan()
     changed_step = base.steps[0].model_copy(update={"container_digest": "sha256:" + "e" * 64})
-    changed = base.model_copy(update={"steps": [changed_step, *base.steps[1:]]})
+    changed = base.model_copy(update={"steps": (changed_step, *base.steps[1:])})
 
     assert base.bundle_digest() != changed.bundle_digest()
 
@@ -120,6 +119,15 @@ def test_canonical_json_is_sorted_and_keeps_explicit_nulls() -> None:
     assert payload["attestation_id"] is None
     assert '"attestation_id":null' in text
     assert text == canonical_json(plan)
+
+
+def test_a_plan_is_deeply_immutable() -> None:
+    plan = make_plan()
+
+    with pytest.raises(AttributeError):
+        plan.steps.append(plan.steps[0])  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        plan.sample_ids.append("S2")  # type: ignore[attr-defined]
 
 
 def test_serialization_roundtrip_keeps_the_digest() -> None:
@@ -191,14 +199,31 @@ def test_build_plan_maps_a_user_reference_to_declared_only() -> None:
 
     assert plan.reference.origin is ReferenceOrigin.USER
     assert plan.reference.identity.value == "declared_only"
+    assert plan.reference.pack is None
 
 
-def test_build_plan_hashes_the_profile() -> None:
-    profile = make_profile()
-    plan = build_default(profile=profile)
-    expected = hashlib.sha256(profile.model_dump_json().encode("utf-8")).hexdigest()
+def test_the_profile_fingerprint_ignores_the_mount_point() -> None:
+    first = build_default(profile=make_profile(data_dir="/mnt/a/run"))
+    second = build_default(profile=make_profile(data_dir="/srv/b/run"))
 
-    assert plan.profile_sha256 == expected
+    assert first.profile_sha256 == second.profile_sha256
+    assert first.bundle_digest() == second.bundle_digest()
+
+
+def test_a_validated_plan_must_declare_checks_databases_and_pack() -> None:
+    with pytest.raises(ValidationError, match="required preflight"):
+        make_plan(required_checks=[])
+    with pytest.raises(ValidationError, match="pinned databases"):
+        make_plan(databases=[])
+    with pytest.raises(ValidationError, match="organism pack"):
+        make_plan(reference=make_reference(pack=None))
+
+
+def test_chain_data_kind_must_match_the_plan() -> None:
+    from loom.explore.models import DataKind
+
+    with pytest.raises(ValidationError, match="chain data kind"):
+        make_plan(data_kind=DataKind.WGS, chain_data_kind=DataKind.RNASEQ)
 
 
 def test_build_plan_rejects_steps_that_do_not_match_the_chain() -> None:

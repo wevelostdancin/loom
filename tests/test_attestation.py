@@ -37,7 +37,7 @@ def test_a_changed_step_revision_invalidates_the_attestation() -> None:
     plan = make_plan()
     attestation = make_attestation(plan)
     changed_step = plan.steps[0].model_copy(update={"pipeline_revision": "2.3.0"})
-    changed = plan.model_copy(update={"steps": [changed_step, *plan.steps[1:]]})
+    changed = plan.model_copy(update={"steps": (changed_step, *plan.steps[1:])})
 
     assert any("revision" in reason for reason in attestation.covers(changed))
 
@@ -46,16 +46,27 @@ def test_a_changed_container_digest_invalidates_the_attestation() -> None:
     plan = make_plan()
     attestation = make_attestation(plan)
     changed_step = plan.steps[0].model_copy(update={"container_digest": "sha256:" + "e" * 64})
-    changed = plan.model_copy(update={"steps": [changed_step, *plan.steps[1:]]})
+    changed = plan.model_copy(update={"steps": (changed_step, *plan.steps[1:])})
 
     assert any("container" in reason for reason in attestation.covers(changed))
+
+
+def test_a_database_version_change_invalidates_the_attestation() -> None:
+    plan = make_plan()
+    attestation = make_attestation(plan)
+    changed_step = plan.steps[2].model_copy(
+        update={"database_versions": {"amrfinderplus": "3.12.9"}}
+    )
+    changed = plan.model_copy(update={"steps": (*plan.steps[:2], changed_step)})
+
+    assert any("database" in reason for reason in attestation.covers(changed))
 
 
 def test_a_step_missing_from_the_attestation_is_reported() -> None:
     plan = make_plan()
     attestation = make_attestation(plan)
     changed = plan.model_copy(
-        update={"steps": [*plan.steps, make_step(id="extra", pipeline="extra")]}
+        update={"steps": (*plan.steps, make_step(id="extra", pipeline="extra"))}
     )
 
     assert any("extra" in reason for reason in attestation.covers(changed))
@@ -99,6 +110,8 @@ def test_an_attestation_is_immutable_and_strict() -> None:
 
     with pytest.raises(ValidationError):
         attestation.revoked = True  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        attestation.steps.append(attestation.steps[0])  # type: ignore[attr-defined]
     with pytest.raises(ValidationError):
         Attestation.model_validate({**attestation.model_dump(), "unexpected": 1})
 

@@ -18,11 +18,13 @@ import json
 import re
 from collections.abc import Sequence
 from enum import StrEnum
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from loom.explore.models import (
+    POLICY_VERSION,
     ChainSpec,
     DataKind,
     DataProfile,
@@ -50,9 +52,6 @@ __all__ = [
     "normalize_organism",
     "reference_record",
 ]
-
-#: Version of the decision policy that produced the plan (docs/pilot.md §11.3).
-POLICY_VERSION = "pilot-v2.1"
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _DIGEST = re.compile(r"^(sha256:)?[0-9a-f]{64}$")
@@ -181,19 +180,20 @@ class ExecutionPlan(_Strict):
     snapshot_manifest_sha256: str
     profile_sha256: str
     data_kind: DataKind
+    chain_data_kind: DataKind
     declared_organism: str
     sequence_compatibility: SequenceCompatibility
     envelope: Envelope
     chain_id: str
     chain_revision: str
-    organism_scope: list[str] = Field(default_factory=list)
-    steps: list[PlanStep] = Field(min_length=1)
+    organism_scope: tuple[str, ...] = ()
+    steps: tuple[PlanStep, ...] = Field(min_length=1)
     reference: ReferenceRecord
     attestation_id: str | None = None
-    sample_ids: list[str] = Field(default_factory=list)
-    required_checks: list[str] = Field(default_factory=list)
-    preflight: list[PreflightCheck] = Field(default_factory=list)
-    databases: list[DatabaseRequirement] = Field(default_factory=list)
+    sample_ids: tuple[str, ...] = ()
+    required_checks: tuple[str, ...] = ()
+    preflight: tuple[PreflightCheck, ...] = ()
+    databases: tuple[DatabaseRequirement, ...] = ()
     sanity_profile: Literal["smoke", "corpus_backed_engineering"] = "smoke"
     policy_version: str = POLICY_VERSION
 
@@ -211,6 +211,12 @@ class ExecutionPlan(_Strict):
         if len(ids) != len(set(ids)):
             raise ValueError("chain step ids must be unique")
 
+        if self.chain_data_kind is not self.data_kind:
+            raise ValueError(
+                f"chain data kind {self.chain_data_kind.value} does not match the profile "
+                f"data kind {self.data_kind.value}"
+            )
+
         if self.organism_scope:
             scope = {normalize_organism(name) for name in self.organism_scope}
             declared = normalize_organism(self.declared_organism)
@@ -221,6 +227,8 @@ class ExecutionPlan(_Strict):
                 )
 
         if self.envelope is Envelope.ECOLI_WGS_VALIDATED:
+            if self.data_kind is not DataKind.WGS:
+                raise ValueError("the validated envelope only covers WGS data")
             if self.attestation_id is None:
                 raise ValueError("a validated plan must name its attestation")
             if self.reference.origin is not ReferenceOrigin.CURATED:
@@ -228,13 +236,21 @@ class ExecutionPlan(_Strict):
                     "a validated plan must use a curated reference; a user reference "
                     "is experimental by definition"
                 )
+            if self.reference.pack is None:
+                raise ValueError("a validated plan must name its organism pack")
+            if not self.required_checks:
+                raise ValueError(
+                    "a validated plan must declare its required preflight checks: an empty "
+                    "list would let auto pass without evidence"
+                )
+            if not self.databases:
+                raise ValueError(
+                    "a validated plan must declare its pinned databases: an empty list "
+                    "would let auto pass without evidence"
+                )
         elif self.attestation_id is not None:
             raise ValueError("an experimental plan carries no attestation id")
         return self
-
-    def canonical_payload(self) -> dict[str, object]:
-        """Sorted, JSON-ready body of the plan (the digest input)."""
-        return dict(self.model_dump(mode="json"))
 
     def bundle_digest(self) -> str:
         """SHA-256 of the canonical plan: the identity of this bundle."""
@@ -285,6 +301,23 @@ def reference_record(
     )
 
 
+def _profile_fingerprint(profile: DataProfile) -> str:
+    """Hash the profile without machine-specific absolute paths.
+
+    The same evidence on another host (another mount point) must produce the
+    same bundle digest, otherwise a registry attestation could never be reused.
+    """
+    payload = profile.model_dump(mode="json")
+    data_dir = payload.get("data_dir")
+    if isinstance(data_dir, str):
+        payload["data_dir"] = Path(data_dir).name
+    samplesheet = payload.get("samplesheet")
+    if isinstance(samplesheet, str):
+        payload["samplesheet"] = Path(samplesheet).name
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def build_plan(
     *,
     profile: DataProfile,
@@ -320,7 +353,9 @@ def build_plan(
     record = reference_record(reference)
     if record.origin is ReferenceOrigin.CURATED and not pack:
         raise ValueError("a curated plan must name its organism pack")
-    record = record.model_copy(update={"pack": pack})
+    record = record.model_copy(
+        update={"pack": pack if record.origin is ReferenceOrigin.CURATED else None}
+    )
     organism = declared_organism or reference.organism
 
     if envelope is None:
@@ -337,21 +372,22 @@ def build_plan(
     return ExecutionPlan(
         snapshot_id=snapshot_id,
         snapshot_manifest_sha256=snapshot_manifest_sha256,
-        profile_sha256=hashlib.sha256(profile.model_dump_json().encode("utf-8")).hexdigest(),
+        profile_sha256=_profile_fingerprint(profile),
         data_kind=profile.kind,
+        chain_data_kind=chain.data_kind,
         declared_organism=organism,
         sequence_compatibility=sequence_compatibility,
         envelope=envelope,
         chain_id=chain.id,
         chain_revision=chain_revision,
-        organism_scope=list(chain.organism_scope),
-        steps=list(steps),
+        organism_scope=tuple(chain.organism_scope),
+        steps=tuple(steps),
         reference=record,
         attestation_id=attestation_id,
-        sample_ids=list(sample_ids),
-        required_checks=list(required_checks),
-        preflight=list(preflight),
-        databases=list(databases),
+        sample_ids=tuple(sample_ids),
+        required_checks=tuple(required_checks),
+        preflight=tuple(preflight),
+        databases=tuple(databases),
         sanity_profile=sanity_profile,  # type: ignore[arg-type]
         policy_version=policy_version,
     )

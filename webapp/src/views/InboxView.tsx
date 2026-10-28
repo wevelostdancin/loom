@@ -1,6 +1,6 @@
 import type { InboxItem } from "../api/types";
 import { Icon } from "../components/Icons";
-import { formatRelative, taskTitle } from "../lib/format";
+import { INTERACTION_LABEL, formatRelative, taskTitle } from "../lib/format";
 import { MODE_FULL_LABEL, modeOf } from "../lib/mode";
 
 const ESCALATION_LABEL: Record<InboxItem["escalation"], string> = {
@@ -81,6 +81,9 @@ export function InboxView({
                     </span>
                     <span>
                       {PENDING_LABEL[item.pending_type ?? ""] ?? item.pending_type ?? "Решение"}
+                    </span>
+                    <span className="inbox-kind">
+                      {INTERACTION_LABEL[item.interaction_type ?? "approval"]}
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>{formatRelative(item.waiting_since)}</span>

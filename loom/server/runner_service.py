@@ -778,6 +778,12 @@ class SessionRunnerService:
         already be stored when the status is flipped (§8). A refusal is never
         reported as a failure (D10).
         """
+        if self._is_cancelled(session_id):
+            # A cancel won the race while the snapshot was being hashed: the
+            # terminal status stays "cancelled" and no second terminal event
+            # is published (D10, §8).
+            self._cleanup_session(session_id)
+            return
         self.store.set_fact(session_id, "decision", decision.model_dump(mode="json"))
         self.events.publish(session_id, "done", {"status": "refused"})
         self.store.update_status(session_id, "refused")

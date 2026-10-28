@@ -1168,6 +1168,7 @@ def create_app(
         _get_session(app, session_id)
         pending = app.state.store.get_pending(session_id)
         if pending is not None:
+            pending = dict(pending)
             # Enrich with the parsed content of what is being approved (WP2)
             # and with the kind of interaction the human is asked for (D10).
             with contextlib.suppress(TypeError, json.JSONDecodeError):

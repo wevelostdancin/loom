@@ -25,7 +25,7 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
 
 def test_every_known_hitl_type_has_an_interaction_kind() -> None:
     assert interaction_type_for("pipeline_choice") is InteractionType.CHOICE
-    assert interaction_type_for("admission") is InteractionType.CHOICE
+    assert interaction_type_for("admission") is InteractionType.APPROVAL
     assert interaction_type_for("plan") is InteractionType.APPROVAL
     assert interaction_type_for("params") is InteractionType.APPROVAL
     assert interaction_type_for("conclusion") is InteractionType.APPROVAL

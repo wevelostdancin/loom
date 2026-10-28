@@ -63,6 +63,18 @@ def test_empty_reads_are_refused(tmp_path) -> None:
     assert decision.blocked_on == "empty_reads"
 
 
+def test_orphan_mates_are_refused(tmp_path) -> None:
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    (dataset / "S1_R1.fastq").write_text(FASTQ, encoding="utf-8")
+
+    decision = refuse_unless_analysable(build_snapshot(dataset), build_profile(dataset))
+
+    assert decision is not None
+    assert decision.blocked_on == "orphan_reads"
+    assert decision.options
+
+
 def test_a_snapshot_without_samples_is_refused(tmp_path) -> None:
     dataset = tmp_path / "dataset"
     dataset.mkdir()

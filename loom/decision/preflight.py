@@ -33,9 +33,21 @@ def refuse_unless_analysable(snapshot: DatasetSnapshot, profile: DataProfile) ->
             "the FASTQ files could not be read as valid records",
             snapshot,
         )
+    if "orphan_mates" in blockers:
+        return _refuse(
+            "orphan_reads",
+            "the read pairs are incomplete: a mate is missing",
+            snapshot,
+        )
     if not snapshot.sample_ids:
         return _refuse("no_samples", "the snapshot contains no sample", snapshot)
     return None
+
+
+_OPTIONS = (
+    "fix the reads or the reference and submit a new session",
+    "cancel the session",
+)
 
 
 def _refuse(code: str, text: str, snapshot: DatasetSnapshot) -> Decision:
@@ -43,6 +55,7 @@ def _refuse(code: str, text: str, snapshot: DatasetSnapshot) -> Decision:
         gate="admission",
         action=DecisionAction.REFUSE,
         reasons=[text],
+        options=list(_OPTIONS),
         policy=POLICY_NAME,
         snapshot_id=snapshot.snapshot_id,
         blocked_on=code,

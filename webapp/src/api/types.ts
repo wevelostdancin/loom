@@ -266,6 +266,7 @@ export interface InboxItem {
   task_text: string | null;
   actor: string | null;
   pending_type: string | null;
+  interaction_type: InteractionType | null;
   content: unknown;
   waiting_since: string | null;
   age_hours: number;

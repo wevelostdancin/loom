@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -65,6 +66,13 @@ class SnapshotFile(_Strict):
     mate: int | None = None
     readable: bool = True
 
+    @field_validator("path")
+    @classmethod
+    def _relative_path(cls, value: str) -> str:
+        if value.startswith("/") or ".." in value.split("/"):
+            raise ValueError(f"snapshot paths must stay inside the dataset, got {value!r}")
+        return value
+
     @field_validator("sha256")
     @classmethod
     def _sha256_shape(cls, value: str) -> str:
@@ -80,12 +88,12 @@ class DatasetSnapshot(_Strict):
     snapshot_id: str
     created_at: str
     data_dir_name: str
-    files: list[SnapshotFile]
-    sample_ids: list[str]
-    pairing: list[tuple[str, str]]
+    files: tuple[SnapshotFile, ...]
+    sample_ids: tuple[str, ...]
+    pairing: tuple[tuple[str, str], ...]
     declared_assay: str | None = None
     assay_source: Literal["task_text", "none"] = "none"
-    blockers: list[str] = Field(default_factory=list)
+    blockers: tuple[str, ...] = ()
     manifest_sha256: str
 
     @field_validator("manifest_sha256")
@@ -113,7 +121,7 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _manifest_payload(files: list[SnapshotFile]) -> list[dict[str, object]]:
+def _manifest_payload(files: Sequence[SnapshotFile]) -> list[dict[str, object]]:
     return [
         {
             "path": file.path,
@@ -122,12 +130,13 @@ def _manifest_payload(files: list[SnapshotFile]) -> list[dict[str, object]]:
             "role": file.role.value,
             "sample": file.sample,
             "mate": file.mate,
+            "readable": file.readable,
         }
         for file in sorted(files, key=lambda item: item.path)
     ]
 
 
-def _manifest_sha256(files: list[SnapshotFile]) -> str:
+def _manifest_sha256(files: Sequence[SnapshotFile]) -> str:
     text = json.dumps(
         _manifest_payload(files), sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
@@ -214,12 +223,12 @@ def build_snapshot(data_dir: str | Path, *, task_text: str | None = None) -> Dat
         snapshot_id=f"snap-{manifest[:16]}",
         created_at=datetime.now(UTC).isoformat(),
         data_dir_name=root.resolve().name,
-        files=files,
-        sample_ids=samples,
-        pairing=pairing,
+        files=tuple(files),
+        sample_ids=tuple(samples),
+        pairing=tuple(pairing),
         declared_assay=assay,
         assay_source=assay_source,
-        blockers=blockers,
+        blockers=tuple(blockers),
         manifest_sha256=manifest,
     )
 

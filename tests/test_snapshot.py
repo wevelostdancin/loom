@@ -37,9 +37,9 @@ def test_snapshot_records_files_hashes_roles_and_samples(tmp_path) -> None:
     assert snapshot.snapshot_id.startswith("snap-")
     assert snapshot.declared_assay == "wgs"
     assert snapshot.assay_source == "task_text"
-    assert snapshot.sample_ids == ["S1"]
-    assert snapshot.pairing == [("S1_R1.fastq", "S1_R2.fastq")]
-    assert snapshot.blockers == []
+    assert snapshot.sample_ids == ("S1",)
+    assert snapshot.pairing == (("S1_R1.fastq", "S1_R2.fastq"),)
+    assert snapshot.blockers == ()
 
     roles = {file.path: file.role.value for file in snapshot.files}
     assert roles["S1_R1.fastq"] == "fastq"
@@ -111,7 +111,7 @@ def test_missing_reads_are_a_blocker(tmp_path) -> None:
     snapshot = build_snapshot(dataset)
 
     assert "no_fastq" in snapshot.blockers
-    assert snapshot.sample_ids == []
+    assert snapshot.sample_ids == ()
     assert snapshot.declared_assay is None
     assert snapshot.assay_source == "none"
 
@@ -139,8 +139,8 @@ def test_gzip_reads_are_probed_by_magic_bytes(tmp_path) -> None:
 
     assert file.role.value == "fastq"
     assert file.readable is True
-    assert snapshot.sample_ids == ["S1"]
-    assert snapshot.blockers == []
+    assert snapshot.sample_ids == ("S1",)
+    assert snapshot.blockers == ()
 
 
 def test_a_lone_mate_is_recorded_as_an_orphan(tmp_path) -> None:
@@ -151,7 +151,7 @@ def test_a_lone_mate_is_recorded_as_an_orphan(tmp_path) -> None:
     snapshot = build_snapshot(dataset)
 
     assert "orphan_mates" in snapshot.blockers
-    assert snapshot.pairing == []
+    assert snapshot.pairing == ()
 
 
 def test_samples_come_from_the_samplesheet_when_present(tmp_path) -> None:
@@ -163,7 +163,7 @@ def test_samples_come_from_the_samplesheet_when_present(tmp_path) -> None:
 
     snapshot = build_snapshot(dataset)
 
-    assert snapshot.sample_ids == ["A"]
+    assert snapshot.sample_ids == ("A",)
 
 
 def test_snapshot_is_immutable_and_strict() -> None:
@@ -184,3 +184,13 @@ def test_snapshot_is_immutable_and_strict() -> None:
         snapshot.snapshot_id = "snap-2"  # type: ignore[misc]
     with pytest.raises(ValidationError):
         DatasetSnapshot.model_validate({**snapshot.model_dump(), "unexpected": 1})
+    with pytest.raises(AttributeError):
+        snapshot.files.append(snapshot.files[0])  # type: ignore[attr-defined]
+
+
+def test_a_missing_folder_yields_a_no_fastq_snapshot(tmp_path) -> None:
+    snapshot = build_snapshot(tmp_path / "does-not-exist")
+
+    assert snapshot.files == ()
+    assert "no_fastq" in snapshot.blockers
+    assert snapshot.sample_ids == ()

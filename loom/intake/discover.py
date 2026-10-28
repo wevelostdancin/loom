@@ -44,7 +44,9 @@ def fastq_stem(path: Path) -> str:
 def sample_stem(path: Path) -> str:
     """Sample id of one FASTQ: the stem without its mate suffix (S1_R1 → S1)."""
     stem = fastq_stem(path)
-    return _MATE_SUFFIX.sub("", stem) if mate_number(path) is not None else stem
+    if mate_number(path) is None:
+        return stem
+    return _MATE_SUFFIX.sub("", stem).rstrip("._-") or stem
 
 
 def _mate_match(path: Path) -> re.Match[str] | None:

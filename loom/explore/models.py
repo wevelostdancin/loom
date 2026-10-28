@@ -13,6 +13,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 __all__ = [
+    "POLICY_VERSION",
     "ChainSpec",
     "ChainStep",
     "CheckStatus",
@@ -179,6 +180,10 @@ class ReferenceChoice(_Strict):
         return self
 
 
+#: Version of the decision policy (docs/pilot.md §11.3).
+POLICY_VERSION = "pilot-v2.1"
+
+
 class SequenceCompatibility(StrEnum):
     """Outcome of the pinned sequence probe (docs/pilot.md D2, §7.4)."""
 
@@ -206,7 +211,8 @@ class Decision(_Strict):
     action: DecisionAction
     reasons: list[str] = Field(min_length=1)
     risks: list[str] = Field(default_factory=list)
-    policy: str = "pilot-v2.1"
+    options: list[str] = Field(default_factory=list)
+    policy: str = POLICY_VERSION
     declared_organism: str | None = None
     sequence_compatibility: SequenceCompatibility | None = None
     attestation_id: str | None = None

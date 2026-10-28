@@ -51,4 +51,16 @@ describe("HitlCard pipeline choice", () => {
     );
     expect(approval).toContain("HITL · подтверждение");
   });
+
+  it("defaults to approval for pending rows that predate the field", () => {
+    const legacy = renderToStaticMarkup(
+      createElement(HitlCard, {
+        pending: { type: "plan", content: {} },
+        busy: false,
+        onApprove: () => {},
+        onReject: () => {},
+      }),
+    );
+    expect(legacy).toContain("HITL · подтверждение");
+  });
 });

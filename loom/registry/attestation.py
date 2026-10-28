@@ -14,6 +14,7 @@ refused until re-validation.
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -51,6 +52,7 @@ class AttestedStep(_Frozen):
     pipeline: str
     pipeline_revision: str
     container_digest: str
+    database_versions: tuple[tuple[str, str], ...] = ()
     experimental: bool = False
 
 
@@ -65,7 +67,7 @@ class Attestation(_Frozen):
     chain_revision: str
     organism_pack: str
     data_kind: DataKind
-    steps: list[AttestedStep] = Field(min_length=1)
+    steps: tuple[AttestedStep, ...] = Field(min_length=1)
     evidence: AttestationEvidence
     corpus_manifest_sha256: str
     sanity_profile: str
@@ -74,6 +76,15 @@ class Attestation(_Frozen):
     created_by: str
     supersedes: str | None = None
     revoked: bool = False
+
+    @field_validator("created_at")
+    @classmethod
+    def _iso_timestamp(cls, value: str) -> str:
+        try:
+            datetime.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError("created_at must be an ISO-8601 timestamp") from exc
+        return value
 
     @field_validator("bundle_digest", "corpus_manifest_sha256")
     @classmethod
@@ -103,6 +114,11 @@ class Attestation(_Frozen):
                 f"data kind mismatch: the attestation covers {self.data_kind.value}, "
                 f"the plan is {plan.data_kind.value}"
             )
+        if self.scope != plan.envelope.value:
+            reasons.append(
+                f"scope mismatch: the attestation covers {self.scope}, "
+                f"the plan is {plan.envelope.value}"
+            )
         if self.policy_version != plan.policy_version:
             reasons.append(
                 f"policy mismatch: the attestation was issued for "
@@ -112,7 +128,7 @@ class Attestation(_Frozen):
             reasons.append(
                 f"sanity profile mismatch: {self.sanity_profile} vs {plan.sanity_profile}"
             )
-        if plan.reference.pack is not None and self.organism_pack != plan.reference.pack:
+        if self.organism_pack != plan.reference.pack:
             reasons.append(f"organism pack mismatch: {self.organism_pack} vs {plan.reference.pack}")
         missing = self.evidence.missing()
         if missing:
@@ -133,6 +149,8 @@ class Attestation(_Frozen):
                 )
             if found.container_digest != step.container_digest:
                 reasons.append(f"step {step.id}: container digest changed")
+            if dict(found.database_versions) != step.database_versions:
+                reasons.append(f"step {step.id}: database versions changed")
             if found.experimental != step.experimental:
                 reasons.append(f"step {step.id}: experimental flag changed")
         return reasons

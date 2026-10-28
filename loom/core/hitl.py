@@ -28,7 +28,7 @@ class InteractionType(StrEnum):
 
 _BY_TYPE: dict[str, InteractionType] = {
     "pipeline_choice": InteractionType.CHOICE,
-    "admission": InteractionType.CHOICE,
+    "admission": InteractionType.APPROVAL,
     "plan": InteractionType.APPROVAL,
     "params": InteractionType.APPROVAL,
     "conclusion": InteractionType.APPROVAL,
