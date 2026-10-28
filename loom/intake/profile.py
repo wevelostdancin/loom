@@ -17,14 +17,13 @@ from loom.explore.models import (
     OrganismRef,
     ReadLayout,
 )
-from loom.intake.discover import DatasetFiles, discover_dataset, fastq_stem, mate_number
+from loom.intake.discover import DatasetFiles, discover_dataset, sample_stem
 from loom.intake.probe import probe_fastq
 
 __all__ = ["build_profile"]
 
 _MAX_PROBED_FILES = 10
 _FASTQ_COLUMNS = ("fastq_1", "fastq_2", "fastq")
-_MATE_SUFFIX = re.compile(r"(?i)(?:_r|read|[._])[12]$")
 _KIND_PATTERNS: tuple[tuple[DataKind, re.Pattern[str]], ...] = (
     (DataKind.RNASEQ, re.compile(r"\b(?:rna|transcript\w*|differential)\b", re.I)),
     (DataKind.AMPLICON_16S, re.compile(r"\b(?:16s|its|amplicon\w*)\b", re.I)),
@@ -33,13 +32,13 @@ _KIND_PATTERNS: tuple[tuple[DataKind, re.Pattern[str]], ...] = (
 
 
 @dataclass(frozen=True)
-class _Sheet:
+class Samplesheet:
     path: Path
     fields: tuple[str, ...]
     samples: tuple[str, ...]
 
 
-def _read_samplesheet(path: Path) -> _Sheet | None:
+def read_samplesheet(path: Path) -> Samplesheet | None:
     delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
     try:
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -58,14 +57,14 @@ def _read_samplesheet(path: Path) -> _Sheet | None:
                 if sample and sample not in seen:
                     seen.add(sample)
                     samples.append(sample)
-            return _Sheet(path, fields, tuple(samples))
+            return Samplesheet(path, fields, tuple(samples))
     except (OSError, UnicodeError, csv.Error, StopIteration):
         return None
 
 
-def _find_samplesheet(paths: list[Path]) -> _Sheet | None:
+def find_samplesheet(paths: list[Path]) -> Samplesheet | None:
     for path in paths:
-        sheet = _read_samplesheet(path)
+        sheet = read_samplesheet(path)
         if sheet is not None:
             return sheet
     return None
@@ -80,7 +79,7 @@ def _match_kind(text: str) -> tuple[DataKind, str] | None:
 
 
 def _infer_kind(
-    files: DatasetFiles, sheet: _Sheet | None, task_text: str | None
+    files: DatasetFiles, sheet: Samplesheet | None, task_text: str | None
 ) -> tuple[DataKind, Evidence]:
     matched = _match_kind(task_text or "")
     if matched:
@@ -122,15 +121,13 @@ def _median_read_length(files: DatasetFiles) -> tuple[int | None, int]:
     return round(statistics.median(lengths)), probed
 
 
-def _samples(files: DatasetFiles, sheet: _Sheet | None) -> tuple[Path | None, list[str]]:
+def _samples(files: DatasetFiles, sheet: Samplesheet | None) -> tuple[Path | None, list[str]]:
     if sheet is not None:
         return sheet.path, list(sheet.samples)
     samples: list[str] = []
     seen: set[str] = set()
     for path in files.fastqs:
-        stem = fastq_stem(path)
-        if mate_number(path) is not None:
-            stem = _MATE_SUFFIX.sub("", stem)
+        stem = sample_stem(path)
         if stem and stem not in seen:
             seen.add(stem)
             samples.append(stem)
@@ -232,7 +229,7 @@ def build_profile(
     """
     root = Path(data_dir)
     files = discover_dataset(root)
-    sheet = _find_samplesheet(files.samplesheets)
+    sheet = find_samplesheet(files.samplesheets)
 
     kind, kind_evidence = _infer_kind(files, sheet, task_text)
     layout = _infer_layout(files)

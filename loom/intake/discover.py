@@ -6,9 +6,10 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__all__ = ["DatasetFiles", "discover_dataset", "fastq_stem", "mate_number"]
+__all__ = ["DatasetFiles", "discover_dataset", "fastq_stem", "mate_number", "sample_stem"]
 
 _MATE_RE = re.compile(r"(?i)^(.*?)(?:_r|read|[._])([12])$")
+_MATE_SUFFIX = re.compile(r"(?i)(?:_r|read|[._])[12]$")
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,12 @@ def fastq_stem(path: Path) -> str:
         if name.lower().endswith(suffix):
             name = name[: -len(suffix)]
     return name
+
+
+def sample_stem(path: Path) -> str:
+    """Sample id of one FASTQ: the stem without its mate suffix (S1_R1 → S1)."""
+    stem = fastq_stem(path)
+    return _MATE_SUFFIX.sub("", stem) if mate_number(path) is not None else stem
 
 
 def _mate_match(path: Path) -> re.Match[str] | None:

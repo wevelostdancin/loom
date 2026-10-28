@@ -55,6 +55,10 @@ from loom.core.agent_graph import AgentState, HitlConfig
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.core.execution import ExecutionContext, make_execute_fn
 from loom.core.sandbox import sandbox_policy_for
+from loom.decision.preflight import refuse_unless_analysable
+from loom.explore.models import Decision
+from loom.intake.profile import build_profile
+from loom.intake.snapshot import build_snapshot
 from loom.llm.cost import (
     CostTrackingLLM,
     detect_provider,
@@ -735,6 +739,50 @@ class SessionRunnerService:
             f"{list(analysis.inputs)} and parameters {analysis.parameters}."
         )
 
+    def _admit(self, session_id: str, session: dict[str, Any]) -> bool:
+        """Snapshot the input and refuse unanalysable data before compute.
+
+        Returns True when the run may proceed. The snapshot and the profile are
+        always recorded as facts, so the explore report has evidence even when
+        the run is refused; the decision fact exists only on a refusal.
+
+        The hook is off by default (LOOM_PILOT_ADMISSION): the legacy execution
+        path must not pay the hashing cost or change behaviour until the pilot
+        envelope is wired end to end.
+        """
+        if not self.config.pilot_admission:
+            return True
+        if session.get("mode") == "reproduce":
+            # Reproduce runs an explicit manifest: its own pre-flight owns the
+            # inputs, and it is not part of the explore envelope.
+            return True
+        data_dir = session.get("data_dir")
+        if not data_dir:
+            return True
+        task_text = session.get("task_text")
+        snapshot = build_snapshot(data_dir, task_text=task_text)
+        self.store.set_fact(session_id, "snapshot", snapshot.model_dump(mode="json"))
+        profile = build_profile(data_dir, task_text=task_text)
+        self.store.set_fact(session_id, "data_profile", profile.model_dump(mode="json"))
+        decision = refuse_unless_analysable(snapshot, profile)
+        if decision is None:
+            return True
+        self._refuse(session_id, decision)
+        return False
+
+    def _refuse(self, session_id: str, decision: Decision) -> None:
+        """Terminal refusal: facts first, then the event, then the status.
+
+        The SSE stream stops on a terminal status, so the terminal event must
+        already be stored when the status is flipped (§8). A refusal is never
+        reported as a failure (D10).
+        """
+        self.store.set_fact(session_id, "decision", decision.model_dump(mode="json"))
+        self.events.publish(session_id, "done", {"status": "refused"})
+        self.store.update_status(session_id, "refused")
+        self._cleanup_session(session_id)
+        logger.info("session %s: refused (%s)", session_id, decision.blocked_on or "admission")
+
     def _execute(
         self,
         session_id: str,
@@ -767,6 +815,15 @@ class SessionRunnerService:
             "recursion_limit": _GRAPH_RECURSION_LIMIT,
         }
         if self._is_cancelled(session_id):
+            return
+        # Pilot admission (docs/pilot.md D1): snapshot the input and refuse a
+        # folder that has nothing to analyse before any heavy work starts.
+        try:
+            session = self.store.get_session(session_id)
+            if mode == _MODE_START and session is not None and not self._admit(session_id, session):
+                return
+        except Exception as exc:
+            self._fail_session(session_id, exc)
             return
         # Context loading and graph construction are part of the run: a failure
         # here (missing provider package, unreadable DB, stale registry entry)

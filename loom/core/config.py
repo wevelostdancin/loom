@@ -172,6 +172,12 @@ class LoomConfig:
     #: choice must be explicit).
     explore_requires_pipeline_approval: bool = True
 
+    #: Pilot admission (docs/pilot.md D1): build a DatasetSnapshot before any
+    #: compute and refuse a folder that has nothing to analyse. Off by default:
+    #: hashing every dataset is the pilot's price of provability, but the
+    #: legacy explore path must opt in until the pilot envelope is wired.
+    pilot_admission: bool = False
+
     #: Reference trust policy (docs/pilot.md D3): "curated" allows curated and
     #: user-provided references only; "tofu" additionally offers downloads that
     #: are marked unverified. TOFU never auto-runs: the decision gate asks.
@@ -321,6 +327,14 @@ class LoomConfig:
                     f"got {env_reference_policy!r}"
                 )
             self.reference_policy = policy
+        env_admission = os.getenv("LOOM_PILOT_ADMISSION")
+        if env_admission is not None:
+            self.pilot_admission = env_admission.strip().lower() not in {
+                "0",
+                "false",
+                "no",
+                "off",
+            }
         env_demo = os.getenv("LOOM_DEMO_PATH")
         if env_demo:
             self.demo_path = env_demo
@@ -385,6 +399,7 @@ class LoomConfig:
             "hitl_timeout_hours": self.hitl_timeout_hours,
             "hitl_auto_cancel_hours": self.hitl_auto_cancel_hours,
             "explore_requires_pipeline_approval": self.explore_requires_pipeline_approval,
+            "pilot_admission": self.pilot_admission,
             "reference_policy": self.reference_policy,
             "sandbox_enabled": self.sandbox_enabled,
             "sandbox_allow_shell": self.sandbox_allow_shell,
