@@ -1,0 +1,29 @@
+#!/bin/bash
+# loom-search: self-healing wrapper around the local semantic index.
+#
+# Before serving a search it refreshes the index *only if the tree drifted*.
+# A clean check is a stat+sha sweep: no model load, no writes, ~0.1 s. A failed
+# build degrades to a stale-flagged search instead of a dead end, and `stats`
+# stays untouched so it can still report the real drift count.
+set -uo pipefail
+
+BASE="${LOOM_IDX_BASE:-/Users/vitalypesnev/Documents/deepseek-harness/default-workspace}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PY="$BASE/.venv-idx/bin/python"
+TOOL="$HERE/loomrag.py"
+
+if [[ ! -x "$PY" ]]; then
+    echo "loom-search: no python at $PY (set LOOM_IDX_BASE)" >&2
+    exit 1
+fi
+export HF_HUB_OFFLINE=1
+
+case "${1:-}" in
+    build|stats) exec "$PY" "$TOOL" "$@" ;;   # build is explicit; stats must see real drift
+esac
+
+build_log="$("$PY" "$TOOL" build --if-stale 2>&1 >/dev/null)" || {
+    echo "loom-search: index build failed, serving a possibly stale index" >&2
+    [[ -n "$build_log" ]] && echo "loom-search: ${build_log%%$'\n'*}" >&2
+}
+exec "$PY" "$TOOL" "$@"
