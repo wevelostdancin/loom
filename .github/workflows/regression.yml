@@ -231,4 +231,7 @@ jobs:
       # this pipeline uses Nextflow's local executor.
       - name: Synthetic pipeline (real Nextflow, local executor)
         run: |
+          # The image runs as an unprivileged user (uid 10001); the bind-mounted
+          # checkout must be writable for Nextflow's per-run directory.
+          chmod -R a+rwX .
           docker run --rm -v "$PWD:/workspace" -w /workspace -e PYTHONPATH=/workspace -e LOOM_REGISTRY_PATH=/workspace/examples/synthetic-rnaseq/registry -e LOOM_REFERENCES_PATH=/workspace/examples/synthetic-rnaseq/references.yaml --entrypoint bash loom:ci -lc 'PYTHONPATH=/workspace /app/.venv/bin/loom reproduce examples/synthetic-rnaseq/paper.yaml --profile local'
