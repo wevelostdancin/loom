@@ -195,11 +195,17 @@ def get_llm(
                 "langchain-anthropic package is required for Anthropic models. Install with: pip install 'loom[llm-anthropic]'"
             ) from e
 
+        # langchain-anthropic 1.x builds its constructor from pydantic
+        # aliases: the field names (model / max_tokens / stop_sequences) work
+        # at runtime, but only the aliases below are visible to type checkers.
         return ChatAnthropic(
-            model=model,
+            model_name=model,
             temperature=temperature,
-            max_completion_tokens=8192,
-            stop_sequences=stop_sequences,
+            max_tokens_to_sample=8192,
+            stop=stop_sequences,
+            # pydantic's generated signature marks this alias as required,
+            # although the field defaults to None.
+            timeout=None,
         )
 
     elif source == "Gemini":
