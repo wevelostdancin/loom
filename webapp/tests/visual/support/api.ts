@@ -114,6 +114,11 @@ export async function stubApi(
       });
     }
     if (pathname.startsWith("/auth/")) return json(route, { ok: true, open_mode: false });
+    // Readiness probe: the shell polls it on every screen, so it must never
+    // depend on a live server (the header shows the LLM/Nextflow status).
+    if (pathname === "/ready") {
+      return json(route, { status: "ready", nextflow: "25.10", llm: "ok" });
+    }
     if (pathname === "/sessions") {
       if (method === "POST") return json(route, { session_id: DONE_ID });
       return json(route, {

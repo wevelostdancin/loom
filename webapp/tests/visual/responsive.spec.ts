@@ -135,13 +135,15 @@ test.describe("responsive shell", () => {
     await expect(page.locator(".rail")).toBeHidden();
     const nav = page.locator(".mobile-nav");
     await expect(nav).toBeVisible();
-    await expect(nav.getByRole("button")).toHaveCount(5);
+    // Five destinations plus the "Ещё" overflow button.
+    await expect(nav.getByRole("button")).toHaveCount(6);
     await expect(page.locator(".main-title")).toContainText("Дифференциальная экспрессия");
     await expectInsideViewport(page, ".main-head");
     await expectInsideViewport(page, ".composer");
     await expectNoPageOverflow(page);
 
-    const send = await page.getByRole("button", { name: "Запустить анализ" }).boundingBox();
+    // The label is mode-dependent ("Запустить воспроизведение" / "…исследование").
+    const send = await page.getByRole("button", { name: /^Запустить/ }).boundingBox();
     expect(send, "send button has a box").not.toBeNull();
     expect(send?.width, "send target width").toBeGreaterThanOrEqual(44);
     expect(send?.height, "send target height").toBeGreaterThanOrEqual(44);
