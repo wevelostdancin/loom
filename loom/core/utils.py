@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from loom.core.sandbox import SandboxPolicy, sandboxed_command
+from loom.core.sandbox import SandboxPolicy, sandbox_available, sandboxed_command
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +78,18 @@ def _run_subprocess(
     long-lived child cannot outlive the request.
     """
     if policy is not None and policy.enabled:
+        # Fail closed when the wrapper exists but cannot actually run a trivial
+        # command (e.g. macOS 27 deprecates sandbox-exec): otherwise the script
+        # is handed to a broken wrapper and dies with a signal instead of a
+        # clear "no sandbox" error.
+        if not sandbox_available(policy):
+            return (
+                126,
+                "",
+                "sandbox: no platform sandbox is available for shell/R execution "
+                "(install bwrap on Linux or set LOOM_SANDBOX_ALLOW_SHELL=0)",
+                False,
+            )
         wrapped = sandboxed_command(argv, policy)
         if wrapped is None:
             return (
