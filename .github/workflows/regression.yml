@@ -164,7 +164,7 @@ jobs:
 
       # The upstream biomed stack must not leak into loom code.
       - name: Forbidden deps and imports (single guard)
-        run: uv run --frozen python ci/check_forbidden_deps.py
+        run: python ci/check_forbidden_deps.py
 
       # nest-asyncio would re-enter the event loop behind the async core.
       - name: No nest_asyncio imports in loom/
