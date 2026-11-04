@@ -282,13 +282,19 @@ class Verification(_Strict):
 
 
 class ChainStep(_Strict):
-    """One named step of an analysis chain."""
+    """One named step of an analysis chain.
+
+    ``needs`` declares extra ordering; inputs that reference
+    ``$steps.<id>.<key>`` add their dependency implicitly
+    (docs/agent-auto.md §3.5).
+    """
 
     id: str
     pipeline: str
     params: dict[str, Any] = Field(default_factory=dict)
     inputs: dict[str, str] = Field(default_factory=dict)
     optional: bool = False
+    needs: list[str] = Field(default_factory=list)
 
 
 class ChainSpec(_Strict):
