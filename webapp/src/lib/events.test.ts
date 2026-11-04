@@ -15,6 +15,48 @@ describe("foldEvents", () => {
     expect(fold.graph.edges).toHaveLength(17);
     expect(fold.pending).toBeNull();
     expect(fold.finished).toBe(false);
+    expect(fold.progress).toBeNull();
+  });
+
+  it("keeps the last chain percent as the real progress (S6a)", () => {
+    const fold = foldEvents([
+      event(1, "pipeline_progress", {
+        step: "trim",
+        status: "ok",
+        completed_steps: 1,
+        total_steps: 2,
+        percent: 50,
+      }),
+      event(2, "pipeline_progress", {
+        step: "qc",
+        status: "ok",
+        completed_steps: 2,
+        total_steps: 2,
+        percent: 100,
+      }),
+    ]);
+    expect(fold.progress).toBe(100);
+    const log = fold.log.map((entry) => entry.text);
+    expect(log[0]).toContain("trim");
+    expect(log[0]).toContain("50%");
+    expect(fold.log[0]?.tone).toBe("success");
+  });
+
+  it("does not fake a percent from process rows or a bad value", () => {
+    expect(
+      foldEvents([event(1, "pipeline_progress", { process: "FASTQC", status: "running" })])
+        .progress,
+    ).toBeNull();
+    expect(
+      foldEvents([
+        event(1, "pipeline_progress", { process: "FASTQC", status: "completed" }),
+        event(2, "pipeline_progress", { step: "a", percent: 50 }),
+      ]).progress,
+    ).toBe(50);
+    // Out-of-range values are clamped, never trusted verbatim.
+    expect(foldEvents([event(1, "pipeline_progress", { step: "a", percent: 250 })]).progress).toBe(
+      100,
+    );
   });
 
   it("links every edge to a known node and keeps forward edges top-down", () => {

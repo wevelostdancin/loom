@@ -57,6 +57,12 @@ export interface FoldResult {
   error: string | null;
   processes: ProcessProgress[];
   finished: boolean;
+  /**
+   * Percent of the planned chain finished so far (S6a), or `null` when the
+   * journal carries no percent. The chain strip turns determinate only with a
+   * real number: an invented 0% would claim knowledge the journal lacks.
+   */
+  progress: number | null;
 }
 
 /** Static topology: `[id, label, kind, layer]` in execution order. */
@@ -185,10 +191,13 @@ function logText(event: SessionEvent): string {
       return `этап · ${str(payload.node) ?? "?"}`;
     case "agent_step":
       return `шаг агента · ${str(payload.node) ?? "?"}${str(payload.mode) ? ` (${str(payload.mode)})` : ""}`;
-    case "pipeline_progress":
-      return `${str(payload.process) ?? "процесс"} · ${str(payload.status) ?? "?"}${
+    case "pipeline_progress": {
+      const label = str(payload.process) ?? str(payload.step) ?? "процесс";
+      const percent = num(payload.percent);
+      return `${label} · ${str(payload.status) ?? "?"}${
         str(payload.tag) ? ` [${str(payload.tag)}]` : ""
-      }`;
+      }${percent !== null ? ` · ${percent}%` : ""}`;
+    }
     case "intervention":
       return `интервенция · ${str(payload.strategy) ?? str(payload.reason) ?? "самолечение"}`;
     case "hitl_pending":
@@ -211,7 +220,7 @@ function logTone(kind: string, payload: Record<string, unknown>): LogEntry["tone
   if (kind === "pipeline_progress") {
     const status = str(payload.status);
     if (status === "failed" || status === "error") return "error";
-    if (status === "completed" || status === "done") return "success";
+    if (status === "completed" || status === "done" || status === "ok") return "success";
   }
   return "neutral";
 }
@@ -240,6 +249,7 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
   let verdict: Verdict | null = null;
   let error: string | null = null;
   let finished = false;
+  let progress: number | null = null;
 
   const mark = (id: string, status: NodeStatus, detail?: string | null) => {
     const node = byId.get(id);
@@ -281,6 +291,11 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
         break;
       }
       case "pipeline_progress": {
+        // S6a: a chain step reports the percent of the chain finished so far;
+        // a Nextflow trace row reports one process instead. Both are the same
+        // event kind, so the percent is read before the process check.
+        const percent = num(payload.percent);
+        if (percent !== null) progress = Math.max(0, Math.min(100, Math.round(percent)));
         const name = str(payload.process);
         if (!name) break;
         const status = str(payload.status) ?? "running";
@@ -357,6 +372,7 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
     error,
     processes: [...processes.values()],
     finished,
+    progress,
   };
 }
 

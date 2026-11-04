@@ -21,6 +21,7 @@ import {
 import type { AppState } from "../store/appStore";
 import { HitlCard } from "./HitlCard";
 import { Icon } from "./Icons";
+import { ChainBar } from "./transcript/ChainBar";
 import { CompletionCard, ProcessCard } from "./transcript/CompletionCard";
 import { ProfileCard } from "./transcript/ProfileCard";
 import { NewEventsPill } from "./transcript/NewEventsPill";
@@ -302,15 +303,13 @@ export function Transcript({
   return (
     <div className="tx" ref={rootRef} role="log" aria-label="Ход анализа" aria-live="off">
       {current ? (
-        <div className="tx-chain" role="status" aria-live="polite">
-          <span className="tx-chain-label">{current.label}</span>
-          <span className="tx-chain-meta">
-            этап {currentIndex} из {stages.length} · {current.statusLabel}
-          </span>
-          <span className="tx-chain-bar" aria-hidden="true">
-            <i />
-          </span>
-        </div>
+        <ChainBar
+          label={current.label}
+          meta={`этап ${currentIndex} из ${stages.length} · ${current.statusLabel}${
+            fold.progress !== null ? ` · ${fold.progress}%` : ""
+          }`}
+          percent={fold.progress}
+        />
       ) : null}
 
       {items.length === 0 ? (

@@ -1212,7 +1212,8 @@
   border-left: var(--loom-hairline) solid var(--loom-border-1);
 }
 
-/* Live chain: where we are now, without faking a percentage. */
+/* Live chain: where we are now; determinate only when the journal has a real
+   percent (S6a chain runs), animated otherwise — never a fake number. */
 .tx-chain {
   display: flex;
   flex-wrap: wrap;
@@ -1244,6 +1245,11 @@
   height: 100%;
   background: var(--loom-accent);
   animation: chain-run 1.8s var(--loom-ease-out) infinite;
+}
+/* S6a: a chain reports a real percent, so its strip is determinate — the width
+   is the measured value (inline) and the sweeping animation would lie about it. */
+.tx-chain-bar-determinate i {
+  animation: none;
 }
 @keyframes chain-run {
   0% {
