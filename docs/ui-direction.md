@@ -4,6 +4,15 @@
 > (`docs/design/before-*.png`), макет направления (`docs/design/ui-direction.png`,
 > исходник `docs/design/ui-direction.html`).
 
+## Статус
+
+**P0 закрыт** (`18dfabf`, `c75cc18`): светлая палитра 60/30/10, mission strip,
+журнал-леджер, профиль как блок цифр. Скриншоты после: 
+`design/after-welcome.png`, `design/after-transcript.png`,
+`design/after-profile.png`.
+
+Следом — P1: welcome без конкурирующих карточек, отчёт-ридер, drawer артефактов.
+
 ## Что сейчас
 
 Платформа выглядит как аккуратная внутренняя ops-панель: тёмный графит,
