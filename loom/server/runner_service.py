@@ -49,6 +49,7 @@ from langchain_core.runnables import RunnableConfig
 
 from loom.agent.budget import Budget
 from loom.agent.loop import AgentRun, LoopState
+from loom.agent.nextflow_worker import NextflowLauncher
 from loom.agent.session import run_agent_session
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.files import WorkspaceFiles
@@ -78,7 +79,7 @@ from loom.registry.index import RegistryIndex
 from loom.registry.loader import SCHEMA_VERSION, AnalysisSpec, PipelineSpec
 from loom.registry.references import ReferenceEntry
 from loom.runner import nextflow as nextflow_runner
-from loom.runner.stream import tail_trace
+from loom.runner.stream import TraceEvent, tail_trace
 from loom.server.events import EventBus
 from loom.server.store import COMPUTE_PROVIDER, SessionStore
 
@@ -177,6 +178,19 @@ def _resolve_manifest_inputs(
 #: Trace polling interval during a run (§8: 5 s).
 _TRACE_INTERVAL_S = 5.0
 
+
+def _trace_payload(trace_event: TraceEvent) -> dict[str, Any]:
+    """``pipeline_progress`` payload of one completed trace row (§8)."""
+    return {
+        "process": trace_event.process,
+        "tag": trace_event.tag,
+        "status": trace_event.status,
+        "percent_cpu": trace_event.percent_cpu,
+        "peak_rss": trace_event.peak_rss,
+        "elapsed": trace_event.elapsed,
+    }
+
+
 #: Max self-healing interventions per run (WP4, plan §2: «макс. 2 вмешательства»).
 _MAX_INTERVENTIONS_PER_RUN = 2
 
@@ -240,6 +254,11 @@ class SessionRunnerService:
         # Agent mode (§6): an injected launcher exposes run_pipeline/wait_run
         # to the tool loop; without one the loop gets file tools only.
         self._pipeline_launcher = pipeline_launcher
+        if isinstance(pipeline_launcher, NextflowLauncher):
+            # The agent launcher owns the Nextflow process of a run, so its
+            # trace poller lives there; the event bus lives here (§8).
+            pipeline_launcher.on_progress = self._publish_pipeline_progress
+            pipeline_launcher.trace_interval_s = self._trace_interval_s
         self._self_critic = self_critic
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="loom-session"
@@ -800,21 +819,21 @@ class SessionRunnerService:
             for trace_event in tail_trace(
                 trace_path, stop.is_set, interval_s=self._trace_interval_s
             ):
-                self.events.publish(
-                    session_id,
-                    "pipeline_progress",
-                    {
-                        "process": trace_event.process,
-                        "tag": trace_event.tag,
-                        "status": trace_event.status,
-                        "percent_cpu": trace_event.percent_cpu,
-                        "peak_rss": trace_event.peak_rss,
-                        "elapsed": trace_event.elapsed,
-                    },
-                )
+                self._publish_pipeline_progress(session_id, trace_event)
         except Exception:
             # Background poller: never break the run because tracing failed.
             logger.exception("session %s: trace polling failed", session_id)
+
+    def _publish_pipeline_progress(self, session_id: str, trace_event: TraceEvent) -> None:
+        """Publish one completed trace row for its session (§8).
+
+        Shared by the graph path (the session's own runner wrapper) and the
+        agent path (the launcher's poller): both funnel through the one
+        owning session, never a neighbour's.
+        """
+        if self._is_cancelled(session_id):
+            return  # the session is over: no progress after done/cancelled
+        self.events.publish(session_id, "pipeline_progress", _trace_payload(trace_event))
 
     def _prompt_for(self, session_id: str, analysis: AnalysisSpec) -> str:
         session = self.store.get_session(session_id) or {}
@@ -1082,7 +1101,13 @@ class SessionRunnerService:
         """Wrap the launcher so a session cancel can stop the agent's runs."""
 
         def launch(pipeline: str, params: Any, inputs: Any) -> str:
-            run_id = self._pipeline_launcher.launch(pipeline, params, inputs)
+            if isinstance(self._pipeline_launcher, NextflowLauncher):
+                # The launcher's trace poller needs the owning session (§8).
+                run_id = self._pipeline_launcher.launch_for_session(
+                    pipeline, params, inputs, session_id=session_id
+                )
+            else:
+                run_id = self._pipeline_launcher.launch(pipeline, params, inputs)
             self._agent_run_ids.setdefault(session_id, set()).add(str(run_id))
             return str(run_id)
 

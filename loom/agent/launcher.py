@@ -43,8 +43,21 @@ class ThreadedLauncher:
         self._runs: dict[str, RunState] = {}
         self._lock = threading.Lock()
 
-    def launch(self, pipeline: str, params: Mapping[str, Any], inputs: Mapping[str, str]) -> str:
-        run_id = f"run-{uuid.uuid4().hex}"
+    def launch(
+        self,
+        pipeline: str,
+        params: Mapping[str, Any],
+        inputs: Mapping[str, str],
+        *,
+        run_id: str | None = None,
+    ) -> str:
+        """Start the worker on a background thread and return the run id.
+
+        ``run_id`` lets a subclass that must register run-scoped context
+        *before* the worker thread starts supply the id itself (the agent
+        launcher records the owning session that way). Default: a fresh id.
+        """
+        run_id = run_id or f"run-{uuid.uuid4().hex}"
         with self._lock:
             self._runs[run_id] = RunState(run_id=run_id, status="running")
             self._evict_locked()

@@ -7,9 +7,11 @@ exercised for real while the suite stays in milliseconds.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -157,6 +159,165 @@ def test_unknown_run_ids_are_reported_like_the_threaded_launcher(tmp_path: Path)
     assert launcher.status("missing") is None
     assert launcher.logs("missing") == ""
     launcher.cancel("missing")  # no-op
+
+
+TRACE_HEADER = "task_id\tprocess\ttag\tstatus\t%cpu\ttime\tpeak_rss_mib\n"
+TRACE_ROW = "1\tFASTQ_TRIM\tEC1\tCOMPLETED\t250.0%\t1.2s\t512.5 MB\n"
+
+#: A fake Nextflow that writes one trace row, then lingers so the poller sees it.
+TRACE_SCRIPT = (
+    "import pathlib, time\n"
+    "trace = pathlib.Path('trace.txt')\n"
+    f"trace.write_text({TRACE_HEADER!r})\n"
+    "with trace.open('a') as handle:\n"
+    f"    handle.write({TRACE_ROW!r})\n"
+    "time.sleep(0.3)\n"
+    "print('fake nextflow: trace written')\n"
+)
+
+#: Same, but the process hangs: a cancel must stop the poller with it.
+TRACE_THEN_HANG_SCRIPT = (
+    "import pathlib, time\n"
+    "trace = pathlib.Path('trace.txt')\n"
+    f"trace.write_text({TRACE_HEADER!r})\n"
+    "with trace.open('a') as handle:\n"
+    f"    handle.write({TRACE_ROW!r})\n"
+    "print('fake nextflow: running')\n"
+    "time.sleep(60)\n"
+)
+
+
+def wait_for_progress(seen: list[tuple[str, Any]], timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not seen:
+        time.sleep(0.01)
+    assert seen, "no pipeline_progress reached the sink"
+
+
+def test_the_agent_launcher_tails_the_trace_for_the_owning_session(tmp_path: Path) -> None:
+    seen: list[tuple[str, Any]] = []
+    launcher = NextflowLauncher(
+        make_config(tmp_path),
+        work_root=tmp_path / "work",
+        runner=fake_runner(TRACE_SCRIPT),
+        on_progress=lambda session_id, event: seen.append((session_id, event)),
+        trace_interval_s=0.01,
+    )
+
+    run_id = launcher.launch_for_session("fastq-qc-local", {}, {}, session_id="s1")
+    assert wait_status(launcher, run_id) == "done"
+
+    assert [session for session, _event in seen] == ["s1"]
+    event = seen[0][1]
+    assert (event.process, event.tag, event.status) == ("FASTQ_TRIM", "EC1", "COMPLETED")
+    assert (event.percent_cpu, event.peak_rss, event.elapsed) == (250.0, 512.5, "1.2s")
+
+
+def test_cancel_stops_the_trace_poller(tmp_path: Path) -> None:
+    seen: list[tuple[str, Any]] = []
+    launcher = NextflowLauncher(
+        make_config(tmp_path),
+        work_root=tmp_path / "work",
+        runner=fake_runner(TRACE_THEN_HANG_SCRIPT),
+        on_progress=lambda session_id, event: seen.append((session_id, event)),
+        trace_interval_s=0.01,
+    )
+
+    run_id = launcher.launch_for_session("fastq-qc-local", {}, {}, session_id="cancel-session")
+    wait_for_progress(seen)
+    launcher.cancel(run_id)
+    assert wait_status(launcher, run_id, timeout=15) == "cancelled"
+
+    published = len(seen)
+    time.sleep(0.2)  # several poll intervals after the cancel
+    assert len(seen) == published
+    assert not any(
+        thread.name == "loom-trace-cancel-session" and thread.is_alive()
+        for thread in threading.enumerate()
+    )
+
+
+def test_progress_never_crosses_sessions(tmp_path: Path) -> None:
+    seen: list[tuple[str, Any]] = []
+    launcher = NextflowLauncher(
+        make_config(tmp_path),
+        work_root=tmp_path / "work",
+        runner=fake_runner(TRACE_SCRIPT),
+        on_progress=lambda session_id, event: seen.append((session_id, event)),
+        trace_interval_s=0.01,
+    )
+
+    first = launcher.launch_for_session("fastq-qc-local", {}, {}, session_id="s1")
+    second = launcher.launch_for_session("fastq-qc-local", {}, {}, session_id="s2")
+    assert wait_status(launcher, first) == "done"
+    assert wait_status(launcher, second) == "done"
+
+    assert {session for session, _event in seen} == {"s1", "s2"}
+    assert len(seen) == 2  # one trace row per run, each for its own session
+
+
+def test_the_launcher_without_a_sink_publishes_nothing(tmp_path: Path) -> None:
+    launcher = NextflowLauncher(
+        make_config(tmp_path), work_root=tmp_path / "work", runner=fake_runner(TRACE_SCRIPT)
+    )
+
+    run_id = launcher.launch_for_session("fastq-qc-local", {}, {}, session_id="s1")
+    assert wait_status(launcher, run_id) == "done"
+    assert launcher._sessions == {}
+
+
+def test_the_service_routes_agent_progress_to_the_owning_session(tmp_path: Path) -> None:
+    from loom.runner.stream import TraceEvent
+    from loom.server.runner_service import SessionRunnerService
+    from loom.server.store import SessionStore
+
+    config = make_config(tmp_path)
+    store = SessionStore(config.db_path)
+    launcher = NextflowLauncher(
+        config,
+        work_root=tmp_path / "work",
+        runner=fake_runner(TRACE_SCRIPT),
+        trace_interval_s=0.01,
+    )
+    service = SessionRunnerService(store, config, pipeline_launcher=launcher, trace_interval_s=0.01)
+    store.create_session("s1", source="test", mode="explore")
+    store.create_session("s2", source="test", mode="explore")
+    try:
+        assert launcher.on_progress == service._publish_pipeline_progress
+        run_id = launcher.launch_for_session("fastq-qc-local", {}, {}, session_id="s1")
+        assert wait_status(launcher, run_id) == "done"
+
+        mine = [row for row in store.get_events("s1") if row["kind"] == "pipeline_progress"]
+        assert len(mine) == 1
+        payload = json.loads(mine[0]["payload"])
+        assert payload == {
+            "process": "FASTQ_TRIM",
+            "tag": "EC1",
+            "status": "COMPLETED",
+            "percent_cpu": 250.0,
+            "peak_rss": 512.5,
+            "elapsed": "1.2s",
+        }
+        assert [row for row in store.get_events("s2") if row["kind"] == "pipeline_progress"] == []
+
+        # A cancelled session never gets late progress for a run that outlives it.
+        service.cancel_session("s2")
+        service._publish_pipeline_progress(
+            "s2",
+            TraceEvent(
+                process="FASTQ_TRIM",
+                tag="",
+                status="COMPLETED",
+                percent_cpu=None,
+                peak_rss=None,
+                elapsed="1s",
+                raw="",
+            ),
+        )
+        assert [row for row in store.get_events("s2") if row["kind"] == "pipeline_progress"] == []
+    finally:
+        service.shutdown()
+        store.close()
 
 
 def test_the_launcher_reuses_the_run_map_of_the_threaded_contract(tmp_path: Path) -> None:

@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -27,6 +29,7 @@ from loom.registry.index import RegistryIndex
 from loom.registry.loader import PipelineSpec
 from loom.runner import nextflow
 from loom.runner.nextflow import PipelineRunRequest, RunHandle
+from loom.runner.stream import TraceEvent, tail_trace
 
 __all__ = ["NextflowLauncher", "build_pipeline_launcher"]
 
@@ -43,6 +46,9 @@ _MAX_RESULT_FILES = 12
 
 #: (request, nextflow config, *, run_id, work_dir, resume) -> RunHandle
 Runner = Callable[..., RunHandle]
+
+#: One completed trace row -> the session that owns the run (WP3, §8).
+ProgressSink = Callable[[str, TraceEvent], None]
 
 #: Nextflow writes ANSI colouring and backspaces into a redirected log; the
 #: model reads that text, so the escape noise is removed here.
@@ -62,6 +68,10 @@ class NextflowLauncher(ThreadedLauncher):
         runner: Launch function; defaults to
             :func:`loom.runner.nextflow.run_pipeline` (tests inject a fake
             nextflow subprocess).
+        on_progress: Trace sink installed by the session service, which owns
+            the event bus: every completed ``trace.txt`` row of a run is
+            published as ``pipeline_progress`` for the run's session.
+        trace_interval_s: Seconds between trace polls (§8: 5).
 
     """
 
@@ -72,15 +82,22 @@ class NextflowLauncher(ThreadedLauncher):
         registry_path: str | Path | None = None,
         work_root: str | Path | None = None,
         runner: Runner | None = None,
+        on_progress: ProgressSink | None = None,
+        trace_interval_s: float = 5.0,
     ) -> None:
         self.config = config
         self._registry_path = str(registry_path or config.registry_path)
         self._work_root = Path(work_root or Path(config.nextflow.work_dir) / "agent")
         self._runner: Runner = runner or nextflow.run_pipeline
+        #: Agent-path progress (§8): installed by SessionRunnerService.
+        self.on_progress = on_progress
+        self.trace_interval_s = trace_interval_s
         #: Live handles keyed by run id; a cancel needs the process group.
         self._handles: dict[str, RunHandle] = {}
         #: Runs whose cancellation was requested before their thread finished.
         self._cancelled: set[str] = set()
+        #: run id -> owning session, so a poller never crosses sessions.
+        self._sessions: dict[str, str] = {}
         super().__init__(self._run_once)
 
     @property
@@ -98,10 +115,36 @@ class NextflowLauncher(ThreadedLauncher):
         """
         return RegistryIndex(self._registry_path).require_runnable(pipeline)
 
-    def launch(self, pipeline: str, params: Mapping[str, Any], inputs: Mapping[str, str]) -> str:
+    def launch(
+        self,
+        pipeline: str,
+        params: Mapping[str, Any],
+        inputs: Mapping[str, str],
+        *,
+        run_id: str | None = None,
+    ) -> str:
         """Resolve the pipeline (fail fast) and start its Nextflow run in the background."""
         self.spec(pipeline)  # unknown name/draft is a launch error, not a failed run
-        return super().launch(pipeline, params, inputs)
+        return super().launch(pipeline, params, inputs, run_id=run_id)
+
+    def launch_for_session(
+        self,
+        pipeline: str,
+        params: Mapping[str, Any],
+        inputs: Mapping[str, str],
+        *,
+        session_id: str,
+    ) -> str:
+        """Start a run owned by ``session_id``: its trace feeds that session.
+
+        The owner is recorded *before* the worker thread starts, so the
+        poller never reads a missing (or a neighbouring) session.
+        """
+        self.spec(pipeline)  # unknown name/draft is a launch error, not a failed run
+        run_id = f"run-{uuid.uuid4().hex}"
+        with self._lock:
+            self._sessions[run_id] = session_id
+        return super().launch(pipeline, params, inputs, run_id=run_id)
 
     def cancel(self, run_id: str) -> None:
         """SIGTERM the run's process group; a finished or unknown run is a no-op."""
@@ -140,15 +183,34 @@ class NextflowLauncher(ThreadedLauncher):
         with self._lock:
             self._handles[run_id] = handle
             early_cancel = run_id in self._cancelled
+            session_id = self._sessions.get(run_id)
         if early_cancel:
             # The cancel arrived between launch() and the process spawn.
             nextflow.cancel(handle)
+        # WP3 (§8): the graph path tails the trace through the session service;
+        # an agent-run process lives here, so its poller starts and stops here.
+        stop = threading.Event()
+        tail: threading.Thread | None = None
+        if session_id is not None and self.on_progress is not None:
+            tail = threading.Thread(
+                target=self._tail_trace,
+                args=(session_id, handle.trace_path, stop),
+                daemon=True,
+                name=f"loom-trace-{session_id}",
+            )
+            tail.start()
         try:
             exit_code = nextflow.wait(handle)
             return exit_code, self._logs(work_dir, spec)
         finally:
+            # Process exit or cancel: stop the poller and join it, so a run
+            # never publishes progress after it reached a terminal state.
+            stop.set()
+            if tail is not None:
+                tail.join(timeout=0.5)
             with self._lock:
                 self._handles.pop(run_id, None)
+                self._sessions.pop(run_id, None)
 
     def _drive(
         self, run_id: str, pipeline: str, params: dict[str, Any], inputs: dict[str, str]
@@ -179,6 +241,25 @@ class NextflowLauncher(ThreadedLauncher):
         with self._lock:
             self._cancelled.discard(run_id)
             self._handles.pop(run_id, None)
+            # _run_once already dropped the owner; this covers a worker that
+            # failed before its finally block (a crash before the spawn).
+            self._sessions.pop(run_id, None)
+
+    def _tail_trace(self, session_id: str, trace_path: Path, stop: threading.Event) -> None:
+        """Publish this run's completed trace rows for its session (WP3, §8)."""
+        publish = self.on_progress
+        if publish is None:
+            return
+        try:
+            for trace_event in tail_trace(
+                trace_path, stop.is_set, interval_s=self.trace_interval_s
+            ):
+                if stop.is_set():
+                    break  # the run is over: no late progress for the session
+                publish(session_id, trace_event)
+        except Exception:
+            # Background poller: never fail the run because tracing failed.
+            logger.exception("session %s: agent trace polling failed", session_id)
 
     def _logs(self, work_dir: Path, spec: PipelineSpec) -> str:
         """Log tail plus the published result files the agent has to interpret.
