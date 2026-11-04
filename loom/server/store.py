@@ -24,7 +24,7 @@ import contextlib
 import json
 import sqlite3
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -164,6 +164,25 @@ CREATE TABLE IF NOT EXISTS session_facts (
 -- Validated (pipeline, organism pack, data kind) combinations. A pipeline has
 -- a global tier/status in the registry; "validated" for one combination is
 -- what routing trusts (docs/pilot.md D5).
+-- Agent journal (docs/agent-auto.md §8): append-only, one row per decision.
+-- seq is monotonic per session; the same journal feeds the "why" view, loop
+-- detection and the aggregates.
+CREATE TABLE IF NOT EXISTS decisions (
+  session_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  kind TEXT NOT NULL,            -- plan | step | tool_call | human | stop
+  tool TEXT,
+  action TEXT NOT NULL,
+  inputs_hash TEXT,              -- content hash: cache key and loop signal
+  rationale TEXT,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  outcome TEXT NOT NULL,         -- ok | error | cache_hit | skipped
+  artifacts TEXT,                -- JSON list of relative artifact paths
+  skill TEXT,                    -- knowledge entry that led to the action
+  PRIMARY KEY (session_id, seq)
+);
+
 CREATE TABLE IF NOT EXISTS pipeline_validations (
   pipeline TEXT NOT NULL,
   organism_pack TEXT NOT NULL,
@@ -593,6 +612,72 @@ class SessionStore:
             }
             for row in rows
         ]
+
+    def record_decision(
+        self,
+        session_id: str,
+        *,
+        kind: str,
+        action: str,
+        tool: str | None = None,
+        inputs_hash: str | None = None,
+        rationale: str = "",
+        cost_usd: float = 0.0,
+        outcome: str = "ok",
+        artifacts: Sequence[str] = (),
+        skill: str | None = None,
+    ) -> int:
+        """Append one decision to the session journal; return its seq.
+
+        Append-only: rows are never updated or deleted, so a restart can replay
+        the session and later mining can ask where the agent went wrong.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM decisions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            seq = int(row[0])
+            self._conn.execute(
+                "INSERT INTO decisions (session_id, seq, created_at, kind, tool, action,"
+                " inputs_hash, rationale, cost_usd, outcome, artifacts, skill)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    seq,
+                    _now(),
+                    kind,
+                    tool,
+                    action,
+                    inputs_hash,
+                    rationale,
+                    float(cost_usd),
+                    outcome,
+                    json.dumps(list(artifacts), ensure_ascii=False),
+                    skill,
+                ),
+            )
+            self._conn.commit()
+            return seq
+
+    def decisions(self, session_id: str) -> list[dict[str, Any]]:
+        """Return the journal of one session in seq order (empty when unknown)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT seq, created_at, kind, tool, action, inputs_hash, rationale,"
+                " cost_usd, outcome, artifacts, skill FROM decisions"
+                " WHERE session_id = ? ORDER BY seq",
+                (session_id,),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            payload = dict(row)
+            try:
+                payload["artifacts"] = json.loads(payload.get("artifacts") or "[]")
+            except json.JSONDecodeError:
+                payload["artifacts"] = []
+            result.append(payload)
+        return result
 
     def upsert_validation(self, validation: Any) -> None:
         """Seed a (pipeline, pack, data kind) validation row — tests only.
