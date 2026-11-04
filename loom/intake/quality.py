@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import gzip
 import statistics
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, cast
@@ -18,6 +19,10 @@ _GZIP_MAGIC = b"\x1f\x8b"
 _CANONICAL = frozenset("ACGT")
 _Q30_PHRED = 30
 _DUP_PREFIX = 16
+#: One line longer than this is not FASTQ; never buffer it in memory.
+_MAX_LINE = 1_000_000
+#: Total bytes sampled per file: a newline-free blob must not be read whole.
+_MAX_BYTES = 64 * 1024 * 1024
 
 #: Illumina/Nextera adapters trimmed by fastp by default. A hit means the reads
 #: were not trimmed before they reached the platform.
@@ -76,19 +81,27 @@ def measure_reads(path: str | Path, sample_reads: int = 1000) -> ReadQuality:
     adapter_hit = False
     prefixes: list[str] = []
 
+    consumed = 0
     try:
         with handle:
             for _ in range(sample_reads):
-                header = handle.readline()
-                raw_sequence = handle.readline()
-                plus = handle.readline()
-                raw_quality = handle.readline()
+                header = handle.readline(_MAX_LINE)
+                raw_sequence = handle.readline(_MAX_LINE)
+                plus = handle.readline(_MAX_LINE)
+                raw_quality = handle.readline(_MAX_LINE)
                 if not header or not raw_sequence or not plus or not raw_quality:
                     break  # truncated tail: ignore the partial record
+                consumed += len(header) + len(raw_sequence) + len(plus) + len(raw_quality)
+                if consumed > _MAX_BYTES:
+                    break
+                if not header.startswith(b"@") or not plus.startswith(b"+"):
+                    return ReadQuality(path=target, error="malformed")
                 sequence = raw_sequence.decode("ascii", "replace").strip().upper()
                 quality = raw_quality.decode("ascii", "replace").strip()
                 if not sequence:
                     break
+                if len(sequence) != len(quality):
+                    return ReadQuality(path=target, error="malformed")
                 lengths.append(len(sequence))
                 qualities.extend(_phred(char) for char in quality)
                 for base in sequence:
@@ -99,7 +112,7 @@ def measure_reads(path: str | Path, sample_reads: int = 1000) -> ReadQuality:
                 if not adapter_hit and any(adapter in sequence for adapter in ADAPTER_SEQUENCES):
                     adapter_hit = True
                 prefixes.append(sequence[:_DUP_PREFIX])
-    except (OSError, EOFError):
+    except (OSError, EOFError, zlib.error):
         return ReadQuality(path=target, error="unreadable")
 
     if not lengths:

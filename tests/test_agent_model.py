@@ -82,3 +82,27 @@ def test_a_plain_answer_finishes_and_the_tool_result_is_sent_back(tmp_path) -> N
     assert isinstance(last, ToolMessage)
     assert "S1_R1" in str(last.content)
     assert last.tool_call_id == "call_9"
+
+
+def test_parallel_tool_calls_are_answered_with_stubs() -> None:
+    model = FakeModel(
+        [
+            response(
+                "two",
+                [
+                    {"name": "list_dir", "args": {}, "id": "call_a"},
+                    {"name": "list_dir", "args": {}, "id": "call_b"},
+                ],
+            ),
+            response("done"),
+        ]
+    )
+    decider = ChatModelDecider(
+        model, task="t", tools=[{"name": "list_dir", "description": "list"}], cost_of=price
+    )
+
+    assert decider.decide([]).tool == "list_dir"
+    decider.decide(["list_dir: files"])
+
+    answered = [m.tool_call_id for m in model.seen[-1] if isinstance(m, ToolMessage)]
+    assert answered == ["call_b", "call_a"]

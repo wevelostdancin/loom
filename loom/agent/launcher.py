@@ -16,6 +16,9 @@ from typing import Any
 
 __all__ = ["RunState", "ThreadedLauncher"]
 
+#: Terminal runs kept for polling after they finish.
+_MAX_RUNS = 200
+
 #: (run_id, pipeline, params, inputs) -> (exit_code, logs)
 Worker = Callable[[str, str, Mapping[str, Any], Mapping[str, str]], tuple[int, str]]
 
@@ -41,9 +44,10 @@ class ThreadedLauncher:
         self._lock = threading.Lock()
 
     def launch(self, pipeline: str, params: Mapping[str, Any], inputs: Mapping[str, str]) -> str:
-        run_id = f"run-{uuid.uuid4().hex[:8]}"
+        run_id = f"run-{uuid.uuid4().hex}"
         with self._lock:
             self._runs[run_id] = RunState(run_id=run_id, status="running")
+            self._evict_locked()
         thread = threading.Thread(
             target=self._drive,
             args=(run_id, pipeline, dict(params), dict(inputs)),
@@ -69,6 +73,14 @@ class ThreadedLauncher:
                 state = self._runs[run_id]
                 state.status = "failed"
                 state.error = str(exc)
+
+    def _evict_locked(self) -> None:
+        """Keep the run map bounded: terminal runs are dropped oldest-first."""
+        if len(self._runs) <= _MAX_RUNS:
+            return
+        finished = [state.run_id for state in self._runs.values() if state.status != "running"]
+        for run_id in finished[: max(0, len(self._runs) - _MAX_RUNS)]:
+            self._runs.pop(run_id, None)
 
     def status(self, run_id: str) -> RunState | None:
         with self._lock:

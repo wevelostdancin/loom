@@ -71,6 +71,15 @@ class ChatModelDecider:
         if calls:
             call = calls[0]
             self._last_call_id = call.get("id")
+            # One tool call per step: every other id still needs an answer, or
+            # the next request is rejected by the provider (unanswered ids).
+            for extra in calls[1:]:
+                self._messages.append(
+                    ToolMessage(
+                        content="not executed: one tool call per step",
+                        tool_call_id=extra.get("id") or "call_unknown",
+                    )
+                )
             return ModelDecision(
                 thought=_text(response),
                 tool=call.get("name"),

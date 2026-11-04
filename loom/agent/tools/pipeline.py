@@ -36,9 +36,11 @@ class PipelineTools:
         launch: Launch,
         status_of: StatusOf | None = None,
         logs_of: LogsOf | None = None,
+        input_roots: tuple[Path, ...] = (),
     ) -> None:
         self.pipelines = frozenset(known_pipelines)
         self.workspace = Path(workspace).resolve()
+        self.input_roots = tuple(Path(item).resolve() for item in input_roots)
         self.launch = launch
         self.status_of = status_of
         self.logs_of = logs_of
@@ -56,8 +58,9 @@ class PipelineTools:
             if not candidate.is_absolute():
                 candidate = self.workspace / candidate
             resolved = candidate.resolve()
-            if resolved != self.workspace and self.workspace not in resolved.parents:
-                raise ValueError(f"input {key!r} is outside the workspace: {value!r}")
+            allowed = (self.workspace, *self.input_roots)
+            if not any(resolved == root or root in resolved.parents for root in allowed):
+                raise ValueError(f"input {key!r} is outside the allowed roots: {value!r}")
             if not resolved.exists():
                 raise ValueError(f"input {key!r} does not exist: {value!r}")
             checked[str(key)] = str(resolved)
@@ -99,10 +102,16 @@ class PipelineTools:
                 return ToolResult(ok=False, error=f"unknown run id {run_id!r}")
             status = getattr(state, "status", "running")
             if status in _TERMINAL:
-                error = getattr(state, "error", None)
-                if status != "done" and error:
-                    return ToolResult(ok=False, error=f"run {run_id} {status}: {error}")
-                return ToolResult(ok=True, output=f"run {run_id}: {status}")
+                if status != "done":
+                    error = getattr(state, "error", None)
+                    exit_code = getattr(state, "exit_code", None)
+                    detail = (
+                        f": {error}"
+                        if error
+                        else (f" (exit code {exit_code})" if exit_code is not None else "")
+                    )
+                    return ToolResult(ok=False, error=f"run {run_id} {status}{detail}")
+                return ToolResult(ok=True, output=f"run {run_id}: done")
             if time.monotonic() >= deadline:
                 return ToolResult(ok=False, error=f"timeout: run {run_id} is still {status}")
             time.sleep(0.05)
@@ -113,6 +122,12 @@ class PipelineTools:
             return ToolResult(ok=False, error="run_id is required")
         if self.logs_of is None:
             return ToolResult(ok=False, error="run logs are not configured")
+        if self.status_of is not None:
+            state = self.status_of(run_id)
+            if state is None:
+                return ToolResult(ok=False, error=f"unknown run id {run_id!r}")
+            if getattr(state, "status", "running") == "running":
+                return ToolResult(ok=False, error=f"run {run_id} is still running; wait for it")
         text = self.logs_of(run_id)
         if len(text) > _MAX_LOG_CHARS:
             text = text[-_MAX_LOG_CHARS:]

@@ -155,3 +155,23 @@ def test_a_step_larger_than_the_memory_budget_is_refused(tmp_path: Path) -> None
             memory_budget_gb=4.0,
             memory_of=lambda step: 16,
         )
+
+
+def test_the_parallelism_cap_is_enforced_without_a_memory_budget(tmp_path: Path) -> None:
+    lock = threading.Lock()
+    live = {"now": 0, "peak": 0}
+
+    def run_step(step: ChainStep, inputs: dict[str, str]) -> StepResult:
+        with lock:
+            live["now"] += 1
+            live["peak"] = max(live["peak"], live["now"])
+        time.sleep(0.02)
+        with lock:
+            live["now"] -= 1
+        return ok(step, inputs)
+
+    chain = spec(*[ChainStep(id=f"p{index}", pipeline="p") for index in range(4)])
+    run = run_dag(chain, run_step, str(tmp_path), max_parallel=2)
+
+    assert run.success
+    assert live["peak"] == 2

@@ -39,6 +39,8 @@ def persist_profile(
     data_dir = Path(profile.data_dir).name
     payload = profile.model_dump(mode="json")
     payload["data_dir"] = data_dir
+    if isinstance(payload.get("samplesheet"), str):
+        payload["samplesheet"] = Path(payload["samplesheet"]).name
     profile_key = store.put_bytes(
         session_id,
         "profile.json",

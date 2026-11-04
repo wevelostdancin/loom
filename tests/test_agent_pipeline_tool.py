@@ -117,12 +117,14 @@ def test_wait_run_times_out_without_hanging(tmp_path: Path) -> None:
 
 
 def test_read_logs_returns_the_run_tail(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
     registry = ToolRegistry()
     PipelineTools(
         known_pipelines={"bacass"},
         workspace=tmp_path,
         launch=lambda *args: "run-1",
-        status_of=lambda run_id: None,
+        status_of=lambda run_id: SimpleNamespace(status="done", exit_code=0, error=None),
         logs_of=lambda run_id: "nextflow: process completed",
     ).register(registry)
 
@@ -130,3 +132,59 @@ def test_read_logs_returns_the_run_tail(tmp_path: Path) -> None:
 
     assert result.ok
     assert "process completed" in result.output
+
+
+def test_read_logs_of_an_unknown_run_is_an_error(tmp_path: Path) -> None:
+    registry = ToolRegistry()
+    PipelineTools(
+        known_pipelines={"bacass"},
+        workspace=tmp_path,
+        launch=lambda *args: "run-1",
+        status_of=lambda run_id: None,
+        logs_of=lambda run_id: "",
+    ).register(registry)
+
+    result = registry.get("read_logs").run({"run_id": "ghost"})
+
+    assert result.ok is False
+    assert "unknown run" in (result.error or "")
+
+
+def test_wait_run_reports_a_failed_run(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    registry = ToolRegistry()
+    PipelineTools(
+        known_pipelines={"bacass"},
+        workspace=tmp_path,
+        launch=lambda *args: "run-1",
+        status_of=lambda run_id: SimpleNamespace(status="failed", exit_code=1, error=None),
+        logs_of=lambda run_id: "",
+    ).register(registry)
+
+    result = registry.get("wait_run").run({"run_id": "run-1"})
+
+    assert result.ok is False
+    assert "exit code 1" in (result.error or "")
+
+
+def test_inputs_may_live_in_a_declared_read_root(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    assembly = data / "assembly.fna"
+    assembly.write_text(">x\nACGT\n", encoding="utf-8")
+    launches: list[dict] = []
+    registry = ToolRegistry()
+    PipelineTools(
+        known_pipelines={"bacass"},
+        workspace=tmp_path / "ws",
+        launch=lambda name, params, inputs: launches.append(dict(inputs)) or "run-1",
+        input_roots=(data,),
+    ).register(registry)
+
+    result = registry.get("run_pipeline").run(
+        {"pipeline": "bacass", "inputs": {"input": str(assembly)}}
+    )
+
+    assert result.ok
+    assert launches[0]["input"] == str(assembly.resolve())

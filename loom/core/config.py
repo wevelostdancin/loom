@@ -191,6 +191,9 @@ class LoomConfig:
     agent_max_steps: int = 40
     agent_max_usd: float = 2.0
     agent_max_minutes: float = 120.0
+    #: USD per 1000 tokens used to price agent calls; 0 disables the $ budget
+    #: (step and wall-clock caps still apply).
+    agent_price_per_1k_tokens: float = 0.0
 
     #: Reference trust policy (docs/pilot.md D3): "curated" allows curated and
     #: user-provided references only; "tofu" additionally offers downloads that
@@ -366,6 +369,9 @@ class LoomConfig:
         env_max_minutes = os.getenv("LOOM_AGENT_MAX_MINUTES")
         if env_max_minutes:
             self.agent_max_minutes = float(env_max_minutes)
+        env_price = os.getenv("LOOM_AGENT_PRICE_PER_1K_TOKENS")
+        if env_price:
+            self.agent_price_per_1k_tokens = float(env_price)
         env_agent_profiling = os.getenv("LOOM_AGENT_PROFILING")
         if env_agent_profiling is not None:
             self.agent_profiling = env_agent_profiling.strip().lower() not in {
@@ -452,6 +458,7 @@ class LoomConfig:
             "agent_max_steps": self.agent_max_steps,
             "agent_max_usd": self.agent_max_usd,
             "agent_max_minutes": self.agent_max_minutes,
+            "agent_price_per_1k_tokens": self.agent_price_per_1k_tokens,
             "agent_mode": self.agent_mode,
             "reference_policy": self.reference_policy,
             "sandbox_enabled": self.sandbox_enabled,

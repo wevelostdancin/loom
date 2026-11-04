@@ -338,6 +338,21 @@ class SessionRunnerService:
                 self.store.update_status(session_id, "running")
                 self._refuse_admission(session_id, comment)
                 return
+            if type in {"profile_report", "agent_step"}:
+                # A pre-graph pause has no checkpoint to resume: rejecting it is
+                # a refusal, not a trip through the legacy graph.
+                self._refuse(
+                    session_id,
+                    Decision(
+                        gate="admission",
+                        action=DecisionAction.REFUSE,
+                        reasons=[f"rejected by the operator: {comment or 'no reason given'}"],
+                        options=["submit a new session"],
+                        policy=POLICY_VERSION,
+                        blocked_on="rejected_by_human",
+                    ),
+                )
+                return
             self.store.update_status(session_id, "running")
             self._submit(session_id, _MODE_REJECT, reject_comment=comment)
 
@@ -836,7 +851,10 @@ class SessionRunnerService:
         data_dir = session.get("data_dir")
         if not data_dir:
             return None
-        if self.store.get_fact(session_id, "data_profile") is not None:
+        # Admission also writes a ``data_profile`` fact (without QC sampling),
+        # so this pass keeps its own marker to stay idempotent without
+        # stealing admission's fact.
+        if self.store.get_fact(session_id, "profile_report") is not None:
             return None
         result = profile_dataset(
             data_dir,
@@ -845,6 +863,14 @@ class SessionRunnerService:
             artifact_store=LocalStore(self.config.artifact_root),
         )
         self.store.set_fact(session_id, "data_profile", result.profile.model_dump(mode="json"))
+        self.store.set_fact(
+            session_id,
+            "profile_report",
+            {
+                "report": result.report.model_dump(mode="json"),
+                "artifacts": list(result.artifacts),
+            },
+        )
         self.store.record_decision(
             session_id,
             kind="step",
@@ -872,7 +898,17 @@ class SessionRunnerService:
         session = self.store.get_session(session_id) or {}
         if not session.get("data_dir"):
             raise ValueError("agent mode needs a data directory on the session")
+        data_dir = Path(str(session["data_dir"])).resolve()
         task = str(session.get("task_text") or "Профилируй данные и отчитайся.")
+        files = (
+            sorted(item.name for item in data_dir.iterdir() if item.is_file())[:50]
+            if data_dir.is_dir()
+            else []
+        )
+        task = (
+            f"{task}\n\nДанные: {data_dir} (эти пути можно читать, но не менять).\n"
+            f"Файлы: {', '.join(files) if files else 'нет'}"
+        )
         workspace = Path(self.config.artifact_root) / session_id / "workspace"
         stored = self.store.get_fact(session_id, "agent_state")
         state: LoopState | None = None
@@ -886,7 +922,7 @@ class SessionRunnerService:
             else None
         )
         registry = ToolRegistry()
-        WorkspaceFiles(workspace).register(registry)
+        WorkspaceFiles(workspace, read_roots=(data_dir,)).register(registry)
         if self._pipeline_launcher is not None:
             try:
                 index = RegistryIndex(self.config.registry_path)
@@ -899,6 +935,7 @@ class SessionRunnerService:
                 launch=self._pipeline_launcher.launch,
                 status_of=self._pipeline_launcher.status,
                 logs_of=self._pipeline_launcher.logs,
+                input_roots=(data_dir,),
             ).register(registry)
         result = run_agent_session(
             store=self.store,
@@ -914,6 +951,7 @@ class SessionRunnerService:
             registry=registry,
             state=state,
             pause_before=pause_before,
+            should_stop=lambda: self._is_cancelled(session_id),
         )
         if result.stop.value == "paused":
             self.store.set_fact(
@@ -932,6 +970,11 @@ class SessionRunnerService:
             self.events.publish(session_id, "hitl_pending", pending_payload("agent_step", content))
             return
         self.store.set_fact(session_id, "agent_state", {"paused": False})
+        if result.stop.value == "cancelled":
+            self.events.publish(session_id, "done", {"status": "cancelled"})
+            self.store.update_status(session_id, "cancelled")
+            self._cleanup_session(session_id)
+            return
         if result.final is None:
             raise RuntimeError(f"agent stopped: {result.reason}")
         self.store.set_fact(
@@ -941,6 +984,7 @@ class SessionRunnerService:
         )
         self.events.publish(session_id, "done", {"status": "done"})
         self.store.update_status(session_id, "done")
+        self._cleanup_session(session_id)
 
     def _build_decider(self, session_id: str, task: str, registry: ToolRegistry) -> Any:
         """Bind the configured chat model to the tool schemas of this session."""
@@ -948,7 +992,15 @@ class SessionRunnerService:
         from loom.llm.factory import get_llm
 
         model = get_llm(config=self.config)
-        return ChatModelDecider(model, task=task, tools=registry.specs()).decide
+        price_per_1k = self.config.agent_price_per_1k_tokens
+
+        def cost_of(usage: Any) -> float:
+            if not usage:
+                return 0.0
+            tokens = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+            return tokens / 1000.0 * price_per_1k
+
+        return ChatModelDecider(model, task=task, tools=registry.specs(), cost_of=cost_of).decide
 
     def _pause_for_profile(self, session_id: str, report: ProfileReport) -> None:
         """Manual mode: show the profile report and wait for the human (§3.3)."""

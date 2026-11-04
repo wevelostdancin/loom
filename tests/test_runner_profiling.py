@@ -95,20 +95,27 @@ def test_auto_mode_does_not_pause(tmp_path: Path, monkeypatch) -> None:
     finally:
         service.shutdown()
 
+    assert store.get_fact("s1", "profile_report") is not None
+    assert "profile_report" in [event["kind"] for event in store.get_events("s1")]
     pending = store.get_pending("s1")
     assert pending is None
     session = store.get_session("s1")
     assert session is not None and session["status"] == "failed"
 
 
-def test_profile_is_idempotent_after_approval(tmp_path: Path) -> None:
+def test_profile_is_idempotent_after_approval(tmp_path: Path, monkeypatch) -> None:
     """Approving the report re-enters start: profiling must not run twice."""
     _, store, service = make_service(tmp_path, agent_mode="manual")
     seed_session(store, tmp_path)
     try:
-        assert service._profile("s1") is not None
-        assert service._profile("s1") is None
+        service._execute_inner("s1", "start")
+        assert store.get_pending("s1") is not None
+        monkeypatch.setattr(
+            service, "_load_context", lambda *args: (_ for _ in ()).throw(ValueError("graph"))
+        )
+        service.approve("s1", "profile_report")
+        service.wait("s1", timeout=5)
     finally:
         service.shutdown()
 
-    assert [row["action"] for row in store.decisions("s1")] == ["profile"]
+    assert [row["action"] for row in store.decisions("s1")].count("profile") == 1

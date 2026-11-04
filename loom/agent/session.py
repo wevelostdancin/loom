@@ -47,6 +47,7 @@ def run_agent_session(
     skill: str | None = None,
     state: LoopState | None = None,
     pause_before: Callable[[LoopState], bool] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> AgentRun:
     """Run the loop for one session, journaling every decision as it happens."""
     workspace = Path(workspace)
@@ -62,6 +63,7 @@ def run_agent_session(
             session_id,
             "agent_step",
             {
+                "node": row.get("tool") or row.get("action"),
                 "tool": row.get("tool"),
                 "action": row.get("action"),
                 "outcome": row.get("outcome"),
@@ -77,4 +79,5 @@ def run_agent_session(
         skill=skill,
         state=state,
         pause_before=pause_before,
+        should_stop=should_stop,
     )

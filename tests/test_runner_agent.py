@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import threading
 import time
 from pathlib import Path
 
@@ -19,7 +20,12 @@ def write_pair(root: Path, sample: str = "S1", reads: int = 600) -> None:
 
 
 def make_service(
-    tmp_path: Path, *, agent_loop: bool = True, agent_mode: str = "auto", pipeline_launcher=None
+    tmp_path: Path,
+    *,
+    agent_loop: bool = True,
+    agent_mode: str = "auto",
+    pipeline_launcher=None,
+    agent_max_steps: int = 5,
 ):
     config = LoomConfig(
         db_path=str(tmp_path / "loom.db"),
@@ -27,7 +33,7 @@ def make_service(
         agent_profiling=True,
         agent_loop=agent_loop,
         agent_mode=agent_mode,
-        agent_max_steps=5,
+        agent_max_steps=agent_max_steps,
     )
     store = SessionStore(config.db_path)
     return (
@@ -80,17 +86,19 @@ def test_auto_mode_runs_the_loop_and_finishes_the_session(tmp_path: Path, monkey
 
 
 def test_a_budget_stop_ends_the_session_with_the_reason(tmp_path: Path, monkeypatch) -> None:
-    _config, store, service = make_service(tmp_path)
+    _config, store, service = make_service(tmp_path, agent_max_steps=2)
     seed(store, tmp_path)
-    monkeypatch.setattr(
-        service,
-        "_build_decider",
-        lambda session_id, task, registry: (
-            lambda observations: ModelDecision(
-                thought="ещё", tool="write_file", arguments={"path": "a.txt", "content": "x"}
-            )
-        ),
-    )
+    counter = {"n": 0}
+
+    def decide(observations):
+        counter["n"] += 1
+        return ModelDecision(
+            thought="ещё",
+            tool="write_file",
+            arguments={"path": f"a{counter['n']}.txt", "content": "x"},
+        )
+
+    monkeypatch.setattr(service, "_build_decider", lambda session_id, task, registry: decide)
     try:
         service._execute_inner("s1", "start")
     finally:
@@ -106,10 +114,12 @@ def test_the_agent_can_launch_a_pipeline(tmp_path: Path, monkeypatch) -> None:
 
     started: list[str] = []
     run_ids: list[str] = []
+    launched = threading.Event()
 
     def worker(run_id, pipeline, params, inputs):
         started.append(pipeline)
         run_ids.append(run_id)
+        launched.set()
         time.sleep(0.01)
         return 0, f"{pipeline}: assembled"
 
@@ -138,6 +148,7 @@ def test_the_agent_can_launch_a_pipeline(tmp_path: Path, monkeypatch) -> None:
 
     actions = [row["action"] for row in store.decisions("s1")]
     assert "run_pipeline" in actions
+    assert launched.wait(2), "the worker never started"
     assert started == ["qc-fastq"]
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline and launcher.status(run_ids[0]).status == "running":

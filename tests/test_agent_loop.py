@@ -7,7 +7,7 @@ from typing import Any
 
 from loom.agent.budget import Budget
 from loom.agent.loop import AgentStop, ModelDecision, run_loop
-from loom.agent.tools.base import ToolRegistry
+from loom.agent.tools.base import ToolEffect, ToolRegistry, ToolSpec
 from loom.agent.tools.files import WorkspaceFiles
 
 
@@ -138,12 +138,116 @@ def test_cost_is_charged_and_checked_before_the_next_call(tmp_path: Path) -> Non
     assert run.steps == 2
 
 
-def test_unknown_tool_stops_with_an_error(tmp_path: Path) -> None:
+def test_an_unknown_tool_is_reported_in_the_reason(tmp_path: Path) -> None:
     run = run_loop(
         decide=scripted([ModelDecision(thought="?", tool="bash", arguments={})]),
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=2),
+    )
+
+    assert run.stop in {AgentStop.BUDGET, AgentStop.LOOP}
+    assert any("unknown tool" in observation for observation in run.observations)
+
+
+def test_successful_reads_count_as_progress(tmp_path: Path) -> None:
+    for index in range(4):
+        (tmp_path / f"f{index}.txt").write_text(f"content {index}", encoding="utf-8")
+    decide = evolving(
+        lambda step: (
+            ModelDecision(thought="read", tool="read_file", arguments={"path": f"f{step % 4}.txt"})
+            if step <= 4
+            else ModelDecision(thought="done", final="ok")
+        )
+    )
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=10),
+        no_progress_window=3,
+    )
+
+    assert run.stop is AgentStop.FINAL
+
+
+def test_ping_pong_between_two_actions_is_detected(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text("a", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("b", encoding="utf-8")
+    decide = evolving(
+        lambda step: ModelDecision(
+            thought="ping",
+            tool="read_file",
+            arguments={"path": "a.txt" if step % 2 else "b.txt"},
+        )
+    )
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=20),
+        max_repeats=2,
+    )
+
+    assert run.stop is AgentStop.LOOP
+
+
+def test_a_raising_tool_is_an_observation(tmp_path: Path) -> None:
+    registry = make_registry(tmp_path)
+
+    def boom(args):
+        raise RuntimeError("tool bug")
+
+    registry.register(
+        ToolSpec(
+            name="boom",
+            description="always fails",
+            effect=ToolEffect.READ,
+            run=boom,
+        )
+    )
+    decide = scripted(
+        [
+            ModelDecision(thought="boom", tool="boom", arguments={}),
+            ModelDecision(thought="done", final="пережил ошибку"),
+        ]
+    )
+
+    run = run_loop(decide=decide, registry=registry, budget=Budget(max_steps=5))
+
+    assert run.stop is AgentStop.FINAL
+    assert any("tool bug" in observation for observation in run.observations)
+
+
+def test_an_unknown_tool_is_feedback_not_a_crash(tmp_path: Path) -> None:
+    decide = scripted(
+        [
+            ModelDecision(thought="?", tool="bash", arguments={}),
+            ModelDecision(thought="done", final="ок"),
+        ]
+    )
+
+    run = run_loop(
+        decide=decide,
         registry=make_registry(tmp_path),
         budget=Budget(max_steps=5),
     )
 
-    assert run.stop is AgentStop.ERROR
-    assert "bash" in run.reason
+    assert run.stop is AgentStop.FINAL
+    assert any("unknown tool" in observation for observation in run.observations)
+
+
+def test_should_stop_cancels_the_loop(tmp_path: Path) -> None:
+    decide = evolving(
+        lambda step: ModelDecision(
+            thought="x", tool="write_file", arguments={"path": f"f{step}.txt", "content": "x"}
+        )
+    )
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=20),
+        should_stop=lambda: True,
+    )
+
+    assert run.stop is AgentStop.CANCELLED

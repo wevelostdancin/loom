@@ -57,5 +57,62 @@ def test_specs_are_prompt_ready_without_handlers(tmp_path: Path) -> None:
         "glob",
         "grep",
     }
-    assert all("description" in spec and "effect" in spec for spec in specs)
+    assert all("description" in spec and "parameters" in spec for spec in specs)
+    read_spec = next(spec for spec in specs if spec["name"] == "read_file")
+    assert read_spec["parameters"]["required"] == ["path"]
+    assert "path" in read_spec["parameters"]["properties"]
     assert all("run" not in spec and "handler" not in spec for spec in specs)
+
+
+def test_symlink_targets_do_not_escape_the_workspace(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("TOPSECRET", encoding="utf-8")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "link.txt").symlink_to(secret)
+    (workspace / "ok.txt").write_text("hello", encoding="utf-8")
+    files = WorkspaceFiles(workspace)
+
+    assert "TOPSECRET" not in files.grep({"pattern": "TOPSECRET"}).output
+    listed = files.glob({"pattern": "**/*.txt"}).output.splitlines()
+    assert "link.txt" not in listed
+    assert "ok.txt" in listed
+
+
+def test_reads_and_writes_are_capped(tmp_path: Path) -> None:
+    files = WorkspaceFiles(tmp_path)
+    (tmp_path / "big.txt").write_text("x" * 100_000, encoding="utf-8")
+
+    read = files.read_file({"path": "big.txt"})
+    assert read.ok and len(read.output) <= 20_100 and "truncated" in read.output
+
+    written = files.write_file({"path": "huge.txt", "content": "x" * 1_000_001})
+    assert written.ok is False
+    assert "too large" in (written.error or "").lower()
+
+
+def test_errors_do_not_leak_absolute_paths(tmp_path: Path) -> None:
+    result = WorkspaceFiles(tmp_path).read_file({"path": "missing.txt"})
+
+    assert result.ok is False
+    assert str(tmp_path) not in (result.error or "")
+
+
+def test_grep_of_a_missing_path_is_an_error(tmp_path: Path) -> None:
+    result = WorkspaceFiles(tmp_path).grep({"pattern": "x", "path": "nope"})
+
+    assert result.ok is False
+
+
+def test_declared_read_roots_are_readable_but_not_writable(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "reads.fastq").write_text("@r1\nACGT\n+\nIIII\n", encoding="utf-8")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    files = WorkspaceFiles(workspace, read_roots=(data,))
+
+    assert files.read_file({"path": str(data / "reads.fastq")}).ok
+    assert files.write_file({"path": str(data / "new.txt"), "content": "x"}).ok is False

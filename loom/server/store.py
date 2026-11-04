@@ -41,6 +41,7 @@ FACT_KINDS = frozenset(
         "snapshot",
         "data_profile",
         "agent_state",
+        "profile_report",
         "sequence_compatibility",
         "decision",
         "reference",
@@ -1071,6 +1072,7 @@ class SessionStore:
                     "artifacts",
                     "costs",
                     "events",
+                    "decisions",
                     "share_links",
                     "assistant_outputs",
                 ):

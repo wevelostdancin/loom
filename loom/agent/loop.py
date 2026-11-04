@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
 from loom.agent.budget import Budget, BudgetExceeded
-from loom.agent.tools.base import ToolRegistry
+from loom.agent.tools.base import ToolRegistry, ToolResult
 
 __all__ = ["AgentRun", "AgentStop", "LoopState", "ModelDecision", "run_loop"]
 
@@ -28,6 +29,7 @@ class AgentStop(StrEnum):
     NO_PROGRESS = "no_progress"
     ERROR = "error"
     PAUSED = "paused"
+    CANCELLED = "cancelled"
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,7 @@ def run_loop(
     skill: str | None = None,
     state: LoopState | None = None,
     pause_before: Callable[[LoopState], bool] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> AgentRun:
     """Run until the model finishes, the budget is spent, or progress stalls.
 
@@ -102,6 +105,8 @@ def run_loop(
     previous_hash: str | None = state.previous_hash
     repeats = state.repeats
     idle = state.idle
+    seen_outputs: set[str] = set()
+    recent_hashes: deque[str] = deque(maxlen=max(2, 2 * max_repeats + 2))
 
     def snapshot() -> LoopState:
         state.observations = list(observations)
@@ -132,6 +137,8 @@ def run_loop(
         )
 
     while True:
+        if should_stop is not None and should_stop():
+            return stop(AgentStop.CANCELLED, "cancelled by the operator")
         if pause_before is not None and pause_before(snapshot()):
             record(
                 {
@@ -153,7 +160,10 @@ def run_loop(
         except BudgetExceeded as exc:
             return stop(AgentStop.BUDGET, exc.reason)
 
-        decision = decide(list(observations))
+        try:
+            decision = decide(list(observations))
+        except Exception as exc:  # a provider error must not lose the stop reason
+            return stop(AgentStop.ERROR, f"model call failed: {exc}")
         budget.charge_step(decision.cost_usd)
 
         if decision.final is not None:
@@ -183,19 +193,36 @@ def run_loop(
         try:
             spec = registry.get(tool)
         except KeyError as exc:
-            return stop(AgentStop.ERROR, str(exc))
+            # A hallucinated name is feedback, not a fatal error: the model can
+            # correct itself, and the repeat guard bounds the attempts.
+            record(
+                {
+                    "kind": "tool_call",
+                    "tool": tool,
+                    "action": tool,
+                    "outcome": "error",
+                    "rationale": str(exc),
+                }
+            )
+            observations.append(f"{tool}: error: {exc}")
+            idle = 0
+            continue
 
         action_hash = _action_hash(tool, decision.arguments)
         repeats = repeats + 1 if action_hash == previous_hash else 1
         previous_hash = action_hash
-        if repeats > max_repeats:
+        recent_hashes.append(action_hash)
+        if recent_hashes.count(action_hash) > max_repeats:
             return stop(
                 AgentStop.LOOP,
-                f"the same action was repeated {repeats} times without a decision",
+                f"the same action was repeated {recent_hashes.count(action_hash)} times",
                 inputs_hash=action_hash,
             )
 
-        result = spec.run(decision.arguments)
+        try:
+            result = spec.run(decision.arguments)
+        except Exception as exc:  # a tool bug is an observation, not a crash
+            result = ToolResult(ok=False, error=f"{tool} failed: {exc}")
         budget.charge_tool_call()
         record(
             {
@@ -212,7 +239,10 @@ def run_loop(
         )
         observations.append(f"{tool}: {result.output if result.ok else result.error}")
 
-        idle = 0 if result.artifacts else idle + 1
+        fresh_output = bool(result.ok and result.output and result.output not in seen_outputs)
+        if result.output:
+            seen_outputs.add(result.output)
+        idle = 0 if (result.artifacts or fresh_output) else idle + 1
         if idle >= no_progress_window:
             return stop(
                 AgentStop.NO_PROGRESS,

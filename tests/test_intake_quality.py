@@ -59,7 +59,7 @@ def test_adapter_sequence_is_detected(tmp_path: Path) -> None:
     write_fastq(
         path,
         [
-            ("AGATCGGAAGAGCACACGT", "IIIIIIIIIIIIIIIIIIII"),
+            ("AGATCGGAAGAGCACACGTA", "IIIIIIIIIIIIIIIIIIII"),
             ("TTTTTTTTTTTTTTTTTTTT", "IIIIIIIIIIIIIIIIIIII"),
         ],
     )
@@ -102,3 +102,33 @@ def test_missing_and_empty_files_are_reported_not_raised(tmp_path: Path) -> None
     assert_not_raised = measure_reads(empty)
     assert not assert_not_raised.valid
     assert assert_not_raised.error == "empty"
+
+
+def test_a_corrupt_gzip_stream_is_an_invalid_measurement(tmp_path: Path) -> None:
+    path = tmp_path / "bad.fastq.gz"
+    path.write_bytes(bytes.fromhex("1f8b0800000000000003") + b"\x00" * 20)
+
+    quality = measure_reads(path)
+
+    assert not quality.valid
+    assert quality.error in {"unreadable", "malformed"}
+
+
+def test_a_fasta_named_as_fastq_is_malformed(tmp_path: Path) -> None:
+    path = tmp_path / "fake.fastq"
+    path.write_text(">seq1\nACGTACGT\n>seq2\nACGTACGT\n", encoding="utf-8")
+
+    quality = measure_reads(path)
+
+    assert not quality.valid
+    assert quality.error == "malformed"
+
+
+def test_mismatched_quality_length_is_malformed(tmp_path: Path) -> None:
+    path = tmp_path / "bad.fastq"
+    path.write_text("@r1\nACGT\n+\nII\n", encoding="utf-8")
+
+    quality = measure_reads(path)
+
+    assert not quality.valid
+    assert quality.error == "malformed"

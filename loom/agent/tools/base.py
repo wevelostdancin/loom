@@ -59,13 +59,24 @@ class ToolRegistry:
             raise KeyError(f"unknown tool {name!r}: known {sorted(self._tools)}") from None
 
     def specs(self) -> list[dict[str, Any]]:
-        """Prompt-facing descriptions: no handlers, no closures."""
-        return [
-            {
-                "name": spec.name,
-                "description": spec.description,
-                "effect": spec.effect.value,
-                "schema": dict(spec.schema),
+        """OpenAI-style function declarations: the model needs the arguments."""
+        result: list[dict[str, Any]] = []
+        for spec in self._tools.values():
+            schema = dict(spec.schema or {})
+            required = [name for name, entry in schema.items() if entry.get("required")]
+            properties = {
+                name: {key: value for key, value in entry.items() if key != "required"}
+                for name, entry in schema.items()
             }
-            for spec in self._tools.values()
-        ]
+            result.append(
+                {
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": {
+                        "type": "object",
+                        "properties": properties,
+                        "required": required,
+                    },
+                }
+            )
+        return result
