@@ -42,6 +42,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from loom import __version__
+from loom.agent.nextflow_worker import build_pipeline_launcher
 from loom.core.config import LoomConfig
 from loom.core.hitl import interaction_type_of
 from loom.explore.models import (
@@ -701,7 +702,13 @@ def create_app(
     )
     app.state.store = SessionStore(app.state.config.db_path)
     app.state.artifacts = LocalStore(app.state.config.artifact_root)
-    app.state.service = service or SessionRunnerService(app.state.store, app.state.config)
+    # Production agent sessions need the real Nextflow worker: without it the
+    # loop gets file tools only (docs/agent-auto.md §6, backlog п. 4).
+    app.state.service = service or SessionRunnerService(
+        app.state.store,
+        app.state.config,
+        pipeline_launcher=build_pipeline_launcher(app.state.config),
+    )
 
     # Optional bearer-token auth (audit fix #1): the token is read once at app
     # creation from ``LoomConfig.api_token`` (env override ``LOOM_API_TOKEN``).

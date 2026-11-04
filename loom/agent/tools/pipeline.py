@@ -134,16 +134,33 @@ class PipelineTools:
         return ToolResult(ok=True, output=text)
 
     def register(self, registry: ToolRegistry) -> None:
+        known = ", ".join(sorted(self.pipelines)) or "none"
         registry.register(
             ToolSpec(
                 name="run_pipeline",
-                description="Launch a registered pipeline on workspace inputs; returns a run id.",
+                description=(
+                    "Launch a registered pipeline on workspace inputs; returns a run id. "
+                    f"Known pipelines: {known}."
+                ),
                 effect=ToolEffect.COMPUTE,
                 run=self.run_pipeline,
                 schema={
-                    "pipeline": {"type": "string", "required": True},
-                    "params": {"type": "object"},
-                    "inputs": {"type": "object"},
+                    "pipeline": {
+                        "type": "string",
+                        "required": True,
+                        "description": "Registry name from the known-pipeline list.",
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": "Manifest parameter overrides, e.g. min_quality / min_length.",
+                    },
+                    "inputs": {
+                        "type": "object",
+                        "description": (
+                            "Input name -> path: the selected data directory or an earlier "
+                            "step's output (the work dir is printed by read_logs)."
+                        ),
+                    },
                 },
             )
         )
@@ -151,7 +168,10 @@ class PipelineTools:
             registry.register(
                 ToolSpec(
                     name="wait_run",
-                    description="Wait until a launched run is done or failed (bounded timeout).",
+                    description=(
+                        "Wait until a launched run is done or failed (bounded timeout; "
+                        "pass timeout_s close to 120 for a real Nextflow run)."
+                    ),
                     effect=ToolEffect.READ,
                     run=self.wait_run,
                     schema={
@@ -164,7 +184,7 @@ class PipelineTools:
             registry.register(
                 ToolSpec(
                     name="read_logs",
-                    description="Read the tail of a run's log.",
+                    description="Read a run's log tail and its published result files.",
                     effect=ToolEffect.READ,
                     run=self.read_logs,
                     schema={"run_id": {"type": "string", "required": True}},

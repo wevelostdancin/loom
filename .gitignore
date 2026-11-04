@@ -28,6 +28,8 @@ uv-cache/
 .superpowers/
 .DS_Store
 **/.DS_Store
+# Local BuildKit config for docker compose build in a sandboxed shell.
+.docker/
 
 # ------------------------------------------------------------------ runtime artefacts
 # `loom run` / `loom serve` / the test suite and compose produce these.

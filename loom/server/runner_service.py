@@ -104,6 +104,28 @@ _ADMISSION_KINDS = {
     "mixed_layout": "correction",
 }
 
+#: Tool-use protocol of the agent loop (§5, §6). The task text says what to do;
+#: this says how the tools are driven, and that the answer is a final message —
+#: without it the loop wanders over an empty workspace and stops with no report.
+_AGENT_SYSTEM_PROMPT = """Ты биоинструментальный агент платформы Loom.
+
+Инструменты:
+- read_file / list_dir / glob / write_file — файлы сессионного workspace;
+- run_pipeline(pipeline, params, inputs) — запуск пайплайна реестра, возвращает run_id;
+- wait_run(run_id, timeout_s=120) — дождаться конца прогона;
+- read_logs(run_id) — хвост лога прогона, путь work dir и таблицы результатов.
+
+Правила:
+- числа для отчёта бери только из read_logs или файлов; не выдумывай метрики;
+- ключ входа бери из карточки пайплайна (например fastq: <каталог>), а не input;
+- цепочку продолжай по пути work dir из read_logs, а не по исходному каталогу;
+- входные данные читай по пути из строки "Данные"; сам workspace пуст;
+- не читай сами FASTQ (это бинарные gzip): числа даёт QC-пайплайн;
+- лишние пайплайны не запускай: хватает шагов из задания;
+- как только числа по всем шагам собраны, сразу верни ФИНАЛЬНЫЙ ответ —
+  отчёт на русском с шагами, числами и ограничениями.
+"""
+
 
 class SnapshotChanged(RuntimeError):
     """The input changed after admission: the run must not start (invariant 7)."""
@@ -231,6 +253,9 @@ class SessionRunnerService:
         # process (set by the traced runner wrapper, popped when it returns);
         # sessions cancelled while their graph is still draining.
         self._active_run_ids: dict[str, str] = {}
+        # Agent path: every run id the loop launched, so a session cancel also
+        # stops the pipeline that is running in the background launcher.
+        self._agent_run_ids: dict[str, set[str]] = {}
         self._cancelled: set[str] = set()
         # T5.2: per-session lock making approve/reject/start atomic
         # (check → clear → update_status → _submit); the guard protects the
@@ -445,6 +470,7 @@ class SessionRunnerService:
             handle = nextflow_runner.get_active_run(run_id)
             if handle is not None:
                 nextflow_runner.cancel(handle)
+        self._cancel_agent_runs(session_id)
         # T5.8: only a graph still in flight drains through _finish (which
         # discards the entry); pending/waiting_hitl sessions never do, so
         # recording them would grow this set without bound.
@@ -909,6 +935,12 @@ class SessionRunnerService:
             f"{task}\n\nДанные: {data_dir} (эти пути можно читать, но не менять).\n"
             f"Файлы: {', '.join(files) if files else 'нет'}"
         )
+        profile = self._profile_summary(session_id)
+        if profile:
+            task = f"{task}\n\nПрофиль данных (посчитан до запуска, используй в отчёте):\n{profile}"
+        guide = self._pipeline_guide()
+        if guide:
+            task = f"{task}\n\nПайплайны этой сборки (run_pipeline):\n{guide}"
         workspace = Path(self.config.artifact_root) / session_id / "workspace"
         stored = self.store.get_fact(session_id, "agent_state")
         state: LoopState | None = None
@@ -921,21 +953,27 @@ class SessionRunnerService:
             if self.config.agent_mode == "manual"
             else None
         )
+        # A chained step consumes the previous step's published outputs, so the
+        # launcher work root is readable for the loop (read-only: writes stay in
+        # the session workspace).
+        work_root = getattr(self._pipeline_launcher, "work_root", None)
+        read_roots = (data_dir, Path(work_root)) if work_root is not None else (data_dir,)
         registry = ToolRegistry()
-        WorkspaceFiles(workspace, read_roots=(data_dir,)).register(registry)
+        WorkspaceFiles(workspace, read_roots=read_roots).register(registry)
         if self._pipeline_launcher is not None:
             try:
                 index = RegistryIndex(self.config.registry_path)
                 known = frozenset(spec.name for spec in index.all_specs())
             except (FileNotFoundError, ValueError):
                 known = frozenset()
+            input_roots = (data_dir, *read_roots)
             PipelineTools(
                 known_pipelines=known,
                 workspace=workspace,
-                launch=self._pipeline_launcher.launch,
+                launch=self._track_agent_run(session_id),
                 status_of=self._pipeline_launcher.status,
                 logs_of=self._pipeline_launcher.logs,
-                input_roots=(data_dir,),
+                input_roots=input_roots,
             ).register(registry)
         result = run_agent_session(
             store=self.store,
@@ -1000,6 +1038,71 @@ class SessionRunnerService:
         self.store.update_status(session_id, "done")
         self._cleanup_session(session_id)
 
+    def _profile_summary(self, session_id: str) -> str | None:
+        """Compact profile card for the agent prompt (already stored as a fact)."""
+        stored = self.store.get_fact(session_id, "profile_report")
+        if not stored:
+            return None
+        report = dict(stored.get("report") or {})
+        lines = [
+            f"вид: {report.get('kind')}, раскладка: {report.get('layout')}, "
+            f"образцов: {report.get('n_samples')}, длина чтения: {report.get('read_length')}, "
+            f"Q30: {report.get('q30_fraction')}, GC: {report.get('gc_fraction')}",
+        ]
+        for risk in report.get("risks") or []:
+            lines.append(f"риск [{risk.get('level')}] {risk.get('code')}: {risk.get('message')}")
+        for line in report.get("summary") or []:
+            lines.append(str(line))
+        return "\n".join(lines)
+
+    def _pipeline_guide(self) -> str:
+        """Container-free pipelines of this repository with inputs and params.
+
+        Only the local .nf scripts (pipelines/local) are advertised: they run
+        on this host with python3, no images and no network, so the agent can
+        chain them. A remote nf-core pipeline or a samplesheet-based script
+        would fail (or pull gigabytes) and is deliberately not suggested here.
+        """
+        try:
+            specs = RegistryIndex(self.config.registry_path).all_specs()
+        except (FileNotFoundError, ValueError):
+            return ""
+        lines: list[str] = []
+        for spec in sorted(specs, key=lambda item: item.name):
+            if not spec.nextflow.pipeline.startswith("pipelines/local/"):
+                continue
+            inputs = f", inputs: {spec.input_types[0]}" if spec.input_types else ""
+            params = (
+                ", ".join(f"{param.name}={param.default}" for param in spec.parameters) or "нет"
+            )
+            lines.append(f"- {spec.name} [{spec.analysis_type.value}]{inputs}; params: {params}")
+        return "\n".join(lines)
+
+    def _track_agent_run(self, session_id: str) -> Callable[..., str]:
+        """Wrap the launcher so a session cancel can stop the agent's runs."""
+
+        def launch(pipeline: str, params: Any, inputs: Any) -> str:
+            run_id = self._pipeline_launcher.launch(pipeline, params, inputs)
+            self._agent_run_ids.setdefault(session_id, set()).add(str(run_id))
+            return str(run_id)
+
+        return launch
+
+    def _cancel_agent_runs(self, session_id: str) -> None:
+        """Cancel the Nextflow runs the agent loop launched for this session.
+
+        Only the real worker guarantees ``cancel``; an injected test double
+        without one is skipped.
+        """
+        cancel = getattr(self._pipeline_launcher, "cancel", None)
+        if cancel is None:
+            return
+        for run_id in self._agent_run_ids.get(session_id, set()):
+            try:
+                cancel(run_id)
+            except Exception:
+                logger.exception("session %s: could not cancel agent run %s", session_id, run_id)
+
     def _build_decider(self, session_id: str, task: str, registry: ToolRegistry) -> Any:
         """Bind the configured chat model to the tool schemas of this session."""
         from loom.agent.model import ChatModelDecider
@@ -1014,7 +1117,13 @@ class SessionRunnerService:
             tokens = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
             return tokens / 1000.0 * price_per_1k
 
-        return ChatModelDecider(model, task=task, tools=registry.specs(), cost_of=cost_of).decide
+        return ChatModelDecider(
+            model,
+            task=task,
+            tools=registry.specs(),
+            system=_AGENT_SYSTEM_PROMPT,
+            cost_of=cost_of,
+        ).decide
 
     def _pause_for_profile(self, session_id: str, report: ProfileReport) -> None:
         """Manual mode: show the profile report and wait for the human (§3.3)."""
@@ -1287,6 +1396,7 @@ class SessionRunnerService:
         self._futures.pop(session_id, None)
         self._step_log.pop(session_id, None)
         self._cancelled.discard(session_id)
+        self._agent_run_ids.pop(session_id, None)
 
     def _record_hitl(self, session_id: str, snapshot: Any) -> None:
         """Persist the pending HITL point and pause the session (§4, §11)."""

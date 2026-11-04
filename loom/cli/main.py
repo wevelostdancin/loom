@@ -187,6 +187,7 @@ def _execute_analysis(
     API uses. HITL pauses are resolved interactively through the service;
     the report is read from the artifact store at the end.
     """
+    from loom.agent.nextflow_worker import build_pipeline_launcher
     from loom.queue.worker import INTERACTIVE_PRIORITY, run_once
     from loom.server.runner_service import SessionRunnerService
     from loom.server.store import SessionStore
@@ -205,6 +206,7 @@ def _execute_analysis(
             config,
             llm=_build_llm(config),
             runner_fn=_build_runner_fn(config),
+            pipeline_launcher=build_pipeline_launcher(config),
         )
         store.create_session(
             session_id,
@@ -665,6 +667,7 @@ def worker(
     Used by docker-compose to scale workers independently of the API
     process; both share the durable sqlite queue (§11).
     """
+    from loom.agent.nextflow_worker import build_pipeline_launcher
     from loom.queue.worker import worker_loop
     from loom.server.api import configure_json_logging
     from loom.server.runner_service import SessionRunnerService
@@ -673,7 +676,8 @@ def worker(
     configure_json_logging()  # T15: one-JSON-per-line logs
     config = LoomConfig()
     store = SessionStore(config.db_path)
-    service = SessionRunnerService(store, config)
+    # The worker owns the agent's Nextflow launches (docs/agent-auto.md §6).
+    service = SessionRunnerService(store, config, pipeline_launcher=build_pipeline_launcher(config))
     try:
         worker_loop(store, service, config, interval_s=interval_s)
     finally:
