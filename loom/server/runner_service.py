@@ -48,6 +48,7 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 
 from loom.agent.budget import Budget
+from loom.agent.loop import LoopState
 from loom.agent.session import run_agent_session
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.files import WorkspaceFiles
@@ -312,9 +313,11 @@ class SessionRunnerService:
                 # Human override: the QC gate is acknowledged, the main run
                 # proceeds even when the QC verdict was warn/fail.
                 payload["qc_approved"] = True
-            # An admission pause happens before the graph exists: approving it
-            # re-runs the snapshot check and only then starts the run.
-            mode = _MODE_START if type == "admission" else _MODE_RESUME
+            # Pauses that happen before the graph exists (admission, the
+            # profile report, an agent step) re-enter the start path, which is
+            # idempotent: facts already recorded are not recomputed.
+            pre_graph = {"admission", "profile_report", "agent_step"}
+            mode = _MODE_START if type in pre_graph else _MODE_RESUME
             self._submit(session_id, mode, approve_content=payload)
 
     def reject(self, session_id: str, type: str, comment: str) -> None:
@@ -871,6 +874,17 @@ class SessionRunnerService:
             raise ValueError("agent mode needs a data directory on the session")
         task = str(session.get("task_text") or "Профилируй данные и отчитайся.")
         workspace = Path(self.config.artifact_root) / session_id / "workspace"
+        stored = self.store.get_fact(session_id, "agent_state")
+        state: LoopState | None = None
+        resume_steps = 0
+        if stored and stored.get("paused"):
+            state = LoopState(**(stored.get("state") or {}))
+            resume_steps = state.steps
+        pause_before = (
+            (lambda current: current.steps > resume_steps)
+            if self.config.agent_mode == "manual"
+            else None
+        )
         registry = ToolRegistry()
         WorkspaceFiles(workspace).register(registry)
         if self._pipeline_launcher is not None:
@@ -898,7 +912,26 @@ class SessionRunnerService:
             ),
             decider=self._build_decider(session_id, task, registry),
             registry=registry,
+            state=state,
+            pause_before=pause_before,
         )
+        if result.stop.value == "paused":
+            self.store.set_fact(
+                session_id,
+                "agent_state",
+                {"paused": True, "state": dataclasses.asdict(result.state)},  # type: ignore[arg-type]
+            )
+            content = {
+                "steps": result.steps,
+                "observations": list(result.observations[-5:]),
+            }
+            self.store.set_pending(
+                session_id, "agent_step", json.dumps(content, ensure_ascii=False)
+            )
+            self.store.update_status(session_id, "waiting_hitl")
+            self.events.publish(session_id, "hitl_pending", pending_payload("agent_step", content))
+            return
+        self.store.set_fact(session_id, "agent_state", {"paused": False})
         if result.final is None:
             raise RuntimeError(f"agent stopped: {result.reason}")
         self.store.set_fact(
@@ -1058,7 +1091,7 @@ class SessionRunnerService:
             return
         # Auto mode with the agent runtime on (docs/agent-auto.md §4): the loop
         # replaces the graph instead of driving it.
-        if self.config.agent_loop and mode == _MODE_START and self.config.agent_mode == "auto":
+        if self.config.agent_loop and mode == _MODE_START:
             try:
                 self._run_agent(session_id)
             except Exception as exc:

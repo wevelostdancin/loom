@@ -40,6 +40,7 @@ FACT_KINDS = frozenset(
     {
         "snapshot",
         "data_profile",
+        "agent_state",
         "sequence_compatibility",
         "decision",
         "reference",

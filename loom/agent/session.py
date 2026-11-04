@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from loom.agent.budget import Budget
-from loom.agent.loop import AgentRun, ModelDecision, run_loop
+from loom.agent.loop import AgentRun, LoopState, ModelDecision, run_loop
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.files import WorkspaceFiles
 from loom.server.events import EventBus
@@ -45,6 +45,8 @@ def run_agent_session(
     decider: Decider,
     registry: ToolRegistry | None = None,
     skill: str | None = None,
+    state: LoopState | None = None,
+    pause_before: Callable[[LoopState], bool] | None = None,
 ) -> AgentRun:
     """Run the loop for one session, journaling every decision as it happens."""
     workspace = Path(workspace)
@@ -73,4 +75,6 @@ def run_agent_session(
         budget=budget,
         journal=journal,
         skill=skill,
+        state=state,
+        pause_before=pause_before,
     )

@@ -16,7 +16,7 @@ from typing import Any
 from loom.agent.budget import Budget, BudgetExceeded
 from loom.agent.tools.base import ToolRegistry
 
-__all__ = ["AgentRun", "AgentStop", "ModelDecision", "run_loop"]
+__all__ = ["AgentRun", "AgentStop", "LoopState", "ModelDecision", "run_loop"]
 
 
 class AgentStop(StrEnum):
@@ -27,6 +27,7 @@ class AgentStop(StrEnum):
     LOOP = "loop"
     NO_PROGRESS = "no_progress"
     ERROR = "error"
+    PAUSED = "paused"
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,19 @@ class ModelDecision:
     cost_usd: float = 0.0
 
 
+@dataclass
+class LoopState:
+    """Everything needed to resume a paused manual run exactly where it stopped."""
+
+    observations: list[str] = field(default_factory=list)
+    steps: int = 0
+    spent_usd: float = 0.0
+    tool_calls: int = 0
+    previous_hash: str | None = None
+    repeats: int = 0
+    idle: int = 0
+
+
 @dataclass(frozen=True)
 class AgentRun:
     """Outcome of one loop: why it stopped, what it saw, what it answered."""
@@ -49,6 +63,7 @@ class AgentRun:
     steps: int
     final: str | None = None
     observations: tuple[str, ...] = ()
+    state: LoopState | None = None
 
 
 def _action_hash(tool: str, arguments: Mapping[str, Any]) -> str:
@@ -70,13 +85,33 @@ def run_loop(
     max_repeats: int = 2,
     no_progress_window: int = 3,
     skill: str | None = None,
+    state: LoopState | None = None,
+    pause_before: Callable[[LoopState], bool] | None = None,
 ) -> AgentRun:
-    """Run until the model finishes, the budget is spent, or progress stalls."""
+    """Run until the model finishes, the budget is spent, or progress stalls.
+
+    ``state`` resumes a paused run; ``pause_before`` asks whether to stop before
+    the next model call (manual mode pauses after every executed step).
+    """
     record = journal or (lambda row: None)
-    observations: list[str] = []
-    previous_hash: str | None = None
-    repeats = 0
-    idle = 0
+    state = state or LoopState()
+    budget.steps = state.steps
+    budget.spent_usd = state.spent_usd
+    budget.tool_calls = state.tool_calls
+    observations: list[str] = list(state.observations)
+    previous_hash: str | None = state.previous_hash
+    repeats = state.repeats
+    idle = state.idle
+
+    def snapshot() -> LoopState:
+        state.observations = list(observations)
+        state.steps = budget.steps
+        state.spent_usd = budget.spent_usd
+        state.tool_calls = budget.tool_calls
+        state.previous_hash = previous_hash
+        state.repeats = repeats
+        state.idle = idle
+        return state
 
     def stop(kind: AgentStop, reason: str, **extra: Any) -> AgentRun:
         record(
@@ -89,10 +124,30 @@ def run_loop(
             }
         )
         return AgentRun(
-            stop=kind, reason=reason, steps=budget.steps, observations=tuple(observations)
+            stop=kind,
+            reason=reason,
+            steps=budget.steps,
+            observations=tuple(observations),
+            state=snapshot(),
         )
 
     while True:
+        if pause_before is not None and pause_before(snapshot()):
+            record(
+                {
+                    "kind": "stop",
+                    "action": "paused",
+                    "outcome": "paused",
+                    "rationale": "manual mode: waiting for the human",
+                }
+            )
+            return AgentRun(
+                stop=AgentStop.PAUSED,
+                reason="manual mode paused after the last step",
+                steps=budget.steps,
+                observations=tuple(observations),
+                state=snapshot(),
+            )
         try:
             budget.check()
         except BudgetExceeded as exc:
@@ -118,6 +173,7 @@ def run_loop(
                 steps=budget.steps,
                 final=decision.final,
                 observations=tuple(observations),
+                state=snapshot(),
             )
 
         if not decision.tool:

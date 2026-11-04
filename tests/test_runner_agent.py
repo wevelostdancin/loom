@@ -163,3 +163,53 @@ def test_the_old_graph_path_stays_default(tmp_path: Path, monkeypatch) -> None:
     session = store.get_session("s1")
     assert session is not None and session["status"] == "failed"
     assert store.decisions("s1")[0]["action"] == "profile"
+
+
+def test_manual_mode_pauses_after_each_agent_step(tmp_path: Path, monkeypatch) -> None:
+    _config, store, service = make_service(tmp_path, agent_mode="manual")
+    seed(store, tmp_path)
+    decisions = iter(
+        [
+            ModelDecision(
+                thought="шаг 1",
+                tool="write_file",
+                arguments={"path": "one.txt", "content": "1"},
+            ),
+            ModelDecision(
+                thought="шаг 2",
+                tool="write_file",
+                arguments={"path": "two.txt", "content": "2"},
+            ),
+            ModelDecision(thought="готово", final="отчёт готов"),
+        ]
+    )
+    monkeypatch.setattr(
+        service,
+        "_build_decider",
+        lambda session_id, task, registry: lambda observations: next(decisions),
+    )
+    try:
+        service._execute_inner("s1", "start")
+        pending = store.get_pending("s1")
+        assert pending is not None and pending["type"] == "profile_report"
+
+        service.approve("s1", "profile_report")
+        service.wait("s1", timeout=5)
+        pending = store.get_pending("s1")
+        assert pending is not None and pending["type"] == "agent_step"
+        assert "write_file" in [row["action"] for row in store.decisions("s1")]
+
+        service.approve("s1", "agent_step")
+        service.wait("s1", timeout=5)
+        assert store.get_pending("s1") is not None  # paused again after step 2
+
+        service.approve("s1", "agent_step")
+        service.wait("s1", timeout=5)
+    finally:
+        service.shutdown()
+
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "done"
+    actions = [row["action"] for row in store.decisions("s1")]
+    assert actions.count("write_file") == 2
+    assert actions[-1] == "final"
