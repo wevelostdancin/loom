@@ -1,0 +1,81 @@
+"""Adapt a LangChain chat model into loop decisions (docs/agent-auto.md §5).
+
+The adapter owns the conversation: the loop only reports observations, and the
+new ones are sent back as tool results correlated with the last tool-call id.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+
+from loom.agent.loop import ModelDecision
+
+__all__ = ["ChatModelDecider"]
+
+#: usage metadata (or None) -> USD for this call
+PriceOf = Callable[[Mapping[str, Any] | None], float]
+
+
+def _text(response: Any) -> str:
+    content = getattr(response, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(
+            part if isinstance(part, str) else str(part.get("text", ""))
+            for part in content
+            if isinstance(part, (str, dict))
+        ).strip()
+    return str(content or "")
+
+
+class ChatModelDecider:
+    """One chat model, one conversation, one decision per ``decide`` call."""
+
+    def __init__(
+        self,
+        model: Any,
+        *,
+        task: str,
+        tools: Sequence[Mapping[str, Any]] = (),
+        system: str = "",
+        cost_of: PriceOf | None = None,
+    ) -> None:
+        self._model = model.bind_tools(list(tools)) if tools else model
+        self._cost_of = cost_of or (lambda usage: 0.0)
+        self._messages: list[Any] = []
+        if system:
+            self._messages.append(SystemMessage(content=system))
+        self._messages.append(HumanMessage(content=task))
+        self._seen = 0
+        self._last_call_id: str | None = None
+
+    def decide(self, observations: Sequence[str]) -> ModelDecision:
+        """Send new observations to the model and return its next step."""
+        while self._seen < len(observations):
+            self._messages.append(
+                ToolMessage(
+                    content=observations[self._seen],
+                    tool_call_id=self._last_call_id or "call_0",
+                )
+            )
+            self._seen += 1
+
+        response = self._model.invoke(self._messages)
+        self._messages.append(response)
+        cost = self._cost_of(getattr(response, "usage_metadata", None))
+        calls = getattr(response, "tool_calls", None) or []
+        if calls:
+            call = calls[0]
+            self._last_call_id = call.get("id")
+            return ModelDecision(
+                thought=_text(response),
+                tool=call.get("name"),
+                arguments=dict(call.get("args") or {}),
+                cost_usd=cost,
+            )
+        text = _text(response)
+        return ModelDecision(thought=text, final=text, cost_usd=cost)
