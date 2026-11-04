@@ -59,11 +59,14 @@ from loom.core.sandbox import sandbox_policy_for
 from loom.decision.preflight import admission_decision
 from loom.explore.models import POLICY_VERSION, Decision, DecisionAction
 from loom.intake.profile import build_profile
+from loom.intake.profiling import profile_dataset
+from loom.intake.report import ProfileReport
 from loom.intake.snapshot import DatasetSnapshot, build_snapshot, check_snapshot
 from loom.llm.cost import (
     CostTrackingLLM,
     detect_provider,
 )
+from loom.provenance.artifacts import LocalStore
 from loom.provenance.finalize import finalize_provenance
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import SCHEMA_VERSION, AnalysisSpec, PipelineSpec
@@ -808,6 +811,59 @@ class SessionRunnerService:
         self._refuse(session_id, decision)
         return False
 
+    def _profile(self, session_id: str) -> ProfileReport | None:
+        """Profile the input folder before the graph (docs/agent-auto.md §3.1).
+
+        Idempotent: an existing ``data_profile`` fact means this session was
+        already profiled (a restart or an admission approval), so the graph
+        continues instead of paying for a second pass over the files.
+        """
+        if not self.config.agent_profiling:
+            return None
+        session = self.store.get_session(session_id) or {}
+        data_dir = session.get("data_dir")
+        if not data_dir:
+            return None
+        if self.store.get_fact(session_id, "data_profile") is not None:
+            return None
+        result = profile_dataset(
+            data_dir,
+            task_text=session.get("task_text"),
+            session_id=session_id,
+            artifact_store=LocalStore(self.config.artifact_root),
+        )
+        self.store.set_fact(session_id, "data_profile", result.profile.model_dump(mode="json"))
+        self.store.record_decision(
+            session_id,
+            kind="step",
+            action="profile",
+            tool="profiling",
+            rationale="measure the input before any compute",
+            artifacts=list(result.artifacts),
+        )
+        self.events.publish(
+            session_id,
+            "profile_report",
+            {
+                "report": result.report.model_dump(mode="json"),
+                "artifacts": list(result.artifacts),
+            },
+        )
+        return result.report
+
+    def _pause_for_profile(self, session_id: str, report: ProfileReport) -> None:
+        """Manual mode: show the profile report and wait for the human (§3.3)."""
+        content = {
+            "report": report.model_dump(mode="json"),
+            "options": [option.model_dump(mode="json") for option in report.options],
+        }
+        self.store.set_pending(
+            session_id, "profile_report", json.dumps(content, ensure_ascii=False)
+        )
+        self.store.update_status(session_id, "waiting_hitl")
+        self.events.publish(session_id, "hitl_pending", pending_payload("profile_report", content))
+        logger.info("session %s: profile report waits for the human", session_id)
+
     def _pause_for_admission(self, session_id: str, decision: Decision) -> None:
         """Pause before compute with what the human has to fix or confirm (D10).
 
@@ -923,6 +979,16 @@ class SessionRunnerService:
                 return
         except Exception as exc:
             self._fail_session(session_id, exc)
+            return
+        # Agent profiling (docs/agent-auto.md §3.1): measure the input and show
+        # the report before the graph. Manual mode stops here for the human.
+        try:
+            report = self._profile(session_id)
+        except Exception as exc:
+            self._fail_session(session_id, exc)
+            return
+        if report is not None and mode == _MODE_START and self.config.agent_mode == "manual":
+            self._pause_for_profile(session_id, report)
             return
         # Context loading and graph construction are part of the run: a failure
         # here (missing provider package, unreadable DB, stale registry entry)

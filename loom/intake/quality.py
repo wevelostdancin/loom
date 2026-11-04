@@ -46,9 +46,10 @@ class ReadQuality:
 
 def _open_binary(path: Path) -> IO[bytes]:
     handle = path.open("rb")
-    if handle.read(2) == _GZIP_MAGIC:
+    magic = handle.read(2)
+    handle.seek(0)  # GzipFile reads the stream from its start
+    if magic == _GZIP_MAGIC:
         return cast(IO[bytes], gzip.GzipFile(fileobj=handle))
-    handle.seek(0)
     return handle
 
 

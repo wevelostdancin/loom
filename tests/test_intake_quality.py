@@ -81,6 +81,17 @@ def test_identical_reads_look_duplicated(tmp_path: Path) -> None:
     assert quality.duplication_estimate > 0.5
 
 
+def test_gzip_reads_are_measured(tmp_path: Path) -> None:
+    path = tmp_path / "sample_R1.fastq.gz"
+    write_fastq(path, [("ACGTACGT", "IIIIIIII")] * 2, gz=True)
+
+    quality = measure_reads(path)
+
+    assert quality.valid
+    assert quality.n_reads_sampled == 2
+    assert quality.q30_fraction == 1.0
+
+
 def test_missing_and_empty_files_are_reported_not_raised(tmp_path: Path) -> None:
     missing = measure_reads(tmp_path / "missing.fastq.gz")
     assert not missing.valid

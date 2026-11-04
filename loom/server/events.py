@@ -35,6 +35,7 @@ EVENT_KINDS = (
     "pipeline_progress",
     "intervention",  # WP4 self-healing intervention record (§2.6)
     "hitl_pending",
+    "profile_report",  # docs/agent-auto.md §3.2: the human-readable profile
     "verdict",
     "error",
     "done",

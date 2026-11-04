@@ -178,6 +178,14 @@ class LoomConfig:
     #: legacy explore path must opt in until the pilot envelope is wired.
     pilot_admission: bool = False
 
+    #: Agent profiling (docs/agent-auto.md §3.1): measure the input folder and
+    #: publish a report before the graph. Off by default so the legacy path is
+    #: untouched until the auto-mode surface lands.
+    agent_profiling: bool = False
+    #: How the agent reports: "auto" runs to the end and reports once,
+    #: "manual" pauses after the profile and after every step.
+    agent_mode: str = "auto"
+
     #: Reference trust policy (docs/pilot.md D3): "curated" allows curated and
     #: user-provided references only; "tofu" additionally offers downloads that
     #: are marked unverified. TOFU never auto-runs: the decision gate asks.
@@ -335,6 +343,22 @@ class LoomConfig:
                 "no",
                 "off",
             }
+        env_agent_profiling = os.getenv("LOOM_AGENT_PROFILING")
+        if env_agent_profiling is not None:
+            self.agent_profiling = env_agent_profiling.strip().lower() not in {
+                "0",
+                "false",
+                "no",
+                "off",
+            }
+        env_agent_mode = os.getenv("LOOM_AGENT_MODE")
+        if env_agent_mode:
+            agent_mode = env_agent_mode.strip().lower()
+            if agent_mode not in {"auto", "manual"}:
+                raise ValueError(
+                    f"LOOM_AGENT_MODE must be 'auto' or 'manual', got {env_agent_mode!r}"
+                )
+            self.agent_mode = agent_mode
         env_demo = os.getenv("LOOM_DEMO_PATH")
         if env_demo:
             self.demo_path = env_demo
@@ -400,6 +424,8 @@ class LoomConfig:
             "hitl_auto_cancel_hours": self.hitl_auto_cancel_hours,
             "explore_requires_pipeline_approval": self.explore_requires_pipeline_approval,
             "pilot_admission": self.pilot_admission,
+            "agent_profiling": self.agent_profiling,
+            "agent_mode": self.agent_mode,
             "reference_policy": self.reference_policy,
             "sandbox_enabled": self.sandbox_enabled,
             "sandbox_allow_shell": self.sandbox_allow_shell,
