@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from loom.agent.budget import Budget
-from loom.agent.loop import AgentStop, ModelDecision, run_loop
+from loom.agent.loop import PROMPT_PREFIX, AgentStop, ModelDecision, run_loop
 from loom.agent.tools.base import ToolEffect, ToolRegistry, ToolSpec
 from loom.agent.tools.files import WorkspaceFiles
 
@@ -116,8 +116,35 @@ def test_loop_stops_without_progress(tmp_path: Path) -> None:
         no_progress_window=3,
     )
 
+    # One recovery prompt (a user turn asking for a final answer) is spent
+    # before the stop: a loop that gathered evidence must be able to report it.
     assert run.stop is AgentStop.NO_PROGRESS
-    assert run.steps == 3
+    assert run.steps == 4
+    assert any(item.startswith(PROMPT_PREFIX) for item in run.observations)
+
+
+def test_a_nudge_lets_a_stuck_loop_finish_with_an_answer(tmp_path: Path) -> None:
+    decisions = [
+        ModelDecision(thought="read", tool="read_file", arguments={"path": f"missing{i}.txt"})
+        for i in range(3)
+    ] + [ModelDecision(thought="итог", final="отчёт по собранному")]
+    calls = {"n": 0}
+
+    def decide(observations: list[str]) -> ModelDecision:
+        index = calls["n"]
+        calls["n"] += 1
+        return decisions[min(index, len(decisions) - 1)]
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=20),
+        no_progress_window=3,
+    )
+
+    assert run.stop is AgentStop.FINAL
+    assert run.final == "отчёт по собранному"
+    assert any(item.startswith(PROMPT_PREFIX) for item in run.observations)
 
 
 def test_cost_is_charged_and_checked_before_the_next_call(tmp_path: Path) -> None:

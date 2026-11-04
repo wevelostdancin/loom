@@ -17,7 +17,26 @@ from typing import Any
 from loom.agent.budget import Budget, BudgetExceeded
 from loom.agent.tools.base import ToolRegistry, ToolResult
 
-__all__ = ["AgentRun", "AgentStop", "LoopState", "ModelDecision", "run_loop"]
+__all__ = [
+    "PROMPT_PREFIX",
+    "AgentRun",
+    "AgentStop",
+    "LoopState",
+    "ModelDecision",
+    "run_loop",
+]
+
+#: Marks an observation that is a prompt for the model, not a tool result.
+#: The adapter sends it as a user turn: reusing the last tool-call id twice is
+#: rejected by providers, and a recovery prompt is not a tool answer.
+PROMPT_PREFIX = "[[prompt]] "
+
+#: One explicit chance to answer with the evidence already gathered (the
+#: no-progress guard otherwise kills a session that is about to report).
+NO_PROGRESS_NUDGE = (
+    "Нет новых данных уже несколько шагов. Не вызывай инструменты: "
+    "верни финальный ответ по уже собранным наблюдениям."
+)
 
 
 class AgentStop(StrEnum):
@@ -105,6 +124,8 @@ def run_loop(
     previous_hash: str | None = state.previous_hash
     repeats = state.repeats
     idle = state.idle
+    # One recovery prompt per run: a second no-progress step is terminal.
+    nudged = False
     seen_outputs: set[str] = set()
     recent_hashes: deque[str] = deque(maxlen=max(2, 2 * max_repeats + 2))
 
@@ -244,6 +265,14 @@ def run_loop(
             seen_outputs.add(result.output)
         idle = 0 if (result.artifacts or fresh_output) else idle + 1
         if idle >= no_progress_window:
+            if not nudged:
+                # Recovery first (docs/agent-auto.md §9): a stuck loop is told
+                # to report what it already has, and only a second no-progress
+                # step is terminal. Ported from the DSH loop's step-recovery
+                # contract: never drop a turn that could still answer.
+                nudged = True
+                observations.append(PROMPT_PREFIX + NO_PROGRESS_NUDGE)
+                continue
             return stop(
                 AgentStop.NO_PROGRESS,
                 f"{idle} steps in a row produced no new artifacts",

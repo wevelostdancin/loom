@@ -106,3 +106,26 @@ def test_parallel_tool_calls_are_answered_with_stubs() -> None:
 
     answered = [m.tool_call_id for m in model.seen[-1] if isinstance(m, ToolMessage)]
     assert answered == ["call_b", "call_a"]
+
+
+def test_a_recovery_prompt_is_sent_as_a_user_turn_not_a_tool_result() -> None:
+    """The loop's no-progress nudge must not answer the last tool call twice."""
+    from langchain_core.messages import HumanMessage
+
+    from loom.agent.loop import PROMPT_PREFIX
+
+    model = FakeModel(
+        [
+            response("look", [{"name": "list_dir", "args": {}, "id": "call_7"}]),
+            response("отчёт"),
+        ]
+    )
+    decider = ChatModelDecider(model, task="t", cost_of=price)
+
+    assert decider.decide([]).tool == "list_dir"
+    decision = decider.decide([f"{PROMPT_PREFIX}заверши отчётом"])
+
+    assert decision.final == "отчёт"
+    last = model.seen[-1][-1]
+    assert isinstance(last, HumanMessage)
+    assert "заверши отчётом" in str(last.content)

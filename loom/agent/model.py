@@ -11,7 +11,7 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
-from loom.agent.loop import ModelDecision
+from loom.agent.loop import PROMPT_PREFIX, ModelDecision
 
 __all__ = ["ChatModelDecider"]
 
@@ -56,13 +56,19 @@ class ChatModelDecider:
     def decide(self, observations: Sequence[str]) -> ModelDecision:
         """Send new observations to the model and return its next step."""
         while self._seen < len(observations):
+            text = observations[self._seen]
+            self._seen += 1
+            if text.startswith(PROMPT_PREFIX):
+                # A loop-level recovery prompt is a user turn: answering the
+                # last tool call twice is rejected by every provider.
+                self._messages.append(HumanMessage(content=text[len(PROMPT_PREFIX) :]))
+                continue
             self._messages.append(
                 ToolMessage(
-                    content=observations[self._seen],
+                    content=text,
                     tool_call_id=self._last_call_id or "call_0",
                 )
             )
-            self._seen += 1
 
         response = self._model.invoke(self._messages)
         self._messages.append(response)
