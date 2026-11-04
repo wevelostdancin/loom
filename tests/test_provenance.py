@@ -750,3 +750,91 @@ class TestPipelineRunWithoutGroundTruth:
             )
         finally:
             store.close()
+
+
+# --- agent-loop provenance (S4) ---------------------------------------------------------
+
+
+class TestAgentLoopReport:
+    """The agent loop's answer becomes the session report (docs/agent-auto.md §3.2)."""
+
+    def test_report_names_the_answer_and_the_journal(self) -> None:
+        from loom.provenance.report import render_agent_report
+
+        text = render_agent_report(
+            "sess-1",
+            "There are 3 rows.",
+            mode="explore",
+            steps=2,
+            decisions=[
+                {"action": "read_file", "outcome": "ok", "rationale": "look at the CSV"},
+            ],
+            cost="_No LLM usage recorded._",
+        )
+
+        assert text.startswith("# Loom session report")
+        assert "There are 3 rows." in text
+        assert "Exploratory run" in text
+        assert "read_file" in text
+        assert "## Journal" in text
+
+    def test_an_empty_journal_omits_the_section(self) -> None:
+        from loom.provenance.report import render_agent_report
+
+        text = render_agent_report("sess-1", "answer", mode=None, steps=0, decisions=())
+
+        assert "## Journal" not in text
+        assert "## Answer" in text
+
+
+class TestAgentLoopFinalize:
+    """A done agent-loop session leaves a report and a minimal RO-Crate (§14)."""
+
+    def test_finalize_writes_report_and_crate_without_a_verdict(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("LOOM_ARTIFACT_ROOT", raising=False)
+        from loom.provenance.finalize import finalize_agent_run
+        from loom.server.store import SessionStore
+
+        config = LoomConfig(db_path=str(tmp_path / "loom.db"), artifact_root=str(tmp_path))
+        store = SessionStore(config.db_path)
+        try:
+            store.create_session("sess-loop", source="interactive", mode="explore")
+            store.record_decision(
+                "sess-loop",
+                kind="tool_call",
+                action="write_file",
+                tool="write_file",
+                outcome="ok",
+                rationale="save the answer",
+            )
+
+            finalize_agent_run(
+                store,
+                config,
+                "sess-loop",
+                final="There are 3 rows.",
+                steps=2,
+            )
+
+            assert store.get_latest_verdict("sess-loop") is None
+            kinds = {row["kind"] for row in store.get_artifacts("sess-loop")}
+            assert {"report", "ro_crate"} <= kinds
+
+            report = (tmp_path / "runs" / "sess-loop" / "report.md").read_text(encoding="utf-8")
+            assert "There are 3 rows." in report
+            assert "write_file" in report
+
+            crate = json.loads(
+                (tmp_path / "runs" / "sess-loop" / "ro-crate-metadata.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert any(
+                entity.get("@id") == "#output-answer"
+                and "There are 3 rows." in str(entity.get("value"))
+                for entity in crate["@graph"]
+            )
+        finally:
+            store.close()

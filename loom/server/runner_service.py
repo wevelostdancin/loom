@@ -48,7 +48,7 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 
 from loom.agent.budget import Budget
-from loom.agent.loop import LoopState
+from loom.agent.loop import AgentRun, LoopState
 from loom.agent.session import run_agent_session
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.files import WorkspaceFiles
@@ -73,7 +73,7 @@ from loom.llm.cost import (
     detect_provider,
 )
 from loom.provenance.artifacts import LocalStore
-from loom.provenance.finalize import finalize_provenance
+from loom.provenance.finalize import finalize_agent_run, finalize_provenance
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import SCHEMA_VERSION, AnalysisSpec, PipelineSpec
 from loom.registry.references import ReferenceEntry
@@ -982,6 +982,20 @@ class SessionRunnerService:
             "results_digest",
             {"final": result.final, "steps": result.steps},
         )
+        # S4: the report must exist before the terminal event — a done session
+        # whose report 404s is not a finished session (§3.2, §14).
+        if not self._finalize_agent(session_id, result):
+            self.events.publish(
+                session_id,
+                "error",
+                {
+                    "code": "provenance_failed",
+                    "error": "provenance finalization failed; report unavailable",
+                },
+            )
+            self.store.update_status(session_id, "failed")
+            self._cleanup_session(session_id)
+            return
         self.events.publish(session_id, "done", {"status": "done"})
         self.store.update_status(session_id, "done")
         self._cleanup_session(session_id)
@@ -1351,6 +1365,26 @@ class SessionRunnerService:
             return
         self.events.publish(session_id, "done", {"status": "done"})
         self.store.update_status(session_id, "done")
+
+    def _finalize_agent(self, session_id: str, result: AgentRun) -> bool:
+        """Write the loop session's provenance: report + crate, no verdict (§3.2, §14).
+
+        Same policy as :meth:`_finalize_provenance`: the worker thread logs the
+        failure and the caller decides the terminal status — a session without
+        its audit trail is not reported as done.
+        """
+        try:
+            finalize_agent_run(
+                self.store,
+                self.config,
+                session_id,
+                final=str(result.final or ""),
+                steps=result.steps,
+            )
+        except Exception:
+            logger.exception("session %s: agent provenance finalization failed", session_id)
+            return False
+        return True
 
     def _finalize_provenance(
         self,

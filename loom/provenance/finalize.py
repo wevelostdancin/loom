@@ -22,7 +22,7 @@ from loom.llm.cost import render_usage_summary
 from loom.provenance.artifacts import LocalStore
 from loom.provenance.etl import build_crate, save_crate, validate_crate
 from loom.provenance.expected import load_expected_results
-from loom.provenance.report import generate_report, mode_notice
+from loom.provenance.report import generate_report, mode_notice, render_agent_report
 from loom.provenance.verdict import compute_verdict
 from loom.registry.enums import AnalysisType
 from loom.registry.index import RegistryIndex
@@ -382,3 +382,55 @@ def finalize_provenance(
     )
     key = artifacts.put_bytes(session_id, "report.md", report_md.encode("utf-8"))
     store.add_artifact(session_id, "report", key)
+
+
+def finalize_agent_run(
+    store: SessionStore,
+    config: LoomConfig,
+    session_id: str,
+    *,
+    final: str,
+    steps: int,
+) -> None:
+    """Write provenance for a session finished by the agent loop (§3.2, §14).
+
+    The loop path never reaches :func:`finalize_provenance`: there is no graph
+    snapshot, no pipeline trace and no ground truth. The session still owes
+    the same two artifacts — the report served by
+    ``GET /sessions/{id}/report`` and a minimal RO-Crate — so this mirrors the
+    agent-only branch of the graph path with the loop's own evidence.
+
+    Args:
+        store: Durable session store (journal, artifacts, cost summary).
+        config: Loom configuration (``artifact_root``).
+        session_id: Session identifier.
+        final: The agent's final answer (the report body).
+        steps: Model steps the loop took.
+
+    """
+    session = store.get_session(session_id) or {}
+    mode = str(session.get("mode") or "explore")
+    crate = build_crate(session_id, [], outputs={"answer": final})
+    artifacts = LocalStore(config.artifact_root)
+    with tempfile.TemporaryDirectory(prefix="loom-crate-") as tmp:
+        crate_dir = save_crate(crate, tmp)
+        crate_key = artifacts.put_file(
+            session_id, "ro-crate-metadata.json", crate_dir / "ro-crate-metadata.json"
+        )
+        try:
+            validate_crate(crate_dir)
+        except Exception as exc:
+            # Validation failure must not withhold the report (T9.2).
+            logger.warning("session %s: RO-Crate validation failed: %s", session_id, exc)
+    store.add_artifact(session_id, "ro_crate", crate_key)
+    report_md = render_agent_report(
+        session_id,
+        final,
+        mode=mode,
+        steps=steps,
+        decisions=store.decisions(session_id),
+        cost=render_usage_summary(store.get_cost_summary(session_id)),
+    )
+    report_key = artifacts.put_bytes(session_id, "report.md", report_md.encode("utf-8"))
+    store.add_artifact(session_id, "report", report_key)
+    logger.info("session %s: agent-loop provenance written", session_id)

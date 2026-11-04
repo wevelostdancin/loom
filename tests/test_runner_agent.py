@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import threading
 import time
 from pathlib import Path
@@ -224,3 +225,55 @@ def test_manual_mode_pauses_after_each_agent_step(tmp_path: Path, monkeypatch) -
     actions = [row["action"] for row in store.decisions("s1")]
     assert actions.count("write_file") == 2
     assert actions[-1] == "final"
+
+
+def test_a_done_agent_session_serves_its_report(tmp_path: Path, monkeypatch) -> None:
+    """The loop leaves provenance before ``done``: /report is not a 404 (§3.2)."""
+    from fastapi.testclient import TestClient
+
+    from loom.server.api import create_app
+
+    config, store, service = make_service(tmp_path)
+    seed(store, tmp_path)
+    decisions = iter([ModelDecision(thought="готово", final="анализ завершён")])
+    monkeypatch.setattr(
+        service,
+        "_build_decider",
+        lambda session_id, task, registry: lambda observations: next(decisions),
+    )
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    kinds = {row["kind"] for row in store.get_artifacts("s1")}
+    assert {"report", "ro_crate"} <= kinds
+    assert store.get_latest_verdict("s1") is None
+
+    response = TestClient(create_app(config)).get("/sessions/s1/report")
+    assert response.status_code == 200
+    assert "анализ завершён" in response.text
+
+
+def test_a_failed_finalization_does_not_report_done(tmp_path: Path, monkeypatch) -> None:
+    """No audit trail means no done: the session fails with provenance_failed."""
+    _config, store, service = make_service(tmp_path)
+    seed(store, tmp_path)
+    decisions = iter([ModelDecision(thought="готово", final="ответ")])
+    monkeypatch.setattr(
+        service,
+        "_build_decider",
+        lambda session_id, task, registry: lambda observations: next(decisions),
+    )
+    monkeypatch.setattr(service, "_finalize_agent", lambda *args, **kwargs: False)
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "failed"
+    events = store.get_events("s1")
+    errors = [event for event in events if event["kind"] == "error"]
+    assert errors and json.loads(errors[-1]["payload"]).get("code") == "provenance_failed"
+    assert all(event["kind"] != "done" for event in events)

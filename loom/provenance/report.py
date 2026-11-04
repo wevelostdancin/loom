@@ -15,7 +15,12 @@ from typing import Any
 
 from loom.provenance.verdict import MetricResult, VerdictResult
 
-__all__ = ["generate_report", "mode_notice", "render_interpretation_report"]
+__all__ = [
+    "generate_report",
+    "mode_notice",
+    "render_agent_report",
+    "render_interpretation_report",
+]
 
 #: Usage section placeholder until WP6 lands (plan §2 WP5: «стоимость (WP6)»).
 _USAGE_PLACEHOLDER = "_Usage accounting is not implemented yet (WP6)._"
@@ -214,6 +219,62 @@ def generate_report(
             ]
         )
     lines.append("")
+    return "\n".join(lines)
+
+
+def render_agent_report(
+    session_id: str,
+    final: str,
+    *,
+    mode: str | None = None,
+    steps: int = 0,
+    decisions: Sequence[Mapping[str, Any]] = (),
+    cost: str | None = None,
+) -> str:
+    """Render the report of a session finished by the agent loop (§3.2).
+
+    The loop has no verdict to report — there is no ground truth to compare
+    against (§12) — and no pipeline trace of its own: the evidence is the
+    answer plus the journal rows already written to ``decisions``.
+
+    Args:
+        session_id: Session identifier.
+        final: The agent's final answer.
+        mode: Run mode (reproduce/explore) for the trust banner.
+        steps: Model steps the loop took.
+        decisions: Journal rows (see ``SessionStore.decisions``).
+        cost: Pre-rendered usage section body (WP6 aggregate).
+
+    Returns:
+        The full Markdown report.
+
+    """
+    lines: list[str] = ["# Loom session report", ""]
+    notice = mode_notice(mode)
+    if notice:
+        lines.extend([notice, ""])
+    lines.extend(
+        [
+            f"- session: `{session_id}`",
+            "- runtime: agent loop",
+            f"- steps: {steps}",
+            "",
+            "## Answer",
+            "",
+            final.strip() or "_No answer was recorded._",
+        ]
+    )
+    if decisions:
+        lines.extend(["", "## Journal", ""])
+        for row in decisions:
+            action = str(row.get("action") or row.get("kind") or "step")
+            outcome = str(row.get("outcome") or "ok")
+            rationale = str(row.get("rationale") or "").strip()
+            entry = f"- `{action}` — {outcome}"
+            if rationale:
+                entry += f" — {rationale}"
+            lines.append(entry)
+    lines.extend(["", "## Usage", "", cost or _USAGE_PLACEHOLDER, ""])
     return "\n".join(lines)
 
 
