@@ -50,6 +50,10 @@ services:
       # volume so the operator's approval survives a container restart and the
       # separate worker can execute a pipeline the API just approved.
       - loom-pipelines:/app/pipelines
+      # Dev host only: nf-core pipelines pull their tools as containers, and
+      # Nextflow needs the host daemon to run them. Never mount this on a
+      # shared host — it hands the containers the daemon's root access.
+      - /var/run/docker.sock:/var/run/docker.sock
     # Liveness probe: /health is always 200 (process + event loop up). The
     # deeper readiness probe (/ready: nextflow version + LLM key present) is
     # intentionally NOT used here so a missing LLM key cannot flap the
@@ -74,6 +78,7 @@ services:
     volumes:
       - loom-data:/data
       - loom-pipelines:/app/pipelines
+      - /var/run/docker.sock:/var/run/docker.sock  # dev host only, see api
     depends_on:
       api:
         condition: service_healthy
