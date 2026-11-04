@@ -94,20 +94,20 @@
   --loom-lh-body: calc(22px + var(--loom-font-delta));
 
   /* Type scale v2. */
-  --loom-fs-display: 24px;
-  --loom-lh-display: 32px;
-  --loom-fs-h2: 18px;
-  --loom-lh-h2: 26px;
-  --loom-fs-title: 15px;
-  --loom-lh-title: 22px;
-  --loom-fs-reading: 15px;
-  --loom-lh-reading: 26px;
+  --loom-fs-display: 30px;
+  --loom-lh-display: 38px;
+  --loom-fs-h2: 22px;
+  --loom-lh-h2: 30px;
+  --loom-fs-title: 17px;
+  --loom-lh-title: 24px;
+  --loom-fs-reading: 16px;
+  --loom-lh-reading: 27px;
   --loom-fs-meta: 12px;
   --loom-lh-meta: 18px;
-  --loom-fs-ui: 14px;
-  --loom-lh-ui: 20px;
+  --loom-fs-ui: 15px;
+  --loom-lh-ui: 22px;
   /* Tool rows use the UI size on the message grid's 24px rhythm. */
-  --loom-fs-row: 14px;
+  --loom-fs-row: 15px;
   --loom-lh-row: 24px;
   --loom-fs-caption: 12px;
   --loom-lh-caption: 18px;
@@ -186,9 +186,9 @@
   --loom-border-3: #ffffff29;
   --loom-border-4: #ffffff33;
 
-  --loom-accent: var(--loom-deepseek-400);
-  --loom-accent-text: #9dbcff;
-  --loom-accent-weak: var(--loom-deepseek-800);
+  --loom-accent: #8cb6e2;
+  --loom-accent-text: #b7d3ee;
+  --loom-accent-weak: #1c3247;
   --loom-link: var(--loom-deepseek-400);
   --loom-focus: var(--loom-deepseek-400);
   --loom-brand-fill: var(--loom-bluish-50);
@@ -235,73 +235,75 @@
 :root[data-theme="light"] {
   color-scheme: light;
 
-  --loom-bg-base: #fff;
-  --loom-bg-l1: #fff;
-  --loom-bg-l2: #fff;
-  --loom-bg-l3: #fff;
-  --loom-bg-module: var(--loom-bluish-60);
-  --loom-bg-overlay: var(--loom-bluish-150);
-  --loom-bg-mask: #0000003d;
-  --loom-sidebar-fill: var(--loom-bluish-50);
+/* 60% — бумага, 30% — приглушённое небо, 10% — глубокий синий акцент. */
+  --loom-bg-base: #f5f7f8;
+  --loom-bg-l1: #ffffff;
+  --loom-bg-l2: #fbfcfd;
+  --loom-bg-l3: #f2f6f9;
+  --loom-bg-module: #e8eff5;
+  --loom-bg-overlay: #dde8f1;
+  --loom-bg-mask: #0b16203d;
+  --loom-sidebar-fill: #eff4f8;
 
-  --loom-label-1: var(--loom-bluish-1000);
-  --loom-label-2: var(--loom-bluish-700);
-  --loom-label-3: #4b5563;
-  --loom-label-caption: #5f6674;
+  --loom-label-1: #14202b;
+  --loom-label-2: #46586b;
+  --loom-label-3: #54657a;
+  --loom-label-caption: #586879;
   --loom-placeholder: var(--loom-label-3);
-  --loom-label-dimmed: #9ca3af;
-  --loom-label-on-primary: #fff;
-  --loom-label-on-active: #374151;
+  --loom-label-dimmed: #9fb0bf;
+  --loom-label-on-primary: #ffffff;
+  --loom-label-on-active: #2a5a88;
 
-  --loom-border-1: #0000000a;
-  --loom-border-2: #0000001a;
-  --loom-border-3: #0000001f;
-  --loom-border-4: #00000029;
-  --loom-elev-stroke-color: var(--loom-border-3);
+  --loom-border-1: #14202b12;
+  --loom-border-2: #14202b1c;
+  --loom-border-3: #14202b26;
+  --loom-border-4: #14202b36;
+  --loom-elev-stroke-color: var(--loom-border-2);
 
-  --loom-accent: var(--loom-deepseek-500);
-  --loom-accent-text: #2f55c9;
-  --loom-accent-weak: var(--loom-deepseek-100);
-  --loom-link: var(--loom-deepseek-500);
-  --loom-focus: var(--loom-deepseek-500);
-  --loom-brand-fill: var(--loom-bluish-1000);
-  --loom-brand-fill-hover: var(--loom-bluish-750);
+  --loom-accent: #33689b;
+  --loom-accent-text: #2a5a88;
+  --loom-accent-weak: #dfeaf5;
+  --loom-link: #2a5a88;
+  --loom-focus: #33689b;
+  --loom-brand-fill: #14202b;
+  --loom-brand-fill-hover: #233242;
 
-  --loom-success: #15803d;
-  --loom-success-weak: var(--loom-green-100);
-  --loom-success-text: #15803d;
-  --loom-error: #b91c1c;
-  --loom-error-weak: var(--loom-red-100);
-  --loom-error-text: #b91c1c;
-  --loom-warn: #b45309;
-  --loom-warn-text: #b45309;
-  --loom-warn-weak: var(--loom-amber-100);
-  --loom-idle: #d4d4d4;
+  --loom-success: #2e7d5b;
+  --loom-success-weak: #e3f2ea;
+  --loom-success-text: #256a4c;
+  --loom-error: #b33a2c;
+  --loom-error-weak: #fbe9e6;
+  --loom-error-text: #9c3226;
+  --loom-warn: #a96a17;
+  --loom-warn-text: #8f5a13;
+  --loom-warn-weak: #f8eedd;
+  --loom-idle: #c3ccd5;
 
-  --loom-hover: #2631480f;
-  --loom-active: #2631481a;
-  --loom-hover-accent: #26314824;
-  --loom-hover-danger: #ec13130d;
+  --loom-hover: #14202b0a;
+  --loom-active: #33689b14;
+  --loom-hover-accent: #33689b1f;
+  --loom-hover-danger: #b33a2c0d;
 
-  --loom-bubble: var(--loom-deepseek-50);
-  --loom-bubble-hl: var(--loom-deepseek-200);
-  --loom-input-bg: #fff;
+  --loom-bubble: #e8eff5;
+  --loom-bubble-hl: #dbe8f4;
+  --loom-input-bg: #ffffff;
 
-  --loom-code-bg: var(--loom-bluish-50);
-  --loom-code-banner: var(--loom-bluish-50);
-  --loom-code-inline: #fafafa;
-  --loom-tag-bg: var(--loom-bluish-75);
-  --loom-diff-add: #22c55e14;
-  --loom-diff-del: #ec131314;
+  --loom-code-bg: #f0f4f7;
+  --loom-code-banner: #f0f4f7;
+  --loom-code-inline: #f3f6f9;
+  --loom-tag-bg: #e8eff5;
+  --loom-diff-add: #2e7d5b14;
+  --loom-diff-del: #b33a2c14;
 
-  --loom-toast-bg: var(--loom-bluish-800);
-  --loom-toast-fg: #fff;
-  --loom-tooltip-bg: var(--loom-bluish-850);
+  --loom-toast-bg: #14202b;
+  --loom-toast-fg: #ffffff;
+  --loom-tooltip-bg: #1b2a38;
 
-  --loom-scrollbar: #e5e5e5;
-  --loom-scrollbar-hover: #d4d4d4;
-  --loom-menu-fill: #f8f9fa94;
-  --loom-menu-blur: blur(40px) saturate(150%);
+  --loom-scrollbar: #d5dee6;
+  --loom-scrollbar-hover: #c2ccd6;
+  --loom-menu-fill: #ffffffe6;
+  --loom-menu-blur: blur(30px) saturate(160%);
+
 }
 
 @media (prefers-reduced-motion: reduce) {

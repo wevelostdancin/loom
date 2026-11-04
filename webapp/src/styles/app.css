@@ -313,9 +313,11 @@ textarea::placeholder {
 
 .session-item-meta {
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
   margin-top: 2px;
+  white-space: nowrap;
   font-size: var(--loom-fs-micro);
   color: var(--loom-label-caption);
 }
@@ -635,12 +637,12 @@ textarea::placeholder {
 }
 
 .chip[data-tone="ok"] {
-  color: var(--loom-success);
+  color: var(--loom-success-text);
   background: var(--loom-success-weak);
 }
 
 .chip[data-tone="err"] {
-  color: var(--loom-error);
+  color: var(--loom-error-text);
   background: var(--loom-error-weak);
 }
 
@@ -664,7 +666,7 @@ textarea::placeholder {
 
 .chip[data-tone="wait"],
 .chip-warn {
-  color: var(--loom-warn);
+  color: var(--loom-warn-text);
   background: var(--loom-warn-weak);
 }
 
@@ -921,12 +923,12 @@ textarea::placeholder {
 }
 
 .chip[data-mode="reproduce"] {
-  color: var(--loom-success);
+  color: var(--loom-success-text);
   background: var(--loom-success-weak);
 }
 
 .chip[data-mode="explore"] {
-  color: var(--loom-warn);
+  color: var(--loom-warn-text);
   background: var(--loom-warn-weak);
 }
 

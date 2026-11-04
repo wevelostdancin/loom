@@ -53,9 +53,9 @@ const EXAMPLES = [
 function useTheme(): [Theme, (theme: Theme) => void] {
   const [theme, setTheme] = useState<Theme>(() => {
     try {
-      return localStorage.getItem("loom-theme") === "light" ? "light" : "dark";
+      return localStorage.getItem("loom-theme") === "dark" ? "dark" : "light";
     } catch {
-      return "dark";
+      return "light";
     }
   });
   useEffect(() => {

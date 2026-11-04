@@ -170,17 +170,17 @@
 
 .ui-badge[data-tone="ok"] {
   background: var(--loom-success-weak);
-  color: var(--loom-success);
+  color: var(--loom-success-text);
 }
 
 .ui-badge[data-tone="err"] {
   background: var(--loom-error-weak);
-  color: var(--loom-error);
+  color: var(--loom-error-text);
 }
 
 .ui-badge[data-tone="wait"] {
   background: var(--loom-warn-weak);
-  color: var(--loom-warn);
+  color: var(--loom-warn-text);
 }
 
 .ui-badge[data-tone="idle"] {

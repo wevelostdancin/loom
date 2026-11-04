@@ -1097,3 +1097,117 @@ body[data-resizing="true"] {
   gap: 8px;
   margin-top: 20px;
 }
+
+/* ---------------------------------------------------------------- mission strip
+ * One calm bar: identity + state on the left, actions on the right, and a quiet
+ * underline tab row underneath. No pill container, no chip chrome in the bar.
+ */
+.main-head {
+  position: relative;
+  z-index: 2;
+  flex: 0 0 auto;
+  background: var(--loom-bg-base);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-areas: "toggle title tabs actions";
+  align-items: center;
+  gap: 0 16px;
+  min-height: 0;
+  padding: 10px 20px;
+  border-bottom: var(--loom-hairline) solid var(--loom-border-1);
+}
+
+.sidebar-toggle {
+  grid-area: toggle;
+  align-self: start;
+  margin-top: -2px;
+}
+.main-title-wrap {
+  grid-area: title;
+  min-width: 0;
+}
+.main-title {
+  font-size: var(--loom-fs-title);
+  line-height: var(--loom-lh-title);
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+.main-sub {
+  gap: 10px;
+  margin-top: 1px;
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+  color: var(--loom-label-3);
+}
+.main-sub .chip {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.header-actions {
+  grid-area: actions;
+}
+
+.header-tabs {
+  grid-area: tabs;
+  display: flex;
+  gap: 18px;
+  margin: 0;
+  padding: 0;
+  overflow-x: auto;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  scrollbar-width: none;
+}
+.header-tabs::-webkit-scrollbar {
+  display: none;
+}
+.header-tab {
+  height: 28px;
+  padding: 0 0 6px;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--loom-label-3);
+  font-size: 13px;
+}
+.header-tab:hover {
+  background: transparent;
+  color: var(--loom-label-1);
+}
+.header-tab[data-active="true"] {
+  border-bottom-color: var(--loom-accent);
+  background: transparent;
+  box-shadow: none;
+  color: var(--loom-label-1);
+}
+
+/* The graph is the one screen that wants every vertical pixel. */
+.graph-page {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+@media (max-width: 900px) {
+  .main-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    padding: 10px 14px 0;
+  }
+  .main-title-wrap {
+    flex: 1 1 0;
+  }
+  .header-tabs {
+    order: 3;
+    width: 100%;
+    margin: 6px 0 0;
+    gap: 16px;
+  }
+  .header-actions {
+    order: 2;
+  }
+}

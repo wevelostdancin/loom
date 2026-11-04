@@ -34,27 +34,27 @@
 }
 
 .tx [data-tone="ok"] {
-  --tx-tone: var(--loom-success);
+  --tx-tone: var(--loom-success-text);
 }
 
 .tx [data-tone="err"] {
-  --tx-tone: var(--loom-error);
+  --tx-tone: var(--loom-error-text);
 }
 
 .tx [data-tone="error"] {
-  --tx-tone: var(--loom-error);
+  --tx-tone: var(--loom-error-text);
 }
 
 .tx [data-tone="warn"] {
-  --tx-tone: var(--loom-warn);
+  --tx-tone: var(--loom-warn-text);
 }
 
 .tx [data-tone="wait"] {
-  --tx-tone: var(--loom-warn);
+  --tx-tone: var(--loom-warn-text);
 }
 
 .tx [data-tone="waiting"] {
-  --tx-tone: var(--loom-warn);
+  --tx-tone: var(--loom-warn-text);
 }
 
 .tx [data-tone="running"] {
@@ -62,7 +62,7 @@
 }
 
 .tx [data-tone="done"] {
-  --tx-tone: var(--loom-success);
+  --tx-tone: var(--loom-success-text);
 }
 
 .tx [data-tone="info"] {
@@ -1145,4 +1145,45 @@
   border-radius: var(--loom-r-pill);
   color: var(--loom-label-2);
   font-size: 0.85em;
+}
+
+/* ---------------------------------------------------------------- ledger
+ * The transcript reads as a lab journal: one hairline spine, compact rows,
+ * the current stage carrying the accent. Cards are the exception, not the grid.
+ */
+.tx-group {
+  position: relative;
+  border-radius: 0;
+}
+.tx-group::before {
+  content: "";
+  position: absolute;
+  top: 34px;
+  bottom: -4px;
+  left: 7px;
+  width: 1px;
+  background: var(--loom-border-2);
+}
+.tx-group:last-child::before {
+  display: none;
+}
+.tx-group-toggle {
+  min-height: 40px;
+  padding: 8px 6px;
+  border-radius: var(--loom-r-sm);
+}
+.tx-group-label {
+  font-size: var(--loom-fs-row);
+  font-weight: 550;
+}
+.tx-group[data-active="true"] .tx-group-toggle {
+  background: var(--loom-hover-accent);
+}
+.tx-group[data-active="true"] .tx-group-icon {
+  color: var(--loom-accent);
+}
+.tx-steps {
+  margin-left: 8px;
+  padding-left: 14px;
+  border-left: var(--loom-hairline) solid var(--loom-border-1);
 }
