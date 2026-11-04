@@ -40,7 +40,25 @@ def profile(kind: DataKind = DataKind.WGS, organisms: list[str] | None = None) -
 def test_load_chains_reads_the_registry_directory() -> None:
     repo = Path(__file__).resolve().parents[1]
     chains = load_chains(repo / "pipelines" / "chains")
-    assert [item.id for item in chains] == ["ecoli_wgs"]
+    assert [item.id for item in chains] == ["ecoli_wgs", "synthetic_fastq"]
+
+
+def test_the_synthetic_fastq_chain_chains_trim_into_qc() -> None:
+    """Every step names a runnable pipeline, and QC consumes the trim output."""
+    from loom.registry.index import RegistryIndex
+
+    repo = Path(__file__).resolve().parents[1]
+    index = RegistryIndex(repo / "pipelines")
+    chains = {item.id: item for item in load_chains(repo / "pipelines" / "chains")}
+    chain = chains["synthetic_fastq"]
+
+    assert [step.id for step in chain.steps] == ["trim", "qc"]
+    assert [step.pipeline for step in chain.steps] == ["fastq-trim-local", "fastq-qc-local"]
+    for step in chain.steps:
+        assert index.require_runnable(step.pipeline).name == step.pipeline
+    assert chain.steps[1].inputs == {"fastq": "$steps.trim.trimmed"}
+    outputs = {output.name for output in index.get("fastq-trim-local").expected_outputs}
+    assert "trimmed" in outputs
 
 
 def test_selects_the_chain_for_the_profile_kind() -> None:

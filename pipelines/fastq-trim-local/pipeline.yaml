@@ -1,0 +1,42 @@
+# pipelines/fastq-trim-local/pipeline.yaml — first step of the local FASTQ chain.
+# Runs the repository's own .nf with python3 inside the platform image: no
+# containers, no network, deterministic on laptop-sized data.
+schema_version: 1
+name: fastq-trim-local
+version: 1.0.0
+description: >
+  Quality and length trimming of paired-end FASTQ: low-quality bases are cut
+  from both ends, reads shorter than the minimum length are dropped, and the
+  per-file before/after counters land in trim_stats.tsv.
+analysis_type: preprocessing
+organism_scope: []
+input_types: [fastq]
+reference_required: false
+# Explicit-run step of the synthetic_fastq chain: never a selector candidate.
+tier: optional
+nextflow:
+  pipeline: pipelines/local/fastq_trim.nf
+  revision: "fastq-trim-v1"
+parameters:
+  - name: min_quality
+    type: int
+    default: 20
+    range: [0, 60]
+    description: Phred score kept at the read ends; lower bases are trimmed
+  - name: min_length
+    type: int
+    default: 50
+    range: [0, 1000]
+    description: Trimmed reads shorter than this are dropped
+# A preprocessing step has no verdict of its own; QC is the next chain step.
+thresholds: {}
+expected_outputs:
+  - name: trim_stats
+    path: results/trim/trim_stats.tsv
+    format: tsv
+  - name: trimmed
+    path: results/trim
+    format: fastq
+resources:
+  cpus: 1
+  memory_gb: 1

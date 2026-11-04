@@ -1,0 +1,40 @@
+# pipelines/fastq-qc-local/pipeline.yaml — QC step of the local FASTQ chain.
+# Thresholds use the qc_assessment metric keys the verdict layer consumes
+# (q30_fraction_min, adapter_contamination_max); the GC range is reported in
+# summary.tsv but is not a verdict threshold — the schema refuses keys no
+# metric reads, so an unreadable "gc" threshold would be a lie in the audit.
+schema_version: 1
+name: fastq-qc-local
+version: 1.0.0
+description: >
+  Read-level QC of FASTQ: reads, Q30 fraction, mean per-base quality, GC,
+  adapter contamination and the duplicate fraction over the first 10k reads;
+  writes summary.tsv and per_sample.json.
+analysis_type: qc_assessment
+organism_scope: []
+input_types: [fastq]
+reference_required: false
+# Explicit-run step of the synthetic_fastq chain: never a selector candidate.
+tier: optional
+nextflow:
+  pipeline: pipelines/local/fastq_qc.nf
+  revision: "fastq-qc-v1"
+parameters:
+  - name: sample_reads
+    type: int
+    default: 10000
+    range: [100, 1000000]
+    description: Reads per file used for the duplicate estimate
+thresholds:
+  q30_fraction_min: 0.85
+  adapter_contamination_max: 0.05
+expected_outputs:
+  - name: qc_summary_table
+    path: results/qc/summary.tsv
+    format: tsv
+  - name: qc_per_sample
+    path: results/qc/per_sample.json
+    format: json
+resources:
+  cpus: 1
+  memory_gb: 1

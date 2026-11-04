@@ -81,6 +81,17 @@ def test_parameters_are_unique_and_do_not_collide_with_the_runner(manifest: Path
 
 
 @pytest.mark.parametrize("manifest", MANIFESTS, ids=lambda path: path.parent.name)
+def test_local_nextflow_scripts_are_shipped(manifest: Path):
+    """A repo-local .nf must exist: the image never downloads it at run time."""
+    spec = load_pipeline(manifest)
+    source = spec.nextflow.pipeline
+    if source.endswith(".nf"):
+        assert (PIPELINES_DIR.parent / source).is_file(), (
+            f"{spec.name}: local pipeline script {source} is missing"
+        )
+
+
+@pytest.mark.parametrize("manifest", MANIFESTS, ids=lambda path: path.parent.name)
 def test_expected_outputs_are_addressable(manifest: Path):
     spec = load_pipeline(manifest)
     names = [output.name for output in spec.expected_outputs]

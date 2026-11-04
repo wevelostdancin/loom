@@ -26,4 +26,7 @@ class AnalysisType(StrEnum):
     FUNCTIONAL_SCREENING = "functional_screening"
     #: Sequence typing (MLST) — a small custom step, not a variant-calling run.
     TYPING = "typing"
+    #: Raw-read preprocessing (trimming/filtering): a chain step, not an
+    #: assessment — it declares no thresholds and produces no verdict.
+    PREPROCESSING = "preprocessing"
     # расширяется по карте разнообразия; пайплайн ссылается только на enum
