@@ -10,6 +10,7 @@ import gzip
 import statistics
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO, cast
 
 __all__ = ["ADAPTER_SEQUENCES", "ReadQuality", "measure_reads"]
 
@@ -43,10 +44,10 @@ class ReadQuality:
     error: str | None = None
 
 
-def _open_binary(path: Path):
+def _open_binary(path: Path) -> IO[bytes]:
     handle = path.open("rb")
     if handle.read(2) == _GZIP_MAGIC:
-        return gzip.GzipFile(fileobj=handle)
+        return cast(IO[bytes], gzip.GzipFile(fileobj=handle))
     handle.seek(0)
     return handle
 
@@ -78,13 +79,13 @@ def measure_reads(path: str | Path, sample_reads: int = 1000) -> ReadQuality:
         with handle:
             for _ in range(sample_reads):
                 header = handle.readline()
-                sequence = handle.readline()
+                raw_sequence = handle.readline()
                 plus = handle.readline()
-                quality = handle.readline()
-                if not header or not sequence or not plus or not quality:
+                raw_quality = handle.readline()
+                if not header or not raw_sequence or not plus or not raw_quality:
                     break  # truncated tail: ignore the partial record
-                sequence = sequence.decode("ascii", "replace").strip().upper()
-                quality = quality.decode("ascii", "replace").strip()
+                sequence = raw_sequence.decode("ascii", "replace").strip().upper()
+                quality = raw_quality.decode("ascii", "replace").strip()
                 if not sequence:
                     break
                 lengths.append(len(sequence))
