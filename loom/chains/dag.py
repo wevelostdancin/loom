@@ -54,10 +54,26 @@ def run_dag(
     max_parallel: int = 2,
     memory_budget_gb: float = 0.0,
     memory_of: Callable[[ChainStep], float] | None = None,
+    on_step_done: Callable[[int, int, StepResult], None] | None = None,
 ) -> ChainRun:
-    """Execute every step whose inputs exist, respecting the resource budget."""
+    """Execute every step whose inputs exist, respecting the resource budget.
+
+    ``on_step_done(completed, total, result)`` fires once per recorded step
+    (including skipped steps) in completion order — the caller turns it into
+    the session's progress percent (§3.4).
+    """
     deps = _dependencies(spec)
     memory = memory_of or (lambda step: 0.0)
+    total = len(spec.steps)
+    completed = 0
+    report = on_step_done or (lambda done, size, result: None)
+
+    def record(result: StepResult) -> None:
+        nonlocal completed
+        results[result.step_id] = result
+        completed += 1
+        report(completed, total, result)
+
     if memory_budget_gb > 0:
         oversized = [step for step in spec.steps if memory(step) > memory_budget_gb]
         if oversized:
@@ -81,7 +97,7 @@ def run_dag(
                     dep in results and results[dep].status != "ok" for dep in deps[step_id]
                 )
                 if blocked:
-                    results[step_id] = StepResult(step_id=step_id, status="skipped")
+                    record(StepResult(step_id=step_id, status="skipped"))
                     pending.discard(step_id)
 
             launched = False
@@ -95,7 +111,7 @@ def run_dag(
                 try:
                     inputs = _resolve_inputs(step, data_dir, outputs)
                 except ValueError as exc:
-                    results[step.id] = StepResult(step_id=step.id, status="failed", error=str(exc))
+                    record(StepResult(step_id=step.id, status="failed", error=str(exc)))
                     pending.discard(step.id)
                     continue
                 future = pool.submit(run_step, step, inputs)
@@ -110,7 +126,7 @@ def run_dag(
                     # skipped instead of spinning (the graph is acyclic, so
                     # this only happens when a dependency was skipped).
                     for step_id in sorted(pending):
-                        results[step_id] = StepResult(step_id=step_id, status="skipped")
+                        record(StepResult(step_id=step_id, status="skipped"))
                     pending.clear()
                 continue
 
@@ -122,7 +138,7 @@ def run_dag(
                     result = future.result()
                 except Exception as exc:  # a runner must not take the DAG down
                     result = StepResult(step_id=step.id, status="failed", error=str(exc))
-                results[step.id] = result
+                record(result)
                 if result.status == "ok":
                     outputs[step.id] = dict(result.outputs)
 

@@ -157,6 +157,39 @@ def test_a_step_larger_than_the_memory_budget_is_refused(tmp_path: Path) -> None
         )
 
 
+def test_progress_callback_reports_each_finished_step(tmp_path: Path) -> None:
+    seen: list[tuple[int, int, str]] = []
+    chain = spec(ChainStep(id="a", pipeline="p"), ChainStep(id="b", pipeline="p", needs=["a"]))
+
+    run_dag(
+        chain,
+        ok,
+        str(tmp_path),
+        on_step_done=lambda done, total, result: seen.append((done, total, result.step_id)),
+    )
+
+    assert seen == [(1, 2, "a"), (2, 2, "b")]
+
+
+def test_progress_callback_counts_a_skipped_step(tmp_path: Path) -> None:
+    def fail(step: ChainStep, inputs: dict[str, str]) -> StepResult:
+        return StepResult(step_id=step.id, status="failed", error="boom")
+
+    seen: list[tuple[int, int, str]] = []
+    chain = spec(ChainStep(id="a", pipeline="p"), ChainStep(id="b", pipeline="p", needs=["a"]))
+
+    run = run_dag(
+        chain,
+        fail,
+        str(tmp_path),
+        on_step_done=lambda done, total, result: seen.append((done, total, result.step_id)),
+    )
+
+    assert not run.success
+    assert [step_id for _, _, step_id in seen] == ["a", "b"]
+    assert seen[-1][:2] == (2, 2)
+
+
 def test_the_parallelism_cap_is_enforced_without_a_memory_budget(tmp_path: Path) -> None:
     lock = threading.Lock()
     live = {"now": 0, "peak": 0}
