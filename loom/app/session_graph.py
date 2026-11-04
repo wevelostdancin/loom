@@ -20,11 +20,14 @@ from typing import Any, cast
 
 from langchain_core.messages import AIMessage, HumanMessage
 
+from loom.chains.dag import run_dag
+from loom.chains.executor import StepResult, resolve_outputs
 from loom.core.agent_graph import AgentState, HitlConfig, build_graph
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.core.observations import StageResult, render_stage_observation
 from loom.core.prompts.system import SYSTEM_PROMPT
 from loom.core.prompts.templates import INTERPRET_TEMPLATE, PLAN_TEMPLATE
+from loom.explore.models import ChainSpec, ChainStep
 from loom.healing.orchestration import heal_with_strategies
 from loom.healing.strategies import build_failure_context, build_failure_payload
 from loom.provenance.outputs import extract_metric_outputs
@@ -211,6 +214,9 @@ def make_stage_nodes(
     agent_fallback: bool = True,
     require_pipeline_approval: bool = False,
     preflight_qc: bool = False,
+    chain: ChainSpec | None = None,
+    data_dir: str | None = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> StageNodes:
     """Create the real stage nodes for one session (WP2, plan §2 WP1/WP2).
 
@@ -257,6 +263,16 @@ def make_stage_nodes(
             agent loop instead of pausing for HITL
             (``LoomConfig.agent_fallback_enabled``). A split/ambiguous vote
             still falls back to HITL.
+        chain: Chain the manifest named ``chain: <id>`` (planned execution,
+            S6a). When set, the run node executes the chain as a DAG instead
+            of one pipeline, and select/plan/params become deterministic.
+        data_dir: Session data directory the chain inputs resolve against
+            (``{data_dir}``, relative paths). Required when ``chain`` is set.
+        on_progress: Callback receiving one ``pipeline_progress`` payload per
+            finished chain step, e.g.
+            ``{"step": "qc", "status": "ok", "completed_steps": 2,
+            "total_steps": 2, "percent": 100}`` (the service publishes it on
+            the session's event bus).
 
     Returns:
         Stage node functions for :func:`build_session_graph`.
@@ -285,6 +301,19 @@ def make_stage_nodes(
         return task
 
     def select_pipeline(state: AgentState) -> AgentState:
+        if chain is not None:
+            # Planned execution (S6a): the manifest already named the chain,
+            # so there is nothing to select — guess nothing, run the plan.
+            state["pipeline"] = chain.id
+            state["messages"].append(
+                AIMessage(
+                    content=(
+                        f"Selected chain: {chain.id} (explicit in analysis.yaml; "
+                        f"steps: {', '.join(step.id for step in chain.steps)})"
+                    )
+                )
+            )
+            return state
         if analysis.pipeline is not None:
             state["pipeline"] = analysis.pipeline
             state["messages"].append(
@@ -381,6 +410,35 @@ def make_stage_nodes(
         return state
 
     def plan(state: AgentState) -> AgentState:
+        if chain is not None:
+            # A chain manifest IS the plan: every step and its pipeline are
+            # already fixed, so the stage renders them instead of asking an
+            # LLM to invent a second plan.
+            plan_text = f"Plan for chain '{chain.id}':\n" + "\n".join(
+                f"{index}. {step.id}: {step.pipeline}"
+                for index, step in enumerate(chain.steps, start=1)
+            )
+            state["plan"] = plan_text
+            state["messages"].append(
+                AIMessage(
+                    content=render_stage_observation(
+                        StageResult(
+                            stage="plan",
+                            status="ok",
+                            summary={
+                                "chain": chain.id,
+                                "steps": [
+                                    {"id": step.id, "pipeline": step.pipeline}
+                                    for step in chain.steps
+                                ],
+                                "plan": plan_text,
+                                "source": "chain",
+                            },
+                        )
+                    )
+                )
+            )
+            return state
         spec = _pipeline_of(state)
         plan_data: dict | None = None
         if stage_llm is not None:
@@ -428,6 +486,25 @@ def make_stage_nodes(
         return state
 
     def prepare_params(state: AgentState) -> AgentState:
+        if chain is not None:
+            # Each step validates its own parameters inside the chain run; the
+            # manifest's global parameters are only the base they override.
+            state["params"] = dict(analysis.parameters)
+            state["messages"].append(
+                AIMessage(
+                    content=render_stage_observation(
+                        StageResult(
+                            stage="params",
+                            status="ok",
+                            summary={
+                                "chain": chain.id,
+                                "parameters": state["params"],
+                            },
+                        )
+                    )
+                )
+            )
+            return state
         from loom.runner.params import validate_params
 
         normalized = validate_params(_pipeline_of(state), dict(analysis.parameters))
@@ -459,7 +536,153 @@ def make_stage_nodes(
         state["work_dir"] = str(Path(nextflow_config.work_dir) / run_id)
         return state
 
+    def run_chain(state: AgentState) -> AgentState:
+        """Execute the named chain as a DAG and record per-step provenance (S6a).
+
+        Each step is a full pipeline run with its own run id and work dir under
+        the session work dir, so ``detect_run_state`` resumes or refuses every
+        step independently. A step's outputs are its pipeline's
+        ``expected_outputs`` globs resolved against that step directory; the
+        next step references them as ``$steps.<id>.<name>``
+        (:func:`loom.chains.dag.run_dag` resolves the references).
+        """
+        spec = chain
+        assert spec is not None  # dispatched only when a chain was resolved
+        if registry is None:
+            raise ValueError("chain execution requires a pipeline registry")
+        if not data_dir:
+            raise ValueError("chain execution requires the session data directory")
+        run_id = state.get("run_id")
+        work_dir = state.get("work_dir")
+        if run_id is None or work_dir is None:
+            raise ValueError("run_id/work_dir missing from state: prepare_run must run first")
+        from loom.runner.params import validate_params
+
+        index = registry
+        data_root = data_dir
+        chain_root = Path(work_dir)
+        launched: dict[str, dict[str, Any]] = {}
+        base_inputs: dict[str, str] = {}
+        for key, value in analysis.inputs.items():
+            path = Path(value.replace("{data_dir}", data_root))
+            base_inputs[key] = str(path if path.is_absolute() else Path(data_root) / path)
+
+        def run_step(step: ChainStep, inputs: dict[str, str]) -> StepResult:
+            step_spec = index.require_runnable(step.pipeline)
+            step_work_dir = chain_root / step.id
+            run_state = detect_run_state(step_work_dir)
+            if run_state == "live":
+                raise RuntimeError(
+                    f"a Nextflow process is already running in {step_work_dir}; refusing "
+                    "to launch a duplicate (resolve the orphan process first)"
+                )
+            request = PipelineRunRequest(
+                pipeline=step_spec,
+                params=validate_params(
+                    step_spec, {**dict(analysis.parameters), **dict(step.params)}
+                ),
+                # The manifest's inputs are the base; the step's own resolved
+                # inputs (step references, {data_dir}) override them.
+                inputs={**base_inputs, **inputs},
+                reference=reference,
+                session_id=session_id,
+            )
+            result = runner_fn(
+                request,
+                nextflow_config,
+                run_id=f"{run_id}-{step.id}",
+                work_dir=step_work_dir,
+                resume=run_state == "finished",
+            )
+            launched[step.id] = {
+                "id": step.id,
+                "run_id": result.run_id,
+                "work_dir": str(result.work_dir),
+                "exit_code": result.exit_code,
+            }
+            if result.exit_code != 0:
+                return StepResult(
+                    step_id=step.id,
+                    status="failed",
+                    error=f"step {step.id!r} exited with code {result.exit_code}",
+                )
+            return StepResult(
+                step_id=step.id,
+                status="ok",
+                outputs=resolve_outputs(step_spec, step_work_dir),
+            )
+
+        def report_step(completed: int, total: int, result: StepResult) -> None:
+            """Publish the finished-step percent (the chain progress contract)."""
+            if on_progress is None:
+                return
+            on_progress(
+                {
+                    "step": result.step_id,
+                    "status": result.status,
+                    "completed_steps": completed,
+                    "total_steps": total,
+                    "percent": 100 if completed >= total else (completed * 100) // total,
+                }
+            )
+
+        run = run_dag(
+            spec,
+            run_step,
+            data_root,
+            max_parallel=nextflow_config.max_concurrent_runs,
+            on_step_done=report_step,
+        )
+        steps: list[dict[str, Any]] = []
+        for result in run.results:
+            record = launched.get(result.step_id, {})
+            steps.append(
+                {
+                    "id": result.step_id,
+                    "status": result.status,
+                    "run_id": record.get("run_id"),
+                    "work_dir": record.get("work_dir") or str(chain_root / result.step_id),
+                    "exit_code": record.get("exit_code"),
+                }
+            )
+        exit_code = 0 if run.success else 1
+        state["run_result"] = {
+            "run_id": run_id,
+            "work_dir": str(chain_root),
+            "exit_code": exit_code,
+            "chain": spec.id,
+            "steps": steps,
+        }
+        if run.success:
+            state["error_count"] = 0
+        summary: dict[str, Any] = {
+            "chain": spec.id,
+            "exit_code": exit_code,
+            "steps": [
+                {"id": item["id"], "status": item["status"], "exit_code": item["exit_code"]}
+                for item in steps
+            ],
+        }
+        errors = {result.step_id: result.error for result in run.results if result.error}
+        if errors:
+            summary["errors"] = errors
+        state["messages"].append(
+            AIMessage(
+                content=render_stage_observation(
+                    StageResult(
+                        stage="run",
+                        status="ok" if run.success else "failed",
+                        summary=summary,
+                        artifacts={"work_dir": str(chain_root)} if run.success else {},
+                    )
+                )
+            )
+        )
+        return state
+
     def run_pipeline_node(state: AgentState) -> AgentState:
+        if chain is not None:
+            return run_chain(state)
         run_id = state.get("run_id")
         work_dir = state.get("work_dir")
         if run_id is None or work_dir is None:
@@ -610,7 +833,14 @@ def make_stage_nodes(
         # files — without this the verdict always saw an empty dict and was
         # ``not_reproduced`` even for a perfect reproduction.
         state["outputs"] = {}
-        if has_pipeline and run_result.get("exit_code", 0) == 0 and run_result.get("work_dir"):
+        # A chain run (S6a) keeps its outputs under each step's work dir: there
+        # is no single output set to compare against one pipeline's globs.
+        if (
+            has_pipeline
+            and run_result.get("exit_code", 0) == 0
+            and run_result.get("work_dir")
+            and not run_result.get("steps")
+        ):
             try:
                 state["outputs"] = _extract_metric_outputs(
                     _pipeline_of(state), run_result["work_dir"]
@@ -691,6 +921,7 @@ def make_stage_nodes(
             run_id=run_result.get("run_id"),
             exit_code=run_result.get("exit_code"),
             resumed=run_result.get("resumed"),
+            steps=run_result.get("steps"),
         )
         state["report"] = report
         state["messages"].append(
@@ -866,6 +1097,9 @@ def build_session_graph(
     on_intervention: Callable[[dict], None] | None = None,
     require_pipeline_approval: bool = False,
     preflight_qc: bool = False,
+    chain: ChainSpec | None = None,
+    data_dir: str | None = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> Any:
     """Assemble the agent graph for one session (WP2, plan §2 WP1/WP2).
 
@@ -890,6 +1124,9 @@ def build_session_graph(
             (dict) — wired to the event bus (SSE kind ``intervention``).
         require_pipeline_approval: Explore mode — pause for a human even when
             the selector is confident. Reproduce runs never take this path.
+        chain: Chain named by the analysis manifest (planned execution, S6a).
+        data_dir: Session data directory the chain inputs resolve against.
+        on_progress: Chain step callback publishing ``pipeline_progress``.
 
     Returns:
         Compiled LangGraph with ``thread_id = session_id`` semantics.
@@ -912,6 +1149,9 @@ def build_session_graph(
         agent_fallback=config.agent_fallback_enabled,
         require_pipeline_approval=require_pipeline_approval,
         preflight_qc=preflight_qc,
+        chain=chain,
+        data_dir=data_dir,
+        on_progress=on_progress,
     )
     return build_graph(
         llm=llm,
@@ -931,5 +1171,7 @@ def build_session_graph(
         interpret_fn=stages.interpret_fn,
         qc_preflight_fn=stages.qc_preflight_fn,
         preflight_qc=preflight_qc,
-        selector_mode=analysis.pipeline is None,
+        # A manifest that names a chain needs no selector round trip: the
+        # chain's steps are the plan, selected deterministically (S6a).
+        selector_mode=analysis.pipeline is None and chain is None,
     )

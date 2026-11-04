@@ -106,6 +106,31 @@ def _qc_section(qc: Mapping[str, Any] | None) -> list[str]:
     return lines
 
 
+def _steps_section(steps: Sequence[Mapping[str, Any]] | None) -> list[str]:
+    """Render the executed chain steps (S6a): status, exit code and run id.
+
+    A single-pipeline run has no steps, so the section is omitted entirely
+    instead of claiming an empty chain.
+    """
+    if not steps:
+        return []
+    lines = [
+        "## Chain steps",
+        "",
+        "| step | status | exit code | run_id | work dir |",
+        "|---|---|---|---|---|",
+    ]
+    for step in steps:
+        exit_code = step.get("exit_code")
+        lines.append(
+            f"| `{step.get('id')}` | {step.get('status') or 'n/a'} "
+            f"| {'n/a' if exit_code is None else exit_code} "
+            f"| `{step.get('run_id') or 'n/a'}` | `{step.get('work_dir') or 'n/a'}` |"
+        )
+    lines.append("")
+    return lines
+
+
 def _interventions_section(interventions: Sequence[Mapping[str, Any]]) -> list[str]:
     """Render the WP4 intervention log (``Intervention.as_dict()`` records)."""
     if not interventions:
@@ -136,6 +161,7 @@ def generate_report(
     cost: str | None = None,
     mode: str | None = None,
     qc_preflight: Mapping[str, Any] | None = None,
+    steps: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Render the Markdown provenance report (plan §2 WP5).
 
@@ -155,6 +181,8 @@ def generate_report(
             :func:`loom.llm.cost.render_usage_summary`); ``None`` → placeholder.
         mode: Run mode (reproduce or explore) for the trust banner.
         qc_preflight: Optional QC gate result included in the report.
+        steps: Chain steps executed by this run (S6a): id, status, exit_code,
+            run_id and work_dir per step; None for a single-pipeline run.
 
     Returns:
         The full Markdown report.
@@ -189,6 +217,7 @@ def generate_report(
             "",
             *_metrics_table(result.metrics),
             "",
+            *_steps_section(steps),
             "## Pre-flight QC",
             "",
             *_qc_section(qc_preflight),
@@ -285,6 +314,7 @@ def render_interpretation_report(
     run_id: str | None = None,
     exit_code: int | None = None,
     resumed: bool | None = None,
+    steps: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Render the interpretation JSON into Markdown — no LLM involved (plan §3.2).
 
@@ -299,6 +329,8 @@ def render_interpretation_report(
         run_id: Nextflow run id, when known.
         exit_code: Runner exit code, when known.
         resumed: Whether the run attached via ``-resume``.
+        steps: Chain steps executed by this run (S6a), or None for a single
+            pipeline — the served report must name what actually ran.
 
     Returns:
         The Markdown session report (deterministic: same input → same output).
@@ -312,6 +344,7 @@ def render_interpretation_report(
         "- exit_code: n/a" if exit_code is None else f"- exit_code: {exit_code}",
         "- resumed: n/a" if resumed is None else f"- resumed: {resumed}",
         "",
+        *_steps_section(steps),
         "## Verdict hint",
         "",
         str(interpretation.get("verdict_hint") or "n/a"),

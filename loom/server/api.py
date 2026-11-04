@@ -43,6 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from loom import __version__
 from loom.agent.nextflow_worker import build_pipeline_launcher
+from loom.chains.registry import load_chain_by_id
 from loom.core.config import LoomConfig
 from loom.core.hitl import interaction_type_of
 from loom.explore.models import (
@@ -579,6 +580,21 @@ def _parse_analysis_yaml(text: str) -> AnalysisSpec:
         raise HTTPException(status_code=422, detail=f"invalid analysis_yaml: {exc}") from exc
 
 
+def _validated_chain(config: LoomConfig, analysis: AnalysisSpec) -> None:
+    """Reject a manifest naming an unknown chain with a clear 422 (S6a).
+
+    The service resolves the same id again when the session runs (the CLI path
+    has no HTTP layer); failing here turns a typo into an immediate, explicit
+    error instead of a session that dies mid-run.
+    """
+    if analysis.chain is None:
+        return
+    try:
+        load_chain_by_id(config.registry_path, analysis.chain)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 def _validated_data_dir(config: LoomConfig, value: str | None) -> str | None:
     """Validate a picked data folder, turning the policy error into a 422."""
     try:
@@ -1016,6 +1032,7 @@ def create_app(
             pipeline_name = analysis.pipeline
             if request.mode == "reproduce" and data_dir:
                 _validate_expected_files(analysis, data_dir)
+            _validated_chain(app.state.config, analysis)
         session_id = uuid.uuid4().hex
         app.state.store.create_session(
             session_id,
@@ -1086,7 +1103,12 @@ def create_app(
                         "(or use the CLI/reproduce path, or inline ground_truth)"
                     ),
                 )
-            if analysis.pipeline is None and not (request.task_text or session.get("task_text")):
+            _validated_chain(app.state.config, analysis)
+            if (
+                analysis.pipeline is None
+                and analysis.chain is None
+                and not (request.task_text or session.get("task_text"))
+            ):
                 # Selector path (WP1) without any natural-language task.
                 raise HTTPException(
                     status_code=422,

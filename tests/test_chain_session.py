@@ -1,0 +1,456 @@
+"""Planned execution: a chain named by the manifest runs inside a session (S6a).
+
+The manifest names the chain explicitly (``chain: <id>``): with two chains of
+the same data kind there is no honest automatic choice, so the id is the
+operator's decision (docs/superpowers/specs/2026-11-04-planned-execution-design.md).
+These tests pin the execution contract, the progress percent, the per-step
+provenance and the failure semantics.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
+
+from loom.app.session_graph import make_stage_nodes
+from loom.chains.registry import load_chain_by_id
+from loom.core.config import LoomConfig, NextflowConfig
+from loom.provenance.artifacts import LocalStore
+from loom.provenance.finalize import finalize_provenance
+from loom.provenance.report import render_interpretation_report
+from loom.queue.worker import run_once
+from loom.registry.index import RegistryIndex
+from loom.registry.loader import AnalysisSpec
+from loom.server.api import create_app
+from loom.server.events import EventBus
+from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.store import SessionStore
+from tests.conftest import FakeLLM
+
+#: One parseable Nextflow trace row — the process name is filled per step.
+TRACE = (
+    "task_id\thash\tprocess\ttag\tstatus\t%cpu\tpeak_rss\ttime\n"
+    "1\t0x1\t{process}\t-\tCOMPLETED\t100.0%\t16 MB\t1s\n"
+)
+
+PIPELINE_TEMPLATE = """\
+schema_version: 1
+name: {name}
+version: 1.0.0
+description: {name} step of the demo chain
+analysis_type: preprocessing
+organism_scope: []
+input_types: [fastq]
+reference_required: false
+tier: optional
+nextflow:
+  pipeline: pipelines/local/demo.nf
+  revision: "demo-v1"
+parameters: []
+thresholds: {{}}
+expected_outputs:
+  - name: out
+    path: results/{name}.txt
+    format: txt
+"""
+
+CHAIN_MANIFEST = """\
+schema_version: 1
+session: sess-chain
+chain: demo
+inputs: {}
+follow_up: null
+"""
+
+ANALYSIS = AnalysisSpec.model_validate(yaml.safe_load(CHAIN_MANIFEST))
+
+
+def write_registry(root: Path, *, steps: list[dict] | None = None) -> RegistryIndex:
+    """A two-step registry: ``step-a`` then ``step-b``, plus the demo chain."""
+    for name in ("step-a", "step-b"):
+        directory = root / name
+        directory.mkdir(parents=True)
+        (directory / "pipeline.yaml").write_text(
+            PIPELINE_TEMPLATE.format(name=name), encoding="utf-8"
+        )
+    chains = root / "chains"
+    chains.mkdir()
+    chain_steps = steps or [
+        {"id": "a", "pipeline": "step-a"},
+        {"id": "b", "pipeline": "step-b", "inputs": {"in": "$steps.a.out"}},
+    ]
+    (chains / "demo.yaml").write_text(
+        yaml.safe_dump({"id": "demo", "data_kind": "wgs", "steps": chain_steps}),
+        encoding="utf-8",
+    )
+    return RegistryIndex(root)
+
+
+class ChainRunner:
+    """Fake step runner: writes each step's declared outputs and one trace row."""
+
+    def __init__(self, *, fail: frozenset[str] = frozenset()) -> None:
+        self.calls: list[dict] = []
+        self.fail = fail
+
+    def __call__(self, request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
+        directory = Path(work_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        self.calls.append(
+            {
+                "pipeline": request.pipeline.name,
+                "run_id": run_id,
+                "work_dir": str(directory),
+                "resume": resume,
+                "inputs": dict(request.inputs),
+                "params": dict(request.params),
+            }
+        )
+        (directory / "trace.txt").write_text(
+            TRACE.format(process=request.pipeline.name.upper()), encoding="utf-8"
+        )
+        for expected in request.pipeline.expected_outputs:
+            target = directory / expected.path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("output\n", encoding="utf-8")
+        exit_code = 1 if request.pipeline.name in self.fail else 0
+        return RunResult(run_id=run_id, work_dir=directory, exit_code=exit_code)
+
+
+#: Run id prepared by the prepare_run node; step dirs live under its work dir.
+RUN_ID = "sess-chain-1-20260101T000000-deadbeef"
+
+
+def chain_state(tmp_path: Path) -> dict:
+    return {
+        "messages": [],
+        "run_id": RUN_ID,
+        "work_dir": str(tmp_path / "work" / RUN_ID),
+        "params": {},
+        "error_count": 0,
+    }
+
+
+def make_nodes(
+    registry: RegistryIndex,
+    runner: ChainRunner,
+    tmp_path: Path,
+    *,
+    progress: list[dict] | None = None,
+    analysis: AnalysisSpec = ANALYSIS,
+):
+    chain = load_chain_by_id(registry.path, "demo")
+    return make_stage_nodes(
+        analysis,
+        registry.require_runnable(chain.steps[0].pipeline),
+        None,
+        NextflowConfig(work_dir=str(tmp_path / "work"), max_concurrent_runs=2),
+        runner,
+        "sess-chain-1",
+        registry=registry,
+        chain=chain,
+        data_dir=str(tmp_path / "data"),
+        on_progress=(progress.append if progress is not None else None),
+    )
+
+
+def test_a_two_step_chain_reports_fifty_then_hundred_percent(tmp_path: Path) -> None:
+    registry = write_registry(tmp_path / "pipelines")
+    runner = ChainRunner()
+    progress: list[dict] = []
+    nodes = make_nodes(registry, runner, tmp_path, progress=progress)
+    state = chain_state(tmp_path)
+
+    result = nodes.run_pipeline_fn(state)
+
+    run_result = result["run_result"]
+    assert run_result["exit_code"] == 0
+    assert run_result["chain"] == "demo"
+    assert [step["id"] for step in run_result["steps"]] == ["a", "b"]
+    assert [step["status"] for step in run_result["steps"]] == ["ok", "ok"]
+    assert all(step["exit_code"] == 0 for step in run_result["steps"])
+    assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
+    # Each step is its own run in its own dir under the session work dir.
+    assert [call["run_id"] for call in runner.calls] == [
+        f"{RUN_ID}-a",
+        f"{RUN_ID}-b",
+    ]
+    assert Path(runner.calls[0]["work_dir"]).parent == Path(state["work_dir"])
+    # The second step consumed the first step's resolved expected output.
+    assert runner.calls[1]["inputs"]["in"] == str(
+        Path(runner.calls[0]["work_dir"]) / "results" / "step-a.txt"
+    )
+    # Percent = finished steps / total steps: 1/2 then 2/2.
+    assert [payload["percent"] for payload in progress] == [50, 100]
+    assert progress[0] == {
+        "step": "a",
+        "status": "ok",
+        "completed_steps": 1,
+        "total_steps": 2,
+        "percent": 50,
+    }
+    assert progress[1]["step"] == "b"
+
+
+def test_a_required_step_failure_skips_dependents_and_fails_the_run(tmp_path: Path) -> None:
+    registry = write_registry(tmp_path / "pipelines")
+    runner = ChainRunner(fail=frozenset({"step-a"}))
+    progress: list[dict] = []
+    nodes = make_nodes(registry, runner, tmp_path, progress=progress)
+
+    result = nodes.run_pipeline_fn(chain_state(tmp_path))
+
+    run_result = result["run_result"]
+    assert run_result["exit_code"] == 1
+    assert [(step["id"], step["status"]) for step in run_result["steps"]] == [
+        ("a", "failed"),
+        ("b", "skipped"),
+    ]
+    # The dependent step never ran; a skipped step still counts as progress.
+    assert [call["pipeline"] for call in runner.calls] == ["step-a"]
+    assert [payload["percent"] for payload in progress] == [50, 100]
+    assert progress[-1]["status"] == "skipped"
+
+
+def test_an_optional_step_failure_keeps_the_chain_going(tmp_path: Path) -> None:
+    registry = write_registry(
+        tmp_path / "pipelines",
+        steps=[
+            {"id": "a", "pipeline": "step-a", "optional": True},
+            {"id": "b", "pipeline": "step-b"},
+        ],
+    )
+    runner = ChainRunner(fail=frozenset({"step-a"}))
+    nodes = make_nodes(registry, runner, tmp_path)
+
+    run_result = nodes.run_pipeline_fn(chain_state(tmp_path))["run_result"]
+
+    assert run_result["exit_code"] == 0
+    assert [(step["id"], step["status"]) for step in run_result["steps"]] == [
+        ("a", "failed"),
+        ("b", "ok"),
+    ]
+    assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
+
+
+def test_each_step_resumes_from_its_own_work_directory(tmp_path: Path) -> None:
+    registry = write_registry(tmp_path / "pipelines")
+    runner = ChainRunner()
+    nodes = make_nodes(registry, runner, tmp_path)
+    state = chain_state(tmp_path)
+    finished = Path(state["work_dir"]) / "a"
+    finished.mkdir(parents=True)
+    # A log without a live pid marker is a finished run: attach with -resume.
+    (finished / ".nextflow.log").write_text("log", encoding="utf-8")
+
+    nodes.run_pipeline_fn(state)
+
+    assert [call["resume"] for call in runner.calls] == [True, False]
+
+
+def test_finalize_aggregates_every_step_trace_into_one_crate(tmp_path: Path) -> None:
+    registry = write_registry(tmp_path / "pipelines")
+    pipeline = registry.require_runnable("step-a")
+    config = LoomConfig(
+        db_path=str(tmp_path / "loom.db"),
+        registry_path=str(registry.path),
+        artifact_root=str(tmp_path / "runs"),
+    )
+    store = SessionStore(config.db_path)
+    session_id = "sess-chain-provenance"
+    store.create_session(session_id, source="interactive")
+    work_dir = tmp_path / "work" / RUN_ID
+    steps: list[dict] = []
+    for step_id, process in (("a", "STEP-A"), ("b", "STEP-B")):
+        directory = work_dir / step_id
+        directory.mkdir(parents=True)
+        (directory / "trace.txt").write_text(TRACE.format(process=process), encoding="utf-8")
+        steps.append(
+            {
+                "id": step_id,
+                "status": "ok",
+                "run_id": f"{RUN_ID}-{step_id}",
+                "work_dir": str(directory),
+                "exit_code": 0,
+            }
+        )
+    values = {
+        "params": {"min_length": 50},
+        "run_result": {
+            "run_id": RUN_ID,
+            "work_dir": str(work_dir),
+            "exit_code": 0,
+            "chain": "demo",
+            "steps": steps,
+        },
+        "report": render_interpretation_report(
+            {"verdict_hint": "ran", "key_findings": [], "caveats": []},
+            pipeline="demo",
+            run_id=RUN_ID,
+            exit_code=0,
+            resumed=False,
+            steps=steps,
+        ),
+    }
+    events = EventBus(store)
+
+    finalize_provenance(
+        store,
+        events,
+        config,
+        session_id,
+        SimpleNamespace(values=values),
+        (ANALYSIS, pipeline, registry),
+    )
+
+    artifacts = LocalStore(config.artifact_root)
+    rows = store.get_artifacts(session_id)
+    trace_keys = [row["minio_key"] for row in rows if row["kind"] == "trace"]
+    assert len(trace_keys) == 2
+    assert {Path(key).name for key in trace_keys} == {"trace-a.txt", "trace-b.txt"}
+    report_key = next(row["minio_key"] for row in rows if row["kind"] == "report")
+    report = artifacts.read_bytes(report_key).decode("utf-8")
+    assert "## Chain steps" in report
+    assert "`a`" in report and "`b`" in report
+    assert str(work_dir / "b") in report
+    crate_key = next(row["minio_key"] for row in rows if row["kind"] == "ro_crate")
+    crate = json.loads(artifacts.read_bytes(crate_key))
+    graph = {entity.get("@type"): [] for entity in crate["@graph"]}
+    for entity in crate["@graph"]:
+        graph.setdefault(entity.get("@type"), []).append(entity)
+    # Every step's trace rows are actions in the one crate; every trace file is
+    # part of it (the "hasPart" list points at the File entities).
+    assert {action["name"] for action in graph["CreateAction"]} == {"STEP-A", "STEP-B"}
+    assert {item["name"] for item in graph["File"]} == {"trace-a.txt", "trace-b.txt"}
+    has_part = next(entity["hasPart"] for entity in crate["@graph"] if entity.get("@id") == "./")
+    assert {item["@id"] for item in has_part} == {"data/trace-a.txt", "data/trace-b.txt"}
+
+
+def wait_for_status(
+    store: SessionStore, session_id: str, statuses: set[str], timeout: float = 10.0
+) -> str:
+    deadline = time.time() + timeout
+    status = ""
+    while time.time() < deadline:
+        status = store.get_session(session_id)["status"]
+        if status in statuses:
+            return status
+        time.sleep(0.05)
+    raise AssertionError(f"status did not reach {statuses}: last={status!r}")
+
+
+def make_service(tmp_path: Path, *, fail: frozenset[str] = frozenset()):
+    registry = write_registry(tmp_path / "pipelines")
+    data = tmp_path / "data"
+    data.mkdir()
+    config = LoomConfig(
+        db_path=str(tmp_path / "loom.db"),
+        registry_path=str(registry.path),
+        artifact_root=str(tmp_path / "runs"),
+        data_roots=[str(data)],
+        nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
+    )
+    store = SessionStore(config.db_path)
+    runner = ChainRunner(fail=fail)
+    service = SessionRunnerService(
+        store,
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>chain done</solution>")]),
+        runner_fn=runner,
+    )
+    return config, store, service, runner, data
+
+
+def submit_chain_session(client: TestClient, data: Path) -> str:
+    created = client.post(
+        "/sessions",
+        json={"analysis_yaml": CHAIN_MANIFEST, "data_dir": str(data)},
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["session_id"]
+    accepted = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": CHAIN_MANIFEST})
+    assert accepted.status_code == 200, accepted.text
+    return session_id
+
+
+def test_an_api_session_runs_the_chain_its_manifest_names(tmp_path: Path) -> None:
+    config, store, service, runner, data = make_service(tmp_path)
+    client = TestClient(create_app(config, service=service))
+
+    session_id = submit_chain_session(client, data)
+    assert run_once(store, service, config) is True
+    assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
+
+    percentages = [
+        event.payload["percent"]
+        for event in service.events.replay(session_id)
+        if event.kind == "pipeline_progress" and "percent" in event.payload
+    ]
+    assert percentages == [50, 100]
+    assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
+
+    report = client.get(f"/sessions/{session_id}/report")
+    assert report.status_code == 200
+    assert "## Chain steps" in report.text
+    assert "`a`" in report.text and "`b`" in report.text
+    assert "synthetic" not in report.text.lower()
+    # The chain itself is a recorded fact the UI/explore report can read back.
+    assert store.get_fact(session_id, "chain")["id"] == "demo"
+
+
+def test_a_failed_required_step_writes_provenance_before_the_failed_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, store, service, runner, data = make_service(tmp_path, fail=frozenset({"step-a"}))
+    client = TestClient(create_app(config, service=service))
+    session_id = submit_chain_session(client, data)
+
+    at_failure: dict[str, list[str]] = {}
+    original = store.update_status
+
+    def spy(target: str, status: str) -> None:
+        if status == "failed":
+            at_failure["kinds"] = [row["kind"] for row in store.get_artifacts(target)]
+        original(target, status)
+
+    monkeypatch.setattr(store, "update_status", spy)
+
+    assert run_once(store, service, config) is True
+    assert wait_for_status(store, session_id, {"done", "failed"}) == "failed"
+    # The report (and the crate) existed when the terminal status was written,
+    # mirroring _finish; the dependent step was skipped, not launched.
+    assert "report" in at_failure["kinds"]
+    assert "ro_crate" in at_failure["kinds"]
+    assert [call["pipeline"] for call in runner.calls] == ["step-a"]
+    assert client.get(f"/sessions/{session_id}/report").status_code == 200
+
+
+def test_an_unknown_chain_is_a_clear_422(tmp_path: Path) -> None:
+    config, _store, service, _runner, data = make_service(tmp_path)
+    client = TestClient(create_app(config, service=service))
+    manifest = CHAIN_MANIFEST.replace("chain: demo", "chain: ghost")
+
+    response = client.post("/sessions", json={"analysis_yaml": manifest, "data_dir": str(data)})
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert "unknown chain 'ghost'" in detail
+    assert "demo" in detail  # the message names the chains that do exist
+
+
+def test_a_manifest_cannot_name_both_a_pipeline_and_a_chain(tmp_path: Path) -> None:
+    config, _store, service, _runner, data = make_service(tmp_path)
+    client = TestClient(create_app(config, service=service))
+    manifest = CHAIN_MANIFEST.replace("chain: demo", "pipeline: step-a\nchain: demo")
+
+    response = client.post("/sessions", json={"analysis_yaml": manifest, "data_dir": str(data)})
+
+    assert response.status_code == 422
+    assert "either 'pipeline' or 'chain'" in response.json()["detail"]

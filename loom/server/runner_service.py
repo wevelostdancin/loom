@@ -38,7 +38,7 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -58,13 +58,14 @@ from loom.app.checkpointer import make_checkpointer
 from loom.app.references import resolve_reference, resolve_reference_inputs
 from loom.app.runner import default_runner_fn
 from loom.app.session_graph import RunResult, build_session_graph, make_stage_nodes
+from loom.chains.registry import load_chain_by_id
 from loom.core.agent_graph import AgentState, HitlConfig
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.core.execution import ExecutionContext, make_execute_fn
 from loom.core.hitl import pending_payload
 from loom.core.sandbox import sandbox_policy_for
 from loom.decision.preflight import admission_decision
-from loom.explore.models import POLICY_VERSION, Decision, DecisionAction
+from loom.explore.models import POLICY_VERSION, ChainSpec, Decision, DecisionAction
 from loom.intake.profile import build_profile
 from loom.intake.profiling import profile_dataset
 from loom.intake.report import ProfileReport
@@ -173,6 +174,27 @@ def _resolve_manifest_inputs(
     if resolved == analysis.inputs:
         return analysis
     return analysis.model_copy(update={"inputs": resolved})
+
+
+def _manifest_chain(session: Mapping[str, Any] | None) -> str | None:
+    """Chain id named by the stored analysis manifest, if any.
+
+    A manifest that names a chain is planned execution (S6a): the free-form
+    agent loop would ignore that plan, so the session is driven through the
+    graph. A malformed manifest returns None here — parsing it is
+    :meth:`_load_context`'s job, and its error is the actionable one.
+    """
+    stored = (session or {}).get("analysis_yaml")
+    if not stored:
+        return None
+    try:
+        payload = yaml.safe_load(stored)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    chain = payload.get("chain")
+    return str(chain) if chain else None
 
 
 #: Trace polling interval during a run (§8: 5 s).
@@ -592,6 +614,17 @@ class SessionRunnerService:
             if local_registry.is_dir():
                 registry_path = str(local_registry)
         registry = RegistryIndex(registry_path)
+        if analysis.chain is not None:
+            # Planned execution (S6a): the manifest names a chain, so its steps
+            # — not a single pipeline — are what runs. The chain fact is
+            # recorded here (the explore report and the UI read it) and the
+            # first step's spec is the session's primary pipeline, which keeps
+            # the plan/params/interpret nodes working unchanged.
+            chain = load_chain_by_id(registry.path, analysis.chain)
+            self.store.set_fact(session_id, "chain", chain.model_dump(mode="json"))
+            pipeline = registry.require_runnable(chain.steps[0].pipeline)
+            reference = self._resolve_reference(analysis, session.get("manifest_dir"))
+            return analysis, pipeline, reference, registry
         if analysis.pipeline is None:
             # Selector path (WP1, §7): the select node classifies task_text.
             if not session.get("task_text"):
@@ -691,6 +724,10 @@ class SessionRunnerService:
             """WP4: one intervention record → SSE event kind ``intervention``."""
             self.events.publish(session_id, "intervention", record)
 
+        def _publish_progress(payload: dict[str, Any]) -> None:
+            """S6a: one finished chain step → SSE event ``pipeline_progress``."""
+            self._publish_pipeline_progress(session_id, payload)
+
         # Optional wall-clock cap for the launch (LOOM_RUN_TIMEOUT_SECONDS):
         # unset keeps the historical unbounded wait, but a configured cap
         # stops a hung Nextflow from owning its slot forever.
@@ -707,6 +744,9 @@ class SessionRunnerService:
             and self.config.explore_requires_pipeline_approval
             and analysis.pipeline is None
             and pipeline is None
+        )
+        chain: ChainSpec | None = (
+            load_chain_by_id(registry.path, analysis.chain) if analysis.chain else None
         )
 
         return build_session_graph(
@@ -725,6 +765,9 @@ class SessionRunnerService:
             on_intervention=_publish_intervention,
             require_pipeline_approval=require_pipeline_approval,
             preflight_qc=self.config.preflight_qc,
+            chain=chain,
+            data_dir=session.get("data_dir"),
+            on_progress=_publish_progress,
         )
 
     def _wrap_llm_with_cost(self, session_id: str, llm: Any) -> Any:
@@ -824,16 +867,21 @@ class SessionRunnerService:
             # Background poller: never break the run because tracing failed.
             logger.exception("session %s: trace polling failed", session_id)
 
-    def _publish_pipeline_progress(self, session_id: str, trace_event: TraceEvent) -> None:
-        """Publish one completed trace row for its session (§8).
+    def _publish_pipeline_progress(
+        self, session_id: str, progress: TraceEvent | Mapping[str, Any]
+    ) -> None:
+        """Publish one progress payload for its session (§8).
 
-        Shared by the graph path (the session's own runner wrapper) and the
-        agent path (the launcher's poller): both funnel through the one
-        owning session, never a neighbour's.
+        Shared by the graph path (the session's own runner wrapper and the
+        chain step callback), and the agent path (the launcher's poller): all
+        funnel through the one owning session, never a neighbour's. A
+        ``TraceEvent`` becomes the Nextflow process payload; a mapping (the
+        chain step contract) is published as given.
         """
         if self._is_cancelled(session_id):
             return  # the session is over: no progress after done/cancelled
-        self.events.publish(session_id, "pipeline_progress", _trace_payload(trace_event))
+        payload = dict(progress) if isinstance(progress, Mapping) else _trace_payload(progress)
+        self.events.publish(session_id, "pipeline_progress", payload)
 
     def _prompt_for(self, session_id: str, analysis: AnalysisSpec) -> str:
         session = self.store.get_session(session_id) or {}
@@ -844,8 +892,9 @@ class SessionRunnerService:
         data_context = f"Selected data directory (mounted): {data_dir}\n\n" if data_dir else ""
         if task_text:
             return f"{data_context}{task_text}"
+        target = analysis.chain or analysis.pipeline
         return (
-            f"{data_context}Run the '{analysis.pipeline}' analysis with inputs "
+            f"{data_context}Run the '{target}' analysis with inputs "
             f"{list(analysis.inputs)} and parameters {analysis.parameters}."
         )
 
@@ -1290,8 +1339,10 @@ class SessionRunnerService:
             self._pause_for_profile(session_id, report)
             return
         # Auto mode with the agent runtime on (docs/agent-auto.md §4): the loop
-        # replaces the graph instead of driving it.
-        if self.config.agent_loop and mode == _MODE_START:
+        # replaces the graph instead of driving it. A manifest that names a
+        # chain is the exception: it is planned execution (S6a), and the loop
+        # would ignore that plan, so the chain runs through the graph.
+        if self.config.agent_loop and mode == _MODE_START and _manifest_chain(session) is None:
             try:
                 self._run_agent(session_id)
             except Exception as exc:

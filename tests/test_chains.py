@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from loom.chains.executor import StepResult, run_chain
@@ -170,3 +172,26 @@ def test_load_chain_from_yaml_and_mapping(tmp_path) -> None:
     list_yaml.write_text("- just\n- a list\n", encoding="utf-8")
     with pytest.raises(ValueError, match="mapping"):
         load_chain(list_yaml)
+
+
+def test_resolve_outputs_maps_the_step_work_directory(tmp_path: Path) -> None:
+    """A step's outputs are its expected_outputs globs under its own work dir."""
+    from loom.chains.executor import resolve_outputs
+    from loom.registry.index import RegistryIndex
+
+    repo = Path(__file__).resolve().parents[1]
+    spec = RegistryIndex(repo / "pipelines").get("fastq-trim-local")
+    work = tmp_path / "step"
+    trimmed = work / "results" / "trim"
+    trimmed.mkdir(parents=True)
+    stats = trimmed / "trim_stats.tsv"
+    stats.write_text("sample\treads\n", encoding="utf-8")
+
+    assert resolve_outputs(spec, work) == {
+        "trim_stats": str(stats),
+        "trimmed": str(trimmed),
+    }
+
+    # A declared output that is not there is absent, never a stale path.
+    stats.unlink()
+    assert resolve_outputs(spec, work) == {"trimmed": str(trimmed)}

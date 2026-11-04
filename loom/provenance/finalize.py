@@ -129,6 +129,64 @@ def _explained(values: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _run_steps(run_result: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Chain steps recorded by the run node, in chain order (S6a).
+
+    A single-pipeline run has no ``steps`` key at all — an empty or malformed
+    value means the same thing: there is nothing to aggregate.
+    """
+    raw = run_result.get("steps")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    return [step for step in raw if isinstance(step, Mapping)]
+
+
+def _step_traces(steps: Sequence[Mapping[str, Any]]) -> list[tuple[Mapping[str, Any], Path]]:
+    """``(step, trace.txt)`` for every chain step that wrote a trace file (S6a)."""
+    traces: list[tuple[Mapping[str, Any], Path]] = []
+    for step in steps:
+        work_dir = step.get("work_dir")
+        if not isinstance(work_dir, (str, Path)):
+            continue
+        path = Path(work_dir) / "trace.txt"
+        if path.is_file():
+            traces.append((step, path))
+    return traces
+
+
+def _trace_name(step: Mapping[str, Any]) -> str:
+    """Artifact name of one step's trace (unique per step in the crate hasPart)."""
+    return f"trace-{step.get('id') or 'step'}.txt"
+
+
+def _store_traces(
+    artifacts: LocalStore,
+    store: SessionStore,
+    session_id: str,
+    traces: Sequence[tuple[Mapping[str, Any], Path]],
+) -> tuple[list[Path], list[tuple[str, str]]]:
+    """Copy every step trace into the artifact store; return ones for the crate.
+
+    The crate names a File by its basename, so two step traces both called
+    ``trace.txt`` would collide on ``data/trace.txt`` — the crate therefore
+    points at the per-step artifact copies (``trace-<id>.txt``), which also
+    makes every ``hasPart`` entry an actual stored artifact.
+
+    Returns:
+        The paths to put in the crate plus ``(step id, artifact key)`` pairs.
+
+    """
+    files: list[Path] = []
+    refs: list[tuple[str, str]] = []
+    for step, path in traces:
+        key = artifacts.put_file(session_id, _trace_name(step), path)
+        store.add_artifact(session_id, "trace", key)
+        refs.append((str(step.get("id") or "step"), key))
+        copy = artifacts.local_path(key)
+        files.append(copy if copy is not None else path)
+    return files, refs
+
+
 def finalize_provenance(
     store: SessionStore,
     events: EventBus,
@@ -216,22 +274,40 @@ def finalize_provenance(
             # params in the crate. This is execution provenance, not a
             # reproducibility verdict — data-retrieval pipelines have no metric.
             work_dir = run_result.get("work_dir") or values.get("work_dir")
-            trace_path = Path(work_dir) / "trace.txt" if work_dir else None
-            trace_events = (
-                read_trace(trace_path) if trace_path is not None and trace_path.is_file() else []
-            )
-            if trace_path is not None and trace_path.is_file():
-                trace_key = artifacts.put_file(session_id, "trace.txt", trace_path)
-                store.add_artifact(session_id, "trace", trace_key)
-            crate = build_crate(
-                session_id,
-                trace_events,
-                params=dict(values.get("params") or {}),
-                interventions=list(values.get("interventions") or []),
-                files=[trace_path] if trace_path is not None and trace_path.is_file() else None,
-                verdict=None,
-                thresholds=dict(pipeline.thresholds),
-            )
+            steps = _run_steps(run_result)
+            traces = _step_traces(steps)
+            if steps:
+                # Chain run (S6a): every step owns its trace file — keep all of
+                # them, not only the last step's.
+                crate_files, _refs = _store_traces(artifacts, store, session_id, traces)
+                crate = build_crate(
+                    session_id,
+                    [event for _, path in traces for event in read_trace(path)],
+                    params=dict(values.get("params") or {}),
+                    interventions=list(values.get("interventions") or []),
+                    files=crate_files,
+                    verdict=None,
+                    thresholds=dict(pipeline.thresholds),
+                )
+            else:
+                trace_path = Path(work_dir) / "trace.txt" if work_dir else None
+                trace_events = (
+                    read_trace(trace_path)
+                    if trace_path is not None and trace_path.is_file()
+                    else []
+                )
+                if trace_path is not None and trace_path.is_file():
+                    trace_key = artifacts.put_file(session_id, "trace.txt", trace_path)
+                    store.add_artifact(session_id, "trace", trace_key)
+                crate = build_crate(
+                    session_id,
+                    trace_events,
+                    params=dict(values.get("params") or {}),
+                    interventions=list(values.get("interventions") or []),
+                    files=[trace_path] if trace_path is not None and trace_path.is_file() else None,
+                    verdict=None,
+                    thresholds=dict(pipeline.thresholds),
+                )
             log_message = (
                 "session %s: pipeline '%s' ran without expected results — "
                 "verdict skipped, execution-only RO-Crate written"
@@ -328,22 +404,33 @@ def finalize_provenance(
         artifact_refs["qc_preflight"] = qc_key
     work_dir = run_result.get("work_dir") or values.get("work_dir")
     trace_path = Path(work_dir) / "trace.txt" if work_dir else None
+    steps = _run_steps(run_result)
+    traces = _step_traces(steps)
 
-    # Trace artifact (§13.2: Nextflow logs are kept with the run).
-    if trace_path is not None and trace_path.is_file():
-        key = artifacts.put_file(session_id, "trace.txt", trace_path)
-        store.add_artifact(session_id, "trace", key)
-        artifact_refs["trace"] = key
+    # Trace artifact (§13.2: Nextflow logs are kept with the run). A chain run
+    # keeps every step's trace (S6a); a single pipeline keeps its one file.
+    if steps:
+        crate_files, refs = _store_traces(artifacts, store, session_id, traces)
+        for step_id, key in refs:
+            artifact_refs[f"trace:{step_id}"] = key
+        trace_events = [event for _, path in traces for event in read_trace(path)]
+    else:
+        if trace_path is not None and trace_path.is_file():
+            key = artifacts.put_file(session_id, "trace.txt", trace_path)
+            store.add_artifact(session_id, "trace", key)
+            artifact_refs["trace"] = key
+        trace_events = read_trace(trace_path) if trace_path is not None else []
+        crate_files = [trace_path] if trace_path is not None and trace_path.is_file() else []
 
     # RO-Crate (§14): build/save never need the optional package;
     # round-trip validation runs only when rocrate is installed.
-    if trace_path is not None:
+    if trace_path is not None or steps:
         crate = build_crate(
             session_id,
-            read_trace(trace_path),
+            trace_events,
             params=dict(values.get("params") or {}),
             interventions=interventions,
-            files=[trace_path] if trace_path.is_file() else [],
+            files=crate_files,
             verdict=result.verdict.value,
             thresholds=thresholds,
         )
@@ -379,6 +466,7 @@ def finalize_provenance(
         cost=render_usage_summary(store.get_cost_summary(session_id)),
         mode=mode,
         qc_preflight=qc_preflight if isinstance(qc_preflight, Mapping) else None,
+        steps=steps or None,
     )
     key = artifacts.put_bytes(session_id, "report.md", report_md.encode("utf-8"))
     store.add_artifact(session_id, "report", key)

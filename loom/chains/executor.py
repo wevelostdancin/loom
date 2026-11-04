@@ -13,8 +13,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from loom.explore.models import ChainSpec, ChainStep
+from loom.registry.loader import PipelineSpec
 
-__all__ = ["ChainRun", "StepResult", "run_chain"]
+__all__ = ["ChainRun", "StepResult", "resolve_outputs", "run_chain"]
 
 _REF_PREFIX = "$steps."
 
@@ -74,6 +75,33 @@ def _resolve_inputs(
         path = Path(value)
         resolved[key] = str(path if path.is_absolute() else Path(data_dir) / path)
     return resolved
+
+
+def resolve_outputs(pipeline: PipelineSpec, work_dir: str | Path) -> dict[str, str]:
+    """Resolve a step's declared outputs against its own work directory.
+
+    Each ``expected_outputs`` entry is a glob relative to the step's work dir
+    (the Nextflow cwd, so a ``publishDir results/...`` lands there as declared);
+    the first match becomes the output the next step can reference as
+    ``$steps.<id>.<name>``. A missing output is simply absent — the dependent
+    step then fails with a clear "missing output" error instead of running on
+    a stale path.
+
+    Args:
+        pipeline: Pipeline spec of the step (its ``expected_outputs`` globs).
+        work_dir: The step's own work directory.
+
+    Returns:
+        ``name -> absolute path`` for every declared output that exists.
+
+    """
+    root = Path(work_dir)
+    outputs: dict[str, str] = {}
+    for expected in pipeline.expected_outputs:
+        matches = sorted(root.glob(expected.path))
+        if matches:
+            outputs[expected.name] = str(matches[0])
+    return outputs
 
 
 def run_chain(

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from loom.chains.registry import load_chains, select_chain
+import pytest
+
+from loom.chains.registry import chains_dir, load_chain_by_id, load_chains, select_chain
 from loom.explore.models import ChainSpec, ChainStep, DataKind, DataProfile, OrganismMatch
 
 
@@ -80,3 +82,20 @@ def test_organism_match_breaks_the_tie_between_candidates() -> None:
 def test_a_single_kind_match_wins_without_organism_evidence() -> None:
     only = chain(scope=["Escherichia coli"])
     assert select_chain(profile(), [only]) is only
+
+
+def test_chains_live_in_the_registry_chains_directory() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    assert chains_dir(repo / "pipelines") == repo / "pipelines" / "chains"
+    assert load_chain_by_id(repo / "pipelines", "synthetic_fastq").id == "synthetic_fastq"
+
+
+def test_an_unknown_chain_id_is_refused_with_the_known_ids() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    with pytest.raises(ValueError, match=r"unknown chain 'ghost'.*ecoli_wgs"):
+        load_chain_by_id(repo / "pipelines", "ghost")
+
+
+def test_a_registry_without_a_chain_directory_is_a_configuration_error(tmp_path) -> None:
+    with pytest.raises(FileNotFoundError, match="chain registry not found"):
+        load_chain_by_id(tmp_path, "demo")

@@ -296,6 +296,11 @@ class AnalysisSpec(BaseModel):
 
     schema_version: int
     pipeline: str | None = None  # null → решает selector
+    #: Chain id the session must execute as a DAG of pipeline steps
+    #: (docs/superpowers/specs/2026-11-04-planned-execution-design.md). The
+    #: explicit id replaces chain auto-selection, which cannot decide between
+    #: two chains of the same data kind. null → no chain (single pipeline path).
+    chain: str | None = None
     session: str
     inputs: dict[str, str]
     reference: ReferenceKey | None = None
@@ -309,6 +314,20 @@ class AnalysisSpec(BaseModel):
     @classmethod
     def _validate_schema_version(cls, value: int) -> int:
         return _check_schema_version(value)
+
+    @model_validator(mode="after")
+    def _pipeline_or_chain(self) -> AnalysisSpec:
+        """A manifest names one execution path — a pipeline or a chain.
+
+        Both at once would leave two competing plans for one run: the chain's
+        steps already name their pipelines, so the choice must be explicit.
+        """
+        if self.pipeline is not None and self.chain is not None:
+            raise ValueError(
+                "analysis.yaml must name either 'pipeline' or 'chain', not both "
+                f"(pipeline={self.pipeline!r}, chain={self.chain!r})"
+            )
+        return self
 
     @field_validator("follow_up", mode="before")
     @classmethod
