@@ -52,3 +52,48 @@ def test_decisions_carry_structured_fields(store: SessionStore) -> None:
 
 def test_unknown_session_has_no_decisions(store: SessionStore) -> None:
     assert store.decisions("missing") == []
+
+
+def test_aggregates_count_steps_errors_and_cost(store: SessionStore) -> None:
+    store.record_decision("s1", kind="step", action="profile")
+    store.record_decision("s1", kind="step", action="qc", cost_usd=0.1)
+    store.record_decision("s1", kind="step", action="assemble", cost_usd=0.2)
+    store.record_decision(
+        "s1", kind="tool_call", tool="run_pipeline", action="bacass", outcome="cache_hit"
+    )
+    store.record_decision(
+        "s1", kind="tool_call", tool="run_pipeline", action="mlst", outcome="cache_hit"
+    )
+    store.record_decision("s1", kind="tool_call", tool="bash", action="bad", outcome="error")
+
+    aggregates = store.decision_aggregates("s1")
+
+    assert aggregates["steps"] == 3
+    assert aggregates["tool_calls"] == 3
+    assert aggregates["cache_hits"] == 2
+    assert aggregates["errors"] == 1
+    assert aggregates["cost_usd"] == 0.3
+
+
+def test_aggregates_group_by_tool_and_skill(store: SessionStore) -> None:
+    store.record_decision(
+        "s1", kind="tool_call", tool="run_pipeline", action="a", skill="bacass-assembly"
+    )
+    store.record_decision(
+        "s1", kind="tool_call", tool="run_pipeline", action="b", skill="bacass-assembly"
+    )
+    store.record_decision("s1", kind="tool_call", tool="bash", action="c")
+
+    aggregates = store.decision_aggregates("s1")
+
+    assert aggregates["by_tool"] == {"run_pipeline": 2, "bash": 1}
+    assert aggregates["by_skill"] == {"bacass-assembly": 2}
+
+
+def test_aggregates_of_unknown_session_are_zero(store: SessionStore) -> None:
+    aggregates = store.decision_aggregates("missing")
+
+    assert aggregates["steps"] == 0
+    assert aggregates["cost_usd"] == 0.0
+    assert aggregates["by_tool"] == {}
+    assert aggregates["by_skill"] == {}

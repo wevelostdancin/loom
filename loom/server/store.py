@@ -679,6 +679,44 @@ class SessionStore:
             result.append(payload)
         return result
 
+    def decision_aggregates(self, session_id: str) -> dict[str, Any]:
+        """Count the session journal in one pass (docs/agent-auto.md §8)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT kind, outcome, tool, skill, COUNT(*) AS n,"
+                " COALESCE(SUM(cost_usd), 0) AS cost FROM decisions"
+                " WHERE session_id = ? GROUP BY kind, outcome, tool, skill",
+                (session_id,),
+            ).fetchall()
+        steps = tool_calls = cache_hits = errors = 0
+        cost = 0.0
+        by_tool: dict[str, int] = {}
+        by_skill: dict[str, int] = {}
+        for row in rows:
+            count = int(row["n"])
+            cost += float(row["cost"])
+            if row["kind"] == "step":
+                steps += count
+            elif row["kind"] == "tool_call":
+                tool_calls += count
+            if row["outcome"] == "cache_hit":
+                cache_hits += count
+            if row["outcome"] == "error":
+                errors += count
+            if row["tool"]:
+                by_tool[row["tool"]] = by_tool.get(row["tool"], 0) + count
+            if row["skill"]:
+                by_skill[row["skill"]] = by_skill.get(row["skill"], 0) + count
+        return {
+            "steps": steps,
+            "tool_calls": tool_calls,
+            "cache_hits": cache_hits,
+            "errors": errors,
+            "cost_usd": round(cost, 6),
+            "by_tool": by_tool,
+            "by_skill": by_skill,
+        }
+
     def upsert_validation(self, validation: Any) -> None:
         """Seed a (pipeline, pack, data kind) validation row — tests only.
 
