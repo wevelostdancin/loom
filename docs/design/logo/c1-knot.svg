@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" fill="none">
+  <defs>
+    <mask id="knot-gap">
+      <rect width="96" height="96" fill="white" />
+      <circle cx="48" cy="30" r="9" fill="black" />
+      <circle cx="30" cy="66" r="9" fill="black" />
+      <circle cx="66" cy="66" r="9" fill="black" />
+    </mask>
+  </defs>
+  <g stroke="#26356A" stroke-width="9" stroke-linecap="round" fill="none" mask="url(#knot-gap)">
+    <path d="M48 12 C62 18 66 38 56 50 C46 62 28 62 22 50 C16 38 26 20 38 16" />
+    <path d="M48 12 C34 18 30 38 40 50 C50 62 68 62 74 50 C80 38 70 20 58 16" />
+  </g>
+  <circle cx="48" cy="66" r="12" stroke="#B0523B" stroke-width="8" fill="none" />
+</svg>
