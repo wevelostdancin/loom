@@ -83,9 +83,9 @@
 
 ### T6. Проводка в старт сессии (следующий инкремент)
 
-- [ ] Флаг `LOOM_AGENT_PROFILING` (default off) — старый путь не меняется.
-- [ ] Профиль считается до графа, факты + журнал + SSE `profile_report`.
-- [ ] `manual` -> `waiting_hitl` с типом `profile_report`; `auto` продолжает.
+- [x] Флаг `LOOM_AGENT_PROFILING` (default off) — старый путь не меняется.
+- [x] Профиль считается до графа, факты + журнал + SSE `profile_report`.
+- [x] `manual` -> `waiting_hitl` с типом `profile_report`; `auto` продолжает.
 - [ ] UI: карточка отчёта и вкладка «Наблюдения» (отдельный инкремент).
 
 ## Приёмка S1 (backend)
