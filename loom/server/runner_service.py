@@ -47,6 +47,10 @@ import yaml
 from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 
+from loom.agent.budget import Budget
+from loom.agent.session import run_agent_session
+from loom.agent.tools.base import ToolRegistry
+from loom.agent.tools.files import WorkspaceFiles
 from loom.app.checkpointer import make_checkpointer
 from loom.app.references import resolve_reference, resolve_reference_inputs
 from loom.app.runner import default_runner_fn
@@ -851,6 +855,50 @@ class SessionRunnerService:
         )
         return result.report
 
+    def _run_agent(self, session_id: str) -> None:
+        """Drive the session with the tool-calling loop (docs/agent-auto.md §4).
+
+        The workspace is per session; the model is built lazily so a missing
+        provider key fails the session instead of the process.
+        """
+        session = self.store.get_session(session_id) or {}
+        if not session.get("data_dir"):
+            raise ValueError("agent mode needs a data directory on the session")
+        task = str(session.get("task_text") or "Профилируй данные и отчитайся.")
+        workspace = Path(self.config.artifact_root) / session_id / "workspace"
+        registry = ToolRegistry()
+        WorkspaceFiles(workspace).register(registry)
+        result = run_agent_session(
+            store=self.store,
+            events=self.events,
+            session_id=session_id,
+            workspace=workspace,
+            budget=Budget(
+                max_usd=self.config.agent_max_usd,
+                max_steps=self.config.agent_max_steps,
+                max_wall_minutes=self.config.agent_max_minutes,
+            ),
+            decider=self._build_decider(session_id, task, registry),
+            registry=registry,
+        )
+        if result.final is None:
+            raise RuntimeError(f"agent stopped: {result.reason}")
+        self.store.set_fact(
+            session_id,
+            "results_digest",
+            {"final": result.final, "steps": result.steps},
+        )
+        self.events.publish(session_id, "done", {"status": "done"})
+        self.store.update_status(session_id, "done")
+
+    def _build_decider(self, session_id: str, task: str, registry: ToolRegistry) -> Any:
+        """Bind the configured chat model to the tool schemas of this session."""
+        from loom.agent.model import ChatModelDecider
+        from loom.llm.factory import get_llm
+
+        model = get_llm(config=self.config)
+        return ChatModelDecider(model, task=task, tools=registry.specs()).decide
+
     def _pause_for_profile(self, session_id: str, report: ProfileReport) -> None:
         """Manual mode: show the profile report and wait for the human (§3.3)."""
         content = {
@@ -989,6 +1037,14 @@ class SessionRunnerService:
             return
         if report is not None and mode == _MODE_START and self.config.agent_mode == "manual":
             self._pause_for_profile(session_id, report)
+            return
+        # Auto mode with the agent runtime on (docs/agent-auto.md §4): the loop
+        # replaces the graph instead of driving it.
+        if self.config.agent_loop and mode == _MODE_START and self.config.agent_mode == "auto":
+            try:
+                self._run_agent(session_id)
+            except Exception as exc:
+                self._fail_session(session_id, exc)
             return
         # Context loading and graph construction are part of the run: a failure
         # here (missing provider package, unreadable DB, stale registry entry)

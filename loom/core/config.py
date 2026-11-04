@@ -185,6 +185,12 @@ class LoomConfig:
     #: How the agent reports: "auto" runs to the end and reports once,
     #: "manual" pauses after the profile and after every step.
     agent_mode: str = "auto"
+    #: Run the tool-calling loop instead of the legacy graph (docs/agent-auto.md
+    #: §4). Off by default: the legacy execution path stays the default.
+    agent_loop: bool = False
+    agent_max_steps: int = 40
+    agent_max_usd: float = 2.0
+    agent_max_minutes: float = 120.0
 
     #: Reference trust policy (docs/pilot.md D3): "curated" allows curated and
     #: user-provided references only; "tofu" additionally offers downloads that
@@ -343,6 +349,23 @@ class LoomConfig:
                 "no",
                 "off",
             }
+        env_agent_loop = os.getenv("LOOM_AGENT_LOOP")
+        if env_agent_loop is not None:
+            self.agent_loop = env_agent_loop.strip().lower() not in {
+                "0",
+                "false",
+                "no",
+                "off",
+            }
+        env_max_steps = os.getenv("LOOM_AGENT_MAX_STEPS")
+        if env_max_steps:
+            self.agent_max_steps = int(env_max_steps)
+        env_max_usd = os.getenv("LOOM_AGENT_MAX_USD")
+        if env_max_usd:
+            self.agent_max_usd = float(env_max_usd)
+        env_max_minutes = os.getenv("LOOM_AGENT_MAX_MINUTES")
+        if env_max_minutes:
+            self.agent_max_minutes = float(env_max_minutes)
         env_agent_profiling = os.getenv("LOOM_AGENT_PROFILING")
         if env_agent_profiling is not None:
             self.agent_profiling = env_agent_profiling.strip().lower() not in {
@@ -425,6 +448,10 @@ class LoomConfig:
             "explore_requires_pipeline_approval": self.explore_requires_pipeline_approval,
             "pilot_admission": self.pilot_admission,
             "agent_profiling": self.agent_profiling,
+            "agent_loop": self.agent_loop,
+            "agent_max_steps": self.agent_max_steps,
+            "agent_max_usd": self.agent_max_usd,
+            "agent_max_minutes": self.agent_max_minutes,
             "agent_mode": self.agent_mode,
             "reference_policy": self.reference_policy,
             "sandbox_enabled": self.sandbox_enabled,
