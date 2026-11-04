@@ -69,3 +69,64 @@ def test_launch_failure_is_reported_not_raised(tmp_path: Path) -> None:
 
     assert result.ok is False
     assert "queue full" in (result.error or "")
+
+
+def test_wait_run_polls_until_terminal(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    calls = {"n": 0}
+
+    def status_of(run_id: str):
+        calls["n"] += 1
+        if calls["n"] < 2:
+            return SimpleNamespace(status="running", exit_code=None, error=None)
+        return SimpleNamespace(status="done", exit_code=0, error=None)
+
+    registry = ToolRegistry()
+    PipelineTools(
+        known_pipelines={"bacass"},
+        workspace=tmp_path,
+        launch=lambda *args: "run-1",
+        status_of=status_of,
+        logs_of=lambda run_id: "assembly: ok",
+    ).register(registry)
+
+    result = registry.get("wait_run").run({"run_id": "run-1", "timeout_s": 2})
+
+    assert result.ok
+    assert "done" in result.output
+    assert calls["n"] >= 2
+
+
+def test_wait_run_times_out_without_hanging(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    registry = ToolRegistry()
+    PipelineTools(
+        known_pipelines={"bacass"},
+        workspace=tmp_path,
+        launch=lambda *args: "run-1",
+        status_of=lambda run_id: SimpleNamespace(status="running", exit_code=None, error=None),
+        logs_of=lambda run_id: "",
+    ).register(registry)
+
+    result = registry.get("wait_run").run({"run_id": "run-1", "timeout_s": 0.1})
+
+    assert result.ok is False
+    assert "timeout" in (result.error or "")
+
+
+def test_read_logs_returns_the_run_tail(tmp_path: Path) -> None:
+    registry = ToolRegistry()
+    PipelineTools(
+        known_pipelines={"bacass"},
+        workspace=tmp_path,
+        launch=lambda *args: "run-1",
+        status_of=lambda run_id: None,
+        logs_of=lambda run_id: "nextflow: process completed",
+    ).register(registry)
+
+    result = registry.get("read_logs").run({"run_id": "run-1"})
+
+    assert result.ok
+    assert "process completed" in result.output

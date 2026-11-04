@@ -6,6 +6,7 @@ the runner service; inputs are confined to the session workspace.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,12 @@ __all__ = ["PipelineTools"]
 
 #: (pipeline name, params, resolved inputs) -> run id
 Launch = Callable[[str, Mapping[str, Any], Mapping[str, str]], str]
+#: run id -> object with status/exit_code/error (or None when unknown)
+StatusOf = Callable[[str], Any]
+LogsOf = Callable[[str], str]
+
+_TERMINAL = frozenset({"done", "failed", "cancelled"})
+_MAX_LOG_CHARS = 20_000
 
 
 class PipelineTools:
@@ -27,10 +34,14 @@ class PipelineTools:
         known_pipelines: set[str] | frozenset[str],
         workspace: str | Path,
         launch: Launch,
+        status_of: StatusOf | None = None,
+        logs_of: LogsOf | None = None,
     ) -> None:
         self.pipelines = frozenset(known_pipelines)
         self.workspace = Path(workspace).resolve()
         self.launch = launch
+        self.status_of = status_of
+        self.logs_of = logs_of
 
     def _inputs(self, raw: Any) -> dict[str, str]:
         if raw is None:
@@ -73,6 +84,40 @@ class PipelineTools:
             return ToolResult(ok=False, error=f"launch failed: {exc}")
         return ToolResult(ok=True, output=f"запущен {name}, run_id={run_id}")
 
+    def wait_run(self, args: Mapping[str, Any]) -> ToolResult:
+        run_id = args.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            return ToolResult(ok=False, error="run_id is required")
+        if self.status_of is None:
+            return ToolResult(ok=False, error="run tracking is not configured")
+        raw_timeout = args.get("timeout_s", 30)
+        timeout = min(float(raw_timeout), 120.0) if isinstance(raw_timeout, int | float) else 30.0
+        deadline = time.monotonic() + max(timeout, 0.0)
+        while True:
+            state = self.status_of(run_id)
+            if state is None:
+                return ToolResult(ok=False, error=f"unknown run id {run_id!r}")
+            status = getattr(state, "status", "running")
+            if status in _TERMINAL:
+                error = getattr(state, "error", None)
+                if status != "done" and error:
+                    return ToolResult(ok=False, error=f"run {run_id} {status}: {error}")
+                return ToolResult(ok=True, output=f"run {run_id}: {status}")
+            if time.monotonic() >= deadline:
+                return ToolResult(ok=False, error=f"timeout: run {run_id} is still {status}")
+            time.sleep(0.05)
+
+    def read_logs(self, args: Mapping[str, Any]) -> ToolResult:
+        run_id = args.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            return ToolResult(ok=False, error="run_id is required")
+        if self.logs_of is None:
+            return ToolResult(ok=False, error="run logs are not configured")
+        text = self.logs_of(run_id)
+        if len(text) > _MAX_LOG_CHARS:
+            text = text[-_MAX_LOG_CHARS:]
+        return ToolResult(ok=True, output=text)
+
     def register(self, registry: ToolRegistry) -> None:
         registry.register(
             ToolSpec(
@@ -87,3 +132,26 @@ class PipelineTools:
                 },
             )
         )
+        if self.status_of is not None:
+            registry.register(
+                ToolSpec(
+                    name="wait_run",
+                    description="Wait until a launched run is done or failed (bounded timeout).",
+                    effect=ToolEffect.READ,
+                    run=self.wait_run,
+                    schema={
+                        "run_id": {"type": "string", "required": True},
+                        "timeout_s": {"type": "number"},
+                    },
+                )
+            )
+        if self.logs_of is not None:
+            registry.register(
+                ToolSpec(
+                    name="read_logs",
+                    description="Read the tail of a run's log.",
+                    effect=ToolEffect.READ,
+                    run=self.read_logs,
+                    schema={"run_id": {"type": "string", "required": True}},
+                )
+            )

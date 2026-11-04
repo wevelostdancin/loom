@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import time
 from pathlib import Path
 
 from loom.agent.loop import ModelDecision
@@ -17,7 +18,9 @@ def write_pair(root: Path, sample: str = "S1", reads: int = 600) -> None:
         (root / f"{sample}_R{mate}.fastq.gz").write_bytes(gzip.compress(text.encode("utf-8")))
 
 
-def make_service(tmp_path: Path, *, agent_loop: bool = True, agent_mode: str = "auto"):
+def make_service(
+    tmp_path: Path, *, agent_loop: bool = True, agent_mode: str = "auto", pipeline_launcher=None
+):
     config = LoomConfig(
         db_path=str(tmp_path / "loom.db"),
         artifact_root=str(tmp_path / "runs"),
@@ -27,7 +30,11 @@ def make_service(tmp_path: Path, *, agent_loop: bool = True, agent_mode: str = "
         agent_max_steps=5,
     )
     store = SessionStore(config.db_path)
-    return config, store, SessionRunnerService(store, config)
+    return (
+        config,
+        store,
+        SessionRunnerService(store, config, pipeline_launcher=pipeline_launcher),
+    )
 
 
 def seed(store: SessionStore, tmp_path: Path) -> str:
@@ -92,6 +99,52 @@ def test_a_budget_stop_ends_the_session_with_the_reason(tmp_path: Path, monkeypa
     session = store.get_session("s1")
     assert session is not None and session["status"] == "failed"
     assert session["status"] != "done"
+
+
+def test_the_agent_can_launch_a_pipeline(tmp_path: Path, monkeypatch) -> None:
+    from loom.agent.launcher import ThreadedLauncher
+
+    started: list[str] = []
+    run_ids: list[str] = []
+
+    def worker(run_id, pipeline, params, inputs):
+        started.append(pipeline)
+        run_ids.append(run_id)
+        time.sleep(0.01)
+        return 0, f"{pipeline}: assembled"
+
+    launcher = ThreadedLauncher(worker)
+    _config, store, service = make_service(tmp_path, pipeline_launcher=launcher)
+    seed(store, tmp_path)
+    decisions = iter(
+        [
+            ModelDecision(
+                thought="запущу QC",
+                tool="run_pipeline",
+                arguments={"pipeline": "qc-fastq", "params": {"skip_trim": True}},
+            ),
+            ModelDecision(thought="готово", final="QC запущен"),
+        ]
+    )
+    monkeypatch.setattr(
+        service,
+        "_build_decider",
+        lambda session_id, task, registry: lambda observations: next(decisions),
+    )
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    actions = [row["action"] for row in store.decisions("s1")]
+    assert "run_pipeline" in actions
+    assert started == ["qc-fastq"]
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and launcher.status(run_ids[0]).status == "running":
+        time.sleep(0.01)
+    assert launcher.status(run_ids[0]).status == "done"
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "done"
 
 
 def test_the_old_graph_path_stays_default(tmp_path: Path, monkeypatch) -> None:

@@ -51,6 +51,7 @@ from loom.agent.budget import Budget
 from loom.agent.session import run_agent_session
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.files import WorkspaceFiles
+from loom.agent.tools.pipeline import PipelineTools
 from loom.app.checkpointer import make_checkpointer
 from loom.app.references import resolve_reference, resolve_reference_inputs
 from loom.app.runner import default_runner_fn
@@ -198,6 +199,7 @@ class SessionRunnerService:
         max_workers: int = 2,
         events: EventBus | None = None,
         trace_interval_s: float = _TRACE_INTERVAL_S,
+        pipeline_launcher: Any = None,
     ) -> None:
         self.store = store
         self.config = config
@@ -212,6 +214,9 @@ class SessionRunnerService:
         self._injected_llm = llm
         self._injected_execute_fn = execute_fn
         self._injected_runner_fn = runner_fn
+        # Agent mode (§6): an injected launcher exposes run_pipeline/wait_run
+        # to the tool loop; without one the loop gets file tools only.
+        self._pipeline_launcher = pipeline_launcher
         self._self_critic = self_critic
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="loom-session"
@@ -868,6 +873,19 @@ class SessionRunnerService:
         workspace = Path(self.config.artifact_root) / session_id / "workspace"
         registry = ToolRegistry()
         WorkspaceFiles(workspace).register(registry)
+        if self._pipeline_launcher is not None:
+            try:
+                index = RegistryIndex(self.config.registry_path)
+                known = frozenset(spec.name for spec in index.all_specs())
+            except (FileNotFoundError, ValueError):
+                known = frozenset()
+            PipelineTools(
+                known_pipelines=known,
+                workspace=workspace,
+                launch=self._pipeline_launcher.launch,
+                status_of=self._pipeline_launcher.status,
+                logs_of=self._pipeline_launcher.logs,
+            ).register(registry)
         result = run_agent_session(
             store=self.store,
             events=self.events,
