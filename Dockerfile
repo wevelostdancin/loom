@@ -109,8 +109,12 @@ COPY --from=webapp /webapp/dist ./webapp/dist
 RUN uv sync --frozen --extra web --extra llm-openai --extra llm-anthropic --extra provenance
 
 # The agent executes generated code: the container must not run as root.
+# /data is the shared volume mount point: a fresh named volume inherits this
+# directory's ownership, so the unprivileged user can write its sqlite db,
+# artifacts and Nextflow work dirs without a chown step on the host.
 RUN useradd --create-home --uid 10001 loom \
-    && chown -R loom:loom /app /opt/nxf-home
+    && mkdir -p /data \
+    && chown -R loom:loom /app /opt/nxf-home /data
 USER loom
 
 EXPOSE 8000 7860

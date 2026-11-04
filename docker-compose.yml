@@ -44,8 +44,19 @@ services:
       # Pilot: the browser may browse only mounted roots; never a host path.
       - LOOM_DATA_ROOTS=/data
       - LOOM_ACTOR=${LOOM_ACTOR:-pilot}
+      # Agent runtime (docs/agent-auto.md §4): the paste-a-task demo runs the
+      # tool loop in auto mode; the API process needs the same flags as the
+      # worker because either may dispatch the session. The defaults in code
+      # stay OFF (tests depend on it).
+      - LOOM_AGENT_LOOP=1
+      - LOOM_AGENT_MODE=auto
+      - LOOM_AGENT_PROFILING=1
+      - LOOM_AGENT_MAX_STEPS=24
     volumes:
       - loom-data:/data
+      # Read-only synthetic FASTQ of the live demo (LOOM_DATA_ROOTS=/data makes
+      # it selectable in the UI; the agent may read it but never write it).
+      - ./examples/synthetic-fastq:/data/synthetic-fastq:ro
       # On-demand drafts are written into the registry: keep it on a shared
       # volume so the operator's approval survives a container restart and the
       # separate worker can execute a pipeline the API just approved.
@@ -75,8 +86,15 @@ services:
       - LOOM_NEXTFLOW_WORK_DIR=/data/loom_work
       # Same shared sqlite queue DB as the api service (see above).
       - LOOM_DB_PATH=/data/loom.db
+      # Agent runtime: the worker drives the sessions (see the api service).
+      - LOOM_AGENT_LOOP=1
+      - LOOM_AGENT_MODE=auto
+      - LOOM_AGENT_PROFILING=1
+      - LOOM_AGENT_MAX_STEPS=24
     volumes:
       - loom-data:/data
+      # Read-only synthetic FASTQ of the live demo (see the api service).
+      - ./examples/synthetic-fastq:/data/synthetic-fastq:ro
       - loom-pipelines:/app/pipelines
       - /var/run/docker.sock:/var/run/docker.sock  # dev host only, see api
     depends_on:
