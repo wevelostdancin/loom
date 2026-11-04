@@ -265,3 +265,53 @@ describe("formatting helpers", () => {
     expect(stepsLabel(5)).toBe("5 шагов");
   });
 });
+
+describe("buildTranscript — profile report", () => {
+  it("renders the profile as its own card", () => {
+    const events = [
+      ev(
+        1,
+        "profile_report",
+        {
+          report: {
+            data_dir: "run1",
+            kind: "wgs",
+            layout: "paired",
+            n_samples: 1,
+            summary: ["wgs data, paired layout, 1 sample(s)"],
+            risks: [
+              {
+                code: "adapters_present",
+                level: "warning",
+                message: "adapter sequence is still in the reads",
+              },
+            ],
+            options: [
+              { mode: "auto", description: "run the whole chain unattended" },
+              { mode: "manual", description: "review the risks and run step by step" },
+            ],
+          },
+        },
+        T0,
+      ),
+    ];
+
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+
+    expect(types(items)).toEqual(["profile"]);
+    const profile = items[0];
+    expect(profile?.type).toBe("profile");
+    if (profile?.type !== "profile") throw new Error("expected a profile card");
+    expect(profile.dataDir).toBe("run1");
+    expect(profile.kind).toBe("wgs");
+    expect(profile.nSamples).toBe(1);
+    expect(profile.risks).toEqual([
+      {
+        code: "adapters_present",
+        level: "warning",
+        message: "adapter sequence is still in the reads",
+      },
+    ]);
+    expect(profile.options.map((option) => option.mode)).toEqual(["auto", "manual"]);
+  });
+});

@@ -215,9 +215,10 @@ function safeDecode(value: string): string {
 }
 
 function parseHash(): { sessionId: string | null; tab: TabKey; node: string | null } {
-  const match = /^#\/s\/([^/?#]+)(?:\/(transcript|graph|report|cost))?(?:\?node=([^&]+))?/.exec(
-    window.location.hash,
-  );
+  const match =
+    /^#\/s\/([^/?#]+)(?:\/(transcript|graph|report|cost|observations))?(?:\?node=([^&]+))?/.exec(
+      window.location.hash,
+    );
   if (!match) return { sessionId: null, tab: "transcript", node: null };
   return {
     sessionId: safeDecode(match[1] ?? ""),

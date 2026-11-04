@@ -13,6 +13,7 @@ const TITLES: Record<string, string> = {
   manual_review: "Нужна ручная проверка",
   qc_gate: "QC не пройден: продолжить?",
   admission: "Проверьте данные перед запуском",
+  profile_report: "Профиль данных готов: продолжать?",
 };
 
 const HINTS: Record<string, string> = {
@@ -26,6 +27,8 @@ const HINTS: Record<string, string> = {
     "Данные не прошли pre-flight QC. Продолжить основной анализ можно, но риск потратить compute на плохие данные.",
   admission:
     "Данные требуют правки: исправьте папку и подтвердите — снапшот будет пересчитан. Отказ завершит сессию без запуска.",
+  profile_report:
+    "Платформа измерила данные до запуска: тип, качество, риски и варианты. Подтвердите, чтобы продолжить; отказ завершит сессию без compute.",
 };
 
 /** Keys with their own UI (radio cards) — never repeated in the value grid. */

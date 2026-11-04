@@ -8,6 +8,7 @@ export const TABS: { key: TabKey; label: string }[] = [
   { key: "graph", label: "Граф" },
   { key: "report", label: "Отчёт" },
   { key: "cost", label: "Токены" },
+  { key: "observations", label: "Наблюдения" },
 ];
 
 export function Header({

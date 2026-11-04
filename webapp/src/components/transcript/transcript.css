@@ -1074,3 +1074,75 @@
     border: 1px solid CanvasText;
   }
 }
+
+/* Profile report card (docs/agent-auto.md §3.2): what the platform measured
+ * before any compute, with risks as words and the options a human can pick. */
+.tx-profile {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--loom-border-2);
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l1);
+}
+
+.tx-profile-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 12px;
+}
+
+.tx-profile-title {
+  color: var(--loom-label-1);
+  font-weight: 600;
+}
+
+.tx-profile-meta {
+  color: var(--loom-label-3);
+  font-size: 0.85em;
+  font-variant-numeric: tabular-nums;
+}
+
+.tx-profile-summary,
+.tx-profile-risks {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tx-profile-summary li {
+  color: var(--loom-label-2);
+}
+
+.tx-profile-risk {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding-left: 8px;
+  border-left: 3px solid var(--tx-tone, var(--loom-border-3));
+}
+
+.tx-profile-level {
+  color: var(--tx-tone, var(--loom-label-caption));
+  font-size: 0.78em;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.tx-profile-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tx-profile-option {
+  padding: 2px 10px;
+  border: 1px solid var(--loom-border-2);
+  border-radius: var(--loom-r-pill);
+  color: var(--loom-label-2);
+  font-size: 0.85em;
+}

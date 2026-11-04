@@ -30,6 +30,7 @@ import { GraphView } from "./views/GraphView";
 import { HistoryView } from "./views/HistoryView";
 import { InboxView } from "./views/InboxView";
 import { LoginView } from "./views/LoginView";
+import { ObservationsView } from "./views/ObservationsView";
 import { PipelinesView } from "./views/PipelinesView";
 import { ReportView } from "./views/ReportView";
 
@@ -549,7 +550,15 @@ export function App() {
     const parts = [title ?? "Loom"];
     if (status) parts.push(STATUS_LABEL[status]);
     if (state.tab !== "transcript") {
-      parts.push(state.tab === "graph" ? "Граф" : state.tab === "report" ? "Отчёт" : "Токены");
+      parts.push(
+        state.tab === "graph"
+          ? "Граф"
+          : state.tab === "report"
+            ? "Отчёт"
+            : state.tab === "cost"
+              ? "Токены"
+              : "Наблюдения",
+      );
     }
     setAnnouncement(parts.join(". "));
   }, [title, status, state.tab, view]);
@@ -652,6 +661,12 @@ export function App() {
           <div className="content-wide split">
             <CostView cost={state.cost} />
             <ArtifactsPanel sessionId={state.currentId} artifacts={state.artifacts} />
+          </div>
+        );
+      case "observations":
+        return (
+          <div className="content-wide">
+            <ObservationsView sessionId={state.currentId} refreshKey={state.events.length} />
           </div>
         );
       default:

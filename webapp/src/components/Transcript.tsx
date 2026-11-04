@@ -22,6 +22,7 @@ import type { AppState } from "../store/appStore";
 import { HitlCard } from "./HitlCard";
 import { Icon } from "./Icons";
 import { CompletionCard, ProcessCard } from "./transcript/CompletionCard";
+import { ProfileCard } from "./transcript/ProfileCard";
 import { NewEventsPill } from "./transcript/NewEventsPill";
 import { StepGroup } from "./transcript/StepGroup";
 import { Turn } from "./transcript/Turn";
@@ -80,6 +81,8 @@ function estimateItem(item: TranscriptItem, expanded: ReadonlySet<string>): numb
       return 140 + ROW_GAP;
     case "verdict":
       return 32 + ROW_GAP;
+    case "profile":
+      return 160 + item.risks.length * 26 + ROW_GAP;
     case "user":
       return 104 + ROW_GAP;
     default:
@@ -257,6 +260,8 @@ export function Transcript({
           );
         case "verdict":
           return <VerdictRow item={item} />;
+        case "profile":
+          return <ProfileCard item={item} />;
         case "processes":
           return <ProcessCard item={item} />;
         case "completion":

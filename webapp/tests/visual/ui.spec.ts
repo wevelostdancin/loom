@@ -54,6 +54,7 @@ const SCENES: Scene[] = [
   scene("graph", ".graph-view", "2 процесса", { hash: hash("graph") }),
   scene("report", ".report", "Значимых генов", { hash: hash("report") }),
   scene("cost", ".cost-view", "deepseek", { hash: hash("cost") }),
+  scene("observations", ".obs-view", "из кэша", { hash: hash("observations") }),
   scene("batch", ".main-body", "batch-7f21", { nav: "Партии" }),
   scene("pipelines", ".main-body", "rnaseq-de", { nav: "Пайплайны" }),
   scene("history", ".main-body", "salt_vs_control", { nav: "История" }),

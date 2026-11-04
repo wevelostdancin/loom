@@ -14,7 +14,7 @@ export type SessionStatus =
   | "refused"
   | "cancelled";
 
-export type TabKey = "transcript" | "graph" | "report" | "cost";
+export type TabKey = "transcript" | "graph" | "report" | "cost" | "observations";
 
 /** Pilot trust contract: reproduce is authoritative, explore is not. */
 export type RunMode = "reproduce" | "explore";
@@ -109,6 +109,36 @@ export interface SessionEvent {
   kind: string;
   payload: Record<string, unknown>;
   created_at?: string | null;
+}
+
+export interface DecisionRow {
+  seq: number;
+  created_at: string | null;
+  kind: string;
+  tool: string | null;
+  action: string;
+  inputs_hash: string | null;
+  rationale: string;
+  cost_usd: number;
+  outcome: string;
+  artifacts: string[];
+  skill: string | null;
+}
+
+export interface ObservationAggregates {
+  steps: number;
+  tool_calls: number;
+  cache_hits: number;
+  errors: number;
+  cost_usd: number;
+  by_tool: Record<string, number>;
+  by_skill: Record<string, number>;
+}
+
+export interface ObservationsResponse {
+  session_id: string;
+  aggregates: ObservationAggregates;
+  decisions: DecisionRow[];
 }
 
 export interface JournalPage {

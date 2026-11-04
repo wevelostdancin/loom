@@ -10,6 +10,7 @@ import type {
   CostSummary,
   InboxResponse,
   JournalPage,
+  ObservationsResponse,
   PipelineCatalogResponse,
   PipelineEstimate,
   PipelineListResponse,
@@ -103,6 +104,9 @@ export const api = {
   session: (id: string) => request<SessionDetail>(`/sessions/${encodeURIComponent(id)}`),
 
   state: (id: string) => request<SessionState>(`/sessions/${encodeURIComponent(id)}/state`),
+
+  observations: (id: string) =>
+    request<ObservationsResponse>(`/sessions/${encodeURIComponent(id)}/observations`),
 
   journal: (id: string, after = 0, limit = 500) =>
     request<JournalPage>(`/sessions/${encodeURIComponent(id)}/journal${query({ after, limit })}`),

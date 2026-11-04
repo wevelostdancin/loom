@@ -1,0 +1,77 @@
+/* Session observations (docs/agent-auto.md §8): aggregates + journal rows. */
+.obs-view {
+  display: grid;
+  gap: 16px;
+}
+
+.obs-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.obs-metric {
+  display: grid;
+  gap: 2px;
+  min-width: 120px;
+  padding: 10px 12px;
+  border: 1px solid var(--loom-border-2);
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l1);
+}
+
+.obs-metric-value {
+  color: var(--loom-label-1);
+  font-family: var(--loom-font-code);
+  font-size: 1.25rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.obs-metric-label {
+  color: var(--loom-label-3);
+  font-size: 0.85em;
+}
+
+.obs-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.obs-table th,
+.obs-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--loom-border-1);
+  text-align: left;
+  vertical-align: top;
+}
+
+.obs-table th {
+  color: var(--loom-label-3);
+  font-weight: 500;
+}
+
+.obs-num {
+  color: var(--loom-label-2);
+  font-family: var(--loom-font-code);
+  font-variant-numeric: tabular-nums;
+}
+
+.obs-action {
+  display: block;
+  color: var(--loom-label-1);
+}
+
+.obs-rationale {
+  display: block;
+  color: var(--loom-label-3);
+  font-size: 0.85em;
+}
+
+.obs-empty,
+.obs-error {
+  color: var(--loom-label-3);
+}
+
+.obs-error {
+  color: var(--loom-error-text);
+}

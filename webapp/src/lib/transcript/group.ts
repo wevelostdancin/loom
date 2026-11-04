@@ -110,13 +110,39 @@ export interface CompletionItem {
   clock: string | null;
 }
 
+export interface ProfileRisk {
+  code: string;
+  level: string;
+  message: string;
+}
+
+export interface ProfileOption {
+  mode: string;
+  description: string;
+}
+
+/** The human-readable profile report (docs/agent-auto.md §3.2). */
+export interface ProfileItem {
+  type: "profile";
+  id: string;
+  clock: string | null;
+  dataDir: string;
+  kind: string;
+  layout: string;
+  nSamples: number;
+  risks: ProfileRisk[];
+  options: ProfileOption[];
+  summary: string[];
+}
+
 export type TranscriptItem =
   | UserTurnItem
   | StageGroupItem
   | HitlItem
   | VerdictItem
   | ProcessesItem
-  | CompletionItem;
+  | CompletionItem
+  | ProfileItem;
 
 /** The slice of a session the transcript needs (structurally `SessionSummary`). */
 export interface TranscriptSession {
@@ -207,11 +233,11 @@ function stepStatus(event: SessionEvent): ToolStatus {
 interface StepPoint {
   time: number | null;
   step: ToolStep | null;
-  block: StageGroupItem | HitlItem | VerdictItem;
+  block: StageGroupItem | HitlItem | VerdictItem | ProfileItem;
 }
 
 interface Builder {
-  blocks: Array<StageGroupItem | HitlItem | VerdictItem>;
+  blocks: Array<StageGroupItem | HitlItem | VerdictItem | ProfileItem>;
   points: StepPoint[];
   seen: Set<string>;
 }
@@ -316,6 +342,35 @@ function completionStatus(
  *   verdict, error, processes).
  * @param session Current session summary; `null` while a session is loading.
  */
+function readRisks(value: unknown): ProfileRisk[] {
+  if (!Array.isArray(value)) return [];
+  const out: ProfileRisk[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    const message = str(record.message);
+    if (!message) continue;
+    out.push({ code: str(record.code) ?? "risk", level: str(record.level) ?? "info", message });
+  }
+  return out;
+}
+
+function readOptions(value: unknown): ProfileOption[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const record = entry as Record<string, unknown>;
+    const mode = str(record.mode);
+    const description = str(record.description);
+    return mode && description ? [{ mode, description }] : [];
+  });
+}
+
+function readStrings(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string" && item.length > 0);
+}
+
 export function buildTranscript(
   events: readonly SessionEvent[],
   fold: FoldResult,
@@ -388,6 +443,25 @@ export function buildTranscript(
           builder.blocks.push(group);
           builder.points.push({ time, step: group.steps[0] ?? null, block: group });
         }
+        break;
+      }
+      case "profile_report": {
+        open = null;
+        const report = (payload.report ?? {}) as Record<string, unknown>;
+        const profile: ProfileItem = {
+          type: "profile",
+          id: `profile-${key}`,
+          clock: clockOf(event.created_at),
+          dataDir: str(report.data_dir) ?? "данные",
+          kind: str(report.kind) ?? "unknown",
+          layout: str(report.layout) ?? "unknown",
+          nSamples: num(report.n_samples) ?? 0,
+          risks: readRisks(report.risks),
+          options: readOptions(report.options),
+          summary: readStrings(report.summary),
+        };
+        builder.blocks.push(profile);
+        builder.points.push({ time, step: null, block: profile });
         break;
       }
       case "verdict": {
