@@ -1,7 +1,7 @@
 # Плановое исполнение: цепочка шагов в сессии (дизайн)
 
-> Статус: дизайн первого среза A. Реализуется по частям; процент прогресса
-> появляется только после подключения цепочки к сессии.
+> Статус: S6a (исполнение цепочки, процент, provenance шагов) и S6d
+> (determinate-полоса) реализованы; S6c (голый каталог FASTQ) — следующий срез.
 
 ## Зачем
 
@@ -69,8 +69,8 @@ UI: fold хранит последнее `percent` (`FoldResult.progress`), по
 
 | # | Что | Проверка |
 |---|---|---|
-| S6a | автовыбор цепочки + `run_dag` + выходы шагов + provenance шагов | фейковый runner, 2 шага, 50/100 % |
-| S6b | явный `chain` в манифесте (переопределяет автовыбор) | юнит-тесты выбора |
+| S6a | `run_dag` + выходы шагов + provenance шагов + процент | фейковый runner, 2 шага, 50/100 % |
+| S6b | явный `chain` в манифесте — единственный способ выбрать цепочку | юнит-тесты выбора, 422 на неизвестный id |
 | S6c | запуск по голому каталогу данных (samplesheet) | фикстура-сэмплшит |
 | S6d | UI: determinate-полоса, mission strip | fold-тесты + playwright |
 
@@ -83,13 +83,34 @@ UI: fold хранит последнее `percent` (`FoldResult.progress`), по
   идут через `runner_fn`.
 - Resume: у каждого шага свой work dir и `detect_run_state`.
 
-## Что уже сделано в этом срезе
+## Что уже сделано
 
-- `loom/chains/registry.py`: загрузка всех цепочек реестра и выбор по профилю.
+- `loom/chains/registry.py`: загрузка всех цепочек реестра, выбор по профилю и
+  разрешение явного id (`chains_dir`, `load_chain_by_id`).
 - `run_dag(..., on_step_done=...)`: колбэк прогресса (completed/total).
+- S6a: ветка цепочки в `run_pipeline_node` (`loom/app/session_graph.py`): шаг —
+  полный прогон со своим run_id/work_dir под каталогом сессии (resume через
+  `detect_run_state` на шаг), выходы шага — глобы `expected_outputs` из его
+  каталога, `run_result` = `{run_id, work_dir, exit_code, chain, steps:[{id,
+  status, run_id, work_dir, exit_code}]}`; процент уходит событием
+  `pipeline_progress {step, status, completed_steps, total_steps, percent}`.
+- S6a: `finalize_provenance` агрегирует `trace.txt` каждого шага — все строки
+  в crate, все файлы в `hasPart` и артефактами `trace` (`trace-<шаг>.txt`),
+  отчёт перечисляет шаги. Обязательный шаг упал → зависимые skipped, сессия
+  `failed`, provenance пишется до терминального статуса; необязательный — цепочка
+  продолжается.
+- S6d: `FoldResult.progress` хранит последний `percent`; полоса цепочки —
+  determinate `role="progressbar"` с шириной по проценту, без percent — прежняя
+  анимация.
 
 ## Что дальше
 
-S6a: выбор цепочки после профилирования, ветка `run_pipeline_node` для
-цепочки, агрегация трасс в `finalize_provenance`, события процента; затем
-S6d (UI-полоса).
+- S6c: сэмплшит для голого каталога FASTQ (без него `params.input` у nf-core
+  пустой).
+- Per-step HITL: подтверждение каждого шага, а не цепочки целиком.
+- Вердикт для цепочки: metric-extraction читает один work_dir, а у цепочки
+  выходы лежат в каталогах шагов — поэтому сессия без ground truth остаётся
+  execution-only отчётом.
+- После запуска цепочки граф всё ещё проходит через `generate`/`execute`
+  (LLM может сгенерировать код): для planned execution это лишний шаг, нужен
+  маршрут run → interpret.
