@@ -237,6 +237,22 @@ def test_cancel_stops_the_trace_poller(tmp_path: Path) -> None:
     )
 
 
+def test_a_run_shorter_than_the_poll_interval_still_publishes_its_rows(tmp_path: Path) -> None:
+    """A 0.3 s run ends before the 5 s poll: its rows are flushed on exit."""
+    seen: list[tuple[str, Any]] = []
+    launcher = NextflowLauncher(
+        make_config(tmp_path),
+        work_root=tmp_path / "work",
+        runner=fake_runner(TRACE_SCRIPT),
+        on_progress=lambda session_id, event: seen.append((session_id, event)),
+    )
+
+    run_id = launcher.launch_for_session("fastq-qc-local", {}, {}, session_id="s1")
+    assert wait_status(launcher, run_id) == "done"
+
+    assert [event.process for _session, event in seen] == ["FASTQ_TRIM"]
+
+
 def test_progress_never_crosses_sessions(tmp_path: Path) -> None:
     seen: list[tuple[str, Any]] = []
     launcher = NextflowLauncher(

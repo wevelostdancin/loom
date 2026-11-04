@@ -29,7 +29,7 @@ from loom.registry.index import RegistryIndex
 from loom.registry.loader import PipelineSpec
 from loom.runner import nextflow
 from loom.runner.nextflow import PipelineRunRequest, RunHandle
-from loom.runner.stream import TraceEvent, tail_trace
+from loom.runner.stream import TraceEvent, read_trace, tail_trace
 
 __all__ = ["NextflowLauncher", "build_pipeline_launcher"]
 
@@ -191,10 +191,11 @@ class NextflowLauncher(ThreadedLauncher):
         # an agent-run process lives here, so its poller starts and stops here.
         stop = threading.Event()
         tail: threading.Thread | None = None
+        published = [0]
         if session_id is not None and self.on_progress is not None:
             tail = threading.Thread(
                 target=self._tail_trace,
-                args=(session_id, handle.trace_path, stop),
+                args=(session_id, handle.trace_path, stop, published),
                 daemon=True,
                 name=f"loom-trace-{session_id}",
             )
@@ -208,6 +209,12 @@ class NextflowLauncher(ThreadedLauncher):
             stop.set()
             if tail is not None:
                 tail.join(timeout=0.5)
+            with self._lock:
+                cancelled = run_id in self._cancelled
+            if session_id is not None and not cancelled:
+                # A run shorter than one poll interval would otherwise
+                # publish nothing: flush the rows written before the exit.
+                self._drain_trace(session_id, handle.trace_path, published)
             with self._lock:
                 self._handles.pop(run_id, None)
                 self._sessions.pop(run_id, None)
@@ -245,7 +252,13 @@ class NextflowLauncher(ThreadedLauncher):
             # failed before its finally block (a crash before the spawn).
             self._sessions.pop(run_id, None)
 
-    def _tail_trace(self, session_id: str, trace_path: Path, stop: threading.Event) -> None:
+    def _tail_trace(
+        self,
+        session_id: str,
+        trace_path: Path,
+        stop: threading.Event,
+        published: list[int],
+    ) -> None:
         """Publish this run's completed trace rows for its session (WP3, §8)."""
         publish = self.on_progress
         if publish is None:
@@ -257,9 +270,23 @@ class NextflowLauncher(ThreadedLauncher):
                 if stop.is_set():
                     break  # the run is over: no late progress for the session
                 publish(session_id, trace_event)
+                published[0] += 1
         except Exception:
             # Background poller: never fail the run because tracing failed.
             logger.exception("session %s: agent trace polling failed", session_id)
+
+    def _drain_trace(self, session_id: str, trace_path: Path, published: list[int]) -> None:
+        """Publish the rows the poller did not reach before the process exited."""
+        publish = self.on_progress
+        if publish is None:
+            return
+        try:
+            rows = read_trace(trace_path)
+        except Exception:
+            logger.exception("session %s: trace drain failed", session_id)
+            return
+        for trace_event in rows[published[0] :]:
+            publish(session_id, trace_event)
 
     def _logs(self, work_dir: Path, spec: PipelineSpec) -> str:
         """Log tail plus the published result files the agent has to interpret.

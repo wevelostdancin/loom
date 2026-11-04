@@ -16,7 +16,7 @@ from langchain_core.messages import AIMessage
 import loom.server.api as api_module
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.queue.worker import run_once
-from loom.runner.stream import TraceEvent, tail_trace
+from loom.runner.stream import TraceEvent, read_trace, tail_trace
 from loom.server.api import create_app
 from loom.server.events import EventBus, format_sse
 from loom.server.runner_service import RunResult, SessionRunnerService
@@ -113,6 +113,21 @@ def test_tail_trace_stops_on_condition(tmp_path: Path) -> None:
     trace.write_text(HEADER + ROW_FASTQC, encoding="utf-8")
     gen = tail_trace(trace, lambda: True, interval_s=0.01)
     assert list(gen) == []
+
+
+def test_tail_trace_current_header(tmp_path: Path) -> None:
+    """Current Nextflow spells the process and elapsed columns ``name``/``duration``."""
+    trace = tmp_path / "trace.txt"
+    header = "task_id\thash\tnative_id\tname\tstatus\texit\tduration\t%cpu\tpeak_rss\n"
+    row = "1\tb2/854894\t307\tTRIM\tCOMPLETED\t0\t263ms\t104.3%\t12.7 MB\n"
+    trace.write_text(header + row, encoding="utf-8")
+
+    event = read_trace(trace)[0]
+
+    assert event.process == "TRIM"
+    assert event.elapsed == "263ms"
+    assert event.percent_cpu == 104.3
+    assert event.peak_rss == 12.7
 
 
 def test_tail_trace_legacy_header(tmp_path: Path) -> None:

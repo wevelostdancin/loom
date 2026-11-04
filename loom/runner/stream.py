@@ -29,14 +29,15 @@ __all__ = ["TraceEvent", "read_trace", "tail_trace"]
 
 #: Columns of the Nextflow trace TSV mapped onto TraceEvent fields. Several
 #: spellings are accepted because the header changed across Nextflow versions
-#: (``peak_rss`` → ``peak_rss_mib``).
+#: (``process`` → ``name``, ``peak_rss`` → ``peak_rss_mib``, ``time`` →
+#: ``duration``).
 _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
-    "process": ("process",),
+    "process": ("process", "name"),
     "tag": ("tag",),
     "status": ("status",),
     "percent_cpu": ("%cpu",),
     "peak_rss": ("peak_rss_mib", "peak_rss"),
-    "elapsed": ("time",),
+    "elapsed": ("time", "duration"),
 }
 
 _HEADER_PREFIX = "task_id"
