@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<title>Loom — направление интерфейса</title>
+<style>
+  :root {
+    --ink: #0b0c0d;
+    --panel: #131416;
+    --panel-2: #17181a;
+    --hair: rgba(255, 255, 255, 0.07);
+    --hair-strong: rgba(255, 255, 255, 0.14);
+    --text: #f2f1ee;
+    --muted: #9a9a96;
+    --faint: #6b6b67;
+    --signal: #e7b45c;
+    --signal-dim: rgba(231, 180, 92, 0.14);
+    --jade: #74d6a6;
+    --danger: #e5674e;
+    --ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+    --serif: ui-serif, "New York", "Iowan Old Style", Georgia, serif;
+    --mono: "SF Mono", ui-monospace, "JetBrains Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--ink);
+    color: var(--text);
+    font-family: var(--ui);
+    font-size: 15px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    letter-spacing: -0.006em;
+  }
+  .app { display: grid; grid-template-columns: 56px 1fr; height: 100vh; }
+
+  /* rail */
+  .rail {
+    border-right: 1px solid var(--hair);
+    display: flex; flex-direction: column; align-items: center;
+    padding: 14px 0; gap: 18px;
+  }
+  .rail .mark {
+    width: 28px; height: 28px; border-radius: 8px;
+    border: 1px solid var(--hair-strong);
+    display: grid; place-items: center;
+    font-size: 13px; color: var(--signal); font-weight: 600;
+  }
+  .rail .dot { width: 18px; height: 18px; border-radius: 6px; background: rgba(255,255,255,.05); }
+  .rail .dot.on { background: var(--signal-dim); box-shadow: inset 0 0 0 1px rgba(231,180,92,.35); }
+  .rail .spacer { flex: 1; }
+
+  /* main */
+  .main { display: flex; flex-direction: column; min-width: 0; }
+
+  .mission {
+    height: 64px; display: flex; align-items: center; gap: 16px;
+    padding: 0 28px; border-bottom: 1px solid var(--hair);
+  }
+  .mission .title { font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .state {
+    display: inline-flex; align-items: center; gap: 7px;
+    font-size: 12.5px; color: var(--muted);
+  }
+  .state i { width: 6px; height: 6px; border-radius: 50%; background: var(--jade); display: inline-block; }
+  .state.live i { animation: breathe 2.4s ease-in-out infinite; }
+  @keyframes breathe { 50% { opacity: .35; } }
+  .mission .meta { margin-left: auto; display: flex; align-items: center; gap: 18px; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  .mission .more { width: 30px; height: 30px; border-radius: 8px; border: 1px solid var(--hair-strong); display: grid; place-items: center; color: var(--muted); }
+
+  .scroll { overflow: auto; padding: 40px 28px 120px; }
+  .column { max-width: 760px; margin: 0 auto; padding-bottom: 190px; }
+
+  .eyebrow { font-size: 12px; color: var(--faint); letter-spacing: .02em; margin-bottom: 14px; }
+  h1 { font-size: 26px; line-height: 1.25; letter-spacing: -0.02em; font-weight: 600; margin: 0 0 8px; }
+  .lead { color: var(--muted); margin: 0 0 32px; max-width: 60ch; }
+
+  /* ledger */
+  .ledger { position: relative; }
+  .ledger::before {
+    content: ""; position: absolute; left: 11px; top: 10px; bottom: 10px;
+    width: 1px; background: var(--hair);
+  }
+  .row { position: relative; padding: 0 0 0 40px; margin-bottom: 26px; }
+  .row .mark {
+    position: absolute; left: 0; top: 2px; width: 23px; height: 23px;
+    border-radius: 50%; display: grid; place-items: center;
+    background: var(--panel); border: 1px solid var(--hair-strong);
+    font-size: 11px; color: var(--muted);
+  }
+  .row.done .mark { color: var(--jade); border-color: rgba(116,214,166,.35); }
+  .row.now .mark { color: var(--signal); border-color: rgba(231,180,92,.45); background: var(--signal-dim); }
+  .row .head { display: flex; align-items: baseline; gap: 10px; }
+  .row .name { font-size: 15px; font-weight: 500; }
+  .row .ago { margin-left: auto; font-size: 12.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
+  .row .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+
+  .now-card {
+    margin-top: 12px; border: 1px solid var(--hair);
+    border-radius: 14px; background: var(--panel);
+    padding: 16px 18px;
+  }
+  .now-card .line { font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
+  .now-card .line .ok { color: var(--jade); }
+  .progress { height: 2px; background: var(--hair); margin-top: 14px; border-radius: 2px; overflow: hidden; }
+  .progress span { display: block; height: 100%; width: 62%; background: var(--signal); }
+
+  /* profile */
+  .profile {
+    margin: 34px 0; border-left: 2px solid var(--signal);
+    padding: 2px 0 2px 20px;
+  }
+  .profile .label { font-size: 12px; color: var(--signal); letter-spacing: .01em; }
+  .profile .figures { display: flex; gap: 28px; margin: 12px 0 10px; }
+  .figure b { display: block; font-size: 22px; font-weight: 500; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+  .figure span { font-size: 12px; color: var(--faint); }
+  .profile .risk { font-size: 13.5px; color: var(--muted); }
+  .profile .risk b { color: #e8c48a; font-weight: 500; }
+
+  /* composer */
+  .composer {
+    position: fixed; left: 56px; right: 0; bottom: 0;
+    padding: 18px 28px 22px;
+    background: linear-gradient(to top, var(--ink) 55%, rgba(11,12,13,0));
+  }
+  .composer .box {
+    max-width: 760px; margin: 0 auto;
+    border: 1px solid var(--hair-strong); border-radius: 16px;
+    background: rgba(23,24,26,.92); backdrop-filter: blur(12px);
+    padding: 12px 12px 12px 16px; display: flex; align-items: center; gap: 12px;
+  }
+  .seg { display: flex; gap: 2px; background: rgba(255,255,255,.04); border-radius: 9px; padding: 2px; }
+  .seg span { font-size: 12px; color: var(--muted); padding: 4px 10px; border-radius: 7px; }
+  .seg .on { background: rgba(255,255,255,.08); color: var(--text); }
+  .composer input {
+    flex: 1; background: none; border: 0; outline: 0; color: var(--text);
+    font: inherit; font-size: 14px;
+  }
+  .composer input::placeholder { color: var(--faint); }
+  .send { width: 30px; height: 30px; border-radius: 9px; background: var(--signal); color: #1a1408; display: grid; place-items: center; font-weight: 700; }
+
+  /* report section */
+  .screen-label {
+    padding: 22px 28px 0;
+    color: var(--faint);
+    font-size: 12px;
+    letter-spacing: .04em;
+  }
+  .second { border-top: 1px solid var(--hair); padding: 44px 28px 56px; }
+  .doc { max-width: 680px; margin: 0 auto; }
+  .doc .kicker { font-size: 12px; color: var(--faint); margin-bottom: 12px; }
+  .doc h2 { font-family: var(--serif); font-size: 30px; line-height: 1.2; letter-spacing: -0.015em; margin: 0 0 10px; font-weight: 600; }
+  .doc .byline { color: var(--muted); font-size: 13px; margin-bottom: 28px; }
+  .doc p { font-family: var(--serif); font-size: 17px; line-height: 1.65; color: #dcdbd6; margin: 0 0 18px; }
+  .doc .rule { border-top: 1px solid var(--hair); margin: 34px 0; }
+  .doc .statline { display: flex; gap: 40px; margin: 26px 0 30px; }
+  .doc .statline b { font-size: 24px; font-weight: 500; font-variant-numeric: tabular-nums; display: block; }
+  .doc .statline span { font-size: 12px; color: var(--faint); }
+  .doc .quote { border-left: 2px solid var(--hair-strong); padding-left: 16px; color: var(--muted); font-family: var(--ui); font-size: 13px; }
+</style>
+</head>
+<body>
+  <div class="app">
+    <nav class="rail">
+      <div class="mark">L</div>
+      <div class="dot on"></div>
+      <div class="dot"></div>
+      <div class="dot"></div>
+      <div class="dot"></div>
+      <div class="spacer"></div>
+      <div class="dot"></div>
+    </nav>
+
+    <div class="main">
+      <header class="mission">
+        <div class="title">Дифференциальная экспрессия риса · salt_vs_control</div>
+        <div class="state live"><i></i>сборка · шаг 2 из 4</div>
+        <div class="meta">
+          <span>12:04</span><span>$0.42</span><span>кэш 78%</span>
+          <div class="more">⋯</div>
+        </div>
+      </header>
+
+      <div class="scroll">
+        <div class="column">
+          <div class="eyebrow">Сессия · 23 окт, 12:00</div>
+          <h1>Что делает агент</h1>
+          <p class="lead">Профиль прочитан, сборка идёт. Ниже — весь путь: что уже доказано, что происходит сейчас и что человек подтвердил.</p>
+
+          <div class="ledger">
+            <div class="row done">
+              <div class="mark">✓</div>
+              <div>
+                <div class="head"><span class="name">Профиль данных</span><span class="ago">12:00 · 4 с</span></div>
+                <div class="sub">12 образцов, парные чтения, Q30 0.96 — блокирующих рисков нет</div>
+              </div>
+            </div>
+
+            <div class="row done">
+              <div class="mark">✓</div>
+              <div>
+                <div class="head"><span class="name">QC и тримминг</span><span class="ago">12:01 · 1:12</span></div>
+                <div class="sub">fastp · адаптеры удалены, дубликаты 3.1%</div>
+              </div>
+            </div>
+
+            <div class="row now">
+              <div class="mark">●</div>
+              <div>
+                <div class="head"><span class="name">Сборка генома</span><span class="ago">сейчас · 02:40</span></div>
+                <div class="sub">bacass 2.2.0 · unicycler</div>
+                <div class="now-card">
+                  <div class="line"><span class="ok">✓</span> fastp завершён · 12 образцов</div>
+                  <div class="line">⟳ unicycler · образец S1 · 62%</div>
+                  <div class="progress"><span></span></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="row">
+              <div class="mark">3</div>
+              <div>
+                <div class="head"><span class="name">Типирование MLST</span><span class="ago">ждёт сборку</span></div>
+                <div class="sub">запустится сам, когда появится assembly.fasta</div>
+              </div>
+            </div>
+
+            <div class="row">
+              <div class="mark">4</div>
+              <div>
+                <div class="head"><span class="name">AMR и отчёт</span><span class="ago">после шага 3</span></div>
+                <div class="sub">один инструмент, одна база · версия в аттестации</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="profile">
+            <div class="label">Профиль · подтверждено человеком</div>
+            <div class="figures">
+              <div class="figure"><b>12</b><span>образцов</span></div>
+              <div class="figure"><b>0.96</b><span>Q30</span></div>
+              <div class="figure"><b>0.51</b><span>GC</span></div>
+              <div class="figure"><b>1</b><span>риск</span></div>
+            </div>
+            <div class="risk"><b>Внимание.</b> Смешанная посадка: три образца одиночные — сборка пойдёт только по парным.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="composer">
+        <div class="box">
+          <div class="seg"><span class="on">Авто</span><span>По шагам</span></div>
+          <input placeholder="Спросить агента или добавить данные…" />
+          <div class="send">↑</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="screen-label">ЭКРАН 2 · ОТЧЁТ — ЧИТАТЕЛЬСКИЙ РЕЖИМ</div>
+  <section class="second">
+    <div class="doc">
+      <div class="kicker">Отчёт · черновик</div>
+      <h2>Солевой стресс подтверждён: 1 284 гена, FDR 0.05</h2>
+      <div class="byline">12 образцов · референс ASM465v1 · проверено 7 из 7 обязательных проверок</div>
+      <p>Разница между стрессом и контролем сосредоточена в осмотическом ответе: кластеры <em>P5CS</em>, <em>NHX</em> и <em>LEA</em> растут согласованно во всех четырёх репликах, тогда как гены фотосинтеза падают только в двух.</p>
+      <div class="statline">
+        <div><b>1 284</b><span>значимых генов</span></div>
+        <div><b>0.05</b><span>FDR</span></div>
+        <div><b>4 × 3</b><span>дизайн</span></div>
+      </div>
+      <p>Вердикт «supported» относится к гипотезе о солевом стрессе, а не к клинической или агрономической пригодности сорта: диапазоны sanity и референс ограничены пилотным паком.</p>
+      <div class="quote">Граница применимости: заявленный организм — Oryza sativa; совместимость с панелью — compatible; полнота аннотации не проверялась.</div>
+    </div>
+  </section>
+</body>
+</html>
