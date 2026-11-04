@@ -130,6 +130,9 @@ export interface ProfileItem {
   kind: string;
   layout: string;
   nSamples: number;
+  readLength: number | null;
+  q30: number | null;
+  gc: number | null;
   risks: ProfileRisk[];
   options: ProfileOption[];
   summary: string[];
@@ -456,6 +459,9 @@ export function buildTranscript(
           kind: str(report.kind) ?? "unknown",
           layout: str(report.layout) ?? "unknown",
           nSamples: num(report.n_samples) ?? 0,
+          readLength: num(report.read_length),
+          q30: num(report.q30_fraction),
+          gc: num(report.gc_fraction),
           risks: readRisks(report.risks),
           options: readOptions(report.options),
           summary: readStrings(report.summary),

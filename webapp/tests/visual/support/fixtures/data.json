@@ -47,55 +47,189 @@
   ],
   "events": {
     "demo-done-0001": [
-      { "seq": 1, "kind": "stage", "payload": { "node": "select_pipeline" } },
-      { "seq": 2, "kind": "stage", "payload": { "node": "plan" } },
-      { "seq": 3, "kind": "stage", "payload": { "node": "prepare_params" } },
-      { "seq": 4, "kind": "stage", "payload": { "node": "run_pipeline" } },
+      {
+        "seq": 1,
+        "kind": "stage",
+        "payload": {
+          "node": "select_pipeline"
+        }
+      },
+      {
+        "seq": 2,
+        "kind": "stage",
+        "payload": {
+          "node": "plan"
+        }
+      },
+      {
+        "seq": 3,
+        "kind": "stage",
+        "payload": {
+          "node": "prepare_params"
+        }
+      },
+      {
+        "seq": 4,
+        "kind": "stage",
+        "payload": {
+          "node": "run_pipeline"
+        }
+      },
       {
         "seq": 5,
         "kind": "pipeline_progress",
-        "payload": { "process": "FASTQC", "status": "completed", "tag": "S1", "percent_cpu": 92 }
+        "payload": {
+          "process": "FASTQC",
+          "status": "completed",
+          "tag": "S1",
+          "percent_cpu": 92
+        }
       },
       {
         "seq": 6,
         "kind": "pipeline_progress",
-        "payload": { "process": "STAR", "status": "completed", "tag": "S1", "percent_cpu": 88 }
+        "payload": {
+          "process": "STAR",
+          "status": "completed",
+          "tag": "S1",
+          "percent_cpu": 88
+        }
       },
-      { "seq": 7, "kind": "stage", "payload": { "node": "interpret" } },
+      {
+        "seq": 7,
+        "kind": "stage",
+        "payload": {
+          "node": "interpret"
+        }
+      },
       {
         "seq": 8,
-        "kind": "verdict",
-        "payload": { "verdict": "supported", "interventions_count": 1 }
+        "kind": "profile_report",
+        "payload": {
+          "report": {
+            "data_dir": "raw/run-12",
+            "kind": "wgs",
+            "layout": "paired",
+            "n_samples": 1,
+            "read_length": 150,
+            "q30_fraction": 0.96,
+            "gc_fraction": 0.51,
+            "duplication": 0.031,
+            "summary": [
+              "wgs data, paired layout, 1 sample(s)"
+            ],
+            "risks": [
+              {
+                "code": "adapters_present",
+                "level": "warning",
+                "message": "adapter sequence is still in the reads (trim before assembly)"
+              },
+              {
+                "code": "high_duplication",
+                "level": "info",
+                "message": "duplication estimate 0.31 is high"
+              }
+            ],
+            "options": [
+              {
+                "mode": "auto",
+                "description": "run the whole chain unattended"
+              },
+              {
+                "mode": "manual",
+                "description": "review the risks and run step by step"
+              }
+            ]
+          },
+          "artifacts": [
+            "runs/demo-done-0001/profile.json"
+          ]
+        }
       },
-      { "seq": 9, "kind": "done", "payload": { "status": "done" } }
+      {
+        "seq": 9,
+        "kind": "verdict",
+        "payload": {
+          "verdict": "supported",
+          "interventions_count": 1
+        }
+      },
+      {
+        "seq": 10,
+        "kind": "done",
+        "payload": {
+          "status": "done"
+        }
+      }
     ],
     "demo-wait-0002": [
-      { "seq": 1, "kind": "stage", "payload": { "node": "select_pipeline" } },
-      { "seq": 2, "kind": "stage", "payload": { "node": "plan" } },
+      {
+        "seq": 1,
+        "kind": "stage",
+        "payload": {
+          "node": "select_pipeline"
+        }
+      },
+      {
+        "seq": 2,
+        "kind": "stage",
+        "payload": {
+          "node": "plan"
+        }
+      },
       {
         "seq": 3,
         "kind": "hitl_pending",
-        "payload": { "type": "params", "content": { "threads": 8, "memory": "32GB" } }
+        "payload": {
+          "type": "params",
+          "content": {
+            "threads": 8,
+            "memory": "32GB"
+          }
+        }
       }
     ]
   },
   "cost": {
     "by_provider": [
-      { "llm_provider": "deepseek", "input_tokens": 184320, "output_tokens": 21744, "calls": 37 },
-      { "llm_provider": "openai", "input_tokens": 12004, "output_tokens": 3118, "calls": 4 }
+      {
+        "llm_provider": "deepseek",
+        "input_tokens": 184320,
+        "output_tokens": 21744,
+        "calls": 37
+      },
+      {
+        "llm_provider": "openai",
+        "input_tokens": 12004,
+        "output_tokens": 3118,
+        "calls": 4
+      }
     ],
     "total_compute_seconds": 1842
   },
-  "verdict": { "verdict": "supported", "interventions_count": 1 },
-  "pending": { "type": "params", "content": { "threads": 8, "memory": "32GB" } },
+  "verdict": {
+    "verdict": "supported",
+    "interventions_count": 1
+  },
+  "pending": {
+    "type": "params",
+    "content": {
+      "threads": 8,
+      "memory": "32GB"
+    }
+  },
   "pipelines": [
     {
       "name": "rnaseq-de",
       "version": "1.4.2",
       "description": "Дифференциальная экспрессия: FASTQC → STAR → DESeq2",
       "analysis_type": "differential_expression",
-      "input_types": ["fastq"],
-      "organism_scope": ["Oryza sativa"],
+      "input_types": [
+        "fastq"
+      ],
+      "organism_scope": [
+        "Oryza sativa"
+      ],
       "reference_required": true
     },
     {
@@ -103,8 +237,12 @@
       "version": "2.0.1",
       "description": "16S-метагеномика: QIIME2, таксономия SILVA",
       "analysis_type": "metagenomics",
-      "input_types": ["fastq"],
-      "organism_scope": ["soil"],
+      "input_types": [
+        "fastq"
+      ],
+      "organism_scope": [
+        "soil"
+      ],
       "reference_required": false
     },
     {
@@ -112,8 +250,12 @@
       "version": "0.9.0",
       "description": "Сборка de novo для коротких ридов",
       "analysis_type": "assembly",
-      "input_types": ["fastq"],
-      "organism_scope": ["bacteria"],
+      "input_types": [
+        "fastq"
+      ],
+      "organism_scope": [
+        "bacteria"
+      ],
       "reference_required": false
     }
   ],
@@ -122,12 +264,25 @@
       "batch_id": "batch-7f21",
       "total": 3,
       "created_at": "2026-10-19T18:04:00Z",
-      "counts": { "done": 1, "running": 1, "failed": 1 }
+      "counts": {
+        "done": 1,
+        "running": 1,
+        "failed": 1
+      }
     }
   ],
   "batchItems": [
-    { "session_id": "demo-done-0001", "status": "done" },
-    { "session_id": "demo-running-0003", "status": "running" },
-    { "session_id": "demo-failed-0004", "status": "failed" }
+    {
+      "session_id": "demo-done-0001",
+      "status": "done"
+    },
+    {
+      "session_id": "demo-running-0003",
+      "status": "running"
+    },
+    {
+      "session_id": "demo-failed-0004",
+      "status": "failed"
+    }
   ]
 }
