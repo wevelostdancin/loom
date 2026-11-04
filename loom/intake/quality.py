@@ -1,0 +1,119 @@
+"""Read-level quality metrics for the profile report (docs/agent-auto.md §3.1).
+
+Cheap by construction: a capped sample of records, no alignment, no tooling.
+Every number here is an estimate over the sampled reads.
+"""
+
+from __future__ import annotations
+
+import gzip
+import statistics
+from dataclasses import dataclass
+from pathlib import Path
+
+__all__ = ["ADAPTER_SEQUENCES", "ReadQuality", "measure_reads"]
+
+_GZIP_MAGIC = b"\x1f\x8b"
+_CANONICAL = frozenset("ACGT")
+_Q30_PHRED = 30
+_DUP_PREFIX = 16
+
+#: Illumina/Nextera adapters trimmed by fastp by default. A hit means the reads
+#: were not trimmed before they reached the platform.
+ADAPTER_SEQUENCES = (
+    "AGATCGGAAGAGC",
+    "CTGTCTCTTATA",
+    "AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT",
+)
+
+
+@dataclass(frozen=True)
+class ReadQuality:
+    """What a capped sample of one FASTQ says about read quality."""
+
+    path: Path
+    valid: bool = False
+    n_reads_sampled: int = 0
+    read_length: int | None = None
+    mean_quality: float | None = None
+    q30_fraction: float | None = None
+    gc_fraction: float | None = None
+    adapter_hit: bool = False
+    duplication_estimate: float | None = None
+    error: str | None = None
+
+
+def _open_binary(path: Path):
+    handle = path.open("rb")
+    if handle.read(2) == _GZIP_MAGIC:
+        return gzip.GzipFile(fileobj=handle)
+    handle.seek(0)
+    return handle
+
+
+def _phred(character: str) -> int:
+    return max(ord(character) - 33, 0)
+
+
+def measure_reads(path: str | Path, sample_reads: int = 1000) -> ReadQuality:
+    """Measure quality/GC/adapters/duplication on up to sample_reads records.
+
+    Missing, unreadable and empty files return an invalid measurement with an
+    error instead of raising: the profile report turns that into a risk.
+    """
+    target = Path(path)
+    try:
+        handle = _open_binary(target)
+    except OSError:
+        return ReadQuality(path=target, error="unreadable")
+
+    lengths: list[int] = []
+    qualities: list[int] = []
+    gc = 0
+    canonical = 0
+    adapter_hit = False
+    prefixes: list[str] = []
+
+    try:
+        with handle:
+            for _ in range(sample_reads):
+                header = handle.readline()
+                sequence = handle.readline()
+                plus = handle.readline()
+                quality = handle.readline()
+                if not header or not sequence or not plus or not quality:
+                    break  # truncated tail: ignore the partial record
+                sequence = sequence.decode("ascii", "replace").strip().upper()
+                quality = quality.decode("ascii", "replace").strip()
+                if not sequence:
+                    break
+                lengths.append(len(sequence))
+                qualities.extend(_phred(char) for char in quality)
+                for base in sequence:
+                    if base in _CANONICAL:
+                        canonical += 1
+                        if base in ("G", "C"):
+                            gc += 1
+                if not adapter_hit and any(adapter in sequence for adapter in ADAPTER_SEQUENCES):
+                    adapter_hit = True
+                prefixes.append(sequence[:_DUP_PREFIX])
+    except (OSError, EOFError):
+        return ReadQuality(path=target, error="unreadable")
+
+    if not lengths:
+        return ReadQuality(path=target, error="empty")
+
+    q30 = sum(1 for value in qualities if value >= _Q30_PHRED)
+    return ReadQuality(
+        path=target,
+        valid=True,
+        n_reads_sampled=len(lengths),
+        read_length=int(statistics.median(lengths)),
+        mean_quality=round(sum(qualities) / len(qualities), 2) if qualities else None,
+        q30_fraction=round(q30 / len(qualities), 4) if qualities else None,
+        gc_fraction=round(gc / canonical, 4) if canonical else None,
+        adapter_hit=adapter_hit,
+        duplication_estimate=(
+            round(1 - len(set(prefixes)) / len(prefixes), 4) if len(prefixes) > 1 else 0.0
+        ),
+    )
