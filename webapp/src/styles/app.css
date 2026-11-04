@@ -1383,3 +1383,17 @@ textarea::placeholder {
     justify-content: flex-start;
   }
 }
+
+/* Welcome: one quiet status line instead of four competing chips. */
+.welcome-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 16px 0 8px;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+}
+.welcome-status-more {
+  color: var(--loom-label-3);
+}

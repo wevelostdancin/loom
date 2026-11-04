@@ -72,10 +72,7 @@ function useTheme(): [Theme, (theme: Theme) => void] {
 function Welcome({
   onSend,
   onPick,
-  onDemo,
-  onAssistant,
   busy,
-  demoBusy,
   seed,
   seedKey,
   ready,
@@ -83,10 +80,7 @@ function Welcome({
 }: {
   onSend: (input: ComposerInput) => Promise<boolean>;
   onPick: (text: string) => void;
-  onDemo: () => void;
-  onAssistant: () => void;
   busy: boolean;
-  demoBusy: boolean;
   seed: string;
   seedKey: number;
   ready: { ok: boolean; detail: string } | null;
@@ -97,9 +91,8 @@ function Welcome({
       <div className="welcome-head">
         <h1 className="welcome-title">Что проанализируем?</h1>
         <p className="welcome-sub">
-          Выберите режим: авторитетное воспроизведение по analysis.yaml или исследование, где
-          процесс подтверждаете вы. Loom покажет план, выполнит анализ и соберёт отчёт с RO-Crate и
-          аудитом.
+          Опишите задачу и укажите папку с данными. Loom сам проверит данные, покажет план и отчёт —
+          вы вмешиваетесь, когда посчитаете нужным.
         </p>
       </div>
       <Composer
@@ -109,48 +102,19 @@ function Welcome({
         initialValue={seed}
         autoFocus={Boolean(seed)}
       />
-      <div className="welcome-demo">
-        <div>
-          <div className="welcome-demo-title">Проверить платформу за 10 минут</div>
-          <p className="welcome-demo-text">
-            Синтетический RNA-seq: известные данные, ожидаемые результаты, verdict и RO-Crate.
-            Ничего не нужно загружать.
-          </p>
-        </div>
-        <div className="welcome-demo-actions">
-          <button type="button" className="btn btn-sm" onClick={onAssistant}>
-            <Icon name="list" size={14} />
-            Дизайн эксперимента
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            disabled={demoBusy}
-            onClick={onDemo}
-          >
-            <Icon name="pipelines" size={14} />
-            {demoBusy ? "Создаю демо…" : "Загрузить демо"}
-          </button>
-        </div>
-      </div>
-      <div className="welcome-checks" aria-label="Готовность первого запуска">
-        <span data-ok="true">
-          <Icon name="check" size={12} /> Стек и токен
-        </span>
-        <span data-ok={ready ? ready.ok : undefined} title={ready?.detail}>
-          <Icon name={ready?.ok ? "check" : "alert"} size={12} />
-          LLM и Nextflow{ready ? (ready.ok ? " готовы" : " не готовы — проверьте /ready") : ""}
-        </span>
-        <span data-ok={dataRoots > 0} title="LOOM_DATA_ROOTS">
-          <Icon name={dataRoots > 0 ? "check" : "alert"} size={12} />
-          Данные: {dataRoots > 0 ? `каталогов: ${dataRoots}` : "каталоги не заданы"}
-        </span>
-        <span data-ok="true">
-          <Icon name="check" size={12} /> Демо-запуск доступен
-        </span>
+      <div className="welcome-status" aria-live="polite">
+        <span className="status-dot" data-tone={ready?.ok ? "run" : "wait"} aria-hidden="true" />
+        {ready?.ok
+          ? dataRoots > 0
+            ? "Система готова: можно начинать"
+            : "Система готова, но каталоги данных не заданы"
+          : "Проверяю систему — LLM и Nextflow ещё не отвечают"}
+        {ready?.ok && dataRoots > 0 ? (
+          <span className="welcome-status-more">данные и демо доступны</span>
+        ) : null}
       </div>
       <div className="welcome-examples">
-        <div className="welcome-label">Например</div>
+        <div className="welcome-label">Начните с примера</div>
         {EXAMPLES.map((hint) => (
           <button key={hint} type="button" className="welcome-example" onClick={() => onPick(hint)}>
             <Icon name="chevronRight" size={14} />
@@ -182,7 +146,6 @@ export function App() {
   const [settings, setSettings] = useState(false);
   const [shortcuts, setShortcuts] = useState(false);
   const [sending, setSending] = useState(false);
-  const [demoBusy, setDemoBusy] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [answering, setAnswering] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -315,16 +278,6 @@ export function App() {
       return accepted;
     } finally {
       setSending(false);
-    }
-  };
-
-  const startDemo = async () => {
-    setDemoBusy(true);
-    try {
-      const accepted = await actions.startDemo();
-      if (accepted) setView("sessions");
-    } finally {
-      setDemoBusy(false);
     }
   };
 
@@ -618,10 +571,7 @@ export function App() {
             setSeed(text);
             setSeedKey((key) => key + 1);
           }}
-          onDemo={() => void startDemo()}
-          onAssistant={() => setAssistantOpen(true)}
           busy={sending}
-          demoBusy={demoBusy}
           seed={seed}
           seedKey={seedKey}
           ready={state.ready}

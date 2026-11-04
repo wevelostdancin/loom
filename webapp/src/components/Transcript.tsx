@@ -293,13 +293,46 @@ export function Transcript({
   );
 
   const virtualItems = virtualize ? virtualizer.getVirtualItems() : [];
+  const stages = items.filter((item): item is StageGroupItem => item.type === "stage");
+  const current = activeStage(items);
+  const currentIndex = current ? stages.findIndex((item) => item.id === current.id) + 1 : 0;
+  const waitingForFirstEvent =
+    (session?.status === "running" || session?.status === "pending") && items.length === 0;
 
   return (
     <div className="tx" ref={rootRef} role="log" aria-label="Ход анализа" aria-live="off">
-      {items.length === 0 ? (
-        <div className="tx-empty" aria-busy={state.loadingSession}>
-          {state.loadingSession ? "Загружаем журнал…" : "Пока нет событий — анализ ещё не начался."}
+      {current ? (
+        <div className="tx-chain" role="status" aria-live="polite">
+          <span className="tx-chain-label">{current.label}</span>
+          <span className="tx-chain-meta">
+            этап {currentIndex} из {stages.length} · {current.statusLabel}
+          </span>
+          <span className="tx-chain-bar" aria-hidden="true">
+            <i />
+          </span>
         </div>
+      ) : null}
+
+      {items.length === 0 ? (
+        waitingForFirstEvent ? (
+          <div className="tx-thinking" role="status" aria-live="polite">
+            <span className="tx-thinking-dots" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+            </span>
+            <div>
+              <p className="tx-thinking-title">Агент думает</p>
+              <p className="tx-thinking-hint">Профилирую данные и собираю план…</p>
+            </div>
+          </div>
+        ) : (
+          <div className="tx-empty" aria-busy={state.loadingSession}>
+            {state.loadingSession
+              ? "Загружаем журнал…"
+              : "Пока нет событий — анализ ещё не начался."}
+          </div>
+        )
       ) : null}
 
       {virtualize ? (

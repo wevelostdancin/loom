@@ -115,9 +115,7 @@
             "q30_fraction": 0.96,
             "gc_fraction": 0.51,
             "duplication": 0.031,
-            "summary": [
-              "wgs data, paired layout, 1 sample(s)"
-            ],
+            "summary": ["wgs data, paired layout, 1 sample(s)"],
             "risks": [
               {
                 "code": "adapters_present",
@@ -141,9 +139,7 @@
               }
             ]
           },
-          "artifacts": [
-            "runs/demo-done-0001/profile.json"
-          ]
+          "artifacts": ["runs/demo-done-0001/profile.json"]
         }
       },
       {
@@ -224,12 +220,8 @@
       "version": "1.4.2",
       "description": "Дифференциальная экспрессия: FASTQC → STAR → DESeq2",
       "analysis_type": "differential_expression",
-      "input_types": [
-        "fastq"
-      ],
-      "organism_scope": [
-        "Oryza sativa"
-      ],
+      "input_types": ["fastq"],
+      "organism_scope": ["Oryza sativa"],
       "reference_required": true
     },
     {
@@ -237,12 +229,8 @@
       "version": "2.0.1",
       "description": "16S-метагеномика: QIIME2, таксономия SILVA",
       "analysis_type": "metagenomics",
-      "input_types": [
-        "fastq"
-      ],
-      "organism_scope": [
-        "soil"
-      ],
+      "input_types": ["fastq"],
+      "organism_scope": ["soil"],
       "reference_required": false
     },
     {
@@ -250,12 +238,8 @@
       "version": "0.9.0",
       "description": "Сборка de novo для коротких ридов",
       "analysis_type": "assembly",
-      "input_types": [
-        "fastq"
-      ],
-      "organism_scope": [
-        "bacteria"
-      ],
+      "input_types": ["fastq"],
+      "organism_scope": ["bacteria"],
       "reference_required": false
     }
   ],
