@@ -407,6 +407,30 @@ class CostResponse(BaseModel):
     total_compute_seconds: float
 
 
+class DecisionEntry(BaseModel):
+    """One row of the agent journal (docs/agent-auto.md §8)."""
+
+    seq: int
+    created_at: str | None = None
+    kind: str
+    tool: str | None = None
+    action: str
+    inputs_hash: str | None = None
+    rationale: str = ""
+    cost_usd: float = 0.0
+    outcome: str
+    artifacts: list[str] = Field(default_factory=list)
+    skill: str | None = None
+
+
+class ObservationsResponse(BaseModel):
+    """Session observations: the aggregates and the journal behind them."""
+
+    session_id: str
+    aggregates: dict[str, Any]
+    decisions: list[DecisionEntry]
+
+
 class BatchCreateRequest(BaseModel):
     """Batch submission (§9.1): a list of raw analysis.yaml payloads."""
 
@@ -1253,6 +1277,24 @@ def create_app(
                 for provider, aggregate in sorted(summary["by_provider"].items())
             ],
             total_compute_seconds=summary["total_compute_seconds"],
+        )
+
+    @app.get(
+        "/sessions/{session_id}/observations",
+        response_model=ObservationsResponse,
+        dependencies=secure,
+    )
+    async def observations(session_id: str) -> ObservationsResponse:
+        """Agent journal and aggregates for one session (docs/agent-auto.md §8).
+
+        Aggregates are one grouped query; the journal is returned in seq order
+        so the UI can show both the scoreboard and the "why" rows.
+        """
+        _get_session(app, session_id)
+        return ObservationsResponse(
+            session_id=session_id,
+            aggregates=app.state.store.decision_aggregates(session_id),
+            decisions=[DecisionEntry(**row) for row in app.state.store.decisions(session_id)],
         )
 
     # -- batch (WP7, §9.1; queue worker — loom/queue/worker.py) ----------------

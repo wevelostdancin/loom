@@ -451,6 +451,29 @@ def test_cost_zeros_and_report_is_honest_404(client: TestClient) -> None:
     }
 
 
+def test_observations_return_aggregates_and_journal(client: TestClient) -> None:
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    store = client.app.state.store
+    store.record_decision(session_id, kind="step", action="profile", tool="profiling")
+    store.record_decision(
+        session_id, kind="tool_call", tool="run_pipeline", action="bacass", outcome="cache_hit"
+    )
+
+    response = client.get(f"/sessions/{session_id}/observations")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["session_id"] == session_id
+    assert body["aggregates"]["steps"] == 1
+    assert body["aggregates"]["cache_hits"] == 1
+    assert [row["action"] for row in body["decisions"]] == ["profile", "bacass"]
+    assert body["decisions"][0]["tool"] == "profiling"
+
+
+def test_observations_of_unknown_session_are_404(client: TestClient) -> None:
+    assert client.get("/sessions/missing/observations").status_code == 404
+
+
 def test_events_stream_heartbeat(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     # WP3 (§8): the SSE stream is a real replay+live stream; keep-alive is a
     # comment chunk every ~15 s (interval patched down to keep the test fast).
