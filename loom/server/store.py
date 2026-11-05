@@ -34,6 +34,7 @@ import functools
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -57,6 +58,9 @@ SESSION_STATUSES = frozenset(
 #: Runtime marker of a session (spec §4.2). It is written once, before a drive:
 #: recovery routes on it instead of guessing from the presence of a plan.
 SESSION_RUNTIMES = frozenset({"agent", "graph"})
+
+#: Attempts for the WAL switch, which SQLite does not retry on its own.
+_WAL_ATTEMPTS = 50
 
 #: Run states that still represent a possible side effect. Mirrors
 #: loom.execution.models.OPEN_RUN_STATES; duplicated here as literals so the
@@ -529,7 +533,10 @@ class SessionStore:
     """
 
     def __init__(self, db_path: str) -> None:
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        # Concurrent first opens (several workers, a migration already running)
+        # contend on the schema write lock; SQLite's 5 s default busy timeout is
+        # short enough to fail under load, so wait a deployment-sized interval.
+        self._conn = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         # Reentrant: dependent stores (PlanStore/RunLedger) compose their writes
         # through write_transaction/locked, which re-enter the same lock.
@@ -542,11 +549,28 @@ class SessionStore:
         self._savepoint_seq = 0
         with self._lock:
             # WAL for file databases; silently a no-op ("memory") for :memory:.
-            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._enable_wal()
             # CREATE TABLE IF NOT EXISTS is idempotent and must not run inside
             # the migration transaction: executescript commits implicitly.
             self._conn.executescript(_SCHEMA)
             self._migrate()
+
+    def _enable_wal(self) -> None:
+        """Switch to WAL, waiting out a concurrent schema writer.
+
+        Changing journal_mode takes an exclusive lock and SQLite does not run
+        the busy handler for it, so another process migrating the same old
+        database fails it immediately with "database is locked". Retry briefly
+        instead of failing the whole open: the writer finishes in milliseconds.
+        """
+        for attempt in range(_WAL_ATTEMPTS):
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or attempt == _WAL_ATTEMPTS - 1:
+                    raise
+                time.sleep(min(0.02 * (attempt + 1), 0.25))
 
     def _migrate(self) -> None:
         """Apply pending schema upgrades under one cross-process write lock.
