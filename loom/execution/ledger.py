@@ -73,6 +73,24 @@ def new_boot_id() -> str:
     return uuid.uuid4().hex
 
 
+def _timezone_aware(value: str | datetime, *, label: str) -> datetime:
+    """Parse an ISO-8601 timestamp and require an explicit timezone.
+
+    Lexicographic comparison of RFC 3339 strings with different offsets is
+    wrong; every liveness comparison goes through aware datetimes.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError(f"{label} is not a valid ISO-8601 timestamp: {value!r}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"{label} must be timezone-aware: {value!r}")
+    return parsed.astimezone(UTC)
+
+
 class LedgerError(RuntimeError):
     """Base class for run-ledger failures."""
 
@@ -698,7 +716,7 @@ class RunLedger:
         new_owner: str,
         new_boot_id: str,
         *,
-        stale_before: str | None = None,
+        stale_before: str | datetime | None = None,
     ) -> list[RunRecord]:
         """Transfer genuinely stale open runs to the new owner after lease claim.
 
@@ -718,10 +736,12 @@ class RunLedger:
         states = sorted(state.value for state in OPEN_RUN_STATES)
         placeholders = ", ".join("?" for _ in states)
         adopted: list[RunRecord] = []
-        now = _now()
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat()
         cutoff = (
-            stale_before
-            or (datetime.now(UTC) - timedelta(seconds=DEFAULT_STALE_AFTER_SECONDS)).isoformat()
+            _timezone_aware(stale_before, label="stale_before")
+            if stale_before is not None
+            else now_dt - timedelta(seconds=DEFAULT_STALE_AFTER_SECONDS)
         )
         with self._store.write_transaction() as conn:
             lease = conn.execute(
@@ -733,7 +753,7 @@ class RunLedger:
                 lease is None
                 or lease["owner_instance_id"] != new_owner
                 or lease["boot_id"] != new_boot_id
-                or lease["expires_at"] <= now
+                or _timezone_aware(lease["expires_at"], label="lease expires_at") <= now_dt
             ):
                 raise RunOwnershipError(
                     f"adoption of session {session_id} requires the live execution"
@@ -747,7 +767,12 @@ class RunLedger:
                 (session_id, *states, new_boot_id),
             ).fetchall()
             for row in rows:
-                if row["heartbeat_at"] is not None and row["heartbeat_at"] > cutoff:
+                heartbeat = (
+                    None
+                    if row["heartbeat_at"] is None
+                    else _timezone_aware(row["heartbeat_at"], label="heartbeat_at")
+                )
+                if heartbeat is not None and heartbeat > cutoff:
                     raise RunOwnershipError(
                         f"run {row['run_id']} still has a fresh heartbeat"
                         f" ({row['heartbeat_at']}); refusing to adopt a possibly"

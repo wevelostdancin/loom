@@ -61,6 +61,8 @@ SESSION_RUNTIMES = frozenset({"agent", "graph"})
 #: Run states that still represent a possible side effect. Mirrors
 #: loom.execution.models.OPEN_RUN_STATES; duplicated here as literals so the
 #: store stays importable without the execution package (no import cycle).
+#: test_store_sequences.py::test_stored_open_run_states_mirror_the_execution_contract
+#: keeps the two definitions honest.
 _OPEN_RUN_STATE_VALUES = (
     "prelaunch",
     "running",
@@ -504,15 +506,15 @@ def _rollback_on_error(
     @functools.wraps(method)
     def wrapper(self: SessionStore, *args: _P.args, **kwargs: _P.kwargs) -> _R:
         with self._lock:
+            savepoint = self._enter_legacy_savepoint()
             try:
-                return method(self, *args, **kwargs)
+                result = method(self, *args, **kwargs)
             except BaseException:
-                # Never double-rollback, and never roll back an enclosing
-                # write_transaction: only an ownerless implicit transaction from
-                # a failed legacy write is cleaned up here.
-                if self._tx_depth == 0 and self._conn.in_transaction:
-                    self._conn.rollback()
+                self._exit_legacy_savepoint(savepoint, rollback=True)
                 raise
+            else:
+                self._exit_legacy_savepoint(savepoint, rollback=False)
+                return result
 
     return wrapper
 
@@ -535,6 +537,9 @@ class SessionStore:
         # Number of our own nested write_transaction blocks; 0 means any open
         # implicit transaction belongs to a legacy writer and is not ours.
         self._tx_depth = 0
+        # Savepoints opened around legacy writes composed inside a transaction.
+        self._savepoints: list[str] = []
+        self._savepoint_seq = 0
         with self._lock:
             # WAL for file databases; silently a no-op ("memory") for :memory:.
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -630,6 +635,50 @@ class SessionStore:
         if self._tx_depth > 0:
             return
         self._conn.commit()
+
+    def _rollback(self) -> None:
+        """Roll back the current unit of work, depth-aware.
+
+        Outside write_transaction this is a full transaction rollback. Inside
+        one it rolls back to the savepoint opened for the legacy call, so
+        earlier outer writes survive a caught legacy failure.
+        """
+        if self._tx_depth > 0:
+            if self._savepoints:
+                savepoint = self._savepoints[-1]
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.execute(f"ROLLBACK TO {savepoint}")
+            return
+        self._conn.rollback()
+
+    def _enter_legacy_savepoint(self) -> str | None:
+        """Open a savepoint for a legacy write composed inside a transaction."""
+        if self._tx_depth == 0:
+            return None
+        self._savepoint_seq += 1
+        savepoint = f"loom_legacy_sp_{self._savepoint_seq}"
+        self._conn.execute(f"SAVEPOINT {savepoint}")
+        self._savepoints.append(savepoint)
+        return savepoint
+
+    def _exit_legacy_savepoint(self, savepoint: str | None, *, rollback: bool) -> None:
+        """Release (or roll back and release) a legacy savepoint.
+
+        The body may already have rolled back to it via _rollback(); all
+        cleanup is idempotent and never touches an outer transaction.
+        """
+        if savepoint is None:
+            if self._tx_depth == 0 and self._conn.in_transaction:
+                self._conn.rollback()
+            return
+        with contextlib.suppress(sqlite3.Error):
+            if rollback:
+                self._conn.execute(f"ROLLBACK TO {savepoint}")
+            self._conn.execute(f"RELEASE {savepoint}")
+        if self._savepoints and self._savepoints[-1] == savepoint:
+            self._savepoints.pop()
+        elif savepoint in self._savepoints:
+            self._savepoints.remove(savepoint)
 
     def next_session_seq(self, session_id: str, table: SequenceTable) -> int:
         """Allocate the next per-session seq for an allowlisted journal table.
@@ -792,7 +841,7 @@ class SessionStore:
                 (task_text, analysis_yaml, _now(), session_id),
             )
             if cursor.rowcount == 0:
-                self._conn.rollback()
+                self._rollback()
                 return False
             self._conn.execute(
                 "INSERT INTO queue (session_id, priority, enqueued_at) VALUES (?, ?, ?)"
@@ -847,7 +896,7 @@ class SessionStore:
                     )
                 self._commit()
             except Exception:
-                self._conn.rollback()
+                self._rollback()
                 raise
 
     @_rollback_on_error
@@ -1459,7 +1508,7 @@ class SessionStore:
                 )
                 self._commit()
             except Exception:
-                self._conn.rollback()
+                self._rollback()
                 raise
         return cursor.rowcount > 0
 
@@ -1649,7 +1698,7 @@ class SessionStore:
                     # A second process (e.g. the compose api+worker split)
                     # claimed the row between our SELECT and DELETE — nothing
                     # to claim.
-                    self._conn.rollback()
+                    self._rollback()
                     return None
                 self._conn.execute(
                     "UPDATE sessions SET status = 'running', updated_at = ?"
@@ -1661,7 +1710,7 @@ class SessionStore:
                 # SQLITE_BUSY or any other failure: never leave a half-open
                 # transaction on the process-wide connection (the next
                 # unrelated commit would silently ride on it).
-                self._conn.rollback()
+                self._rollback()
                 raise
         return session_id
 

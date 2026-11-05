@@ -236,3 +236,33 @@ def test_legacy_writer_does_not_commit_an_outer_transaction_early(db: str) -> No
         assert store.get_artifacts("s1") == []
     finally:
         store.close()
+
+
+def test_legacy_rollback_inside_outer_transaction_preserves_earlier_writes(db: str) -> None:
+    store = SessionStore(db)
+    try:
+        store.create_session("s1", source="interactive")
+        with store.write_transaction():
+            first = store.append_event("s1", "stage", '{"n": 1}')
+            with pytest.raises(sqlite3.IntegrityError):
+                store.create_batch_sessions([("dup", "a"), ("dup", "b")], batch_id="b1", priority=0)
+            assert store.claim_task_and_enqueue("ghost", priority=0) is False
+            second = store.append_event("s1", "stage", '{"n": 2}')
+        assert (first, second) == (1, 2)
+    finally:
+        store.close()
+
+    reopened = SessionStore(db)
+    try:
+        assert [event["seq"] for event in reopened.get_events("s1")] == [1, 2]
+        assert reopened.get_session("dup") is None
+        assert reopened.list_queue() == []
+    finally:
+        reopened.close()
+
+
+def test_stored_open_run_states_mirror_the_execution_contract() -> None:
+    from loom.execution.models import OPEN_RUN_STATES
+    from loom.server.store import _OPEN_RUN_STATE_VALUES
+
+    assert frozenset(_OPEN_RUN_STATE_VALUES) == frozenset(state.value for state in OPEN_RUN_STATES)

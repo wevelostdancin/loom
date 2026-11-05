@@ -60,14 +60,17 @@ class PlanStore:
         """Insert the plan and activate it atomically; return its plan_id.
 
         The body is re-verified before writing (a mutated plan is refused) and
-        is stored as canonical JSON. Saving the identical (plan_id, revision)
-        again is idempotent and never moves the active pointer.
+        is stored as canonical JSON. Re-saving the currently active
+        (plan_id, revision) is idempotent. A revision that is already stored
+        but no longer active (superseded by a later replan) is rejected rather
+        than reactivated, so the active pointer never moves backwards.
 
         Raises:
             PlanNotFound: The session row does not exist.
             PlanConflict: A different body exists for the same (plan_id,
-                revision), the session has open RunRecords, or the revision
-                does not advance the active one.
+                revision), the stored revision is superseded, the session has
+                open RunRecords, or the revision does not advance the active
+                one.
 
         """
         plan.verify_integrity()

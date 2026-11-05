@@ -21,11 +21,13 @@ from loom.pilot import (
     validate_analysis_inputs,
     validate_data_dir,
 )
+from loom.pilot.retention import sweep
 from loom.provenance.report import mode_notice
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec
 from loom.server.api import create_app
 from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -403,3 +405,35 @@ def test_demo_creates_reproduce_session(pilot_app) -> None:
     assert pipeline is not None and pipeline.name == "synthetic-rnaseq"
     assert reference is not None and reference.organism == "Synthetic_yeast"
     assert "synthetic-rnaseq" in {entry.name for entry in registry.entries()}
+
+
+def test_retention_sweep_records_a_session_the_store_refuses_to_delete(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(str(tmp_path / "retention.db"))
+    config = LoomConfig(
+        db_path=str(tmp_path / "retention.db"),
+        artifact_root=str(tmp_path / "runs"),
+        actor="pilot-tester",
+    )
+    try:
+        store.create_session("s1", source="cli")
+        store.update_status("s1", "done")
+        old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+        with store._lock:
+            store._conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE session_id = 's1'", (old,)
+            )
+            store._conn.commit()
+        assert store.claim_execution("s1", "owner-a", "boot-a", 3600) is True
+
+        manifest = sweep(
+            store, config, actor="pilot-tester", older_than_days=1, confirm=True, dry_run=False
+        )
+
+        assert manifest["deleted"] == []
+        assert [item["session_id"] for item in manifest["failed"]] == ["s1"]
+        assert "lease" in manifest["failed"][0]["error"]
+        assert store.get_session("s1") is not None
+    finally:
+        store.close()

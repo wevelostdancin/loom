@@ -731,3 +731,49 @@ def test_new_boot_id_is_fresh_per_call() -> None:
     first = new_boot_id()
     assert first
     assert first != new_boot_id()
+
+
+def test_adoption_parses_stale_before_with_timezone_offsets(
+    store: SessionStore, plans: PlanStore, tmp_path: Path
+) -> None:
+    store.create_session("s1", source="interactive")
+    plan = make_plan()
+    plans.save(plan)
+    dead = RunLedger(store, owner_instance_id="owner-a", boot_id="boot-a")
+    record = prepare(dead, plan, tmp_path / "attempt-1")
+    dead.mark_launch_lock(record.run_id, f"{record.work_dir}/launch.lock")
+    dead.mark_running(record.run_id, 4242)
+    store._conn.execute(
+        "UPDATE runs SET heartbeat_at = ? WHERE run_id = ?",
+        ("2026-11-05T11:00:00+00:00", record.run_id),
+    )
+    store._conn.commit()
+    assert store.claim_execution("s1", "owner-b", "boot-b", 3600) is True
+    fresh = RunLedger(store, owner_instance_id="owner-b", boot_id="boot-b")
+
+    # 12:00+02:00 == 10:00Z is before the 11:00Z heartbeat: it may still be live.
+    with pytest.raises(RunOwnershipError, match="live"):
+        fresh.adopt_stale_runs("s1", "owner-b", "boot-b", stale_before="2026-11-05T12:00:00+02:00")
+    # 12:00Z is after 11:00Z, so the same heartbeat is stale by this cutoff.
+    adopted = fresh.adopt_stale_runs("s1", "owner-b", "boot-b", stale_before="2026-11-05T12:00:00Z")
+    assert [item.run_id for item in adopted] == [record.run_id]
+
+
+def test_adoption_rejects_naive_or_invalid_stale_before(
+    store: SessionStore, plans: PlanStore, tmp_path: Path
+) -> None:
+    store.create_session("s1", source="interactive")
+    plan = make_plan()
+    plans.save(plan)
+    dead = RunLedger(store, owner_instance_id="owner-a", boot_id="boot-a")
+    record = prepare(dead, plan, tmp_path / "attempt-1")
+    dead.mark_launch_lock(record.run_id, f"{record.work_dir}/launch.lock")
+    dead.mark_running(record.run_id, 4242)
+    assert store.claim_execution("s1", "owner-b", "boot-b", 3600) is True
+    fresh = RunLedger(store, owner_instance_id="owner-b", boot_id="boot-b")
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        fresh.adopt_stale_runs("s1", "owner-b", "boot-b", stale_before="2026-11-05T12:00:00")
+    with pytest.raises(ValueError, match="ISO-8601"):
+        fresh.adopt_stale_runs("s1", "owner-b", "boot-b", stale_before="not-a-time")
+    assert fresh.get(record.run_id).owner_instance_id == "owner-a"

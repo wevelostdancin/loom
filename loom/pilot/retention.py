@@ -131,7 +131,9 @@ def sweep(
         dry_run: True (default) only builds the manifest.
 
     Returns:
-        The manifest plus deleted / failed session ids.
+        The manifest plus deleted / failed session ids. A session the store
+        refuses to delete (open RunRecord or a live execution lease) is
+        recorded under failed and does not abort the remaining purge.
     """
     manifest = build_manifest(store, config, older_than_days=older_than_days)
     if dry_run or not confirm:
@@ -151,7 +153,9 @@ def sweep(
             if path.is_dir():
                 shutil.rmtree(path)
             store.delete_session(session_id)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
+            # The store refuses to delete a session with open runs or a live
+            # execution lease; one active run must not abort the whole purge.
             failed.append({"session_id": session_id, "error": str(exc)})
             continue
         store.add_audit(
