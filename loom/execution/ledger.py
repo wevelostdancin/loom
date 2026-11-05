@@ -534,6 +534,72 @@ class RunLedger:
                 this attempt/key already exists with a different shape.
 
         """
+        record, _created = self._prepare(
+            plan,
+            step,
+            attempt,
+            work_dir,
+            input_manifest,
+            idempotency_key,
+            request,
+            tool_call_id=tool_call_id,
+            profile_hash=profile_hash,
+            config_hash=config_hash,
+            allow_superseded=allow_superseded,
+        )
+        return record
+
+    def prepare_for_launch(
+        self,
+        plan: ExecutionPlan,
+        step: PlanStep | str,
+        attempt: int,
+        work_dir: str | Path,
+        input_manifest: InputManifest | None = None,
+        idempotency_key: str | None = None,
+        request: Mapping[str, Any] | None = None,
+        *,
+        tool_call_id: str | None = None,
+        profile_hash: str | None = None,
+        config_hash: str | None = None,
+        allow_superseded: bool = False,
+    ) -> tuple[RunRecord, bool]:
+        """Create the write-ahead record and report whether this call created it.
+
+        The boolean is the launch permission: True only for the caller that
+        inserted the row. A caller that receives an existing row must not
+        launch a second side effect for the same idempotency key (another
+        process or executor already owns that attempt).
+        """
+        return self._prepare(
+            plan,
+            step,
+            attempt,
+            work_dir,
+            input_manifest,
+            idempotency_key,
+            request,
+            tool_call_id=tool_call_id,
+            profile_hash=profile_hash,
+            config_hash=config_hash,
+            allow_superseded=allow_superseded,
+        )
+
+    def _prepare(
+        self,
+        plan: ExecutionPlan,
+        step: PlanStep | str,
+        attempt: int,
+        work_dir: str | Path,
+        input_manifest: InputManifest | None,
+        idempotency_key: str | None,
+        request: Mapping[str, Any] | None,
+        *,
+        tool_call_id: str | None,
+        profile_hash: str | None,
+        config_hash: str | None,
+        allow_superseded: bool,
+    ) -> tuple[RunRecord, bool]:
         plan.verify_integrity()
         step_obj = _resolve_step(plan, step)
         if attempt < 1:
@@ -603,7 +669,7 @@ class RunLedger:
                         f"idempotency key {key} belongs to a different run shape;"
                         " a key cannot be reused across attempts, steps or inputs"
                     )
-                return _row_to_record(existing)
+                return _row_to_record(existing), False
 
             collision = conn.execute(
                 "SELECT run_id FROM runs WHERE plan_id = ? AND revision = ?"
@@ -649,7 +715,7 @@ class RunLedger:
                 ),
             )
             row = self._row(conn, run_id)
-        return _row_to_record(row)
+        return _row_to_record(row), True
 
     # -- ownership -----------------------------------------------------------
 

@@ -133,7 +133,12 @@ def _tree_manifest(directory: Path, root: Path) -> tuple[list[dict[str, Any]], s
                 rel = f"{prefix}/{child.name}" if prefix else child.name
                 try:
                     if child.is_symlink():
-                        target = path.resolve()
+                        try:
+                            target = path.resolve()
+                        except (OSError, RuntimeError) as exc:
+                            raise _ContractError(
+                                UNREADABLE_OUTPUT, f"cannot resolve {path}: {exc}"
+                            ) from exc
                         if target != root and root not in target.parents:
                             raise _ContractError(
                                 OUTPUT_ESCAPED,

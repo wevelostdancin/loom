@@ -5,11 +5,16 @@ into a write-ahead RunRecord before the runner is called, verifies the declared
 outputs, freezes their hashes once, and refuses every path that could report
 success without proof:
 
-* a non-zero exit can never succeed, even when outputs exist;
+* a non-zero exit can never succeed, even when outputs exist, and it is never
+  verified or frozen;
 * a missing exit code becomes verified_without_exit_code, never succeeded;
 * a fresh attempt always gets a fresh work directory;
+* only the caller that created the RunRecord may launch it, so two executors
+  racing on one plan cannot duplicate a side effect;
 * an existing succeeded record is reused only while its frozen hashes still
-  match, and a changed output invalidates it instead of relaunching;
+  match and its verification was never invalidated;
+* a retry happens only for an attempt that actually ran and failed, never for a
+  reuse verdict, a missing pid or a conflicting key;
 * cancellation never returns while a started runner is still live.
 
 The executor writes no events and no facts: it returns a PlanRun and lets the
@@ -18,6 +23,8 @@ session layer (Task 6) project it.
 
 from __future__ import annotations
 
+import contextlib
+import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -58,6 +65,23 @@ __all__ = [
 MISSING_PID = "missing_pid"
 #: An existing RunRecord is still open; recovery (Task 8) must reconcile it.
 OPEN_RUN = "open_run"
+#: A step that can never fit the plan memory budget.
+MEMORY_BUDGET_EXCEEDED = "memory_budget_exceeded"
+#: Failures of a freshly launched attempt that the retry policy may repeat.
+_RETRYABLE_ERROR_CODES = frozenset(
+    {
+        "runner_failed",
+        "missing_required_output",
+        "empty_output",
+        "unreadable_output",
+        "output_escaped",
+    }
+)
+#: An input that points at another step's output: $steps.<step>.<output-name>.
+_STEP_REFERENCE = re.compile(
+    r"^\$steps\.(?P<step>[A-Za-z0-9][A-Za-z0-9_-]*)\."
+    r"(?P<output>[A-Za-z0-9][A-Za-z0-9_-]*)$"
+)
 
 
 @dataclass(frozen=True)
@@ -101,7 +125,8 @@ class CancellationToken:
 
     Callbacks fire once, on the cancelling thread, and a callback registered
     after cancellation fires immediately. A failing callback never breaks the
-    cancellation of the remaining work.
+    cancellation of the remaining work. execute() clears the callback list
+    before it returns, so nothing fires after the execution it belonged to.
     """
 
     def __init__(self) -> None:
@@ -133,17 +158,33 @@ class CancellationToken:
                 return
         callback()
 
+    def remove_callback(self, callback: Callable[[], None]) -> None:
+        with self._lock:
+            if callback in self._callbacks:
+                self._callbacks.remove(callback)
+
+    def clear(self) -> None:
+        """Drop every pending callback; a finished execution must not fire later."""
+        with self._lock:
+            self._callbacks.clear()
+
+
+class _InputError(Exception):
+    """An input reference cannot be resolved to a real artifact."""
+
 
 class PlanExecutor:
     """Execute one stored plan through a StepRunner, with write-ahead records.
 
     Args:
-        ledger: The RunLedger that owns ownership and state transitions.
+        ledger: The RunLedger that owns ownership and state transitions. The
+            records are owned by the ledger's owner/boot pair.
         step_runner: Launches one step attempt in the given work dir.
         base_work_dir: Root of the attempt layout:
             base/agent/session/plan/step/attempt-N.
-        owner_instance_id: Execution owner recorded on every RunRecord.
-        boot_id: Boot identity recorded on every RunRecord.
+        owner_instance_id: Audit actor for verification invalidation and
+            attribution (ownership itself belongs to the ledger).
+        boot_id: Boot identity of this executor, kept for attribution.
         input_roots: Workspace/read roots used to reject input symlink escapes;
             the plan itself does not carry them.
 
@@ -184,6 +225,7 @@ class PlanExecutor:
         statuses: dict[str, StepStatus] = {}
         executions: dict[str, StepExecution] = {}
         run_ids: dict[str, str | None] = {}
+        work_dirs: dict[str, Path] = {}
         pending = set(order)
         completed = 0
         memory_used = 0.0
@@ -209,65 +251,89 @@ class PlanExecutor:
                 )
                 pending.discard(step_id)
 
-        with ThreadPoolExecutor(max_workers=max_parallel) as pool:
-            while pending or running:
-                if token.cancelled:
-                    mark_pending_cancelled()
-                else:
-                    launched = False
-                    for step_id in [sid for sid in order if sid in pending]:
-                        step = by_id[step_id]
-                        if len(deps[step_id]) != len(
-                            [dep for dep in deps[step_id] if dep in statuses]
-                        ):
-                            continue  # a dependency has not finished yet
-                        if any(statuses[dep] is not StepStatus.SUCCEEDED for dep in deps[step_id]):
-                            record(
-                                step,
-                                StepExecution(state=None, error_code="dependency_failed"),
-                                None,
-                            )
-                            pending.discard(step_id)
-                            continue
-                        if len(running) >= max_parallel:
-                            continue
-                        if memory_used + step.resources.memory_gb > budget:
-                            continue
-                        future = pool.submit(self._execute_step, plan, step, token)
-                        running[future] = step
-                        pending.discard(step_id)
-                        memory_used += step.resources.memory_gb
-                        launched = True
-                    if not running:
-                        if not launched and pending:
-                            # Acyclic plans cannot reach this; fail closed anyway.
-                            for step_id in [sid for sid in order if sid in pending]:
-                                step = by_id[step_id]
+        try:
+            with ThreadPoolExecutor(max_workers=max_parallel) as pool:
+                while pending or running:
+                    if token.cancelled:
+                        mark_pending_cancelled()
+                    else:
+                        launched = False
+                        for step_id in [sid for sid in order if sid in pending]:
+                            step = by_id[step_id]
+                            if step.resources.memory_gb > budget:
+                                # It can never be scheduled; a skipped required
+                                # step must never read as success with warnings.
                                 record(
                                     step,
                                     StepExecution(
-                                        state=None,
-                                        error_code="dependency_unsatisfied",
+                                        state=RunState.FAILED,
+                                        error_code=MEMORY_BUDGET_EXCEEDED,
+                                        error=(
+                                            f"step {step.id!r} needs"
+                                            f" {step.resources.memory_gb} GB, above the"
+                                            f" plan budget of {budget} GB"
+                                        ),
                                     ),
                                     None,
                                 )
                                 pending.discard(step_id)
-                        continue
+                                continue
+                            if len(deps[step_id]) != len(
+                                [dep for dep in deps[step_id] if dep in statuses]
+                            ):
+                                continue  # a dependency has not finished yet
+                            if any(
+                                statuses[dep] is not StepStatus.SUCCEEDED for dep in deps[step_id]
+                            ):
+                                record(
+                                    step,
+                                    StepExecution(state=None, error_code="dependency_failed"),
+                                    None,
+                                )
+                                pending.discard(step_id)
+                                continue
+                            if len(running) >= max_parallel:
+                                continue
+                            if memory_used + step.resources.memory_gb > budget:
+                                continue
+                            future = pool.submit(self._execute_step, plan, step, token, work_dirs)
+                            running[future] = step
+                            pending.discard(step_id)
+                            memory_used += step.resources.memory_gb
+                            launched = True
+                        if not running:
+                            if not launched and pending:
+                                # Acyclic plans cannot reach this; fail closed.
+                                for step_id in [sid for sid in order if sid in pending]:
+                                    step = by_id[step_id]
+                                    record(
+                                        step,
+                                        StepExecution(
+                                            state=RunState.FAILED,
+                                            error_code="unschedulable",
+                                            error="no dependency can be satisfied",
+                                        ),
+                                        None,
+                                    )
+                                    pending.discard(step_id)
+                            continue
 
-                done, _ = wait(running, return_when=FIRST_COMPLETED)
-                for future in done:
-                    step = running.pop(future)
-                    memory_used -= step.resources.memory_gb
-                    try:
-                        result, run_id = future.result()
-                    except Exception as exc:  # a runner must not take the plan down
-                        result = StepExecution(
-                            state=RunState.FAILED,
-                            error_code="executor_error",
-                            error=str(exc),
-                        )
-                        run_id = None
-                    record(step, result, run_id)
+                    done, _ = wait(running, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        step = running.pop(future)
+                        memory_used -= step.resources.memory_gb
+                        try:
+                            result, run_id = future.result()
+                        except Exception as exc:  # a runner must not take the plan down
+                            result = StepExecution(
+                                state=RunState.FAILED,
+                                error_code="executor_error",
+                                error=str(exc),
+                            )
+                            run_id = None
+                        record(step, result, run_id)
+        finally:
+            token.clear()
 
         return PlanRun(
             run_id="planrun-" + uuid4().hex,
@@ -296,30 +362,43 @@ class PlanExecutor:
     # -- one step -----------------------------------------------------------
 
     def _execute_step(
-        self, plan: ExecutionPlan, step: PlanStep, token: CancellationToken
+        self,
+        plan: ExecutionPlan,
+        step: PlanStep,
+        token: CancellationToken,
+        work_dirs: Mapping[str, Path],
     ) -> tuple[StepExecution, str | None]:
         """Run one step with bounded retries; each attempt has its own work dir."""
         attempt = 1
         while True:
-            result, run_id = self._attempt(plan, step, attempt, token)
-            if result.state is not RunState.FAILED:
-                return result, run_id
-            if token.cancelled or attempt >= step.retry_policy.max_attempts:
+            result, run_id, retryable = self._attempt(plan, step, attempt, token, work_dirs)
+            if result.state is RunState.SUCCEEDED and result.work_dir is not None:
+                work_dirs[step.id] = result.work_dir  # type: ignore[index]
+            if not retryable or token.cancelled or attempt >= step.retry_policy.max_attempts:
                 return result, run_id
             attempt += 1
 
     def _attempt(
-        self, plan: ExecutionPlan, step: PlanStep, attempt: int, token: CancellationToken
-    ) -> tuple[StepExecution, str | None]:
-        work_dir = self._work_dir(plan, step, attempt)
+        self,
+        plan: ExecutionPlan,
+        step: PlanStep,
+        attempt: int,
+        token: CancellationToken,
+        work_dirs: Mapping[str, Path],
+    ) -> tuple[StepExecution, str | None, bool]:
         try:
-            manifest = (
-                build_input_manifest(step.inputs.values(), roots=self._input_roots)
-                if step.inputs
-                else InputManifest.empty()
-            )
+            work_dir = self._work_dir(plan, step, attempt)
         except ValueError as exc:
-            # An input escaped its roots or vanished: fail before any side effect.
+            return (
+                StepExecution(state=RunState.FAILED, error_code="invalid_work_dir", error=str(exc)),
+                None,
+                False,
+            )
+        try:
+            inputs = self._resolve_inputs(plan, step, work_dirs)
+        except _InputError as exc:
+            # An input escaped its roots or references a missing artifact:
+            # fail before any side effect.
             return (
                 StepExecution(
                     state=RunState.FAILED,
@@ -328,21 +407,39 @@ class PlanExecutor:
                     error=str(exc),
                 ),
                 None,
+                False,
+            )
+        # Artifacts produced by earlier steps live under the base dir, so a
+        # dependent step may legitimately consume them as inputs; the base only
+        # becomes a root once it exists (before that, no artifact can be there).
+        roots = (*self._input_roots, self._base) if self._base.is_dir() else self._input_roots
+        try:
+            manifest = (
+                build_input_manifest(inputs.values(), roots=roots)
+                if inputs
+                else InputManifest.empty()
+            )
+        except ValueError as exc:
+            return (
+                StepExecution(
+                    state=RunState.FAILED,
+                    work_dir=work_dir,
+                    error_code="invalid_inputs",
+                    error=str(exc),
+                ),
+                None,
+                False,
             )
         key = compute_idempotency_key(plan, step, attempt, manifest)
-        existing = self._ledger.find(idempotency_key=key)
-        if existing is not None:
-            return self._reuse(step, existing)
-
         try:
-            record = self._ledger.prepare(
+            record, created = self._ledger.prepare_for_launch(
                 plan,
                 step,
                 attempt,
                 work_dir,
                 manifest,
                 idempotency_key=key,
-                request={"inputs": dict(step.inputs), "params": dict(step.params)},
+                request={"inputs": dict(inputs), "params": dict(step.params)},
             )
         except (RunConflict, RunNotFound) as exc:
             return (
@@ -353,16 +450,102 @@ class PlanExecutor:
                     error=str(exc),
                 ),
                 None,
+                False,
             )
+        if not created:
+            # Another executor or process owns this attempt: it must not be
+            # launched twice, whatever the record currently says.
+            result, run_id = self._reuse(step, record)
+            return result, run_id, False
         work_dir.mkdir(parents=True, exist_ok=True)
-        execution = self._runner.run(
-            step, dict(step.inputs), token, run_id=record.run_id, work_dir=work_dir
+        try:
+            execution = self._runner.run(
+                step, inputs, token, run_id=record.run_id, work_dir=work_dir
+            )
+        except Exception as exc:  # the runner must not take the plan down
+            with contextlib.suppress(Exception):  # the record stays open; Task 8 owns it
+                self._ledger.finish(
+                    record.run_id,
+                    RunState.INTERRUPTED,
+                    result={"error_code": "runner_error", "error": str(exc)},
+                )
+            return (
+                StepExecution(
+                    state=RunState.INTERRUPTED,
+                    work_dir=work_dir,
+                    error_code="executor_error",
+                    error=str(exc),
+                ),
+                record.run_id,
+                False,
+            )
+        result = self._finish(record, step, execution)
+        retryable = (
+            result.state is RunState.FAILED and (result.error_code or "") in _RETRYABLE_ERROR_CODES
         )
-        return self._finish(record, step, execution), record.run_id
+        return result, record.run_id, retryable
+
+    def _resolve_inputs(
+        self,
+        plan: ExecutionPlan,
+        step: PlanStep,
+        work_dirs: Mapping[str, Path],
+    ) -> dict[str, str]:
+        """Resolve step references to the real artifact paths of the dependency."""
+        resolved: dict[str, str] = {}
+        for name, raw in step.inputs.items():
+            match = _STEP_REFERENCE.match(raw)
+            if match is None:
+                resolved[name] = raw
+                continue
+            dependency_id = match.group("step")
+            output_name = match.group("output")
+            dependency = next(
+                (candidate for candidate in plan.steps if candidate.id == dependency_id),
+                None,
+            )
+            if dependency is None:
+                raise _InputError(
+                    f"step {step.id!r} input {name!r} references unknown step {dependency_id!r}"
+                )
+            work_dir = work_dirs.get(dependency_id)
+            if work_dir is None:
+                raise _InputError(
+                    f"step {step.id!r} input {name!r} references step {dependency_id!r},"
+                    " which has not produced outputs"
+                )
+            contract = next(
+                (output for output in dependency.outputs if output.name == output_name),
+                None,
+            )
+            if contract is None:
+                raise _InputError(
+                    f"step {step.id!r} input {name!r} references unknown output"
+                    f" {output_name!r} of step {dependency_id!r}"
+                )
+            matches = contract.resolve_matches(work_dir)
+            if not matches:
+                raise _InputError(
+                    f"step {step.id!r} input {name!r} references {raw!r},"
+                    " but that artifact does not exist"
+                )
+            resolved[name] = str(matches[0])
+        return resolved
 
     def _reuse(self, step: PlanStep, record: RunRecord) -> tuple[StepExecution, str | None]:
         work_dir = Path(record.work_dir) if record.work_dir else None
         state = record.state
+        if record.verification_state is VerificationState.INVALID:
+            # The ledger makes invalid final; disk bytes must never resurrect it.
+            return (
+                StepExecution(
+                    state=RunState.FAILED,
+                    work_dir=work_dir,
+                    error_code="output_changed",
+                    error="the recorded verification is invalid; the result can never be reused",
+                ),
+                record.run_id,
+            )
         if state is RunState.SUCCEEDED:
             if not record.output_hashes_frozen:
                 return (
@@ -435,14 +618,16 @@ class PlanExecutor:
                 ),
                 record.run_id,
             )
-        # FAILED (or any future terminal state): report it, never relaunch it.
+        # FAILED: report the original failure, never relaunch it here.
+        detail = record.result if isinstance(record.result, Mapping) else {}
+        recorded_error = detail.get("error")
         return (
             StepExecution(
                 state=RunState.FAILED,
                 exit_code=record.exit_code,
                 work_dir=work_dir,
-                error_code=record.state.value,
-                error=record.error,
+                error_code=str(detail.get("error_code") or record.state.value),
+                error=record.error or (str(recorded_error) if recorded_error else None),
             ),
             record.run_id,
         )
@@ -486,6 +671,21 @@ class PlanExecutor:
         # The runner claims success: only the exit code and the outputs count.
         if execution.pid is not None:
             self._ledger.mark_running(run_id, execution.pid)
+        if execution.exit_code is not None and execution.exit_code != 0:
+            # A failed attempt is never verified or frozen.
+            self._ledger.finish(
+                run_id,
+                RunState.FAILED,
+                exit_code=execution.exit_code,
+                result={"error_code": "runner_failed"},
+            )
+            return StepExecution(
+                state=RunState.FAILED,
+                exit_code=execution.exit_code,
+                work_dir=work_dir,
+                error_code="runner_failed",
+                error=f"the runner exited with {execution.exit_code}",
+            )
         verification: OutputVerification = verify_outputs(step, work_dir)
         if not verification.ok:
             self._ledger.finish(
@@ -528,20 +728,6 @@ class PlanExecutor:
                 error_code="verified_without_exit_code",
                 error="the exit code was lost; a human must accept or cancel",
             )
-        if execution.exit_code != 0:
-            self._ledger.finish(
-                run_id,
-                RunState.FAILED,
-                exit_code=execution.exit_code,
-                result={"error_code": "runner_failed"},
-            )
-            return StepExecution(
-                state=RunState.FAILED,
-                exit_code=execution.exit_code,
-                work_dir=work_dir,
-                error_code="runner_failed",
-                error=f"the runner exited with {execution.exit_code}",
-            )
         self._ledger.finish(
             run_id,
             RunState.SUCCEEDED,
@@ -556,9 +742,13 @@ class PlanExecutor:
         )
 
     def _work_dir(self, plan: ExecutionPlan, step: PlanStep, attempt: int) -> Path:
-        return (
-            self._base / "agent" / plan.session_id / plan.plan_id / step.id / f"attempt-{attempt}"
-        )
+        base = self._base.resolve()
+        work = (
+            base / "agent" / plan.session_id / plan.plan_id / step.id / f"attempt-{attempt}"
+        ).resolve()
+        if work != base and base not in work.parents:
+            raise ValueError(f"work dir {work} escapes the base dir {base}")
+        return work
 
 
 def _step_status(step: PlanStep, result: StepExecution) -> StepStatus:

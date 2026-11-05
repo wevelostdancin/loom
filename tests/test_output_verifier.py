@@ -367,3 +367,14 @@ def test_the_verdict_hashes_are_read_only(tmp_path: Path) -> None:
 
     with pytest.raises(TypeError):
         result.hashes["results/out.txt"] = "tampered"  # type: ignore[index]
+
+
+def test_a_directory_tree_symlink_loop_returns_a_verdict(tmp_path: Path) -> None:
+    write(tmp_path / "results" / "trim" / "a.txt", "a")
+    (tmp_path / "results" / "trim" / "x").symlink_to(tmp_path / "results" / "trim" / "y")
+    (tmp_path / "results" / "trim" / "y").symlink_to(tmp_path / "results" / "trim" / "x")
+
+    result = verify_outputs(step(contract("results/trim", kind="dir")), tmp_path)
+
+    assert result.ok is False
+    assert result.error_code == UNREADABLE_OUTPUT

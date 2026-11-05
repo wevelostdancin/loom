@@ -482,3 +482,155 @@ def test_a_prelaunch_record_is_never_duplicated(env: Env) -> None:
     assert result.status is PlanStatus.INTERRUPTED
     assert step_run(result, "a").error_code == "open_run"
     assert [run.run_id for run in env.ledger.open_runs("s1")] == [record.run_id]
+
+
+def test_two_executors_racing_on_one_plan_launch_once(env: Env) -> None:
+    plan = plan_for(step("a"))
+    env.plan_store.save(plan)
+    calls: list[str] = []
+    lock = threading.Lock()
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking(step, inputs, token, *, run_id, work_dir):
+        with lock:
+            calls.append(run_id)
+        started.set()
+        release.wait(timeout=5)
+        return FakeRunner._succeed(step, work_dir)
+
+    results: list = []
+
+    def run(executor: PlanExecutor) -> None:
+        results.append(executor.execute(plan, CancellationToken()))
+
+    first = threading.Thread(target=run, args=(make_executor(env, FakeRunner(blocking)),))
+    first.start()
+    assert started.wait(timeout=5), "the first executor never launched"
+    second = threading.Thread(target=run, args=(make_executor(env, FakeRunner(blocking)),))
+    second.start()
+    second.join(timeout=10)
+    release.set()
+    first.join(timeout=10)
+
+    assert len(calls) == 1, "the same attempt was launched twice"
+    assert sorted(result.status for result in results) == sorted(
+        [PlanStatus.SUCCEEDED, PlanStatus.INTERRUPTED]
+    )
+
+
+def test_a_step_above_the_memory_budget_fails_closed(env: Env) -> None:
+    runner = FakeRunner()
+    plan = plan_for(
+        step("a", memory_gb=2.0),
+        limits=PlanLimits(max_parallel=1, memory_budget_gb=1.0),
+    )
+
+    result = execute(env, plan, runner)
+
+    assert result.status is PlanStatus.FAILED
+    assert step_run(result, "a").status is StepStatus.FAILED
+    assert step_run(result, "a").error_code == "memory_budget_exceeded"
+    assert runner.calls == []
+
+
+def test_a_changed_output_is_never_retried(env: Env) -> None:
+    plan = plan_for(step("a", max_attempts=2))
+    runner = FakeRunner()
+    execute(env, plan, runner)
+    target = env.base / "agent" / "s1" / plan.plan_id / "a" / "attempt-1" / "results" / "out.txt"
+    target.write_text("tampered", encoding="utf-8")
+
+    result = execute(env, plan, runner)
+
+    assert result.status is PlanStatus.FAILED
+    assert step_run(result, "a").error_code == "output_changed"
+    assert len(runner.calls) == 1
+
+
+def test_a_success_without_a_pid_is_not_retried(env: Env) -> None:
+    def no_pid(step, inputs, token, *, run_id, work_dir):
+        work_dir.mkdir(parents=True, exist_ok=True)
+        for output in step.outputs:
+            target = work_dir / output.glob
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("output\n", encoding="utf-8")
+        return StepExecution(state=RunState.SUCCEEDED, exit_code=0, work_dir=work_dir, pid=None)
+
+    plan = plan_for(step("a", max_attempts=3))
+    runner = FakeRunner(no_pid)
+
+    result = execute(env, plan, runner)
+
+    assert result.status is PlanStatus.FAILED
+    assert step_run(result, "a").error_code == "missing_pid"
+    assert len(runner.calls) == 1
+
+
+def test_an_invalidated_record_cannot_be_resurrected(env: Env) -> None:
+    plan = plan_for(step("a"))
+    runner = FakeRunner()
+    execute(env, plan, runner)
+    target = env.base / "agent" / "s1" / plan.plan_id / "a" / "attempt-1" / "results" / "out.txt"
+    original = target.read_text(encoding="utf-8")
+    target.write_text("tampered", encoding="utf-8")
+    assert execute(env, plan, runner).status is PlanStatus.FAILED
+
+    target.write_text(original, encoding="utf-8")
+    result = execute(env, plan, runner)
+
+    assert result.status is PlanStatus.FAILED
+    assert step_run(result, "a").error_code == "output_changed"
+    assert len(runner.calls) == 1
+
+
+def test_a_step_reference_resolves_to_the_dependency_output(env: Env) -> None:
+    plan = plan_for(
+        step("a", outputs=(contract("results/a.txt", name="out"),)),
+        step(
+            "b",
+            needs=("a",),
+            inputs={"in": "$steps.a.out"},
+            outputs=(contract("results/b.txt", name="out"),),
+        ),
+    )
+    runner = FakeRunner()
+
+    result = execute(env, plan, runner)
+
+    assert result.status is PlanStatus.SUCCEEDED
+    expected = (
+        env.base / "agent" / "s1" / plan.plan_id / "a" / "attempt-1" / "results" / "a.txt"
+    ).resolve()
+    assert runner.calls[1]["inputs"]["in"] == str(expected)
+
+
+def test_a_runner_exception_finishes_the_record(env: Env) -> None:
+    def boom(step, inputs, token, *, run_id, work_dir):
+        raise RuntimeError("kaput")
+
+    plan = plan_for(step("a", max_attempts=2))
+    result = execute(env, plan, FakeRunner(boom))
+
+    assert result.status is PlanStatus.INTERRUPTED
+    assert step_run(result, "a").error_code == "executor_error"
+    record = env.ledger.find(session_id="s1", step_id="a")
+    assert record is not None and record.state is RunState.INTERRUPTED
+    # An interrupted record stays open for Task 8 reconciliation, never prelaunch.
+    assert [run.run_id for run in env.ledger.open_runs("s1")] == [record.run_id]
+
+
+def test_on_step_done_reports_every_step(env: Env) -> None:
+    plan = plan_for(step("a"), step("b", needs=("a",)))
+    env.plan_store.save(plan)
+    seen: list[tuple[int, int, str]] = []
+
+    make_executor(env, FakeRunner()).execute(
+        plan,
+        CancellationToken(),
+        on_step_done=lambda completed, total, step, result: seen.append(
+            (completed, total, step.id)
+        ),
+    )
+
+    assert seen == [(1, 2, "a"), (2, 2, "b")]
