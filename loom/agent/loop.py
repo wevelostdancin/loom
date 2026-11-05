@@ -15,7 +15,7 @@ from enum import StrEnum
 from typing import Any
 
 from loom.agent.budget import Budget, BudgetExceeded
-from loom.agent.tools.base import ToolRegistry, ToolResult
+from loom.agent.tools.base import ToolDispatcher, ToolRegistry, ToolResult
 
 __all__ = [
     "PROMPT_PREFIX",
@@ -109,13 +109,17 @@ def run_loop(
     state: LoopState | None = None,
     pause_before: Callable[[LoopState], bool] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    dispatcher: ToolDispatcher | None = None,
 ) -> AgentRun:
     """Run until the model finishes, the budget is spent, or progress stalls.
 
     ``state`` resumes a paused run; ``pause_before`` asks whether to stop before
     the next model call (manual mode pauses after every executed step).
+    ``dispatcher`` is the single tool invocation point (validated arguments in,
+    structured ToolResult out); the loop never touches ``spec.run``.
     """
     record = journal or (lambda row: None)
+    dispatcher = dispatcher or ToolDispatcher()
     state = state or LoopState()
     budget.steps = state.steps
     budget.spent_usd = state.spent_usd
@@ -241,10 +245,11 @@ def run_loop(
             )
 
         try:
-            result = spec.run(decision.arguments)
+            result = dispatcher.run(spec, decision.arguments)
         except Exception as exc:  # a tool bug is an observation, not a crash
             result = ToolResult(ok=False, error=f"{tool} failed: {exc}")
         budget.charge_tool_call()
+        observation = result.observation
         record(
             {
                 "kind": "tool_call",
@@ -255,18 +260,24 @@ def run_loop(
                 # it was given and what came back — not just the tool's name.
                 "rationale": decision.thought,
                 "arguments": dict(decision.arguments),
-                "observation": result.output if result.ok else (result.error or ""),
+                # Provider-visible text: the summary plus a reference to the
+                # full output, never the full dump itself (spec §4.11).
+                "observation": observation,
+                "summary": result.summary,
+                "run_id": result.run_id,
+                "error_code": result.error_code,
+                "full_output": result.full_output,
                 "cost_usd": decision.cost_usd,
                 "outcome": "ok" if result.ok else "error",
                 "artifacts": list(result.artifacts),
                 "skill": skill,
             }
         )
-        observations.append(f"{tool}: {result.output if result.ok else result.error}")
+        observations.append(f"{tool}: {observation}")
 
-        fresh_output = bool(result.ok and result.output and result.output not in seen_outputs)
-        if result.output:
-            seen_outputs.add(result.output)
+        fresh_output = bool(result.ok and observation and observation not in seen_outputs)
+        if observation:
+            seen_outputs.add(observation)
         idle = 0 if (result.artifacts or fresh_output) else idle + 1
         if idle >= no_progress_window:
             if not nudged:

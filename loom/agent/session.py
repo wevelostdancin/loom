@@ -87,6 +87,14 @@ def run_agent_session(
                 "rationale": reasoning if isinstance(reasoning, str) else "",
                 "arguments": row.get("arguments") or {},
                 "observation": _clip(row.get("observation") or ""),
+                # Structured tool result (spec §4.11): the live chain shows the
+                # same run/summary/error facts the journal and the model saw.
+                # The decisions table stays unchanged; durable execution facts
+                # belong to the RunLedger.
+                "summary": row.get("summary") or "",
+                "run_id": row.get("run_id"),
+                "error_code": row.get("error_code"),
+                "full_output": row.get("full_output"),
             },
         )
 

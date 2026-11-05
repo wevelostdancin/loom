@@ -8,7 +8,13 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from loom.agent.tools.base import ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.agent.tools.base import (
+    ToolArgs,
+    ToolEffect,
+    ToolRegistry,
+    ToolResult,
+    ToolSpec,
+)
 
 __all__ = ["WorkspaceFiles"]
 
@@ -21,6 +27,28 @@ _MAX_GREP_BYTES = 2_000_000
 _MAX_SCAN_FILES = 2_000
 _MAX_SCAN_BYTES = 32_000_000
 _SCAN_SECONDS = 5.0
+
+
+class ReadFileArgs(ToolArgs):
+    path: str
+
+
+class WriteFileArgs(ToolArgs):
+    path: str
+    content: str
+
+
+class ListDirArgs(ToolArgs):
+    path: str = "."
+
+
+class GlobArgs(ToolArgs):
+    pattern: str
+
+
+class GrepArgs(ToolArgs):
+    pattern: str
+    path: str = "."
 
 
 class WorkspaceFiles:
@@ -193,8 +221,8 @@ class WorkspaceFiles:
                 name="read_file",
                 description="Read a UTF-8 text file inside the workspace.",
                 effect=ToolEffect.READ,
+                args_model=ReadFileArgs,
                 run=self.read_file,
-                schema={"path": {"type": "string", "required": True}},
             )
         )
         registry.register(
@@ -202,11 +230,8 @@ class WorkspaceFiles:
                 name="write_file",
                 description="Write a UTF-8 text file inside the workspace.",
                 effect=ToolEffect.WRITE,
+                args_model=WriteFileArgs,
                 run=self.write_file,
-                schema={
-                    "path": {"type": "string", "required": True},
-                    "content": {"type": "string", "required": True},
-                },
             )
         )
         registry.register(
@@ -214,8 +239,8 @@ class WorkspaceFiles:
                 name="list_dir",
                 description="List the entries of a workspace directory.",
                 effect=ToolEffect.READ,
+                args_model=ListDirArgs,
                 run=self.list_dir,
-                schema={"path": {"type": "string"}},
             )
         )
         registry.register(
@@ -223,8 +248,8 @@ class WorkspaceFiles:
                 name="glob",
                 description="Find workspace files by glob pattern (**/*.fastq.gz).",
                 effect=ToolEffect.READ,
+                args_model=GlobArgs,
                 run=self.glob,
-                schema={"pattern": {"type": "string", "required": True}},
             )
         )
         registry.register(
@@ -232,10 +257,7 @@ class WorkspaceFiles:
                 name="grep",
                 description="Search workspace files with a regular expression.",
                 effect=ToolEffect.READ,
+                args_model=GrepArgs,
                 run=self.grep,
-                schema={
-                    "pattern": {"type": "string", "required": True},
-                    "path": {"type": "string"},
-                },
             )
         )

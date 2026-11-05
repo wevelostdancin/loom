@@ -11,7 +11,15 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from loom.agent.tools.base import ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from pydantic import Field
+
+from loom.agent.tools.base import (
+    ToolArgs,
+    ToolEffect,
+    ToolRegistry,
+    ToolResult,
+    ToolSpec,
+)
 
 __all__ = ["PipelineTools"]
 
@@ -23,6 +31,30 @@ LogsOf = Callable[[str], str]
 
 _TERMINAL = frozenset({"done", "failed", "cancelled"})
 _MAX_LOG_CHARS = 20_000
+
+
+class RunPipelineArgs(ToolArgs):
+    pipeline: str = Field(description="Registry name from the known-pipeline list.")
+    params: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Manifest parameter overrides, e.g. min_quality / min_length.",
+    )
+    inputs: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Input name -> path: the selected data directory or an earlier "
+            "step's output (the work dir is printed by read_logs)."
+        ),
+    )
+
+
+class WaitRunArgs(ToolArgs):
+    run_id: str
+    timeout_s: int | float = 30
+
+
+class ReadLogsArgs(ToolArgs):
+    run_id: str
 
 
 class PipelineTools:
@@ -85,7 +117,7 @@ class PipelineTools:
             run_id = self.launch(name, dict(params), inputs)
         except Exception as exc:  # a queue/runner error is a result, not a crash
             return ToolResult(ok=False, error=f"launch failed: {exc}")
-        return ToolResult(ok=True, output=f"запущен {name}, run_id={run_id}")
+        return ToolResult(ok=True, output=f"запущен {name}, run_id={run_id}", run_id=run_id)
 
     def wait_run(self, args: Mapping[str, Any]) -> ToolResult:
         run_id = args.get("run_id")
@@ -111,7 +143,7 @@ class PipelineTools:
                         else (f" (exit code {exit_code})" if exit_code is not None else "")
                     )
                     return ToolResult(ok=False, error=f"run {run_id} {status}{detail}")
-                return ToolResult(ok=True, output=f"run {run_id}: done")
+                return ToolResult(ok=True, output=f"run {run_id}: done", run_id=run_id)
             if time.monotonic() >= deadline:
                 return ToolResult(ok=False, error=f"timeout: run {run_id} is still {status}")
             time.sleep(0.05)
@@ -131,7 +163,7 @@ class PipelineTools:
         text = self.logs_of(run_id)
         if len(text) > _MAX_LOG_CHARS:
             text = text[-_MAX_LOG_CHARS:]
-        return ToolResult(ok=True, output=text)
+        return ToolResult(ok=True, output=text, run_id=run_id)
 
     def register(self, registry: ToolRegistry) -> None:
         known = ", ".join(sorted(self.pipelines)) or "none"
@@ -143,25 +175,8 @@ class PipelineTools:
                     f"Known pipelines: {known}."
                 ),
                 effect=ToolEffect.COMPUTE,
+                args_model=RunPipelineArgs,
                 run=self.run_pipeline,
-                schema={
-                    "pipeline": {
-                        "type": "string",
-                        "required": True,
-                        "description": "Registry name from the known-pipeline list.",
-                    },
-                    "params": {
-                        "type": "object",
-                        "description": "Manifest parameter overrides, e.g. min_quality / min_length.",
-                    },
-                    "inputs": {
-                        "type": "object",
-                        "description": (
-                            "Input name -> path: the selected data directory or an earlier "
-                            "step's output (the work dir is printed by read_logs)."
-                        ),
-                    },
-                },
             )
         )
         if self.status_of is not None:
@@ -173,11 +188,8 @@ class PipelineTools:
                         "pass timeout_s close to 120 for a real Nextflow run)."
                     ),
                     effect=ToolEffect.READ,
+                    args_model=WaitRunArgs,
                     run=self.wait_run,
-                    schema={
-                        "run_id": {"type": "string", "required": True},
-                        "timeout_s": {"type": "number"},
-                    },
                 )
             )
         if self.logs_of is not None:
@@ -186,7 +198,7 @@ class PipelineTools:
                     name="read_logs",
                     description="Read a run's log tail and its published result files.",
                     effect=ToolEffect.READ,
+                    args_model=ReadLogsArgs,
                     run=self.read_logs,
-                    schema={"run_id": {"type": "string", "required": True}},
                 )
             )

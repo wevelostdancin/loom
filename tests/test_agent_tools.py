@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from loom.agent.tools.base import ToolRegistry
+from loom.agent.tools.base import ToolDispatcher, ToolRegistry
 from loom.agent.tools.files import WorkspaceFiles
 
 
@@ -26,16 +26,18 @@ def test_paths_outside_the_workspace_are_refused(tmp_path: Path) -> None:
 
 def test_write_read_glob_grep_roundtrip(tmp_path: Path) -> None:
     _, registry = make(tmp_path)
+    dispatcher = ToolDispatcher()
 
-    written = registry.get("write_file").run(
-        {"path": "notes/a.txt", "content": "hello world\nsecond"}
-    )
+    def call(name: str, arguments: dict):
+        return dispatcher.run(registry.get(name), arguments)
+
+    written = call("write_file", {"path": "notes/a.txt", "content": "hello world\nsecond"})
 
     assert written.ok
     assert written.artifacts == ("notes/a.txt",)
-    assert registry.get("read_file").run({"path": "notes/a.txt"}).output.startswith("hello world")
-    assert "notes/a.txt" in registry.get("glob").run({"pattern": "**/*.txt"}).output
-    assert "hello world" in registry.get("grep").run({"pattern": "hello"}).output
+    assert call("read_file", {"path": "notes/a.txt"}).output.startswith("hello world")
+    assert "notes/a.txt" in call("glob", {"pattern": "**/*.txt"}).output
+    assert "hello world" in call("grep", {"pattern": "hello"}).output
 
 
 def test_unknown_tool_is_an_error_not_none(tmp_path: Path) -> None:

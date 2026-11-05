@@ -7,7 +7,7 @@ from typing import Any
 
 from loom.agent.budget import Budget
 from loom.agent.loop import PROMPT_PREFIX, AgentStop, ModelDecision, run_loop
-from loom.agent.tools.base import ToolEffect, ToolRegistry, ToolSpec
+from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolSpec
 from loom.agent.tools.files import WorkspaceFiles
 
 
@@ -229,6 +229,7 @@ def test_a_raising_tool_is_an_observation(tmp_path: Path) -> None:
             name="boom",
             description="always fails",
             effect=ToolEffect.READ,
+            args_model=ToolArgs,
             run=boom,
         )
     )
