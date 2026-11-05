@@ -114,13 +114,19 @@ class ParamSpec(BaseModel):
 
 
 class ExpectedOutput(BaseModel):
-    """Artefact the pipeline is expected to produce (§6.1)."""
+    """Artefact the pipeline is expected to produce (§6.1).
+
+    ``kind`` is ``file`` (verified by size and sha256) or ``dir`` (verified by a
+    non-empty deterministic tree manifest/hash); path results that name a
+    directory (e.g. ``results/trim``) must say so explicitly.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     name: str
     path: str
     format: str
+    kind: Literal["file", "dir"] = "file"
 
 
 class ResourcesSpec(BaseModel):

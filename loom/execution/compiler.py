@@ -1,0 +1,395 @@
+"""Compile registry-backed or explicit plans (spec §4.1).
+
+Every compiler takes an explicit registry, workspace, read roots and limits;
+there are no hidden globals and no runner calls. Anything that could make a
+plan unsafe — unknown/draft pipeline, a path outside the allowed roots, a
+malformed dependency, a missing output contract — is refused here, before any
+RunRecord or side effect exists.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from loom.execution.models import (
+    ExecutionPlan,
+    OutputContract,
+    PlanLimits,
+    PlanProposal,
+    PlanStep,
+    ResourceRequest,
+    RetryPolicy,
+    canonical_json,
+    step_reference,
+)
+from loom.explore.models import ChainSpec
+from loom.registry.index import RegistryIndex
+from loom.registry.loader import PipelineSpec
+from loom.runner.params import validate_params
+
+__all__ = [
+    "DEFAULT_MEMORY_GB",
+    "compile_agent_proposal",
+    "compile_chain",
+    "compile_explicit_pipeline",
+    "compile_single_pipeline",
+    "pipeline_content_hash",
+    "validate_plan",
+]
+
+#: Memory reservation when a manifest declares no resources hint (GB).
+DEFAULT_MEMORY_GB = 1.0
+_DATA_DIR = "{data_dir}"
+
+
+def pipeline_content_hash(
+    pipeline: PipelineSpec, *, registry_root: str | Path | None = None
+) -> str:
+    """sha256 of the canonical manifest plus the local .nf bytes it pins.
+
+    A repo-local script is resolved from the recorded registry root (its
+    parent directory is the repository root), never from the current working
+    directory, so the digest does not depend on where Loom is started.
+    """
+    source = pipeline.nextflow.pipeline
+    local_script: dict[str, str] | None = None
+    if source.endswith(".nf"):
+        if Path(source).is_absolute():
+            raise ValueError("a local Nextflow script must be registry-relative")
+        base = Path(registry_root).resolve().parent if registry_root else Path.cwd().resolve()
+        script = (base / source).resolve()
+        try:
+            script.relative_to(base)
+        except ValueError:
+            raise ValueError(f"local Nextflow script escapes the registry root: {source}") from None
+        if not script.is_file():
+            raise ValueError(f"local Nextflow script is missing: {script}")
+        try:
+            digest = hashlib.sha256(script.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise ValueError(f"cannot read local Nextflow script {script}: {exc}") from exc
+        local_script = {"path": source, "sha256": digest}
+    payload = {"pipeline": pipeline.model_dump(mode="json"), "local_script": local_script}
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _roots(
+    workspace: str | Path, read_roots: Sequence[str | Path]
+) -> tuple[Path, tuple[Path, ...]]:
+    ws = Path(workspace).resolve()
+    roots = tuple(dict.fromkeys(Path(root).resolve() for root in read_roots))
+    return ws, roots
+
+
+def _resolve_path(raw: str, *, workspace: Path, read_roots: tuple[Path, ...]) -> str:
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise ValueError(f"input path must be a non-empty string: {raw!r}")
+    candidate = Path(raw.replace(_DATA_DIR, str(workspace)))
+    if not candidate.is_absolute():
+        candidate = workspace / candidate
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"cannot resolve input path {raw!r}: {exc}") from exc
+    allowed = (workspace, *read_roots)
+    if not any(resolved == root or root in resolved.parents for root in allowed):
+        raise ValueError(f"input path is outside the workspace and read roots: {raw!r}")
+    return str(resolved)
+
+
+def _compile_inputs(
+    raw_inputs: Mapping[str, str],
+    *,
+    workspace: Path,
+    read_roots: tuple[Path, ...],
+) -> dict[str, str]:
+    checked: dict[str, str] = {}
+    for key, raw in raw_inputs.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError("input names must be non-empty strings")
+        if not isinstance(raw, str):
+            raise ValueError(f"input {key!r} must be a path string")
+        checked[key] = (
+            raw
+            if step_reference(raw) is not None
+            else _resolve_path(raw, workspace=workspace, read_roots=read_roots)
+        )
+    return checked
+
+
+def _validated_params(
+    spec: PipelineSpec, raw: Mapping[str, Any] | None
+) -> dict[str, bool | int | float | str]:
+    normalized = validate_params(spec, dict(raw or {}))
+    return {name: normalized[name] for name in sorted(normalized)}
+
+
+def _contracts_for(spec: PipelineSpec) -> tuple[OutputContract, ...]:
+    entries = spec.expected_outputs
+    if not entries:
+        raise ValueError(
+            f"pipeline {spec.name!r} declares no expected_outputs: a step without "
+            "declared outputs cannot become a successful analytical step"
+        )
+    names = [entry.name for entry in entries]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise ValueError(f"pipeline {spec.name!r}: duplicate output names: {', '.join(duplicates)}")
+    return tuple(
+        OutputContract(
+            name=entry.name,
+            glob=entry.path,
+            kind=entry.kind,
+            min_bytes=1 if entry.kind == "file" else 0,
+        )
+        for entry in entries
+    )
+
+
+def _resources_for(spec: PipelineSpec) -> ResourceRequest:
+    memory = float(spec.resources.memory_gb) if spec.resources is not None else DEFAULT_MEMORY_GB
+    return ResourceRequest(memory_gb=memory, measured=False)
+
+
+def _require_runnable(registry: RegistryIndex, name: str) -> PipelineSpec:
+    try:
+        return registry.require_runnable(name)
+    except KeyError:
+        raise ValueError(f"pipeline {name!r} is not in the registry") from None
+
+
+def _content_hash(spec: PipelineSpec, registry: RegistryIndex) -> str:
+    return pipeline_content_hash(spec, registry_root=Path(registry.path).resolve())
+
+
+def _build_step(
+    *,
+    step_id: str,
+    kind: str,
+    spec: PipelineSpec,
+    pipeline_hash: str,
+    needs: Sequence[str],
+    optional: bool,
+    inputs: Mapping[str, str],
+    params: Mapping[str, Any],
+    parent_run_id: str | None,
+    source: str | None,
+    workspace: Path,
+    read_roots: tuple[Path, ...],
+) -> PlanStep:
+    return PlanStep(
+        id=step_id,
+        kind=kind,  # type: ignore[arg-type]
+        pipeline=spec.name,
+        needs=tuple(needs),
+        inputs=_compile_inputs(inputs, workspace=workspace, read_roots=read_roots),
+        params=_validated_params(spec, params),
+        outputs=_contracts_for(spec),
+        optional=optional,
+        resources=_resources_for(spec),
+        retry_policy=RetryPolicy(),
+        pipeline_content_hash=pipeline_hash,
+        parent_run_id=parent_run_id,
+        source=source,
+    )
+
+
+def compile_chain(
+    chain: ChainSpec,
+    registry: RegistryIndex,
+    session_id: str,
+    workspace: str | Path,
+    read_roots: Sequence[str | Path],
+    limits: PlanLimits,
+    *,
+    inputs: Mapping[str, str] | None = None,
+) -> ExecutionPlan:
+    """Compile an explicit chain; base inputs are merged under each step's own."""
+    ws, roots = _roots(workspace, read_roots)
+    base = _compile_inputs(inputs or {}, workspace=ws, read_roots=roots)
+    steps = tuple(
+        _build_step(
+            step_id=chain_step.id,
+            kind="pipeline",
+            spec=spec,
+            pipeline_hash=_content_hash(spec, registry),
+            needs=chain_step.needs,
+            optional=chain_step.optional,
+            inputs={**base, **dict(chain_step.inputs)},
+            params=chain_step.params,
+            parent_run_id=None,
+            source=None,
+            workspace=ws,
+            read_roots=roots,
+        )
+        for chain_step in chain.steps
+        for spec in (_require_runnable(registry, chain_step.pipeline),)
+    )
+    return ExecutionPlan(
+        session_id=session_id,
+        goal=f"Run chain '{chain.id}'",
+        steps=steps,
+        created_by="chain",
+        limits=limits,
+    )
+
+
+def compile_agent_proposal(
+    proposal: PlanProposal,
+    registry: RegistryIndex,
+    session_id: str,
+    workspace: str | Path,
+    read_roots: Sequence[str | Path],
+    limits: PlanLimits,
+) -> ExecutionPlan:
+    """Compile a model proposal; identity, limits and outputs stay server-owned."""
+    ws, roots = _roots(workspace, read_roots)
+    steps: list[PlanStep] = []
+    for proposed in proposal.steps:
+        spec = _require_runnable(registry, proposed.pipeline)
+        if proposed.kind == "repair" and proposed.parent_run_id is None:
+            raise ValueError(f"repair step {proposed.id!r} needs parent_run_id")
+        if proposed.kind == "pipeline" and proposed.parent_run_id is not None:
+            raise ValueError(f"pipeline step {proposed.id!r} must not set parent_run_id")
+        steps.append(
+            _build_step(
+                step_id=proposed.id,
+                kind=proposed.kind,
+                spec=spec,
+                pipeline_hash=_content_hash(spec, registry),
+                needs=proposed.needs,
+                optional=proposed.optional,
+                inputs=proposed.inputs,
+                params=proposed.params,
+                parent_run_id=proposed.parent_run_id,
+                source=None,
+                workspace=ws,
+                read_roots=roots,
+            )
+        )
+    return ExecutionPlan(
+        session_id=session_id,
+        goal=proposal.goal,
+        steps=tuple(steps),
+        created_by="proposal",
+        limits=limits,
+    )
+
+
+def compile_single_pipeline(
+    pipeline: str,
+    registry: RegistryIndex,
+    session_id: str,
+    workspace: str | Path,
+    read_roots: Sequence[str | Path],
+    limits: PlanLimits,
+    *,
+    inputs: Mapping[str, str] | None = None,
+    params: Mapping[str, Any] | None = None,
+) -> ExecutionPlan:
+    """Compile one registry pipeline as a one-step plan."""
+    ws, roots = _roots(workspace, read_roots)
+    spec = _require_runnable(registry, pipeline)
+    step = _build_step(
+        step_id=spec.name,
+        kind="pipeline",
+        spec=spec,
+        pipeline_hash=_content_hash(spec, registry),
+        needs=(),
+        optional=False,
+        inputs=inputs or {},
+        params=params or {},
+        parent_run_id=None,
+        source=None,
+        workspace=ws,
+        read_roots=roots,
+    )
+    return ExecutionPlan(
+        session_id=session_id,
+        goal=f"Run pipeline '{spec.name}'",
+        steps=(step,),
+        created_by="single",
+        limits=limits,
+    )
+
+
+def compile_explicit_pipeline(
+    pipeline: PipelineSpec,
+    source: str,
+    registry: RegistryIndex,
+    session_id: str,
+    workspace: str | Path,
+    read_roots: Sequence[str | Path],
+    limits: PlanLimits,
+    *,
+    inputs: Mapping[str, str] | None = None,
+    params: Mapping[str, Any] | None = None,
+) -> ExecutionPlan:
+    """Compile a reproduce manifest that is not necessarily in the registry.
+
+    ``source`` is recorded as manifest provenance; the content hash pins the
+    exact spec, so the plan remains reproducible even outside ``RegistryIndex``.
+    """
+    if not source or not source.strip():
+        raise ValueError("an explicit pipeline needs its manifest provenance source")
+    if pipeline.status != "approved":
+        raise ValueError(f"pipeline {pipeline.name!r} is a draft and cannot run")
+    ws, roots = _roots(workspace, read_roots)
+    step = _build_step(
+        step_id=pipeline.name,
+        kind="pipeline",
+        spec=pipeline,
+        pipeline_hash=_content_hash(pipeline, registry),
+        needs=(),
+        optional=False,
+        inputs=inputs or {},
+        params=params or {},
+        parent_run_id=None,
+        source=source,
+        workspace=ws,
+        read_roots=roots,
+    )
+    return ExecutionPlan(
+        session_id=session_id,
+        goal=f"Run pipeline '{pipeline.name}'",
+        steps=(step,),
+        created_by="explicit",
+        limits=limits,
+    )
+
+
+def validate_plan(
+    plan: ExecutionPlan,
+    registry: RegistryIndex,
+    workspace: str | Path,
+    read_roots: Sequence[str | Path],
+) -> None:
+    """Re-check a stored plan before execution; any drift fails closed."""
+    plan.verify_integrity()
+    ws, roots = _roots(workspace, read_roots)
+    for step in plan.steps:
+        for value in step.inputs.values():
+            if step_reference(value) is None:
+                _resolve_path(value, workspace=ws, read_roots=roots)
+        if step.source is not None:
+            # An explicit manifest is not in the registry; its exact content is
+            # sealed by pipeline_content_hash inside plan_hash at compile time.
+            continue
+        spec = _require_runnable(registry, step.pipeline)
+        if step.pipeline_content_hash != _content_hash(spec, registry):
+            raise ValueError(
+                f"step {step.id!r}: pipeline content hash does not match the registry manifest"
+            )
+        if step.outputs != _contracts_for(spec):
+            raise ValueError(
+                f"step {step.id!r}: output contracts do not match the registry manifest"
+            )
+        if dict(step.params) != _validated_params(spec, dict(step.params)):
+            raise ValueError(f"step {step.id!r}: parameters do not match the registry manifest")
+        if step.resources != _resources_for(spec):
+            raise ValueError(
+                f"step {step.id!r}: resource request does not match the registry manifest"
+            )

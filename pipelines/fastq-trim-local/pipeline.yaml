@@ -37,6 +37,7 @@ expected_outputs:
   - name: trimmed
     path: results/trim
     format: fastq
+    kind: dir
 resources:
   cpus: 1
   memory_gb: 1

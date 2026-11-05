@@ -91,6 +91,21 @@ def test_local_nextflow_scripts_are_shipped(manifest: Path):
         )
 
 
+def test_directory_outputs_are_declared_explicitly():
+    """A path that names a directory must not be verified as a single file."""
+    specs = {spec.name: spec for spec in (load_pipeline(m) for m in MANIFESTS)}
+    directory_outputs = {
+        f"{spec.name}/{output.name}"
+        for spec in specs.values()
+        for output in spec.expected_outputs
+        if output.kind == "dir"
+    }
+    assert directory_outputs == {"fastq-trim-local/trimmed"}
+    for spec in specs.values():
+        for output in spec.expected_outputs:
+            assert output.kind in {"file", "dir"}
+
+
 @pytest.mark.parametrize("manifest", MANIFESTS, ids=lambda path: path.parent.name)
 def test_expected_outputs_are_addressable(manifest: Path):
     spec = load_pipeline(manifest)

@@ -1,0 +1,984 @@
+"""ExecutionPlan, PlanProposal and the pure plan compilers (spec §4.1).
+
+The planning layer must be deterministic, immutable and side-effect free: a
+plan can be compiled (and recompiled to the same identity) without a runner,
+while every path that could smuggle an unvalidated value into execution is
+refused here, before a RunRecord exists.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from loom.execution.compiler import (
+    compile_agent_proposal,
+    compile_chain,
+    compile_explicit_pipeline,
+    compile_single_pipeline,
+    pipeline_content_hash,
+    validate_plan,
+)
+from loom.execution.models import (
+    ExecutionPlan,
+    OutputContract,
+    PlanLimits,
+    PlanProposal,
+    PlanRun,
+    PlanStatus,
+    ProposalStep,
+    ResourceRequest,
+    StepRun,
+    StepStatus,
+)
+from loom.explore.models import ChainSpec, ChainStep, DataKind
+from loom.registry.index import RegistryIndex
+from loom.registry.loader import PipelineSpec
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+REAL_PIPELINES = REPO_ROOT / "pipelines"
+
+PLAN_ID = re.compile(r"^plan-[0-9a-f]{64}$")
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _pipeline_payload(
+    name: str,
+    *,
+    status: str = "approved",
+    outputs: list[dict[str, Any]] | None = None,
+    parameters: list[dict[str, Any]] | None = None,
+    passthrough: bool = False,
+    memory_gb: int = 1,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "name": name,
+        "version": "1.0.0",
+        "description": f"{name} demo pipeline",
+        "analysis_type": "preprocessing",
+        "organism_scope": [],
+        "input_types": ["fastq"],
+        "reference_required": False,
+        "tier": "core",
+        "status": status,
+        "nextflow": {"pipeline": f"pipelines/local/{name}.nf", "revision": "v1"},
+        "parameters": (
+            parameters
+            if parameters is not None
+            else [{"name": "min_quality", "type": "int", "default": 20, "range": [0, 60]}]
+        ),
+        "thresholds": {},
+        "expected_outputs": (
+            outputs
+            if outputs is not None
+            else [{"name": "summary", "path": "results/summary.tsv", "format": "tsv"}]
+        ),
+        "resources": {"cpus": 1, "memory_gb": memory_gb},
+    }
+    if passthrough:
+        payload["passthrough_params"] = True
+    return payload
+
+
+def write_pipeline(registry_dir: Path, name: str, **overrides: Any) -> Path:
+    """Write a valid demo manifest plus the local .nf it pins."""
+    directory = registry_dir / name
+    directory.mkdir(parents=True, exist_ok=True)
+    (registry_dir / "local").mkdir(parents=True, exist_ok=True)
+    (registry_dir / "local" / f"{name}.nf").write_text(f"// {name}\n", encoding="utf-8")
+    path = directory / "pipeline.yaml"
+    path.write_text(
+        yaml.safe_dump(_pipeline_payload(name, **overrides), sort_keys=False),
+        encoding="utf-8",
+    )
+    return path
+
+
+def make_spec(name: str = "demo", **overrides: Any) -> PipelineSpec:
+    return PipelineSpec.model_validate(_pipeline_payload(name, **overrides))
+
+
+@pytest.fixture
+def registry_dir(tmp_path: Path) -> Path:
+    directory = tmp_path / "pipelines"
+    directory.mkdir()
+    return directory
+
+
+@pytest.fixture
+def registry(registry_dir: Path) -> RegistryIndex:
+    write_pipeline(registry_dir, "demo")
+    write_pipeline(registry_dir, "other")
+    write_pipeline(registry_dir, "draft", status="draft")
+    return RegistryIndex(registry_dir)
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Path:
+    directory = tmp_path / "workspace"
+    directory.mkdir()
+    return directory
+
+
+@pytest.fixture
+def limits() -> PlanLimits:
+    return PlanLimits(max_parallel=2, memory_budget_gb=4.0)
+
+
+def _chain(*steps: ChainStep) -> ChainSpec:
+    return ChainSpec(id="demo-chain", data_kind=DataKind.WGS, steps=list(steps))
+
+
+def _proposal(
+    *steps: ProposalStep,
+    goal: str = "analyse the demo data",
+) -> PlanProposal:
+    return PlanProposal(goal=goal, steps=tuple(steps))
+
+
+# --------------------------------------------------------------------------
+# Models: status vocabulary, immutability, contracts
+# --------------------------------------------------------------------------
+
+
+def test_plan_and_step_status_vocabulary_is_complete() -> None:
+    expected = {
+        "planned",
+        "running",
+        "succeeded",
+        "failed",
+        "failed_optional",
+        "skipped",
+        "cancelled",
+        "interrupted",
+        "succeeded_with_warnings",
+    }
+    assert {status.value for status in PlanStatus} == expected
+    assert {status.value for status in StepStatus} == expected
+
+
+def test_plan_run_is_immutable_and_records_step_states() -> None:
+    run = PlanRun(
+        run_id="run-1",
+        plan_id="plan-" + "a" * 64,
+        revision=1,
+        session_id="sess-1",
+        status=PlanStatus.SUCCEEDED,
+        steps=(
+            StepRun(step_id="trim", status=StepStatus.SUCCEEDED, run_id="run-1-trim", exit_code=0),
+        ),
+    )
+    assert run.steps[0].status is StepStatus.SUCCEEDED
+    with pytest.raises(ValidationError):
+        run.status = PlanStatus.FAILED
+
+
+def test_output_contract_defaults_to_a_non_empty_file() -> None:
+    contract = OutputContract(name="summary", glob="results/summary.tsv")
+    assert contract.kind == "file"
+    assert contract.min_bytes == 1
+
+    directory = OutputContract(name="trimmed", glob="results/trim", kind="dir")
+    assert directory.min_bytes == 0
+
+    with pytest.raises(ValidationError):
+        OutputContract(name="absolute", glob="/etc/passwd")
+    with pytest.raises(ValidationError):
+        OutputContract(name="escape", glob="../outside/results.tsv")
+
+
+def test_output_contract_matches_are_sorted_with_a_canonical_first(tmp_path: Path) -> None:
+    work_dir = tmp_path / "run"
+    results = work_dir / "results"
+    results.mkdir(parents=True)
+    (results / "b.tsv").write_text("b")
+    (results / "a.tsv").write_text("a")
+
+    contract = OutputContract(name="table", glob="results/*.tsv")
+    matches = contract.resolve_matches(work_dir)
+    assert [path.name for path in matches] == ["a.tsv", "b.tsv"]
+    assert matches[0] == (results / "a.tsv").resolve()
+
+
+# --------------------------------------------------------------------------
+# compile_chain: resolution, inheritance and validation
+# --------------------------------------------------------------------------
+
+
+def test_compile_chain_resolves_inputs_and_inherits_contracts(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    (workspace / "reads.fastq").write_text("ACGT")
+    chain = _chain(
+        ChainStep(
+            id="trim",
+            pipeline="demo",
+            params={"min_quality": 30},
+            inputs={"fastq": "reads.fastq"},
+        ),
+        ChainStep(
+            id="qc",
+            pipeline="other",
+            needs=["trim"],
+            optional=True,
+            inputs={"counts": "$steps.trim.summary"},
+        ),
+    )
+
+    plan = compile_chain(chain, registry, "sess-1", workspace, (), limits)
+
+    assert [step.id for step in plan.steps] == ["trim", "qc"]
+    assert plan.steps[0].inputs == {"fastq": str((workspace / "reads.fastq").resolve())}
+    assert plan.steps[0].params == {"min_quality": 30}
+    assert plan.steps[0].outputs == (
+        OutputContract(name="summary", glob="results/summary.tsv", kind="file", min_bytes=1),
+    )
+    assert plan.steps[0].resources == ResourceRequest(memory_gb=1.0, measured=False)
+    assert plan.steps[1].inputs == {"counts": "$steps.trim.summary"}
+    assert plan.steps[1].needs == ("trim",)
+    assert plan.steps[1].optional is True
+    assert plan.session_id == "sess-1"
+    assert plan.created_by == "chain"
+    assert plan.revision == 1
+    assert plan.limits == limits
+    assert PLAN_ID.match(plan.plan_id)
+    assert SHA256.match(plan.plan_hash)
+    assert validate_plan(plan, registry, workspace, ()) is None
+
+
+def test_compile_chain_normalizes_params_and_data_dir_placeholder(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    (workspace / "reads.fastq").write_text("ACGT")
+    chain = _chain(
+        ChainStep(id="trim", pipeline="demo", inputs={"fastq": "{data_dir}/reads.fastq"})
+    )
+
+    plan = compile_chain(chain, registry, "sess-1", workspace, (), limits)
+
+    assert plan.steps[0].params == {"min_quality": 20}
+    assert plan.steps[0].inputs == {"fastq": str((workspace / "reads.fastq").resolve())}
+
+
+def test_compile_chain_carries_base_inputs(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    (workspace / "reads.fastq").write_text("ACGT")
+    (workspace / "extra.fastq").write_text("ACGT")
+    chain = _chain(
+        ChainStep(id="trim", pipeline="demo", inputs={"fastq": "extra.fastq"}),
+        ChainStep(id="qc", pipeline="other"),
+    )
+
+    plan = compile_chain(
+        chain,
+        registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+        inputs={"reads": "reads.fastq"},
+    )
+
+    assert plan.steps[0].inputs == {
+        "reads": str((workspace / "reads.fastq").resolve()),
+        "fastq": str((workspace / "extra.fastq").resolve()),
+    }
+    assert plan.steps[1].inputs == {"reads": str((workspace / "reads.fastq").resolve())}
+
+
+def test_duplicate_step_ids_are_rejected(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    with pytest.raises(ValueError, match="unique"):
+        _proposal(
+            ProposalStep(id="same", pipeline="demo"),
+            ProposalStep(id="same", pipeline="other"),
+        )
+
+
+def test_unknown_dependency_is_rejected(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    proposal = _proposal(ProposalStep(id="a", pipeline="demo", needs=("ghost",)))
+    with pytest.raises(ValueError, match="ghost"):
+        compile_agent_proposal(proposal, registry, "sess-1", workspace, (), limits)
+
+
+def test_dependency_cycle_is_rejected(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    proposal = _proposal(
+        ProposalStep(id="a", pipeline="demo", needs=("b",)),
+        ProposalStep(id="b", pipeline="other", needs=("a",)),
+    )
+    with pytest.raises(ValueError, match="cycle"):
+        compile_agent_proposal(proposal, registry, "sess-1", workspace, (), limits)
+
+
+def test_self_reference_is_rejected(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    proposal = _proposal(ProposalStep(id="a", pipeline="demo", needs=("a",)))
+    with pytest.raises(ValueError, match="itself"):
+        compile_agent_proposal(proposal, registry, "sess-1", workspace, (), limits)
+
+
+def test_unknown_pipeline_is_rejected(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    with pytest.raises(ValueError, match="not in the registry"):
+        compile_single_pipeline("fastq-trim-locl", registry, "sess-1", workspace, (), limits)
+
+
+def test_draft_pipeline_is_rejected(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    with pytest.raises(ValueError, match="draft"):
+        compile_single_pipeline("draft", registry, "sess-1", workspace, (), limits)
+
+
+def test_empty_proposal_is_rejected(workspace: Path) -> None:
+    with pytest.raises(ValidationError):
+        PlanProposal(goal="nothing to do", steps=())
+
+
+# --------------------------------------------------------------------------
+# Inputs: roots, escapes and symlinks
+# --------------------------------------------------------------------------
+
+
+def test_absolute_input_outside_roots_is_rejected(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    proposal = _proposal(ProposalStep(id="a", pipeline="demo", inputs={"fastq": "/etc/hosts"}))
+    with pytest.raises(ValueError, match="outside"):
+        compile_agent_proposal(proposal, registry, "sess-1", workspace, (), limits)
+
+
+def test_parent_escape_input_is_rejected(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits, tmp_path: Path
+) -> None:
+    (tmp_path / "outside.fastq").write_text("ACGT")
+    proposal = _proposal(
+        ProposalStep(id="a", pipeline="demo", inputs={"fastq": "../outside.fastq"})
+    )
+    with pytest.raises(ValueError, match="outside"):
+        compile_agent_proposal(proposal, registry, "sess-1", workspace, (), limits)
+
+
+def test_symlink_escape_input_is_rejected(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.fastq").write_text("ACGT")
+    (workspace / "link").symlink_to(outside, target_is_directory=True)
+
+    proposal = _proposal(
+        ProposalStep(id="a", pipeline="demo", inputs={"fastq": "link/secret.fastq"})
+    )
+    with pytest.raises(ValueError, match="outside"):
+        compile_agent_proposal(proposal, registry, "sess-1", workspace, (), limits)
+
+
+def test_read_roots_allow_explicit_external_inputs(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits, tmp_path: Path
+) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "reads.fastq").write_text("ACGT")
+
+    plan = compile_agent_proposal(
+        _proposal(
+            ProposalStep(id="a", pipeline="demo", inputs={"fastq": str(data / "reads.fastq")})
+        ),
+        registry,
+        "sess-1",
+        workspace,
+        (data,),
+        limits,
+    )
+    assert plan.steps[0].inputs == {"fastq": str((data / "reads.fastq").resolve())}
+    assert validate_plan(plan, registry, workspace, (data,)) is None
+
+
+def test_input_missing_from_a_narrower_root_set_fails_validation(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits, tmp_path: Path
+) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "reads.fastq").write_text("ACGT")
+    plan = compile_agent_proposal(
+        _proposal(
+            ProposalStep(id="a", pipeline="demo", inputs={"fastq": str(data / "reads.fastq")})
+        ),
+        registry,
+        "sess-1",
+        workspace,
+        (data,),
+        limits,
+    )
+    with pytest.raises(ValueError, match="outside"):
+        validate_plan(plan, registry, workspace, ())
+
+
+# --------------------------------------------------------------------------
+# PlanProposal: the model cannot inject plan fields
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["session_id", "plan_id", "revision", "limits", "policy", "plan_hash", "created_by"],
+)
+def test_proposal_rejects_plan_level_fields(field: str) -> None:
+    with pytest.raises(ValidationError):
+        PlanProposal.model_validate(
+            {
+                "goal": "g",
+                "steps": [{"id": "a", "pipeline": "demo"}],
+                field: "injected",
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("outputs", []),
+        ("resources", {"memory_gb": 1}),
+        ("pipeline_content_hash", "0" * 64),
+        ("reference_sha256", "0" * 64),
+        ("source", "injected"),
+    ],
+)
+def test_proposal_step_rejects_compiler_owned_fields(field: str, value: Any) -> None:
+    with pytest.raises(ValidationError):
+        PlanProposal.model_validate(
+            {
+                "goal": "g",
+                "steps": [{"id": "a", "pipeline": "demo", field: value}],
+            }
+        )
+
+
+def test_repair_steps_require_a_parent_run_id(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    without_parent = _proposal(
+        ProposalStep(id="fix", kind="repair", pipeline="demo"),
+    )
+    with pytest.raises(ValueError, match="parent_run_id"):
+        compile_agent_proposal(without_parent, registry, "sess-1", workspace, (), limits)
+
+    with_parent = _proposal(
+        ProposalStep(id="fix", kind="repair", pipeline="demo", parent_run_id="run-1"),
+    )
+    plan = compile_agent_proposal(with_parent, registry, "sess-1", workspace, (), limits)
+    assert plan.steps[0].kind == "repair"
+    assert plan.steps[0].parent_run_id == "run-1"
+
+
+def test_pipeline_steps_reject_a_parent_run_id(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    proposal = _proposal(
+        ProposalStep(id="a", pipeline="demo", parent_run_id="run-1"),
+    )
+    with pytest.raises(ValueError, match="parent_run_id"):
+        compile_agent_proposal(proposal, registry, "sess-1", workspace, (), limits)
+
+
+# --------------------------------------------------------------------------
+# Outputs: manifest inheritance, directories and duplicates
+# --------------------------------------------------------------------------
+
+
+def test_pipeline_without_declared_outputs_is_rejected(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits, registry_dir: Path
+) -> None:
+    spec = make_spec("no-outputs", outputs=[])
+    (registry_dir / "local" / "no-outputs.nf").write_text("// no outputs\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="expected_outputs"):
+        compile_explicit_pipeline(
+            spec, "papers/x/paper.yaml", registry, "sess-1", workspace, (), limits
+        )
+
+
+def test_duplicate_output_names_are_rejected(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits, registry_dir: Path
+) -> None:
+    outputs = [
+        {"name": "same", "path": "results/a.tsv", "format": "tsv"},
+        {"name": "same", "path": "results/b.tsv", "format": "tsv"},
+    ]
+    spec = make_spec("duplicate-outputs", outputs=outputs)
+    (registry_dir / "local" / "duplicate-outputs.nf").write_text("// dup\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate output"):
+        compile_explicit_pipeline(
+            spec, "papers/x/paper.yaml", registry, "sess-1", workspace, (), limits
+        )
+
+
+def test_real_trim_pipeline_compiles_a_directory_output(
+    workspace: Path, limits: PlanLimits, tmp_path: Path
+) -> None:
+    registry = RegistryIndex(REAL_PIPELINES)
+
+    plan = compile_single_pipeline("fastq-trim-local", registry, "sess-1", workspace, (), limits)
+    contracts = {contract.name: contract for contract in plan.steps[0].outputs}
+    assert contracts["trim_stats"].kind == "file"
+    assert contracts["trim_stats"].min_bytes == 1
+    assert contracts["trimmed"].kind == "dir"
+    assert contracts["trimmed"].glob == "results/trim"
+    assert validate_plan(plan, registry, workspace, ()) is None
+
+    run_dir = tmp_path / "run"
+    trimmed = run_dir / "results" / "trim"
+    trimmed.mkdir(parents=True)
+    (trimmed / "reads.trimmed.fastq.gz").write_bytes(b"reads")
+    matches = contracts["trimmed"].resolve_matches(run_dir)
+    assert matches == (trimmed.resolve(),)
+    assert (matches[0] / "reads.trimmed.fastq.gz").is_file()
+
+    empty = tmp_path / "empty-run"
+    (empty / "results" / "trim").mkdir(parents=True)
+    assert contracts["trimmed"].resolve_matches(empty) == ((empty / "results/trim").resolve(),)
+
+
+# --------------------------------------------------------------------------
+# Determinism: same logic -> same id; any logic change -> a new id
+# --------------------------------------------------------------------------
+
+
+def _input_chain(workspace: Path, *, quality: int = 30) -> ChainSpec:
+    (workspace / "reads.fastq").write_text("ACGT")
+    return _chain(
+        ChainStep(
+            id="trim",
+            pipeline="demo",
+            params={"min_quality": quality},
+            inputs={"fastq": "reads.fastq"},
+        ),
+        ChainStep(id="qc", pipeline="other", needs=["trim"]),
+    )
+
+
+def test_recompiling_identical_logic_yields_the_same_plan_id(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    chain = _input_chain(workspace)
+
+    first = compile_chain(chain, registry, "sess-1", workspace, (), limits)
+    second = compile_chain(chain, registry, "sess-1", workspace, (), limits)
+
+    assert first.plan_id == second.plan_id
+    assert first.plan_hash == second.plan_hash
+
+
+def test_changed_steps_yield_a_new_plan_id(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    base = compile_chain(_input_chain(workspace), registry, "sess-1", workspace, (), limits)
+    changed_child = compile_chain(
+        _input_chain(workspace, quality=10), registry, "sess-1", workspace, (), limits
+    )
+    extra_step = compile_chain(
+        _chain(
+            ChainStep(id="trim", pipeline="demo", inputs={"fastq": "reads.fastq"}),
+            ChainStep(id="qc", pipeline="other", needs=["trim"]),
+            ChainStep(id="extra", pipeline="demo", needs=["qc"]),
+        ),
+        registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+    )
+
+    assert base.plan_id != changed_child.plan_id
+    assert base.plan_id != extra_step.plan_id
+
+
+def test_changing_only_limits_keeps_the_plan_id(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    chain = _input_chain(workspace)
+    narrow = compile_chain(chain, registry, "sess-1", workspace, (), limits)
+    wide = compile_chain(
+        chain,
+        registry,
+        "sess-1",
+        workspace,
+        (),
+        PlanLimits(max_parallel=1, memory_budget_gb=1.0),
+    )
+
+    assert narrow.plan_id == wide.plan_id
+    assert narrow.plan_hash != wide.plan_hash
+
+
+def test_plan_id_changes_with_session_and_goal(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    proposal = _proposal(ProposalStep(id="a", pipeline="demo"))
+    first = compile_agent_proposal(proposal, registry, "sess-1", workspace, (), limits)
+    other_session = compile_agent_proposal(proposal, registry, "sess-2", workspace, (), limits)
+    other_goal = compile_agent_proposal(
+        _proposal(ProposalStep(id="a", pipeline="demo"), goal="a different goal"),
+        registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+    )
+
+    assert first.plan_id != other_session.plan_id
+    assert first.plan_id != other_goal.plan_id
+
+
+def test_changing_inputs_params_or_dependencies_changes_the_plan_hash(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    (workspace / "a.fastq").write_text("ACGT")
+    (workspace / "b.fastq").write_text("ACGT")
+
+    base = compile_agent_proposal(
+        _proposal(
+            ProposalStep(id="a", pipeline="demo", inputs={"fastq": "a.fastq"}),
+            ProposalStep(id="b", pipeline="other"),
+        ),
+        registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+    )
+    other_input = compile_agent_proposal(
+        _proposal(
+            ProposalStep(id="a", pipeline="demo", inputs={"fastq": "b.fastq"}),
+            ProposalStep(id="b", pipeline="other"),
+        ),
+        registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+    )
+    other_param = compile_agent_proposal(
+        _proposal(
+            ProposalStep(
+                id="a",
+                pipeline="demo",
+                inputs={"fastq": "a.fastq"},
+                params={"min_quality": 10},
+            ),
+            ProposalStep(id="b", pipeline="other"),
+        ),
+        registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+    )
+    other_dependency = compile_agent_proposal(
+        _proposal(
+            ProposalStep(id="a", pipeline="demo", inputs={"fastq": "a.fastq"}),
+            ProposalStep(id="b", pipeline="other", needs=("a",)),
+        ),
+        registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+    )
+
+    assert (
+        len(
+            {
+                base.plan_hash,
+                other_input.plan_hash,
+                other_param.plan_hash,
+                other_dependency.plan_hash,
+            }
+        )
+        == 4
+    )
+
+
+# --------------------------------------------------------------------------
+# Pipeline content hashing (manifest + local .nf bytes)
+# --------------------------------------------------------------------------
+
+
+def test_changing_local_nf_bytes_changes_pipeline_content_hash(
+    registry: RegistryIndex, registry_dir: Path, workspace: Path, limits: PlanLimits
+) -> None:
+    spec = registry.get("demo")
+    before = pipeline_content_hash(spec, registry_root=registry.path)
+    assert SHA256.match(before)
+
+    (registry_dir / "local" / "demo.nf").write_text("// changed\n", encoding="utf-8")
+    after = pipeline_content_hash(spec, registry_root=registry.path)
+    assert after != before
+
+    plan = compile_single_pipeline("demo", registry, "sess-1", workspace, (), limits)
+    changed = registry.get("demo")
+    assert plan.steps[0].pipeline_content_hash == pipeline_content_hash(
+        changed, registry_root=registry.path
+    )
+
+
+def test_pipeline_content_hash_resolves_against_the_registry_root_not_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry_dir = tmp_path / "pipelines"
+    write_pipeline(registry_dir, "demo")
+    registry = RegistryIndex(registry_dir)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    spec = registry.get("demo")
+    expected = pipeline_content_hash(spec, registry_root=registry.path)
+    assert SHA256.match(expected)
+
+
+def test_changing_manifest_content_changes_pipeline_content_hash(
+    registry: RegistryIndex, registry_dir: Path
+) -> None:
+    before = pipeline_content_hash(registry.get("demo"), registry_root=registry.path)
+    write_pipeline(registry_dir, "demo", memory_gb=2)
+    after = pipeline_content_hash(
+        RegistryIndex(registry_dir).get("demo"), registry_root=registry.path
+    )
+    assert after != before
+
+
+# --------------------------------------------------------------------------
+# Explicit reproduce manifests outside the registry
+# --------------------------------------------------------------------------
+
+
+def test_explicit_pipeline_compiles_without_registry_membership(
+    registry: RegistryIndex, registry_dir: Path, workspace: Path, limits: PlanLimits
+) -> None:
+    spec = make_spec("paper-demo", memory_gb=2)
+    (registry_dir / "local" / "paper-demo.nf").write_text("// paper\n", encoding="utf-8")
+
+    with pytest.raises(KeyError):
+        registry.get("paper-demo")
+
+    plan = compile_explicit_pipeline(
+        spec, "papers/x/paper.yaml", registry, "sess-1", workspace, (), limits
+    )
+
+    assert plan.created_by == "explicit"
+    assert plan.steps[0].pipeline == "paper-demo"
+    assert plan.steps[0].source == "papers/x/paper.yaml"
+    assert plan.steps[0].pipeline_content_hash == pipeline_content_hash(
+        spec, registry_root=registry.path
+    )
+    assert plan.steps[0].resources == ResourceRequest(memory_gb=2.0, measured=False)
+    assert validate_plan(plan, registry, workspace, ()) is None
+
+
+def test_explicit_draft_pipeline_is_rejected(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    spec = make_spec("paper-draft", status="draft")
+    with pytest.raises(ValueError, match="draft"):
+        compile_explicit_pipeline(
+            spec, "papers/x/paper.yaml", registry, "sess-1", workspace, (), limits
+        )
+
+
+# --------------------------------------------------------------------------
+# validate_plan: the stored plan cannot drift from what was compiled
+# --------------------------------------------------------------------------
+
+
+def test_validate_plan_detects_a_mutated_body(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    plan = compile_single_pipeline("demo", registry, "sess-1", workspace, (), limits)
+    plan.steps[0].params["min_quality"] = 3
+
+    with pytest.raises(ValueError, match="mutated"):
+        validate_plan(plan, registry, workspace, ())
+
+
+def _reescalate(plan: ExecutionPlan, step: Any) -> ExecutionPlan:
+    """Build a fresh plan around a tampered step, with self-consistent hashes."""
+    return ExecutionPlan(
+        plan_id="",
+        session_id=plan.session_id,
+        revision=plan.revision,
+        goal=plan.goal,
+        steps=(step,),
+        created_by=plan.created_by,
+        plan_hash="",
+        limits=plan.limits,
+    )
+
+
+def test_validate_plan_rejects_a_content_hash_that_does_not_match_the_registry(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    plan = compile_single_pipeline("demo", registry, "sess-1", workspace, (), limits)
+    tampered_step = plan.steps[0].model_copy(update={"pipeline_content_hash": "0" * 64})
+    tampered = _reescalate(plan, tampered_step)
+
+    with pytest.raises(ValueError, match="content hash"):
+        validate_plan(tampered, registry, workspace, ())
+
+
+def test_validate_plan_rejects_aliased_output_contracts(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    plan = compile_single_pipeline("demo", registry, "sess-1", workspace, (), limits)
+    aliased = plan.steps[0].outputs[0].model_copy(update={"glob": "results/other.tsv"})
+    tampered_step = plan.steps[0].model_copy(update={"outputs": (aliased,)})
+    tampered = _reescalate(plan, tampered_step)
+
+    with pytest.raises(ValueError, match="output"):
+        validate_plan(tampered, registry, workspace, ())
+
+
+def test_validate_plan_rejects_params_that_do_not_fit_the_manifest(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    plan = compile_single_pipeline("demo", registry, "sess-1", workspace, (), limits)
+    tampered_step = plan.steps[0].model_copy(update={"params": {"min_quality": 900}})
+    tampered = _reescalate(plan, tampered_step)
+
+    with pytest.raises(ValueError, match="param"):
+        validate_plan(tampered, registry, workspace, ())
+
+
+# --------------------------------------------------------------------------
+# Params and compilers have no hidden side effects
+# --------------------------------------------------------------------------
+
+
+def test_non_scalar_pipeline_params_are_rejected(
+    registry: RegistryIndex, registry_dir: Path, workspace: Path, limits: PlanLimits
+) -> None:
+    spec = make_spec("passthrough", passthrough=True)
+    (registry_dir / "local" / "passthrough.nf").write_text("// p\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="parameter"):
+        compile_explicit_pipeline(
+            spec,
+            "papers/x/paper.yaml",
+            registry,
+            "sess-1",
+            workspace,
+            (),
+            limits,
+            params={"nested": {"not": "scalar"}},
+        )
+
+
+def test_limits_are_present_in_every_compile_entry_point(
+    registry: RegistryIndex, registry_dir: Path, workspace: Path, limits: PlanLimits
+) -> None:
+    (workspace / "reads.fastq").write_text("ACGT")
+    spec = make_spec("entrypoint")
+    (registry_dir / "local" / "entrypoint.nf").write_text("// e\n", encoding="utf-8")
+
+    plans = [
+        compile_chain(
+            _chain(ChainStep(id="trim", pipeline="demo", inputs={"fastq": "reads.fastq"})),
+            registry,
+            "sess-1",
+            workspace,
+            (),
+            limits,
+        ),
+        compile_agent_proposal(
+            _proposal(ProposalStep(id="trim", pipeline="demo")),
+            registry,
+            "sess-1",
+            workspace,
+            (),
+            limits,
+        ),
+        compile_single_pipeline(
+            "demo",
+            registry,
+            "sess-1",
+            workspace,
+            (),
+            limits,
+            inputs={"fastq": "reads.fastq"},
+        ),
+        compile_explicit_pipeline(
+            spec, "papers/x/paper.yaml", registry, "sess-1", workspace, (), limits
+        ),
+    ]
+
+    assert all(plan.limits == limits for plan in plans)
+    assert len({plan.created_by for plan in plans}) == 4
+
+
+def test_compilers_never_call_a_runner(
+    registry: RegistryIndex,
+    registry_dir: Path,
+    workspace: Path,
+    limits: PlanLimits,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def _explode(*args: Any, **kwargs: Any) -> None:
+        calls.append("runner")
+        raise AssertionError("a compiler must not launch a runner")
+
+    import loom.app.runner as app_runner
+    import loom.runner.nextflow as nextflow_runner
+
+    monkeypatch.setattr(nextflow_runner, "run_pipeline", _explode)
+    monkeypatch.setattr(app_runner, "default_runner_fn", _explode)
+
+    (workspace / "reads.fastq").write_text("ACGT")
+    spec = make_spec("side-effect-free")
+    (registry_dir / "local" / "side-effect-free.nf").write_text("// s\n", encoding="utf-8")
+
+    compile_chain(
+        _chain(ChainStep(id="trim", pipeline="demo", inputs={"fastq": "reads.fastq"})),
+        registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+    )
+    compile_agent_proposal(
+        _proposal(ProposalStep(id="trim", pipeline="demo")),
+        registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+    )
+    compile_single_pipeline(
+        "demo",
+        registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+        inputs={"fastq": "reads.fastq"},
+    )
+    compile_explicit_pipeline(
+        spec, "papers/x/paper.yaml", registry, "sess-1", workspace, (), limits
+    )
+
+    assert calls == []

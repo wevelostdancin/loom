@@ -1,0 +1,440 @@
+"""Immutable execution-plan contracts (spec §4.1).
+
+The planning layer is pure: it validates a proposed goal/steps against the
+registry and the allowed filesystem roots and returns an immutable
+:class:`ExecutionPlan`. It never launches a runner, writes a ledger row or
+touches persistence — those are later tasks.
+
+Determinism is structural: ``plan_id`` is ``plan-<sha256(body)>`` over the
+canonical session id, goal and ordered steps (resolved inputs/params, pipeline
+content hashes, output contracts, ``parent_run_id``). It deliberately excludes
+``plan_id``, ``plan_hash``, ``revision``, ``limits``, ``created_at``,
+``created_by`` and manifest ``source`` provenance: recompiling identical
+logic yields the same id. ``plan_hash`` covers the whole stored plan except
+itself, so any post-validation mutation is detectable.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import Counter
+from collections.abc import Sequence
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+__all__ = [
+    "ExecutionPlan",
+    "OutputContract",
+    "PlanLimits",
+    "PlanProposal",
+    "PlanRun",
+    "PlanStatus",
+    "PlanStep",
+    "ProposalStep",
+    "ResourceRequest",
+    "RetryPolicy",
+    "StepRun",
+    "StepStatus",
+    "canonical_json",
+]
+
+#: A parameter value a manifest modeled: nested structures are never launched.
+ScalarParam = bool | int | float | str
+
+_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+_SHA256_PATTERN = r"^[0-9a-f]{64}$"
+_PLAN_ID_PATTERN = r"^(plan-[0-9a-f]{64})?$"
+_SHA256_OR_EMPTY_PATTERN = r"^([0-9a-f]{64})?$"
+_STEP_REFERENCE_PREFIX = "$steps."
+
+
+class PlanStatus(StrEnum):
+    """Lifecycle of one plan run (spec §4.1)."""
+
+    PLANNED = "planned"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    FAILED_OPTIONAL = "failed_optional"
+    SKIPPED = "skipped"
+    CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
+    SUCCEEDED_WITH_WARNINGS = "succeeded_with_warnings"
+
+
+class StepStatus(StrEnum):
+    """Lifecycle of one plan step; optional failures are distinct."""
+
+    PLANNED = "planned"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    FAILED_OPTIONAL = "failed_optional"
+    SKIPPED = "skipped"
+    CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
+    SUCCEEDED_WITH_WARNINGS = "succeeded_with_warnings"
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def canonical_json(value: Any) -> str:
+    """Stable serialization: sorted keys, compact separators, UTF-8-safe."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def step_reference(raw: str) -> tuple[str, str] | None:
+    """Parse a ``$steps.<id>.<output>`` input reference.
+
+    Returns ``None`` when the value is an ordinary path and raises for a
+    malformed reference: an ambiguous reference must never be guessed at
+    execution time.
+    """
+    if not raw.startswith(_STEP_REFERENCE_PREFIX):
+        return None
+    body = raw[len(_STEP_REFERENCE_PREFIX) :]
+    step_id, separator, output_name = body.partition(".")
+    if not separator or not step_id or not output_name:
+        raise ValueError(f"malformed step reference: {raw!r}")
+    return step_id, output_name
+
+
+class RetryPolicy(_Strict):
+    """Bounded retry policy for one step; the default is a single attempt."""
+
+    max_attempts: int = Field(default=1, ge=1, le=5)
+
+
+class ResourceRequest(_Strict):
+    """Memory hint for one step; ``measured=False`` until profiling proves it."""
+
+    memory_gb: float = Field(gt=0)
+    measured: bool = False
+
+
+class PlanLimits(_Strict):
+    """Resource bounds for one plan run (spec §4.1)."""
+
+    max_parallel: int = Field(default=1, ge=1, le=64)
+    memory_budget_gb: float = Field(default=8.0, gt=0)
+
+
+class OutputContract(_Strict):
+    """A required output of one step, compiled from ``expected_outputs``.
+
+    Files are verified by size (``min_bytes``, default 1) and sha256; directory
+    outputs require a non-empty deterministic tree manifest/hash (the verifier
+    is a later task). A glob with several matches is resolved deterministically
+    by :meth:`resolve_matches`: sorted, first is canonical, all are recorded.
+    """
+
+    name: str = Field(pattern=_NAME_PATTERN)
+    glob: str = Field(min_length=1)
+    kind: Literal["file", "dir"] = "file"
+    min_bytes: int = Field(default=1, ge=0)
+
+    @field_validator("glob")
+    @classmethod
+    def _relative_glob(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("output glob must not contain NUL")
+        path = Path(value)
+        if path.is_absolute():
+            raise ValueError(f"output glob must be relative to the run dir: {value!r}")
+        if ".." in path.parts:
+            raise ValueError(f"output glob must not escape the run dir: {value!r}")
+        return value
+
+    @model_validator(mode="after")
+    def _directory_defaults(self) -> OutputContract:
+        if self.kind == "dir" and "min_bytes" not in self.model_fields_set:
+            object.__setattr__(self, "min_bytes", 0)
+        return self
+
+    def resolve_matches(self, work_dir: str | Path) -> tuple[Path, ...]:
+        """Deterministically resolve this contract inside a run directory.
+
+        Matches are sorted lexicographically (the first one is canonical) and
+        every match must stay inside ``work_dir``: a symlink planted by a
+        pipeline cannot turn a declared output into an arbitrary file read.
+        """
+        root = Path(work_dir).resolve()
+        if not root.is_dir():
+            return ()
+        matches: list[Path] = []
+        for candidate in root.glob(self.glob):
+            resolved = candidate.resolve()
+            if resolved != root and root not in resolved.parents:
+                raise ValueError(f"output {self.name!r} escapes the run dir: {candidate}")
+            matches.append(resolved)
+        return tuple(sorted(matches))
+
+
+class PlanStep(_Strict):
+    """One resolved step of an execution plan (spec §4.1)."""
+
+    id: str = Field(pattern=_NAME_PATTERN)
+    kind: Literal["pipeline", "repair"] = "pipeline"
+    pipeline: str = Field(pattern=_NAME_PATTERN)
+    needs: tuple[str, ...] = ()
+    inputs: dict[str, str] = Field(default_factory=dict)
+    params: dict[str, ScalarParam] = Field(default_factory=dict)
+    outputs: tuple[OutputContract, ...] = ()
+    optional: bool = False
+    resources: ResourceRequest = Field(default_factory=lambda: ResourceRequest(memory_gb=1.0))
+    retry_policy: RetryPolicy = Field(default_factory=RetryPolicy)
+    #: sha256 of the canonical PipelineSpec plus the local .nf bytes.
+    pipeline_content_hash: str = Field(pattern=_SHA256_PATTERN)
+    #: Pinned reference digest, when this step consumes a reference.
+    reference_sha256: str | None = Field(default=None, pattern=_SHA256_PATTERN)
+    #: The run a healing revision repairs; required for kind="repair" only.
+    parent_run_id: str | None = Field(default=None, pattern=_NAME_PATTERN)
+    #: Manifest provenance for a reproduce pipeline outside the registry.
+    source: str | None = None
+
+    @field_validator("inputs")
+    @classmethod
+    def _input_keys(cls, value: dict[str, str]) -> dict[str, str]:
+        for key, raw in value.items():
+            if not key:
+                raise ValueError("input names must not be empty")
+            if not raw:
+                raise ValueError(f"input {key!r} must not be empty")
+        return value
+
+    @field_validator("params")
+    @classmethod
+    def _scalar_params(cls, value: dict[str, ScalarParam]) -> dict[str, ScalarParam]:
+        for key, item in value.items():
+            if not key:
+                raise ValueError("parameter names must not be empty")
+            if not isinstance(item, bool | int | float | str):
+                raise ValueError(f"parameter {key!r} must be a scalar")
+        return value
+
+    @model_validator(mode="after")
+    def _step_contract(self) -> PlanStep:
+        if len(set(self.needs)) != len(self.needs):
+            raise ValueError(f"step {self.id!r}: duplicate dependencies")
+        if self.kind == "repair" and self.parent_run_id is None:
+            raise ValueError(f"step {self.id!r}: a repair step needs parent_run_id")
+        if self.kind == "pipeline" and self.parent_run_id is not None:
+            raise ValueError(f"step {self.id!r}: a pipeline step must not set parent_run_id")
+        names = [contract.name for contract in self.outputs]
+        duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
+        if duplicates:
+            raise ValueError(f"step {self.id!r}: duplicate output names: {', '.join(duplicates)}")
+        return self
+
+
+class ProposalStep(_Strict):
+    """A step as proposed by a model: only declarative fields, no hashes.
+
+    Outputs, resources, content hashes and provenance are compiler-owned: a
+    proposal can describe *what* to run and on *which* inputs, never how the
+    result is verified or which manifest is claimed.
+    """
+
+    id: str = Field(pattern=_NAME_PATTERN)
+    kind: Literal["pipeline", "repair"] = "pipeline"
+    pipeline: str = Field(pattern=_NAME_PATTERN)
+    needs: tuple[str, ...] = ()
+    inputs: dict[str, str] = Field(default_factory=dict)
+    params: dict[str, ScalarParam] = Field(default_factory=dict)
+    optional: bool = False
+    parent_run_id: str | None = Field(default=None, pattern=_NAME_PATTERN)
+
+    @field_validator("params")
+    @classmethod
+    def _scalar_params(cls, value: dict[str, ScalarParam]) -> dict[str, ScalarParam]:
+        for key, item in value.items():
+            if not isinstance(item, bool | int | float | str):
+                raise ValueError(f"parameter {key!r} must be a scalar")
+        return value
+
+
+class PlanProposal(_Strict):
+    """A model-proposed plan: a goal and steps, with no plan-level authority.
+
+    ``session_id``, ``plan_id``, ``revision``, ``limits``, ``policy`` and
+    ``plan_hash`` are deliberately absent and rejected by ``extra="forbid"``:
+    identity, budgets and policy are server-owned.
+    """
+
+    goal: str = Field(min_length=1)
+    steps: tuple[ProposalStep, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_step_ids(self) -> PlanProposal:
+        ids = [step.id for step in self.steps]
+        duplicates = sorted(step_id for step_id, count in Counter(ids).items() if count > 1)
+        if duplicates:
+            raise ValueError(f"step ids must be unique: {', '.join(duplicates)}")
+        return self
+
+
+class StepRun(_Strict):
+    """Outcome of one step inside a :class:`PlanRun`."""
+
+    step_id: str = Field(pattern=_NAME_PATTERN)
+    status: StepStatus
+    run_id: str | None = None
+    work_dir: str | None = None
+    exit_code: int | None = None
+    error_code: str | None = None
+    error: str | None = None
+
+
+class PlanRun(_Strict):
+    """Immutable result of executing a stored plan (produced by Task 4)."""
+
+    run_id: str = Field(min_length=1)
+    plan_id: str = Field(pattern=r"^plan-[0-9a-f]{64}$")
+    revision: int = Field(ge=1)
+    session_id: str = Field(min_length=1)
+    status: PlanStatus
+    steps: tuple[StepRun, ...] = ()
+    error: str | None = None
+
+    @model_validator(mode="after")
+    def _unique_step_ids(self) -> PlanRun:
+        ids = [step.step_id for step in self.steps]
+        if len(set(ids)) != len(ids):
+            raise ValueError("plan run step ids must be unique")
+        return self
+
+
+class ExecutionPlan(_Strict):
+    """The only executable plan: immutable, seeded and hash-sealed (spec §4.1)."""
+
+    plan_id: str = Field(default="", pattern=_PLAN_ID_PATTERN)
+    session_id: str = Field(min_length=1)
+    revision: int = Field(default=1, ge=1)
+    goal: str = Field(min_length=1)
+    steps: tuple[PlanStep, ...] = Field(min_length=1)
+    created_by: str = Field(default="compiler", min_length=1)
+    plan_hash: str = Field(default="", pattern=_SHA256_OR_EMPTY_PATTERN)
+    limits: PlanLimits
+
+    @model_validator(mode="after")
+    def _seal(self) -> ExecutionPlan:
+        _check_graph(self.steps)
+        expected_id = plan_id_for(self)
+        if self.plan_id and self.plan_id != expected_id:
+            raise ValueError("plan_id does not match the canonical plan body: the plan was mutated")
+        object.__setattr__(self, "plan_id", expected_id)
+        expected_hash = plan_hash_for(self)
+        if self.plan_hash and self.plan_hash != expected_hash:
+            raise ValueError("plan_hash does not match the canonical plan: the plan was mutated")
+        object.__setattr__(self, "plan_hash", expected_hash)
+        return self
+
+    def verify_integrity(self) -> None:
+        """Recompute both digests; a mutated body blocks execution."""
+        if self.plan_id != plan_id_for(self):
+            raise ValueError(
+                "plan body does not match plan_id: the plan was mutated after compilation"
+            )
+        if self.plan_hash != plan_hash_for(self):
+            raise ValueError(
+                "plan body does not match plan_hash: the plan was mutated after compilation"
+            )
+
+
+def _step_body(step: PlanStep) -> dict[str, Any]:
+    """Logic-only step projection for plan identity (manifest source excluded)."""
+    return {
+        "id": step.id,
+        "kind": step.kind,
+        "pipeline": step.pipeline,
+        "needs": sorted(step.needs),
+        "inputs": dict(step.inputs),
+        "params": dict(step.params),
+        "outputs": [
+            {
+                "name": contract.name,
+                "glob": contract.glob,
+                "kind": contract.kind,
+                "min_bytes": contract.min_bytes,
+            }
+            for contract in step.outputs
+        ],
+        "optional": step.optional,
+        "resources": {
+            "memory_gb": step.resources.memory_gb,
+            "measured": step.resources.measured,
+        },
+        "retry_policy": {"max_attempts": step.retry_policy.max_attempts},
+        "pipeline_content_hash": step.pipeline_content_hash,
+        "reference_sha256": step.reference_sha256,
+        "parent_run_id": step.parent_run_id,
+    }
+
+
+def plan_id_for(plan: ExecutionPlan) -> str:
+    """``plan-<sha256(body)>``; independent of servers, limits and randomness."""
+    body = {
+        "session_id": plan.session_id,
+        "goal": plan.goal,
+        "steps": [_step_body(step) for step in plan.steps],
+    }
+    digest = hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()
+    return f"plan-{digest}"
+
+
+def plan_hash_for(plan: ExecutionPlan) -> str:
+    """sha256 of the canonical plan without ``plan_hash`` (spec §4.1)."""
+    payload = plan.model_dump(mode="json", exclude={"plan_hash"})
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _check_graph(steps: Sequence[PlanStep]) -> None:
+    """Unique ids, known acyclic dependencies and resolvable step references."""
+    ids = [step.id for step in steps]
+    duplicates = sorted(step_id for step_id, count in Counter(ids).items() if count > 1)
+    if duplicates:
+        raise ValueError(f"step ids must be unique: {', '.join(duplicates)}")
+    by_id = {step.id: step for step in steps}
+    outputs = {step.id: {contract.name for contract in step.outputs} for step in steps}
+
+    dependencies: dict[str, set[str]] = {}
+    for step in steps:
+        implicit: set[str] = set()
+        for value in step.inputs.values():
+            reference = step_reference(value)
+            if reference is None:
+                continue
+            referenced_id, output_name = reference
+            if referenced_id not in by_id:
+                raise ValueError(f"step {step.id!r} references unknown step {referenced_id!r}")
+            if output_name not in outputs[referenced_id]:
+                raise ValueError(
+                    f"step {step.id!r} references unknown output {output_name!r} "
+                    f"of step {referenced_id!r}"
+                )
+            implicit.add(referenced_id)
+        explicit = set(step.needs)
+        unknown = sorted((explicit | implicit) - set(by_id))
+        if unknown:
+            raise ValueError(f"step {step.id!r} depends on unknown step(s): {', '.join(unknown)}")
+        if step.id in explicit | implicit:
+            raise ValueError(f"step {step.id!r} depends on itself")
+        dependencies[step.id] = explicit | implicit
+
+    resolved: set[str] = set()
+    while len(resolved) < len(dependencies):
+        ready = {
+            step_id
+            for step_id, needs in dependencies.items()
+            if step_id not in resolved and needs <= resolved
+        }
+        if not ready:
+            pending = sorted(set(dependencies) - resolved)
+            raise ValueError(f"the plan has a dependency cycle among {pending}")
+        resolved |= ready
