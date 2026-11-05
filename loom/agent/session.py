@@ -34,6 +34,14 @@ _JOURNAL_FIELDS = (
     "skill",
 )
 
+#: A tool output can be megabytes (a log tail); the transcript shows a excerpt,
+#: the agent itself still receives the whole observation.
+_OBSERVATION_CHARS = 4_000
+
+
+def _clip(text: str) -> str:
+    return text if len(text) <= _OBSERVATION_CHARS else text[:_OBSERVATION_CHARS] + "\n…"
+
 
 def run_agent_session(
     *,
@@ -59,6 +67,12 @@ def run_agent_session(
     def journal(row: dict[str, Any]) -> None:
         payload = {key: row[key] for key in _JOURNAL_FIELDS if key in row}
         store.record_decision(session_id, **payload)
+        if row.get("kind") == "stop":
+            # A stop is a gate or a terminal state, not a tool step: the
+            # transcript already renders it as a HITL card / done / error, and a
+            # phantom "step" row with no tool would add noise to the chain.
+            return
+        reasoning = row.get("rationale")
         events.publish(
             session_id,
             "agent_step",
@@ -68,6 +82,11 @@ def run_agent_session(
                 "action": row.get("action"),
                 "outcome": row.get("outcome"),
                 "artifacts": row.get("artifacts", []),
+                # The live chain (docs/agent-auto.md §11): the operator reads
+                # the reasoning, the arguments and the observation of each step.
+                "rationale": reasoning if isinstance(reasoning, str) else "",
+                "arguments": row.get("arguments") or {},
+                "observation": _clip(row.get("observation") or ""),
             },
         )
 

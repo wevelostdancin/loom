@@ -183,6 +183,42 @@ def test_create_session_requires_payload(client: TestClient) -> None:
     assert response.status_code == 422
 
 
+def test_create_session_stores_the_agent_mode(client: TestClient) -> None:
+    """The operator picks auto/manual/explore at creation (docs/agent-auto.md §4)."""
+    response = client.post("/sessions", json={"task_text": "t", "agent_mode": "manual"})
+
+    assert response.status_code == 201
+    session_id = response.json()["session_id"]
+    assert client.app.state.store.get_session(session_id)["agent_mode"] == "manual"
+    listed = client.get("/sessions").json()["items"]
+    row = next(item for item in listed if item["session_id"] == session_id)
+    assert row["agent_mode"] == "manual"
+
+
+def test_agent_mode_defaults_to_the_deployment_setting(client: TestClient) -> None:
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+
+    stored = client.app.state.store.get_session(session_id)["agent_mode"]
+    assert stored == client.app.state.config.agent_mode
+
+
+def test_unknown_agent_mode_is_rejected(client: TestClient) -> None:
+    response = client.post("/sessions", json={"task_text": "t", "agent_mode": "yolo"})
+
+    assert response.status_code == 422
+
+
+def test_submit_task_can_set_the_mode_while_pending(client: TestClient) -> None:
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+
+    response = client.post(
+        f"/sessions/{session_id}/task", json={"task_text": "t", "agent_mode": "explore"}
+    )
+
+    assert response.status_code == 200
+    assert client.app.state.store.get_session(session_id)["agent_mode"] == "explore"
+
+
 def test_submit_task_starts_graph_run(client: TestClient) -> None:
     session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
     response = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})

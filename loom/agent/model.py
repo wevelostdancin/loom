@@ -17,6 +17,25 @@ __all__ = ["ChatModelDecider"]
 
 #: usage metadata (or None) -> USD for this call
 PriceOf = Callable[[Mapping[str, Any] | None], float]
+#: usage metadata (or None) -> side effect (the session's token accounting)
+UsageSink = Callable[[Mapping[str, Any] | None], None]
+
+
+def _reasoning(response: Any) -> str:
+    """Provider-side reasoning text, when the model exposes it.
+
+    DeepSeek-style endpoints return it separately from the answer, so it never
+    leaks into the final report; it is shown to the operator as the step's
+    rationale instead.
+    """
+    extra = getattr(response, "additional_kwargs", None)
+    if not isinstance(extra, Mapping):
+        return ""
+    for key in ("reasoning_content", "reasoning"):
+        value = extra.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
 
 def _text(response: Any) -> str:
@@ -43,9 +62,11 @@ class ChatModelDecider:
         tools: Sequence[Mapping[str, Any]] = (),
         system: str = "",
         cost_of: PriceOf | None = None,
+        on_usage: UsageSink | None = None,
     ) -> None:
         self._model = model.bind_tools(list(tools)) if tools else model
         self._cost_of = cost_of or (lambda usage: 0.0)
+        self._on_usage = on_usage or (lambda usage: None)
         self._messages: list[Any] = []
         if system:
             self._messages.append(SystemMessage(content=system))
@@ -72,7 +93,11 @@ class ChatModelDecider:
 
         response = self._model.invoke(self._messages)
         self._messages.append(response)
-        cost = self._cost_of(getattr(response, "usage_metadata", None))
+        usage = getattr(response, "usage_metadata", None)
+        cost = self._cost_of(usage)
+        # Token accounting lives with the caller: the loop only needs the price.
+        self._on_usage(usage)
+        reasoning = _reasoning(response)
         calls = getattr(response, "tool_calls", None) or []
         if calls:
             call = calls[0]
@@ -87,7 +112,7 @@ class ChatModelDecider:
                     )
                 )
             return ModelDecision(
-                thought=_text(response),
+                thought="\n\n".join(part for part in (reasoning, _text(response)) if part),
                 tool=call.get("name"),
                 arguments=dict(call.get("args") or {}),
                 cost_usd=cost,

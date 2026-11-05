@@ -153,6 +153,8 @@ class SessionSummary(BaseModel):
     has_report: bool = False
     #: Pilot trust contract: reproduce (authoritative) or explore.
     mode: str | None = None
+    #: Run mode of the agent: auto, manual or explore (docs/agent-auto.md §4).
+    agent_mode: str | None = None
     actor: str | None = None
     pipeline_name: str | None = None
     data_dir: str | None = None
@@ -318,6 +320,7 @@ def _summary(row: dict[str, Any]) -> SessionSummary:
         pending_type=row.get("pending_type"),
         has_report=bool(row.get("has_report")),
         mode=row.get("mode"),
+        agent_mode=row.get("agent_mode"),
         actor=row.get("actor"),
         pipeline_name=row.get("pipeline_name"),
         data_dir=row.get("data_dir"),

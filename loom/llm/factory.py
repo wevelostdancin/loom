@@ -7,7 +7,7 @@ the corresponding `loom[llm-*]` extra.
 
 import logging
 import os
-from typing import TYPE_CHECKING, Literal, Optional, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, Optional, cast, get_args
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from pydantic import SecretStr
@@ -59,6 +59,21 @@ def get_llm(
         api_key (str): The API key for the custom llm
         config (LoomConfig): Optional configuration object. If provided, unspecified parameters will use config values
     """
+    # The settings dialog saves a runtime override beside the database; it wins
+    # over the environment for this deployment, but never over an explicit
+    # argument of the caller.
+    if config is not None:
+        try:
+            from loom.llm.settings import load_llm_settings
+
+            stored = load_llm_settings(config)
+        except Exception:  # a settings read must never break a model build
+            stored = None
+        if stored is not None:
+            model = model or stored.model
+            source = source or _as_source(stored.source)
+            base_url = base_url or stored.base_url
+            api_key = api_key or stored.api_key
     # Use config values for any unspecified parameters
     if config is not None:
         if model is None:
@@ -71,6 +86,12 @@ def get_llm(
             base_url = config.base_url
         if api_key is None:
             api_key = config.api_key or "EMPTY"
+
+    # The key the caller/config/settings really named, before the "EMPTY"
+    # placeholder that local servers accept: providers whose SDK takes an
+    # explicit key must receive this one instead of silently falling back to
+    # whatever the environment holds.
+    explicit_key = None if api_key in (None, "EMPTY") else api_key
 
     # Use defaults if still not specified
     if model is None:
@@ -150,6 +171,8 @@ def get_llm(
             model=model,
             temperature=temperature,
             stop_sequences=stop_sequences,
+            # None keeps the SDK's OPENAI_API_KEY fallback.
+            api_key=_secret(explicit_key),
         )
 
     elif source == "AzureOpenAI":
@@ -198,6 +221,11 @@ def get_llm(
         # langchain-anthropic 1.x builds its constructor from pydantic
         # aliases: the field names (model / max_tokens / stop_sequences) work
         # at runtime, but only the aliases below are visible to type checkers.
+        extra: dict[str, Any] = {}
+        if explicit_key:
+            # A key typed in the settings dialog wins; without it the SDK keeps
+            # reading ANTHROPIC_API_KEY as before.
+            extra["api_key"] = _secret(explicit_key)
         return ChatAnthropic(
             model_name=model,
             temperature=temperature,
@@ -206,6 +234,7 @@ def get_llm(
             # pydantic's generated signature marks this alias as required,
             # although the field defaults to None.
             timeout=None,
+            **extra,
         )
 
     elif source == "Gemini":
@@ -220,7 +249,7 @@ def get_llm(
         return ChatOpenAI(
             model=model,
             temperature=temperature,
-            api_key=_secret(os.getenv("GEMINI_API_KEY")),
+            api_key=_secret(explicit_key) or _secret(os.getenv("GEMINI_API_KEY")),
             base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
             stop_sequences=stop_sequences,
         )
@@ -235,7 +264,7 @@ def get_llm(
         return ChatOpenAI(
             model=model,
             temperature=temperature,
-            api_key=_secret(os.getenv("GROQ_API_KEY")),
+            api_key=_secret(explicit_key) or _secret(os.getenv("GROQ_API_KEY")),
             base_url="https://api.groq.com/openai/v1",
             stop_sequences=stop_sequences,
         )

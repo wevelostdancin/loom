@@ -251,7 +251,11 @@ def run_loop(
                 "tool": tool,
                 "action": tool,
                 "inputs_hash": action_hash,
+                # The UI shows the chain the way DSH does: why the step ran, what
+                # it was given and what came back — not just the tool's name.
                 "rationale": decision.thought,
+                "arguments": dict(decision.arguments),
+                "observation": result.output if result.ok else (result.error or ""),
                 "cost_usd": decision.cost_usd,
                 "outcome": "ok" if result.ok else "error",
                 "artifacts": list(result.artifacts),

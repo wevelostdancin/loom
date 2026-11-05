@@ -54,6 +54,7 @@ from loom.explore.models import (
     Verification,
 )
 from loom.llm.cost import detect_provider
+from loom.llm.settings import LlmSettings, load_llm_settings, mask_key, save_llm_settings
 from loom.pilot import validate_analysis_inputs, validate_data_dir
 from loom.provenance.artifacts import ArtifactStore, LocalStore
 from loom.provenance.report_sections import render_explore_report
@@ -351,6 +352,10 @@ class TaskRequest(BaseModel):
     task_text: str | None = None
     analysis_yaml: str | None = None
     mode: Literal["reproduce", "explore"] = "explore"
+    #: How the agent runs the task (docs/agent-auto.md §4): auto runs to the
+    #: end, manual pauses after every step, explore keeps the human in front of
+    #: the pipeline choice. Omitted keeps the deployment default.
+    agent_mode: Literal["auto", "manual", "explore"] | None = None
     #: Folder picked from a configured data root (never a free-form host path).
     data_dir: str | None = None
 
@@ -363,6 +368,77 @@ class TaskRequest(BaseModel):
 
 class TaskAccepted(BaseModel):
     status: str = "accepted"
+
+
+class LlmSettingsRequest(BaseModel):
+    """Provider override from the settings dialog (saved beside the database).
+
+    `api_key` is write-only: `None` or an empty string keeps the stored key, so
+    the dialog can save the other fields without the secret ever leaving the
+    server.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: str | None = None
+    model: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+
+
+def _llm_settings_view(config: LoomConfig) -> dict[str, Any]:
+    """Effective provider of this deployment, with the key masked.
+
+    The stored override wins over the environment, exactly like
+    :func:`loom.llm.factory.get_llm` resolves it, so the dialog shows what the
+    next session will actually use.
+    """
+    from loom.llm.factory import ALLOWED_SOURCES
+
+    stored = load_llm_settings(config)
+    source = (stored.source if stored else None) or config.source or ""
+    model = (stored.model if stored else None) or config.llm or ""
+    base_url = (stored.base_url if stored else None) or config.base_url or ""
+    api_key = (stored.api_key if stored else None) or config.api_key or ""
+    return {
+        "source": source,
+        "model": model,
+        "base_url": base_url,
+        "api_key_set": bool(api_key),
+        "api_key_hint": mask_key(api_key),
+        "providers": sorted(ALLOWED_SOURCES),
+    }
+
+
+def _validated_llm_settings(config: LoomConfig, request: LlmSettingsRequest) -> LlmSettings:
+    """Merge a request over the stored override and validate it.
+
+    Raises:
+        HTTPException: 422 for an unknown provider, a non-http base URL or an
+            empty model.
+    """
+    from loom.llm.factory import ALLOWED_SOURCES
+
+    stored = load_llm_settings(config)
+
+    def pick(value: str | None, fallback: str | None) -> str | None:
+        text = (value or "").strip()
+        return text or fallback
+
+    source = pick(request.source, (stored.source if stored else None) or config.source)
+    if source is not None and source not in ALLOWED_SOURCES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"unknown provider {source!r}: expected one of {sorted(ALLOWED_SOURCES)}",
+        )
+    base_url = pick(request.base_url, stored.base_url if stored else None)
+    if base_url is not None and not base_url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=422, detail="base_url must start with http:// or https://")
+    model = pick(request.model, (stored.model if stored else None) or config.llm)
+    if model is None:
+        raise HTTPException(status_code=422, detail="model must not be empty")
+    api_key = pick(request.api_key, stored.api_key if stored else None)
+    return LlmSettings(source=source, model=model, base_url=base_url, api_key=api_key)
 
 
 class ApproveRequest(BaseModel):
@@ -764,6 +840,59 @@ def create_app(
 
     secure = [Depends(verify_token)]
 
+    # -- LLM provider settings (settings dialog) ------------------------------
+    # The pilot runs one deployment for one operator: pointing it at another
+    # OpenAI-compatible endpoint (a proxy, a local server) must not need a file
+    # edit and a restart, so the dialog reads and writes this override.
+
+    @app.get("/settings/llm", dependencies=secure)
+    async def get_llm_settings() -> dict[str, Any]:
+        """Effective provider of the next session; the key is masked."""
+        return _llm_settings_view(app.state.config)
+
+    @app.put("/settings/llm", dependencies=secure)
+    async def put_llm_settings(request: LlmSettingsRequest) -> dict[str, Any]:
+        """Persist the provider override; it applies without a restart."""
+        settings = _validated_llm_settings(app.state.config, request)
+        try:
+            save_llm_settings(app.state.config, settings)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=503, detail=f"settings are not writable: {exc}"
+            ) from exc
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "settings.llm",
+            None,
+            f"source={settings.source} model={settings.model} base_url={settings.base_url}",
+        )
+        logger.info(
+            "LLM provider override saved: source=%s model=%s", settings.source, settings.model
+        )
+        return _llm_settings_view(app.state.config)
+
+    @app.post("/settings/llm/test", dependencies=secure)
+    def test_llm_settings(request: LlmSettingsRequest | None = None) -> dict[str, Any]:
+        """One tiny call with the posted (or saved) settings; never saves."""
+        from loom.llm.factory import get_llm
+
+        settings = _validated_llm_settings(app.state.config, request or LlmSettingsRequest())
+        # A key/base URL typed in the dialog wins; an untouched field keeps the
+        # deployment's value, so "Проверить" tests exactly what the next run
+        # would use (the stored file never receives the environment's key).
+        try:
+            model = get_llm(
+                model=settings.model,
+                source=settings.source,  # type: ignore[arg-type]
+                base_url=settings.base_url or app.state.config.base_url,
+                api_key=settings.api_key or app.state.config.api_key or "EMPTY",
+            )
+            reply = model.invoke("ping")
+        except Exception as exc:  # a provider error is the answer, not a crash
+            return {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+        content = getattr(reply, "content", reply)
+        return {"ok": True, "detail": str(content)[:200]}
+
     # Browser surface (WP11): login/logout, the session browser the SPA reads,
     # and the SPA itself. All additive — the bearer API above is unchanged.
     app.include_router(build_public_router(app.state.config))
@@ -1044,6 +1173,7 @@ def create_app(
             data_dir=data_dir,
             actor=app.state.config.actor,
             pipeline_name=pipeline_name,
+            agent_mode=request.agent_mode or app.state.config.agent_mode,
         )
         app.state.store.add_audit(
             app.state.config.actor,
@@ -1068,6 +1198,10 @@ def create_app(
         # The mode is fixed at creation: a client cannot turn a reproduce run
         # into an exploratory one (or vice versa) after the fact.
         session_mode = session.get("mode") or "explore"
+        if request.agent_mode is not None:
+            # The SPA creates and submits in one round trip; the run mode it
+            # names applies while the session has not started yet.
+            app.state.store.set_agent_mode(session_id, request.agent_mode)
         selected_dir: str | None = None
         if request.data_dir is not None:
             selected_dir = _validated_data_dir(app.state.config, request.data_dir)

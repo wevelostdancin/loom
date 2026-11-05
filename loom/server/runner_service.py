@@ -118,12 +118,17 @@ _AGENT_SYSTEM_PROMPT = """Ты биоинструментальный агент
 - read_logs(run_id) — хвост лога прогона, путь work dir и таблицы результатов.
 
 Правила:
+- перед каждым вызовом инструмента одной короткой фразой по-русски объясни,
+  что и зачем ты сейчас сделаешь: человек видит эти строки как ход работы;
 - числа для отчёта бери только из read_logs или файлов; не выдумывай метрики;
 - ключ входа бери из карточки пайплайна (например fastq: <каталог>), а не input;
 - цепочку продолжай по пути work dir из read_logs, а не по исходному каталогу;
 - входные данные читай по пути из строки "Данные"; сам workspace пуст;
 - не читай сами FASTQ (это бинарные gzip): числа даёт QC-пайплайн;
 - лишние пайплайны не запускай: хватает шагов из задания;
+- если задание не содержит цели анализа (приветствие, вопрос, уточнение), НИЧЕГО
+  не запускай: опирайся на карточку профиля, коротко скажи, что видишь в данных,
+  и спроси, какой анализ нужен. Запуск пайплайна — ответ на задачу, а не на "привет";
 - как только числа по всем шагам собраны, сразу верни ФИНАЛЬНЫЙ ответ —
   отчёт на русском с шагами, числами и ограничениями.
 """
@@ -174,6 +179,12 @@ def _resolve_manifest_inputs(
     if resolved == analysis.inputs:
         return analysis
     return analysis.model_copy(update={"inputs": resolved})
+
+
+def _agent_mode_of(session: Mapping[str, Any] | None, default: str = "auto") -> str:
+    """Run mode of one session (docs/agent-auto.md §4), deployment default otherwise."""
+    value = str((session or {}).get("agent_mode") or "").strip().lower()
+    return value if value in {"auto", "manual", "explore"} else default
 
 
 def _manifest_chain(session: Mapping[str, Any] | None) -> str | None:
@@ -1018,7 +1029,7 @@ class SessionRunnerService:
             resume_steps = state.steps
         pause_before = (
             (lambda current: current.steps > resume_steps)
-            if self.config.agent_mode == "manual"
+            if _agent_mode_of(session, self.config.agent_mode) == "manual"
             else None
         )
         # A chained step consumes the previous step's published outputs, so the
@@ -1180,10 +1191,12 @@ class SessionRunnerService:
     def _build_decider(self, session_id: str, task: str, registry: ToolRegistry) -> Any:
         """Bind the configured chat model to the tool schemas of this session."""
         from loom.agent.model import ChatModelDecider
+        from loom.llm.cost import detect_provider
         from loom.llm.factory import get_llm
 
         model = get_llm(config=self.config)
         price_per_1k = self.config.agent_price_per_1k_tokens
+        provider = detect_provider(self.config.llm, self.config.source)
 
         def cost_of(usage: Any) -> float:
             if not usage:
@@ -1191,12 +1204,31 @@ class SessionRunnerService:
             tokens = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
             return tokens / 1000.0 * price_per_1k
 
+        def on_usage(usage: Any) -> None:
+            """WP6 (§11): every agent model call lands in the costs table.
+
+            The loop used to price its calls into a USD budget and drop the
+            tokens, so an agent session reported 0 tokens while the legacy graph
+            reported every call. Accounting is best-effort, like the graph's.
+            """
+            try:
+                self.store.add_cost(
+                    session_id,
+                    provider,
+                    int((usage or {}).get("input_tokens") or 0),
+                    int((usage or {}).get("output_tokens") or 0),
+                    0.0,
+                )
+            except Exception:
+                logger.exception("session %s: agent cost accounting failed", session_id)
+
         return ChatModelDecider(
             model,
             task=task,
             tools=registry.specs(),
             system=_AGENT_SYSTEM_PROMPT,
             cost_of=cost_of,
+            on_usage=on_usage,
         ).decide
 
     def _pause_for_profile(self, session_id: str, report: ProfileReport) -> None:
@@ -1335,14 +1367,25 @@ class SessionRunnerService:
         except Exception as exc:
             self._fail_session(session_id, exc)
             return
-        if report is not None and mode == _MODE_START and self.config.agent_mode == "manual":
+        # The run mode is a per-session decision (docs/agent-auto.md §4): the
+        # operator picks auto/manual/explore in the composer, the deployment
+        # default only fills a session that carries none.
+        session = self.store.get_session(session_id) or {}
+        agent_mode = _agent_mode_of(session, self.config.agent_mode)
+        if report is not None and mode == _MODE_START and agent_mode == "manual":
             self._pause_for_profile(session_id, report)
             return
-        # Auto mode with the agent runtime on (docs/agent-auto.md §4): the loop
-        # replaces the graph instead of driving it. A manifest that names a
-        # chain is the exception: it is planned execution (S6a), and the loop
-        # would ignore that plan, so the chain runs through the graph.
-        if self.config.agent_loop and mode == _MODE_START and _manifest_chain(session) is None:
+        # Agent runtime on (docs/agent-auto.md §4): the loop replaces the graph
+        # instead of driving it. A manifest that names a chain is the exception:
+        # it is planned execution (S6a), and the loop would ignore that plan, so
+        # the chain runs through the graph. Explore keeps the gated graph: the
+        # human confirms the selector's pipeline before compute.
+        if (
+            self.config.agent_loop
+            and mode == _MODE_START
+            and agent_mode != "explore"
+            and _manifest_chain(session) is None
+        ):
             try:
                 self._run_agent(session_id)
             except Exception as exc:

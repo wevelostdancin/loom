@@ -44,12 +44,17 @@ def make_service(
     )
 
 
-def seed(store: SessionStore, tmp_path: Path) -> str:
+def seed(store: SessionStore, tmp_path: Path, agent_mode: str = "auto") -> str:
     data = tmp_path / "data"
     data.mkdir(exist_ok=True)
     write_pair(data)
     store.create_session(
-        "s1", source="test", task_text="профилируй и отчитайся", data_dir=str(data), mode="explore"
+        "s1",
+        source="test",
+        task_text="профилируй и отчитайся",
+        data_dir=str(data),
+        mode="explore",
+        agent_mode=agent_mode,
     )
     return str(data)
 
@@ -178,8 +183,8 @@ def test_the_old_graph_path_stays_default(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_manual_mode_pauses_after_each_agent_step(tmp_path: Path, monkeypatch) -> None:
-    _config, store, service = make_service(tmp_path, agent_mode="manual")
-    seed(store, tmp_path)
+    _config, store, service = make_service(tmp_path)
+    seed(store, tmp_path, agent_mode="manual")
     decisions = iter(
         [
             ModelDecision(
@@ -225,6 +230,62 @@ def test_manual_mode_pauses_after_each_agent_step(tmp_path: Path, monkeypatch) -
     actions = [row["action"] for row in store.decisions("s1")]
     assert actions.count("write_file") == 2
     assert actions[-1] == "final"
+
+
+def test_explore_mode_keeps_the_gated_graph(tmp_path: Path, monkeypatch) -> None:
+    """Explore is the operator's choice, not the deployment default: the loop
+    must not take over a session that asked for the gated path."""
+    _config, store, service = make_service(tmp_path)
+    seed(store, tmp_path, agent_mode="explore")
+
+    def boom(*args, **kwargs):
+        raise ValueError("graph path")
+
+    monkeypatch.setattr(service, "_load_context", boom)
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "failed"
+    actions = [row["action"] for row in store.decisions("s1")]
+    assert actions[0] == "profile"
+    assert "final" not in actions
+
+
+def test_agent_calls_land_in_the_costs_table(tmp_path: Path, monkeypatch) -> None:
+    """A loop session used to report 0 tokens: the decider priced calls but the
+    costs table (the one the UI reads) never saw them."""
+    from langchain_core.messages import AIMessage
+
+    from loom.agent.tools.base import ToolRegistry
+
+    class FakeModel:
+        def invoke(self, messages):
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "a.txt", "content": "x"},
+                        "id": "call-1",
+                    }
+                ],
+                usage_metadata={"input_tokens": 120, "output_tokens": 30, "total_tokens": 150},
+            )
+
+    _config, store, service = make_service(tmp_path)
+    seed(store, tmp_path)
+    monkeypatch.setattr("loom.llm.factory.get_llm", lambda **kwargs: FakeModel())
+
+    decision = service._build_decider("s1", "task", ToolRegistry())([])
+
+    assert decision.tool == "write_file"
+    rows = [row for row in store.get_costs("s1") if row["llm_provider"] != "compute"]
+    assert rows, "no token row was written"
+    assert rows[0]["input_tokens"] == 120
+    assert rows[0]["output_tokens"] == 30
 
 
 def test_a_done_agent_session_serves_its_report(tmp_path: Path, monkeypatch) -> None:

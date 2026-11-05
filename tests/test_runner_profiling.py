@@ -28,12 +28,17 @@ def make_service(tmp_path: Path, *, profiling: bool = True, agent_mode: str = "a
     return config, store, service
 
 
-def seed_session(store: SessionStore, tmp_path: Path) -> str:
+def seed_session(store: SessionStore, tmp_path: Path, agent_mode: str = "auto") -> str:
     data = tmp_path / "data"
     data.mkdir(exist_ok=True)
     write_pair(data)
     store.create_session(
-        "s1", source="test", task_text="wgs full cycle", data_dir=str(data), mode="explore"
+        "s1",
+        source="test",
+        task_text="wgs full cycle",
+        data_dir=str(data),
+        mode="explore",
+        agent_mode=agent_mode,
     )
     return str(data)
 
@@ -69,8 +74,8 @@ def test_profiling_is_off_by_default(tmp_path: Path) -> None:
 
 
 def test_manual_mode_pauses_before_the_graph(tmp_path: Path) -> None:
-    _, store, service = make_service(tmp_path, agent_mode="manual")
-    seed_session(store, tmp_path)
+    _, store, service = make_service(tmp_path)
+    seed_session(store, tmp_path, agent_mode="manual")
     try:
         service._execute_inner("s1", "start")
     finally:
@@ -105,8 +110,8 @@ def test_auto_mode_does_not_pause(tmp_path: Path, monkeypatch) -> None:
 
 def test_profile_is_idempotent_after_approval(tmp_path: Path, monkeypatch) -> None:
     """Approving the report re-enters start: profiling must not run twice."""
-    _, store, service = make_service(tmp_path, agent_mode="manual")
-    seed_session(store, tmp_path)
+    _, store, service = make_service(tmp_path)
+    seed_session(store, tmp_path, agent_mode="manual")
     try:
         service._execute_inner("s1", "start")
         assert store.get_pending("s1") is not None

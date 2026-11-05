@@ -28,12 +28,17 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-__all__ = ["FACT_KINDS", "SESSION_STATUSES", "SessionStore"]
+__all__ = ["AGENT_MODES", "FACT_KINDS", "SESSION_STATUSES", "SessionStore"]
 
 # Allowed session lifecycle statuses (§11 sessions.status)
 SESSION_STATUSES = frozenset(
     {"pending", "running", "waiting_hitl", "done", "failed", "cancelled", "refused"}
 )
+
+#: Run modes the operator can pick for a session (docs/agent-auto.md §4, §10):
+#: auto walks the whole task, manual stops after every step, explore is the
+#: gated path where the human confirms the pipeline before compute.
+AGENT_MODES = frozenset({"auto", "manual", "explore"})
 
 #: Fact kinds of the pilot's append-only session log (docs/pilot.md §6.3).
 FACT_KINDS = frozenset(
@@ -235,6 +240,10 @@ _PILOT_COLUMNS: dict[str, str] = {
     "actor": "TEXT",
     "pipeline_name": "TEXT",
     "legal_hold": "INTEGER NOT NULL DEFAULT 0",
+    # docs/agent-auto.md §4: how the agent runs this session — auto (runs to
+    # the end), manual (pauses after every step) or explore (no agent loop:
+    # the human confirms the selector's pipeline before compute).
+    "agent_mode": "TEXT NOT NULL DEFAULT 'auto'",
 }
 
 
@@ -344,20 +353,22 @@ class SessionStore:
         data_dir: str | None = None,
         actor: str | None = None,
         pipeline_name: str | None = None,
+        agent_mode: str = "auto",
     ) -> None:
         """Insert a new session row with ``status='pending'``.
 
         ``mode`` is the pilot's trust contract: ``reproduce`` runs an explicit
         manifest and may carry an authoritative verdict; ``explore`` runs are
-        explicitly non-authoritative.
+        explicitly non-authoritative. ``agent_mode`` is the run mode the operator
+        picked (docs/agent-auto.md §4); it stays fixed for the session's life.
         """
         now = _now()
         with self._lock:
             self._conn.execute(
                 "INSERT INTO sessions (session_id, batch_id, source, task_text,"
                 " analysis_yaml, manifest_dir, status, created_at, updated_at,"
-                " mode, data_dir, actor, pipeline_name)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " mode, data_dir, actor, pipeline_name, agent_mode)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     session_id,
                     batch_id,
@@ -372,6 +383,7 @@ class SessionStore:
                     data_dir,
                     actor,
                     pipeline_name,
+                    agent_mode,
                 ),
             )
             self._conn.commit()
@@ -859,6 +871,21 @@ class SessionStore:
             cursor = self._conn.execute(
                 "UPDATE sessions SET data_dir = ?, updated_at = ? WHERE session_id = ?",
                 (data_dir, _now(), session_id),
+            )
+            self._conn.commit()
+        if cursor.rowcount == 0:
+            raise ValueError(f"unknown session: {session_id}")
+
+    def set_agent_mode(self, session_id: str, agent_mode: str) -> None:
+        """Fix the run mode of a still-pending session (docs/agent-auto.md §4)."""
+        if agent_mode not in AGENT_MODES:
+            raise ValueError(
+                f"invalid agent mode {agent_mode!r}: expected one of {sorted(AGENT_MODES)}"
+            )
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE sessions SET agent_mode = ?, updated_at = ? WHERE session_id = ?",
+                (agent_mode, _now(), session_id),
             )
             self._conn.commit()
         if cursor.rowcount == 0:

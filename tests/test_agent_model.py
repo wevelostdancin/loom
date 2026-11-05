@@ -129,3 +129,27 @@ def test_a_recovery_prompt_is_sent_as_a_user_turn_not_a_tool_result() -> None:
     last = model.seen[-1][-1]
     assert isinstance(last, HumanMessage)
     assert "заверши отчётом" in str(last.content)
+
+
+def test_provider_reasoning_becomes_the_step_rationale() -> None:
+    """DeepSeek-style endpoints return reasoning separately; the operator sees
+    it as the step's "why", never as part of the final report."""
+    reply = response("", [{"name": "list_dir", "args": {"path": "."}, "id": "call_2"}])
+    reply.additional_kwargs = {"reasoning_content": "Сначала проверю папку"}
+    model = FakeModel([reply])
+    decider = ChatModelDecider(model, task="профилируй", cost_of=price)
+
+    decision = decider.decide([])
+
+    assert decision.thought == "Сначала проверю папку"
+
+
+def test_usage_reaches_the_accounting_sink() -> None:
+    seen: list[object] = []
+    decider = ChatModelDecider(
+        FakeModel([response("готово")]), task="t", cost_of=price, on_usage=seen.append
+    )
+
+    decider.decide([])
+
+    assert seen == [{"input_tokens": 10, "output_tokens": 5}]
