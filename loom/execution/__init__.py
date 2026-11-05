@@ -9,6 +9,12 @@ from loom.execution.compiler import (
     pipeline_content_hash,
     validate_plan,
 )
+from loom.execution.executor import (
+    CancellationToken,
+    PlanExecutor,
+    StepExecution,
+    StepRunner,
+)
 from loom.execution.ledger import (
     InputEntry,
     InputManifest,
@@ -36,18 +42,37 @@ from loom.execution.models import (
     StepRun,
     StepStatus,
     canonical_json,
+    seal_plan,
+)
+from loom.execution.outputs import (
+    EMPTY_OUTPUT,
+    MISSING_REQUIRED_OUTPUT,
+    OUTPUT_CHANGED,
+    OUTPUT_ESCAPED,
+    UNREADABLE_OUTPUT,
+    OutputVerification,
+    verify_frozen,
+    verify_outputs,
 )
 from loom.execution.plan_store import PlanConflict, PlanNotFound, PlanStore
 
 __all__ = [
     "DEFAULT_MEMORY_GB",
+    "EMPTY_OUTPUT",
+    "MISSING_REQUIRED_OUTPUT",
     "OPEN_RUN_STATES",
+    "OUTPUT_CHANGED",
+    "OUTPUT_ESCAPED",
     "TERMINAL_RUN_STATES",
+    "UNREADABLE_OUTPUT",
+    "CancellationToken",
     "ExecutionPlan",
     "InputEntry",
     "InputManifest",
     "OutputContract",
+    "OutputVerification",
     "PlanConflict",
+    "PlanExecutor",
     "PlanLimits",
     "PlanNotFound",
     "PlanProposal",
@@ -61,7 +86,9 @@ __all__ = [
     "RunLedger",
     "RunRecord",
     "RunState",
+    "StepExecution",
     "StepRun",
+    "StepRunner",
     "StepStatus",
     "VerificationState",
     "build_input_manifest",
@@ -73,5 +100,8 @@ __all__ = [
     "compute_idempotency_key",
     "new_boot_id",
     "pipeline_content_hash",
+    "seal_plan",
     "validate_plan",
+    "verify_frozen",
+    "verify_outputs",
 ]

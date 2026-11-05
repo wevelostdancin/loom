@@ -177,6 +177,10 @@ class PlanLimits(_Strict):
     memory_budget_gb: float = Field(default=8.0, gt=0, allow_inf_nan=False)
 
 
+class OutputEscapeError(ValueError):
+    """A declared output resolves outside its attempt work dir."""
+
+
 class OutputContract(_Strict):
     """A required output of one step, compiled from ``expected_outputs``.
 
@@ -201,6 +205,8 @@ class OutputContract(_Strict):
             raise ValueError(f"output glob must be relative to the run dir: {value!r}")
         if ".." in path.parts:
             raise ValueError(f"output glob must not escape the run dir: {value!r}")
+        if path in (Path(""), Path(".")):
+            raise ValueError("output glob must name a path inside the run dir, not the run dir")
         return value
 
     @model_validator(mode="after")
@@ -228,9 +234,16 @@ class OutputContract(_Strict):
             return ()
         matches: list[Path] = []
         for candidate in root.glob(self.glob):
-            resolved = candidate.resolve()
+            try:
+                resolved = candidate.resolve()
+            except (OSError, RuntimeError) as exc:
+                # A symlink loop or unreadable path: no real path can be
+                # attributed, and it is not an escape either.
+                raise RuntimeError(
+                    f"output {self.name!r} cannot be resolved: {candidate}: {exc}"
+                ) from exc
             if resolved != root and root not in resolved.parents:
-                raise ValueError(f"output {self.name!r} escapes the run dir: {candidate}")
+                raise OutputEscapeError(f"output {self.name!r} escapes the run dir: {candidate}")
             matches.append(resolved)
         return tuple(sorted(matches))
 
