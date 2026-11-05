@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 __all__ = [
     "EFFECT_NOT_ALLOWED",
     "INVALID_ARGUMENTS",
+    "TOOL_ERROR",
     "ToolArgs",
     "ToolDispatcher",
     "ToolEffect",
@@ -30,6 +31,8 @@ __all__ = [
 INVALID_ARGUMENTS = "invalid_arguments"
 #: The tool's effect is outside what the dispatcher is allowed to execute.
 EFFECT_NOT_ALLOWED = "effect_not_allowed"
+#: The handler raised: a tool bug reported as a result, never as a crash.
+TOOL_ERROR = "tool_error"
 
 
 class ToolEffect(StrEnum):
@@ -75,11 +78,16 @@ class ToolResult:
 
     @property
     def observation(self) -> str:
-        """The provider-visible text: summary (or the error) plus the reference."""
-        body = (self.summary or self.output) if self.ok else (self.error or self.summary or "")
+        """The provider-visible text: summary (or the error) plus the reference.
+
+        When a full-output reference exists the body is never the output: the
+        reference exists precisely to keep a large body out of the prompt.
+        """
         if self.full_output:
-            return f"{body}\n[full output: {self.full_output}]"
-        return body
+            body = self.summary if self.ok else (self.error or self.summary or "")
+            reference = f"[full output: {self.full_output}]"
+            return f"{body}\n{reference}" if body else reference
+        return (self.summary or self.output) if self.ok else (self.error or self.summary or "")
 
 
 @dataclass(frozen=True)
@@ -93,6 +101,8 @@ class ToolSpec:
     run: Callable[[Mapping[str, Any]], ToolResult] = field(repr=False)
 
     def __post_init__(self) -> None:
+        if not callable(self.run):
+            raise TypeError(f"tool {self.name!r} needs a callable handler")
         model = self.args_model
         if not isinstance(model, type) or not issubclass(model, BaseModel):
             raise TypeError(f"tool {self.name!r} needs a Pydantic args model")
@@ -166,8 +176,9 @@ class ToolRegistry:
         result: list[dict[str, Any]] = []
         for spec in self._tools.values():
             parameters = dict(spec.args_model.model_json_schema())
+            # "title" is prompt noise, not a validation keyword. additionalProperties
+            # stays: the published schema must match extra="forbid" at runtime.
             parameters.pop("title", None)
-            parameters.pop("additionalProperties", None)
             parameters.setdefault("required", [])
             result.append(
                 {

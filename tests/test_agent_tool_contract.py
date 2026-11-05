@@ -8,14 +8,13 @@ a structured result, never a side effect.
 from __future__ import annotations
 
 import ast
-import inspect
-import textwrap
 from pathlib import Path
 from typing import Any
 
 import pytest
 from pydantic import BaseModel, ConfigDict
 
+import loom.agent
 from loom.agent.budget import Budget
 from loom.agent.loop import AgentStop, ModelDecision, run_loop
 from loom.agent.session import run_agent_session
@@ -138,6 +137,7 @@ def test_registry_publishes_the_pydantic_object_schema() -> None:
 
     assert declaration["name"] == "example"
     assert parameters["type"] == "object"
+    assert parameters["additionalProperties"] is False
     assert parameters["required"] == ["name", "count"]
     assert parameters["properties"]["count"]["type"] == "integer"
     assert parameters["properties"]["settings"]["anyOf"]
@@ -175,6 +175,17 @@ def test_a_loose_args_model_cannot_be_registered() -> None:
             effect=ToolEffect.READ,
             args_model=Loose,
             run=recorder([]),
+        )
+
+
+def test_a_non_callable_handler_cannot_be_registered() -> None:
+    with pytest.raises(TypeError, match="callable"):
+        ToolSpec(
+            name="broken",
+            description="no handler",
+            effect=ToolEffect.READ,
+            args_model=ToolArgs,
+            run="not callable",  # type: ignore[arg-type]
         )
 
 
@@ -221,16 +232,50 @@ def test_invalid_arguments_become_an_observation_not_a_side_effect() -> None:
     )
 
 
-def test_the_loop_has_no_direct_spec_run_call() -> None:
-    tree = ast.parse(textwrap.dedent(inspect.getsource(run_loop)))
-    called = {
-        ast.unparse(node.func)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-    }
+class _ToolCallScopes(ast.NodeVisitor):
+    """Collect the enclosing scopes of spec.run / dispatcher.run calls."""
 
-    assert "spec.run" not in called
-    assert "dispatcher.run" in called
+    def __init__(self) -> None:
+        self.scope: list[str] = []
+        self.spec_run: list[str] = []
+        self.dispatcher_run: list[str] = []
+
+    def _enter(self, node: ast.AST, name: str) -> None:
+        self.scope.append(name)
+        self.generic_visit(node)
+        self.scope.pop()
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._enter(node, node.name)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._enter(node, node.name)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._enter(node, node.name)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if isinstance(node.func, ast.Attribute):
+            target = ast.unparse(node.func)
+            if target == "spec.run":
+                self.spec_run.append(".".join(self.scope))
+            elif target == "dispatcher.run":
+                self.dispatcher_run.append(".".join(self.scope))
+        self.generic_visit(node)
+
+
+def test_only_the_dispatcher_calls_the_tool_handler() -> None:
+    package = Path(loom.agent.__file__).parent
+    spec_run: list[tuple[str, str]] = []
+    dispatcher_run: list[tuple[str, str]] = []
+    for path in sorted(package.rglob("*.py")):
+        visitor = _ToolCallScopes()
+        visitor.visit(ast.parse(path.read_text(encoding="utf-8")))
+        spec_run.extend((path.name, scope) for scope in visitor.spec_run)
+        dispatcher_run.extend((path.name, scope) for scope in visitor.dispatcher_run)
+
+    assert spec_run == [("base.py", "ToolDispatcher.run")]
+    assert dispatcher_run == [("loop.py", "run_loop")]
 
 
 def test_the_loop_routes_every_call_through_the_dispatcher() -> None:
@@ -306,6 +351,15 @@ def test_the_model_sees_the_summary_plus_a_reference_not_the_full_output() -> No
     assert step["observation"] == "прочитано 50000 символов\n[full output: artifacts/read-1.txt]"
     assert big not in step["observation"]
     assert run.observations[0].endswith("[full output: artifacts/read-1.txt]")
+
+
+def test_a_full_output_reference_never_echoes_the_body() -> None:
+    big = "x" * 50_000
+
+    result = ToolResult(ok=True, output=big, full_output="artifacts/read-1.bin")
+
+    assert result.observation == "[full output: artifacts/read-1.bin]"
+    assert big not in result.observation
 
 
 def test_agent_step_events_carry_run_id_summary_and_error_code(tmp_path: Path) -> None:

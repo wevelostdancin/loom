@@ -15,7 +15,7 @@ from enum import StrEnum
 from typing import Any
 
 from loom.agent.budget import Budget, BudgetExceeded
-from loom.agent.tools.base import ToolDispatcher, ToolRegistry, ToolResult
+from loom.agent.tools.base import TOOL_ERROR, ToolDispatcher, ToolRegistry, ToolResult
 
 __all__ = [
     "PROMPT_PREFIX",
@@ -247,7 +247,7 @@ def run_loop(
         try:
             result = dispatcher.run(spec, decision.arguments)
         except Exception as exc:  # a tool bug is an observation, not a crash
-            result = ToolResult(ok=False, error=f"{tool} failed: {exc}")
+            result = ToolResult(ok=False, error_code=TOOL_ERROR, error=f"{tool} failed: {exc}")
         budget.charge_tool_call()
         observation = result.observation
         record(

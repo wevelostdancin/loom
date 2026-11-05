@@ -240,10 +240,14 @@ def test_a_raising_tool_is_an_observation(tmp_path: Path) -> None:
         ]
     )
 
-    run = run_loop(decide=decide, registry=registry, budget=Budget(max_steps=5))
+    journal: list[dict[str, Any]] = []
+    run = run_loop(
+        decide=decide, registry=registry, budget=Budget(max_steps=5), journal=journal.append
+    )
 
     assert run.stop is AgentStop.FINAL
     assert any("tool bug" in observation for observation in run.observations)
+    assert journal[0]["error_code"] == "tool_error"
 
 
 def test_an_unknown_tool_is_feedback_not_a_crash(tmp_path: Path) -> None:
