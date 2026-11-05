@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections import Counter
 from collections.abc import Sequence
 from enum import StrEnum
@@ -40,6 +41,7 @@ __all__ = [
     "StepRun",
     "StepStatus",
     "canonical_json",
+    "seal_plan",
 ]
 
 #: A parameter value a manifest modeled: nested structures are never launched.
@@ -85,8 +87,10 @@ class _Strict(BaseModel):
 
 
 def canonical_json(value: Any) -> str:
-    """Stable serialization: sorted keys, compact separators, UTF-8-safe."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    """Strict stable serialization: sorted keys, compact, no NaN/Infinity."""
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
 
 
 def step_reference(raw: str) -> tuple[str, str] | None:
@@ -114,7 +118,7 @@ class RetryPolicy(_Strict):
 class ResourceRequest(_Strict):
     """Memory hint for one step; ``measured=False`` until profiling proves it."""
 
-    memory_gb: float = Field(gt=0)
+    memory_gb: float = Field(gt=0, allow_inf_nan=False)
     measured: bool = False
 
 
@@ -122,7 +126,7 @@ class PlanLimits(_Strict):
     """Resource bounds for one plan run (spec §4.1)."""
 
     max_parallel: int = Field(default=1, ge=1, le=64)
-    memory_budget_gb: float = Field(default=8.0, gt=0)
+    memory_budget_gb: float = Field(default=8.0, gt=0, allow_inf_nan=False)
 
 
 class OutputContract(_Strict):
@@ -152,9 +156,16 @@ class OutputContract(_Strict):
         return value
 
     @model_validator(mode="after")
-    def _directory_defaults(self) -> OutputContract:
-        if self.kind == "dir" and "min_bytes" not in self.model_fields_set:
+    def _size_contract(self) -> OutputContract:
+        if self.kind == "dir":
+            if "min_bytes" in self.model_fields_set and self.min_bytes != 0:
+                raise ValueError(
+                    "directory outputs are verified by a tree manifest; min_bytes must be 0"
+                )
             object.__setattr__(self, "min_bytes", 0)
+            return self
+        if self.min_bytes < 1:
+            raise ValueError("file outputs need min_bytes >= 1")
         return self
 
     def resolve_matches(self, work_dir: str | Path) -> tuple[Path, ...]:
@@ -198,6 +209,17 @@ class PlanStep(_Strict):
     #: Manifest provenance for a reproduce pipeline outside the registry.
     source: str | None = None
 
+    @field_validator("source")
+    @classmethod
+    def _source_is_provenance(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("manifest provenance source must not be empty")
+        if value != value.strip():
+            raise ValueError("manifest provenance source must not have surrounding whitespace")
+        return value
+
     @field_validator("inputs")
     @classmethod
     def _input_keys(cls, value: dict[str, str]) -> dict[str, str]:
@@ -216,6 +238,8 @@ class PlanStep(_Strict):
                 raise ValueError("parameter names must not be empty")
             if not isinstance(item, bool | int | float | str):
                 raise ValueError(f"parameter {key!r} must be a scalar")
+            if isinstance(item, float) and not math.isfinite(item):
+                raise ValueError(f"parameter {key!r} must be finite")
         return value
 
     @model_validator(mode="after")
@@ -256,6 +280,8 @@ class ProposalStep(_Strict):
         for key, item in value.items():
             if not isinstance(item, bool | int | float | str):
                 raise ValueError(f"parameter {key!r} must be a scalar")
+            if isinstance(item, float) and not math.isfinite(item):
+                raise ValueError(f"parameter {key!r} must be finite")
         return value
 
 
@@ -313,26 +339,22 @@ class PlanRun(_Strict):
 class ExecutionPlan(_Strict):
     """The only executable plan: immutable, seeded and hash-sealed (spec §4.1)."""
 
-    plan_id: str = Field(default="", pattern=_PLAN_ID_PATTERN)
+    plan_id: str = Field(pattern=_PLAN_ID_PATTERN)
     session_id: str = Field(min_length=1)
     revision: int = Field(default=1, ge=1)
     goal: str = Field(min_length=1)
     steps: tuple[PlanStep, ...] = Field(min_length=1)
     created_by: str = Field(default="compiler", min_length=1)
-    plan_hash: str = Field(default="", pattern=_SHA256_OR_EMPTY_PATTERN)
+    plan_hash: str = Field(pattern=_SHA256_OR_EMPTY_PATTERN)
     limits: PlanLimits
 
     @model_validator(mode="after")
-    def _seal(self) -> ExecutionPlan:
+    def _check_identity(self) -> ExecutionPlan:
         _check_graph(self.steps)
-        expected_id = plan_id_for(self)
-        if self.plan_id and self.plan_id != expected_id:
+        if self.plan_id != plan_id_for(self):
             raise ValueError("plan_id does not match the canonical plan body: the plan was mutated")
-        object.__setattr__(self, "plan_id", expected_id)
-        expected_hash = plan_hash_for(self)
-        if self.plan_hash and self.plan_hash != expected_hash:
+        if self.plan_hash != plan_hash_for(self):
             raise ValueError("plan_hash does not match the canonical plan: the plan was mutated")
-        object.__setattr__(self, "plan_hash", expected_hash)
         return self
 
     def verify_integrity(self) -> None:
@@ -345,6 +367,37 @@ class ExecutionPlan(_Strict):
             raise ValueError(
                 "plan body does not match plan_hash: the plan was mutated after compilation"
             )
+
+
+def seal_plan(
+    *,
+    session_id: str,
+    goal: str,
+    steps: Sequence[PlanStep],
+    limits: PlanLimits,
+    created_by: str = "compiler",
+    revision: int = 1,
+) -> ExecutionPlan:
+    """Build a plan and mint its identity; the only way a plan is created.
+
+    ``ExecutionPlan.model_validate`` and the constructor require an existing
+    ``plan_id``/``plan_hash`` and only verify them, so a manufactured plan can
+    never acquire identity implicitly. Compilers call this factory, which
+    computes both digests and re-validates the complete plan.
+    """
+    draft = ExecutionPlan.model_construct(
+        plan_id="",
+        session_id=session_id,
+        revision=revision,
+        goal=goal,
+        steps=tuple(steps),
+        created_by=created_by,
+        plan_hash="",
+        limits=limits,
+    )
+    object.__setattr__(draft, "plan_id", plan_id_for(draft))
+    object.__setattr__(draft, "plan_hash", plan_hash_for(draft))
+    return ExecutionPlan.model_validate(draft.model_dump(mode="json"))
 
 
 def _step_body(step: PlanStep) -> dict[str, Any]:

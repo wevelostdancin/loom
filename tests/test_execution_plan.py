@@ -31,10 +31,12 @@ from loom.execution.models import (
     PlanProposal,
     PlanRun,
     PlanStatus,
+    PlanStep,
     ProposalStep,
     ResourceRequest,
     StepRun,
     StepStatus,
+    seal_plan,
 )
 from loom.explore.models import ChainSpec, ChainStep, DataKind
 from loom.registry.index import RegistryIndex
@@ -116,6 +118,11 @@ def registry(registry_dir: Path) -> RegistryIndex:
     write_pipeline(registry_dir, "demo")
     write_pipeline(registry_dir, "other")
     write_pipeline(registry_dir, "draft", status="draft")
+    write_pipeline(
+        registry_dir,
+        "floatp",
+        parameters=[{"name": "frac", "type": "float", "default": 0.5, "range": [0, 1]}],
+    )
     return RegistryIndex(registry_dir)
 
 
@@ -508,7 +515,7 @@ def test_pipeline_without_declared_outputs_is_rejected(
     (registry_dir / "local" / "no-outputs.nf").write_text("// no outputs\n", encoding="utf-8")
     with pytest.raises(ValueError, match="expected_outputs"):
         compile_explicit_pipeline(
-            spec, "papers/x/paper.yaml", registry, "sess-1", workspace, (), limits
+            spec, "papers/x/paper.yaml", "sess-1", workspace, (), limits, registry=registry
         )
 
 
@@ -523,7 +530,7 @@ def test_duplicate_output_names_are_rejected(
     (registry_dir / "local" / "duplicate-outputs.nf").write_text("// dup\n", encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate output"):
         compile_explicit_pipeline(
-            spec, "papers/x/paper.yaml", registry, "sess-1", workspace, (), limits
+            spec, "papers/x/paper.yaml", "sess-1", workspace, (), limits, registry=registry
         )
 
 
@@ -747,8 +754,11 @@ def test_pipeline_content_hash_resolves_against_the_registry_root_not_cwd(
     monkeypatch.chdir(elsewhere)
 
     spec = registry.get("demo")
-    expected = pipeline_content_hash(spec, registry_root=registry.path)
-    assert SHA256.match(expected)
+    before = pipeline_content_hash(spec, registry_root=registry.path)
+    monkeypatch.chdir(elsewhere)
+    after = pipeline_content_hash(spec, registry_root=registry.path)
+    assert before == after
+    assert SHA256.match(after)
 
 
 def test_changing_manifest_content_changes_pipeline_content_hash(
@@ -777,7 +787,7 @@ def test_explicit_pipeline_compiles_without_registry_membership(
         registry.get("paper-demo")
 
     plan = compile_explicit_pipeline(
-        spec, "papers/x/paper.yaml", registry, "sess-1", workspace, (), limits
+        spec, "papers/x/paper.yaml", "sess-1", workspace, (), limits, registry=registry
     )
 
     assert plan.created_by == "explicit"
@@ -796,7 +806,7 @@ def test_explicit_draft_pipeline_is_rejected(
     spec = make_spec("paper-draft", status="draft")
     with pytest.raises(ValueError, match="draft"):
         compile_explicit_pipeline(
-            spec, "papers/x/paper.yaml", registry, "sess-1", workspace, (), limits
+            spec, "papers/x/paper.yaml", "sess-1", workspace, (), limits, registry=registry
         )
 
 
@@ -815,16 +825,13 @@ def test_validate_plan_detects_a_mutated_body(
         validate_plan(plan, registry, workspace, ())
 
 
-def _reescalate(plan: ExecutionPlan, step: Any) -> ExecutionPlan:
-    """Build a fresh plan around a tampered step, with self-consistent hashes."""
-    return ExecutionPlan(
-        plan_id="",
+def _reescalate(plan: ExecutionPlan, step: PlanStep) -> ExecutionPlan:
+    """Build a fresh plan around a tampered step, with a valid sealed identity."""
+    return seal_plan(
         session_id=plan.session_id,
-        revision=plan.revision,
         goal=plan.goal,
         steps=(step,),
         created_by=plan.created_by,
-        plan_hash="",
         limits=plan.limits,
     )
 
@@ -878,11 +885,11 @@ def test_non_scalar_pipeline_params_are_rejected(
         compile_explicit_pipeline(
             spec,
             "papers/x/paper.yaml",
-            registry,
             "sess-1",
             workspace,
             (),
             limits,
+            registry=registry,
             params={"nested": {"not": "scalar"}},
         )
 
@@ -921,7 +928,7 @@ def test_limits_are_present_in_every_compile_entry_point(
             inputs={"fastq": "reads.fastq"},
         ),
         compile_explicit_pipeline(
-            spec, "papers/x/paper.yaml", registry, "sess-1", workspace, (), limits
+            spec, "papers/x/paper.yaml", "sess-1", workspace, (), limits, registry=registry
         ),
     ]
 
@@ -978,7 +985,134 @@ def test_compilers_never_call_a_runner(
         inputs={"fastq": "reads.fastq"},
     )
     compile_explicit_pipeline(
-        spec, "papers/x/paper.yaml", registry, "sess-1", workspace, (), limits
+        spec, "papers/x/paper.yaml", "sess-1", workspace, (), limits, registry=registry
     )
 
     assert calls == []
+
+
+# --------------------------------------------------------------------------
+# Fix round 1: review regressions
+# --------------------------------------------------------------------------
+
+
+def _reseal(plan: ExecutionPlan, **step_updates: Any) -> ExecutionPlan:
+    return _reescalate(plan, plan.steps[0].model_copy(update=step_updates))
+
+
+def test_raw_validation_without_identity_is_rejected(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    plan = compile_single_pipeline("demo", registry, "sess-1", workspace, (), limits)
+    payload = plan.model_dump(mode="json")
+
+    without_id = dict(payload)
+    del without_id["plan_id"]
+    with pytest.raises(ValidationError):
+        ExecutionPlan.model_validate(without_id)
+
+    without_hash = dict(payload)
+    del without_hash["plan_hash"]
+    with pytest.raises(ValidationError):
+        ExecutionPlan.model_validate(without_hash)
+
+    forged = dict(payload)
+    forged["plan_id"] = "plan-" + "0" * 64
+    with pytest.raises(ValidationError, match="mutated"):
+        ExecutionPlan.model_validate(forged)
+
+
+def test_empty_source_is_rejected_by_step_validation(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    plan = compile_single_pipeline("demo", registry, "sess-1", workspace, (), limits)
+    payload = plan.steps[0].model_dump(mode="json")
+    payload["source"] = "   "
+    with pytest.raises(ValidationError):
+        PlanStep.model_validate(payload)
+
+
+def test_fake_source_cannot_bypass_registry_verification(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    plan = compile_single_pipeline("demo", registry, "sess-1", workspace, (), limits)
+    tampered = _reseal(plan, source="papers/fake.yaml", pipeline_content_hash="0" * 64)
+    with pytest.raises(ValueError, match="content hash"):
+        validate_plan(tampered, registry, workspace, ())
+
+
+def test_off_registry_explicit_manifest_still_validates(
+    registry: RegistryIndex, registry_dir: Path, workspace: Path, limits: PlanLimits
+) -> None:
+    spec = make_spec("paper-off-registry")
+    (registry_dir / "local" / "paper-off-registry.nf").write_text("// p\n", encoding="utf-8")
+    plan = compile_explicit_pipeline(
+        spec,
+        "papers/x/paper.yaml",
+        "sess-1",
+        workspace,
+        (),
+        limits,
+        registry=registry,
+    )
+    assert validate_plan(plan, registry, workspace, ()) is None
+
+
+def test_non_canonical_stored_input_path_is_rejected(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    (workspace / "reads.fastq").write_text("ACGT")
+    plan = compile_single_pipeline(
+        "demo", registry, "sess-1", workspace, (), limits, inputs={"fastq": "reads.fastq"}
+    )
+    non_canonical = str(workspace) + "/../workspace/reads.fastq"
+    tampered = _reseal(plan, inputs={"fastq": non_canonical})
+
+    with pytest.raises(ValueError, match="canonical"):
+        validate_plan(tampered, registry, workspace, ())
+
+
+def test_declared_float_params_are_canonicalized(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    integer = compile_agent_proposal(
+        _proposal(ProposalStep(id="f", pipeline="floatp", params={"frac": 1})),
+        registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+    )
+    decimal = compile_agent_proposal(
+        _proposal(ProposalStep(id="f", pipeline="floatp", params={"frac": 1.0})),
+        registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+    )
+
+    assert integer.steps[0].params == {"frac": 1.0}
+    assert integer.plan_id == decimal.plan_id
+    assert integer.plan_hash == decimal.plan_hash
+
+
+def test_non_finite_numbers_are_rejected(workspace: Path) -> None:
+    with pytest.raises(ValidationError):
+        PlanProposal(
+            goal="g",
+            steps=(ProposalStep(id="f", pipeline="floatp", params={"frac": float("nan")}),),
+        )
+    with pytest.raises(ValidationError):
+        PlanLimits(max_parallel=1, memory_budget_gb=float("inf"))
+    with pytest.raises(ValidationError):
+        ResourceRequest(memory_gb=float("nan"))
+
+
+def test_output_size_contract_is_explicit(workspace: Path) -> None:
+    with pytest.raises(ValidationError):
+        OutputContract(name="empty", glob="results/x.tsv", min_bytes=0)
+    directory = OutputContract(name="d", glob="results/d", kind="dir", min_bytes=0)
+    assert directory.min_bytes == 0
+    with pytest.raises(ValidationError):
+        OutputContract(name="d", glob="results/d", kind="dir", min_bytes=5)

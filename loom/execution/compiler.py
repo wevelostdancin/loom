@@ -10,6 +10,7 @@ RunRecord or side effect exists.
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from loom.execution.models import (
     ResourceRequest,
     RetryPolicy,
     canonical_json,
+    seal_plan,
     step_reference,
 )
 from loom.explore.models import ChainSpec
@@ -45,9 +47,7 @@ DEFAULT_MEMORY_GB = 1.0
 _DATA_DIR = "{data_dir}"
 
 
-def pipeline_content_hash(
-    pipeline: PipelineSpec, *, registry_root: str | Path | None = None
-) -> str:
+def pipeline_content_hash(pipeline: PipelineSpec, *, registry_root: str | Path) -> str:
     """sha256 of the canonical manifest plus the local .nf bytes it pins.
 
     A repo-local script is resolved from the recorded registry root (its
@@ -59,7 +59,7 @@ def pipeline_content_hash(
     if source.endswith(".nf"):
         if Path(source).is_absolute():
             raise ValueError("a local Nextflow script must be registry-relative")
-        base = Path(registry_root).resolve().parent if registry_root else Path.cwd().resolve()
+        base = Path(registry_root).resolve().parent
         script = (base / source).resolve()
         try:
             script.relative_to(base)
@@ -123,8 +123,30 @@ def _compile_inputs(
 def _validated_params(
     spec: PipelineSpec, raw: Mapping[str, Any] | None
 ) -> dict[str, bool | int | float | str]:
+    """Validate against the manifest and canonicalize declared numeric types.
+
+    Nextflow renders ``1`` and ``1.0`` identically for a float parameter, so
+    both must produce the same plan identity; non-finite values are refused
+    because canonical JSON cannot represent them safely.
+    """
+    declared = {param.name: param for param in spec.parameters}
     normalized = validate_params(spec, dict(raw or {}))
-    return {name: normalized[name] for name in sorted(normalized)}
+    canonical: dict[str, bool | int | float | str] = {}
+    for name in sorted(normalized):
+        value = normalized[name]
+        parameter = declared.get(name)
+        if parameter is not None and parameter.type == "float":
+            value = float(value)
+        elif parameter is not None and parameter.type == "int":
+            value = int(value)
+        elif parameter is not None and parameter.type == "bool":
+            value = bool(value)
+        elif parameter is not None and parameter.type == "str":
+            value = str(value)
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"parameter {name!r} must be finite")
+        canonical[name] = value
+    return canonical
 
 
 def _contracts_for(spec: PipelineSpec) -> tuple[OutputContract, ...]:
@@ -228,7 +250,7 @@ def compile_chain(
         for chain_step in chain.steps
         for spec in (_require_runnable(registry, chain_step.pipeline),)
     )
-    return ExecutionPlan(
+    return seal_plan(
         session_id=session_id,
         goal=f"Run chain '{chain.id}'",
         steps=steps,
@@ -270,7 +292,7 @@ def compile_agent_proposal(
                 read_roots=roots,
             )
         )
-    return ExecutionPlan(
+    return seal_plan(
         session_id=session_id,
         goal=proposal.goal,
         steps=tuple(steps),
@@ -307,7 +329,7 @@ def compile_single_pipeline(
         workspace=ws,
         read_roots=roots,
     )
-    return ExecutionPlan(
+    return seal_plan(
         session_id=session_id,
         goal=f"Run pipeline '{spec.name}'",
         steps=(step,),
@@ -319,12 +341,12 @@ def compile_single_pipeline(
 def compile_explicit_pipeline(
     pipeline: PipelineSpec,
     source: str,
-    registry: RegistryIndex,
     session_id: str,
     workspace: str | Path,
     read_roots: Sequence[str | Path],
     limits: PlanLimits,
     *,
+    registry: RegistryIndex,
     inputs: Mapping[str, str] | None = None,
     params: Mapping[str, Any] | None = None,
 ) -> ExecutionPlan:
@@ -352,7 +374,7 @@ def compile_explicit_pipeline(
         workspace=ws,
         read_roots=roots,
     )
-    return ExecutionPlan(
+    return seal_plan(
         session_id=session_id,
         goal=f"Run pipeline '{pipeline.name}'",
         steps=(step,),
@@ -373,12 +395,23 @@ def validate_plan(
     for step in plan.steps:
         for value in step.inputs.values():
             if step_reference(value) is None:
-                _resolve_path(value, workspace=ws, read_roots=roots)
-        if step.source is not None:
-            # An explicit manifest is not in the registry; its exact content is
-            # sealed by pipeline_content_hash inside plan_hash at compile time.
+                resolved = _resolve_path(value, workspace=ws, read_roots=roots)
+                if resolved != value:
+                    raise ValueError(
+                        f"step {step.id!r}: input is not a canonical resolved path: {value!r}"
+                    )
+        try:
+            spec = registry.require_runnable(step.pipeline)
+        except KeyError:
+            spec = None
+        if spec is None:
+            if step.source is None:
+                raise ValueError(f"pipeline {step.pipeline!r} is not in the registry")
+            # A genuine off-registry reproduce manifest is sealed by its content
+            # hash inside plan_hash at compile time. A registry pipeline is
+            # always re-verified against the current manifest, even when it
+            # carries a source, so a fake source cannot bypass verification.
             continue
-        spec = _require_runnable(registry, step.pipeline)
         if step.pipeline_content_hash != _content_hash(spec, registry):
             raise ValueError(
                 f"step {step.id!r}: pipeline content hash does not match the registry manifest"
