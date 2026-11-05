@@ -1326,3 +1326,133 @@
     animation: none;
   }
 }
+
+/* ----------------------------------------------------------- agent chain
+ * The loop's working transcript: why a tool ran, with which arguments, and
+ * what came back. It reuses the ledger spine; the thought line is the only
+ * addition — quiet, so the tool rows stay scannable.
+ */
+.tx-agent-steps {
+  display: grid;
+  gap: 10px;
+  margin: 2px 0 0 8px;
+  padding: 4px 0 8px 14px;
+  border-left: var(--loom-hairline) solid var(--loom-border-1);
+  list-style: none;
+}
+
+.tx-agent-step {
+  display: grid;
+  gap: 4px;
+  padding: 2px 6px 4px;
+  border-radius: var(--loom-r-xs);
+}
+
+.tx-agent-step:hover {
+  background: var(--loom-hover);
+}
+
+.tx-agent-thought {
+  margin: 0;
+  padding-left: 10px;
+  border-left: 2px solid var(--loom-border-2);
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.tx-agent-call {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.tx-agent-mark {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tx-tone, var(--loom-label-caption));
+  transform: translateY(-1px);
+}
+
+.tx-agent-step[data-tone="error"] {
+  --tx-tone: var(--loom-error-text);
+}
+
+.tx-agent-tool {
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-ui);
+  font-weight: 500;
+}
+
+.tx-agent-args {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--loom-label-3);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-micro);
+}
+
+.tx-agent-status {
+  color: var(--tx-tone, var(--loom-label-caption));
+  font-size: var(--loom-fs-micro);
+}
+
+.tx-agent-meta {
+  margin-left: auto;
+  color: var(--loom-label-caption);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-micro);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tx-agent-obs {
+  max-height: 220px;
+  margin: 2px 0 0;
+  padding: 6px 8px;
+  overflow: auto;
+  border-radius: var(--loom-r-xs);
+  background: var(--loom-bg-l1);
+  color: var(--loom-label-2);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-micro);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tx-agent-obs-toggle {
+  justify-self: start;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--loom-r-xs);
+  background: transparent;
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-micro);
+  cursor: pointer;
+}
+
+.tx-agent-obs-toggle:hover {
+  background: var(--loom-hover);
+  color: var(--loom-label-1);
+}
+
+.tx-agent-obs-toggle:focus-visible {
+  outline: 2px solid var(--loom-accent);
+  outline-offset: 1px;
+}
+
+.tx-agent-thinking {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 4px 6px;
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-caption);
+}

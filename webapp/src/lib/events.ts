@@ -190,6 +190,8 @@ function logText(event: SessionEvent): string {
     case "stage":
       return `этап · ${str(payload.node) ?? "?"}`;
     case "agent_step":
+      if (str(payload.tool)) return `инструмент · ${str(payload.tool)}`;
+      if (str(payload.action) === "final") return "финальный ответ";
       return `шаг агента · ${str(payload.node) ?? "?"}${str(payload.mode) ? ` (${str(payload.mode)})` : ""}`;
     case "pipeline_progress": {
       const label = str(payload.process) ?? str(payload.step) ?? "процесс";

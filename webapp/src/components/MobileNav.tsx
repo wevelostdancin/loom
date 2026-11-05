@@ -6,7 +6,6 @@ const ITEMS: { view: ShellView; icon: IconName; label: string }[] = [
   { view: "inbox", icon: "inbox", label: "Ждут" },
   { view: "batch", icon: "batch", label: "Партии" },
   { view: "pipelines", icon: "pipelines", label: "Пайплайны" },
-  { view: "history", icon: "history", label: "История" },
 ];
 
 export function MobileNav({

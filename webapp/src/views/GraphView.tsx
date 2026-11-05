@@ -15,7 +15,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 
 import type { SessionStatus } from "../api/types";
 import { GraphCanvas } from "../components/graph/GraphCanvas";
-import { ProgressList } from "../components/inspector/ProgressList";
 import type { FoldResult, GraphNode } from "../lib/events";
 import { STATUS_LABEL, plural } from "../lib/format";
 import "./GraphView.css";
@@ -23,15 +22,11 @@ import "./GraphView.css";
 export interface GraphViewProps {
   fold: FoldResult | null;
   status: SessionStatus | null;
-  /** Smaller rendering for the live side panel: now a ProgressList, no graph. */
-  compact?: boolean;
   /** Controlled deep-link selection. Omit to use local state + `?node=`. */
   nodeId?: string | null;
   onNodeChange?: (id: string | null) => void;
   /** Namespace for the persisted viewport; falls back to the session in the hash. */
   sessionKey?: string | null;
-  /** ProgressList "Открыть граф" — wired by App when it migrates. */
-  onOpenGraph?: (nodeId: string) => void;
   /** NodeInspector "Найти в отчёте". */
   onFindInReport?: (nodeId: string) => void;
 }
@@ -85,11 +80,9 @@ function stageSummary(nodes: readonly GraphNode[]): string {
 export function GraphView({
   fold,
   status,
-  compact = false,
   nodeId,
   onNodeChange,
   sessionKey,
-  onOpenGraph,
   onFindInReport,
 }: GraphViewProps) {
   const [localNodeId, setLocalNodeId] = useState<string | null>(() => readNodeFromHash());
@@ -131,10 +124,6 @@ export function GraphView({
   const nodes = useMemo(() => fold?.graph.nodes ?? [], [fold]);
   const session = sessionKey ?? hashSession;
   const empty = !fold || nodes.length === 0;
-
-  if (compact) {
-    return <ProgressList fold={fold} onOpenGraph={onOpenGraph ?? (() => undefined)} />;
-  }
 
   return (
     <section className="graph-view" aria-labelledby="graph-title">

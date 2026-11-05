@@ -1,6 +1,6 @@
-import type { RunMode, SessionStatus, TabKey } from "../api/types";
+import type { AgentMode, RunMode, SessionStatus, TabKey } from "../api/types";
 import { STATUS_LABEL, STATUS_TONE, formatRelative, taskTitle } from "../lib/format";
-import { MODE_LABEL, modeOf } from "../lib/mode";
+import { AGENT_MODE_HINT, AGENT_MODE_LABEL, MODE_LABEL, agentModeOf, modeOf } from "../lib/mode";
 import { Icon } from "./Icons";
 
 export const TABS: { key: TabKey; label: string }[] = [
@@ -22,19 +22,20 @@ export function Header({
   onToggleSidebar,
   sidebarOpen,
   onPalette,
-  onInspector,
-  inspectorOpen,
   onRefresh,
+  refreshing = false,
   onStop,
   stopping,
   busy,
   onJumpToNow,
   mode,
+  agentMode,
 }: {
   title: string | null;
   status: SessionStatus | null;
   sessionId: string | null;
   mode?: RunMode | null;
+  agentMode?: AgentMode | null;
   updatedAt: string | null;
   connected: boolean;
   tab: TabKey;
@@ -42,9 +43,9 @@ export function Header({
   onToggleSidebar: () => void;
   sidebarOpen: boolean;
   onPalette: () => void;
-  onInspector: () => void;
-  inspectorOpen: boolean;
   onRefresh: () => void;
+  /** True while the manual refresh is in flight (the icon spins). */
+  refreshing?: boolean;
   onStop?: () => void;
   stopping?: boolean;
   busy: boolean;
@@ -110,17 +111,22 @@ export function Header({
                   </span>
                 )
               ) : null}
-              {mode ? (
+              {mode && modeOf(mode) === "reproduce" ? (
                 <span
                   className="chip chip-mode"
-                  data-mode={modeOf(mode)}
-                  title={
-                    modeOf(mode) === "reproduce"
-                      ? "Авторитетное воспроизведение: verdict и RO-Crate имеют силу"
-                      : "Исследовательский запуск: воспроизводимость не заявляется"
-                  }
+                  data-mode="reproduce"
+                  title="Авторитетное воспроизведение: verdict и RO-Crate имеют силу"
                 >
-                  {MODE_LABEL[modeOf(mode)]}
+                  {MODE_LABEL.reproduce}
+                </span>
+              ) : null}
+              {agentMode ? (
+                <span
+                  className="chip chip-mode"
+                  data-mode={agentModeOf(agentMode)}
+                  title={AGENT_MODE_HINT[agentModeOf(agentMode)]}
+                >
+                  {AGENT_MODE_LABEL[agentModeOf(agentMode)]}
                 </span>
               ) : null}
               {updatedAt ? <span className="hide-sm">{formatRelative(updatedAt)}</span> : null}
@@ -180,18 +186,6 @@ export function Header({
             <span className="btn-label">{stopping ? "Останавливаю…" : "Остановить"}</span>
           </button>
         ) : null}
-        {sessionId && tab === "transcript" ? (
-          <button
-            type="button"
-            className="icon-btn inspector-toggle"
-            aria-label="Показать ход выполнения"
-            aria-pressed={inspectorOpen}
-            title="Ход выполнения (⌘J)"
-            onClick={onInspector}
-          >
-            <Icon name="list" size={16} />
-          </button>
-        ) : null}
         <button
           type="button"
           className="icon-btn"
@@ -203,11 +197,11 @@ export function Header({
         </button>
         <button
           type="button"
-          className="icon-btn"
+          className={refreshing ? "icon-btn is-spinning" : "icon-btn"}
           title="Обновить (R)"
           aria-label="Обновить"
           onClick={onRefresh}
-          disabled={busy}
+          disabled={busy || refreshing}
         >
           <Icon name="refresh" size={15} />
         </button>

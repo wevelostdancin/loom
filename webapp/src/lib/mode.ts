@@ -1,4 +1,4 @@
-import type { RunMode } from "../api/types";
+import type { AgentMode, RunMode } from "../api/types";
 
 export const MODE_LABEL: Record<RunMode, string> = {
   reproduce: "Reproduce",
@@ -17,4 +17,23 @@ export const MODE_HINT: Record<RunMode, string> = {
 
 export function modeOf(value: string | null | undefined): RunMode {
   return value === "reproduce" ? "reproduce" : "explore";
+}
+
+/** Run modes of the agent loop, in the order the composer offers them. */
+export const AGENT_MODES: AgentMode[] = ["auto", "manual", "explore"];
+
+export const AGENT_MODE_LABEL: Record<AgentMode, string> = {
+  auto: "Авто",
+  manual: "По шагам",
+  explore: "Explore",
+};
+
+export const AGENT_MODE_HINT: Record<AgentMode, string> = {
+  auto: "Агент пройдёт задачу целиком и отчитается один раз.",
+  manual: "Агент останавливается после профиля и каждого шага — вы подтверждаете.",
+  explore: "Разведка: выбор пайплайна подтверждает человек, verdict не заявляется.",
+};
+
+export function agentModeOf(value: string | null | undefined): AgentMode {
+  return value === "manual" || value === "explore" ? value : "auto";
 }

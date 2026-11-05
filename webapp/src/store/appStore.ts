@@ -11,6 +11,7 @@ import { useSyncExternalStore } from "react";
 
 import { ApiError, api, type SessionQuery } from "../api/client";
 import type {
+  AgentMode,
   ArtifactItem,
   AuthMe,
   CostSummary,
@@ -105,7 +106,6 @@ export interface AppState {
   tab: TabKey;
   sidebarOpen: boolean;
   sidebarWidth: number;
-  inspectorOpen: boolean;
   density: Density;
   paletteOpen: boolean;
   graphNode: string | null;
@@ -140,7 +140,6 @@ const initial: AppState = {
   tab: "transcript",
   sidebarOpen: false,
   sidebarWidth: storedNumber("loom-sidebar-w", 280, 264, 420),
-  inspectorOpen: false,
   density: storedDensity(),
   paletteOpen: false,
   graphNode: null,
@@ -376,7 +375,6 @@ export const actions = {
       booted: true,
       sidebarWidth: getState().sidebarWidth,
       density: getState().density,
-      inspectorOpen: getState().inspectorOpen,
     });
     writeHash(null, "transcript");
   },
@@ -472,10 +470,6 @@ export const actions = {
     } catch {
       // Persistence is a convenience; the in-memory value still applies.
     }
-  },
-
-  toggleInspector(open?: boolean): void {
-    set((previous) => ({ inspectorOpen: open ?? !previous.inspectorOpen }));
   },
 
   togglePalette(open?: boolean): void {
@@ -745,6 +739,7 @@ export const actions = {
     taskText?: string;
     analysisYaml?: string;
     mode?: RunMode;
+    agentMode?: AgentMode;
     dataDir?: string;
   }): Promise<boolean> {
     try {
@@ -752,12 +747,14 @@ export const actions = {
         task_text: input.taskText,
         analysis_yaml: input.analysisYaml,
         mode: input.mode,
+        agent_mode: input.agentMode,
         data_dir: input.dataDir,
       });
       await api.submitTask(created.session_id, {
         task_text: input.taskText,
         analysis_yaml: input.analysisYaml,
         mode: input.mode,
+        agent_mode: input.agentMode,
         data_dir: input.dataDir,
       });
       await actions.refreshSessions();
@@ -890,6 +887,7 @@ export const actions = {
       taskText: text || undefined,
       analysisYaml,
       mode: session?.mode ?? "explore",
+      agentMode: session?.agent_mode ?? undefined,
       dataDir: session?.data_dir ?? undefined,
     });
   },

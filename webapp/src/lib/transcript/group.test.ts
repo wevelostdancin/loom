@@ -315,3 +315,103 @@ describe("buildTranscript — profile report", () => {
     expect(profile.options.map((option) => option.mode)).toEqual(["auto", "manual"]);
   });
 });
+
+describe("buildTranscript — agent chain", () => {
+  const call = (tool: string, rationale: string, extra: Record<string, unknown> = {}) => ({
+    node: tool,
+    tool,
+    action: tool,
+    outcome: "ok",
+    rationale,
+    arguments: extra,
+    observation: "",
+  });
+
+  it("renders consecutive tool calls as one agent chain", () => {
+    const events = [
+      ev(1, "agent_step", call("list_dir", "Посмотрю, что в папке", { path: "data" }), T0),
+      ev(2, "agent_step", call("run_pipeline", "Запущу QC", { pipeline: "qc" }), T1),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    expect(types(items)).toEqual(["agent"]);
+    const agent = items[0];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+    expect(agent.label).toBe("Агент");
+    expect(agent.stepCount).toBe(2);
+    expect(agent.stepsLabel).toBe("2 шага");
+    expect(agent.steps.map((step) => step.label)).toEqual(["Список файлов", "Запуск пайплайна"]);
+    expect(agent.steps[0]?.thought).toBe("Посмотрю, что в папке");
+    expect(agent.steps[0]?.args).toBe("path=data");
+    // Still working: the last chain is the live one.
+    expect(agent.active).toBe(true);
+    expect(agent.status).toBe("running");
+  });
+
+  it("keeps the reason, arguments and the clipped observation on a step", () => {
+    const events = [
+      ev(
+        1,
+        "agent_step",
+        {
+          ...call("read_logs", "Читаю лог упавшего шага", { run_id: "run-1" }),
+          outcome: "error",
+          observation: "ERROR ~ process TRIM failed: no such file",
+        },
+        T0,
+      ),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "done" });
+    const agent = items[0];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+    expect(agent.steps[0]?.observation).toContain("TRIM failed");
+    expect(agent.steps[0]?.status).toBe("error");
+    expect(agent.status).toBe("error");
+  });
+
+  it("ends the chain when a stage event arrives", () => {
+    const events = [
+      ev(1, "agent_step", call("list_dir", "Смотрю папку"), T0),
+      ev(2, "stage", { node: "plan" }, T1),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    expect(types(items)).toEqual(["agent", "stage"]);
+  });
+
+  it("still folds a legacy agent_step without a tool into the stage ledger", () => {
+    const events = [ev(1, "agent_step", { node: "generate", mode: "react" }, T0)];
+    const items = buildTranscript(events, foldEvents(events), null);
+    expect(types(items)).toEqual(["stage"]);
+    expect(group(items).label).toBe("Генерация");
+  });
+});
+
+describe("buildTranscript — live agent chain", () => {
+  const failed = [
+    ev(1, "agent_step", {
+      node: "wait_run",
+      tool: "wait_run",
+      action: "wait_run",
+      outcome: "error",
+      rationale: "Жду прогон",
+      observation: "timeout: run still running",
+    }),
+  ];
+
+  it("stays running while the loop can still recover from a failed step", () => {
+    const items = buildTranscript(failed, foldEvents(failed), { status: "running" });
+    const agent = items[0];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+    expect(agent.status).toBe("running");
+    expect(agent.active).toBe(true);
+    // The failed step itself keeps its own tone.
+    expect(agent.steps[0]?.status).toBe("error");
+  });
+
+  it("reports the failure once the run is over", () => {
+    const items = buildTranscript(failed, foldEvents(failed), { status: "failed" });
+    const agent = items[0];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+    expect(agent.status).toBe("error");
+    expect(agent.active).toBe(false);
+  });
+});

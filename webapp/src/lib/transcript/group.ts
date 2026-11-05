@@ -49,6 +49,79 @@ export interface ToolStep {
   mode: string | null;
 }
 
+/** Human labels for the agent's tools (docs/agent-auto.md §6). */
+const TOOL_LABEL: Record<string, string> = {
+  list_dir: "Список файлов",
+  read_file: "Чтение файла",
+  glob: "Поиск файлов",
+  write_file: "Запись файла",
+  run_pipeline: "Запуск пайплайна",
+  wait_run: "Ожидание прогона",
+  read_logs: "Чтение лога",
+};
+
+function toolLabel(tool: string): string {
+  return TOOL_LABEL[tool] ?? tool;
+}
+
+function clipText(value: unknown, limit: number): string {
+  return typeof value === "string" ? value.slice(0, limit) : "";
+}
+
+/** Compact "key=value" summary of a tool call; long paths keep their tail. */
+export function formatArguments(args: Record<string, unknown> | null): string {
+  if (!args) return "";
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(args)) {
+    if (value === null || value === undefined || value === "") continue;
+    if (typeof value === "string") {
+      const text = value.length > 64 ? "…" + value.slice(-61) : value;
+      parts.push(key + "=" + text);
+    } else if (typeof value === "object") {
+      parts.push(key + "=" + JSON.stringify(value).slice(0, 80));
+    } else {
+      parts.push(key + "=" + String(value));
+    }
+    if (parts.length === 4) break;
+  }
+  return parts.join(" · ");
+}
+
+/** One tool call of the agent chain, with why it ran and what came back. */
+export interface AgentStep {
+  type: "agent-step";
+  id: string;
+  seq: number;
+  at: string | null;
+  clock: string | null;
+  durationSeconds: number | null;
+  durationLabel: string | null;
+  tool: string;
+  label: string;
+  /** The model's own words before the call (§11: the "why" of a step). */
+  thought: string;
+  args: string;
+  observation: string;
+  status: ToolStatus;
+  statusLabel: string;
+}
+
+/** A run of consecutive agent steps: the loop's live chain. */
+export interface AgentItem {
+  type: "agent";
+  id: string;
+  label: string;
+  status: ToolStatus;
+  statusLabel: string;
+  durationSeconds: number | null;
+  durationLabel: string | null;
+  stepCount: number;
+  stepsLabel: string;
+  steps: AgentStep[];
+  /** Still working: the chain shows a "думает" row until the session ends. */
+  active: boolean;
+}
+
 export interface StageGroupItem {
   type: "stage";
   id: string;
@@ -141,6 +214,7 @@ export interface ProfileItem {
 export type TranscriptItem =
   | UserTurnItem
   | StageGroupItem
+  | AgentItem
   | HitlItem
   | VerdictItem
   | ProcessesItem
@@ -206,6 +280,8 @@ function stepLabel(event: SessionEvent): string | null {
     case "stage":
       return `Этап · ${str(payload.node) ?? "?"}`;
     case "agent_step": {
+      if (str(payload.tool)) return `Инструмент · ${str(payload.tool)}`;
+      if (str(payload.action) === "final") return "Финальный ответ";
       const mode = str(payload.mode);
       return `Шаг агента · ${str(payload.node) ?? "?"}${mode ? ` (${mode})` : ""}`;
     }
@@ -233,14 +309,16 @@ function stepStatus(event: SessionEvent): ToolStatus {
   }
 }
 
+type BlockItem = StageGroupItem | AgentItem | HitlItem | VerdictItem | ProfileItem;
+
 interface StepPoint {
   time: number | null;
-  step: ToolStep | null;
-  block: StageGroupItem | HitlItem | VerdictItem | ProfileItem;
+  step: ToolStep | AgentStep | null;
+  block: BlockItem;
 }
 
 interface Builder {
-  blocks: Array<StageGroupItem | HitlItem | VerdictItem | ProfileItem>;
+  blocks: BlockItem[];
   points: StepPoint[];
   seen: Set<string>;
 }
@@ -264,6 +342,50 @@ function newStep(event: SessionEvent, key: string): ToolStep {
     statusLabel: TOOL_STATUS_LABEL[status],
     payload: Object.keys(payload).length > 0 ? payload : null,
     mode: str(payload.mode),
+  };
+}
+
+function newAgentStep(event: SessionEvent, key: string, tool: string): AgentStep {
+  const payload = event.payload ?? {};
+  const rationale = clipText(payload.rationale, 4_000).trim();
+  const observation = clipText(payload.observation, 4_000).trim();
+  const args =
+    payload.arguments && typeof payload.arguments === "object"
+      ? (payload.arguments as Record<string, unknown>)
+      : null;
+  const outcome = str(payload.outcome);
+  const status: ToolStatus = outcome === "error" ? "error" : "done";
+  return {
+    type: "agent-step",
+    id: "agent-step-" + key,
+    seq: event.seq,
+    at: event.created_at ?? null,
+    clock: clockOf(event.created_at),
+    durationSeconds: null,
+    durationLabel: null,
+    tool,
+    label: toolLabel(tool),
+    thought: rationale,
+    args: formatArguments(args),
+    observation,
+    status,
+    statusLabel: TOOL_STATUS_LABEL[status],
+  };
+}
+
+function makeAgent(seqKey: string): AgentItem {
+  return {
+    type: "agent",
+    id: "agent-" + seqKey,
+    label: "Агент",
+    status: "running",
+    statusLabel: TOOL_STATUS_LABEL.running,
+    durationSeconds: null,
+    durationLabel: null,
+    stepCount: 0,
+    stepsLabel: stepsLabel(0),
+    steps: [],
+    active: false,
   };
 }
 
@@ -345,6 +467,26 @@ function completionStatus(
  *   verdict, error, processes).
  * @param session Current session summary; `null` while a session is loading.
  */
+interface Span {
+  start: number | null;
+  end: number | null;
+}
+
+/** First and last known moment of a block, from its rows' durations. */
+function spanOf(steps: ReadonlyArray<{ at: string | null; durationSeconds: number | null }>): Span {
+  let start: number | null = null;
+  let end: number | null = null;
+  for (const step of steps) {
+    const time = parseTime(step.at);
+    if (time != null && (start == null || time < start)) start = time;
+    if (time != null && step.durationSeconds != null) {
+      const stop = time + step.durationSeconds * 1000;
+      if (end == null || stop > end) end = stop;
+    }
+  }
+  return { start, end };
+}
+
 function readRisks(value: unknown): ProfileRisk[] {
   if (!Array.isArray(value)) return [];
   const out: ProfileRisk[] = [];
@@ -385,6 +527,7 @@ export function buildTranscript(
   const gateKey = activeGateKey(events, fold.pending);
   const tailTime = parseTime(session?.updated_at);
   let open: StageGroupItem | null = null;
+  let openAgent: AgentItem | null = null;
   let doneEvent: SessionEvent | null = null;
   let verdictText: string | null = null;
 
@@ -396,15 +539,41 @@ export function buildTranscript(
     const payload = event.payload ?? {};
     const time = parseTime(event.created_at);
     const node = str(payload.node);
+    // The chain is a run of consecutive agent steps; any other event ends it.
+    if (event.kind !== "agent_step") openAgent = null;
 
     switch (event.kind) {
-      case "stage":
       case "agent_step": {
+        const tool = str(payload.tool);
+        if (!tool) {
+          // A legacy graph node reported as an agent step (generate/execute):
+          // it belongs to the stage ledger, not to the tool chain.
+          if (!node) break;
+          const groupKey = `stage:${node}`;
+          if (!open || open.key !== groupKey) {
+            open = makeGroup(groupKey, graphLabel(fold, node, `Шаг · ${node}`), node, key);
+            builder.blocks.push(open);
+          }
+          const step = newStep(event, key);
+          open.steps.push(step);
+          builder.points.push({ time, step, block: open });
+          break;
+        }
+        open = null;
+        if (!openAgent) {
+          openAgent = makeAgent(key);
+          builder.blocks.push(openAgent);
+        }
+        const agentStep = newAgentStep(event, key, tool);
+        openAgent.steps.push(agentStep);
+        builder.points.push({ time, step: agentStep, block: openAgent });
+        break;
+      }
+      case "stage": {
         if (!node) break; // orphan step: nothing to attach it to
         const groupKey = `stage:${node}`;
         if (!open || open.key !== groupKey) {
-          const fallback = event.kind === "stage" ? node : `Шаг · ${node}`;
-          open = makeGroup(groupKey, graphLabel(fold, node, fallback), node, key);
+          open = makeGroup(groupKey, graphLabel(fold, node, node), node, key);
           builder.blocks.push(open);
         }
         const step = newStep(event, key);
@@ -524,25 +693,40 @@ export function buildTranscript(
   }
 
   const lastStage = [...builder.blocks].reverse().find((block) => block.type === "stage");
+  const lastAgent = [...builder.blocks].reverse().find((block) => block.type === "agent");
   const finished = TERMINAL.has(session?.status ?? "running") || doneEvent !== null;
 
   for (const block of builder.blocks) {
+    if (block.type === "agent") {
+      const span = spanOf(block.steps);
+      if (span.start != null && span.end != null && span.end > span.start) {
+        block.durationSeconds = (span.end - span.start) / 1000;
+        block.durationLabel = formatSeconds(block.durationSeconds);
+      }
+      block.stepCount = block.steps.length;
+      block.stepsLabel = stepsLabel(block.stepCount);
+      const failed = block.steps.some((step) => step.status === "error");
+      if (block === lastAgent && !finished) {
+        // The loop recovers from a failed tool call (that is the design), so a
+        // live chain is never labelled "error" while it still runs.
+        block.status = session?.status === "waiting_hitl" ? "waiting" : "running";
+        block.active = block.status === "running";
+      } else if (failed) {
+        block.status = "error";
+      } else {
+        block.status = "done";
+      }
+      block.statusLabel = TOOL_STATUS_LABEL[block.status];
+      items.push(block);
+      continue;
+    }
     if (block.type !== "stage") {
       items.push(block);
       continue;
     }
-    let start: number | null = null;
-    let end: number | null = null;
-    for (const step of block.steps) {
-      const time = parseTime(step.at);
-      if (time != null && (start == null || time < start)) start = time;
-      if (time != null && step.durationSeconds != null) {
-        const stop = time + step.durationSeconds * 1000;
-        if (end == null || stop > end) end = stop;
-      }
-    }
-    if (start != null && end != null && end > start) {
-      block.durationSeconds = (end - start) / 1000;
+    const span = spanOf(block.steps);
+    if (span.start != null && span.end != null && span.end > span.start) {
+      block.durationSeconds = (span.end - span.start) / 1000;
       block.durationLabel = formatSeconds(block.durationSeconds);
     }
     block.stepCount = block.steps.length;

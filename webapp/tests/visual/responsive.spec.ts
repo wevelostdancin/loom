@@ -52,22 +52,6 @@ test.describe("responsive shell", () => {
     await expectInsideViewport(page, ".composer");
   });
 
-  test("1280: inspector dock is visible and clears the composer", async ({ page }) => {
-    await page.setViewportSize({ width: 1280, height: 800 });
-    await open(page, `#/s/${DONE_ID}/transcript`);
-    await page.getByRole("button", { name: "Показать ход выполнения" }).click();
-    const inspector = page.locator(".inspector");
-    await expect(inspector).toBeVisible();
-    const dock = await inspector.boundingBox();
-    const composer = await page.locator(".composer").boundingBox();
-    expect(dock, "dock box").not.toBeNull();
-    expect(composer, "composer box").not.toBeNull();
-    if (dock && composer) {
-      expect(composer.x + composer.width).toBeLessThanOrEqual(dock.x + 1);
-    }
-    await expectNoPageOverflow(page);
-  });
-
   test("1024: drawer is fully offscreen, opens over a scrim, closes on Escape", async ({
     page,
   }) => {
@@ -135,8 +119,8 @@ test.describe("responsive shell", () => {
     await expect(page.locator(".rail")).toBeHidden();
     const nav = page.locator(".mobile-nav");
     await expect(nav).toBeVisible();
-    // Five destinations plus the "Ещё" overflow button.
-    await expect(nav.getByRole("button")).toHaveCount(6);
+    // Four destinations plus the "Ещё" overflow button.
+    await expect(nav.getByRole("button")).toHaveCount(5);
     await expect(page.locator(".main-title")).toContainText("Дифференциальная экспрессия");
     await expectInsideViewport(page, ".main-head");
     await expectInsideViewport(page, ".composer");
@@ -157,15 +141,6 @@ test.describe("responsive shell", () => {
 
     await nav.getByRole("button", { name: "Партии" }).click();
     await expect(page.getByRole("heading", { level: 1, name: "Партии" })).toBeVisible();
-    await expectNoPageOverflow(page);
-  });
-
-  test("390: a welcome example fills the composer", async ({ page }) => {
-    await page.setViewportSize({ width: 390, height: 844 });
-    await open(page);
-    const first = page.locator(".welcome-example").first();
-    await first.click();
-    await expect(page.getByLabel("Текст задачи")).toHaveValue(/Дифференциальная/);
     await expectNoPageOverflow(page);
   });
 

@@ -44,7 +44,7 @@ const data = JSON.parse(read("data.json")) as {
   batchItems: BatchItem[];
 };
 /** Paths the SPA owns; everything else is a static asset. */
-const API_PATH = /^\/(auth|sessions|pipelines|batches|batch|health|ready|metrics)\b/;
+const API_PATH = /^\/(auth|sessions|pipelines|batches|batch|settings|health|ready|metrics)\b/;
 
 const BATCH_ID = data.batches[0]?.batch_id ?? "batch-7f21";
 
@@ -129,6 +129,29 @@ export async function stubApi(
       });
     }
     if (pathname === "/health") return json(route, { status: "ok" });
+    if (pathname.startsWith("/settings/llm")) {
+      // The settings dialog reads the provider on open; save/test answer with
+      // the same view so the scene never depends on a provider being reachable.
+      const view = {
+        source: "Custom",
+        model: "deepseek/deepseek-v4.1-flash",
+        base_url: "https://api.example.com/v1",
+        api_key_set: true,
+        api_key_hint: "…9f1c",
+        providers: [
+          "Anthropic",
+          "AzureOpenAI",
+          "Bedrock",
+          "Custom",
+          "Gemini",
+          "Groq",
+          "Ollama",
+          "OpenAI",
+        ],
+      };
+      if (pathname.endsWith("/test")) return json(route, { ok: true, detail: "pong" });
+      return json(route, view);
+    }
     if (pathname === "/pipelines") return json(route, { entries: data.pipelines, errors: [] });
     if (pathname === "/batches") return json(route, { items: data.batches });
     if (pathname === `/batch/${BATCH_ID}/items`) {

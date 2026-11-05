@@ -19,6 +19,9 @@ export type TabKey = "transcript" | "graph" | "report" | "cost" | "observations"
 /** Pilot trust contract: reproduce is authoritative, explore is not. */
 export type RunMode = "reproduce" | "explore";
 
+/** How the agent runs a session (docs/agent-auto.md §4): auto, manual, explore. */
+export type AgentMode = "auto" | "manual" | "explore";
+
 export interface SessionSummary {
   session_id: string;
   status: SessionStatus;
@@ -30,6 +33,7 @@ export interface SessionSummary {
   pending_type: string | null;
   has_report: boolean;
   mode: RunMode | null;
+  agent_mode: AgentMode | null;
   actor: string | null;
   pipeline_name: string | null;
   data_dir: string | null;
@@ -62,6 +66,25 @@ export interface SessionState {
   event_count: number;
   pending: Pending | null;
   verdict: Verdict | null;
+}
+
+/** Provider override saved from the settings dialog (GET/PUT /settings/llm). */
+export interface LlmSettingsView {
+  source: string;
+  model: string;
+  base_url: string;
+  /** Whether a key is configured; the key itself never leaves the server. */
+  api_key_set: boolean;
+  api_key_hint: string;
+  providers: string[];
+}
+
+export interface LlmSettingsInput {
+  source?: string;
+  model?: string;
+  base_url?: string;
+  /** Omitted or empty keeps the stored key. */
+  api_key?: string;
 }
 
 /** What a human is asked to do at a HITL stop (docs/pilot.md D10). */

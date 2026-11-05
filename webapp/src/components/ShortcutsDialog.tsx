@@ -8,11 +8,9 @@ const GROUPS: { title: string; rows: { keys: string[]; label: string }[] }[] = [
     rows: [
       { keys: ["⌘", "K"], label: "Палитра команд" },
       { keys: ["⌘", "B"], label: "Список анализов" },
-      { keys: ["⌘", "J"], label: "Панель хода" },
       { keys: ["G", "S"], label: "Анализы" },
       { keys: ["G", "B"], label: "Партии" },
       { keys: ["G", "P"], label: "Пайплайны" },
-      { keys: ["G", "H"], label: "История" },
       { keys: ["?"], label: "Эта справка" },
     ],
   },

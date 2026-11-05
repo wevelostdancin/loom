@@ -14,6 +14,7 @@ import { formatVerdict, plural } from "../lib/format";
 import {
   activeStage,
   buildTranscript,
+  type AgentItem,
   type StageGroupItem,
   type TranscriptItem,
   type VerdictItem,
@@ -21,6 +22,7 @@ import {
 import type { AppState } from "../store/appStore";
 import { HitlCard } from "./HitlCard";
 import { Icon } from "./Icons";
+import { AgentChain } from "./transcript/AgentChain";
 import { ChainBar } from "./transcript/ChainBar";
 import { CompletionCard, ProcessCard } from "./transcript/CompletionCard";
 import { ProfileCard } from "./transcript/ProfileCard";
@@ -74,6 +76,10 @@ function estimateItem(item: TranscriptItem, expanded: ReadonlySet<string>): numb
   switch (item.type) {
     case "stage":
       return STAGE_HEADER + (expanded.has(item.id) ? item.stepCount * STEP_ROW : 0) + ROW_GAP;
+    case "agent":
+      // A step carries a rationale line, an observation and meta; the exact
+      // height is measured, this only keeps the scrollbar honest.
+      return STAGE_HEADER + (expanded.has(item.id) ? item.stepCount * 96 : 0) + ROW_GAP;
     case "hitl":
       return 360 + ROW_GAP;
     case "processes":
@@ -117,23 +123,27 @@ export function Transcript({
     });
   }, []);
 
+  // The newest chain (a stage ledger or the agent's tool chain) opens by
+  // default: it is where the run is right now.
   const lastStageId = useMemo(() => {
     for (let index = items.length - 1; index >= 0; index -= 1) {
       const item = items[index];
-      if (item?.type === "stage") return item.id;
+      if (item?.type === "stage" || item?.type === "agent") return item.id;
     }
     return null;
   }, [items]);
 
   const isExpanded = useCallback(
-    (item: StageGroupItem): boolean =>
+    (item: StageGroupItem | AgentItem): boolean =>
       overrides.get(item.id) ?? (item.active || item.status === "error" || item.id === lastStageId),
     [lastStageId, overrides],
   );
 
   const expandedIds = useMemo(() => {
     const set = new Set<string>();
-    for (const item of items) if (item.type === "stage" && isExpanded(item)) set.add(item.id);
+    for (const item of items) {
+      if ((item.type === "stage" || item.type === "agent") && isExpanded(item)) set.add(item.id);
+    }
     return set;
   }, [items, isExpanded]);
 
@@ -250,6 +260,8 @@ export function Transcript({
               onOpenGraph={onOpenGraph}
             />
           );
+        case "agent":
+          return <AgentChain item={item} expanded={isExpanded(item)} onToggle={toggle} />;
         case "hitl":
           return (
             <HitlCard

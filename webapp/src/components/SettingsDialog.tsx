@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { api } from "../api/client";
-import type { RetentionManifest } from "../api/types";
+import type { LlmSettingsView, RetentionManifest } from "../api/types";
 import type { AppState, Density } from "../store/appStore";
 import { actions } from "../store/appStore";
 import { Icon } from "./Icons";
@@ -30,9 +30,87 @@ export function SettingsDialog({
   const [retentionBusy, setRetentionBusy] = useState(false);
   const [retentionError, setRetentionError] = useState<string | null>(null);
   const [confirmApply, setConfirmApply] = useState(false);
+  // Provider override (docs/agent-auto.md §4): saved server-side, applied to
+  // the next run without a restart. The key is write-only.
+  const [llm, setLlm] = useState<LlmSettingsView | null>(null);
+  const [source, setSource] = useState("");
+  const [model, setModel] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [llmAction, setLlmAction] = useState<"save" | "test" | null>(null);
+  const llmBusy = llmAction !== null;
+  const [llmError, setLlmError] = useState<string | null>(null);
+  const [llmSaved, setLlmSaved] = useState<string | null>(null);
+  const [llmTest, setLlmTest] = useState<{ ok: boolean; detail: string } | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const view = await api.llmSettings();
+        if (!alive) return;
+        setLlm(view);
+        setSource(view.source);
+        setModel(view.model);
+        setBaseUrl(view.base_url);
+      } catch (error) {
+        if (alive) setLlmError(error instanceof Error ? error.message : String(error));
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const saveLlm = async () => {
+    setLlmAction("save");
+    setLlmError(null);
+    setLlmSaved(null);
+    setLlmTest(null);
+    try {
+      const view = await api.saveLlmSettings({
+        source,
+        model,
+        base_url: baseUrl,
+        api_key: apiKey.trim() || undefined,
+      });
+      setLlm(view);
+      setSource(view.source);
+      setModel(view.model);
+      setBaseUrl(view.base_url);
+      setApiKey("");
+      setLlmSaved("Сохранено — применится к следующему запуску");
+    } catch (error) {
+      setLlmError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLlmAction(null);
+    }
+  };
+
+  const testLlm = async () => {
+    setLlmAction("test");
+    setLlmTest(null);
+    try {
+      setLlmTest(
+        await api.testLlmSettings({
+          source,
+          model,
+          base_url: baseUrl,
+          api_key: apiKey.trim() || undefined,
+        }),
+      );
+    } catch (error) {
+      setLlmTest({
+        ok: false,
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setLlmAction(null);
+    }
+  };
 
   useEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -200,6 +278,101 @@ export function SettingsDialog({
                 Проверить подключение
               </button>
             </div>
+          </section>
+
+          <section className="settings-section">
+            <div className="settings-label">Провайдер LLM</div>
+            <p className="settings-help">
+              Модель, адрес OpenAI-совместимого API и ключ. Настройки хранятся на сервере рядом с
+              базой и применяются к следующему запуску — перезапуск не нужен.
+            </p>
+            <div className="field">
+              <label htmlFor="llm-source">Источник</label>
+              <select
+                id="llm-source"
+                value={source}
+                disabled={!llm}
+                onChange={(event) => setSource(event.target.value)}
+              >
+                <option value="">по умолчанию (из окружения)</option>
+                {(llm?.providers ?? []).map((item) => (
+                  <option key={item} value={item}>
+                    {item}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="llm-model">Модель</label>
+              <input
+                id="llm-model"
+                value={model}
+                disabled={!llm}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="например deepseek/deepseek-v4.1-flash"
+                onChange={(event) => setModel(event.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="llm-base-url">Base URL</label>
+              <input
+                id="llm-base-url"
+                value={baseUrl}
+                disabled={!llm}
+                inputMode="url"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="https://api.example.com/v1"
+                onChange={(event) => setBaseUrl(event.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="llm-api-key">API-ключ</label>
+              <input
+                id="llm-api-key"
+                type="password"
+                value={apiKey}
+                disabled={!llm}
+                autoComplete="off"
+                placeholder={
+                  llm?.api_key_set
+                    ? `сохранён ${llm.api_key_hint} — оставьте пустым, чтобы не менять`
+                    : "ключ провайдера"
+                }
+                onChange={(event) => setApiKey(event.target.value)}
+              />
+            </div>
+            <div className="settings-row">
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={llmBusy || !llm}
+                onClick={() => void saveLlm()}
+              >
+                {llmAction === "save" ? "Сохраняю…" : "Сохранить"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={llmBusy || !llm}
+                onClick={() => void testLlm()}
+              >
+                {llmAction === "test" ? "Проверяю…" : "Проверить"}
+              </button>
+            </div>
+            {llmError ? (
+              <p className="form-error" role="alert">
+                {llmError}
+              </p>
+            ) : null}
+            {llmSaved ? <div className="settings-text">{llmSaved}</div> : null}
+            {llmTest ? (
+              <div className="settings-text" role="status">
+                {llmTest.ok ? "Ответ модели получен: " : "Ошибка: "}
+                {llmTest.detail}
+              </div>
+            ) : null}
           </section>
 
           <section className="settings-section">

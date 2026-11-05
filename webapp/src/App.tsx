@@ -1,13 +1,13 @@
 import type { CSSProperties } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import type { AgentMode } from "./api/types";
 import type { Command } from "./components/CommandPalette";
 import { AssistantDialog } from "./components/AssistantDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer, type ComposerInput } from "./components/Composer";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { Header } from "./components/Header";
-import { InspectorDock } from "./components/InspectorDock";
 import { Icon } from "./components/Icons";
 import { MobileNav } from "./components/MobileNav";
 import { Rail, type ShellView } from "./components/Rail";
@@ -27,7 +27,6 @@ import { ArtifactsPanel } from "./views/ArtifactsPanel";
 import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
 import { GraphView } from "./views/GraphView";
-import { HistoryView } from "./views/HistoryView";
 import { InboxView } from "./views/InboxView";
 import { LoginView } from "./views/LoginView";
 import { ObservationsView } from "./views/ObservationsView";
@@ -41,14 +40,7 @@ const VIEW_TITLE: Record<ShellView, string> = {
   inbox: "Ждут меня",
   batch: "Партии",
   pipelines: "Пайплайны",
-  history: "История",
 };
-
-const EXAMPLES = [
-  "Дифференциальная экспрессия риса: 12 образцов, контраст salt_vs_control, референс ASM465v1",
-  "16S-метагеномика почвы, парные риды, 3 биогруппы",
-  "Проверьте выбранный ранее пайплайн и параметры запуска для образца S1",
-];
 
 function useTheme(): [Theme, (theme: Theme) => void] {
   const [theme, setTheme] = useState<Theme>(() => {
@@ -71,20 +63,22 @@ function useTheme(): [Theme, (theme: Theme) => void] {
 
 function Welcome({
   onSend,
-  onPick,
   busy,
   seed,
   seedKey,
   ready,
   dataRoots,
+  agentMode,
+  onAgentMode,
 }: {
   onSend: (input: ComposerInput) => Promise<boolean>;
-  onPick: (text: string) => void;
   busy: boolean;
   seed: string;
   seedKey: number;
   ready: { ok: boolean; detail: string } | null;
   dataRoots: number;
+  agentMode: AgentMode;
+  onAgentMode: (mode: AgentMode) => void;
 }) {
   return (
     <div className="content welcome">
@@ -101,6 +95,8 @@ function Welcome({
         busy={busy}
         initialValue={seed}
         autoFocus={Boolean(seed)}
+        agentMode={agentMode}
+        onAgentMode={onAgentMode}
       />
       <div className="welcome-status" aria-live="polite">
         <span className="status-dot" data-tone={ready?.ok ? "run" : "wait"} aria-hidden="true" />
@@ -112,15 +108,6 @@ function Welcome({
         {ready?.ok && dataRoots > 0 ? (
           <span className="welcome-status-more">данные и демо доступны</span>
         ) : null}
-      </div>
-      <div className="welcome-examples">
-        <div className="welcome-label">Начните с примера</div>
-        {EXAMPLES.map((hint) => (
-          <button key={hint} type="button" className="welcome-example" onClick={() => onPick(hint)}>
-            <Icon name="chevronRight" size={14} />
-            <span>{hint}</span>
-          </button>
-        ))}
       </div>
       <div className="welcome-foot">
         <button
@@ -149,6 +136,9 @@ export function App() {
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [answering, setAnswering] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  // How the next task runs (auto/manual/explore); the session keeps it fixed.
+  const [agentMode, setAgentMode] = useState<AgentMode>("auto");
   const [seed, setSeed] = useState("");
   const [seedKey, setSeedKey] = useState(0);
   const [announcement, setAnnouncement] = useState("");
@@ -302,6 +292,17 @@ export function App() {
     }
   };
 
+  // The header button used to fire both refreshes with no visible change: a
+  // stale screen and a fresh one looked identical. The spin is the receipt.
+  const refresh = async () => {
+    setRefreshing(true);
+    try {
+      await Promise.all([actions.refreshDetail(), actions.refreshSessions()]);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   const openSettings = () => setSettings(true);
   const openShortcuts = () => setShortcuts(true);
 
@@ -365,14 +366,6 @@ export function App() {
         icon: "pipelines",
         hint: "G P",
         run: () => navigate("pipelines"),
-      },
-      {
-        id: "history",
-        group: "Перейти",
-        label: "История",
-        icon: "history",
-        hint: "G H",
-        run: () => navigate("history"),
       },
       {
         id: "report",
@@ -457,7 +450,6 @@ export function App() {
     {
       "mod+k": () => actions.togglePalette(),
       "mod+b": () => actions.toggleSidebar(),
-      "mod+j": () => actions.toggleInspector(),
       "?": openShortcuts,
       esc: () => {
         if (state.paletteOpen || settings || shortcuts) return;
@@ -470,7 +462,6 @@ export function App() {
       },
       "g b": () => navigate("batch"),
       "g p": () => navigate("pipelines"),
-      "g h": () => navigate("history"),
       "/": () => {
         navigate("sessions");
         actions.toggleSidebar(true);
@@ -485,11 +476,6 @@ export function App() {
   );
 
   const title = current ? taskTitle(current.session.task_text, current.session.session_id) : null;
-  const showInspector =
-    view === "sessions" &&
-    state.tab === "transcript" &&
-    Boolean(state.currentId) &&
-    state.inspectorOpen;
 
   useEffect(() => {
     document.title = `${view === "sessions" ? (title ?? "Loom") : VIEW_TITLE[view]} — Loom`;
@@ -539,7 +525,7 @@ export function App() {
           </div>
         </div>
       ) : (
-        <Composer onSend={send} busy={sending} />
+        <Composer onSend={send} busy={sending} agentMode={agentMode} onAgentMode={setAgentMode} />
       )
     ) : null;
 
@@ -561,21 +547,17 @@ export function App() {
     if (view === "batch")
       return <BatchView onOpen={(id) => (id ? void actions.openSession(id) : undefined)} />;
     if (view === "pipelines") return <PipelinesView />;
-    if (view === "history")
-      return <HistoryView state={state} onOpen={(id) => id && void actions.openSession(id)} />;
     if (!state.currentId)
       return (
         <Welcome
           onSend={send}
-          onPick={(text) => {
-            setSeed(text);
-            setSeedKey((key) => key + 1);
-          }}
           busy={sending}
           seed={seed}
           seedKey={seedKey}
           ready={state.ready}
           dataRoots={state.pilot?.data_roots.length ?? 0}
+          agentMode={agentMode}
+          onAgentMode={setAgentMode}
         />
       );
     if (state.loadingSession && !current) {
@@ -642,11 +624,7 @@ export function App() {
   };
 
   return (
-    <div
-      className="app"
-      data-inspector={showInspector ? "true" : undefined}
-      style={{ "--loom-sidebar-w": `${state.sidebarWidth}px` } as CSSProperties}
-    >
+    <div className="app" style={{ "--loom-sidebar-w": `${state.sidebarWidth}px` } as CSSProperties}>
       <a
         className="skip-link"
         href="#main-content"
@@ -719,12 +697,8 @@ export function App() {
           onToggleSidebar={() => actions.toggleSidebar()}
           sidebarOpen={state.sidebarOpen}
           onPalette={() => actions.togglePalette(true)}
-          onInspector={() => actions.toggleInspector()}
-          inspectorOpen={state.inspectorOpen}
-          onRefresh={() => {
-            void actions.refreshDetail();
-            void actions.refreshSessions();
-          }}
+          onRefresh={() => void refresh()}
+          refreshing={refreshing}
           onStop={() => setConfirmStop(true)}
           stopping={stopping}
           busy={state.loadingSession}
@@ -734,6 +708,7 @@ export function App() {
               : undefined
           }
           mode={current?.session.mode ?? null}
+          agentMode={current?.session.agent_mode ?? null}
         />
         <div
           className={`main-body${
@@ -742,16 +717,6 @@ export function App() {
         >
           {body()}
         </div>
-        {showInspector ? (
-          <InspectorDock
-            fold={fold}
-            onClose={() => actions.toggleInspector(false)}
-            onOpenGraph={(node) => {
-              void actions.setTab("graph");
-              if (node) actions.setGraphNode(node);
-            }}
-          />
-        ) : null}
         {composer}
         <StatusBar status={status} connected={state.connected} cost={state.cost} />
       </main>

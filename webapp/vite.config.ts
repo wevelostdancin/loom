@@ -17,6 +17,7 @@ export default defineConfig({
         "/batch",
         "/batches",
         "/pipelines",
+        "/settings",
         "/auth",
         "/health",
         "/ready",

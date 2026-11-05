@@ -11,7 +11,6 @@ const cases = [
   { name: "graph", hash: `#/s/${DONE_ID}/graph`, wait: "2 процесса" },
   { name: "report", hash: `#/s/${DONE_ID}/report`, wait: "Значимых генов" },
   { name: "cost", hash: `#/s/${DONE_ID}/cost`, wait: "deepseek" },
-  { name: "history", hash: "", nav: "История", wait: "salt_vs_control" },
   { name: "batch", hash: "", nav: "Партии", wait: "batch-7f21" },
   { name: "pipelines", hash: "", nav: "Пайплайны", wait: "rnaseq-de" },
 ];

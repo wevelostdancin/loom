@@ -1,6 +1,7 @@
 /** Thin typed wrapper over the Loom HTTP API (same origin, cookie auth). */
 
 import type {
+  AgentMode,
   ArtifactItem,
   AssistantKind,
   AssistantOutput,
@@ -10,6 +11,8 @@ import type {
   CostSummary,
   InboxResponse,
   JournalPage,
+  LlmSettingsInput,
+  LlmSettingsView,
   ObservationsResponse,
   PipelineCatalogResponse,
   PipelineEstimate,
@@ -120,6 +123,7 @@ export const api = {
     task_text?: string;
     analysis_yaml?: string;
     mode?: "reproduce" | "explore";
+    agent_mode?: AgentMode;
     data_dir?: string;
   }) =>
     request<{ session_id: string }>("/sessions", {
@@ -133,10 +137,25 @@ export const api = {
       task_text?: string;
       analysis_yaml?: string;
       mode?: "reproduce" | "explore";
+      agent_mode?: AgentMode;
       data_dir?: string;
     },
   ) =>
     request<TaskAcceptance>(`/sessions/${encodeURIComponent(id)}/task`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  llmSettings: () => request<LlmSettingsView>("/settings/llm"),
+
+  saveLlmSettings: (body: LlmSettingsInput) =>
+    request<LlmSettingsView>("/settings/llm", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+
+  testLlmSettings: (body: LlmSettingsInput) =>
+    request<{ ok: boolean; detail: string }>("/settings/llm/test", {
       method: "POST",
       body: JSON.stringify(body),
     }),

@@ -57,7 +57,6 @@ const SCENES: Scene[] = [
   scene("observations", ".obs-view", "из кэша", { hash: hash("observations") }),
   scene("batch", ".main-body", "batch-7f21", { nav: "Партии" }),
   scene("pipelines", ".main-body", "rnaseq-de", { nav: "Пайплайны" }),
-  scene("history", ".main-body", "salt_vs_control", { nav: "История" }),
   scene("settings", '[role="dialog"]', "Внешний вид", {
     hash: hash("transcript"),
     click: "Настройки",

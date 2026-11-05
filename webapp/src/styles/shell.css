@@ -652,47 +652,6 @@ body[data-resizing="true"] {
   padding: 0;
 }
 
-.welcome-examples {
-  display: grid;
-  gap: 2px;
-  margin-top: 24px;
-}
-
-.welcome-label {
-  padding: 0 8px 4px;
-  font-size: var(--loom-fs-micro);
-  line-height: var(--loom-lh-micro);
-  font-weight: 500;
-  color: var(--loom-label-caption);
-}
-
-.welcome-example {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  width: 100%;
-  padding: 9px 8px;
-  border: 0;
-  border-radius: var(--loom-r-sm);
-  background: transparent;
-  color: var(--loom-label-2);
-  font-size: var(--loom-fs-ui);
-  line-height: var(--loom-lh-ui);
-  text-align: left;
-  cursor: pointer;
-}
-
-.welcome-example:hover {
-  background: var(--loom-hover);
-  color: var(--loom-label-1);
-}
-
-.welcome-example svg {
-  flex: none;
-  margin-top: 3px;
-  color: var(--loom-label-caption);
-}
-
 .welcome-foot {
   display: flex;
   flex-wrap: wrap;
@@ -871,7 +830,7 @@ body[data-resizing="true"] {
     bottom: 0;
     z-index: 30;
     display: grid;
-    grid-template-columns: repeat(6, 1fr);
+    grid-template-columns: repeat(5, 1fr);
     height: calc(56px + env(safe-area-inset-bottom));
     padding-bottom: env(safe-area-inset-bottom);
     border-top: var(--loom-hairline) solid var(--loom-border-2);
@@ -998,69 +957,6 @@ body[data-resizing="true"] {
   }
 }
 
-/* ------------------------------------------------------------- inspector */
-
-.inspector-toggle {
-  display: none;
-}
-
-@media (min-width: 1100px) {
-  .inspector-toggle {
-    display: grid;
-  }
-}
-
-.inspector {
-  display: none;
-}
-
-@media (min-width: 1100px) {
-  .inspector {
-    position: fixed;
-    top: 56px;
-    right: 0;
-    bottom: 28px;
-    z-index: 18;
-    display: flex;
-    flex-direction: column;
-    width: 320px;
-    overflow: hidden;
-    border-left: var(--loom-hairline) solid var(--loom-border-1);
-    background: var(--loom-bg-l1);
-    box-shadow: var(--loom-elev-soft);
-  }
-
-  .app[data-inspector="true"] .main-body {
-    padding-right: 320px;
-  }
-
-  .app[data-inspector="true"] .composer-wrap,
-  .app[data-inspector="true"] .composer-lock {
-    width: auto;
-    max-width: var(--loom-content-w);
-    margin-right: 340px;
-    margin-left: auto;
-  }
-
-  .inspector-close {
-    position: absolute;
-    top: 6px;
-    right: 6px;
-    z-index: 1;
-  }
-
-  .inspector-body {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding-top: 4px;
-  }
-
-  .inspector .progress-head {
-    padding-right: 44px;
-  }
-}
-
 /* --------------------------------------------------------------- welcome */
 
 .welcome {
@@ -1121,6 +1017,26 @@ body[data-resizing="true"] {
   grid-area: toggle;
   align-self: start;
   margin-top: -2px;
+}
+
+/* The manual refresh spins while it is in flight: without it a stale and a
+ * fresh screen looked identical and the button read as broken. */
+.icon-btn.is-spinning svg {
+  animation: ui-spin 0.9s linear infinite;
+}
+
+/* On desktop the session list is a permanent column: a menu button and a close
+ * affordance would toggle nothing, so both live only in the overlay drawer. */
+@media (min-width: 1100px) {
+  .main-head {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas: "title tabs actions";
+  }
+
+  .sidebar-toggle,
+  .sidebar-close {
+    display: none;
+  }
 }
 .main-title-wrap {
   grid-area: title;

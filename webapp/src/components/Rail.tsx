@@ -1,13 +1,12 @@
 import { Icon, type IconName } from "./Icons";
 
-export type ShellView = "sessions" | "inbox" | "batch" | "pipelines" | "history";
+export type ShellView = "sessions" | "inbox" | "batch" | "pipelines";
 
 const NAV: { view: ShellView; icon: IconName; label: string }[] = [
   { view: "sessions", icon: "sessions", label: "Анализы" },
   { view: "inbox", icon: "inbox", label: "Ждут меня" },
   { view: "batch", icon: "batch", label: "Партии" },
   { view: "pipelines", icon: "pipelines", label: "Пайплайны" },
-  { view: "history", icon: "history", label: "История" },
 ];
 
 export function Rail({

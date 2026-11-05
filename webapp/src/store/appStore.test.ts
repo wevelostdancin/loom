@@ -17,6 +17,7 @@ function detail(id: string, status = "done"): SessionDetail {
       pending_type: null,
       has_report: false,
       mode: "explore",
+      agent_mode: "auto",
       actor: "tester",
       pipeline_name: null,
       data_dir: null,
