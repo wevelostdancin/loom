@@ -751,12 +751,14 @@ def test_pipeline_content_hash_resolves_against_the_registry_root_not_cwd(
     registry = RegistryIndex(registry_dir)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    monkeypatch.chdir(elsewhere)
 
     spec = registry.get("demo")
+    original_cwd = Path.cwd()
     before = pipeline_content_hash(spec, registry_root=registry.path)
     monkeypatch.chdir(elsewhere)
     after = pipeline_content_hash(spec, registry_root=registry.path)
+
+    assert Path.cwd() != original_cwd
     assert before == after
     assert SHA256.match(after)
 
