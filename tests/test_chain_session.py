@@ -237,7 +237,9 @@ def test_an_optional_step_failure_keeps_the_chain_going(tmp_path: Path) -> None:
         ("a", "failed"),
         ("b", "ok"),
     ]
-    assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
+    # a and b are independent here, and run_dag starts independent steps
+    # concurrently (docs/agent-auto.md §3.5): only "both ran" is contracted.
+    assert sorted(call["pipeline"] for call in runner.calls) == ["step-a", "step-b"]
 
 
 def test_each_step_resumes_from_its_own_work_directory(tmp_path: Path) -> None:
