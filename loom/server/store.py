@@ -1512,23 +1512,44 @@ class SessionStore:
                 raise
         return cursor.rowcount > 0
 
-    def _assert_deletable(self, session_id: str) -> None:
-        """Refuse deletion while a side effect may still be running."""
+    def deletion_blockers(self, session_id: str) -> list[str]:
+        """Reasons delete_session would refuse this session right now.
+
+        Codes, not prose, so retention can mark a session with a live side
+        effect as protected in its dry-run manifest instead of advertising it
+        as reclaimable and discovering the refusal only while deleting.
+        """
+        with self._lock:
+            open_runs, live_lease = self._deletion_state(session_id)
+        reasons: list[str] = []
+        if open_runs > 0:
+            reasons.append("open_runs")
+        if live_lease:
+            reasons.append("live_lease")
+        return reasons
+
+    def _deletion_state(self, session_id: str) -> tuple[int, bool]:
+        """(open RunRecord count, live lease) — the two refusal conditions."""
         placeholders = ", ".join("?" for _ in _OPEN_RUN_STATE_VALUES)
         open_runs = self._conn.execute(
             f"SELECT COUNT(*) AS n FROM runs WHERE session_id = ? AND state IN ({placeholders})",
             (session_id, *_OPEN_RUN_STATE_VALUES),
         ).fetchone()["n"]
-        if int(open_runs) > 0:
-            raise ValueError(
-                f"session {session_id} still has {int(open_runs)} open RunRecord(s);"
-                " cancel them or pass force=True"
-            )
         lease = self._conn.execute(
             "SELECT expires_at FROM execution_leases WHERE session_id = ?",
             (session_id,),
         ).fetchone()
-        if lease is not None and lease["expires_at"] > _now():
+        return int(open_runs), lease is not None and lease["expires_at"] > _now()
+
+    def _assert_deletable(self, session_id: str) -> None:
+        """Refuse deletion while a side effect may still be running."""
+        open_runs, live_lease = self._deletion_state(session_id)
+        if open_runs > 0:
+            raise ValueError(
+                f"session {session_id} still has {open_runs} open RunRecord(s);"
+                " cancel them or pass force=True"
+            )
+        if live_lease:
             raise ValueError(
                 f"session {session_id} holds a live execution lease; release it or pass force=True"
             )

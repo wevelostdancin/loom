@@ -21,7 +21,7 @@ from loom.pilot import (
     validate_analysis_inputs,
     validate_data_dir,
 )
-from loom.pilot.retention import sweep
+from loom.pilot.retention import build_manifest, sweep
 from loom.provenance.report import mode_notice
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec
@@ -408,7 +408,7 @@ def test_demo_creates_reproduce_session(pilot_app) -> None:
 
 
 def test_retention_sweep_records_a_session_the_store_refuses_to_delete(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = SessionStore(str(tmp_path / "retention.db"))
     config = LoomConfig(
@@ -426,6 +426,13 @@ def test_retention_sweep_records_a_session_the_store_refuses_to_delete(
             )
             store._conn.commit()
         assert store.claim_execution("s1", "owner-a", "boot-a", 3600) is True
+        artifact = Path(config.artifact_root) / "runs" / "s1" / "result.txt"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_text("keep me", encoding="utf-8")
+        # The race the ordering must survive: the manifest snapshot predates the
+        # lease claim, so the sweep reaches delete_session before believing the
+        # session is protected.
+        monkeypatch.setattr(store, "deletion_blockers", lambda session_id: [])
 
         manifest = sweep(
             store, config, actor="pilot-tester", older_than_days=1, confirm=True, dry_run=False
@@ -435,5 +442,83 @@ def test_retention_sweep_records_a_session_the_store_refuses_to_delete(
         assert [item["session_id"] for item in manifest["failed"]] == ["s1"]
         assert "lease" in manifest["failed"][0]["error"]
         assert store.get_session("s1") is not None
+        # A refused deletion must not have touched the results it refused to lose.
+        assert artifact.exists()
+    finally:
+        store.close()
+
+
+def test_retention_manifest_protects_a_session_with_a_live_lease(tmp_path: Path) -> None:
+    store = SessionStore(str(tmp_path / "retention.db"))
+    config = LoomConfig(
+        db_path=str(tmp_path / "retention.db"),
+        artifact_root=str(tmp_path / "runs"),
+        actor="pilot-tester",
+    )
+    try:
+        store.create_session("s1", source="cli")
+        store.update_status("s1", "done")
+        old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+        with store._lock:
+            store._conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE session_id = 's1'", (old,)
+            )
+            store._conn.commit()
+        assert store.claim_execution("s1", "owner-a", "boot-a", 3600) is True
+
+        manifest = build_manifest(store, config, older_than_days=1)
+
+        item = next(row for row in manifest["items"] if row["session_id"] == "s1")
+        assert item["protected"] is True
+        assert item["reasons"] == ["live_lease"]
+        assert manifest["reclaimable_bytes"] == 0
+
+        applied = sweep(
+            store, config, actor="pilot-tester", older_than_days=1, confirm=True, dry_run=False
+        )
+        assert applied["deleted"] == []
+        assert applied["failed"] == []
+        assert store.get_session("s1") is not None
+    finally:
+        store.close()
+
+
+def test_retention_reports_artifacts_left_behind_by_a_failed_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SessionStore(str(tmp_path / "retention.db"))
+    config = LoomConfig(
+        db_path=str(tmp_path / "retention.db"),
+        artifact_root=str(tmp_path / "runs"),
+        actor="pilot-tester",
+    )
+    try:
+        store.create_session("s1", source="cli")
+        store.update_status("s1", "done")
+        old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+        with store._lock:
+            store._conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE session_id = 's1'", (old,)
+            )
+            store._conn.commit()
+        artifact = Path(config.artifact_root) / "runs" / "s1" / "result.txt"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_text("keep me", encoding="utf-8")
+
+        def boom(path: Path) -> None:
+            raise OSError("disk busy")
+
+        monkeypatch.setattr("loom.pilot.retention.shutil.rmtree", boom)
+
+        manifest = sweep(
+            store, config, actor="pilot-tester", older_than_days=1, confirm=True, dry_run=False
+        )
+
+        # The row is gone, but leftover bytes are reported instead of a silent pass.
+        assert manifest["deleted"] == []
+        assert manifest["failed"][0]["session_id"] == "s1"
+        assert "artifacts remain" in manifest["failed"][0]["error"]
+        assert store.get_session("s1") is None
+        assert artifact.exists()
     finally:
         store.close()

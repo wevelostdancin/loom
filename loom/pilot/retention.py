@@ -76,6 +76,9 @@ def build_manifest(
             reasons.append("legal_hold")
         if int(row.get("active_shares") or 0) > 0:
             reasons.append("active_share_link")
+        # A session the store would refuse to delete is not reclaimable: say so
+        # in the dry run instead of discovering it mid-purge.
+        reasons.extend(store.deletion_blockers(str(row["session_id"])))
         try:
             size = _dir_size(_session_dir(config, str(row["session_id"])))
         except ValueError:
@@ -133,7 +136,8 @@ def sweep(
     Returns:
         The manifest plus deleted / failed session ids. A session the store
         refuses to delete (open RunRecord or a live execution lease) is
-        recorded under failed and does not abort the remaining purge.
+        recorded under failed before any artifact is removed, and does not
+        abort the remaining purge.
     """
     manifest = build_manifest(store, config, older_than_days=older_than_days)
     if dry_run or not confirm:
@@ -148,15 +152,25 @@ def sweep(
         if item["protected"]:
             continue
         session_id = str(item["session_id"])
-        path = _session_dir(config, session_id)
         try:
+            # The store decides before any byte is removed: a refusal (open run
+            # or live lease) must never cost the results it refused to delete.
+            store.delete_session(session_id)
+        except ValueError as exc:
+            failed.append({"session_id": session_id, "error": str(exc)})
+            continue
+        try:
+            path = _session_dir(config, session_id)
             if path.is_dir():
                 shutil.rmtree(path)
-            store.delete_session(session_id)
         except (OSError, ValueError) as exc:
-            # The store refuses to delete a session with open runs or a live
-            # execution lease; one active run must not abort the whole purge.
-            failed.append({"session_id": session_id, "error": str(exc)})
+            # The row is gone; leftover bytes are reported, never a silent pass.
+            failed.append(
+                {
+                    "session_id": session_id,
+                    "error": f"session row deleted, artifacts remain: {exc}",
+                }
+            )
             continue
         store.add_audit(
             actor,
