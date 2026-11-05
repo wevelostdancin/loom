@@ -168,3 +168,71 @@ def test_allocated_sequences_are_per_session(
     with first.write_transaction() as conn:
         assert first.next_session_seq("s1", SequenceTable.EVENTS) == 3
         conn.execute("DELETE FROM events WHERE seq = 3 AND session_id = 's1'")
+
+
+def test_nested_write_transactions_commit_at_the_outer_boundary(db: str) -> None:
+    store = SessionStore(db)
+    try:
+        store.create_session("s1", source="interactive")
+        with store.write_transaction():
+            first = store.append_event("s1", "stage", "{}")
+            with store.write_transaction():
+                second = store.append_event("s1", "stage", "{}")
+        assert (first, second) == (1, 2)
+    finally:
+        store.close()
+
+    reopened = SessionStore(db)
+    try:
+        assert [event["seq"] for event in reopened.get_events("s1")] == [1, 2]
+    finally:
+        reopened.close()
+
+
+def test_nested_failure_rolls_back_only_the_inner_block(db: str) -> None:
+    store = SessionStore(db)
+    try:
+        store.create_session("s1", source="interactive")
+        with store.write_transaction():
+            store.append_event("s1", "stage", '{"n": 1}')
+            with pytest.raises(RuntimeError, match="inner"), store.write_transaction():
+                store.append_event("s1", "stage", '{"n": 2}')
+                raise RuntimeError("inner")
+            store.append_event("s1", "stage", '{"n": 3}')
+
+        events = store.get_events("s1")
+        assert [event["seq"] for event in events] == [1, 2]
+        assert [event["payload"] for event in events] == ['{"n": 1}', '{"n": 3}']
+    finally:
+        store.close()
+
+
+def test_outer_transaction_rolls_back_an_unowned_implicit_transaction(db: str) -> None:
+    """A leftover transaction from legacy code must not be committed by a new write."""
+    store = SessionStore(db)
+    try:
+        store.create_session("s1", source="interactive")
+        store._conn.execute("INSERT INTO sessions (session_id, status) VALUES ('ghost', 'pending')")
+        assert store._conn.in_transaction is True
+
+        with store.write_transaction():
+            store.append_event("s1", "stage", "{}")
+
+        assert store.get_session("ghost") is None
+        assert [event["seq"] for event in store.get_events("s1")] == [1]
+    finally:
+        store.close()
+
+
+def test_legacy_writer_does_not_commit_an_outer_transaction_early(db: str) -> None:
+    store = SessionStore(db)
+    try:
+        store.create_session("s1", source="interactive")
+        with pytest.raises(RuntimeError, match="abort"), store.write_transaction():
+            store.add_artifact("s1", "report", "sessions/s1/report.md")
+            assert store._conn.in_transaction is True
+            raise RuntimeError("abort")
+        # The legacy execute+commit stayed inside the outer block and rolled back.
+        assert store.get_artifacts("s1") == []
+    finally:
+        store.close()

@@ -95,9 +95,16 @@ class PlanStore:
                         f"plan {plan.plan_id} revision {plan.revision} already exists"
                         " with a different body"
                     )
-                # Already stored: idempotent. Activating a superseded revision
-                # would move the pointer backwards, so leave it alone.
-                return plan.plan_id
+                if (
+                    session["active_plan_id"] == plan.plan_id
+                    and session["active_plan_revision"] == plan.revision
+                ):
+                    # The already-active exact revision: idempotent.
+                    return plan.plan_id
+                raise PlanConflict(
+                    f"plan {plan.plan_id} revision {plan.revision} is stored but"
+                    " superseded; refusing to reactivate an older revision"
+                )
 
             if _open_run_count(conn, plan.session_id) > 0:
                 raise PlanConflict(

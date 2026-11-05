@@ -14,12 +14,18 @@ import sqlite3
 import threading
 import time
 from collections.abc import Generator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from loom.execution.ledger import InputManifest, RunLedger, RunState
+from loom.execution.ledger import (
+    InputManifest,
+    RunLedger,
+    RunOwnershipError,
+    RunState,
+)
 from loom.execution.models import ExecutionPlan, PlanLimits, PlanStep, canonical_json, seal_plan
 from loom.execution.plan_store import PlanConflict, PlanNotFound, PlanStore
 from loom.server.store import SessionStore
@@ -295,9 +301,8 @@ def test_expired_lease_can_be_reclaimed_only_after_the_owner_is_stale(tmp_path: 
         second.close()
 
 
-def test_adoption_transfers_open_runs_and_records_the_previous_owner(
-    store: SessionStore, plans: PlanStore, tmp_path: Path
-) -> None:
+def _dead_running_run(store: SessionStore, plans: PlanStore, tmp_path: Path) -> Any:
+    """One running run owned by a previous boot, plus a terminal sibling."""
     store.create_session("s1", source="interactive")
     plan = make_plan()
     plans.save(plan)
@@ -307,8 +312,48 @@ def test_adoption_transfers_open_runs_and_records_the_previous_owner(
     dead.mark_running(open_run.run_id, 4242)
     terminal = dead.prepare(plan, plan.steps[0], 2, str(tmp_path / "done"), InputManifest.empty())
     dead.finish(terminal.run_id, RunState.FAILED, {"error": "x"}, 1)
+    return open_run, terminal
 
+
+def _backdate_heartbeat(store: SessionStore, run_id: str) -> None:
+    stale = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+    store._conn.execute("UPDATE runs SET heartbeat_at = ? WHERE run_id = ?", (stale, run_id))
+    store._conn.commit()
+
+
+def test_adoption_requires_the_live_lease_and_a_stale_heartbeat(
+    store: SessionStore, plans: PlanStore, tmp_path: Path
+) -> None:
+    open_run, _terminal = _dead_running_run(store, plans, tmp_path)
     fresh = RunLedger(store, owner_instance_id="owner-b", boot_id="boot-b")
+
+    with pytest.raises(RunOwnershipError, match="lease"):
+        fresh.adopt_stale_runs("s1", "owner-b", "boot-b")
+
+    assert store.claim_execution("s1", "owner-c", "boot-c", 60) is True
+    with pytest.raises(RunOwnershipError, match="lease"):
+        fresh.adopt_stale_runs("s1", "owner-b", "boot-b")
+    assert store.release_execution("s1", "owner-c", "boot-c") is True
+
+    assert store.claim_execution("s1", "owner-b", "boot-b", 60) is True
+    # A fresh heartbeat means the old owner may still be alive: refuse.
+    with pytest.raises(RunOwnershipError, match="live"):
+        fresh.adopt_stale_runs("s1", "owner-b", "boot-b")
+    assert fresh.get(open_run.run_id).owner_instance_id == "owner-a"
+
+    _backdate_heartbeat(store, open_run.run_id)
+    adopted = fresh.adopt_stale_runs("s1", "owner-b", "boot-b")
+    assert [record.run_id for record in adopted] == [open_run.run_id]
+
+
+def test_adoption_transfers_open_runs_and_records_the_previous_owner(
+    store: SessionStore, plans: PlanStore, tmp_path: Path
+) -> None:
+    open_run, terminal = _dead_running_run(store, plans, tmp_path)
+    _backdate_heartbeat(store, open_run.run_id)
+    assert store.claim_execution("s1", "owner-b", "boot-b", 60) is True
+    fresh = RunLedger(store, owner_instance_id="owner-b", boot_id="boot-b")
+
     adopted = fresh.adopt_stale_runs("s1", "owner-b", "boot-b")
 
     assert [record.run_id for record in adopted] == [open_run.run_id]
@@ -391,3 +436,81 @@ def test_plan_hash_from_the_row_is_verified_against_the_body(
 
     with pytest.raises(ValueError, match="plan_hash"):
         plans.load(plan.plan_id, plan.revision)
+
+
+def test_saving_a_stored_but_superseded_revision_is_rejected(
+    store: SessionStore, plans: PlanStore
+) -> None:
+    store.create_session("s1", source="interactive")
+    first = make_plan()
+    plans.save(first)
+    second = make_plan(revision=2, params={"min_quality": 30})
+    plans.save(second)
+
+    with pytest.raises(PlanConflict, match="superseded"):
+        plans.save(first)
+
+    assert plans.active_for_session("s1") == second
+
+
+def test_a_caught_legacy_error_does_not_poison_later_durable_writes(tmp_path: Path) -> None:
+    """The reproduced leak: duplicate insert, caught, then new-style writes.
+
+    Before the rollback guard the shared connection kept an implicit
+    transaction, so plan/run/event writes joined it and were never committed;
+    reopening then saw nothing and a second initialization could hit a lock.
+    """
+    db = str(tmp_path / "loom.db")
+    store = SessionStore(db)
+    plan = make_plan()
+    run_id = ""
+    try:
+        store.create_session("s1", source="interactive")
+        with pytest.raises(sqlite3.IntegrityError):
+            store.create_session("s1", source="interactive")
+
+        plans = PlanStore(store)
+        plans.save(plan)
+        ledger = RunLedger(store, owner_instance_id="owner-a", boot_id="boot-a")
+        record = ledger.prepare(
+            plan, plan.steps[0], 1, str(tmp_path / "attempt-1"), InputManifest.empty()
+        )
+        run_id = record.run_id
+        ledger.mark_launch_lock(run_id, str(tmp_path / "attempt-1" / "launch.lock"))
+        ledger.mark_running(run_id, 123)
+        store.append_event("s1", "stage", "{}")
+    finally:
+        store.close()
+
+    reopened = SessionStore(db)
+    try:
+        assert reopened._conn.execute("SELECT COUNT(*) AS n FROM plans").fetchone()["n"] == 1
+        row = reopened._conn.execute(
+            "SELECT state FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        assert row["state"] == "running"
+        events = reopened.get_events("s1")
+        assert [event["kind"] for event in events] == ["stage"]
+    finally:
+        reopened.close()
+
+
+def test_delete_session_refuses_open_runs_and_a_live_lease(
+    store: SessionStore, plans: PlanStore, tmp_path: Path
+) -> None:
+    store.create_session("s1", source="interactive")
+    plan = make_plan()
+    plans.save(plan)
+    ledger = RunLedger(store, owner_instance_id="owner-a", boot_id="boot-a")
+    record = ledger.prepare(plan, plan.steps[0], 1, str(tmp_path / "w"), InputManifest.empty())
+
+    with pytest.raises(ValueError, match="open RunRecord"):
+        store.delete_session("s1")
+
+    ledger.finish(record.run_id, RunState.FAILED, {"error": "x"}, 1)
+    assert store.claim_execution("s1", "owner-a", "boot-a", 60) is True
+    with pytest.raises(ValueError, match="lease"):
+        store.delete_session("s1")
+
+    assert store.release_execution("s1", "owner-a", "boot-a") is True
+    assert store.delete_session("s1") is True

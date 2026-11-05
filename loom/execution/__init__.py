@@ -18,6 +18,7 @@ from loom.execution.ledger import (
     VerificationState,
     build_input_manifest,
     compute_idempotency_key,
+    new_boot_id,
 )
 from loom.execution.models import (
     OPEN_RUN_STATES,
@@ -70,6 +71,7 @@ __all__ = [
     "compile_explicit_pipeline",
     "compile_single_pipeline",
     "compute_idempotency_key",
+    "new_boot_id",
     "pipeline_content_hash",
     "validate_plan",
 ]

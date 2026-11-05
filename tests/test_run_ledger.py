@@ -375,7 +375,9 @@ def test_verification_can_be_invalidated_without_rewriting_execution_history(
     finished = run_to_success(ledger, record)
     operator = RunLedger(store)
 
-    invalidated = operator.mark_verification(finished.run_id, VerificationState.INVALID)
+    invalidated = operator.mark_verification(
+        finished.run_id, VerificationState.INVALID, actor="recovery-1"
+    )
 
     assert invalidated.verification_state == VerificationState.INVALID
     assert invalidated.state == RunState.SUCCEEDED
@@ -388,6 +390,12 @@ def test_verification_can_be_invalidated_without_rewriting_execution_history(
     payload = json.loads(events[0]["payload"])
     assert payload["run_id"] == finished.run_id
     assert payload["previous_verification"] == "verified"
+    assert payload["actor"] == "recovery-1"
+    audit = store.list_audit(session_id="s1")
+    assert any(
+        row["actor"] == "recovery-1" and row["action"] == "verification_invalidated"
+        for row in audit
+    )
     # Invalid verification cannot be resurrected.
     with pytest.raises(RunStateError, match="verification"):
         operator.mark_verification(finished.run_id, VerificationState.VERIFIED)
@@ -477,10 +485,18 @@ def test_delete_session_removes_plans_runs_facts_and_leases(
     store.create_session("s1", source="interactive")
     plan = make_plan()
     plans.save(plan)
-    prepare(ledger, plan, tmp_path / "attempt-1")
+    record = prepare(ledger, plan, tmp_path / "attempt-1")
     store.set_fact("s1", "decision", {"action": "auto"})
     assert store.claim_execution("s1", "owner-a", "boot-a", 60) is True
 
+    with pytest.raises(ValueError, match="open RunRecord"):
+        store.delete_session("s1")
+
+    ledger.finish(record.run_id, RunState.FAILED, {"error": "x"}, 1)
+    with pytest.raises(ValueError, match="lease"):
+        store.delete_session("s1")
+
+    assert store.release_execution("s1", "owner-a", "boot-a") is True
     assert store.delete_session("s1") is True
 
     for table in ("plans", "runs", "session_facts", "execution_leases"):
@@ -588,3 +604,130 @@ def test_release_owner_allows_a_new_claim(
     other = RunLedger(store, owner_instance_id="owner-b", boot_id="boot-b")
     assert other.claim_owner(record.run_id, "owner-b", "boot-b") is True
     assert other.mark_running(record.run_id, 12).owner_instance_id == "owner-b"
+
+
+def test_operator_cancel_can_stop_a_foreign_live_run(
+    store: SessionStore, plans: PlanStore, ledger: RunLedger, tmp_path: Path
+) -> None:
+    store.create_session("s1", source="interactive")
+    plan = make_plan()
+    plans.save(plan)
+    record = prepare(ledger, plan, tmp_path / "attempt-1")
+    ledger.mark_launch_lock(record.run_id, f"{record.work_dir}/launch.lock")
+    ledger.mark_running(record.run_id, 4242)
+    operator = RunLedger(store)
+
+    cancelled = operator.cancel(record.run_id, "operator-1")
+
+    assert cancelled.state == RunState.CANCELLED
+    assert cancelled.finished_at is not None
+    # Provenance keeps the original owner/pid; cancellation is attributed.
+    assert cancelled.owner_instance_id == "owner-a"
+    assert cancelled.pid == 4242
+    audit = store.list_audit(session_id="s1")
+    assert any(row["actor"] == "operator-1" and row["action"] == "cancel_run" for row in audit)
+    events = [e for e in store.get_events("s1") if e["kind"] == "run_cancelled"]
+    assert len(events) == 1
+    payload = json.loads(events[0]["payload"])
+    assert payload["actor"] == "operator-1"
+    assert payload["previous_state"] == "running"
+
+    with pytest.raises(RunStateError, match="terminal"):
+        operator.cancel(record.run_id, "operator-1")
+    with pytest.raises(ValueError, match="actor"):
+        operator.cancel(record.run_id, "")
+
+
+def test_release_owner_never_clears_a_terminal_row(
+    store: SessionStore, plans: PlanStore, ledger: RunLedger, tmp_path: Path
+) -> None:
+    store.create_session("s1", source="interactive")
+    plan = make_plan()
+    plans.save(plan)
+    record = prepare(ledger, plan, tmp_path / "attempt-1")
+    ledger.finish(record.run_id, RunState.FAILED, {"error": "x"}, 1)
+
+    assert ledger.release_owner(record.run_id) is False
+    assert ledger.get(record.run_id).owner_instance_id == "owner-a"
+
+
+def test_find_filters_by_owner_and_boot(
+    store: SessionStore, plans: PlanStore, ledger: RunLedger, tmp_path: Path
+) -> None:
+    store.create_session("s1", source="interactive")
+    plan = make_plan()
+    plans.save(plan)
+    record = prepare(ledger, plan, tmp_path / "attempt-1")
+
+    assert ledger.find(owner_instance_id="owner-a") == record
+    assert ledger.find(boot_id="boot-a") == record
+    assert ledger.find(owner_instance_id="other") is None
+
+
+def test_mark_verification_verified_rejects_an_interrupted_run(
+    store: SessionStore, plans: PlanStore, ledger: RunLedger, tmp_path: Path
+) -> None:
+    store.create_session("s1", source="interactive")
+    plan = make_plan()
+    plans.save(plan)
+    record = prepare(ledger, plan, tmp_path / "attempt-1")
+    ledger.finish(record.run_id, RunState.INTERRUPTED, {"reason": "live pid"}, None)
+
+    with pytest.raises(RunStateError, match="interrupted"):
+        ledger.mark_verification(record.run_id, VerificationState.VERIFIED)
+    assert ledger.get(record.run_id).verification_state == VerificationState.UNVERIFIED
+
+
+def test_supplied_idempotency_key_cannot_be_reused_for_another_attempt(
+    store: SessionStore, plans: PlanStore, ledger: RunLedger, tmp_path: Path
+) -> None:
+    store.create_session("s1", source="interactive")
+    plan = make_plan()
+    plans.save(plan)
+    first = prepare(ledger, plan, tmp_path / "attempt-1")
+
+    with pytest.raises(RunConflict, match="key"):
+        prepare(
+            ledger,
+            plan,
+            tmp_path / "attempt-2",
+            attempt=2,
+            idempotency_key=first.idempotency_key,
+        )
+    second = prepare(ledger, plan, tmp_path / "attempt-2", attempt=2)
+    assert second.run_id != first.run_id
+
+
+def test_prepare_rejects_a_superseded_plan_revision(
+    store: SessionStore, plans: PlanStore, ledger: RunLedger, tmp_path: Path
+) -> None:
+    store.create_session("s1", source="interactive")
+    plan = make_plan()
+    plans.save(plan)
+    first = prepare(ledger, plan, tmp_path / "attempt-1")
+    run_to_success(ledger, first)
+    replan = make_plan(revision=2, params={"min_quality": 30})
+    plans.save(replan)
+
+    with pytest.raises(RunConflict, match="active"):
+        prepare(ledger, plan, tmp_path / "attempt-2", attempt=2)
+
+    replayed = ledger.prepare(
+        plan,
+        plan.steps[0],
+        2,
+        str(tmp_path / "attempt-2"),
+        InputManifest.empty(),
+        allow_superseded=True,
+    )
+    assert replayed.plan_id == plan.plan_id
+    assert replayed.attempt == 2
+    assert replayed.state == RunState.PRELAUNCH
+
+
+def test_new_boot_id_is_fresh_per_call() -> None:
+    from loom.execution.ledger import new_boot_id
+
+    first = new_boot_id()
+    assert first
+    assert first != new_boot_id()

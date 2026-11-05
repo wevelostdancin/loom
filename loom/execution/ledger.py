@@ -16,8 +16,9 @@ import hashlib
 import json
 import os
 import sqlite3
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -48,12 +49,28 @@ __all__ = [
     "VerificationState",
     "build_input_manifest",
     "compute_idempotency_key",
+    "new_boot_id",
 ]
+
+
+#: A run heartbeat older than this means its owner is stale enough to adopt.
+#: A caller may override it explicitly with adopt_stale_runs(stale_before=...).
+DEFAULT_STALE_AFTER_SECONDS = 60.0
 
 
 def _now() -> str:
     """Current time as an ISO-8601 UTC string."""
     return datetime.now(UTC).isoformat()
+
+
+def new_boot_id() -> str:
+    """Generate a fresh per-process boot id.
+
+    Every process start must generate a NEW id: ownership adoption treats a
+    different boot_id as a previous process and refuses to mistake a restart
+    on the same machine for the same boot. Do not reuse a hostname or pid.
+    """
+    return uuid.uuid4().hex
 
 
 class LedgerError(RuntimeError):
@@ -417,6 +434,8 @@ class RunLedger:
         step_id: str | None = None,
         attempt: int | None = None,
         tool_call_id: str | None = None,
+        owner_instance_id: str | None = None,
+        boot_id: str | None = None,
     ) -> RunRecord | None:
         """Find the first run matching the given filters, or None.
 
@@ -433,6 +452,8 @@ class RunLedger:
             "step_id": step_id,
             "attempt": attempt,
             "tool_call_id": tool_call_id,
+            "owner_instance_id": owner_instance_id,
+            "boot_id": boot_id,
         }
         clauses: list[str] = []
         params: list[Any] = []
@@ -474,17 +495,25 @@ class RunLedger:
         tool_call_id: str | None = None,
         profile_hash: str | None = None,
         config_hash: str | None = None,
+        allow_superseded: bool = False,
     ) -> RunRecord:
         """Create (or return) the write-ahead record of one side effect.
 
-        The plan revision must already be stored; the work dir is fixed here,
-        before any launch. Repeating the call with the same idempotency key
-        returns the existing row and never creates a second side effect.
+        The plan revision must already be stored AND active; an old revision is
+        refused unless allow_superseded=True marks an explicit replay (recovery
+        of an already started side effect, never a fresh launch). The work dir
+        is fixed here, before any launch. Repeating the call with the same
+        idempotency key returns the existing row and never creates a second
+        side effect; a key that belongs to another attempt/step/input shape is
+        refused instead of silently returning that other run.
+
+        request is stored verbatim as request_json. Callers must not put
+        provider secrets there; redaction of provider payloads is Task 4.
 
         Raises:
             RunNotFound: The plan revision is not stored.
-            RunConflict: The plan body drifted, or this attempt already exists
-                with a different idempotency key.
+            RunConflict: The plan body drifted, the revision is superseded, or
+                this attempt/key already exists with a different shape.
 
         """
         plan.verify_integrity()
@@ -524,11 +553,38 @@ class RunLedger:
                 raise RunConflict(
                     f"plan {plan.plan_id} revision {plan.revision} does not match the stored body"
                 )
+            session = conn.execute(
+                "SELECT active_plan_id, active_plan_revision FROM sessions WHERE session_id = ?",
+                (plan.session_id,),
+            ).fetchone()
+            if session is None:
+                raise RunNotFound(f"unknown session: {plan.session_id}")
+            if not allow_superseded and (
+                session["active_plan_id"] != plan.plan_id
+                or session["active_plan_revision"] != plan.revision
+            ):
+                raise RunConflict(
+                    f"plan {plan.plan_id} revision {plan.revision} is not the active"
+                    f" revision of session {plan.session_id}; pass allow_superseded"
+                    " for an explicit replay of a superseded plan"
+                )
 
             existing = conn.execute(
                 "SELECT * FROM runs WHERE idempotency_key = ?", (key,)
             ).fetchone()
             if existing is not None:
+                if (
+                    existing["session_id"] != plan.session_id
+                    or existing["plan_id"] != plan.plan_id
+                    or int(existing["revision"]) != plan.revision
+                    or existing["step_id"] != step_obj.id
+                    or int(existing["attempt"]) != attempt
+                    or existing["inputs_hash"] != manifest.aggregate
+                ):
+                    raise RunConflict(
+                        f"idempotency key {key} belongs to a different run shape;"
+                        " a key cannot be reused across attempts, steps or inputs"
+                    )
                 return _row_to_record(existing)
 
             collision = conn.execute(
@@ -619,30 +675,70 @@ class RunLedger:
             return cursor.rowcount > 0
 
     def release_owner(self, run_id: str) -> bool:
-        """Drop this ledger's ownership, letting another owner claim the run."""
+        """Drop ownership of an OPEN run, letting another owner claim it.
+
+        Terminal rows keep their owner for provenance: release is a no-op
+        (False) there, never a rewrite of execution history.
+        """
         owner, boot = self._require_owner()
+        states = sorted(state.value for state in OPEN_RUN_STATES)
+        placeholders = ", ".join("?" for _ in states)
         with self._store.write_transaction() as conn:
             cursor = conn.execute(
                 "UPDATE runs SET owner_instance_id = NULL, boot_id = NULL, updated_at = ?"
-                " WHERE run_id = ? AND owner_instance_id = ? AND boot_id = ?",
-                (_now(), run_id, owner, boot),
+                f" WHERE run_id = ? AND owner_instance_id = ? AND boot_id = ?"
+                f" AND state IN ({placeholders})",
+                (_now(), run_id, owner, boot, *states),
             )
             return cursor.rowcount > 0
 
     def adopt_stale_runs(
-        self, session_id: str, new_owner: str, new_boot_id: str
+        self,
+        session_id: str,
+        new_owner: str,
+        new_boot_id: str,
+        *,
+        stale_before: str | None = None,
     ) -> list[RunRecord]:
-        """Transfer open runs of a dead boot to the new owner after lease claim.
+        """Transfer genuinely stale open runs to the new owner after lease claim.
 
-        The caller must hold the execution lease for the session. Every transfer
-        appends an audit event that records the previous owner and boot.
+        The caller must already hold the LIVE execution lease for the session;
+        the ledger verifies owner, boot and expiry. A run is adoptable only when
+        its boot_id differs AND its heartbeat is older than stale_before
+        (default: now minus DEFAULT_STALE_AFTER_SECONDS). A fresh heartbeat
+        means the old owner may still be alive, so adoption is refused instead
+        of duplicating the side effect.
+
+        new_boot_id must be a fresh per-process id (see new_boot_id()), so a
+        restart on the same machine is recognizably a different boot. Every
+        transfer appends a run_adopted event recording the previous owner.
         """
         if not new_owner or not new_boot_id:
             raise ValueError("adoption needs a non-empty owner and boot id")
         states = sorted(state.value for state in OPEN_RUN_STATES)
         placeholders = ", ".join("?" for _ in states)
         adopted: list[RunRecord] = []
+        now = _now()
+        cutoff = (
+            stale_before
+            or (datetime.now(UTC) - timedelta(seconds=DEFAULT_STALE_AFTER_SECONDS)).isoformat()
+        )
         with self._store.write_transaction() as conn:
+            lease = conn.execute(
+                "SELECT owner_instance_id, boot_id, expires_at FROM execution_leases"
+                " WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if (
+                lease is None
+                or lease["owner_instance_id"] != new_owner
+                or lease["boot_id"] != new_boot_id
+                or lease["expires_at"] <= now
+            ):
+                raise RunOwnershipError(
+                    f"adoption of session {session_id} requires the live execution"
+                    f" lease held by {new_owner}/{new_boot_id}"
+                )
             rows = conn.execute(
                 "SELECT * FROM runs WHERE session_id = ?"
                 f" AND state IN ({placeholders})"
@@ -650,7 +746,13 @@ class RunLedger:
                 " ORDER BY created_at, run_id",
                 (session_id, *states, new_boot_id),
             ).fetchall()
-            now = _now()
+            for row in rows:
+                if row["heartbeat_at"] is not None and row["heartbeat_at"] > cutoff:
+                    raise RunOwnershipError(
+                        f"run {row['run_id']} still has a fresh heartbeat"
+                        f" ({row['heartbeat_at']}); refusing to adopt a possibly"
+                        " live owner"
+                    )
             for row in rows:
                 conn.execute(
                     "UPDATE runs SET owner_instance_id = ?, boot_id = ?,"
@@ -746,13 +848,24 @@ class RunLedger:
             )
             return _row_to_record(self._row(conn, run_id))
 
-    def mark_verification(self, run_id: str, state: VerificationState | str) -> RunRecord:
+    def mark_verification(
+        self,
+        run_id: str,
+        state: VerificationState | str,
+        *,
+        actor: str | None = None,
+    ) -> RunRecord:
         """Set verification; invalidating a terminal run is allowed and audited.
 
         Verified -> invalid is the fail-closed path when outputs disappeared or
-        changed. Invalid is final: it can never be resurrected into verified.
+        changed; it requires an actor, who is written to both the audit trail
+        and the session event. Invalid is final and can never be resurrected.
+        Verified may not be set on an interrupted run: that outcome needs human
+        reconciliation first.
         """
         target = VerificationState(state)
+        if target is VerificationState.INVALID and (not actor or not actor.strip()):
+            raise ValueError("mark_verification(invalid) needs a non-empty actor")
         with self._store.write_transaction() as conn:
             row = self._row(conn, run_id)
             current = VerificationState(row["verification_state"])
@@ -766,24 +879,33 @@ class RunLedger:
                     "UPDATE runs SET verification_state = ?, updated_at = ? WHERE run_id = ?",
                     (VerificationState.INVALID.value, now, run_id),
                 )
-                self._store.append_event(
-                    row["session_id"],
-                    "run_verification_invalidated",
-                    canonical_json(
-                        {
-                            "run_id": run_id,
-                            "plan_id": row["plan_id"],
-                            "revision": int(row["revision"]),
-                            "step_id": row["step_id"],
-                            "attempt": int(row["attempt"]),
-                            "previous_verification": current.value,
-                        }
-                    ),
+                detail = canonical_json(
+                    {
+                        "run_id": run_id,
+                        "plan_id": row["plan_id"],
+                        "revision": int(row["revision"]),
+                        "step_id": row["step_id"],
+                        "attempt": int(row["attempt"]),
+                        "previous_verification": current.value,
+                        "actor": actor,
+                    }
                 )
+                conn.execute(
+                    "INSERT INTO audit (actor, action, session_id, detail, created_at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (actor, "verification_invalidated", row["session_id"], detail, now),
+                )
+                self._store.append_event(row["session_id"], "run_verification_invalidated", detail)
                 return _row_to_record(self._row(conn, run_id))
 
             if current is VerificationState.INVALID:
                 raise RunStateError(f"invalid verification of run {run_id} cannot be resurrected")
+            run_state = RunState(row["state"])
+            if run_state is RunState.INTERRUPTED:
+                raise RunStateError(
+                    f"interrupted run {run_id} cannot be marked verified;"
+                    " reconcile the interrupted outcome first"
+                )
             owner, boot = self._require_owner()
             if (row["owner_instance_id"], row["boot_id"]) != (owner, boot):
                 raise RunOwnershipError(
@@ -905,6 +1027,46 @@ class RunLedger:
                 (actor, "accept_without_exit_code", row["session_id"], detail, now),
             )
             self._store.append_event(row["session_id"], "run_accepted_without_exit_code", detail)
+            return _row_to_record(self._row(conn, run_id))
+
+    def cancel(self, run_id: str, actor: str) -> RunRecord:
+        """Explicit operator cancel of ANY open run, including a foreign live one.
+
+        This is the second intentional exception to the owner-only rule (the
+        first is accept_without_exit_code): an operator must be able to stop a
+        process started before a restart. Only the durable record is written
+        here; killing the process group and clearing the launch lock stays in
+        the Task 8 cancellation path. The actor is recorded in the audit trail
+        and in a run_cancelled session event. Terminal runs cannot be cancelled.
+        """
+        if not actor or not actor.strip():
+            raise ValueError("cancel needs a non-empty actor")
+        with self._store.write_transaction() as conn:
+            row = self._row(conn, run_id)
+            self._assert_not_terminal(row, run_id)
+            previous = RunState(row["state"])
+            now = _now()
+            conn.execute(
+                "UPDATE runs SET state = ?, finished_at = ?, updated_at = ? WHERE run_id = ?",
+                (RunState.CANCELLED.value, now, now, run_id),
+            )
+            detail = canonical_json(
+                {
+                    "run_id": run_id,
+                    "plan_id": row["plan_id"],
+                    "revision": int(row["revision"]),
+                    "step_id": row["step_id"],
+                    "attempt": int(row["attempt"]),
+                    "previous_state": previous.value,
+                    "actor": actor,
+                }
+            )
+            conn.execute(
+                "INSERT INTO audit (actor, action, session_id, detail, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (actor, "cancel_run", row["session_id"], detail, now),
+            )
+            self._store.append_event(row["session_id"], "run_cancelled", detail)
             return _row_to_record(self._row(conn, run_id))
 
     # -- internals -----------------------------------------------------------

@@ -7,12 +7,21 @@ plus the WP3 ``events`` table (monotonic per-session ``seq`` for SSE
 replay, §8). LangGraph checkpoints are owned by ``SqliteSaver``, see
 [loom/server/checkpointer.py](loom/server/checkpointer.py)).
 
-Threading model (documented limitation): a single shared connection
-created with ``check_same_thread=False`` guarded by one ``threading.Lock``
-serializes ALL access (reads included). This is safe for the MVP
-single-process FastAPI app, but NOT for multi-process access to the same
-database file — scale-out requires one connection per process (or per
-request) and relies on WAL for reader/writer concurrency.
+Threading and connection model: one shared connection per store, created
+with ``check_same_thread=False`` and guarded by one ``threading.RLock``
+(reads and writes included; reentrant so PlanStore/RunLedger can compose
+writes through :meth:`SessionStore.write_transaction`). A transaction is
+opened with ``BEGIN IMMEDIATE`` and nested blocks use SAVEPOINTs, so a
+failed write is always rolled back and never poisons the next one. Writers
+on separate connections/processes serialize on SQLite's write lock (WAL
+allows concurrent readers); a caught IntegrityError or SQLITE_BUSY does not
+leave an implicit transaction behind that a later write could silently ride
+on.
+
+Store-level concurrent writers are supported this way, but EXECUTION is not
+multi-process: exactly one execution driver per session is enforced by the
+``execution_leases`` table, not by this lock. Scale-out still needs one
+connection per process and the lease protocol.
 
 ``":memory:"`` is supported for tests; WAL does not apply to in-memory
 databases (sqlite keeps ``journal_mode=memory`` there, without error).
@@ -21,13 +30,14 @@ databases (sqlite keeps ``journal_mode=memory`` there, without error).
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, Concatenate, ParamSpec, TypeVar
 
 __all__ = [
     "AGENT_MODES",
@@ -47,6 +57,16 @@ SESSION_STATUSES = frozenset(
 #: Runtime marker of a session (spec §4.2). It is written once, before a drive:
 #: recovery routes on it instead of guessing from the presence of a plan.
 SESSION_RUNTIMES = frozenset({"agent", "graph"})
+
+#: Run states that still represent a possible side effect. Mirrors
+#: loom.execution.models.OPEN_RUN_STATES; duplicated here as literals so the
+#: store stays importable without the execution package (no import cycle).
+_OPEN_RUN_STATE_VALUES = (
+    "prelaunch",
+    "running",
+    "interrupted",
+    "verified_without_exit_code",
+)
 
 
 class SequenceTable(StrEnum):
@@ -464,6 +484,38 @@ def _fact_payload(text: str) -> dict:
 #: constant is used by the runner service when writing the row.
 COMPUTE_PROVIDER = "compute"
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _rollback_on_error(
+    method: Callable[Concatenate[SessionStore, _P], _R],
+) -> Callable[Concatenate[SessionStore, _P], _R]:
+    """Roll back a legacy write that raises, so the shared connection stays clean.
+
+    Legacy methods execute and commit without an explicit transaction. Without
+    this guard a caught IntegrityError/SQLITE_BUSY leaves an implicit
+    transaction open on the shared connection; the next write_transaction would
+    otherwise join it and never commit (a durability hole). The outer lock is
+    reentrant, so it is still held when the body unwinds and the rollback runs
+    without a window for another thread's transaction to be rolled back.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self: SessionStore, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with self._lock:
+            try:
+                return method(self, *args, **kwargs)
+            except BaseException:
+                # Never double-rollback, and never roll back an enclosing
+                # write_transaction: only an ownerless implicit transaction from
+                # a failed legacy write is cleaned up here.
+                if self._tx_depth == 0 and self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+
+    return wrapper
+
 
 class SessionStore:
     """SQLite-backed session store (tech-spec §11).
@@ -480,6 +532,9 @@ class SessionStore:
         # Reentrant: dependent stores (PlanStore/RunLedger) compose their writes
         # through write_transaction/locked, which re-enter the same lock.
         self._lock = threading.RLock()
+        # Number of our own nested write_transaction blocks; 0 means any open
+        # implicit transaction belongs to a legacy writer and is not ours.
+        self._tx_depth = 0
         with self._lock:
             # WAL for file databases; silently a no-op ("memory") for :memory:.
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -523,23 +578,58 @@ class SessionStore:
     def write_transaction(self) -> Iterator[sqlite3.Connection]:
         """Run one serialized write transaction on the shared connection.
 
-        A nested call joins the outer transaction and is committed (or rolled
-        back) by the outermost block, so PlanStore/RunLedger can compose writes
-        without deadlocking. Callers must not swallow an inner failure inside
-        an outer block: already-applied statements stay pending until the
-        outer block ends.
+        The outermost block takes BEGIN IMMEDIATE and commits (or rolls back)
+        exactly once. A nested block uses a SAVEPOINT, so an inner failure can
+        be rolled back and caught without discarding already-applied outer
+        work; Task 4 composes freeze/verify/finish this way.
+
+        If the connection carries an implicit transaction this store did not
+        open (a legacy writer failed after an execute and its exception was
+        caught), that transaction is rolled back first: it must never be
+        committed by an unrelated later write.
         """
         with self._lock:
-            if self._conn.in_transaction:
-                yield self._conn
+            if self._tx_depth > 0:
+                self._tx_depth += 1
+                savepoint = f"loom_sp_{self._tx_depth}"
+                self._conn.execute(f"SAVEPOINT {savepoint}")
+                try:
+                    yield self._conn
+                except BaseException:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.execute(f"ROLLBACK TO {savepoint}")
+                        self._conn.execute(f"RELEASE {savepoint}")
+                    self._tx_depth -= 1
+                    raise
+                else:
+                    try:
+                        self._conn.execute(f"RELEASE {savepoint}")
+                    finally:
+                        self._tx_depth -= 1
                 return
+
+            if self._conn.in_transaction:
+                self._conn.rollback()
             self._conn.execute("BEGIN IMMEDIATE")
+            self._tx_depth = 1
             try:
                 yield self._conn
                 self._conn.commit()
             except BaseException:
                 self._conn.rollback()
                 raise
+            finally:
+                self._tx_depth = 0
+
+    def _commit(self) -> None:
+        """Commit a legacy write unless an enclosing write_transaction owns it.
+
+        Legacy writers keep their execute+commit shape, but composing one inside
+        write_transaction must not commit the outer block early.
+        """
+        if self._tx_depth > 0:
+            return
+        self._conn.commit()
 
     def next_session_seq(self, session_id: str, table: SequenceTable) -> int:
         """Allocate the next per-session seq for an allowlisted journal table.
@@ -569,6 +659,7 @@ class SessionStore:
 
     # -- sessions -------------------------------------------------------------
 
+    @_rollback_on_error
     def create_session(
         self,
         session_id: str,
@@ -623,7 +714,7 @@ class SessionStore:
                     runtime,
                 ),
             )
-            self._conn.commit()
+            self._commit()
 
     def get_session(self, session_id: str) -> dict | None:
         """Return the session row as a dict, or ``None`` if unknown."""
@@ -633,6 +724,7 @@ class SessionStore:
             ).fetchone()
         return dict(row) if row is not None else None
 
+    @_rollback_on_error
     def update_task(
         self, session_id: str, task_text: str | None = None, analysis_yaml: str | None = None
     ) -> None:
@@ -651,10 +743,11 @@ class SessionStore:
                 " WHERE session_id = ?",
                 (task_text, analysis_yaml, _now(), session_id),
             )
-            self._conn.commit()
+            self._commit()
         if cursor.rowcount == 0:
             raise ValueError(f"unknown session: {session_id}")
 
+    @_rollback_on_error
     def claim_task_and_enqueue(
         self,
         session_id: str,
@@ -707,9 +800,10 @@ class SessionStore:
                 " enqueued_at = excluded.enqueued_at",
                 (session_id, priority, _now()),
             )
-            self._conn.commit()
+            self._commit()
         return True
 
+    @_rollback_on_error
     def create_batch_sessions(
         self,
         entries: list[tuple[str, str]],
@@ -751,11 +845,12 @@ class SessionStore:
                         "INSERT INTO queue (session_id, priority, enqueued_at) VALUES (?, ?, ?)",
                         (session_id, priority, now),
                     )
-                self._conn.commit()
+                self._commit()
             except Exception:
                 self._conn.rollback()
                 raise
 
+    @_rollback_on_error
     def update_status(self, session_id: str, status: str) -> None:
         """Set ``sessions.status`` (one of SESSION_STATUSES) and bump updated_at.
 
@@ -772,7 +867,7 @@ class SessionStore:
                 "UPDATE sessions SET status = ?, updated_at = ? WHERE session_id = ?",
                 (status, _now(), session_id),
             )
-            self._conn.commit()
+            self._commit()
         if cursor.rowcount == 0:
             raise ValueError(f"unknown session: {session_id}")
 
@@ -790,6 +885,7 @@ class SessionStore:
 
     # -- explore facts / validations (docs/pilot.md §5) -----------------------
 
+    @_rollback_on_error
     def set_fact(self, session_id: str, kind: str, payload: Mapping[str, object] | str) -> int:
         """Append a new revision of one explore fact; return its revision.
 
@@ -819,7 +915,7 @@ class SessionStore:
                 "                 FROM session_facts WHERE session_id = ? AND kind = ?), ?, ?)",
                 (session_id, kind, session_id, kind, text, _now()),
             )
-            self._conn.commit()
+            self._commit()
             return int(cursor.lastrowid or 0)
 
     def get_fact(self, session_id: str, kind: str) -> dict | None:
@@ -963,6 +1059,7 @@ class SessionStore:
             "by_skill": by_skill,
         }
 
+    @_rollback_on_error
     def upsert_validation(self, validation: Any) -> None:
         """Seed a (pipeline, pack, data kind) validation row — tests only.
 
@@ -1002,7 +1099,7 @@ class SessionStore:
                     _now(),
                 ),
             )
-            self._conn.commit()
+            self._commit()
 
     def get_validation(self, pipeline: str, organism_pack: str, data_kind: str) -> dict | None:
         """One validation row, or None if the combination was never tested."""
@@ -1086,6 +1183,7 @@ class SessionStore:
 
     # -- pilot: modes, sharing, retention, audit ---------------------------------
 
+    @_rollback_on_error
     def set_manifest_dir(self, session_id: str, manifest_dir: str | None) -> None:
         """Persist the anchor for relative analysis paths (selected data folder)."""
         with self._lock:
@@ -1093,10 +1191,11 @@ class SessionStore:
                 "UPDATE sessions SET manifest_dir = ?, updated_at = ? WHERE session_id = ?",
                 (manifest_dir, _now(), session_id),
             )
-            self._conn.commit()
+            self._commit()
         if cursor.rowcount == 0:
             raise ValueError(f"unknown session: {session_id}")
 
+    @_rollback_on_error
     def set_data_dir(self, session_id: str, data_dir: str | None) -> None:
         """Persist the folder picked from a configured data root."""
         with self._lock:
@@ -1104,10 +1203,11 @@ class SessionStore:
                 "UPDATE sessions SET data_dir = ?, updated_at = ? WHERE session_id = ?",
                 (data_dir, _now(), session_id),
             )
-            self._conn.commit()
+            self._commit()
         if cursor.rowcount == 0:
             raise ValueError(f"unknown session: {session_id}")
 
+    @_rollback_on_error
     def set_agent_mode(self, session_id: str, agent_mode: str) -> None:
         """Fix the run mode of a still-pending session (docs/agent-auto.md §4)."""
         if agent_mode not in AGENT_MODES:
@@ -1119,10 +1219,11 @@ class SessionStore:
                 "UPDATE sessions SET agent_mode = ?, updated_at = ? WHERE session_id = ?",
                 (agent_mode, _now(), session_id),
             )
-            self._conn.commit()
+            self._commit()
         if cursor.rowcount == 0:
             raise ValueError(f"unknown session: {session_id}")
 
+    @_rollback_on_error
     def set_pipeline_name(self, session_id: str, pipeline_name: str) -> None:
         """Remember the pipeline a session runs (used by the estimate endpoint)."""
         with self._lock:
@@ -1130,8 +1231,9 @@ class SessionStore:
                 "UPDATE sessions SET pipeline_name = ?, updated_at = ? WHERE session_id = ?",
                 (pipeline_name, _now(), session_id),
             )
-            self._conn.commit()
+            self._commit()
 
+    @_rollback_on_error
     def set_legal_hold(self, session_id: str, held: bool) -> None:
         """Pin a session against retention deletion.
 
@@ -1143,7 +1245,7 @@ class SessionStore:
                 "UPDATE sessions SET legal_hold = ? WHERE session_id = ?",
                 (1 if held else 0, session_id),
             )
-            self._conn.commit()
+            self._commit()
         if cursor.rowcount == 0:
             raise ValueError(f"unknown session: {session_id}")
 
@@ -1181,6 +1283,7 @@ class SessionStore:
             ).fetchall()
         return [float(row["seconds"]) for row in rows]
 
+    @_rollback_on_error
     def create_share_link(
         self, session_id: str, token_hash: str, expires_at: str, actor: str | None
     ) -> None:
@@ -1191,7 +1294,7 @@ class SessionStore:
                 " VALUES (?, ?, ?, ?, ?)",
                 (token_hash, session_id, actor, _now(), expires_at),
             )
-            self._conn.commit()
+            self._commit()
 
     def find_share_link(self, token_hash: str, *, now_iso: str) -> dict | None:
         """Active (unexpired) share link by token hash, or None."""
@@ -1211,15 +1314,17 @@ class SessionStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    @_rollback_on_error
     def revoke_share_links(self, session_id: str) -> int:
         """Drop every share link of a session; returns the deleted row count."""
         with self._lock:
             cursor = self._conn.execute(
                 "DELETE FROM share_links WHERE session_id = ?", (session_id,)
             )
-            self._conn.commit()
+            self._commit()
         return int(cursor.rowcount)
 
+    @_rollback_on_error
     def add_audit(
         self,
         actor: str,
@@ -1234,8 +1339,9 @@ class SessionStore:
                 " VALUES (?, ?, ?, ?, ?)",
                 (actor, action, session_id, detail, _now()),
             )
-            self._conn.commit()
+            self._commit()
 
+    @_rollback_on_error
     def add_assistant_output(
         self,
         output_id: str,
@@ -1251,7 +1357,7 @@ class SessionStore:
                 " VALUES (?, ?, ?, ?, ?, ?)",
                 (output_id, session_id, kind, content_json, actor, _now()),
             )
-            self._conn.commit()
+            self._commit()
 
     def get_assistant_output(self, output_id: str) -> dict | None:
         """One assistant result by id."""
@@ -1316,14 +1422,22 @@ class SessionStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def delete_session(self, session_id: str) -> bool:
+    @_rollback_on_error
+    def delete_session(self, session_id: str, *, force: bool = False) -> bool:
         """Delete every row of a session (artifacts are removed by the caller).
 
         Audit rows are intentionally kept: deleting a run must not erase the
         record that it existed and who removed it.
+
+        Deletion is refused while the session still has an open RunRecord or a
+        live execution lease: silently removing those rows would orphan a
+        running side effect. force=True is the explicit override for an
+        operator who has already stopped/cancelled the work.
         """
         with self._lock:
             try:
+                if not force:
+                    self._assert_deletable(session_id)
                 for table in (
                     "queue",
                     "hitl_pending",
@@ -1343,11 +1457,32 @@ class SessionStore:
                 cursor = self._conn.execute(
                     "DELETE FROM sessions WHERE session_id = ?", (session_id,)
                 )
-                self._conn.commit()
+                self._commit()
             except Exception:
                 self._conn.rollback()
                 raise
         return cursor.rowcount > 0
+
+    def _assert_deletable(self, session_id: str) -> None:
+        """Refuse deletion while a side effect may still be running."""
+        placeholders = ", ".join("?" for _ in _OPEN_RUN_STATE_VALUES)
+        open_runs = self._conn.execute(
+            f"SELECT COUNT(*) AS n FROM runs WHERE session_id = ? AND state IN ({placeholders})",
+            (session_id, *_OPEN_RUN_STATE_VALUES),
+        ).fetchone()["n"]
+        if int(open_runs) > 0:
+            raise ValueError(
+                f"session {session_id} still has {int(open_runs)} open RunRecord(s);"
+                " cancel them or pass force=True"
+            )
+        lease = self._conn.execute(
+            "SELECT expires_at FROM execution_leases WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if lease is not None and lease["expires_at"] > _now():
+            raise ValueError(
+                f"session {session_id} holds a live execution lease; release it or pass force=True"
+            )
 
     # -- execution leases (spec §4.2) -------------------------------------------
 
@@ -1457,6 +1592,7 @@ class SessionStore:
 
     # -- queue ----------------------------------------------------------------
 
+    @_rollback_on_error
     def enqueue(self, session_id: str, priority: int) -> None:
         """Add a session to the queue (0 = interactive, 10 = batch)."""
         with self._lock:
@@ -1464,7 +1600,7 @@ class SessionStore:
                 "INSERT INTO queue (session_id, priority, enqueued_at) VALUES (?, ?, ?)",
                 (session_id, priority, _now()),
             )
-            self._conn.commit()
+            self._commit()
 
     def list_queue(self) -> list[dict]:
         """Queued sessions in dispatch order (priority, then FIFO).
@@ -1479,6 +1615,7 @@ class SessionStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    @_rollback_on_error
     def dequeue(self) -> str | None:
         """Atomically claim the next session: pop it and mark it ``running``.
 
@@ -1519,7 +1656,7 @@ class SessionStore:
                     " WHERE session_id = ? AND status = 'pending'",
                     (_now(), session_id),
                 )
-                self._conn.commit()
+                self._commit()
             except Exception:
                 # SQLITE_BUSY or any other failure: never leave a half-open
                 # transaction on the process-wide connection (the next
@@ -1528,14 +1665,16 @@ class SessionStore:
                 raise
         return session_id
 
+    @_rollback_on_error
     def remove(self, session_id: str) -> None:
         """Remove a session from the queue (no-op if not queued)."""
         with self._lock:
             self._conn.execute("DELETE FROM queue WHERE session_id = ?", (session_id,))
-            self._conn.commit()
+            self._commit()
 
     # -- hitl_pending -----------------------------------------------------------
 
+    @_rollback_on_error
     def set_pending(self, session_id: str, type: str, content_json: str) -> None:
         """Record the pending HITL point, replacing any previous one.
 
@@ -1552,7 +1691,7 @@ class SessionStore:
                 " VALUES (?, ?, ?, ?)",
                 (session_id, type, content_json, _now()),
             )
-            self._conn.commit()
+            self._commit()
 
     def get_pending(self, session_id: str) -> dict | None:
         """Return ``{session_id, type, content, created_at}`` or ``None``."""
@@ -1562,14 +1701,16 @@ class SessionStore:
             ).fetchone()
         return dict(row) if row is not None else None
 
+    @_rollback_on_error
     def clear_pending(self, session_id: str) -> None:
         """Delete the pending HITL point (no-op if none)."""
         with self._lock:
             self._conn.execute("DELETE FROM hitl_pending WHERE session_id = ?", (session_id,))
-            self._conn.commit()
+            self._commit()
 
     # -- verdicts ----------------------------------------------------------------
 
+    @_rollback_on_error
     def save_verdict(
         self,
         session_id: str,
@@ -1592,7 +1733,7 @@ class SessionStore:
                     _now(),
                 ),
             )
-            self._conn.commit()
+            self._commit()
 
     def get_latest_verdict(self, session_id: str) -> dict | None:
         """Return the most recent verdict row for a session, or ``None``.
@@ -1609,6 +1750,7 @@ class SessionStore:
 
     # -- artifacts ----------------------------------------------------------------
 
+    @_rollback_on_error
     def add_artifact(self, session_id: str, kind: str, minio_key: str) -> None:
         """Register an artifact reference (``kind``: report|ro_crate|trace|outputs)."""
         with self._lock:
@@ -1616,7 +1758,7 @@ class SessionStore:
                 "INSERT INTO artifacts (session_id, kind, minio_key) VALUES (?, ?, ?)",
                 (session_id, kind, minio_key),
             )
-            self._conn.commit()
+            self._commit()
 
     def get_artifacts(self, session_id: str) -> list[dict]:
         """List artifact references for a session."""
@@ -1628,6 +1770,7 @@ class SessionStore:
 
     # -- costs ---------------------------------------------------------------------
 
+    @_rollback_on_error
     def add_cost(
         self,
         session_id: str,
@@ -1647,7 +1790,7 @@ class SessionStore:
                 " output_tokens, compute_seconds) VALUES (?, ?, ?, ?, ?)",
                 (session_id, llm_provider, input_tokens, output_tokens, compute_seconds),
             )
-            self._conn.commit()
+            self._commit()
 
     def get_costs(self, session_id: str) -> list[dict]:
         """List cost rows for a session."""
