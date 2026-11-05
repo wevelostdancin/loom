@@ -24,7 +24,6 @@ session layer (Task 6) project it.
 from __future__ import annotations
 
 import contextlib
-import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -46,11 +45,13 @@ from loom.execution.ledger import (
 )
 from loom.execution.models import (
     ExecutionPlan,
+    OutputEscapeError,
     PlanRun,
     PlanStatus,
     PlanStep,
     StepRun,
     StepStatus,
+    step_reference,
 )
 from loom.execution.outputs import OutputVerification, verify_frozen, verify_outputs
 
@@ -76,11 +77,6 @@ _RETRYABLE_ERROR_CODES = frozenset(
         "unreadable_output",
         "output_escaped",
     }
-)
-#: An input that points at another step's output: $steps.<step>.<output-name>.
-_STEP_REFERENCE = re.compile(
-    r"^\$steps\.(?P<step>[A-Za-z0-9][A-Za-z0-9_-]*)\."
-    r"(?P<output>[A-Za-z0-9][A-Za-z0-9_-]*)$"
 )
 
 
@@ -127,6 +123,9 @@ class CancellationToken:
     after cancellation fires immediately. A failing callback never breaks the
     cancellation of the remaining work. execute() clears the callback list
     before it returns, so nothing fires after the execution it belonged to.
+    A token belongs to one execution: sharing one token between concurrent
+    execute() calls is unsupported, because the first return clears the other
+    execution's pending callbacks.
     """
 
     def __init__(self) -> None:
@@ -219,7 +218,7 @@ class PlanExecutor:
         plan.verify_integrity()
         report = on_step_done or (lambda completed, total, step, result: None)
         total = len(plan.steps)
-        deps = {step.id: set(step.needs) for step in plan.steps}
+        deps = _dependencies(plan)
         order = [step.id for step in plan.steps]
         by_id = {step.id: step for step in plan.steps}
         statuses: dict[str, StepStatus] = {}
@@ -494,12 +493,21 @@ class PlanExecutor:
         """Resolve step references to the real artifact paths of the dependency."""
         resolved: dict[str, str] = {}
         for name, raw in step.inputs.items():
-            match = _STEP_REFERENCE.match(raw)
-            if match is None:
+            try:
+                reference = step_reference(raw)
+            except ValueError as exc:
+                raise _InputError(str(exc)) from exc
+            if reference is None:
+                # A literal path must already live in the workspace/read roots;
+                # only resolved $steps artifacts may come from the base dir.
+                if not _is_allowed(Path(raw), self._input_roots):
+                    raise _InputError(
+                        f"step {step.id!r} input {name!r} is outside the workspace"
+                        f" and read roots: {raw!r}"
+                    )
                 resolved[name] = raw
                 continue
-            dependency_id = match.group("step")
-            output_name = match.group("output")
+            dependency_id, output_name = reference
             dependency = next(
                 (candidate for candidate in plan.steps if candidate.id == dependency_id),
                 None,
@@ -523,7 +531,12 @@ class PlanExecutor:
                     f"step {step.id!r} input {name!r} references unknown output"
                     f" {output_name!r} of step {dependency_id!r}"
                 )
-            matches = contract.resolve_matches(work_dir)
+            try:
+                matches = contract.resolve_matches(work_dir)
+            except (OutputEscapeError, OSError, RuntimeError, ValueError) as exc:
+                raise _InputError(
+                    f"step {step.id!r} input {name!r} cannot resolve {raw!r}: {exc}"
+                ) from exc
             if not matches:
                 raise _InputError(
                     f"step {step.id!r} input {name!r} references {raw!r},"
@@ -749,6 +762,35 @@ class PlanExecutor:
         if work != base and base not in work.parents:
             raise ValueError(f"work dir {work} escapes the base dir {base}")
         return work
+
+
+def _dependencies(plan: ExecutionPlan) -> dict[str, set[str]]:
+    """Explicit needs plus the implicit dependency of every $steps reference."""
+    deps: dict[str, set[str]] = {}
+    for step in plan.steps:
+        referenced: set[str] = set()
+        for raw in step.inputs.values():
+            reference = step_reference(raw)
+            if reference is not None:
+                referenced.add(reference[0])
+        deps[step.id] = set(step.needs) | referenced
+    return deps
+
+
+def _is_allowed(path: Path, roots: Sequence[str | Path]) -> bool:
+    """True when the path resolves inside one of the workspace/read roots."""
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
+    for root in roots:
+        try:
+            root_path = Path(root).resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if resolved == root_path or root_path in resolved.parents:
+            return True
+    return False
 
 
 def _step_status(step: PlanStep, result: StepExecution) -> StepStatus:

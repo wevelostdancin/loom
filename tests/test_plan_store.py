@@ -25,6 +25,7 @@ from loom.execution.ledger import (
     RunLedger,
     RunOwnershipError,
     RunState,
+    compute_idempotency_key,
 )
 from loom.execution.models import ExecutionPlan, PlanLimits, PlanStep, canonical_json, seal_plan
 from loom.execution.plan_store import PlanConflict, PlanNotFound, PlanStore
@@ -526,3 +527,38 @@ def test_deletion_blockers_report_open_runs(
     ledger.prepare(plan, plan.steps[0], 1, str(tmp_path / "work"), InputManifest.empty())
 
     assert store.deletion_blockers("s1") == ["open_runs"]
+
+
+def test_concurrent_prepare_for_launch_reports_exactly_one_creator(
+    store: SessionStore, plans: PlanStore, tmp_path: Path
+) -> None:
+    store.create_session("s1", source="interactive")
+    plan = make_plan()
+    plans.save(plan)
+    ledger = RunLedger(store, owner_instance_id="owner-a", boot_id="boot-a")
+    key = compute_idempotency_key(plan, plan.steps[0], 1, InputManifest.empty())
+    barrier = threading.Barrier(2)
+    created: list[bool] = []
+    lock = threading.Lock()
+
+    def prepare() -> None:
+        barrier.wait(timeout=5)
+        _, is_created = ledger.prepare_for_launch(
+            plan,
+            "step1",
+            1,
+            str(tmp_path / "work"),
+            InputManifest.empty(),
+            idempotency_key=key,
+        )
+        with lock:
+            created.append(is_created)
+
+    threads = [threading.Thread(target=prepare) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert sorted(created) == [False, True]
+    assert store._conn.execute("SELECT COUNT(*) AS n FROM runs").fetchone()["n"] == 1

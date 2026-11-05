@@ -634,3 +634,75 @@ def test_on_step_done_reports_every_step(env: Env) -> None:
     )
 
     assert seen == [(1, 2, "a"), (2, 2, "b")]
+
+
+def test_an_implicit_step_reference_orders_the_dependency(env: Env) -> None:
+    # The documented chain shape: the consumer names $steps.<producer>.<output>
+    # without an explicit needs, and must still wait for the producer.
+    plan = plan_for(
+        step(
+            "consumer",
+            inputs={"in": "$steps.producer.out"},
+            outputs=(contract("results/consumer.txt", name="out"),),
+        ),
+        step("producer", outputs=(contract("results/producer.txt", name="out"),)),
+        limits=PlanLimits(max_parallel=2, memory_budget_gb=8.0),
+    )
+    runner = FakeRunner()
+
+    result = execute(env, plan, runner)
+
+    assert result.status is PlanStatus.SUCCEEDED
+    assert [call["step"] for call in runner.calls] == ["producer", "consumer"]
+
+
+def test_a_dotted_output_name_can_be_referenced(env: Env) -> None:
+    plan = plan_for(
+        step("a", outputs=(contract("results/a.txt", name="out.v1"),)),
+        step(
+            "b",
+            needs=("a",),
+            inputs={"in": "$steps.a.out.v1"},
+            outputs=(contract("results/b.txt", name="out"),),
+        ),
+    )
+
+    result = execute(env, plan, FakeRunner())
+
+    assert result.status is PlanStatus.SUCCEEDED
+
+
+def test_a_reference_to_a_failed_step_is_skipped(env: Env) -> None:
+    def fail(step, inputs, token, *, run_id, work_dir):
+        work_dir.mkdir(parents=True, exist_ok=True)
+        return StepExecution(state=RunState.FAILED, exit_code=1, work_dir=work_dir, pid=111)
+
+    plan = plan_for(
+        step("a", outputs=(contract("results/a.txt", name="out"),)),
+        step(
+            "b",
+            inputs={"in": "$steps.a.out"},
+            outputs=(contract("results/b.txt", name="out"),),
+        ),
+    )
+
+    result = execute(env, plan, FakeRunner(fail))
+
+    assert result.status is PlanStatus.FAILED
+    assert step_run(result, "a").status is StepStatus.FAILED
+    assert step_run(result, "b").status is StepStatus.SKIPPED
+    assert step_run(result, "b").error_code == "dependency_failed"
+
+
+def test_a_dependent_of_an_oversized_step_is_skipped(env: Env) -> None:
+    plan = plan_for(
+        step("a", memory_gb=2.0),
+        step("b", needs=("a",)),
+        limits=PlanLimits(max_parallel=2, memory_budget_gb=1.0),
+    )
+
+    result = execute(env, plan, FakeRunner())
+
+    assert result.status is PlanStatus.FAILED
+    assert step_run(result, "a").error_code == "memory_budget_exceeded"
+    assert step_run(result, "b").status is StepStatus.SKIPPED
