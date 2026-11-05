@@ -237,6 +237,9 @@ const TERMINAL: ReadonlySet<SessionStatus> = new Set<SessionStatus>([
   "refused",
 ]);
 
+/** Events that belong to a step already on screen and must not end its chain. */
+const CHAIN_NEUTRAL: ReadonlySet<string> = new Set(["pipeline_progress"]);
+
 function str(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
@@ -539,8 +542,9 @@ export function buildTranscript(
     const payload = event.payload ?? {};
     const time = parseTime(event.created_at);
     const node = str(payload.node);
-    // The chain is a run of consecutive agent steps; any other event ends it.
-    if (event.kind !== "agent_step") openAgent = null;
+    // The chain is a run of consecutive agent steps; a progress tick belongs
+    // to the step that is running, so it must not split the chain in two.
+    if (event.kind !== "agent_step" && !CHAIN_NEUTRAL.has(event.kind)) openAgent = null;
 
     switch (event.kind) {
       case "agent_step": {
@@ -551,7 +555,8 @@ export function buildTranscript(
           if (!node) break;
           const groupKey = `stage:${node}`;
           if (!open || open.key !== groupKey) {
-            open = makeGroup(groupKey, graphLabel(fold, node, `Шаг · ${node}`), node, key);
+            const fallback = str(payload.action) === "final" ? "Финальный ответ" : `Шаг · ${node}`;
+            open = makeGroup(groupKey, graphLabel(fold, node, fallback), node, key);
             builder.blocks.push(open);
           }
           const step = newStep(event, key);
@@ -711,7 +716,9 @@ export function buildTranscript(
         // live chain is never labelled "error" while it still runs.
         block.status = session?.status === "waiting_hitl" ? "waiting" : "running";
         block.active = block.status === "running";
-      } else if (failed) {
+      } else if (failed && (session?.status === "failed" || session?.status === "cancelled")) {
+        // A recovered tool error inside a finished run is a row, not a verdict:
+        // only a run that actually failed labels the whole chain.
         block.status = "error";
       } else {
         block.status = "done";

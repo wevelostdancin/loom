@@ -135,7 +135,8 @@ export function Transcript({
 
   const isExpanded = useCallback(
     (item: StageGroupItem | AgentItem): boolean =>
-      overrides.get(item.id) ?? (item.active || item.status === "error" || item.id === lastStageId),
+      overrides.get(item.id) ??
+      (item.type === "agent" || item.active || item.status === "error" || item.id === lastStageId),
     [lastStageId, overrides],
   );
 

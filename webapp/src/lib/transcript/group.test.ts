@@ -360,7 +360,7 @@ describe("buildTranscript — agent chain", () => {
         T0,
       ),
     ];
-    const items = buildTranscript(events, foldEvents(events), { status: "done" });
+    const items = buildTranscript(events, foldEvents(events), { status: "failed" });
     const agent = items[0];
     if (agent?.type !== "agent") throw new Error("expected an agent chain");
     expect(agent.steps[0]?.observation).toContain("TRIM failed");
@@ -413,5 +413,71 @@ describe("buildTranscript — live agent chain", () => {
     if (agent?.type !== "agent") throw new Error("expected an agent chain");
     expect(agent.status).toBe("error");
     expect(agent.active).toBe(false);
+  });
+});
+
+describe("buildTranscript — completed chain with a recovered step", () => {
+  it("does not label a finished run as failed because one tool call errored", () => {
+    const events = [
+      ev(
+        1,
+        "agent_step",
+        {
+          node: "wait_run",
+          tool: "wait_run",
+          action: "wait_run",
+          outcome: "error",
+          rationale: "Жду прогон",
+          observation: "timeout",
+        },
+        T0,
+      ),
+      ev(
+        2,
+        "agent_step",
+        {
+          node: "read_logs",
+          tool: "read_logs",
+          action: "read_logs",
+          outcome: "ok",
+          rationale: "Прогон всё-таки завершился",
+          observation: "done",
+        },
+        T1,
+      ),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "done" });
+    const agent = items[0];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+    expect(agent.status).toBe("done");
+    expect(agent.steps[0]?.status).toBe("error");
+    expect(agent.steps[1]?.status).toBe("done");
+  });
+});
+
+describe("buildTranscript — chain continuity", () => {
+  it("keeps one chain across pipeline progress ticks", () => {
+    const call = (tool: string, rationale: string) => ({
+      node: tool,
+      tool,
+      action: tool,
+      outcome: "ok",
+      rationale,
+      arguments: {},
+      observation: "",
+    });
+    const events = [
+      ev(1, "agent_step", call("run_pipeline", "Запускаю QC"), T0),
+      ev(2, "pipeline_progress", { process: "QC", status: "running" }, T1),
+      ev(3, "agent_step", call("read_logs", "Читаю лог"), T2),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    // The progress tick still feeds the process card; it just does not cut the
+    // chain into two blocks.
+    const chains = items.filter((item) => item.type === "agent");
+    expect(chains).toHaveLength(1);
+    const agent = chains[0];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+    expect(agent.steps).toHaveLength(2);
   });
 });

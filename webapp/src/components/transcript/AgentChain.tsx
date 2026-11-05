@@ -90,7 +90,7 @@ export const AgentChain = memo(function AgentChain({ item, expanded, onToggle }:
           </span>
         </button>
       </div>
-      <div id={listId} className="tx-agent-steps" role="list" hidden={!expanded}>
+      <ul id={listId} className="tx-agent-steps" hidden={!expanded}>
         {expanded ? item.steps.map((step) => <AgentStepRow key={step.id} step={step} />) : null}
         {expanded && item.active ? (
           <li className="tx-agent-thinking" role="status" aria-live="polite">
@@ -102,7 +102,7 @@ export const AgentChain = memo(function AgentChain({ item, expanded, onToggle }:
             <span>Агент работает…</span>
           </li>
         ) : null}
-      </div>
+      </ul>
     </section>
   );
 });
