@@ -706,3 +706,61 @@ def test_a_dependent_of_an_oversized_step_is_skipped(env: Env) -> None:
     assert result.status is PlanStatus.FAILED
     assert step_run(result, "a").error_code == "memory_budget_exceeded"
     assert step_run(result, "b").status is StepStatus.SKIPPED
+
+
+def test_a_consumer_first_of_an_oversized_step_is_skipped(env: Env) -> None:
+    plan = plan_for(
+        step("consumer", needs=("producer",)),
+        step("producer", memory_gb=2.0),
+        limits=PlanLimits(max_parallel=2, memory_budget_gb=1.0),
+    )
+
+    result = execute(env, plan, FakeRunner())
+
+    assert result.status is PlanStatus.FAILED
+    assert step_run(result, "producer").error_code == "memory_budget_exceeded"
+    assert step_run(result, "consumer").status is StepStatus.SKIPPED
+    assert step_run(result, "consumer").error_code == "dependency_failed"
+
+
+def test_an_optional_oversized_root_keeps_the_plan_warning_only(env: Env) -> None:
+    plan = plan_for(
+        step("consumer", needs=("producer",)),
+        step("producer", optional=True, memory_gb=2.0),
+        limits=PlanLimits(max_parallel=2, memory_budget_gb=1.0),
+    )
+
+    result = execute(env, plan, FakeRunner())
+
+    assert result.status is PlanStatus.SUCCEEDED_WITH_WARNINGS
+    assert step_run(result, "producer").status is StepStatus.FAILED_OPTIONAL
+    assert step_run(result, "consumer").status is StepStatus.SKIPPED
+
+
+def test_a_directory_literal_cannot_smuggle_base_artifacts(env: Env) -> None:
+    secret = env.base / "agent" / "s1" / "other" / "secret.txt"
+    secret.parent.mkdir(parents=True)
+    secret.write_text("secret", encoding="utf-8")
+    directory = env.data / "dir"
+    directory.mkdir()
+    (directory / "ok.txt").write_text("ok", encoding="utf-8")
+    (directory / "leak.txt").symlink_to(secret)
+    plan = plan_for(step("a", inputs={"in": str(directory)}))
+    runner = FakeRunner()
+
+    result = execute(env, plan, runner)
+
+    assert result.status is PlanStatus.FAILED
+    assert step_run(result, "a").error_code == "invalid_inputs"
+    assert runner.calls == []
+
+
+def test_a_nul_literal_input_fails_as_invalid_inputs(env: Env) -> None:
+    plan = plan_for(step("a", inputs={"in": "bad\x00path"}))
+    runner = FakeRunner()
+
+    result = execute(env, plan, runner)
+
+    assert result.status is PlanStatus.FAILED
+    assert step_run(result, "a").error_code == "invalid_inputs"
+    assert runner.calls == []

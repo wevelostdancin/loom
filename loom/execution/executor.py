@@ -256,7 +256,7 @@ class PlanExecutor:
                     if token.cancelled:
                         mark_pending_cancelled()
                     else:
-                        launched = False
+                        progress = False
                         for step_id in [sid for sid in order if sid in pending]:
                             step = by_id[step_id]
                             if step.resources.memory_gb > budget:
@@ -276,6 +276,7 @@ class PlanExecutor:
                                     None,
                                 )
                                 pending.discard(step_id)
+                                progress = True
                                 continue
                             if len(deps[step_id]) != len(
                                 [dep for dep in deps[step_id] if dep in statuses]
@@ -290,6 +291,7 @@ class PlanExecutor:
                                     None,
                                 )
                                 pending.discard(step_id)
+                                progress = True
                                 continue
                             if len(running) >= max_parallel:
                                 continue
@@ -299,10 +301,11 @@ class PlanExecutor:
                             running[future] = step
                             pending.discard(step_id)
                             memory_used += step.resources.memory_gb
-                            launched = True
+                            progress = True
                         if not running:
-                            if not launched and pending:
-                                # Acyclic plans cannot reach this; fail closed.
+                            if not progress and pending:
+                                # A full pass that neither launched nor recorded
+                                # anything can never make progress; fail closed.
                                 for step_id in [sid for sid in order if sid in pending]:
                                     step = by_id[step_id]
                                     record(
@@ -394,7 +397,7 @@ class PlanExecutor:
                 False,
             )
         try:
-            inputs = self._resolve_inputs(plan, step, work_dirs)
+            inputs, referenced = self._resolve_inputs(plan, step, work_dirs)
         except _InputError as exc:
             # An input escaped its roots or references a missing artifact:
             # fail before any side effect.
@@ -408,16 +411,18 @@ class PlanExecutor:
                 None,
                 False,
             )
-        # Artifacts produced by earlier steps live under the base dir, so a
-        # dependent step may legitimately consume them as inputs; the base only
-        # becomes a root once it exists (before that, no artifact can be there).
-        roots = (*self._input_roots, self._base) if self._base.is_dir() else self._input_roots
+        # Literal inputs may only come from the workspace/read roots; the base
+        # work dir is a root exclusively for artifacts resolved from $steps, so
+        # a directory literal cannot pull another session's artifacts in.
+        literal_paths = [value for name, value in inputs.items() if name not in referenced]
+        reference_paths = [value for name, value in inputs.items() if name in referenced]
         try:
-            manifest = (
-                build_input_manifest(inputs.values(), roots=roots)
-                if inputs
-                else InputManifest.empty()
-            )
+            manifests: list[InputManifest] = []
+            if literal_paths:
+                manifests.append(build_input_manifest(literal_paths, roots=self._input_roots))
+            if reference_paths:
+                manifests.append(build_input_manifest(reference_paths, roots=(self._base,)))
+            manifest = InputManifest.combined(*manifests) if manifests else InputManifest.empty()
         except ValueError as exc:
             return (
                 StepExecution(
@@ -489,9 +494,10 @@ class PlanExecutor:
         plan: ExecutionPlan,
         step: PlanStep,
         work_dirs: Mapping[str, Path],
-    ) -> dict[str, str]:
-        """Resolve step references to the real artifact paths of the dependency."""
+    ) -> tuple[dict[str, str], set[str]]:
+        """Resolve step references; also return the names that were references."""
         resolved: dict[str, str] = {}
+        referenced: set[str] = set()
         for name, raw in step.inputs.items():
             try:
                 reference = step_reference(raw)
@@ -542,8 +548,9 @@ class PlanExecutor:
                     f"step {step.id!r} input {name!r} references {raw!r},"
                     " but that artifact does not exist"
                 )
+            referenced.add(name)
             resolved[name] = str(matches[0])
-        return resolved
+        return resolved, referenced
 
     def _reuse(self, step: PlanStep, record: RunRecord) -> tuple[StepExecution, str | None]:
         work_dir = Path(record.work_dir) if record.work_dir else None
@@ -781,7 +788,7 @@ def _is_allowed(path: Path, roots: Sequence[str | Path]) -> bool:
     """True when the path resolves inside one of the workspace/read roots."""
     try:
         resolved = path.resolve(strict=True)
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         return False
     for root in roots:
         try:

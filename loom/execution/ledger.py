@@ -140,6 +140,24 @@ class InputManifest(_Frozen):
         """A manifest with no inputs."""
         return cls(entries=(), aggregate=_manifest_digest(()))
 
+    @classmethod
+    def combined(cls, *manifests: InputManifest) -> InputManifest:
+        """Merge manifests built against different roots into one sorted list.
+
+        The executor hashes literal inputs against the workspace/read roots and
+        resolved step artifacts against the attempt base separately, so neither
+        group can widen the other's allowed roots.
+        """
+        entries = tuple(
+            sorted(
+                (entry for manifest in manifests for entry in manifest.entries),
+                key=lambda entry: entry.path,
+            )
+        )
+        if len({entry.path for entry in entries}) != len(entries):
+            raise ValueError("input manifest paths collide; use a narrower base directory")
+        return cls(entries=entries, aggregate=_manifest_digest(entries))
+
 
 class RunRecord(_Frozen):
     """One persisted write-ahead run row, decoded and typed."""
