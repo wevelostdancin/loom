@@ -28,6 +28,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 __all__ = [
+    "OPEN_RUN_STATES",
+    "TERMINAL_RUN_STATES",
     "ExecutionPlan",
     "OutputContract",
     "PlanLimits",
@@ -38,8 +40,10 @@ __all__ = [
     "ProposalStep",
     "ResourceRequest",
     "RetryPolicy",
+    "RunState",
     "StepRun",
     "StepStatus",
+    "VerificationState",
     "canonical_json",
     "seal_plan",
 ]
@@ -80,6 +84,50 @@ class StepStatus(StrEnum):
     CANCELLED = "cancelled"
     INTERRUPTED = "interrupted"
     SUCCEEDED_WITH_WARNINGS = "succeeded_with_warnings"
+
+
+class RunState(StrEnum):
+    """Execution state of one write-ahead RunRecord (spec §4.1, §4.5)."""
+
+    PRELAUNCH = "prelaunch"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
+    VERIFIED_WITHOUT_EXIT_CODE = "verified_without_exit_code"
+    ACCEPTED_WITHOUT_EXIT_CODE = "accepted_without_exit_code"
+
+
+class VerificationState(StrEnum):
+    """Verification of the frozen outputs of one run (spec §4.1, §4.6)."""
+
+    UNVERIFIED = "unverified"
+    VERIFIED = "verified"
+    INVALID = "invalid"
+
+
+#: States that still need reconciliation, ownership adoption or a human
+#: decision. An open run blocks activating a new plan revision.
+OPEN_RUN_STATES = frozenset(
+    {
+        RunState.PRELAUNCH,
+        RunState.RUNNING,
+        RunState.INTERRUPTED,
+        RunState.VERIFIED_WITHOUT_EXIT_CODE,
+    }
+)
+
+#: Execution history that can never be rewritten; only verification_state may
+#: be invalidated afterwards, with an audit event.
+TERMINAL_RUN_STATES = frozenset(
+    {
+        RunState.SUCCEEDED,
+        RunState.FAILED,
+        RunState.CANCELLED,
+        RunState.ACCEPTED_WITHOUT_EXIT_CODE,
+    }
+)
 
 
 class _Strict(BaseModel):

@@ -24,16 +24,50 @@ import contextlib
 import json
 import sqlite3
 import threading
-from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from typing import Any
 
-__all__ = ["AGENT_MODES", "FACT_KINDS", "SESSION_STATUSES", "SessionStore"]
+__all__ = [
+    "AGENT_MODES",
+    "FACT_KINDS",
+    "SCHEMA_VERSION",
+    "SESSION_RUNTIMES",
+    "SESSION_STATUSES",
+    "SequenceTable",
+    "SessionStore",
+]
 
 # Allowed session lifecycle statuses (§11 sessions.status)
 SESSION_STATUSES = frozenset(
     {"pending", "running", "waiting_hitl", "done", "failed", "cancelled", "refused"}
 )
+
+#: Runtime marker of a session (spec §4.2). It is written once, before a drive:
+#: recovery routes on it instead of guessing from the presence of a plan.
+SESSION_RUNTIMES = frozenset({"agent", "graph"})
+
+
+class SequenceTable(StrEnum):
+    """Allowlisted journal tables that own a per-session monotonic sequence.
+
+    The enum is the only way to name a table in SessionStore.next_session_seq;
+    no caller-supplied identifier ever reaches the SQL text. Task 7 adds
+    'agent_messages' here together with its table.
+    """
+
+    EVENTS = "events"
+    DECISIONS = "decisions"
+
+
+_SEQUENCE_TABLES: dict[SequenceTable, str] = {
+    SequenceTable.EVENTS: "events",
+    SequenceTable.DECISIONS: "decisions",
+}
+
+#: Current shape of the durable store. Bump it when adding a migration below.
+SCHEMA_VERSION = 1
 
 #: Run modes the operator can pick for a session (docs/agent-auto.md §4, §10):
 #: auto walks the whole task, manual stops after every step, explore is the
@@ -78,7 +112,12 @@ CREATE TABLE IF NOT EXISTS sessions (
   manifest_dir TEXT,    -- anchor for file-backed analysis.yaml expected_results
   status TEXT,
   created_at TEXT,
-  updated_at TEXT
+  updated_at TEXT,
+  -- active immutable plan revision a recovery loads without replanning (§4.3)
+  active_plan_id TEXT,
+  active_plan_revision INTEGER,
+  -- agent | graph; written before a drive, never inferred (spec §4.2)
+  runtime TEXT NOT NULL DEFAULT 'graph'
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_batch ON sessions (batch_id);
@@ -200,6 +239,77 @@ CREATE TABLE IF NOT EXISTS pipeline_validations (
   created_at TEXT NOT NULL,
   PRIMARY KEY (pipeline, organism_pack, data_kind)
 );
+
+-- Serialized schema upgrades: the row is written under BEGIN IMMEDIATE so two
+-- processes initializing the same old database cannot race an ADD COLUMN.
+CREATE TABLE IF NOT EXISTS schema_version (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  version INTEGER NOT NULL
+);
+
+-- Immutable plan revisions (spec §4.3). plan_id is deterministic per logic, so
+-- (plan_id, revision) is the identity of a stored body; old revisions are never
+-- rewritten. sessions.active_plan_id/revision point at the executable one.
+CREATE TABLE IF NOT EXISTS plans (
+  plan_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  revision INTEGER NOT NULL CHECK (revision >= 1),
+  plan_hash TEXT NOT NULL,
+  body_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (plan_id, revision)
+);
+
+CREATE INDEX IF NOT EXISTS idx_plans_session ON plans (session_id, revision DESC);
+
+-- Write-ahead RunRecord (spec §4.5): one row exists before the side effect.
+-- UNIQUE(idempotency_key) prevents a duplicate side effect, while
+-- UNIQUE(plan_id, revision, step_id, attempt) prevents two records for one
+-- retry slot even when a caller passes a different key.
+CREATE TABLE IF NOT EXISTS runs (
+  run_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  plan_id TEXT NOT NULL,
+  revision INTEGER NOT NULL CHECK (revision >= 1),
+  step_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL CHECK (attempt >= 1),
+  tool_call_id TEXT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  owner_instance_id TEXT,
+  boot_id TEXT,
+  heartbeat_at TEXT,
+  state TEXT NOT NULL,
+  verification_state TEXT NOT NULL,
+  request_json TEXT,
+  result_json TEXT,
+  work_dir TEXT NOT NULL,
+  launch_lock TEXT,
+  pid INTEGER,
+  exit_code INTEGER,
+  inputs_hash TEXT,
+  input_manifest TEXT,
+  outputs_json TEXT,
+  output_hashes_frozen INTEGER NOT NULL DEFAULT 0 CHECK (output_hashes_frozen IN (0, 1)),
+  started_at TEXT,
+  finished_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  error TEXT,
+  UNIQUE (plan_id, revision, step_id, attempt)
+);
+
+CREATE INDEX IF NOT EXISTS idx_runs_session ON runs (session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_runs_state ON runs (session_id, state);
+
+-- One execution driver per session (spec §4.2). The lease is the cross-process
+-- mutex; a stale owner is reclaimed only after expires_at has passed.
+CREATE TABLE IF NOT EXISTS execution_leases (
+  session_id TEXT PRIMARY KEY,
+  owner_instance_id TEXT NOT NULL,
+  boot_id TEXT NOT NULL,
+  heartbeat_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
 """
 
 
@@ -259,12 +369,13 @@ def _migrate_session_facts_append_only(conn: sqlite3.Connection) -> None:
 
     Older databases store one mutable row per (session_id, kind). The table is
     rebuilt because SQLite cannot change a primary key in place; the existing
-    rows become revision 1 of their kind.
+    rows become revision 1 of their kind. Statements are executed one by one
+    (not executescript, which would commit the surrounding migration lock).
     """
     columns = {row[1] for row in conn.execute("PRAGMA table_info(session_facts)")}
     if "revision" in columns:
         return
-    conn.executescript(
+    for statement in (
         """
         CREATE TABLE session_facts_append_only (
           session_id TEXT NOT NULL,
@@ -273,13 +384,16 @@ def _migrate_session_facts_append_only(conn: sqlite3.Connection) -> None:
           payload TEXT NOT NULL,
           created_at TEXT NOT NULL,
           PRIMARY KEY (session_id, kind, revision)
-        );
-        INSERT INTO session_facts_append_only (session_id, kind, revision, payload, created_at)
-          SELECT session_id, kind, 1, payload, created_at FROM session_facts;
-        DROP TABLE session_facts;
-        ALTER TABLE session_facts_append_only RENAME TO session_facts;
+        )
+        """,
         """
-    )
+        INSERT INTO session_facts_append_only (session_id, kind, revision, payload, created_at)
+          SELECT session_id, kind, 1, payload, created_at FROM session_facts
+        """,
+        "DROP TABLE session_facts",
+        "ALTER TABLE session_facts_append_only RENAME TO session_facts",
+    ):
+        conn.execute(statement)
 
 
 def _migrate_sessions_add_pilot_columns(conn: sqlite3.Connection) -> None:
@@ -290,9 +404,46 @@ def _migrate_sessions_add_pilot_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} {declaration}")
 
 
+#: Columns of the durable execution core (spec §4.2/§4.3). A pre-existing row
+#: becomes runtime='graph': nothing that ran before can claim the agent path.
+_EXECUTION_COLUMNS: dict[str, str] = {
+    "active_plan_id": "TEXT",
+    "active_plan_revision": "INTEGER",
+    "runtime": "TEXT NOT NULL DEFAULT 'graph'",
+}
+
+
+def _migrate_sessions_add_execution_columns(conn: sqlite3.Connection) -> None:
+    """Add the plan pointer and runtime marker to an existing sessions table."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+    for name, declaration in _EXECUTION_COLUMNS.items():
+        if name not in columns:
+            conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} {declaration}")
+
+
+#: Ordered, idempotent schema upgrades. A database without a schema_version row
+#: is version 0 and runs them all; each function checks its own columns, so the
+#: list is safe to re-run after a crash between the ALTER and the commit.
+_MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
+    (1, _migrate_sessions_add_manifest_dir),
+    (1, _migrate_sessions_add_pilot_columns),
+    (1, _migrate_sessions_add_execution_columns),
+    (1, _migrate_session_facts_append_only),
+    (1, _migrate_verdicts_add_category),
+    (1, _migrate_costs_drop_cost_usd),
+)
+
+
 def _now() -> str:
     """Current time as an ISO-8601 UTC string."""
     return datetime.now(UTC).isoformat()
+
+
+def _expires_at(ttl_seconds: float) -> str:
+    """Lease expiry timestamp; a non-positive ttl would never exclude an owner."""
+    if not ttl_seconds > 0:
+        raise ValueError(f"lease ttl must be positive, got {ttl_seconds!r}")
+    return (datetime.now(UTC) + timedelta(seconds=ttl_seconds)).isoformat()
 
 
 def _fact_payload(text: str) -> dict:
@@ -326,17 +477,95 @@ class SessionStore:
     def __init__(self, db_path: str) -> None:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._lock = threading.Lock()
+        # Reentrant: dependent stores (PlanStore/RunLedger) compose their writes
+        # through write_transaction/locked, which re-enter the same lock.
+        self._lock = threading.RLock()
         with self._lock:
             # WAL for file databases; silently a no-op ("memory") for :memory:.
             self._conn.execute("PRAGMA journal_mode=WAL")
+            # CREATE TABLE IF NOT EXISTS is idempotent and must not run inside
+            # the migration transaction: executescript commits implicitly.
             self._conn.executescript(_SCHEMA)
-            _migrate_sessions_add_manifest_dir(self._conn)
-            _migrate_sessions_add_pilot_columns(self._conn)
-            _migrate_session_facts_append_only(self._conn)
-            _migrate_verdicts_add_category(self._conn)
-            _migrate_costs_drop_cost_usd(self._conn)
-            self._conn.commit()
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Apply pending schema upgrades under one cross-process write lock.
+
+        Two processes initializing the same old database would otherwise both
+        read "column missing" and both ALTER it (duplicate column). BEGIN
+        IMMEDIATE serializes them; the schema_version row records the result.
+        """
+        with self.write_transaction():
+            row = self._conn.execute("SELECT version FROM schema_version WHERE id = 1").fetchone()
+            current = int(row["version"]) if row is not None else 0
+            if current > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"database schema version {current} is newer than supported {SCHEMA_VERSION}"
+                )
+            for version, migration in _MIGRATIONS:
+                if version > current:
+                    migration(self._conn)
+            self._conn.execute(
+                "INSERT INTO schema_version (id, version) VALUES (1, ?)"
+                " ON CONFLICT(id) DO UPDATE SET version = excluded.version",
+                (SCHEMA_VERSION,),
+            )
+
+    # -- transactions and sequences ------------------------------------------
+
+    @contextlib.contextmanager
+    def locked(self) -> Iterator[sqlite3.Connection]:
+        """Hold the store lock and yield the shared connection for reads."""
+        with self._lock:
+            yield self._conn
+
+    @contextlib.contextmanager
+    def write_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Run one serialized write transaction on the shared connection.
+
+        A nested call joins the outer transaction and is committed (or rolled
+        back) by the outermost block, so PlanStore/RunLedger can compose writes
+        without deadlocking. Callers must not swallow an inner failure inside
+        an outer block: already-applied statements stay pending until the
+        outer block ends.
+        """
+        with self._lock:
+            if self._conn.in_transaction:
+                yield self._conn
+                return
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    def next_session_seq(self, session_id: str, table: SequenceTable) -> int:
+        """Allocate the next per-session seq for an allowlisted journal table.
+
+        Must be called while the write transaction is open: the MAX read, the
+        payload INSERT and the commit then form one serialized unit, so two
+        connections cannot observe the same value. The table is chosen by enum,
+        never by caller-supplied SQL text.
+
+        Raises:
+            TypeError: If table is not a :class:SequenceTable.
+            RuntimeError: If no write transaction is open.
+
+        """
+        if not isinstance(table, SequenceTable):
+            raise TypeError(f"table must be a SequenceTable, got {type(table).__name__}")
+        if not self._conn.in_transaction:
+            raise RuntimeError(
+                "next_session_seq must be called inside SessionStore.write_transaction()"
+            )
+        table_name = _SEQUENCE_TABLES[table]
+        row = self._conn.execute(
+            f"SELECT COALESCE(MAX(seq), 0) + 1 FROM {table_name} WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return int(row[0])
 
     # -- sessions -------------------------------------------------------------
 
@@ -354,6 +583,7 @@ class SessionStore:
         actor: str | None = None,
         pipeline_name: str | None = None,
         agent_mode: str = "auto",
+        runtime: str = "graph",
     ) -> None:
         """Insert a new session row with ``status='pending'``.
 
@@ -361,14 +591,20 @@ class SessionStore:
         manifest and may carry an authoritative verdict; ``explore`` runs are
         explicitly non-authoritative. ``agent_mode`` is the run mode the operator
         picked (docs/agent-auto.md §4); it stays fixed for the session's life.
+        ``runtime`` (agent|graph) is written with the row, so recovery routes on
+        the recorded marker instead of guessing (spec §4.2).
         """
+        if runtime not in SESSION_RUNTIMES:
+            raise ValueError(
+                f"invalid runtime {runtime!r}: expected one of {sorted(SESSION_RUNTIMES)}"
+            )
         now = _now()
         with self._lock:
             self._conn.execute(
                 "INSERT INTO sessions (session_id, batch_id, source, task_text,"
                 " analysis_yaml, manifest_dir, status, created_at, updated_at,"
-                " mode, data_dir, actor, pipeline_name, agent_mode)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " mode, data_dir, actor, pipeline_name, agent_mode, runtime)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     session_id,
                     batch_id,
@@ -384,6 +620,7 @@ class SessionStore:
                     actor,
                     pipeline_name,
                     agent_mode,
+                    runtime,
                 ),
             )
             self._conn.commit()
@@ -646,13 +883,9 @@ class SessionStore:
         Append-only: rows are never updated or deleted, so a restart can replay
         the session and later mining can ask where the agent went wrong.
         """
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM decisions WHERE session_id = ?",
-                (session_id,),
-            ).fetchone()
-            seq = int(row[0])
-            self._conn.execute(
+        with self.write_transaction() as conn:
+            seq = self.next_session_seq(session_id, SequenceTable.DECISIONS)
+            conn.execute(
                 "INSERT INTO decisions (session_id, seq, created_at, kind, tool, action,"
                 " inputs_hash, rationale, cost_usd, outcome, artifacts, skill)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -671,8 +904,7 @@ class SessionStore:
                     skill,
                 ),
             )
-            self._conn.commit()
-            return seq
+        return seq
 
     def decisions(self, session_id: str) -> list[dict[str, Any]]:
         """Return the journal of one session in seq order (empty when unknown)."""
@@ -1102,6 +1334,10 @@ class SessionStore:
                     "decisions",
                     "share_links",
                     "assistant_outputs",
+                    "session_facts",
+                    "runs",
+                    "plans",
+                    "execution_leases",
                 ):
                     self._conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
                 cursor = self._conn.execute(
@@ -1112,6 +1348,68 @@ class SessionStore:
                 self._conn.rollback()
                 raise
         return cursor.rowcount > 0
+
+    # -- execution leases (spec §4.2) -------------------------------------------
+
+    def claim_execution(
+        self, session_id: str, owner: str, boot_id: str, ttl_seconds: float
+    ) -> bool:
+        """Claim (or renew) the exclusive execution lease of one session.
+
+        One atomic upsert: the insert only succeeds for an existing session,
+        and an existing lease is replaced only when it has expired or when the
+        same owner/boot renews it. Two processes cannot both win.
+
+        Returns:
+            True when this owner now holds the lease, False when a live foreign
+            owner does (or the session is unknown).
+
+        """
+        if not owner or not boot_id:
+            raise ValueError("execution lease needs a non-empty owner and boot id")
+        now = _now()
+        expires = _expires_at(ttl_seconds)
+        with self.write_transaction() as conn:
+            cursor = conn.execute(
+                "INSERT INTO execution_leases (session_id, owner_instance_id, boot_id,"
+                " heartbeat_at, expires_at)"
+                " SELECT ?, ?, ?, ?, ? FROM sessions WHERE session_id = ?"
+                " ON CONFLICT(session_id) DO UPDATE SET"
+                " owner_instance_id = excluded.owner_instance_id,"
+                " boot_id = excluded.boot_id,"
+                " heartbeat_at = excluded.heartbeat_at,"
+                " expires_at = excluded.expires_at"
+                " WHERE execution_leases.expires_at <= excluded.heartbeat_at"
+                "    OR (execution_leases.owner_instance_id = excluded.owner_instance_id"
+                "        AND execution_leases.boot_id = excluded.boot_id)",
+                (session_id, owner, boot_id, now, expires, session_id),
+            )
+            return cursor.rowcount > 0
+
+    def heartbeat_execution(
+        self, session_id: str, owner: str, boot_id: str, ttl_seconds: float
+    ) -> bool:
+        """Renew a held lease; a lapsed lease must be re-claimed instead."""
+        now = _now()
+        expires = _expires_at(ttl_seconds)
+        with self.write_transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE execution_leases SET heartbeat_at = ?, expires_at = ?"
+                " WHERE session_id = ? AND owner_instance_id = ? AND boot_id = ?"
+                "   AND expires_at > ?",
+                (now, expires, session_id, owner, boot_id, now),
+            )
+            return cursor.rowcount > 0
+
+    def release_execution(self, session_id: str, owner: str, boot_id: str) -> bool:
+        """Drop a held lease; a foreign owner cannot release it."""
+        with self.write_transaction() as conn:
+            cursor = conn.execute(
+                "DELETE FROM execution_leases WHERE session_id = ?"
+                " AND owner_instance_id = ? AND boot_id = ?",
+                (session_id, owner, boot_id),
+            )
+            return cursor.rowcount > 0
 
     def list_batches(self, *, limit: int = 20) -> list[dict]:
         """Recent batches with per-status counts (web UI «Батч» view).
@@ -1421,18 +1719,13 @@ class SessionStore:
             The assigned ``seq``.
 
         """
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id = ?",
-                (session_id,),
-            ).fetchone()
-            seq = int(row[0])
-            self._conn.execute(
+        with self.write_transaction() as conn:
+            seq = self.next_session_seq(session_id, SequenceTable.EVENTS)
+            conn.execute(
                 "INSERT INTO events (session_id, seq, kind, payload, created_at)"
                 " VALUES (?, ?, ?, ?, ?)",
                 (session_id, seq, kind, payload_json, _now()),
             )
-            self._conn.commit()
         return seq
 
     def get_events(self, session_id: str, after_seq: int = 0) -> list[dict]:
