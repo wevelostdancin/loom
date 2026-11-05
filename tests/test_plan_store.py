@@ -514,3 +514,15 @@ def test_delete_session_refuses_open_runs_and_a_live_lease(
 
     assert store.release_execution("s1", "owner-a", "boot-a") is True
     assert store.delete_session("s1") is True
+
+
+def test_deletion_blockers_report_open_runs(
+    store: SessionStore, plans: PlanStore, tmp_path: Path
+) -> None:
+    store.create_session("s1", source="interactive")
+    plan = make_plan()
+    plans.save(plan)
+    ledger = RunLedger(store, owner_instance_id="owner-a", boot_id="boot-a")
+    ledger.prepare(plan, plan.steps[0], 1, str(tmp_path / "work"), InputManifest.empty())
+
+    assert store.deletion_blockers("s1") == ["open_runs"]

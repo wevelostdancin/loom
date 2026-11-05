@@ -366,7 +366,8 @@ def build_pilot_router(
             _actor(config),
             "retention.sweep",
             None,
-            f"deleted={len(result.get('deleted', []))} dry_run={result.get('dry_run')}",
+            f"deleted={len(result.get('deleted', []))}"
+            f" failed={len(result.get('failed', []))} dry_run={result.get('dry_run')}",
         )
         return result
 

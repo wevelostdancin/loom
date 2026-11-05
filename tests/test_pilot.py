@@ -465,12 +465,18 @@ def test_retention_manifest_protects_a_session_with_a_live_lease(tmp_path: Path)
             )
             store._conn.commit()
         assert store.claim_execution("s1", "owner-a", "boot-a", 3600) is True
+        artifact = Path(config.artifact_root) / "runs" / "s1" / "result.txt"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_text("keep me", encoding="utf-8")
 
         manifest = build_manifest(store, config, older_than_days=1)
 
         item = next(row for row in manifest["items"] if row["session_id"] == "s1")
         assert item["protected"] is True
         assert item["reasons"] == ["live_lease"]
+        # The protected bytes are real, so the split is not vacuously true.
+        assert item["size_bytes"] > 0
+        assert manifest["protected_bytes"] == item["size_bytes"]
         assert manifest["reclaimable_bytes"] == 0
 
         applied = sweep(
@@ -520,5 +526,10 @@ def test_retention_reports_artifacts_left_behind_by_a_failed_removal(
         assert "artifacts remain" in manifest["failed"][0]["error"]
         assert store.get_session("s1") is None
         assert artifact.exists()
+        # The destructive row deletion stays auditable even though the purge of
+        # the bytes failed, and the leftover is attributed separately.
+        actions = [row["action"] for row in store.list_audit(session_id="s1")]
+        assert "retention.delete" in actions
+        assert "retention.artifacts_left" in actions
     finally:
         store.close()

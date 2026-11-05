@@ -159,25 +159,34 @@ def sweep(
         except ValueError as exc:
             failed.append({"session_id": session_id, "error": str(exc)})
             continue
-        try:
-            path = _session_dir(config, session_id)
-            if path.is_dir():
-                shutil.rmtree(path)
-        except (OSError, ValueError) as exc:
-            # The row is gone; leftover bytes are reported, never a silent pass.
-            failed.append(
-                {
-                    "session_id": session_id,
-                    "error": f"session row deleted, artifacts remain: {exc}",
-                }
-            )
-            continue
+        # The row is gone: record it before touching disk. A later rmtree failure
+        # must not erase the only durable trace that the session existed.
         store.add_audit(
             actor,
             "retention.delete",
             session_id,
             f"size_bytes={item['size_bytes']} older_than_days={manifest['older_than_days']}",
         )
+        try:
+            path = _session_dir(config, session_id)
+            if path.is_dir():
+                shutil.rmtree(path)
+        except (OSError, ValueError) as exc:
+            # The row is gone; leftover bytes are reported and attributed,
+            # never a silent pass (the session is not listed again either).
+            failed.append(
+                {
+                    "session_id": session_id,
+                    "error": f"session row deleted, artifacts remain: {exc}",
+                }
+            )
+            store.add_audit(
+                actor,
+                "retention.artifacts_left",
+                session_id,
+                f"artifacts remain after row deletion: {exc}",
+            )
+            continue
         deleted.append(session_id)
     manifest["dry_run"] = False
     manifest["deleted"] = deleted
