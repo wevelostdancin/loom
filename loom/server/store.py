@@ -1638,6 +1638,28 @@ class SessionStore:
 
     # -- execution leases (spec §4.2) -------------------------------------------
 
+    def sessions_with_open_runs(self, *, owner: str, boot_id: str) -> list[str]:
+        """Sessions holding an open RunRecord owned by (owner, boot_id).
+
+        Shutdown needs the durable answer, not the in-memory handles: a run a
+        previous boot started is adopted by this one (so it is owned by this
+        pair) before it can be stopped, and a run of a foreign live owner must
+        never be touched. One query, so a large database does not cost a query
+        per session at shutdown.
+        """
+        if not owner or not boot_id:
+            raise ValueError("sessions_with_open_runs needs an owner and a boot id")
+        placeholders = ", ".join("?" for _ in _OPEN_RUN_STATE_VALUES)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT session_id FROM runs"
+                f" WHERE state IN ({placeholders})"
+                " AND owner_instance_id = ? AND boot_id = ?"
+                " ORDER BY session_id",
+                (*_OPEN_RUN_STATE_VALUES, owner, boot_id),
+            ).fetchall()
+        return [str(row["session_id"]) for row in rows]
+
     def claim_execution(
         self, session_id: str, owner: str, boot_id: str, ttl_seconds: float
     ) -> bool:

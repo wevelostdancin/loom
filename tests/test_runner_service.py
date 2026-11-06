@@ -854,9 +854,12 @@ class TestGracefulShutdown:
         Task 6b expectation change: the legacy run node attached to the crashed
         run with `-resume`. Now the write-ahead RunRecord is the evidence: a
         resumed session finds it open (owned by the dead boot) and pauses for a
-        human. Adopting that record is Task 8; until then the guarantee this
-        test pins is stronger than before - no second Nextflow process on the
-        same data, ever.
+        human. Task 8 expectation change: the record is ADOPTED (its heartbeat is
+        stale) and its durable launch record -- launch.lock, which the real
+        runner writes before the Popen -- is what proves a process may exist. The
+        pause is therefore the explicit interrupted_run route, and the attempt is
+        never relaunched. The guarantee this test pins is unchanged: no second
+        Nextflow process on the same data, ever.
         """
         config, store, service1, runner, llm, analysis = make_service(tmp_path, block=True)
         session_id = "sess-restart-1"
@@ -884,6 +887,15 @@ class TestGracefulShutdown:
         wait_until(_checkpoint_ready, message="prepare_run checkpoint is not visible")
         ledger = RunLedger(store, owner_instance_id="probe", boot_id="probe")
         wait_until(lambda: len(ledger.open_runs(session_id)) == 1, message="no open RunRecord")
+        record = ledger.open_runs(session_id)[0]
+        # The real NextflowStepRunner creates the launch lock BEFORE the Popen;
+        # this fake blocks inside run(), so the test has to leave the same
+        # durable evidence. Without it the attempt looks like "died before
+        # launch" and Task 8 correctly retries that same attempt instead.
+        (Path(record.work_dir) / "launch.lock").write_text("", encoding="utf-8")
+
+        # The old server is dead: its lease died with it.
+        assert store.release_execution(session_id, service1._owner_instance_id, service1._boot_id)
 
         # "Restart": a new service over the same durable state (store + db).
         service2 = SessionRunnerService(store, config, llm=llm, step_runner=runner)
@@ -891,9 +903,11 @@ class TestGracefulShutdown:
 
         assert wait_for_status(store, session_id, {"waiting_hitl"}, timeout=30.0) == "waiting_hitl"
         pending = store.get_pending(session_id)
-        assert pending is not None and pending["type"] == "manual_review"
-        assert json.loads(pending["content"])["reason"] == "run_interrupted"
-        # No second process: the open record of the dead boot is not adopted.
+        assert pending is not None and pending["type"] == "interrupted_run"
+        content = json.loads(pending["content"])
+        assert content["run_id"] == record.run_id
+        assert content["liveness"] == "lock_only"  # the lock is the only record
+        # No second process: the adopted attempt is paused, never relaunched.
         assert len(runner.calls) == 1
 
         # Teardown: unblock the abandoned first run and let it finish.

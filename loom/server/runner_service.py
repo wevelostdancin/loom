@@ -52,7 +52,7 @@ from langchain_core.runnables import RunnableConfig
 from loom.agent.budget import Budget
 from loom.agent.loop import AgentRun, LoopState, ModelDecision
 from loom.agent.session import run_agent_session
-from loom.agent.tools.base import ToolRegistry
+from loom.agent.tools.base import ToolEffect, ToolRegistry
 from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.pipeline import PipelineTools
 from loom.agent.transcript import (
@@ -80,15 +80,30 @@ from loom.core.sandbox import sandbox_policy_for
 from loom.decision.preflight import admission_decision
 from loom.execution.compiler import DEFAULT_MEMORY_GB
 from loom.execution.executor import StepRunner
-from loom.execution.ledger import RunLedger, new_boot_id
+from loom.execution.ledger import RunLedger, RunNotFound, RunRecord, new_boot_id
 from loom.execution.models import (
+    OPEN_RUN_STATES,
     TERMINAL_RUN_STATES,
+    ExecutionPlan,
     PlanLimits,
     PlanStatus,
     RunState,
     VerificationState,
 )
-from loom.execution.nextflow_runner import NextflowStepRunner, cancel_live_run
+from loom.execution.nextflow_runner import (
+    NextflowStepRunner,
+    cancel_live_run,
+    cancel_work_dir,
+    clear_launch_record,
+    inspect_launch,
+)
+from loom.execution.recovery import (
+    EXECUTION_LEASE_TTL_S,
+    INTERRUPTED_RUN,
+    VERIFIED_WITHOUT_EXIT_CODE,
+    RecoveryResult,
+    recover_session,
+)
 from loom.execution.service import PlanService
 from loom.explore.models import POLICY_VERSION, ChainSpec, Decision, DecisionAction
 from loom.intake.profile import build_profile
@@ -360,6 +375,60 @@ class _TracedStepRunner:
             tail.join(timeout=0.5)
 
 
+class _ExecutionLeaseKeeper:
+    """Renew the execution lease (and owned run heartbeats) while a drive runs.
+
+    A drive can block for hours on a pipeline; without a heartbeat its lease
+    would expire and another process could claim the session. Only the durable
+    lease and the rows this process owns are refreshed; a failing write is
+    logged, never fatal to the run.
+    """
+
+    def __init__(self, service: SessionRunnerService, session_id: str) -> None:
+        self._service = service
+        self._session_id = session_id
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._run,
+            daemon=True,
+            name=f"loom-lease-{self._session_id}",
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
+    def _run(self) -> None:
+        interval = max(1.0, EXECUTION_LEASE_TTL_S / 3)
+        while not self._stop.wait(interval):
+            service = self._service
+            try:
+                service.store.heartbeat_execution(
+                    self._session_id,
+                    service._owner_instance_id,
+                    service._boot_id,
+                    EXECUTION_LEASE_TTL_S,
+                )
+                ledger = RunLedger(
+                    service.store,
+                    owner_instance_id=service._owner_instance_id,
+                    boot_id=service._boot_id,
+                )
+                for record in ledger.open_runs(self._session_id):
+                    if (record.owner_instance_id, record.boot_id) == (
+                        service._owner_instance_id,
+                        service._boot_id,
+                    ):
+                        ledger.heartbeat(record.run_id)
+            except Exception:
+                logger.exception("session %s: lease heartbeat failed", self._session_id)
+
+
 # --- service -----------------------------------------------------------------
 
 
@@ -446,6 +515,11 @@ class SessionRunnerService:
         # scripted model, so the real decider receives the transcript here
         # instead of through a signature those tests already pin.
         self._transcripts: dict[str, tuple[list[TranscriptEntry], MessageSink]] = {}
+        # Sessions a thread of THIS process is driving right now. The execution
+        # lease separates processes; this set separates threads of one process
+        # (two threads share the same owner and boot identity).
+        self._driving: set[str] = set()
+        self._driving_guard = threading.Lock()
 
     # -- public API ------------------------------------------------------------
 
@@ -505,6 +579,16 @@ class SessionRunnerService:
         with self._session_lock(session_id):
             self._require_waiting_hitl(session_id)
             pending = self._check_pending(session_id, type)
+            if type == INTERRUPTED_RUN:
+                # The explicit approve route of an interrupted run: only after
+                # the durable launch record confirms the process is dead.
+                self._approve_interrupted_run(session_id, pending, content)
+                return
+            if type == VERIFIED_WITHOUT_EXIT_CODE:
+                # The explicit accept route: terminal, actor recorded, warning
+                # instead of success (the exit code is unknown).
+                self._accept_unverified_exit(session_id, pending, content)
+                return
             if type == "pipeline_choice" and pending is not None:
                 try:
                     stored = json.loads(pending.get("content") or "{}")
@@ -541,7 +625,12 @@ class SessionRunnerService:
         """
         with self._session_lock(session_id):
             self._require_waiting_hitl(session_id)
-            self._check_pending(session_id, type)
+            pending = self._check_pending(session_id, type)
+            if type in {INTERRUPTED_RUN, VERIFIED_WITHOUT_EXIT_CODE}:
+                # The cancel route of an open-run HITL: kill (only when the
+                # durable record attributes it), clear the lock, record it.
+                self._cancel_hitl_run(session_id, pending, comment)
+                return
             self.store.clear_pending(session_id)
             if type == "admission":
                 self.store.update_status(session_id, "running")
@@ -564,6 +653,135 @@ class SessionRunnerService:
                 return
             self.store.update_status(session_id, "running")
             self._submit(session_id, _MODE_REJECT, reject_comment=comment)
+
+    # -- open-run HITL routes (spec section 4.10) --------------------------------
+
+    def _ledger(self) -> RunLedger:
+        """The ledger of this process (ownership attribution of this boot)."""
+        return RunLedger(
+            self.store,
+            owner_instance_id=self._owner_instance_id,
+            boot_id=self._boot_id,
+        )
+
+    def _hitl_run_id(
+        self, pending: Mapping[str, Any] | None, content: Mapping[str, Any] | None
+    ) -> str:
+        """The run an open-run pause is about; the operator may name it."""
+        payload = content or {}
+        run_id = payload.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            try:
+                stored = json.loads(str((pending or {}).get("content") or "{}"))
+            except json.JSONDecodeError:
+                stored = {}
+            run_id = stored.get("run_id") if isinstance(stored, dict) else None
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("the pending pause does not name a run; pass {'run_id': ...}")
+        return run_id
+
+    def _record_for_session(self, session_id: str, run_id: str) -> RunRecord:
+        """One RunRecord of this session; a foreign id is refused."""
+        try:
+            record = self._ledger().get(run_id)
+        except RunNotFound as exc:
+            raise ValueError(f"unknown run {run_id!r}") from exc
+        if record.session_id != session_id:
+            raise ValueError(f"run {run_id!r} does not belong to session {session_id!r}")
+        return record
+
+    def _owned_open_run(self, session_id: str, run_id: str) -> RunRecord:
+        """An open run this process may settle (owned, i.e. adopted at recovery)."""
+        record = self._record_for_session(session_id, run_id)
+        if record.state not in OPEN_RUN_STATES:
+            raise ValueError(f"run {run_id} is {record.state.value}: it is not open")
+        if (record.owner_instance_id, record.boot_id) != (
+            self._owner_instance_id,
+            self._boot_id,
+        ):
+            raise ValueError(
+                f"run {run_id} is owned by another process; cancel it through the session"
+            )
+        return record
+
+    def _approve_interrupted_run(
+        self,
+        session_id: str,
+        pending: Mapping[str, Any] | None,
+        content: Mapping[str, Any] | None,
+    ) -> None:
+        """Continue an interrupted run once its process is confirmed dead.
+
+        Approve is the explicit route of the interrupted_run pause: it re-checks
+        the durable launch record and refuses while the process may still be
+        alive (cancel is the other route). The attempt's outcome is unknown, so
+        it is recorded as failed -- never as a success -- and the drive resumes
+        so the model can report it or ask for a repair.
+        """
+        run_id = self._hitl_run_id(pending, content)
+        record = self._owned_open_run(session_id, run_id)
+        payload = dict(content or {})
+        # An explicit human assertion is the only way past corrupt or
+        # unattributable metadata; a live process can never be approved.
+        asserted = payload.get("process_dead") is True
+        launch = inspect_launch(record.work_dir)
+        if launch.liveness == "live" or (launch.liveness == "unknown" and not asserted):
+            raise ValueError(
+                f"run {run_id}: the recorded process may still be alive"
+                f" ({launch.liveness}); cancel it instead of approving"
+            )
+        if asserted:
+            self.store.add_audit(
+                self.config.actor,
+                "run.process_dead_asserted",
+                session_id,
+                f"run_id={run_id} liveness={launch.liveness}",
+            )
+        if not clear_launch_record(record.work_dir, force=asserted):
+            raise ValueError(f"run {run_id}: the launch record cannot be cleared safely")
+        self._ledger().finish(
+            record.run_id,
+            RunState.FAILED,
+            result={
+                "error_code": "interrupted",
+                "error": "the operator confirmed the process is gone; the outcome is unknown",
+            },
+        )
+        self.store.clear_pending(session_id)
+        self.store.update_status(session_id, "running")
+        self._submit(session_id, _MODE_RESUME, approve_content={"interrupted_run": run_id})
+
+    def _accept_unverified_exit(
+        self,
+        session_id: str,
+        pending: Mapping[str, Any] | None,
+        content: Mapping[str, Any] | None,
+    ) -> None:
+        """Accept a verified run whose exit code was lost (terminal, with actor)."""
+        payload = dict(content or {})
+        if payload.get("accept_unverified_exit") is not True:
+            raise ValueError(
+                "accepting a verified run without an exit code requires"
+                " content {'accept_unverified_exit': true}"
+            )
+        run_id = self._hitl_run_id(pending, payload)
+        self.accept_run(session_id, run_id)
+
+    def _cancel_hitl_run(
+        self, session_id: str, pending: Mapping[str, Any] | None, comment: str
+    ) -> None:
+        """The cancel route of an open-run pause: stop it, then cancel the session."""
+        run_id = self._hitl_run_id(pending, None)
+        self.cancel_run(session_id, run_id, actor=self.config.actor, resolve_pause=False)
+        self.store.clear_pending(session_id)
+        self.store.remove(session_id)
+        self.events.publish(
+            session_id,
+            "done",
+            {"status": "cancelled", "reason": comment or "cancelled by the operator"},
+        )
+        self.store.update_status(session_id, "cancelled")
+        self._cleanup_session(session_id)
 
     def resume_running_sessions(self) -> list[str]:
         """Re-drive sessions stuck in ``running`` after a server restart (§13.1).
@@ -611,10 +829,34 @@ class SessionRunnerService:
         return session.get("status") == "cancelled"
 
     def shutdown(self, wait: bool = True) -> None:
-        """Stop the worker pool and close the owned checkpointer (server shutdown)."""
+        """Stop the worker pool, cancel owned runs and close the checkpointer.
+
+        Shutdown acts on the durable ledger, not on the in-memory run-id map: a
+        restart has no live handle, and a run a previous boot started is found by
+        its RunRecord. Only rows this process owns (or adopted at recovery) are
+        stopped; a run of a live foreign owner is left running.
+        """
         # A hung Nextflow run would make executor.shutdown(wait=True) block the
-        # whole process stop: terminate the live runs first (they escalate to
-        # SIGKILL on a daemon thread).
+        # whole process stop: terminate the owned runs first (they escalate to
+        # SIGKILL inside cancel_work_dir).
+        for session_id in self._sessions_with_open_runs():
+            for record in self._owned_open_runs(session_id):
+                try:
+                    self.cancel_run(
+                        session_id,
+                        record.run_id,
+                        actor="shutdown",
+                        resolve_pause=False,
+                    )
+                except (ValueError, RuntimeError):
+                    logger.warning(
+                        "shutdown: run %s of session %s was not stopped",
+                        record.run_id,
+                        session_id,
+                        exc_info=True,
+                    )
+        # An in-process handle is a child of this process whatever the ledger
+        # says: stopping it is the only way to reap it before the pool closes.
         for run_id in list(self._active_run_ids.values()):
             cancel_live_run(run_id)
         self._executor.shutdown(wait=wait)
@@ -622,13 +864,129 @@ class SessionRunnerService:
             self._checkpointer.conn.close()
             self._checkpointer = None
 
+    def _sessions_with_open_runs(self) -> list[str]:
+        """Sessions whose open runs shutdown must consider (durable, not in-memory).
+
+        The durable answer is the ledger: one query for the sessions holding an
+        open RunRecord this process owns (or adopted). A run of a foreign live
+        owner is not in that set, so shutdown can never touch it. Sessions with
+        an in-process handle are added for the case where the record was already
+        closed by the drive but the child process is still being reaped.
+        """
+        sessions = set(
+            self.store.sessions_with_open_runs(owner=self._owner_instance_id, boot_id=self._boot_id)
+        )
+        sessions.update(self._active_run_ids)
+        sessions.update(self._futures)
+        return sorted(sessions)
+
+    def _owned_open_runs(self, session_id: str) -> list[RunRecord]:
+        """Open runs of the session that this process owns (or adopted)."""
+        return [
+            record
+            for record in self._ledger().open_runs(session_id)
+            if (record.owner_instance_id, record.boot_id)
+            == (self._owner_instance_id, self._boot_id)
+        ]
+
+    def cancel_run(
+        self,
+        session_id: str,
+        run_id: str,
+        *,
+        actor: str | None = None,
+        resolve_pause: bool = True,
+    ) -> RunRecord:
+        """Explicit operator cancel of one attributed run (spec section 4.10).
+
+        The durable launch record decides what can be stopped: a live pid is
+        terminated (SIGTERM, then SIGKILL) and its lock is cleared only after
+        the death is confirmed. A run whose process cannot be confirmed dead
+        keeps its record and this call raises: a live process is never reported
+        as cancelled. resolve_pause clears the HITL pause that named this run
+        and resumes the session; a whole-session cancel passes False.
+        """
+        actor = actor or self.config.actor
+        record = self._record_for_session(session_id, run_id)
+        if record.state not in OPEN_RUN_STATES:
+            raise ValueError(
+                f"run {run_id} is {record.state.value}: only an open run can be cancelled"
+            )
+        work_dir = Path(record.work_dir)
+        if inspect_launch(work_dir).liveness in {"live", "unknown"}:
+            cancel_work_dir(work_dir, expected_run_id=record.run_id)
+        state = inspect_launch(work_dir)
+        if state.liveness in {"live", "unknown"}:
+            raise ValueError(
+                f"run {run_id}: the recorded process could not be confirmed dead"
+                f" ({state.liveness}); the run is left attributed"
+            )
+        clear_launch_record(work_dir)
+        cancelled = self._ledger().cancel(run_id, actor)
+        if resolve_pause:
+            self._resolve_pause(session_id, run_id)
+        return cancelled
+
+    def accept_run(self, session_id: str, run_id: str, *, actor: str | None = None) -> RunRecord:
+        """Explicit operator accept of a verified run with a lost exit code.
+
+        This is the only terminal transition for an unknown exit code: the actor
+        is recorded in the audit trail and the session event, and the run stays
+        accepted_without_exit_code with exit code NULL. A warning event states
+        that this is not a verified exit, never a silent success.
+        """
+        actor = actor or self.config.actor
+        record = self._record_for_session(session_id, run_id)
+        if record.state is not RunState.VERIFIED_WITHOUT_EXIT_CODE:
+            raise ValueError(
+                f"run {run_id} is {record.state.value}; only verified_without_exit_code"
+                " can be accepted without an exit code"
+            )
+        accepted = self._ledger().accept_without_exit_code(run_id, actor)
+        self.events.publish(
+            session_id,
+            "warning",
+            {
+                "code": "exit_code_unknown",
+                "run_id": accepted.run_id,
+                "actor": actor,
+                "message": (
+                    "the run was accepted without an exit code: its outputs verified,"
+                    " but the process exit is unknown"
+                ),
+            },
+        )
+        self._resolve_pause(session_id, run_id)
+        return accepted
+
+    def _resolve_pause(self, session_id: str, run_id: str) -> None:
+        """Continue the session whose open-run pause this run caused."""
+        session = self.store.get_session(session_id) or {}
+        if session.get("status") != "waiting_hitl":
+            return
+        pending = self.store.get_pending(session_id)
+        if pending is None or pending["type"] not in {
+            INTERRUPTED_RUN,
+            VERIFIED_WITHOUT_EXIT_CODE,
+        }:
+            return
+        try:
+            stored = json.loads(str(pending.get("content") or "{}"))
+        except json.JSONDecodeError:
+            stored = {}
+        if not isinstance(stored, dict) or stored.get("run_id") != run_id:
+            return
+        self.store.clear_pending(session_id)
+        self.store.update_status(session_id, "running")
+        self._submit(session_id, _MODE_RESUME)
+
     def cancel_session(self, session_id: str) -> str:
         """Cancel a session (WP7, §9.1 batch cancel).
 
-        Pending → ``cancelled`` (and dequeued); running → SIGTERM to the live
-        Nextflow process via [loom/runner/nextflow.py](loom/runner/nextflow.py)
-        (``cancel``), then ``cancelled``. The graph thread, if still draining,
-        will not override the terminal status (see :meth:`_finish`).
+        Pending → ``cancelled`` (and dequeued); running → every open RunRecord of
+        the session is stopped through its durable launch record and then the
+        session is ``cancelled``. The graph thread, if still draining, will not
+        override the terminal status (see :meth:`_finish`).
 
         Args:
             session_id: Session identifier.
@@ -652,6 +1010,26 @@ class SessionRunnerService:
             # The traced step runner registered the plan step's live run id, so
             # the agent path and the graph path are cancelled the same way.
             cancel_live_run(run_id)
+        # Every open RunRecord of the session is attributed to it, so an
+        # operator cancel may address any of them: the durable launch record
+        # decides what can be stopped, and a run whose process cannot be
+        # confirmed dead keeps its row (it stays attributed instead of being
+        # reported as stopped).
+        for record in self._ledger().open_runs(session_id):
+            try:
+                self.cancel_run(
+                    session_id,
+                    record.run_id,
+                    actor=self.config.actor,
+                    resolve_pause=False,
+                )
+            except (ValueError, RuntimeError):
+                logger.warning(
+                    "session %s: run %s was not cancelled",
+                    session_id,
+                    record.run_id,
+                    exc_info=True,
+                )
         # T5.8: only a graph still in flight drains through _finish (which
         # discards the entry); pending/waiting_hitl sessions never do, so
         # recording them would grow this set without bound.
@@ -1002,6 +1380,42 @@ class SessionRunnerService:
             boot_id=self._boot_id,
         )
 
+    def recovery_plan_service(self, session_id: str) -> PlanService:
+        """A PlanService for recovery: the same store, owner and boot, no drive.
+
+        Recovery loads a stored plan and re-drives one attempt; it must never
+        compile anything, so the service is built exactly like the drive's (same
+        registry, limits and work-dir root) and only its read/execute side is used.
+        """
+        session = self.store.get_session(session_id) or {}
+        registry = RegistryIndex(self.config.registry_path)
+        return self._plan_service(
+            session_id,
+            session,
+            registry,
+            self._session_reference(session),
+            self._graph_config(),
+        )
+
+    def recovery_effects(self, session_id: str) -> Mapping[str, ToolEffect]:
+        """Tool effect by name, for reconciling an unanswered tool call.
+
+        Recovery never runs a tool: the effect class is what decides how an
+        unanswered call is answered (compute is reported from the ledger, a read
+        is retry-safe, a write fails closed). The registry is therefore built
+        without the drive's callbacks.
+        """
+        session = self.store.get_session(session_id) or {}
+        workspace = Path(self.config.artifact_root) / session_id / "workspace"
+        read_roots: tuple[Path, ...] = (Path(self._graph_config().nextflow.work_dir),)
+        data_dir = session.get("data_dir")
+        if data_dir:
+            read_roots = (Path(str(data_dir)), *read_roots)
+        registry = ToolRegistry()
+        WorkspaceFiles(workspace, read_roots=read_roots).register(registry)
+        PipelineTools(plan_service=self.recovery_plan_service(session_id)).register(registry)
+        return registry.effects()
+
     def _plan_limits(self, registry: RegistryIndex) -> PlanLimits:
         """Bounds for the graph plans: the configured parallelism and a budget
         that fits this registry.
@@ -1259,12 +1673,27 @@ class SessionRunnerService:
             """One repair revision -> SSE event kind intervention (WP4)."""
             self.events.publish(session_id, "intervention", record)
 
+        def persist_plan_root(plan: ExecutionPlan) -> None:
+            """Persist the lineage root BEFORE the plan executes (Task 7 carry-over).
+
+            The root used to be persisted only at the next loop boundary, so a
+            crash between PlanStore.save and the first write-ahead record (or
+            between a second plan's completion and the answer) left the PREVIOUS
+            root durable while the ledger already held the new plan's records: a
+            resumed drive then projected the wrong lineage. The pointer is
+            durable before the first side effect of the plan.
+            """
+            reference = (plan.plan_id, plan.revision)
+            root["ref"] = reference
+            self._persist_plan_root(session_id, reference)
+
         registry = ToolRegistry()
         WorkspaceFiles(workspace, read_roots=read_roots).register(registry)
         pipeline_tools = PipelineTools(
             plan_service=plan_service,
             on_step_done=publish_step,
             on_intervention=publish_intervention,
+            on_plan_saved=persist_plan_root,
         )
         pipeline_tools.register(registry)
         # The durable transcript is the only provider history: every tool answer
@@ -1433,6 +1862,17 @@ class SessionRunnerService:
         self.events.publish(session_id, "done", {"status": "done"})
         self.store.update_status(session_id, "done")
         self._cleanup_session(session_id)
+
+    def _persist_plan_root(self, session_id: str, root: tuple[str, int]) -> None:
+        """Record the lineage root revision without touching the counters.
+
+        Called from the plan tool right after PlanStore.save, before the plan
+        executes: a crash inside the execution still leaves a durable pointer to
+        the plan the ledger records belong to.
+        """
+        stored = dict(self.store.get_fact(session_id, "agent_state") or {})
+        stored["plan"] = {"plan_id": root[0], "revision": root[1]}
+        self.store.set_fact(session_id, "agent_state", stored)
 
     def _persist_agent_state(
         self,
@@ -1722,19 +2162,103 @@ class SessionRunnerService:
         reject_comment: str | None = None,
         approve_content: dict | None = None,
     ) -> None:
-        """Drive the graph (see :meth:`_execute` for the WP6 timing hook)."""
+        """Recover the session, then drive the runtime its marker names.
+
+        Recovery owns the crash path (spec section 4.6): it takes the execution
+        lease, adopts the open runs of a dead boot and reconciles them before a
+        single model call. A session whose recovery needs a human, or whose
+        lease is held by another owner, is not driven at all -- and a terminal
+        session is never resurrected by a stale dispatch.
+        """
+        if self._is_cancelled(session_id):
+            return
+        if self.store.get_session(session_id) is None:
+            return  # deleted under this drive: there is no status left to set
+        if not self._begin_drive(session_id):
+            # The lease guards other processes; this set guards this one, where
+            # two threads share the same owner and boot identity.
+            logger.info("session %s: already driven by this process", session_id)
+            return
+        claimed = False
+        try:
+            claimed = self._claim_execution(session_id)
+            if not claimed:
+                logger.info("session %s: execution lease held by another owner", session_id)
+                return
+            keeper = _ExecutionLeaseKeeper(self, session_id)
+            keeper.start()
+            try:
+                recovery = self._recover(session_id)
+                if recovery is None:
+                    return
+                if not recovery.resumed:
+                    if recovery.reason == "runtime_unknown":
+                        self._pause_for_runtime(session_id)
+                    return
+                self._drive(session_id, mode, reject_comment, approve_content)
+            finally:
+                keeper.stop()
+        finally:
+            if claimed:
+                self._release_execution(session_id)
+            self._end_drive(session_id)
+
+    def _recover(self, session_id: str) -> RecoveryResult | None:
+        """Reconcile the session before the drive; None when it cannot run.
+
+        Recovery never calls the model and never recompiles a stored plan, so it
+        is safe to run on every drive (a fresh session is a no-op).
+        """
+        try:
+            return recover_session(self, session_id, self._owner_instance_id, self._boot_id)
+        except SessionAbort as abort:
+            self._fail_session(session_id, abort.cause)
+        except Exception as exc:
+            self._fail_session(session_id, exc)
+        return None
+
+    def _begin_drive(self, session_id: str) -> bool:
+        """Reserve the session for this thread; False when another one drives it."""
+        with self._driving_guard:
+            if session_id in self._driving:
+                return False
+            self._driving.add(session_id)
+            return True
+
+    def _end_drive(self, session_id: str) -> None:
+        with self._driving_guard:
+            self._driving.discard(session_id)
+
+    def _claim_execution(self, session_id: str) -> bool:
+        """Take (or renew) the session's exclusive execution lease (spec 4.2)."""
+        return self.store.claim_execution(
+            session_id, self._owner_instance_id, self._boot_id, EXECUTION_LEASE_TTL_S
+        )
+
+    def _release_execution(self, session_id: str) -> None:
+        """Drop the lease at the terminal/cancel/pause boundary of the drive."""
+        with contextlib.suppress(Exception):
+            self.store.release_execution(session_id, self._owner_instance_id, self._boot_id)
+
+    def _drive(
+        self,
+        session_id: str,
+        mode: str,
+        reject_comment: str | None = None,
+        approve_content: dict | None = None,
+    ) -> None:
+        """Drive the recorded runtime (see :meth:`_execute` for the WP6 hook)."""
         run_config: RunnableConfig = {
             "configurable": {"thread_id": session_id},
             "recursion_limit": _GRAPH_RECURSION_LIMIT,
         }
         if self._is_cancelled(session_id):
             return
-        session = self.store.get_session(session_id)
-        if session is None:
-            return  # deleted under this drive: there is no status left to set
+        session = self.store.get_session(session_id) or {}
         # The runtime is recorded, never inferred (spec section 4.2): a row that
         # never declared one stops for a human instead of guessing between the
-        # loop and the graph.
+        # loop and the graph. Recovery already refused such a row; this check
+        # keeps a direct call to the drive honest too.
         runtime = _runtime_of(session)
         if runtime is None:
             self._pause_for_runtime(session_id)

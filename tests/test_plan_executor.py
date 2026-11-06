@@ -469,6 +469,38 @@ def test_changed_inputs_on_the_same_attempt_fail_closed(env: Env) -> None:
 
 
 def test_a_prelaunch_record_is_never_duplicated(env: Env) -> None:
+    """An attempt another owner holds is reconciled, never launched again.
+
+    Task 8 made the sibling case explicit: a prelaunch record this process
+    ADOPTED (owner = this boot) with a clean work dir is the same attempt
+    retried (see test_an_adopted_prelaunch_record_is_retried_in_the_same_attempt).
+    A record of another owner is the boundary this test pins: the executor
+    cannot prove that owner is gone, so it must not launch.
+    """
+    plan = plan_for(step("a"))
+    env.plan_store.save(plan)
+    work_dir = env.base / "agent" / "s1" / plan.plan_id / "a" / "attempt-1"
+    key = compute_idempotency_key(plan, plan.steps[0], 1, InputManifest.empty())
+    foreign = RunLedger(env.store, owner_instance_id="owner-b", boot_id="boot-b")
+    record = foreign.prepare(plan, "a", 1, work_dir, idempotency_key=key)
+    runner = FakeRunner()
+
+    result = make_executor(env, runner).execute(plan, CancellationToken())
+
+    assert runner.calls == []
+    assert result.status is PlanStatus.INTERRUPTED
+    assert step_run(result, "a").error_code == "open_run"
+    assert [run.run_id for run in env.ledger.open_runs("s1")] == [record.run_id]
+
+
+def test_an_adopted_prelaunch_record_is_retried_in_the_same_attempt(env: Env) -> None:
+    """Recovery adopted the attempt and nothing ran: the same attempt launches.
+
+    The write-ahead record precedes the launch, so a PRELAUNCH row with no lock,
+    no launch record, no pid and no work artifacts proves the side effect never
+    started. Retrying it is not a duplicate: it is the one launch the attempt
+    was always meant to have.
+    """
     plan = plan_for(step("a"))
     env.plan_store.save(plan)
     work_dir = env.base / "agent" / "s1" / plan.plan_id / "a" / "attempt-1"
@@ -478,10 +510,10 @@ def test_a_prelaunch_record_is_never_duplicated(env: Env) -> None:
 
     result = make_executor(env, runner).execute(plan, CancellationToken())
 
-    assert runner.calls == []
-    assert result.status is PlanStatus.INTERRUPTED
-    assert step_run(result, "a").error_code == "open_run"
-    assert [run.run_id for run in env.ledger.open_runs("s1")] == [record.run_id]
+    assert [call["run_id"] for call in runner.calls] == [record.run_id]
+    assert [Path(call["work_dir"]) for call in runner.calls] == [work_dir]
+    assert result.status is PlanStatus.SUCCEEDED
+    assert env.ledger.get(record.run_id).attempt == 1
 
 
 def test_two_executors_racing_on_one_plan_launch_once(env: Env) -> None:

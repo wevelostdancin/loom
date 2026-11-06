@@ -22,6 +22,7 @@ import signal
 import subprocess
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -47,10 +48,13 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "LAUNCH_JSON",
     "LAUNCH_LOCK",
+    "LaunchState",
     "NextflowStepRunner",
     "PipelineRegistry",
     "cancel_live_run",
     "cancel_work_dir",
+    "clear_launch_record",
+    "inspect_launch",
     "process_start_time",
 ]
 
@@ -168,6 +172,62 @@ def _cleanup_launch_files(work_dir: Path) -> None:
     _remove_quiet(work_dir / LAUNCH_JSON)
     _remove_quiet(work_dir / f"{LAUNCH_JSON}.tmp")
     _remove_quiet(work_dir / LAUNCH_LOCK)
+
+
+@dataclass(frozen=True)
+class LaunchState:
+    """The durable launch record of one attempt work dir (spec 4.6).
+
+    present is False when no launch.json exists (the attempt never recorded an
+    intent, or its record was cleaned up after a confirmed death). parseable is
+    False when the file exists but cannot be attributed: recovery must treat that
+    as interrupted/HITL and never delete it. liveness is one of "live", "dead",
+    "unknown" (a recorded intent without a pid, an alive-but-unattributable
+    process, or a probe that cannot answer) or "absent".
+    """
+
+    present: bool = False
+    parseable: bool = False
+    liveness: str = "absent"
+    run_id: str | None = None
+    pid: int | None = None
+
+
+def inspect_launch(work_dir: str | Path) -> LaunchState:
+    """Classify the launch record of one work dir without touching anything."""
+    work_dir = Path(work_dir)
+    if not (work_dir / LAUNCH_JSON).exists():
+        return LaunchState()
+    meta = _read_launch(work_dir)
+    if meta is None:
+        return LaunchState(present=True, parseable=False, liveness="unknown")
+    pid = meta["pid"]
+    return LaunchState(
+        present=True,
+        parseable=True,
+        liveness=_launch_liveness(meta),
+        run_id=str(meta["run_id"]),
+        pid=pid if isinstance(pid, int) else None,
+    )
+
+
+def clear_launch_record(work_dir: str | Path, *, force: bool = False) -> bool:
+    """Remove the launch record of a run whose process is confirmed dead.
+
+    A live or unattributable process keeps its record (False): deleting it would
+    destroy the only way to find that process. An unparseable record is kept too,
+    unless force=True: that is the explicit human assertion that the process is
+    gone, and it is the only way to clear corrupt metadata (the caller records
+    who asserted it). A work dir with no launch.json has its stale launch lock
+    removed only when no intent was ever recorded (the lock is then the remains
+    of a crashed prelaunch).
+    """
+    work_dir = Path(work_dir)
+    state = inspect_launch(work_dir)
+    if state.present and state.liveness != "dead" and not force:
+        return False
+    _cleanup_launch_files(work_dir)
+    return True
 
 
 def _pid_alive(pid: int) -> bool:

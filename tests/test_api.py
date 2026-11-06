@@ -901,3 +901,92 @@ def test_serve_exits_1_on_insecure_bind(monkeypatch: pytest.MonkeyPatch) -> None
     result = CliRunner().invoke(app, ["serve", "--host", "0.0.0.0", "--no-worker"])
     assert result.exit_code == 1
     assert "LOOM_API_TOKEN" in result.output
+
+
+# --- explicit run routes (Task 8, spec section 4.10) --------------------------
+
+
+def _open_run(client: TestClient, tmp_path):
+    """A session with one open RunRecord of a stored plan (the crash case)."""
+    from loom.execution.ledger import InputManifest, RunLedger
+    from loom.execution.models import PlanProposal
+
+    session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+    store, service = client.app.state.store, client.app.state.service
+    plan_service = service.recovery_plan_service(session_id)
+    plan = plan_service.compile_proposal(
+        PlanProposal.model_validate(
+            {
+                "goal": "QC",
+                "steps": [
+                    {
+                        "id": "step-a",
+                        "pipeline": "rnaseq-de-rice",
+                        "params": {"contrast": "stress_vs_control"},
+                    }
+                ],
+            }
+        )
+    )
+    plan_service.save(plan)
+    ledger = RunLedger(store, owner_instance_id="old-owner", boot_id="old-boot")
+    work_dir = tmp_path / "work" / "attempt-1"
+    record = ledger.prepare(plan, plan.steps[0], 1, str(work_dir), InputManifest.empty())
+    return session_id, record, plan, work_dir, ledger
+
+
+def test_cancelling_an_open_run_records_it_and_audits_the_operator(
+    client: TestClient, tmp_path
+) -> None:
+    session_id, record, _plan, _work_dir, _ledger = _open_run(client, tmp_path)
+
+    response = client.post(f"/sessions/{session_id}/runs/{record.run_id}/cancel")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["run_id"] == record.run_id
+    assert body["state"] == "cancelled"
+    audit = client.app.state.store.list_audit(session_id=session_id)
+    assert any(row["action"] == "run.cancel" for row in audit)
+
+
+def test_cancelling_an_unknown_or_terminal_run_is_refused(client: TestClient, tmp_path) -> None:
+    session_id, record, _plan, _work_dir, _ledger = _open_run(client, tmp_path)
+
+    missing = client.post(f"/sessions/{session_id}/runs/run-nope/cancel")
+    assert missing.status_code == 409
+    assert client.post(f"/sessions/{session_id}/runs/{record.run_id}/cancel").status_code == 200
+    again = client.post(f"/sessions/{session_id}/runs/{record.run_id}/cancel")
+    assert again.status_code == 409
+
+
+def test_accepting_a_verified_run_without_an_exit_code_is_an_explicit_route(
+    client: TestClient, tmp_path
+) -> None:
+    from loom.execution.ledger import RunState, VerificationState
+    from loom.execution.outputs import verify_outputs
+    from tests.support.fake_step_runner import materialize_outputs
+
+    session_id, record, plan, work_dir, ledger = _open_run(client, tmp_path)
+    ledger.mark_launch_lock(record.run_id, str(work_dir / "launch.lock"))
+    ledger.mark_running(record.run_id, 4242)
+    materialize_outputs(plan.steps[0], work_dir)
+    verification = verify_outputs(plan.steps[0], work_dir)
+    ledger.freeze_outputs(record.run_id, verification.hashes)
+    ledger.mark_verification(record.run_id, VerificationState.VERIFIED)
+    ledger.finish(record.run_id, RunState.VERIFIED_WITHOUT_EXIT_CODE)
+
+    refused = client.post(f"/sessions/{session_id}/runs/run-nope/accept")
+    assert refused.status_code == 409
+
+    response = client.post(f"/sessions/{session_id}/runs/{record.run_id}/accept")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["state"] == "accepted_without_exit_code"
+    assert body["exit_code"] is None
+    store = client.app.state.store
+    audit = store.list_audit(session_id=session_id)
+    assert any(row["action"] == "run.accept_unverified_exit" for row in audit)
+    warnings = [event for event in store.get_events(session_id) if event["kind"] == "warning"]
+    assert warnings and json.loads(warnings[-1]["payload"])["code"] == "exit_code_unknown"

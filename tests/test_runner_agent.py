@@ -870,3 +870,39 @@ def test_a_resumed_session_whose_only_plan_was_invalid_is_not_failed(
     assert runner.calls == []
     session = store.get_session("s1")
     assert session is not None and session["status"] == "done"
+
+
+# --- the execution lease (Task 8) --------------------------------------------
+
+
+def test_two_services_cannot_drive_one_session(tmp_path: Path, monkeypatch) -> None:
+    """The lease, not the in-memory future map, keeps one driver per session.
+
+    Two services over the same store have different boot identities, so the
+    second one cannot claim the session. It must not drive (no model call), and
+    it must not touch the lease the first owner holds.
+    """
+    from tests.support.fake_step_runner import FakeStepRunner
+    from tests.test_plan_wiring import write_registry
+
+    registry = write_registry(tmp_path / "pipelines")
+    config, store, service = make_service(
+        tmp_path, step_runner=FakeStepRunner(), registry_path=str(registry.path)
+    )
+    seed(config, store, tmp_path)
+    store.update_status("s1", "running")
+    assert store.claim_execution("s1", "other-host:1", "other-boot", 300) is True
+    calls: list[int] = []
+    service._build_decider = lambda *args: (  # type: ignore[method-assign]
+        lambda observations: calls.append(1)
+    )
+    try:
+        service._execute_inner("s1", "resume")
+    finally:
+        service.shutdown()
+
+    assert calls == []
+    assert store.get_session("s1")["status"] == "running"
+    # The foreign owner keeps its lease: nobody stole the session.
+    assert store.claim_execution("s1", "another-host:2", "another-boot", 300) is False
+    assert store.heartbeat_execution("s1", "other-host:1", "other-boot", 300) is True

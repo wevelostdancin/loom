@@ -464,6 +464,15 @@ class ResumeResponse(BaseModel):
     status: str = "resumed"
 
 
+class RunActionResponse(BaseModel):
+    """One explicit operator action on a run (spec section 4.10)."""
+
+    run_id: str
+    state: str
+    verification: str
+    exit_code: int | None = None
+
+
 class ProviderCost(BaseModel):
     """Per-provider token aggregate (WP6, §11 ``costs`` table)."""
 
@@ -1414,6 +1423,68 @@ def create_app(
             f"type={request.type}",
         )
         return ResumeResponse()
+
+    # -- explicit run routes (spec section 4.10) -------------------------------
+
+    @app.post(
+        "/sessions/{session_id}/runs/{run_id}/cancel",
+        response_model=RunActionResponse,
+        dependencies=secure,
+    )
+    async def cancel_run(session_id: str, run_id: str) -> RunActionResponse:
+        """Cancel one attributed run: kill it (only when confirmed) and record it.
+
+        The durable launch record decides what can be stopped. A run whose
+        process cannot be confirmed dead is refused (409) and keeps its record:
+        the API never reports a live process as cancelled.
+        """
+        _get_session(app, session_id)
+        try:
+            record = app.state.service.cancel_run(session_id, run_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "run.cancel",
+            session_id,
+            f"run_id={run_id}",
+        )
+        return RunActionResponse(
+            run_id=record.run_id,
+            state=record.state.value,
+            verification=record.verification_state.value,
+            exit_code=record.exit_code,
+        )
+
+    @app.post(
+        "/sessions/{session_id}/runs/{run_id}/accept",
+        response_model=RunActionResponse,
+        dependencies=secure,
+    )
+    async def accept_run(session_id: str, run_id: str) -> RunActionResponse:
+        """Accept a verified run whose exit code was lost (terminal, with actor).
+
+        This is the only terminal transition for an unknown exit code: the run
+        keeps exit code NULL and the warning event states that it is not a
+        verified success.
+        """
+        _get_session(app, session_id)
+        try:
+            record = app.state.service.accept_run(session_id, run_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "run.accept_unverified_exit",
+            session_id,
+            f"run_id={run_id}",
+        )
+        return RunActionResponse(
+            run_id=record.run_id,
+            state=record.state.value,
+            verification=record.verification_state.value,
+            exit_code=record.exit_code,
+        )
 
     # -- report / cost (Этап 1: provenance) ------------------------------------
 

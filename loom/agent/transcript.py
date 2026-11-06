@@ -336,7 +336,12 @@ def _records_summary(records: Sequence[RunRecord]) -> str:
     """State, exit code, outputs and error of the runs one call produced."""
     parts: list[str] = []
     for record in records:
-        text = f"step {record.step_id} attempt {record.attempt}: {record.state.value}"
+        # The run id is what the model needs to call read_run next: the answer
+        # must name the durable run, not only its step.
+        text = (
+            f"run {record.run_id} step {record.step_id}"
+            f" attempt {record.attempt}: {record.state.value}"
+        )
         if record.exit_code is not None:
             text += f", exit code {record.exit_code}"
         outputs = [

@@ -68,6 +68,28 @@ MISSING_PID = "missing_pid"
 OPEN_RUN = "open_run"
 #: A step that can never fit the plan memory budget.
 MEMORY_BUDGET_EXCEEDED = "memory_budget_exceeded"
+#: Attempts this process is launching right now, keyed by run_id. The ledger's
+#: created flag separates processes; this set separates threads of one process
+#: (they share the same owner and boot identity), so an adopted prelaunch record
+#: cannot be launched twice by two executors of the same process.
+_IN_FLIGHT: set[str] = set()
+_IN_FLIGHT_LOCK = threading.Lock()
+
+
+def _claim_attempt(run_id: str) -> bool:
+    """Reserve the launch of one attempt in this process; False if in flight."""
+    with _IN_FLIGHT_LOCK:
+        if run_id in _IN_FLIGHT:
+            return False
+        _IN_FLIGHT.add(run_id)
+        return True
+
+
+def _release_attempt(run_id: str) -> None:
+    with _IN_FLIGHT_LOCK:
+        _IN_FLIGHT.discard(run_id)
+
+
 #: Failures of a freshly launched attempt that the retry policy may repeat.
 _RETRYABLE_ERROR_CODES = frozenset(
     {
@@ -484,48 +506,94 @@ class PlanExecutor:
                 False,
             )
         if not created:
-            # Another executor or process owns this attempt: it must not be
-            # launched twice, whatever the record currently says.
+            if not self._relaunchable_prelaunch(record, step):
+                # Another executor or process owns this attempt: it must not be
+                # launched twice, whatever the record currently says.
+                result, run_id = self._reuse(step, record)
+                return result, run_id, False
+            # Recovery adopted this attempt and nothing ran: the record's work
+            # dir is the one the attempt owns, and launching it is that same
+            # attempt, not a duplicate side effect.
+            work_dir = Path(record.work_dir)
+        if not _claim_attempt(record.run_id):
+            # This process is already launching this attempt on another thread
+            # (two executors share the same owner and boot identity).
             result, run_id = self._reuse(step, record)
             return result, run_id, False
         work_dir.mkdir(parents=True, exist_ok=True)
         try:
-            execution = self._runner.run(
-                step, inputs, token, run_id=record.run_id, work_dir=work_dir
-            )
-        except Exception as exc:  # the runner must not take the plan down
-            with contextlib.suppress(Exception):  # the record stays open; Task 8 owns it
-                self._ledger.finish(
-                    record.run_id,
-                    RunState.INTERRUPTED,
-                    result={"error_code": "runner_error", "error": str(exc)},
+            try:
+                execution = self._runner.run(
+                    step, inputs, token, run_id=record.run_id, work_dir=work_dir
                 )
-            return (
-                StepExecution(
-                    state=RunState.INTERRUPTED,
-                    work_dir=work_dir,
-                    error_code="executor_error",
-                    error=str(exc),
-                ),
-                record.run_id,
-                False,
-            )
-        except BaseException as exc:
-            # A session-level abort (a BaseException outside Exception, e.g. a
-            # refusal or a cancel) is not a plan outcome: close the write-ahead
-            # record and let the session handler decide, never a step result.
-            with contextlib.suppress(Exception):
-                self._ledger.finish(
+            except Exception as exc:  # the runner must not take the plan down
+                with contextlib.suppress(Exception):  # the record stays open; Task 8 owns it
+                    self._ledger.finish(
+                        record.run_id,
+                        RunState.INTERRUPTED,
+                        result={"error_code": "runner_error", "error": str(exc)},
+                    )
+                return (
+                    StepExecution(
+                        state=RunState.INTERRUPTED,
+                        work_dir=work_dir,
+                        error_code="executor_error",
+                        error=str(exc),
+                    ),
                     record.run_id,
-                    RunState.CANCELLED,
-                    result={"error_code": "session_aborted", "error": str(exc)},
+                    False,
                 )
-            raise
-        result = self._finish(record, step, execution)
-        retryable = (
-            result.state is RunState.FAILED and (result.error_code or "") in _RETRYABLE_ERROR_CODES
-        )
-        return result, record.run_id, retryable
+            except BaseException as exc:
+                # A session-level abort (a BaseException outside Exception, e.g. a
+                # refusal or a cancel) is not a plan outcome: close the write-ahead
+                # record and let the session handler decide, never a step result.
+                with contextlib.suppress(Exception):
+                    self._ledger.finish(
+                        record.run_id,
+                        RunState.CANCELLED,
+                        result={"error_code": "session_aborted", "error": str(exc)},
+                    )
+                raise
+            result = self._finish(record, step, execution)
+            retryable = (
+                result.state is RunState.FAILED
+                and (result.error_code or "") in _RETRYABLE_ERROR_CODES
+            )
+            return result, record.run_id, retryable
+        finally:
+            _release_attempt(record.run_id)
+
+    def _relaunchable_prelaunch(self, record: RunRecord, step: PlanStep) -> bool:
+        """An adopted prelaunch record with no trace of a side effect.
+
+        The write-ahead record precedes the launch, so a PRELAUNCH row with no
+        launch lock, no launch record, no pid and no work artifacts means the
+        side effect never started. When this process owns the row (recovery
+        adopted it after proving the previous owner dead), retrying it is the
+        same attempt, not a second side effect. A row owned by anyone else is
+        never launched: the executor cannot prove that owner is gone.
+        """
+        # The launch record names live in the runner module, which imports this
+        # one: the check is the only place the executor needs them.
+        from loom.execution.nextflow_runner import LAUNCH_JSON, LAUNCH_LOCK
+
+        if record.state is not RunState.PRELAUNCH:
+            return False
+        if record.pid is not None or record.launch_lock:
+            return False
+        if (record.owner_instance_id, record.boot_id) != (self._owner, self._boot):
+            return False
+        work_dir = Path(record.work_dir)
+        for name in (LAUNCH_JSON, LAUNCH_LOCK, "trace.txt", ".nextflow.log", "runner.log"):
+            if (work_dir / name).exists():
+                return False
+        for contract in step.outputs:
+            try:
+                if contract.resolve_matches(work_dir):
+                    return False
+            except (OSError, RuntimeError, ValueError):
+                return False
+        return True
 
     def _resolve_inputs(
         self,

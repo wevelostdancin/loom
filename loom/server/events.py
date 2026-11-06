@@ -38,7 +38,14 @@ EVENT_KINDS = (
     "profile_report",  # docs/agent-auto.md §3.2: the human-readable profile
     "verdict",
     "error",
+    # A truthful warning (a run accepted without an exit code is not success).
+    "warning",
     "done",
+    # Recovery narrative (spec section 4.6): what a restart found and settled.
+    "recovery_started",
+    "recovery_adopted",
+    "recovery_resumed",
+    "recovery_hitl",
 )
 
 #: Seconds between store polls for subscribers without a live queue.

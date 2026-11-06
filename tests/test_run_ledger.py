@@ -777,3 +777,29 @@ def test_adoption_rejects_naive_or_invalid_stale_before(
     with pytest.raises(ValueError, match="ISO-8601"):
         fresh.adopt_stale_runs("s1", "owner-b", "boot-b", stale_before="not-a-time")
     assert fresh.get(record.run_id).owner_instance_id == "owner-a"
+
+
+def test_sessions_with_open_runs_reports_only_this_owner(
+    store: SessionStore, plans: PlanStore, ledger: RunLedger, tmp_path: Path
+) -> None:
+    """Shutdown finds its runs by the ledger, never by the in-memory handles."""
+    store.create_session("s1", source="interactive")
+    store.create_session("s2", source="interactive")
+    plan = make_plan()
+    plans.save(plan)
+    mine = prepare(ledger, plan, tmp_path / "attempt-1")
+    foreign = RunLedger(store, owner_instance_id="owner-b", boot_id="boot-b")
+    foreign_run = foreign.prepare(
+        plan, plan.steps[0], 2, tmp_path / "attempt-2", InputManifest.empty()
+    )
+
+    assert store.sessions_with_open_runs(owner="owner-a", boot_id="boot-a") == ["s1"]
+    assert store.sessions_with_open_runs(owner="owner-b", boot_id="boot-b") == ["s1"]
+    assert store.sessions_with_open_runs(owner="owner-a", boot_id="boot-z") == []
+
+    ledger.finish(mine.run_id, RunState.FAILED, {"error": "x"}, 1)
+    assert store.sessions_with_open_runs(owner="owner-a", boot_id="boot-a") == []
+    # A foreign open run is never in this process's shutdown set.
+    assert foreign.get(foreign_run.run_id).state is RunState.PRELAUNCH
+    with pytest.raises(ValueError, match="owner"):
+        store.sessions_with_open_runs(owner="", boot_id="boot-a")

@@ -39,6 +39,10 @@ _BY_TYPE: dict[str, InteractionType] = {
     "conclusion": InteractionType.APPROVAL,
     "qc_gate": InteractionType.CORRECTION,
     "manual_review": InteractionType.CORRECTION,
+    # An open run needs a decision (continue after a confirmed death, or stop it).
+    "interrupted_run": InteractionType.CORRECTION,
+    # A verified run whose exit code was lost: accept it explicitly, or cancel.
+    "verified_without_exit_code": InteractionType.APPROVAL,
 }
 
 

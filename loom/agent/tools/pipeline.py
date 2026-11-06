@@ -21,7 +21,14 @@ from pydantic import Field, ValidationError
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.execution.executor import StepExecution
 from loom.execution.ledger import RunNotFound, RunRecord
-from loom.execution.models import PlanProposal, PlanRun, PlanStatus, PlanStep, StepStatus
+from loom.execution.models import (
+    ExecutionPlan,
+    PlanProposal,
+    PlanRun,
+    PlanStatus,
+    PlanStep,
+    StepStatus,
+)
 from loom.execution.plan_store import PlanConflict
 from loom.execution.service import PlanService
 
@@ -52,6 +59,8 @@ MAX_LOG_CHARS = 4_000
 StepDone = Callable[[int, int, PlanStep, StepExecution], None]
 #: One repair revision published to the session.
 Intervention = Callable[[dict], None]
+#: The plan a run_plan call just stored, called BEFORE it executes.
+PlanSaved = Callable[[ExecutionPlan], None]
 
 
 class RunPlanArgs(ToolArgs):
@@ -120,10 +129,15 @@ class PipelineTools:
         plan_service: PlanService,
         on_step_done: StepDone | None = None,
         on_intervention: Intervention | None = None,
+        on_plan_saved: PlanSaved | None = None,
     ) -> None:
         self._service = plan_service
         self._on_step_done = on_step_done
         self._on_intervention = on_intervention
+        # The durable lineage-root pointer is written here, between save and
+        # execute: a crash inside the execution must not lose the plan the
+        # ledger records belong to (Task 7 carry-over).
+        self._on_plan_saved = on_plan_saved
         # The provider id of the call the loop is executing right now (set by
         # the loop's before_tool hook): it is persisted on the RunRecord, so a
         # resumed session matches an unanswered call to the runs it produced.
@@ -151,6 +165,8 @@ class PipelineTools:
             # An open RunRecord of this session blocks a new revision: the
             # model must read the run, not start a second side effect.
             return ToolResult(ok=False, error_code=PLAN_CONFLICT, error=str(exc))
+        if self._on_plan_saved is not None:
+            self._on_plan_saved(plan)
         try:
             run, interventions = self._service.execute_with_repairs(
                 plan,
