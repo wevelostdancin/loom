@@ -28,7 +28,8 @@ from loom.server.api import create_app
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
-from tests.test_api import ANALYSIS_YAML, fake_runner_fn, wait_for_status
+from tests.support.fake_step_runner import FakeStepRunner, graph_config, make_data_dir
+from tests.test_api import ANALYSIS_YAML, wait_for_status
 
 # --- usage extraction (WP6: usage → estimated fallback) -----------------------
 
@@ -240,18 +241,20 @@ class TestRunnerWritesCosts:
     def test_fake_run_writes_costs(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
         monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
         monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
-        config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+        make_data_dir(tmp_path)
+        config = graph_config(tmp_path)
         app = create_app(config)
         app.state.service = SessionRunnerService(  # type: ignore[attr-defined]
             app.state.store,
             config,
             llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-            runner_fn=fake_runner_fn,
+            step_runner=FakeStepRunner(),
         )
         client = TestClient(app)
         session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
         accepted = client.post(
-            f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML}
+            f"/sessions/{session_id}/task",
+            json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
         )
         assert accepted.status_code == 200
         # T5.1: the task is queued — the worker dispatches it.

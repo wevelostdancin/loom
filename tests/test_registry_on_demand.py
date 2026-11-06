@@ -259,7 +259,6 @@ def test_explicit_run_refuses_a_draft_at_the_runner_boundary(tmp_path: Path) -> 
             store,
             config,
             llm=FakeLLM([AIMessage(content="unused")]),
-            runner_fn=lambda *args, **kwargs: None,
         )
         analysis = AnalysisSpec(schema_version=1, pipeline="chipseq", session="draft", inputs={})
         with pytest.raises(ValueError, match="draft"):
@@ -283,7 +282,6 @@ def test_runner_reloads_the_registry_on_each_context_load(tmp_path: Path) -> Non
             store,
             config,
             llm=FakeLLM([AIMessage(content="unused")]),
-            runner_fn=lambda *args, **kwargs: None,
         )
         analysis = AnalysisSpec(schema_version=1, pipeline="mag", session="reload", inputs={})
 

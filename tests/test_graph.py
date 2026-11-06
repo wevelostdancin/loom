@@ -466,7 +466,6 @@ def _make_stage_nodes_for_test(stage_llm, tmp_path):
         PipelineSpec.model_validate(_PIPELINE_DICT),
         None,
         NextflowConfig(work_dir=str(tmp_path)),
-        runner_fn=lambda *args, **kwargs: None,
         session_id="sess-stage-test",
         stage_llm=stage_llm,
     )

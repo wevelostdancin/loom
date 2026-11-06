@@ -14,14 +14,18 @@ from langchain_core.messages import AIMessage
 from typer.testing import CliRunner
 
 from loom.cli.main import app
-from loom.core.config import LoomConfig
 from loom.server.api import create_app
-from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
+from tests.support.fake_step_runner import (
+    FakeStepRunner,
+    graph_config,
+    make_data_dir,
+    pinned_references,
+)
 from tests.test_runner_service import (
     ANALYSIS_YAML,
-    FakeRunner,
     dispatch,
     executed_nodes,
     wait_for_status,
@@ -34,8 +38,8 @@ schema_version: 1
 pipeline: rnaseq-de-rice
 session: sess_test_001
 inputs:
-  fastq_dir: /data/raw/
-  samplesheet: /data/samples.csv
+  fastq_dir: data/raw
+  samplesheet: data/samplesheet.csv
 reference:
   organism: Oryza_sativa
   assembly: IRGSP-1.0
@@ -53,10 +57,26 @@ schema_version: 1
 pipeline: null
 session: sess_sel_cli
 inputs: {}
+reference:
+  organism: Oryza_sativa
+  assembly: IRGSP-1.0
+  source: Ensembl Plants
+  source_release: "release 59"
 parameters:
   contrast: stress_vs_control
 follow_up: null
 """
+
+
+@pytest.fixture(autouse=True)
+def _cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point the CLI's own config at this test's tmp dirs (no checkout writes)."""
+    data = make_data_dir(tmp_path)
+    monkeypatch.setenv("LOOM_DATA_ROOTS", str(data))
+    monkeypatch.setenv("LOOM_ARTIFACT_ROOT", str(tmp_path / "runs"))
+    monkeypatch.setenv("LOOM_NEXTFLOW_WORK_DIR", str(tmp_path / "work"))
+    monkeypatch.setenv("LOOM_REFERENCES_PATH", str(pinned_references(tmp_path)))
+    return data
 
 
 def test_version() -> None:
@@ -179,16 +199,12 @@ def test_run_executes_graph_and_prints_report(
     monkeypatch.setenv("LOOM_ARTIFACT_ROOT", str(tmp_path / "runs"))
 
     llm = FakeLLM([AIMessage(content="<solution>ok</solution>")])
-    calls: list[dict] = []
-
-    def fake_runner(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
-        calls.append({"run_id": run_id, "resume": resume})
-        return RunResult(run_id=run_id, work_dir=Path(work_dir), exit_code=0)
+    fake = FakeStepRunner()
 
     import loom.cli.main as cli_main
 
     monkeypatch.setattr(cli_main, "_build_llm", lambda config: llm)
-    monkeypatch.setattr(cli_main, "_build_runner_fn", lambda config: fake_runner)
+    monkeypatch.setattr(cli_main, "_build_step_runner", lambda config: fake)
 
     result = runner.invoke(app, ["run", str(path), "--db", str(db)])
     assert result.exit_code == 0
@@ -198,9 +214,9 @@ def test_run_executes_graph_and_prints_report(
     assert "[step] run_pipeline" in result.output
     assert "[step] interpret" in result.output
     assert "Loom session report" in result.output
-    # One fresh launch through the runner node.
-    assert len(calls) == 1
-    assert calls[0]["resume"] is False
+    # One launch through the one executor.
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["run_id"].startswith("run-")
 
 
 def test_run_session_id_unique_per_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -217,7 +233,7 @@ def test_run_session_id_unique_per_run(tmp_path: Path, monkeypatch: pytest.Monke
         "_build_llm",
         lambda config: FakeLLM([AIMessage(content="<solution>ok</solution>")]),
     )
-    monkeypatch.setattr(cli_main, "_build_runner_fn", lambda config: FakeRunner())
+    monkeypatch.setattr(cli_main, "_build_step_runner", lambda config: FakeStepRunner())
 
     session_ids: list[str] = []
     for i in range(2):
@@ -260,7 +276,7 @@ def test_run_selector_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     # test on the selector dispatch path.
     monkeypatch.setenv("LOOM_EXPLORE_REQUIRE_APPROVAL", "0")
     monkeypatch.setattr(cli_main, "_build_llm", lambda config: llm)
-    monkeypatch.setattr(cli_main, "_build_runner_fn", lambda config: FakeRunner())
+    monkeypatch.setattr(cli_main, "_build_step_runner", lambda config: FakeStepRunner())
 
     result = runner.invoke(
         app,
@@ -297,26 +313,36 @@ def test_cli_and_server_identical_node_sequence(
     must produce the identical ordered node sequence; any divergence fails.
     """
     # -- server path: POST /sessions + /task, then a worker dispatch --
-    config = LoomConfig(db_path=str(tmp_path / "server.db"))
+    config = graph_config(tmp_path, db_path=str(tmp_path / "server.db"))
     store = SessionStore(config.db_path)
     service = SessionRunnerService(
         store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>done</solution>")]),
-        runner_fn=FakeRunner(),
+        step_runner=FakeStepRunner(),
     )
     server_app = create_app(config, service=service)
     client = TestClient(server_app)
     session_id = client.post("/sessions", json={"task_text": "DE analysis"}).json()["session_id"]
-    response = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})
+    response = client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+    )
     assert response.status_code == 200
     dispatch(store, service, config)
     assert wait_for_status(store, session_id, {"done"}) == "done"
     server_nodes = executed_nodes(service, session_id)
 
     # -- CLI path: `loom run` on the same analysis.yaml --
+    # The CLI resolves relative inputs against the manifest directory, so the
+    # fixture inputs point at the data dir next to the manifest.
     path = tmp_path / "analysis.yaml"
-    path.write_text(ANALYSIS_YAML, encoding="utf-8")
+    path.write_text(
+        ANALYSIS_YAML.replace("fastq_dir: raw", "fastq_dir: data/raw").replace(
+            "samplesheet: samplesheet.csv", "samplesheet: data/samplesheet.csv"
+        ),
+        encoding="utf-8",
+    )
 
     import loom.cli.main as cli_main
 
@@ -325,7 +351,7 @@ def test_cli_and_server_identical_node_sequence(
         "_build_llm",
         lambda config: FakeLLM([AIMessage(content="<solution>done</solution>")]),
     )
-    monkeypatch.setattr(cli_main, "_build_runner_fn", lambda config: FakeRunner())
+    monkeypatch.setattr(cli_main, "_build_step_runner", lambda config: FakeStepRunner())
 
     result = runner.invoke(app, ["run", str(path), "--db", str(tmp_path / "cli.db")])
     assert result.exit_code == 0

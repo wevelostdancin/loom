@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 import yaml
+from langchain_core.messages import AIMessage
 
 from loom.app.session_graph import make_stage_nodes
 from loom.chains.registry import load_chain_by_id
@@ -162,6 +163,7 @@ class StepRunner:
         self.calls.append(
             {
                 "step": step.id,
+                "kind": step.kind,
                 "pipeline": step.pipeline,
                 "run_id": run_id,
                 "work_dir": work_dir,
@@ -255,7 +257,6 @@ def chain_nodes(
         spec,
         None,
         NextflowConfig(work_dir=str(tmp_path / "work"), max_concurrent_runs=2),
-        _forbidden_runner,
         SESSION_ID,
         registry=registry,
         chain=chain,
@@ -461,7 +462,8 @@ def test_a_zero_byte_qc_summary_is_a_failed_step(tmp_path: Path) -> None:
     result = nodes.qc_preflight_fn(state)
 
     plan_run = service.execute(
-        service.load(state["qc_plan"]["plan_id"], state["qc_plan"]["revision"])
+        service.load(state["qc_plan"]["plan_id"], state["qc_plan"]["revision"]),
+        allow_superseded=True,
     )
     assert plan_run.status is PlanStatus.FAILED
     assert plan_run.steps[0].error_code == "empty_output"
@@ -850,3 +852,295 @@ def test_a_skipped_step_is_not_repaired_while_another_dependency_failed(
         "step-c",
     ]
     assert result["run_result"]["exit_code"] == 1
+
+
+# --- the single pipeline runs through the same executor (Task 6b) -------------
+
+
+def pipeline_nodes(
+    tmp_path: Path,
+    registry: RegistryIndex,
+    service: PlanService,
+    *,
+    pipeline: str = "step-a",
+    progress: list[dict] | None = None,
+    interventions: list[dict] | None = None,
+    reference: Any = None,
+):
+    """The single-pipeline node set: no chain, one registry pipeline."""
+    analysis = AnalysisSpec.model_validate(
+        {
+            "schema_version": 1,
+            "pipeline": pipeline,
+            "session": SESSION_ID,
+            "inputs": {},
+            "follow_up": None,
+        }
+    )
+    return make_stage_nodes(
+        analysis,
+        registry.require_runnable(pipeline),
+        reference,
+        NextflowConfig(work_dir=str(tmp_path / "work"), max_concurrent_runs=2),
+        SESSION_ID,
+        registry=registry,
+        data_dir=str(tmp_path / "data"),
+        plan_service=service,
+        on_progress=(progress.append if progress is not None else None),
+        on_intervention=(
+            (lambda record: interventions.append(record)) if interventions is not None else None
+        ),
+    )
+
+
+def test_the_single_pipeline_compiles_a_plan_and_runs_it_through_the_executor(
+    tmp_path: Path,
+) -> None:
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner()
+    service = make_service(tmp_path, registry, runner)
+    nodes = pipeline_nodes(tmp_path, registry, service)
+
+    state = nodes.prepare_run_fn(chain_state(tmp_path))
+    saved = service.active()
+    assert saved is not None
+    assert saved.created_by == "single"
+    assert [step.pipeline for step in saved.steps] == ["step-a"]
+    assert state["active_plan"] == {"plan_id": saved.plan_id, "revision": saved.revision}
+
+    result = nodes.run_pipeline_fn(state)
+
+    # The one executor launched the pipeline; nothing else could have.
+    assert [call["pipeline"] for call in runner.calls] == ["step-a"]
+    assert [call["kind"] for call in runner.calls] == ["pipeline"]
+    run_result = result["run_result"]
+    assert run_result["exit_code"] == 0
+    assert [step["id"] for step in run_result["steps"]] == ["step-a"]
+    assert run_result["steps"][0]["status"] == "ok"
+    assert run_result["steps"][0]["run_id"] == runner.calls[0]["run_id"]
+    assert run_result["steps"][0]["work_dir"] == str(runner.calls[0]["work_dir"])
+    assert run_result["plan_status"] == "succeeded"
+
+
+def test_the_single_pipeline_projects_progress_and_keeps_the_run_result_keys(
+    tmp_path: Path,
+) -> None:
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner()
+    service = make_service(tmp_path, registry, runner)
+    progress: list[dict] = []
+    nodes = pipeline_nodes(tmp_path, registry, service, progress=progress)
+
+    result = nodes.run_pipeline_fn(nodes.prepare_run_fn(chain_state(tmp_path)))
+
+    assert progress == [
+        {
+            "step": "step-a",
+            "status": "ok",
+            "completed_steps": 1,
+            "total_steps": 1,
+            "percent": 100,
+        }
+    ]
+    run_result = result["run_result"]
+    # The legacy keys the UI and the report read are still there; the plan
+    # projection only adds.
+    for key in ("run_id", "work_dir", "exit_code", "resumed"):
+        assert key in run_result
+    for key in ("steps", "plan_id", "plan_revision", "plan_status"):
+        assert key in run_result
+
+
+def test_a_single_pipeline_resume_loads_the_checkpointed_plan_without_recompiling(
+    tmp_path: Path,
+) -> None:
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner()
+    service = make_service(tmp_path, registry, runner)
+    nodes = pipeline_nodes(tmp_path, registry, service)
+
+    first = nodes.prepare_run_fn(chain_state(tmp_path))
+    compiled = plans_in(service.store)
+    again = nodes.prepare_run_fn(first)
+    assert again["active_plan"] == first["active_plan"]
+    assert plans_in(service.store) == compiled
+
+    first_run = nodes.run_pipeline_fn(again)
+    second = nodes.run_pipeline_fn(again)
+
+    # The verified RunRecord is reused: one launch for one step, ever.
+    assert [call["pipeline"] for call in runner.calls] == ["step-a"]
+    assert second["run_result"]["steps"] == first_run["run_result"]["steps"]
+
+
+def test_the_single_pipeline_heals_through_a_repair_revision_not_the_legacy_loop(
+    tmp_path: Path,
+) -> None:
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner(fail=frozenset({"step-a"}), fail_times=1, oom=True)
+    service = make_service(tmp_path, registry, runner)
+    interventions: list[dict] = []
+    nodes = pipeline_nodes(tmp_path, registry, service, interventions=interventions)
+
+    result = nodes.run_pipeline_fn(nodes.prepare_run_fn(chain_state(tmp_path)))
+
+    run_result = result["run_result"]
+    assert run_result["exit_code"] == 0
+    # The repair is a new immutable revision, not a re-run of the same request.
+    assert [call["kind"] for call in runner.calls] == ["pipeline", "repair"]
+    assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-a"]
+    assert len(interventions) == 1
+    assert interventions[0]["after"]["kind"] == "repair"
+    assert interventions[0]["after"]["applied"] is False
+    active = service.active()
+    assert active is not None and active.created_by == "repair"
+    assert result["interventions"] == interventions
+
+
+def test_an_unpinned_reference_pauses_for_manual_review_without_launching(
+    tmp_path: Path,
+) -> None:
+    from loom.registry.references import PLACEHOLDER_SHA256, ReferenceEntry
+
+    registry = write_registry(tmp_path / "pipelines")
+    manifest = registry.path / "step-a" / "pipeline.yaml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8").replace(
+            "reference_required: false", "reference_required: true"
+        ),
+        encoding="utf-8",
+    )
+    registry = RegistryIndex(registry.path)
+    reference = ReferenceEntry(
+        organism="Oryza_sativa",
+        assembly="IRGSP-1.0",
+        source="Ensembl Plants",
+        source_release="release 59",
+        sha256=PLACEHOLDER_SHA256,
+        annotation_quality="high",
+    )
+    runner = StepRunner()
+    service = make_service(tmp_path, registry, runner)
+    nodes = pipeline_nodes(tmp_path, registry, service, reference=reference)
+
+    state = nodes.prepare_run_fn(chain_state(tmp_path))
+    result = nodes.run_pipeline_fn(state)
+
+    assert result["hitl_pending"]["type"] == "manual_review"
+    assert result["hitl_pending"]["content"]["reason"] == "reference_unpinned"
+    assert runner.calls == []  # nothing was launched
+    assert service.open_runs() == []
+
+
+def test_a_restarted_plan_yields_interrupted_hitl_and_never_relaunches(
+    tmp_path: Path,
+) -> None:
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner()
+    service = make_service(tmp_path, registry, runner)
+    nodes = pipeline_nodes(tmp_path, registry, service)
+
+    state = nodes.prepare_run_fn(chain_state(tmp_path))
+    plan = service.active()
+    assert plan is not None
+    # The "old boot" died with an open RunRecord for the checkpointed plan.
+    old_boot = RunLedger(service.store, owner_instance_id="owner-old", boot_id="boot-old")
+    old_boot.prepare(plan, plan.steps[0], 1, tmp_path / "work" / "old")
+
+    result = nodes.run_pipeline_fn(state)
+
+    # Task 8 owns adoption: until then a restart pauses instead of relaunching.
+    assert result["hitl_pending"]["type"] == "manual_review"
+    assert result["hitl_pending"]["content"]["reason"] == "run_interrupted"
+    assert result["run_result"]["exit_code"] != 0
+    assert result["run_result"]["plan_status"] == "interrupted"
+    assert runner.calls == []
+
+
+# --- the session-level done gate reads the ledger (Task 6b) -------------------
+
+
+def test_the_done_gate_refuses_done_while_a_run_awaits_a_human(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from loom.core.config import LoomConfig
+    from loom.execution.models import RunState, VerificationState
+    from loom.server.runner_service import SessionRunnerService
+    from tests.conftest import FakeLLM
+
+    registry = write_registry(tmp_path / "pipelines")
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    store = SessionStore(config.db_path)
+    session_id = "sess-done-gate"
+    store.create_session(session_id, source="interactive")
+    service = SessionRunnerService(store, config, llm=FakeLLM([AIMessage(content="ok")]))
+    plan_service = PlanService(
+        store,
+        registry,
+        session_id=session_id,
+        workspace=tmp_path / "data",
+        read_roots=(tmp_path / "data", registry.path),
+        limits=PlanLimits(max_parallel=1, memory_budget_gb=16.0),
+        step_runner=StepRunner(),
+        base_work_dir=tmp_path / "work",
+        owner_instance_id="owner-gate",
+        boot_id="boot-gate",
+    )
+    plan = plan_service.compile_single("step-a")
+    plan_service.save(plan)
+    ledger = RunLedger(store, owner_instance_id="owner-old", boot_id="boot-old")
+    record = ledger.prepare(plan, plan.steps[0], 1, tmp_path / "work" / "old")
+    ledger.mark_running(record.run_id, 4242)
+    ledger.freeze_outputs(record.run_id, {})
+    ledger.mark_verification(record.run_id, VerificationState.VERIFIED)
+    ledger.finish(record.run_id, RunState.VERIFIED_WITHOUT_EXIT_CODE)
+
+    service._finalize_provenance = lambda *args, **kwargs: True  # type: ignore[method-assign]
+    snapshot = SimpleNamespace(
+        values={
+            "pipeline": "step-a",
+            "run_result": {"run_id": "r1", "work_dir": str(tmp_path), "exit_code": 0},
+        }
+    )
+    service._finish(
+        session_id,
+        snapshot,
+        (
+            AnalysisSpec.model_validate(
+                {
+                    "schema_version": 1,
+                    "pipeline": "step-a",
+                    "session": session_id,
+                    "inputs": {},
+                }
+            ),
+            None,
+            registry,
+        ),
+    )
+
+    # The graph text claims success; the ledger says a run still needs a human.
+    assert store.get_session(session_id)["status"] == "failed"
+    errors = [event for event in service.events.replay(session_id) if event.kind == "error"]
+    assert errors and errors[-1].payload["code"] == "unverified_run"
+
+    # Control: the same drive without that record reaches done.
+    control = "sess-done-gate-control"
+    store.create_session(control, source="interactive")
+    service._finish(
+        control,
+        SimpleNamespace(values={"run_result": {"run_id": "r2", "exit_code": 0}}),
+        (
+            AnalysisSpec.model_validate(
+                {
+                    "schema_version": 1,
+                    "pipeline": "step-a",
+                    "session": control,
+                    "inputs": {},
+                }
+            ),
+            None,
+            registry,
+        ),
+    )
+    assert store.get_session(control)["status"] == "done"

@@ -20,14 +20,20 @@ from pathlib import Path
 import yaml
 
 from loom.core.config import LoomConfig
+from loom.execution.compiler import compile_explicit_pipeline
+from loom.execution.ledger import new_boot_id
+from loom.execution.models import PlanLimits, PlanStatus
+from loom.execution.nextflow_runner import NextflowStepRunner
+from loom.execution.service import PlanService
 from loom.provenance.etl import build_crate, save_crate, validate_crate
 from loom.provenance.expected import load_expected_results
 from loom.provenance.outputs import extract_metric_outputs
 from loom.provenance.report import generate_report
 from loom.provenance.verdict import MetricResult, Verdict, VerdictResult, compute_verdict
+from loom.registry.index import RegistryIndex
 from loom.registry.references import ResolvedReference, resolve_reference
 from loom.reproduce.plan import ReproducePlan, build_plan, render_checklist
-from loom.runner.nextflow import PipelineRunRequest, run_pipeline, wait
+from loom.server.store import SessionStore
 
 logger = logging.getLogger(__name__)
 
@@ -192,43 +198,93 @@ def reproduce(
         echo("note: smoke run — set LOOM_NEXTFLOW_PROFILE=test,docker (or --profile)")
     nf_config = dataclasses.replace(nf_config, work_dir=str(run_root / "work"))
 
-    request = PipelineRunRequest(
-        pipeline=pipeline,
-        params=dict(plan.paper.analysis.parameters),
-        inputs=inputs,
-        reference=plan.reference_entry if not plan.paper.smoke else None,
-        session_id=session,
+    # The reproduction is a stored one-step plan executed by the same executor
+    # as every other analytical path: compile -> PlanStore.save -> PlanExecutor
+    # -> NextflowStepRunner. The run db, plan revision and RunRecord live in
+    # the per-invocation run dir, so the evidence travels with the artifacts.
+    work_root = run_root / "work"
+    registry = RegistryIndex(config.registry_path)
+    read_roots = tuple(
+        str(root)
+        for root in (
+            plan.paper_dir,
+            work_root,
+            config.registry_path,
+            config.reference_cache_dir,
+            config.artifact_root,
+            *config.data_roots,
+        )
+        if root
     )
+    limits = PlanLimits(
+        max_parallel=1,
+        memory_budget_gb=max(
+            1.0, float(pipeline.resources.memory_gb) if pipeline.resources else 1.0
+        ),
+    )
+    store = SessionStore(str(run_root / "run.db"))
     try:
-        handle = run_pipeline(request, nf_config, run_id=session, work_dir=run_root / "work")
-    except (ValueError, RuntimeError, FileNotFoundError) as exc:
+        store.create_session(
+            session,
+            source="reproduce",
+            mode="reproduce",
+            runtime="graph",
+            data_dir=str(plan.paper_dir),
+        )
+        service = PlanService(
+            store,
+            registry,
+            session_id=session,
+            workspace=plan.paper_dir,
+            read_roots=read_roots,
+            limits=limits,
+            step_runner=NextflowStepRunner(
+                registry,
+                nf_config,
+                session_id=session,
+                reference=plan.reference_entry if not plan.paper.smoke else None,
+            ),
+            base_work_dir=work_root,
+            owner_instance_id=f"reproduce:{session}",
+            boot_id=new_boot_id(),
+        )
+        execution_plan = compile_explicit_pipeline(
+            pipeline,
+            str(path),
+            session,
+            plan.paper_dir,
+            read_roots,
+            limits,
+            registry=registry,
+            inputs=inputs,
+            params=dict(plan.paper.analysis.parameters),
+        )
+        service.save(execution_plan)
+    except (KeyError, OSError, RuntimeError, ValueError) as exc:
         echo(f"FAIL launch: {exc}")
         return ReproductionResult(exit_code=1, plan=plan, stage="launch", error=str(exc))
 
-    echo(f"run:      {handle.run_id} ({handle.work_dir})")
-    echo(f"command:  {' '.join(handle.command)}")
+    echo(f"run:      {session}")
     try:
-        exit_code = wait(handle, timeout_s)
-    except (RuntimeError, TimeoutError) as exc:
-        echo(f"FAIL wait: {exc}")
-        return ReproductionResult(
-            exit_code=1,
-            plan=plan,
-            run_id=handle.run_id,
-            work_dir=Path(handle.work_dir),
-            stage="run",
-            error=str(exc),
-        )
-
-    log_path = Path(handle.work_dir) / "runner.log"
-    if exit_code != 0:
+        plan_run = service.execute(execution_plan)
+    except (KeyError, OSError, RuntimeError, ValueError) as exc:
+        echo(f"FAIL launch: {exc}")
+        return ReproductionResult(exit_code=1, plan=plan, stage="launch", error=str(exc))
+    step_run = plan_run.steps[0] if plan_run.steps else None
+    run_id = step_run.run_id if step_run is not None else None
+    run_work_dir = Path(step_run.work_dir) if step_run and step_run.work_dir else work_root
+    echo(f"work dir: {run_work_dir}")
+    if plan_run.status not in (PlanStatus.SUCCEEDED, PlanStatus.SUCCEEDED_WITH_WARNINGS):
+        exit_code = step_run.exit_code if step_run and step_run.exit_code is not None else 1
+        log_path = run_work_dir / "runner.log"
         echo(f"FAIL pipeline exited {exit_code}; last lines of {log_path}:")
         echo(_tail(log_path))
         return ReproductionResult(
             exit_code=1,
             plan=plan,
-            run_id=handle.run_id,
-            work_dir=Path(handle.work_dir),
+            run_id=run_id,
+            run_dir=run_root,
+            work_dir=run_work_dir,
             stage="run",
             error=f"nextflow exit {exit_code}",
         )
@@ -237,9 +293,9 @@ def reproduce(
     result = ReproductionResult(
         exit_code=0,
         plan=plan,
-        run_id=handle.run_id,
+        run_id=run_id,
         run_dir=run_root,
-        work_dir=Path(handle.work_dir),
+        work_dir=run_work_dir,
         resolved_reference=resolved,
         stage="verdict",
     )
@@ -259,7 +315,7 @@ def reproduce(
         result.error = str(exc)
         return result
     thresholds = {**pipeline.thresholds, **ground_truth.get("thresholds", {})}
-    outputs = extract_metric_outputs(pipeline, handle.work_dir)
+    outputs = extract_metric_outputs(pipeline, run_work_dir)
     verdict = compute_verdict(
         ground_truth,
         outputs,
@@ -283,7 +339,7 @@ def reproduce(
         verdict,
         thresholds,
         pipeline=pipeline.name,
-        run_id=handle.run_id,
+        run_id=run_id,
     )
     overrides = dict(expected.metrics)
     threshold_lines = "".join(
@@ -311,9 +367,9 @@ def reproduce(
     crate_files = [
         candidate
         for candidate in (
-            Path(handle.work_dir) / "params.yaml",
-            Path(handle.work_dir) / "trace.txt",
-            Path(handle.work_dir) / "runner.log",
+            run_work_dir / "params.yaml",
+            run_work_dir / "trace.txt",
+            run_work_dir / "runner.log",
             plan.paper_dir / "paper.yaml",
         )
         if candidate.is_file()

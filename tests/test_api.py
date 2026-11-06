@@ -18,25 +18,26 @@ import loom.server.events as events_module
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.queue.worker import run_once, start_worker_thread
 from loom.server.api import create_app
-from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.runner_service import SessionRunnerService
 from tests.conftest import FakeLLM
+from tests.support.fake_step_runner import FakeStepRunner, graph_config, make_data_dir
 
 ANALYSIS_YAML = """\
 schema_version: 1
 pipeline: rnaseq-de-rice
 session: sess_api_test
 inputs:
-  fastq_dir: /data/raw/
-  samplesheet: /data/samples.csv
+  fastq_dir: raw
+  samplesheet: samplesheet.csv
+reference:
+  organism: Oryza_sativa
+  assembly: IRGSP-1.0
+  source: Ensembl Plants
+  source_release: "release 59"
 parameters:
   contrast: stress_vs_control
 follow_up: null
 """
-
-
-def fake_runner_fn(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
-    """Instant fake launch (no Nextflow, no markers)."""
-    return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
 
 
 @pytest.fixture()
@@ -51,13 +52,14 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("LOOM_SOURCE", "OpenAI")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    make_data_dir(tmp_path)
+    config = graph_config(tmp_path)
     app = create_app(config)
     app.state.service = SessionRunnerService(
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        runner_fn=fake_runner_fn,
+        step_runner=FakeStepRunner(),
     )
     return TestClient(app)
 
@@ -219,9 +221,12 @@ def test_submit_task_can_set_the_mode_while_pending(client: TestClient) -> None:
     assert client.app.state.store.get_session(session_id)["agent_mode"] == "explore"
 
 
-def test_submit_task_starts_graph_run(client: TestClient) -> None:
+def test_submit_task_starts_graph_run(client: TestClient, tmp_path) -> None:
     session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
-    response = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})
+    response = client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+    )
     assert response.status_code == 200
     assert response.json() == {"status": "accepted"}
 
@@ -234,14 +239,22 @@ def test_submit_task_starts_graph_run(client: TestClient) -> None:
     assert wait_for_status(store, session_id, {"done"}) == "done"
 
 
-def test_submit_task_resubmit_while_pending_queued_is_accepted(client: TestClient) -> None:
+def test_submit_task_resubmit_while_pending_queued_is_accepted(
+    client: TestClient, tmp_path
+) -> None:
     """New contract: the corrected analysis.yaml may replace a queued pending task."""
     session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
-    first = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})
+    first = client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+    )
     assert first.status_code == 200
 
     corrected = ANALYSIS_YAML.replace("stress_vs_control", "mutant_vs_control")
-    second = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": corrected})
+    second = client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": corrected, "data_dir": str(tmp_path / "data")},
+    )
     assert second.status_code == 200
     assert second.json() == {"status": "accepted"}
 
@@ -252,10 +265,13 @@ def test_submit_task_resubmit_while_pending_queued_is_accepted(client: TestClien
     assert [row["session_id"] for row in store.list_queue()] == [session_id]
 
 
-def test_submit_task_twice_after_dispatch_409(client: TestClient) -> None:
+def test_submit_task_twice_after_dispatch_409(client: TestClient, tmp_path) -> None:
     """A second submit after the worker claimed the entry → accurate 409."""
     session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
-    first = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})
+    first = client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+    )
     assert first.status_code == 200
 
     # Simulate the worker claiming the queue entry atomically: dequeue both
@@ -266,7 +282,10 @@ def test_submit_task_twice_after_dispatch_409(client: TestClient) -> None:
 
     second = client.post(
         f"/sessions/{session_id}/task",
-        json={"analysis_yaml": ANALYSIS_YAML.replace("stress_vs_control", "mutant_vs_control")},
+        json={
+            "analysis_yaml": ANALYSIS_YAML.replace("stress_vs_control", "mutant_vs_control"),
+            "data_dir": str(tmp_path / "data"),
+        },
     )
     assert second.status_code == 409
     detail = second.json()["detail"]
@@ -282,28 +301,28 @@ def test_submit_task_respects_max_concurrent_runs(
     # second submitted session stays `pending` while the first is running.
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
-    config = LoomConfig(
-        db_path=str(tmp_path / "loom.db"),
-        nextflow=NextflowConfig(max_concurrent_runs=1),
-    )
+    make_data_dir(tmp_path)
+    config = graph_config(tmp_path, nextflow=NextflowConfig(max_concurrent_runs=1))
     app = create_app(config)
     release = threading.Event()
-
-    def blocking_runner(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
-        release.wait(timeout=5.0)
-        return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
 
     app.state.service = SessionRunnerService(
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        runner_fn=blocking_runner,
+        step_runner=FakeStepRunner(block=release),
     )
     client = TestClient(app)
     first = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
     second = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
-    client.post(f"/sessions/{first}/task", json={"analysis_yaml": ANALYSIS_YAML})
-    client.post(f"/sessions/{second}/task", json={"analysis_yaml": ANALYSIS_YAML})
+    client.post(
+        f"/sessions/{first}/task",
+        json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+    )
+    client.post(
+        f"/sessions/{second}/task",
+        json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+    )
 
     store, service = app.state.store, app.state.service
     # First dispatch takes the only slot; the second stays queued and pending.
@@ -334,7 +353,7 @@ def test_submit_task_invalid_analysis_yaml_422(client: TestClient) -> None:
 
 
 def test_submit_task_file_expected_results_without_manifest_422(
-    client: TestClient,
+    client: TestClient, tmp_path
 ) -> None:
     """HTTP has no manifest directory: never resolve expected files against cwd."""
     analysis_yaml = ANALYSIS_YAML.replace(
@@ -342,7 +361,10 @@ def test_submit_task_file_expected_results_without_manifest_422(
         "expected_results:\n  de_genes: expected/genes.txt\nfollow_up: null",
     )
     session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
-    response = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": analysis_yaml})
+    response = client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": analysis_yaml},
+    )
     assert response.status_code == 422
     assert "manifest" in response.json()["detail"].lower()
 
@@ -383,8 +405,8 @@ expected_outputs:
 """,
         encoding="utf-8",
     )
-    config = LoomConfig(
-        db_path=str(tmp_path / "loom.db"),
+    config = graph_config(
+        tmp_path,
         registry_path=str(tmp_path / "pipelines"),
         # This test pins the selector dispatch path; the explore-mode HITL
         # confirmation has its own test (test_pilot.py).
@@ -395,7 +417,7 @@ expected_outputs:
     responses = [AIMessage(content=selector_json) for _ in range(3)]
     responses.append(AIMessage(content="<solution>done</solution>"))
     app.state.service = SessionRunnerService(
-        app.state.store, config, llm=FakeLLM(responses), runner_fn=fake_runner_fn
+        app.state.store, config, llm=FakeLLM(responses), step_runner=FakeStepRunner()
     )
     client = TestClient(app)
 
@@ -413,7 +435,7 @@ expected_outputs:
     assert wait_for_status(store, session_id, {"done"}) == "done"
 
 
-def test_submit_task_selector_yaml_without_task_text_422(client: TestClient) -> None:
+def test_submit_task_selector_yaml_without_task_text_422(client: TestClient, tmp_path) -> None:
     """T11.6: analysis.yaml with pipeline: null still requires a task_text."""
     selector_yaml = """
 schema_version: 1
@@ -422,10 +444,13 @@ session: sess_api_selector
 inputs: {}
 follow_up: null
 """
-    session_id = client.post("/sessions", json={"analysis_yaml": selector_yaml}).json()[
-        "session_id"
-    ]
-    response = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": selector_yaml})
+    session_id = client.post(
+        "/sessions", json={"analysis_yaml": selector_yaml, "data_dir": str(tmp_path / "data")}
+    ).json()["session_id"]
+    response = client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": selector_yaml, "data_dir": str(tmp_path / "data")},
+    )
     assert response.status_code == 422
     assert "task_text" in response.json()["detail"]
 
@@ -518,19 +543,16 @@ def test_events_stream_heartbeat(monkeypatch: pytest.MonkeyPatch, tmp_path) -> N
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
     monkeypatch.setattr(events_module, "HEARTBEAT_INTERVAL_S", 0.2)
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    make_data_dir(tmp_path)
+    config = graph_config(tmp_path)
     app = create_app(config)
     release = threading.Event()
-
-    def blocking_runner(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
-        release.wait(timeout=5.0)
-        return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
 
     app.state.service = SessionRunnerService(
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        runner_fn=blocking_runner,
+        step_runner=FakeStepRunner(block=release),
     )
     client = TestClient(app)
     session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
@@ -539,7 +561,10 @@ def test_events_stream_heartbeat(monkeypatch: pytest.MonkeyPatch, tmp_path) -> N
         app.state.store, app.state.service, config, interval_s=0.05
     )
     try:
-        client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})
+        client.post(
+            f"/sessions/{session_id}/task",
+            json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+        )
 
         chunks: list[str] = []
         with client.stream("GET", f"/sessions/{session_id}/events") as response:
@@ -565,13 +590,14 @@ def test_events_stream_ends_on_cancel(monkeypatch: pytest.MonkeyPatch, tmp_path)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
     monkeypatch.setattr(events_module, "HEARTBEAT_INTERVAL_S", 0.2)
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    make_data_dir(tmp_path)
+    config = graph_config(tmp_path)
     app = create_app(config)
     app.state.service = SessionRunnerService(
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        runner_fn=fake_runner_fn,
+        step_runner=FakeStepRunner(),
     )
     client = TestClient(app)
     session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
@@ -633,13 +659,13 @@ def token_client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("LOOM_SOURCE", "OpenAI")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"), api_token="secret-token")
+    config = graph_config(tmp_path, api_token="secret-token")
     app = create_app(config)
     app.state.service = SessionRunnerService(
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        runner_fn=fake_runner_fn,
+        step_runner=FakeStepRunner(),
     )
     return TestClient(app)
 
@@ -680,7 +706,8 @@ def test_api_token_env_override(monkeypatch: pytest.MonkeyPatch, tmp_path) -> No
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setenv("LOOM_API_TOKEN", "env-token")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    make_data_dir(tmp_path)
+    config = graph_config(tmp_path)
     assert config.api_token == "env-token"
     client = TestClient(create_app(config))
     assert client.get("/pipelines").status_code == 401
@@ -705,7 +732,8 @@ class _LifecycleSpyService:
 def test_lifespan_resumes_on_startup_and_shuts_down_on_exit(tmp_path) -> None:
     """Lifespan (audit fix №15): startup resumes interrupted sessions; on
     context exit the shutdown phase calls ``service.shutdown()``."""
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    make_data_dir(tmp_path)
+    config = graph_config(tmp_path)
     spy = _LifecycleSpyService()
     app = create_app(config, service=spy)
     with TestClient(app) as client:
@@ -721,7 +749,8 @@ def test_lifespan_resumes_on_startup_and_shuts_down_on_exit(tmp_path) -> None:
 
 def test_lifespan_closes_store_on_shutdown(tmp_path) -> None:
     """T10.9: the shutdown phase also closes the SessionStore connection."""
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    make_data_dir(tmp_path)
+    config = graph_config(tmp_path)
     spy = _LifecycleSpyService()
     app = create_app(config, service=spy)
     with TestClient(app) as client:
@@ -750,11 +779,14 @@ def test_metrics_endpoint_exposes_counters(client: TestClient) -> None:
     assert "loom_session_errors_total 0" in body
 
 
-def test_metrics_after_completed_run(client: TestClient) -> None:
+def test_metrics_after_completed_run(client: TestClient, tmp_path) -> None:
     """A completed run moves the session counter to `done` and records a
     run duration (costs.compute_seconds, WP6)."""
     session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
-    client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})
+    client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+    )
     store = client.app.state.store
     assert run_once(store, client.app.state.service, client.app.state.config)
     assert wait_for_status(store, session_id, {"done"}) == "done"

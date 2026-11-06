@@ -14,14 +14,14 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
 import loom.server.api as api_module
-from loom.core.config import LoomConfig, NextflowConfig
 from loom.queue.worker import run_once
 from loom.runner.stream import TraceEvent, read_trace, tail_trace
 from loom.server.api import create_app
 from loom.server.events import EventBus, format_sse
-from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
+from tests.support.fake_step_runner import FakeStepRunner, graph_config, make_data_dir
 
 # --- fixtures -----------------------------------------------------------------
 
@@ -305,26 +305,29 @@ def test_format_sse_chunk() -> None:
 # --- SSE endpoint integration (api.py + runner_service, WP3 §8) ------------------
 
 
-def make_tracing_runner(store: SessionStore):
-    """Fake launch that writes a trace file and waits for its progress event.
+def make_tracing_runner(store: SessionStore) -> FakeStepRunner:
+    """Fake StepRunner that writes a trace file and waits for its progress event.
 
     Waiting for the published event (instead of sleeping a guessed delay)
     keeps the SSE progress test deterministic on a loaded CI runner.
     """
 
-    def runner(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
-        work_dir = Path(work_dir)
-        work_dir.mkdir(parents=True, exist_ok=True)
+    def write_trace(step, work_dir: Path) -> None:
         (work_dir / "trace.txt").write_text(HEADER + ROW_FASTQC, encoding="utf-8")
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
-            kinds = [row["kind"] for row in store.get_events(request.session_id)]
-            if "pipeline_progress" in kinds:
+            # The StepRunner protocol does not carry the session id; this store
+            # belongs to one test, so any session's progress event is the one
+            # the tail poller just published.
+            if any(
+                "pipeline_progress"
+                in [row["kind"] for row in store.get_events(session["session_id"])]
+                for session in store.list_sessions()
+            ):
                 break
             time.sleep(0.01)
-        return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
 
-    return runner
+    return FakeStepRunner(on_run=write_trace, trace=True)
 
 
 @pytest.fixture()
@@ -332,16 +335,14 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
     """App client wired with a fake LLM, a trace-writing fake runner and a tmp db."""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
-    config = LoomConfig(
-        db_path=str(tmp_path / "loom.db"),
-        nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
-    )
+    make_data_dir(tmp_path)
+    config = graph_config(tmp_path)
     app = create_app(config)
     app.state.service = SessionRunnerService(
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        runner_fn=make_tracing_runner(app.state.store),
+        step_runner=make_tracing_runner(app.state.store),
         trace_interval_s=0.05,
     )
     return TestClient(app)
@@ -383,11 +384,14 @@ def _parse_sse(text: str) -> list[dict]:
     return chunks
 
 
-def test_sse_events_endpoint_full_run(client: TestClient) -> None:
+def test_sse_events_endpoint_full_run(client: TestClient, tmp_path) -> None:
     """The stream carries stage/agent_step/pipeline_progress/done for a run (§8)."""
     created = client.post("/sessions", json={"task_text": "DE analysis of rice RNA-seq"})
     session_id = created.json()["session_id"]
-    client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": _ANALYSIS_YAML})
+    client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": _ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+    )
     _dispatch(client)
     _wait_status(client.app.state.store, session_id, "done")
 
@@ -411,11 +415,14 @@ def test_sse_events_endpoint_full_run(client: TestClient) -> None:
     assert progress["data"]["process"] == "FASTQC"
 
 
-def test_sse_replay_after_last_event_id(client: TestClient) -> None:
+def test_sse_replay_after_last_event_id(client: TestClient, tmp_path) -> None:
     """Last-Event-ID replays only events after the cursor (§8)."""
     created = client.post("/sessions", json={"task_text": "DE analysis of rice RNA-seq"})
     session_id = created.json()["session_id"]
-    client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": _ANALYSIS_YAML})
+    client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": _ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+    )
     _dispatch(client)
     _wait_status(client.app.state.store, session_id, "done")
 
@@ -428,11 +435,14 @@ def test_sse_replay_after_last_event_id(client: TestClient) -> None:
     assert all(c["id"] > first_id for c in replayed)
 
 
-def test_sse_all_event_kinds_including_stubs(client: TestClient) -> None:
+def test_sse_all_event_kinds_including_stubs(client: TestClient, tmp_path) -> None:
     """hitl_pending/error/verdict (WP5/WP6 stubs) stream alongside run events (§8)."""
     created = client.post("/sessions", json={"task_text": "DE analysis of rice RNA-seq"})
     session_id = created.json()["session_id"]
-    client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": _ANALYSIS_YAML})
+    client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": _ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+    )
     _dispatch(client)
     _wait_status(client.app.state.store, session_id, "done")
 
@@ -462,23 +472,24 @@ def test_sse_events_survive_server_restart(tmp_path: Path, monkeypatch: pytest.M
     """Events written by the old process are replayed by a fresh app/store (§13.1)."""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
-    config = LoomConfig(
-        db_path=str(tmp_path / "loom.db"),
-        nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
-    )
+    make_data_dir(tmp_path)
+    config = graph_config(tmp_path)
 
     app = create_app(config)
     app.state.service = SessionRunnerService(
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        runner_fn=make_tracing_runner(app.state.store),
+        step_runner=make_tracing_runner(app.state.store),
         trace_interval_s=0.05,
     )
     client = TestClient(app)
     created = client.post("/sessions", json={"task_text": "DE analysis of rice RNA-seq"})
     session_id = created.json()["session_id"]
-    client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": _ANALYSIS_YAML})
+    client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": _ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+    )
     _dispatch(client)
     _wait_status(app.state.store, session_id, "done")
     before = _parse_sse(client.get(f"/sessions/{session_id}/events").text)
@@ -496,8 +507,13 @@ schema_version: 1
 pipeline: rnaseq-de-rice
 session: sess_events_test
 inputs:
-  fastq_dir: /data/raw/
-  samplesheet: /data/samples.csv
+  fastq_dir: raw
+  samplesheet: samplesheet.csv
+reference:
+  organism: Oryza_sativa
+  assembly: IRGSP-1.0
+  source: Ensembl Plants
+  source_release: "release 59"
 parameters:
   contrast: stress_vs_control
 follow_up: null

@@ -130,11 +130,14 @@ def _explained(values: Mapping[str, Any]) -> str | None:
 
 
 def _run_steps(run_result: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    """Chain steps recorded by the run node, in chain order (S6a).
+    """Steps of a planned chain run, in chain order (S6a).
 
-    A single-pipeline run has no ``steps`` key at all — an empty or malformed
-    value means the same thing: there is nothing to aggregate.
+    A single-pipeline plan records its one step too (Task 6b), but it is not
+    a chain: its trace, crate and report keep the single-run shape, so only a
+    run_result that names its chain aggregates steps here.
     """
+    if not run_result.get("chain"):
+        return []
     raw = run_result.get("steps")
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
         return []

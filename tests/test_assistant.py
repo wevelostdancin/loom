@@ -12,10 +12,10 @@ from langchain_core.messages import AIMessage
 import loom.server.api as api_module
 from loom.assistant import AssistantError, design_experiment, normalize_design
 from loom.assistant.service import interpret_biology
-from loom.core.config import LoomConfig
 from loom.server.api import create_app
-from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.runner_service import SessionRunnerService
 from tests.conftest import FakeLLM
+from tests.support.fake_step_runner import FakeStepRunner, graph_config
 
 DESIGN = {
     "summary": "Compare salt-stressed and control rice with three biological replicates.",
@@ -53,22 +53,18 @@ BIOLOGY = {
 }
 
 
-def _fake_runner(request, config, *, run_id, work_dir, resume) -> RunResult:
-    return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
-
-
 @pytest.fixture()
 def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> TestClient:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("LOOM_SOURCE", "OpenAI")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"), artifact_root=str(tmp_path / "runs"))
+    config = graph_config(tmp_path)
     app = create_app(config)
     app.state.service = SessionRunnerService(
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        runner_fn=_fake_runner,
+        step_runner=FakeStepRunner(),
     )
     test_client = TestClient(app)
     yield test_client

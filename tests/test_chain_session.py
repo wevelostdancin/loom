@@ -22,8 +22,8 @@ from langchain_core.messages import AIMessage
 from loom.app.session_graph import make_stage_nodes
 from loom.chains.registry import load_chain_by_id
 from loom.core.config import LoomConfig, NextflowConfig
-from loom.execution.models import PlanLimits
-from loom.execution.nextflow_runner import RunnerFnStepRunner
+from loom.execution.executor import StepExecution
+from loom.execution.models import PlanLimits, RunState
 from loom.execution.service import PlanService
 from loom.provenance.artifacts import LocalStore
 from loom.provenance.finalize import finalize_provenance
@@ -33,7 +33,7 @@ from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec
 from loom.server.api import create_app
 from loom.server.events import EventBus
-from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
 
@@ -97,34 +97,40 @@ def write_registry(root: Path, *, steps: list[dict] | None = None) -> RegistryIn
 
 
 class ChainRunner:
-    """Fake step runner: writes each step's declared outputs and one trace row."""
+    """Fake StepRunner: writes each step's declared outputs and one trace row."""
 
     def __init__(self, *, fail: frozenset[str] = frozenset()) -> None:
         self.calls: list[dict] = []
         self.fail = fail
 
-    def __call__(self, request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
+    def run(self, step, inputs, token, *, run_id: str, work_dir: Path) -> StepExecution:
         directory = Path(work_dir)
         directory.mkdir(parents=True, exist_ok=True)
         self.calls.append(
             {
-                "pipeline": request.pipeline.name,
+                "pipeline": step.pipeline,
                 "run_id": run_id,
                 "work_dir": str(directory),
-                "resume": resume,
-                "inputs": dict(request.inputs),
-                "params": dict(request.params),
+                "inputs": dict(inputs),
+                "params": dict(step.params),
             }
         )
         (directory / "trace.txt").write_text(
-            TRACE.format(process=request.pipeline.name.upper()), encoding="utf-8"
+            TRACE.format(process=step.pipeline.upper()), encoding="utf-8"
         )
-        for expected in request.pipeline.expected_outputs:
-            target = directory / expected.path
+        for expected in step.outputs:
+            target = directory / expected.glob.replace("*", "out")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("output\n", encoding="utf-8")
-        exit_code = 1 if request.pipeline.name in self.fail else 0
-        return RunResult(run_id=run_id, work_dir=directory, exit_code=exit_code)
+        if step.pipeline in self.fail:
+            return StepExecution(
+                state=RunState.FAILED,
+                exit_code=1,
+                work_dir=directory,
+                error_code="runner_failed",
+                error="the pipeline failed",
+            )
+        return StepExecution(state=RunState.SUCCEEDED, exit_code=0, work_dir=directory, pid=4242)
 
 
 #: Run id of the manual run_result fixture (finalize aggregation test).
@@ -150,7 +156,7 @@ def make_plan_service(registry: RegistryIndex, runner: ChainRunner, tmp_path: Pa
         workspace=data,
         read_roots=(data, registry.path),
         limits=PlanLimits(max_parallel=2, memory_budget_gb=64.0),
-        step_runner=RunnerFnStepRunner(runner, config, registry, session_id="sess-chain-1"),
+        step_runner=runner,
         base_work_dir=config.work_dir,
         owner_instance_id="owner-chain-test",
         boot_id="boot-chain-test",
@@ -171,7 +177,6 @@ def make_nodes(
         registry.require_runnable(chain.steps[0].pipeline),
         None,
         NextflowConfig(work_dir=str(tmp_path / "work"), max_concurrent_runs=2),
-        runner,
         "sess-chain-1",
         registry=registry,
         chain=chain,
@@ -276,7 +281,6 @@ def test_re_entry_reuses_the_finished_steps_instead_of_relaunching(tmp_path: Pat
     # A resumed node executes the same stored plan: the succeeded RunRecords
     # are reused (frozen output hashes match), so no second launch happens.
     assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
-    assert [call["resume"] for call in runner.calls] == [False, False]
     assert second["run_result"]["steps"] == first["run_result"]["steps"]
 
 
@@ -388,7 +392,7 @@ def make_service(tmp_path: Path, *, fail: frozenset[str] = frozenset()):
         store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>chain done</solution>")]),
-        runner_fn=runner,
+        step_runner=runner,
     )
     return config, store, service, runner, data
 

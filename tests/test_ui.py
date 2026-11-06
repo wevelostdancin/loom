@@ -23,11 +23,11 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
 import loom.server.api as api_module
-from loom.core.config import LoomConfig
 from loom.queue.worker import run_once
 from loom.server.api import create_app
-from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.runner_service import SessionRunnerService
 from tests.conftest import FakeLLM
+from tests.support.fake_step_runner import FakeStepRunner, graph_config, make_data_dir
 from web.api_client import API_URL_ENV, ApiError, LoomApiClient, api_url_from_env
 from web.gradio_demo import SESSION_OUTPUT_ORDER
 from web.ui_logic import (
@@ -63,8 +63,13 @@ schema_version: 1
 pipeline: rnaseq-de-rice
 session: sess_ui_test
 inputs:
-  fastq_dir: /data/raw/
-  samplesheet: /data/samples.csv
+  fastq_dir: raw
+  samplesheet: samplesheet.csv
+reference:
+  organism: Oryza_sativa
+  assembly: IRGSP-1.0
+  source: Ensembl Plants
+  source_release: "release 59"
 parameters:
   contrast: stress_vs_control
 follow_up: null
@@ -122,23 +127,19 @@ EXPECTED_SESSION_OUTPUTS: tuple[str, ...] = (
 _SESSION_HANDLERS = {"_send", "_approve", "_reject", "_open_session", "_pump"}
 
 
-def fake_runner_fn(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
-    """Instant fake launch (no Nextflow, no markers) — same shape as test_api."""
-    return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
-
-
 @pytest.fixture()
 def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
     """App client with a fake LLM + fake runner (never a real provider/Nextflow)."""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    make_data_dir(tmp_path)
+    config = graph_config(tmp_path)
     app = create_app(config)
     app.state.service = SessionRunnerService(
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        runner_fn=fake_runner_fn,
+        step_runner=FakeStepRunner(),
     )
     return TestClient(app)
 
@@ -444,12 +445,13 @@ def test_api_url_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_events_stream_parsed_by_ui_logic(client: TestClient) -> None:
+def test_events_stream_parsed_by_ui_logic(client: TestClient, tmp_path) -> None:
     """The real SSE stream decodes into events; the stage panel fills up."""
     session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
     assert (
         client.post(
-            f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML}
+            f"/sessions/{session_id}/task",
+            json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
         ).status_code
         == 200
     )

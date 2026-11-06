@@ -9,8 +9,6 @@ Nextflow process; session status transitions in every branch.
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
@@ -21,24 +19,22 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
 from loom.core.config import LoomConfig
+from loom.execution.ledger import RunLedger
 from loom.queue.worker import run_once
 from loom.registry.loader import AnalysisSpec
 from loom.server.api import create_app
-from loom.server.runner_service import (
-    RunResult,
-    SessionRunnerService,
-    _resolve_manifest_inputs,
-)
+from loom.server.runner_service import SessionRunnerService, _resolve_manifest_inputs
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
+from tests.support.fake_step_runner import FakeStepRunner, graph_config, make_data_dir
 
 ANALYSIS_YAML = """\
 schema_version: 1
 pipeline: rnaseq-de-rice
 session: sess_wp2_test
 inputs:
-  fastq_dir: /data/raw/
-  samplesheet: /data/samples.csv
+  fastq_dir: raw
+  samplesheet: samplesheet.csv
 reference:
   organism: Oryza_sativa
   assembly: IRGSP-1.0
@@ -55,38 +51,20 @@ ANALYSIS_HITL_YAML = ANALYSIS_YAML.replace(
 )
 
 
-class FakeRunner:
-    """Fake pipeline launch function recording every call (WP2 runner contract).
+class FakeRunner(FakeStepRunner):
+    """The shared fake StepRunner with the WP2 knobs this file needs.
 
-    Fresh (non-resume) calls write live-run markers into the work dir, as the
-    real ``run_pipeline`` does. With ``block=True`` a fresh call additionally
-    blocks until ``release`` is set — the restart test uses this to snapshot
-    the "old server" mid-run.
+    exit_code=1 makes every attempt fail; block=True makes an attempt wait
+    until the test releases it (the restart and concurrency tests snapshot a
+    run that is still in flight).
     """
 
     def __init__(self, exit_code: int = 0, block: bool = False) -> None:
-        self.calls: list[dict] = []
-        self.exit_code = exit_code
-        self.block = block
         self.release = threading.Event()
-
-    def __call__(self, request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
-        self.calls.append({"run_id": run_id, "work_dir": str(work_dir), "resume": resume})
-        work_dir = Path(work_dir)
-        if not resume:
-            work_dir.mkdir(parents=True, exist_ok=True)
-            # Run markers, as written by the real run_pipeline (WP2). The pid
-            # must belong to a process that is GONE: a real restart finds the
-            # markers of a dead process, and a live pid correctly makes the
-            # run node refuse a duplicate launch (detect_run_state == "live").
-            probe = subprocess.Popen([sys.executable, "-c", ""])
-            probe.wait()
-            dead_pid = probe.pid
-            (work_dir / "nextflow.pid").write_text(str(dead_pid), encoding="utf-8")
-            (work_dir / ".nextflow.log").write_text("nextflow log", encoding="utf-8")
-            if self.block:
-                self.release.wait(timeout=30)  # blocks the "old server" mid-run
-        return RunResult(run_id=run_id, work_dir=work_dir, exit_code=self.exit_code)
+        super().__init__(
+            fail=frozenset({"rnaseq-de-rice"}) if exit_code else frozenset(),
+            block=self.release if block else None,
+        )
 
 
 def test_relative_inputs_resolve_against_manifest_dir(tmp_path) -> None:
@@ -118,16 +96,12 @@ def make_service(
     tmp_path, analysis_yaml: str = ANALYSIS_YAML, exit_code: int = 0, block: bool = False
 ):
     """Build (store, service, fake runner, fake llm, analysis) on a tmp db."""
-    config = LoomConfig(
-        db_path=str(tmp_path / "loom.db"),
-        # Selector gating is covered by test_pilot.py; these tests cover the
-        # execution path itself.
-        explore_requires_pipeline_approval=False,
-    )
+    make_data_dir(tmp_path)
+    config = graph_config(tmp_path, explore_requires_pipeline_approval=False)
     store = SessionStore(config.db_path)
     runner = FakeRunner(exit_code=exit_code, block=block)
     llm = FakeLLM([AIMessage(content="<solution>done</solution>")])
-    service = SessionRunnerService(store, config, llm=llm, runner_fn=runner)
+    service = SessionRunnerService(store, config, llm=llm, step_runner=runner)
     analysis = AnalysisSpec.model_validate(yaml.safe_load(analysis_yaml))
     return config, store, service, runner, llm, analysis
 
@@ -182,7 +156,8 @@ class TestEndToEnd:
             "session_id"
         ]
         response = client.post(
-            f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML}
+            f"/sessions/{session_id}/task",
+            json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
         )
         assert response.status_code == 200
         assert response.json() == {"status": "accepted"}
@@ -192,10 +167,9 @@ class TestEndToEnd:
         assert wait_for_status(store, session_id, {"done"}) == "done"
         assert store.get_pending(session_id) is None
 
-        # One fresh launch through the runner node (no selector, no resume).
+        # One launch through the one executor (no selector, no relaunch).
         assert len(runner.calls) == 1
-        assert runner.calls[0]["resume"] is False
-        assert runner.calls[0]["run_id"].startswith(session_id)
+        assert runner.calls[0]["run_id"].startswith("run-")
 
         # Full cycle of graph steps (plan §2 WP2 acceptance).
         steps = executed_nodes(service, session_id)
@@ -213,11 +187,16 @@ class TestEndToEnd:
     def test_failed_run_marks_session_failed(self, tmp_path) -> None:
         _config, store, service, runner, _llm, analysis = make_service(tmp_path, exit_code=1)
         session_id = "sess-failed-1"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
 
         service.start_session(session_id, analysis)
         assert wait_for_status(store, session_id, {"failed"}) == "failed"
-        assert runner.calls[0]["resume"] is False
+        assert len(runner.calls) == 1
 
     def test_failed_run_still_finalizes_provenance(self, tmp_path, monkeypatch) -> None:
         """A failed pipeline must leave its report/crate, not only a status."""
@@ -231,7 +210,12 @@ class TestEndToEnd:
             return original(*args, **kwargs)
 
         monkeypatch.setattr(service, "_finalize_provenance", spy)
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
         service.start_session(session_id, analysis)
 
         assert wait_for_status(store, session_id, {"failed"}) == "failed"
@@ -242,7 +226,12 @@ class TestEndToEnd:
         """A done run without a report would falsely look auditable."""
         _config, store, service, _runner, _llm, analysis = make_service(tmp_path)
         session_id = "sess-provenance-failure"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
 
         def boom(*_args, **_kwargs):
             raise RuntimeError("audit: provenance write failed")
@@ -268,6 +257,7 @@ class TestEndToEnd:
             source="interactive",
             analysis_yaml=ANALYSIS_YAML,
             manifest_dir=str(tmp_path),
+            data_dir=str(tmp_path / "data"),
         )
         service.start_session(session_id, analysis)
 
@@ -285,8 +275,8 @@ class TestEndToEnd:
         registry.mkdir(parents=True)
         (registry / "pipeline.yaml").write_text(PIPELINE_YAML, encoding="utf-8")
 
-        config = LoomConfig(
-            db_path=str(tmp_path / "loom.db"),
+        config = graph_config(
+            tmp_path,
             registry_path=str(tmp_path / "pipelines"),
             explore_requires_pipeline_approval=False,
         )
@@ -295,7 +285,7 @@ class TestEndToEnd:
         responses = [AIMessage(content=selector_json) for _ in range(3)]
         responses.append(AIMessage(content="<solution>done</solution>"))
         service = SessionRunnerService(
-            store, config, llm=FakeLLM(responses), runner_fn=FakeRunner()
+            store, config, llm=FakeLLM(responses), step_runner=FakeRunner()
         )
         app = create_app(config, service=service)
         client = TestClient(app)
@@ -318,11 +308,17 @@ class TestEndToEnd:
         client = TestClient(app)
 
         session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
-        first = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})
+        first = client.post(
+            f"/sessions/{session_id}/task",
+            json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+        )
         assert first.status_code == 200
         # T5.1: dispatch the queued task so the session leaves `pending`.
         dispatch(_store, service, config)
-        second = client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_YAML})
+        second = client.post(
+            f"/sessions/{session_id}/task",
+            json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+        )
         assert second.status_code == 409
 
     def test_provenance_finalization_reuses_loaded_context(self, tmp_path) -> None:
@@ -337,7 +333,12 @@ class TestEndToEnd:
 
         service._load_context = counting_load
         session_id = "sess-ctx-reuse"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
 
         service.start_session(session_id, analysis)
         assert wait_for_status(store, session_id, {"done"}) == "done"
@@ -374,27 +375,26 @@ schema_version: 1
 pipeline: rnaseq-de-rice
 session: sess_verdict_test
 inputs:
-  fastq_dir: /data/raw/
+  fastq_dir: raw
 ground_truth:
   de_genes: "GENE1,GENE2,GENE3,GENE4,GENE5"
 follow_up: null
 """
 
 
-class ProducingRunner(FakeRunner):
+class ProducingRunner(FakeStepRunner):
     """Fake runner that also writes the expected-output TSV (T9.1 verdict path)."""
 
-    def __call__(self, request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
-        result = super().__call__(
-            request, nextflow_config, run_id=run_id, work_dir=work_dir, resume=resume
-        )
-        de_dir = Path(work_dir) / "results" / "differential"
-        de_dir.mkdir(parents=True, exist_ok=True)
-        (de_dir / "de_genes.tsv").write_text(
-            "gene\tlog2fc\n" + "\n".join(f"GENE{i}\t{1.0 + i}" for i in range(1, 6)),
-            encoding="utf-8",
-        )
-        return result
+    def __init__(self) -> None:
+        def write_de_table(step, work_dir: Path) -> None:
+            de_dir = work_dir / "results" / "differential"
+            de_dir.mkdir(parents=True, exist_ok=True)
+            (de_dir / "de_genes.tsv").write_text(
+                "gene\tlog2fc\n" + "\n".join(f"GENE{i}\t{1.0 + i}" for i in range(1, 6)),
+                encoding="utf-8",
+            )
+
+        super().__init__(on_run=write_de_table)
 
 
 class TestVerdictFromOutputs:
@@ -404,15 +404,13 @@ class TestVerdictFromOutputs:
         registry.mkdir(parents=True)
         (registry / "pipeline.yaml").write_text(PIPELINE_YAML, encoding="utf-8")
 
-        config = LoomConfig(
-            db_path=str(tmp_path / "loom.db"), registry_path=str(tmp_path / "pipelines")
-        )
+        config = graph_config(tmp_path, registry_path=str(tmp_path / "pipelines"))
         store = SessionStore(config.db_path)
         service = SessionRunnerService(
             store,
             config,
             llm=FakeLLM([AIMessage(content="<solution>done</solution>")]),
-            runner_fn=ProducingRunner(),
+            step_runner=ProducingRunner(),
         )
         app = create_app(config, service=service)
         client = TestClient(app)
@@ -421,7 +419,8 @@ class TestVerdictFromOutputs:
             "session_id"
         ]
         response = client.post(
-            f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_GT_YAML}
+            f"/sessions/{session_id}/task",
+            json={"analysis_yaml": ANALYSIS_GT_YAML, "data_dir": str(tmp_path / "data")},
         )
         assert response.status_code == 200
         # T5.1: the task is queued — the worker dispatches it.
@@ -443,15 +442,13 @@ class TestVerdictFromOutputs:
 
         monkeypatch.setattr("loom.provenance.finalize.validate_crate", _boom)
 
-        config = LoomConfig(
-            db_path=str(tmp_path / "loom.db"), registry_path=str(tmp_path / "pipelines")
-        )
+        config = graph_config(tmp_path, registry_path=str(tmp_path / "pipelines"))
         store = SessionStore(config.db_path)
         service = SessionRunnerService(
             store,
             config,
             llm=FakeLLM([AIMessage(content="<solution>done</solution>")]),
-            runner_fn=ProducingRunner(),
+            step_runner=ProducingRunner(),
         )
         app = create_app(config, service=service)
         client = TestClient(app)
@@ -460,7 +457,8 @@ class TestVerdictFromOutputs:
             "session_id"
         ]
         response = client.post(
-            f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_GT_YAML}
+            f"/sessions/{session_id}/task",
+            json={"analysis_yaml": ANALYSIS_GT_YAML, "data_dir": str(tmp_path / "data")},
         )
         assert response.status_code == 200
         # T5.1: the task is queued — the worker dispatches it.
@@ -482,8 +480,8 @@ class TestVerdictFromOutputs:
         registry.mkdir(parents=True)
         (registry / "pipeline.yaml").write_text(PIPELINE_YAML, encoding="utf-8")
 
-        config = LoomConfig(
-            db_path=str(tmp_path / "loom.db"),
+        config = graph_config(
+            tmp_path,
             registry_path=str(tmp_path / "pipelines"),
             explore_requires_pipeline_approval=False,
         )
@@ -492,7 +490,7 @@ class TestVerdictFromOutputs:
         responses = [AIMessage(content=selector_json) for _ in range(3)]
         responses.append(AIMessage(content="<solution>done</solution>"))
         service = SessionRunnerService(
-            store, config, llm=FakeLLM(responses), runner_fn=ProducingRunner()
+            store, config, llm=FakeLLM(responses), step_runner=ProducingRunner()
         )
         analysis_yaml = """\
 schema_version: 1
@@ -529,7 +527,10 @@ class TestHitlApproveReject:
         client = TestClient(app)
 
         session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
-        client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_HITL_YAML})
+        client.post(
+            f"/sessions/{session_id}/task",
+            json={"analysis_yaml": ANALYSIS_HITL_YAML, "data_dir": str(tmp_path / "data")},
+        )
         # T5.1: the task is queued — the worker dispatches it.
         dispatch(store, service, config)
 
@@ -552,7 +553,10 @@ class TestHitlApproveReject:
         client = TestClient(app)
 
         session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
-        client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_HITL_YAML})
+        client.post(
+            f"/sessions/{session_id}/task",
+            json={"analysis_yaml": ANALYSIS_HITL_YAML, "data_dir": str(tmp_path / "data")},
+        )
         # T5.1: the task is queued — the worker dispatches it.
         dispatch(store, service, config)
         assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
@@ -581,7 +585,10 @@ class TestHitlApproveReject:
         client = TestClient(app)
 
         session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
-        client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_HITL_YAML})
+        client.post(
+            f"/sessions/{session_id}/task",
+            json={"analysis_yaml": ANALYSIS_HITL_YAML, "data_dir": str(tmp_path / "data")},
+        )
         # T5.1: the task is queued — the worker dispatches it.
         dispatch(store, service, config)
         assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
@@ -603,7 +610,10 @@ class TestHitlConcurrency:
         client = TestClient(app)
 
         session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
-        client.post(f"/sessions/{session_id}/task", json={"analysis_yaml": ANALYSIS_HITL_YAML})
+        client.post(
+            f"/sessions/{session_id}/task",
+            json={"analysis_yaml": ANALYSIS_HITL_YAML, "data_dir": str(tmp_path / "data")},
+        )
         dispatch(store, service, config)
         assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
 
@@ -634,7 +644,12 @@ class TestHitlConcurrency:
     def test_approve_from_non_waiting_hitl_errors(self, tmp_path) -> None:
         _config, store, service, _runner, _llm, _analysis = make_service(tmp_path)
         session_id = "sess-not-waiting"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
         # A pending record exists, so only the status guard can reject this.
         store.set_pending(session_id, "plan", "{}")
 
@@ -647,7 +662,12 @@ class TestHitlConcurrency:
     def test_reject_from_non_waiting_hitl_errors(self, tmp_path) -> None:
         _config, store, service, _runner, _llm, _analysis = make_service(tmp_path)
         session_id = "sess-not-waiting-reject"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
         store.set_pending(session_id, "plan", "{}")
 
         with pytest.raises(ValueError, match="waiting_hitl"):
@@ -660,8 +680,18 @@ class TestSessionConcurrency:
 
     def test_two_sessions_run_concurrently(self, tmp_path) -> None:
         _config, store, service, runner, _llm, analysis = make_service(tmp_path, block=True)
-        store.create_session("sess-a", source="interactive", analysis_yaml=ANALYSIS_YAML)
-        store.create_session("sess-b", source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            "sess-a",
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
+        store.create_session(
+            "sess-b",
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
 
         service.start_session("sess-a", analysis)
         service.start_session("sess-b", analysis)
@@ -681,7 +711,12 @@ class TestSessionConcurrency:
 
     def test_same_session_operations_serialize(self, tmp_path) -> None:
         _config, store, service, runner, _llm, analysis = make_service(tmp_path, block=True)
-        store.create_session("sess-a", source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            "sess-a",
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
 
         service.start_session("sess-a", analysis)
         wait_until(lambda: len(runner.calls) == 1)
@@ -722,7 +757,12 @@ class TestCancelSession:
             tmp_path, ANALYSIS_HITL_YAML
         )
         session_id = "sess-cancel-hitl"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_HITL_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_HITL_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
         store.update_status(session_id, "waiting_hitl")
         store.set_pending(session_id, "plan", "{}")
         assert store.get_pending(session_id) is not None
@@ -739,7 +779,12 @@ class TestStartSessionRefusal:
     def test_start_session_refuses_non_pending_status(self, tmp_path, status: str) -> None:
         _config, store, service, runner, _llm, analysis = make_service(tmp_path)
         session_id = f"sess-start-{status}"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
         store.update_status(session_id, status)
 
         with pytest.raises(ValueError, match=f"status is {status!r}"):
@@ -753,7 +798,12 @@ class TestStartSessionRefusal:
         """The worker path is idempotent: dequeue already set ``running``."""
         _config, store, service, _runner, _llm, analysis = make_service(tmp_path)
         session_id = "sess-start-running"
-        store.create_session(session_id, source="batch", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            session_id,
+            source="batch",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
         store.update_status(session_id, "running")
 
         service.start_session(session_id, analysis)
@@ -762,57 +812,53 @@ class TestStartSessionRefusal:
 
 
 class TestGracefulShutdown:
-    def test_restart_resumes_without_second_fresh_run(self, tmp_path) -> None:
-        """Server restart mid-run → resume from checkpoint, no second launch (§13.1)."""
+    def test_restart_pauses_interrupted_without_a_second_launch(self, tmp_path) -> None:
+        """Server restart mid-run → interrupted/HITL, never a second launch (§13.1).
+
+        Task 6b expectation change: the legacy run node attached to the crashed
+        run with `-resume`. Now the write-ahead RunRecord is the evidence: a
+        resumed session finds it open (owned by the dead boot) and pauses for a
+        human. Adopting that record is Task 8; until then the guarantee this
+        test pins is stronger than before - no second Nextflow process on the
+        same data, ever.
+        """
         config, store, service1, runner, llm, analysis = make_service(tmp_path, block=True)
         session_id = "sess-restart-1"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
 
         service1.start_session(session_id, analysis)
-        # The fresh launch happened and the "old server" is blocked mid-run.
+        # The launch happened and the "old server" is blocked mid-run.
         wait_until(lambda: len(runner.calls) == 1, message="fresh launch never started")
-        # The runner call is recorded before the graph has necessarily
-        # checkpointed the run node; wait for the live run registration so the
-        # "restart" sees a resumable checkpoint under full-suite load.
-        wait_until(
-            lambda: session_id in service1._active_run_ids,
-            message="run node never registered the active run",
-        )
-        # The run node can start before the prepare_run checkpoint is visible
-        # to a second connection. Wait for the checkpointed work_dir/run_id so
-        # the "restart" sees a genuinely resumable state.
+        # The write-ahead RunRecord exists before the runner is called, but the
+        # prepare_run checkpoint must be visible to a second connection too.
         saver = service1._get_checkpointer()
 
         def _checkpoint_ready() -> bool:
             snapshot = saver.get_tuple({"configurable": {"thread_id": session_id}})
             values = (snapshot.checkpoint or {}).get("channel_values", {}) if snapshot else {}
-            return bool(values.get("work_dir") and values.get("run_id"))
+            return bool(
+                values.get("work_dir") and values.get("run_id") and values.get("active_plan")
+            )
 
         wait_until(_checkpoint_ready, message="prepare_run checkpoint is not visible")
-        # The FakeRunner records its call before it writes the run markers;
-        # a restart that sees no markers would (correctly) launch a fresh run
-        # and block. Wait for the markers, which is what a real crashed run
-        # leaves behind.
-        work_dir = Path(runner.calls[0]["work_dir"])
-        wait_until(
-            lambda: (
-                (work_dir / "nextflow.pid").is_file() and (work_dir / ".nextflow.log").is_file()
-            ),
-            message="run markers were not written",
-        )
-        assert runner.calls[0]["resume"] is False
-        first_run_id = runner.calls[0]["run_id"]
+        ledger = RunLedger(store, owner_instance_id="probe", boot_id="probe")
+        wait_until(lambda: len(ledger.open_runs(session_id)) == 1, message="no open RunRecord")
 
         # "Restart": a new service over the same durable state (store + db).
-        service2 = SessionRunnerService(store, config, llm=llm, runner_fn=runner)
+        service2 = SessionRunnerService(store, config, llm=llm, step_runner=runner)
         assert service2.resume_running_sessions() == [session_id]
 
-        assert wait_for_status(store, session_id, {"done"}, timeout=30.0) == "done"
-        # Exactly one fresh launch + one resume attach with the SAME run_id —
-        # no second Nextflow process on the same data.
-        assert len(runner.calls) == 2
-        assert runner.calls[1]["resume"] is True
-        assert runner.calls[1]["run_id"] == first_run_id
+        assert wait_for_status(store, session_id, {"waiting_hitl"}, timeout=30.0) == "waiting_hitl"
+        pending = store.get_pending(session_id)
+        assert pending is not None and pending["type"] == "manual_review"
+        assert json.loads(pending["content"])["reason"] == "run_interrupted"
+        # No second process: the open record of the dead boot is not adopted.
+        assert len(runner.calls) == 1
 
         # Teardown: unblock the abandoned first run and let it finish.
         runner.release.set()
@@ -823,7 +869,12 @@ class TestGracefulShutdown:
     def test_resume_without_checkpoint_marks_failed(self, tmp_path) -> None:
         _config, store, service, runner, _llm, _analysis = make_service(tmp_path)
         session_id = "sess-no-checkpoint"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
         store.update_status(session_id, "running")  # crashed before any checkpoint
 
         assert service.resume_running_sessions() == [session_id]
@@ -837,7 +888,12 @@ class TestStatusTransitions:
             tmp_path, ANALYSIS_HITL_YAML
         )
         session_id = "sess-lifecycle"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_HITL_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_HITL_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
         assert store.get_session(session_id)["status"] == "pending"
 
         service.start_session(session_id, analysis)
@@ -856,7 +912,12 @@ class TestResourceCleanup:
     def test_futures_and_step_log_dropped_at_done(self, tmp_path) -> None:
         _config, store, service, _runner, _llm, analysis = make_service(tmp_path)
         session_id = "sess-cleanup-done"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
 
         service.start_session(session_id, analysis)
         assert wait_for_status(store, session_id, {"done"}) == "done"
@@ -868,7 +929,12 @@ class TestResourceCleanup:
     def test_futures_and_step_log_dropped_at_failed(self, tmp_path) -> None:
         _config, store, service, _runner, _llm, analysis = make_service(tmp_path, exit_code=1)
         session_id = "sess-cleanup-failed"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
 
         service.start_session(session_id, analysis)
         assert wait_for_status(store, session_id, {"failed"}) == "failed"
@@ -881,7 +947,12 @@ class TestResourceCleanup:
             tmp_path, ANALYSIS_HITL_YAML
         )
         session_id = "sess-cleanup-paused"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_HITL_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_HITL_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
         service.start_session(session_id, analysis)
         assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
 
@@ -899,7 +970,12 @@ class TestResourceCleanup:
         """
         _config, store, service, _runner, _llm, analysis = make_service(tmp_path)
         session_id = "sess-build-failure"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
 
         def boom(*_args, **_kwargs):
             raise RuntimeError("provider package is not installed")
@@ -912,7 +988,12 @@ class TestResourceCleanup:
     def test_cancelled_running_session_entry_discarded_after_drain(self, tmp_path) -> None:
         _config, store, service, runner, _llm, analysis = make_service(tmp_path, block=True)
         session_id = "sess-cleanup-cancel-run"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_YAML)
+        store.create_session(
+            session_id,
+            source="interactive",
+            analysis_yaml=ANALYSIS_YAML,
+            data_dir=str(tmp_path / "data"),
+        )
 
         service.start_session(session_id, analysis)
         wait_until(lambda: len(runner.calls) == 1, message="run never started")

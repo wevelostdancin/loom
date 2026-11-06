@@ -53,11 +53,13 @@ def _build_llm(config: LoomConfig) -> Any:
     return get_llm(config=config)
 
 
-def _build_runner_fn(config: LoomConfig) -> Any:
-    """Return the pipeline launch function for ``loom run`` (tests monkeypatch)."""
-    from loom.app.runner import default_runner_fn
+def _build_step_runner(config: LoomConfig) -> Any:
+    """Return an optional StepRunner override for ``loom run`` (tests monkeypatch).
 
-    return default_runner_fn
+    None keeps the production runner (NextflowStepRunner, built by the session
+    service from the session registry and Nextflow config).
+    """
+    return None
 
 
 def _env_flag(name: str) -> bool:
@@ -205,7 +207,7 @@ def _execute_analysis(
             store,
             config,
             llm=_build_llm(config),
-            runner_fn=_build_runner_fn(config),
+            step_runner=_build_step_runner(config),
             pipeline_launcher=build_pipeline_launcher(config),
         )
         store.create_session(

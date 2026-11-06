@@ -58,19 +58,24 @@ from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.pipeline import PipelineTools
 from loom.app.checkpointer import make_checkpointer
 from loom.app.references import resolve_reference, resolve_reference_inputs
-from loom.app.runner import default_runner_fn
 from loom.app.session_graph import RunResult, build_session_graph, make_stage_nodes
 from loom.chains.registry import load_chain_by_id
 from loom.core.agent_graph import AgentState, HitlConfig
-from loom.core.config import LoomConfig, NextflowConfig
+from loom.core.config import LoomConfig
 from loom.core.execution import ExecutionContext, make_execute_fn
 from loom.core.hitl import pending_payload
 from loom.core.sandbox import sandbox_policy_for
 from loom.decision.preflight import admission_decision
 from loom.execution.compiler import DEFAULT_MEMORY_GB
-from loom.execution.ledger import new_boot_id
-from loom.execution.models import PlanLimits
-from loom.execution.nextflow_runner import RunnerFnStepRunner
+from loom.execution.executor import StepRunner
+from loom.execution.ledger import RunLedger, new_boot_id
+from loom.execution.models import (
+    TERMINAL_RUN_STATES,
+    PlanLimits,
+    RunState,
+    VerificationState,
+)
+from loom.execution.nextflow_runner import NextflowStepRunner
 from loom.execution.service import PlanService
 from loom.explore.models import POLICY_VERSION, ChainSpec, Decision, DecisionAction
 from loom.intake.profile import build_profile
@@ -235,6 +240,64 @@ def _trace_payload(trace_event: TraceEvent) -> dict[str, Any]:
 _MAX_INTERVENTIONS_PER_RUN = 2
 
 
+class _TracedStepRunner:
+    """Run one plan step inside the session concerns the graph always had.
+
+    The launch itself belongs to the injected StepRunner (the real
+    ``NextflowStepRunner`` in production): this wrapper only keeps the
+    behaviour the legacy launch wrapper provided around it - refuse a cancelled
+    session, re-verify the input snapshot, tail trace.txt into
+    ``pipeline_progress`` events, and register the live run id so batch
+    cancel and shutdown can stop the process.
+    """
+
+    def __init__(
+        self,
+        service: SessionRunnerService,
+        inner: StepRunner,
+        session_id: str,
+    ) -> None:
+        self._service = service
+        self._inner = inner
+        self._session_id = session_id
+
+    def run(
+        self,
+        step: Any,
+        inputs: Any,
+        token: Any,
+        *,
+        run_id: str,
+        work_dir: Path,
+    ) -> Any:
+        """Run one attempt and report the outcome of the inner runner."""
+        service = self._service
+        if service._is_cancelled(self._session_id):
+            # The cancel arrived while the agent was still thinking: do not
+            # launch the hours-long pipeline, abort the drive instead.
+            raise RuntimeError(f"session {self._session_id} was cancelled")
+        service._verify_snapshot(self._session_id)
+        stop = threading.Event()
+        tail = threading.Thread(
+            target=service._tail_trace,
+            args=(self._session_id, Path(work_dir) / "trace.txt", stop),
+            daemon=True,
+            name=f"loom-trace-{self._session_id}",
+        )
+        tail.start()
+        # WP7 (§9.1): register the live run_id so batch cancel can SIGTERM the
+        # Nextflow process while this call blocks on it.
+        service._active_run_ids[self._session_id] = str(run_id)
+        try:
+            return self._inner.run(step, inputs, token, run_id=run_id, work_dir=work_dir)
+        finally:
+            service._active_run_ids.pop(self._session_id, None)
+            stop.set()
+            # Short join: the poller exits on its next wake-up (<= interval); it
+            # is a daemon thread, so the run must not block on it (§8).
+            tail.join(timeout=0.5)
+
+
 # --- service -----------------------------------------------------------------
 
 
@@ -257,8 +320,10 @@ class SessionRunnerService:
             [loom/llm/factory.py](loom/llm/factory.py) on first run.
         execute_fn: Code executor; None →
             [loom/core/execution.py](loom/core/execution.py) ``execute``.
-        runner_fn: Pipeline launch function; None →
-            :func:`default_runner_fn` (real Nextflow).
+        step_runner: Inner StepRunner of the graph plans; None → the real
+            ``NextflowStepRunner``. Tests inject a fake here; the
+            session concerns (trace polling, cancel registration, snapshot
+            verification) are always applied around it.
         self_critic: Insert the self-critic node after generate.
 
     """
@@ -271,7 +336,7 @@ class SessionRunnerService:
         checkpointer: Any = None,
         llm: Any = None,
         execute_fn: Callable[[str, int], Any] | None = None,
-        runner_fn: Callable[..., RunResult] | None = None,
+        step_runner: StepRunner | None = None,
         self_critic: bool = False,
         max_workers: int = 2,
         events: EventBus | None = None,
@@ -290,7 +355,7 @@ class SessionRunnerService:
         self._checkpointer: Any = None
         self._injected_llm = llm
         self._injected_execute_fn = execute_fn
-        self._injected_runner_fn = runner_fn
+        self._injected_step_runner = step_runner
         # Agent mode (§6): an injected launcher exposes run_pipeline/wait_run
         # to the tool loop; without one the loop gets file tools only.
         self._pipeline_launcher = pipeline_launcher
@@ -655,7 +720,11 @@ class SessionRunnerService:
                     "no explicit pipeline in analysis.yaml: the selector (WP1) "
                     "requires task_text on the session"
                 )
-            return analysis, None, None, registry
+            # The manifest may still declare a reference: keep it, so a
+            # reference-requiring pipeline the selector picks can run (the
+            # graph node applies the reference policy before any launch).
+            reference = self._resolve_reference(analysis, session.get("manifest_dir"))
+            return analysis, None, reference, registry
         pipeline = registry.require_runnable(analysis.pipeline)
         reference = self._resolve_reference(analysis, session.get("manifest_dir"))
         return analysis, pipeline, reference, registry
@@ -740,7 +809,6 @@ class SessionRunnerService:
             self._exec_contexts,
             sandbox_policy=self._sandbox_policy(session_id),
         )
-        runner_fn = self._wrap_runner_fn(session_id, self._injected_runner_fn or default_runner_fn)
         checkpointer = self._get_checkpointer()
 
         def _publish_intervention(record: dict) -> None:
@@ -776,7 +844,6 @@ class SessionRunnerService:
             session,
             registry,
             reference,
-            runner_fn,
             graph_config,
         )
 
@@ -786,7 +853,6 @@ class SessionRunnerService:
             reference=reference,
             llm=llm,
             execute_fn=execute_fn,
-            runner_fn=runner_fn,
             checkpointer=checkpointer,
             hitl_config=self._hitl_config(analysis),
             config=graph_config,
@@ -808,16 +874,16 @@ class SessionRunnerService:
         session: Mapping[str, Any],
         registry: RegistryIndex,
         reference: ReferenceEntry | None,
-        runner_fn: Callable[..., RunResult],
         graph_config: LoomConfig,
     ) -> PlanService:
         """Build the session PlanService (the only compile -> save -> execute path).
 
         The service owns the plan revisions and the RunRecords of this session.
-        Its step runner bridges to the session launch function (trace polling,
-        cancel registration and snapshot verification stay in the wrapper) so
-        the graph keeps every existing guarantee while the executor takes over
-        the scheduling, the write-ahead records and output verification.
+        Its step runner is the real ``NextflowStepRunner`` (every step
+        gets a child pid plus launch.json) wrapped in the session concerns the
+        graph always had: trace polling, cancel registration and snapshot
+        verification. The executor keeps the scheduling, the write-ahead
+        records and output verification.
         """
         data_dir = session.get("data_dir")
         references = Path(self.config.references_path)
@@ -845,12 +911,16 @@ class SessionRunnerService:
             workspace=workspace,
             read_roots=read_roots,
             limits=self._plan_limits(registry),
-            step_runner=RunnerFnStepRunner(
-                runner_fn,
-                graph_config.nextflow,
-                registry,
-                session_id=session_id,
-                reference=reference,
+            step_runner=_TracedStepRunner(
+                self,
+                self._injected_step_runner
+                or NextflowStepRunner(
+                    registry,
+                    graph_config.nextflow,
+                    session_id=session_id,
+                    reference=reference,
+                ),
+                session_id,
             ),
             base_work_dir=graph_config.nextflow.work_dir,
             owner_instance_id=self._owner_instance_id,
@@ -915,58 +985,6 @@ class SessionRunnerService:
         except Exception:
             # Worker-thread bookkeeping: log and keep the run alive.
             logger.exception("session %s: compute_seconds accounting failed", session_id)
-
-    def _wrap_runner_fn(
-        self, session_id: str, runner_fn: Callable[..., RunResult]
-    ) -> Callable[..., RunResult]:
-        """Wrap the launch fn with a background trace poller (WP3, §8).
-
-        While ``runner_fn`` blocks on the Nextflow process, a daemon thread
-        tails ``work_dir/trace.txt`` via :func:`loom.runner.stream.tail_trace`
-        and publishes ``pipeline_progress`` events; polling stops when the
-        run returns.
-        """
-
-        def traced(
-            request: Any,
-            nextflow_config: NextflowConfig,
-            *,
-            run_id: str,
-            work_dir: str | Path,
-            resume: bool,
-        ) -> RunResult:
-            if self._is_cancelled(session_id):
-                # The cancel arrived while the agent was still thinking: do not
-                # launch the hours-long pipeline, abort the drive instead.
-                raise RuntimeError(f"session {session_id} was cancelled")
-            self._verify_snapshot(session_id)
-            stop = threading.Event()
-            tail = threading.Thread(
-                target=self._tail_trace,
-                args=(session_id, Path(work_dir) / "trace.txt", stop),
-                daemon=True,
-                name=f"loom-trace-{session_id}",
-            )
-            tail.start()
-            # WP7 (§9.1): register the live run_id so batch cancel can SIGTERM
-            # the Nextflow process while this call blocks on it.
-            self._active_run_ids[session_id] = str(run_id)
-            try:
-                return runner_fn(
-                    request,
-                    nextflow_config,
-                    run_id=run_id,
-                    work_dir=work_dir,
-                    resume=resume,
-                )
-            finally:
-                self._active_run_ids.pop(session_id, None)
-                stop.set()
-                # Short join: the poller exits on its next wake-up (≤ interval);
-                # it is a daemon thread, so the run must not block on it (§8).
-                tail.join(timeout=0.5)
-
-        return traced
 
     def _tail_trace(self, session_id: str, trace_path: Path, stop: threading.Event) -> None:
         """Poll the trace file and publish ``pipeline_progress`` events (§8)."""
@@ -1641,6 +1659,32 @@ class SessionRunnerService:
         self.events.publish(session_id, "hitl_pending", pending_payload(hitl_type, content))
         logger.info("session %s: waiting for HITL approval (type=%s)", session_id, hitl_type)
 
+    def _done_gate(self, session_id: str) -> str | None:
+        """Why the session may not be done yet, or None (spec section 4.6).
+
+        The graph text is not evidence: the ledger is. Every analysis RunRecord
+        of the session must be terminal and its success verified, or the
+        session must have no analysis run at all. A verified_without_exit_code
+        record is deliberately not terminal: it waits for an explicit human
+        accept (Task 8), so it keeps the session from done.
+        """
+        ledger = RunLedger(
+            self.store,
+            owner_instance_id=self._owner_instance_id,
+            boot_id=self._boot_id,
+        )
+        for record in ledger.runs_for_session(session_id):
+            if record.state not in TERMINAL_RUN_STATES:
+                return f"run {record.run_id} is {record.state.value}: it is not terminal"
+            if record.verification_state is VerificationState.INVALID:
+                return f"run {record.run_id} was invalidated: its outputs no longer verify"
+            if (
+                record.state is RunState.SUCCEEDED
+                and record.verification_state is not VerificationState.VERIFIED
+            ):
+                return f"run {record.run_id} succeeded without verified outputs"
+        return None
+
     def _finish(
         self,
         session_id: str,
@@ -1677,6 +1721,17 @@ class SessionRunnerService:
         if failed_run:
             # Publish BEFORE the terminal status (see _execute error path, §8).
             self.events.publish(session_id, "error", {"exit_code": exit_code})
+            self.store.update_status(session_id, "failed")
+            return
+        unverified = self._done_gate(session_id)
+        if unverified is not None:
+            # Done needs proof: the ledger, not the graph text, decides whether
+            # every analysis run is terminal and verified.
+            self.events.publish(
+                session_id,
+                "error",
+                {"code": "unverified_run", "error": unverified},
+            )
             self.store.update_status(session_id, "failed")
             return
         if not provenance_ok:

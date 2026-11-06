@@ -146,6 +146,14 @@ def _interventions_section(interventions: Sequence[Mapping[str, Any]]) -> list[s
         if before is not None or after is not None:
             lines.append(f"   - before: `{before}`")
             lines.append(f"   - after: `{after}`")
+        if isinstance(after, dict) and after.get("applied") is False:
+            # A plan revision is immutable: the strategy intent is recorded,
+            # but the sealed plan was not mutated (the revision re-ran the
+            # step without it). The report must not imply it was applied.
+            lines.append(
+                "   - applied: not applied - the sealed plan was not mutated;"
+                " the repair revision re-ran the step without this change"
+            )
     return lines
 
 

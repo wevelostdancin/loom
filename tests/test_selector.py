@@ -18,7 +18,6 @@ import pytest
 import yaml
 from langchain_core.messages import AIMessage
 
-from loom.core.config import LoomConfig
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec
 from loom.selector import (
@@ -32,7 +31,8 @@ from loom.selector import (
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
-from tests.test_runner_service import FakeRunner, executed_nodes
+from tests.support.fake_step_runner import FakeStepRunner, graph_config
+from tests.test_runner_service import executed_nodes
 
 # --- fixtures -----------------------------------------------------------------
 
@@ -119,19 +119,19 @@ def make_selector_service(tmp_path, selector_responses: list[str]):
     response once the script is exhausted.
     """
     make_registry(tmp_path)
-    config = LoomConfig(
-        db_path=str(tmp_path / "loom.db"),
+    config = graph_config(
+        tmp_path,
         registry_path=str(tmp_path / "pipelines"),
         # The explore-mode human confirmation has its own test (test_pilot.py);
         # these tests pin selector mechanics, not the pilot gate.
         explore_requires_pipeline_approval=False,
     )
     store = SessionStore(config.db_path)
-    runner = FakeRunner()
+    runner = FakeStepRunner()
     responses = [AIMessage(content=text) for text in selector_responses]
     responses.append(AIMessage(content="<solution>done</solution>"))
     llm = FakeLLM(responses)
-    service = SessionRunnerService(store, config, llm=llm, runner_fn=runner)
+    service = SessionRunnerService(store, config, llm=llm, step_runner=runner)
     analysis = AnalysisSpec.model_validate(yaml.safe_load(ANALYSIS_SELECTOR_YAML))
     return config, store, service, runner, llm, analysis
 

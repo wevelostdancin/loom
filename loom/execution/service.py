@@ -122,11 +122,15 @@ class PlanService:
         self._ledger = RunLedger(store, owner_instance_id=owner_instance_id, boot_id=boot_id)
         # The attempt space is a root for literal inputs so a repair revision
         # can consume a succeeded step artifact without re-running that step.
-        self._input_roots = tuple(
+        # A root that does not exist cannot contain a real input, and the
+        # ledger's input manifest refuses a non-directory root, so only the
+        # roots that exist are kept.
+        roots = (
             input_roots
             if input_roots is not None
             else (*self._read_roots, self._workspace, self._base)
         )
+        self._input_roots = tuple(Path(root) for root in roots if Path(root).is_dir())
 
     # -- reads ---------------------------------------------------------------
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -22,44 +23,57 @@ from loom.core.config import LoomConfig
 from loom.queue.batch import batch_summary, cancel_batch, create_batch
 from loom.queue.worker import run_once, start_worker_thread, worker_loop
 from loom.server.api import create_app
-from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
+from tests.support.fake_step_runner import FakeStepRunner, graph_config, make_data_dir
 
 FAST_INTERVAL_S = 0.05
 
 
+#: Session data dir of the current test (set by the autouse fixture below).
+_DATA_DIR: Path | None = None
+
+
+@pytest.fixture(autouse=True)
+def _session_data(tmp_path) -> Path:
+    """Real analysis inputs under a data root of this test's config."""
+    global _DATA_DIR
+    _DATA_DIR = make_data_dir(tmp_path)
+    return _DATA_DIR
+
+
 def analysis_yaml(session: str) -> str:
     """A valid analysis.yaml for the registered rnaseq-de-rice pipeline."""
-    return (
-        "schema_version: 1\n"
-        "pipeline: rnaseq-de-rice\n"
-        f"session: {session}\n"
-        "inputs:\n"
-        "  fastq_dir: /data/raw/\n"
-        "  samplesheet: /data/samples.csv\n"
-        "parameters:\n"
-        "  contrast: stress_vs_control\n"
-        "follow_up: null\n"
-    )
+    assert _DATA_DIR is not None
+    return f"""schema_version: 1
+pipeline: rnaseq-de-rice
+session: {session}
+inputs:
+  fastq_dir: {_DATA_DIR / "raw"}
+  samplesheet: {_DATA_DIR / "samplesheet.csv"}
+reference:
+  organism: Oryza_sativa
+  assembly: IRGSP-1.0
+  source: Ensembl Plants
+  source_release: "release 59"
+parameters:
+  contrast: stress_vs_control
+follow_up: null
+"""
 
 
-class BlockingRunner:
-    """Fake runner_fn: records the run, blocks until released, then exits 0."""
+class BlockingRunner(FakeStepRunner):
+    """Fake StepRunner: records the run, blocks until released, then succeeds."""
 
     def __init__(self) -> None:
         self.release = threading.Event()
         self.started: list[str] = []
+        super().__init__(block=self.release)
 
-    def __call__(self, request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
+    def run(self, step, inputs, token, *, run_id, work_dir):
         self.started.append(run_id)
-        self.release.wait(timeout=10.0)
-        return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
-
-
-def instant_runner(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
-    """Fake runner_fn that finishes immediately (e2e batch test)."""
-    return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
+        return super().run(step, inputs, token, run_id=run_id, work_dir=work_dir)
 
 
 @pytest.fixture()
@@ -69,16 +83,16 @@ def store(tmp_path) -> SessionStore:
 
 @pytest.fixture()
 def config(tmp_path) -> LoomConfig:
-    return LoomConfig(db_path=str(tmp_path / "loom.db"))
+    return graph_config(tmp_path)
 
 
-def make_service(store: SessionStore, config: LoomConfig, runner_fn) -> SessionRunnerService:
-    """Service with a fake LLM and the given runner (no provider, no Nextflow)."""
+def make_service(store: SessionStore, config: LoomConfig, runner) -> SessionRunnerService:
+    """Service with a fake LLM and the given StepRunner (no provider, no Nextflow)."""
     return SessionRunnerService(
         store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        runner_fn=runner_fn,
+        step_runner=runner,
     )
 
 
@@ -298,7 +312,7 @@ def test_worker_startup_recovery_is_best_effort(
     store: SessionStore, config: LoomConfig, monkeypatch
 ) -> None:
     """Recovery failures (and services without the hook) never kill the worker."""
-    service = make_service(store, config, instant_runner)
+    service = make_service(store, config, FakeStepRunner())
 
     def boom() -> list[str]:
         raise RuntimeError("store unavailable")
@@ -319,7 +333,7 @@ def test_worker_startup_recovery_is_best_effort(
 
 
 def test_worker_marks_failed_on_invalid_yaml(store: SessionStore, config: LoomConfig) -> None:
-    service = make_service(store, config, instant_runner)
+    service = make_service(store, config, FakeStepRunner())
     bad = enqueue_session(store, "schema_version: 1\n", priority=10)  # missing fields
 
     assert run_once(store, service, config) is True
@@ -328,7 +342,7 @@ def test_worker_marks_failed_on_invalid_yaml(store: SessionStore, config: LoomCo
 
 
 def test_worker_marks_failed_on_unknown_pipeline(store: SessionStore, config: LoomConfig) -> None:
-    service = make_service(store, config, instant_runner)
+    service = make_service(store, config, FakeStepRunner())
     bad = enqueue_session(
         store, analysis_yaml("u1").replace("rnaseq-de-rice", "no-such"), priority=10
     )
@@ -399,7 +413,7 @@ def test_get_sessions_by_batch(store: SessionStore) -> None:
 
 
 def test_cancel_batch_pending(store: SessionStore, config: LoomConfig) -> None:
-    service = make_service(store, config, instant_runner)
+    service = make_service(store, config, FakeStepRunner())
     batch = create_batch(store, [analysis_yaml("p1"), analysis_yaml("p2")])
 
     result = cancel_batch(store, service, batch.batch_id)
@@ -445,7 +459,7 @@ def test_cancel_batch_running_cancels_nextflow(
 
 
 def test_cancel_batch_leaves_terminal_elements(store: SessionStore, config: LoomConfig) -> None:
-    service = make_service(store, config, instant_runner)
+    service = make_service(store, config, FakeStepRunner())
     batch = create_batch(store, [analysis_yaml("d1")])
     done_id = batch.session_ids[0]
     store.update_status(done_id, "done")
@@ -465,13 +479,13 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
     """App client wired with a fake LLM and an instant fake runner."""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    config = graph_config(tmp_path)
     app = create_app(config)
     app.state.service = SessionRunnerService(
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        runner_fn=instant_runner,
+        step_runner=FakeStepRunner(),
     )
     return TestClient(app)
 

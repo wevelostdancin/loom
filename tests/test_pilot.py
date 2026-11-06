@@ -26,9 +26,13 @@ from loom.provenance.report import mode_notice
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec
 from loom.server.api import create_app
-from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
+from tests.support.fake_step_runner import (
+    FakeStepRunner,
+    pinned_references,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 ANALYSIS = """\
@@ -38,10 +42,6 @@ session: pilot
 inputs: {}
 follow_up: null
 """
-
-
-def _fake_runner(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
-    return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
 
 
 @pytest.fixture()
@@ -57,13 +57,15 @@ def pilot_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         data_roots=[str(data_root)],
         actor="pilot-tester",
         demo_path=str(ROOT / "examples" / "synthetic-rnaseq"),
+        references_path=str(pinned_references(tmp_path)),
+        nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
     )
     app = create_app(config)
     app.state.service = SessionRunnerService(
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        runner_fn=_fake_runner,
+        step_runner=FakeStepRunner(),
     )
     yield app, data_root
     app.state.store.close()
@@ -368,7 +370,6 @@ expected_outputs:
         None,
         None,
         NextflowConfig(work_dir=str(tmp_path)),
-        runner_fn=lambda *args, **kwargs: None,
         session_id="pilot-selector",
         registry=registry,
         selector_llm=llm,

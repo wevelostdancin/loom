@@ -367,6 +367,17 @@ class TestReport:
         assert "no outputs" in report
         assert "No artifacts registered." in report
 
+    def test_report_marks_a_planned_change_that_was_not_applied(self) -> None:
+        """The sealed plan is not mutated: the report must not imply it was."""
+        result = compute_verdict(GT_MATCH, OUT_MATCH, RNASEQ_THRESHOLDS, [])
+        record = {
+            **intervention("infrastructural"),
+            "after": {"resources": {"memory_gb": 64}, "applied": False},
+        }
+        report = generate_report("sess-3", result, RNASEQ_THRESHOLDS, [record], {})
+        assert "not applied" in report
+        assert "sealed plan" in report
+
 
 # --- interpretation renderer (plan §3.2) ---------------------------------------------------
 

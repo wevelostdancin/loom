@@ -23,20 +23,15 @@ from langchain_core.messages import AIMessage
 
 import loom.server.api as api_module
 import loom.server.store as store_module
-from loom.core.config import LoomConfig
 from loom.server.api import create_app
-from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.runner_service import SessionRunnerService
 from loom.server.web_ui import SESSION_COOKIE, make_cookie, verify_cookie
 from tests.conftest import FakeLLM
+from tests.support.fake_step_runner import FakeStepRunner, graph_config, make_data_dir
 
 TOKEN = "s3cret"
 
 AppFactory = Callable[..., FastAPI]
-
-
-def fake_runner_fn(request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
-    """Instant fake Nextflow launch; the tests never execute a real pipeline."""
-    return RunResult(run_id=run_id, work_dir=work_dir, exit_code=0)
 
 
 @pytest.fixture()
@@ -89,7 +84,9 @@ def make_app(
         webapp_dist_path: Path | None = None,
     ) -> FastAPI:
         index = next(sequence)
-        config = LoomConfig(
+        make_data_dir(tmp_path)
+        config = graph_config(
+            tmp_path,
             db_path=str(tmp_path / f"loom-{index}.db"),
             artifact_root=str(tmp_path / f"artifacts-{index}"),
             webapp_dist=str(webapp_dist_path if webapp_dist_path is not None else webapp_dist),
@@ -100,7 +97,7 @@ def make_app(
             app.state.store,
             config,
             llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-            runner_fn=fake_runner_fn,
+            step_runner=FakeStepRunner(),
         )
         apps.append(app)
         return app

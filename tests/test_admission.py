@@ -32,15 +32,18 @@ def make_service(tmp_path, *, admission: bool):
     store = SessionStore(config.db_path)
     calls: list[dict] = []
 
-    def runner_fn(*args, **kwargs):
-        calls.append({"args": args, "kwargs": kwargs})
-        raise AssertionError("the pipeline must not be launched for a refused session")
+    class RefusingRunner:
+        """StepRunner that records (and fails) any launch attempt."""
+
+        def run(self, step, inputs, token, *, run_id, work_dir):
+            calls.append({"step": step.id, "run_id": run_id})
+            raise AssertionError("the pipeline must not be launched for a refused session")
 
     service = SessionRunnerService(
         store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>done</solution>")]),
-        runner_fn=runner_fn,
+        step_runner=RefusingRunner(),
     )
     return config, store, service, calls
 

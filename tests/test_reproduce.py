@@ -558,3 +558,33 @@ def test_placeholder_nextflow_pin_blocks_the_run(tmp_path, fake_nextflow):
     text = "\n".join(lines)
     assert "FAIL nextflow_pin" in text
     assert "TODO" in text
+
+
+def test_reproduce_executes_a_one_step_plan_through_the_executor(
+    tmp_path, fake_nextflow, monkeypatch
+) -> None:
+    """A reproduction is a stored one-step plan, not a hand-made launch."""
+    from loom.server.store import SessionStore
+
+    monkeypatch.setenv("FAKE_GENE_A", "Os01g0100100")
+    monkeypatch.setenv("FAKE_GENE_B", "Os01g0100200")
+    paper, _ = make_workspace(tmp_path)
+    result = reproduce(paper, config=make_config(tmp_path, fake_nextflow), echo=lambda _: None)
+
+    assert result.exit_code == 0
+    work_dir = Path(result.work_dir)
+    # The attempt lives in the executor layout: base/agent/session/plan/step/attempt-N.
+    assert work_dir.name == "attempt-1"
+    assert work_dir.parent.name == "paper-pipeline"
+    assert (work_dir / "params.yaml").is_file()
+    # The reproduction left a durable plan revision and a verified RunRecord.
+    store = SessionStore(str(Path(result.run_dir) / "run.db"))
+    with store.locked() as conn:
+        plans = conn.execute("SELECT body_json FROM plans").fetchall()
+        runs = conn.execute("SELECT * FROM runs").fetchall()
+    assert len(plans) == 1
+    assert json.loads(plans[0]["body_json"])["created_by"] == "explicit"
+    assert len(runs) == 1
+    assert runs[0]["state"] == "succeeded"
+    assert runs[0]["verification_state"] == "verified"
+    assert runs[0]["work_dir"] == str(work_dir)
