@@ -104,8 +104,8 @@ SESSION_ID = "sess-wiring"
 
 
 def write_registry(root: Path, *, steps: list[dict] | None = None) -> RegistryIndex:
-    """Two-step chain registry (step-a, step-b) plus the QC pipeline."""
-    for name in ("step-a", "step-b"):
+    """A step-a/step-b/step-c registry plus the QC pipeline and the demo chain."""
+    for name in ("step-a", "step-b", "step-c"):
         directory = root / name
         directory.mkdir(parents=True)
         (directory / "pipeline.yaml").write_text(
@@ -768,3 +768,85 @@ def test_the_intervention_records_the_intended_change_as_not_applied(
     assert record["before"]["resources"] is None
     assert record["after"]["resources"] == {"cpus": 1, "memory_gb": 4}
     assert record["after"]["kind"] == "repair"
+
+
+# --- regression: a resumed lineage re-verifies what it trusts -----------------
+
+
+def test_a_resumed_lineage_reverifies_the_succeeded_root_steps(tmp_path: Path) -> None:
+    """A recorded success whose output disappeared is not success on resume."""
+    registry = write_registry(
+        tmp_path / "pipelines",
+        steps=[{"id": "a", "pipeline": "step-a"}, {"id": "b", "pipeline": "step-b"}],
+    )
+    runner = StepRunner(fail=frozenset({"step-b"}), fail_times=1, oom=True)
+    service = make_service(tmp_path, registry, runner)
+    nodes = chain_nodes(tmp_path, registry, service)
+    checkpoint = nodes.prepare_run_fn(chain_state(tmp_path))
+
+    first = nodes.run_pipeline_fn(dict(checkpoint))
+    assert first["run_result"]["exit_code"] == 0
+
+    # The succeeded root step lost its declared output after the repair.
+    producer = next(call for call in runner.calls if call["pipeline"] == "step-a")
+    (Path(producer["work_dir"]) / "results" / "step-a.txt").unlink()
+
+    second = nodes.run_pipeline_fn(dict(checkpoint))
+
+    run_result = second["run_result"]
+    assert run_result["exit_code"] == 1
+    assert run_result["plan_status"] == "failed"
+    assert [(step["id"], step["status"]) for step in run_result["steps"]] == [
+        ("a", "failed"),
+        ("b", "ok"),
+    ]
+    # Nothing is relaunched: the step is invalidated, not re-run (the two
+    # independent steps may finish in either order).
+    assert sorted(call["pipeline"] for call in runner.calls) == [
+        "step-a",
+        "step-b",
+        "step-b",
+    ]
+    root = service.load(checkpoint["active_plan"]["plan_id"], checkpoint["active_plan"]["revision"])
+    outcome = service.lineage_outcomes(root)["a"]
+    assert outcome.status is StepStatus.FAILED
+    assert outcome.error_code == "output_changed"
+
+
+# --- regression: a repair never satisfies a still-failed dependency ----------
+
+
+def test_a_skipped_step_is_not_repaired_while_another_dependency_failed(
+    tmp_path: Path,
+) -> None:
+    """A repair revision must keep every remaining dependency satisfied."""
+    registry = write_registry(
+        tmp_path / "pipelines",
+        steps=[
+            {"id": "a", "pipeline": "step-a"},
+            {"id": "c", "pipeline": "step-c"},
+            {"id": "d", "pipeline": "step-b", "needs": ["a", "c"]},
+        ],
+    )
+    # a fails out-of-memory once (repairable); c fails unrecognised (never repaired).
+    runner = StepRunner(
+        fail=frozenset({"step-a", "step-c"}),
+        fail_times=1,
+        oom_pipelines=frozenset({"step-a"}),
+    )
+    service = make_service(tmp_path, registry, runner)
+    nodes = chain_nodes(tmp_path, registry, service)
+
+    result = nodes.run_pipeline_fn(nodes.prepare_run_fn(chain_state(tmp_path)))
+
+    repair = service.active()
+    assert repair is not None and repair.created_by == "repair"
+    # d depends on c, which is still failed: d must not be in the repair revision.
+    assert [step.id for step in repair.steps] == ["a"]
+    assert "step-b" not in [call["pipeline"] for call in runner.calls]
+    assert sorted(call["pipeline"] for call in runner.calls) == [
+        "step-a",
+        "step-a",
+        "step-c",
+    ]
+    assert result["run_result"]["exit_code"] == 1

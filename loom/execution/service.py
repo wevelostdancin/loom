@@ -44,9 +44,11 @@ from loom.execution.models import (
     RunState,
     StepRun,
     StepStatus,
+    VerificationState,
     seal_plan,
     step_reference,
 )
+from loom.execution.outputs import verify_frozen
 from loom.execution.plan_store import PlanConflict, PlanStore
 from loom.healing.interventions import Intervention
 from loom.healing.strategies import (
@@ -348,13 +350,52 @@ class PlanService:
         step that already succeeded lives in the ledger. Reading it back is
         what lets a resumed session project the whole lineage without
         re-executing or recompiling anything.
+
+        A recorded success is only as good as its frozen outputs: every
+        SUCCEEDED/ACCEPTED record is re-verified against the root plan contract
+        exactly like PlanExecutor._reuse does (spec section 4.6). A disappeared
+        or changed artifact invalidates the verification and projects as
+        output_changed, never as success.
         """
-        optional = {step.id: step.optional for step in plan.steps}
+        steps = {step.id: step for step in plan.steps}
         latest: dict[str, StepRun] = {}
         for record in self._ledger.runs_for_session(self._session_id):
-            if record.step_id in optional:
-                latest[record.step_id] = _record_step_run(record, optional[record.step_id])
+            step = steps.get(record.step_id)
+            if step is not None:
+                latest[record.step_id] = self._record_step_run(step, record)
         return latest
+
+    def _record_step_run(self, step: PlanStep, record: RunRecord) -> StepRun:
+        """Project one stored record, re-verifying a success against the disk."""
+        if record.verification_state is VerificationState.INVALID:
+            return _failed_step_run(
+                record,
+                step,
+                "output_changed",
+                "the recorded verification is invalid; the result can never be reused",
+            )
+        if record.state in (RunState.SUCCEEDED, RunState.ACCEPTED_WITHOUT_EXIT_CODE):
+            if not record.output_hashes_frozen:
+                return _failed_step_run(
+                    record,
+                    step,
+                    "unverified_success",
+                    "a succeeded record without frozen hashes cannot be reused",
+                )
+            check = verify_frozen(step, Path(record.work_dir), record.outputs or {})
+            if not check.ok:
+                # Fail closed and make the invalidation durable: invalid is
+                # final, so no later projection can resurrect this record.
+                self._ledger.mark_verification(
+                    record.run_id, VerificationState.INVALID, actor=self._owner
+                )
+                return _failed_step_run(
+                    record,
+                    step,
+                    check.error_code or "output_changed",
+                    check.error or "the frozen outputs no longer verify",
+                )
+        return _record_step_run_plain(record, step.optional)
 
     def _projected_status(self, plan: ExecutionPlan, steps: Iterable[StepRun]) -> PlanStatus:
         """The lineage status derived from the projected steps.
@@ -439,11 +480,23 @@ class PlanService:
                 parent = step_run.run_id
             elif step_run.status is StepStatus.SKIPPED:
                 # A step that never ran because a dependency failed: it is
-                # repaired with the producer that blocked it.
-                parent = next(
-                    (parents[dep] for dep in self._dependencies(step, by_id) if dep in parents),
-                    None,
+                # repaired with the producer that blocked it, but only when
+                # every other dependency is satisfied (repaired in this
+                # revision, or already succeeded). A repair revision must never
+                # launch a step with an unsatisfied required dependency.
+                deps = self._dependencies(step, by_id)
+                blocked = any(
+                    dep not in repair_ids
+                    and (
+                        (dep_run := runs.get(dep)) is None
+                        or dep_run.status
+                        not in (StepStatus.SUCCEEDED, StepStatus.SUCCEEDED_WITH_WARNINGS)
+                    )
+                    for dep in deps
                 )
+                if not deps or blocked:
+                    continue
+                parent = next((parents[dep] for dep in deps if dep in parents), None)
             else:
                 continue
             if parent is None:
@@ -602,7 +655,7 @@ class PlanService:
         return intended_request_change(strategy, spec, step.params)
 
 
-def _record_step_run(record: RunRecord, optional: bool) -> StepRun:
+def _record_step_run_plain(record: RunRecord, optional: bool) -> StepRun:
     """Project a stored RunRecord into the PlanRun step shape."""
     detail = record.result if isinstance(record.result, Mapping) else {}
     error_code = detail.get("error_code")
@@ -618,12 +671,28 @@ def _record_step_run(record: RunRecord, optional: bool) -> StepRun:
     )
 
 
+def _failed_step_run(record: RunRecord, step: PlanStep, error_code: str, error: str) -> StepRun:
+    """Project one record as a failed step (a lost verification is not success)."""
+    return StepRun(
+        step_id=record.step_id,
+        status=StepStatus.FAILED_OPTIONAL if step.optional else StepStatus.FAILED,
+        run_id=record.run_id,
+        work_dir=record.work_dir,
+        exit_code=record.exit_code,
+        error_code=error_code,
+        error=error,
+    )
+
+
 def _record_status(record: RunRecord, optional: bool) -> StepStatus:
     """The step status of one terminal (or still open) RunRecord.
 
-    An open record is never success: it projects as interrupted so the lineage
-    fails closed until recovery reconciles it (Task 8).
+    An invalid verification is final (never success); an open record is never
+    success either: it projects as interrupted so the lineage fails closed until
+    recovery reconciles it (Task 8).
     """
+    if record.verification_state is VerificationState.INVALID:
+        return StepStatus.FAILED_OPTIONAL if optional else StepStatus.FAILED
     state = record.state
     if state is RunState.SUCCEEDED:
         return StepStatus.SUCCEEDED
