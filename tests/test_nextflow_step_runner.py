@@ -468,3 +468,72 @@ def test_a_run_that_exceeds_the_wall_clock_cap_fails_as_timeout(
     assert not (work_dir / "launch.json").exists()
     with pytest.raises(ProcessLookupError):
         os.kill(result.pid, 0)
+
+
+def test_a_timeout_that_cannot_reap_the_process_keeps_its_launch_record(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A timeout that cannot kill the process is an interrupted run, not a clean one.
+
+    wait() raises TimeoutError before the process is reaped when SIGTERM and
+    SIGKILL do not end it. Deleting launch.json/launch.lock then would destroy
+    the only durable record of a live process: cancel_work_dir could not find
+    it and recovery would not adopt it. The record survives, the step is
+    INTERRUPTED (never success, never a clean timeout), and cleanup happens only
+    after confirmed death.
+    """
+    processes: list[subprocess.Popen] = []
+
+    def unkillable_launch(request, cfg, *, run_id: str, work_dir, resume: bool) -> RunHandle:
+        work_dir = Path(work_dir)
+        log = (work_dir / "runner.log").open("w", encoding="utf-8")
+        try:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import signal, time;"
+                    " signal.signal(signal.SIGTERM, signal.SIG_IGN);"
+                    " time.sleep(60)",
+                    "nextflow-fake",
+                ],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                cwd=str(work_dir),
+                start_new_session=True,
+            )
+        finally:
+            log.close()
+        processes.append(process)
+        return RunHandle(
+            run_id=run_id,
+            work_dir=work_dir,
+            trace_path=work_dir / "trace.txt",
+            params_file=work_dir / "params.yaml",
+            command=["nextflow", "run", "demo"],
+            process=process,
+        )
+
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", unkillable_launch)
+    monkeypatch.setattr("loom.runner.nextflow._kill_process_group", lambda process: None)
+    monkeypatch.setattr("loom.runner.nextflow.CANCEL_GRACE_S", 0.1)
+    cfg = NextflowConfig(work_dir=str(tmp_path / "nf"), profile="docker", run_timeout_s=0.2)
+    runner = NextflowStepRunner(FakeRegistry(), cfg, session_id="s1")
+    work_dir = tmp_path / "work"
+
+    try:
+        result = run_step(runner, work_dir)
+
+        assert result.state is RunState.INTERRUPTED
+        assert result.error_code == "timeout_unkillable"
+        assert result.pid is not None and result.pid > 0
+        assert "could not be killed" in (result.error or "")
+        # The process is still alive: its durable launch record must survive.
+        assert processes[0].poll() is None
+        assert (work_dir / "launch.json").is_file()
+        assert (work_dir / "launch.lock").is_file()
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)

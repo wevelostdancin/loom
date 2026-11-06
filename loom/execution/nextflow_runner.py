@@ -355,6 +355,10 @@ class NextflowStepRunner:
                 error=f"cannot create the launch lock: {exc}",
             )
         os.close(descriptor)
+        # A live process that a timeout could not reap keeps its launch lock
+        # and launch.json: the durable record must outlive this attempt so
+        # cancel and recovery can find the process.
+        keep_lock = False
         try:
             if (work_dir / LAUNCH_JSON).exists():
                 existing = _read_launch(work_dir)
@@ -483,9 +487,21 @@ class NextflowStepRunner:
             try:
                 code = wait(handle, timeout_s=self._run_timeout_s)
             except TimeoutError as exc:
-                # The wall-clock cap cancelled and reaped the process: the run
-                # has no exit code, and it is not retryable (a retry would just
-                # burn the slot again). The pid still identifies the process.
+                # The wall-clock cap cancelled the process. wait() raises this
+                # both when the run was reaped and when SIGTERM/SIGKILL could
+                # not end it (D-state, a failing kill), so the durable record
+                # may only be cleaned up after a confirmed death: a live
+                # process keeps launch.json/launch.lock for cancel and
+                # recovery, and the step is interrupted, never a clean timeout.
+                if handle.process is not None and handle.process.poll() is None:
+                    keep_lock = True
+                    return StepExecution(
+                        state=RunState.INTERRUPTED,
+                        work_dir=work_dir,
+                        error_code="timeout_unkillable",
+                        error=str(exc),
+                        pid=pid,
+                    )
                 _cleanup_launch_files(work_dir)
                 return StepExecution(
                     state=RunState.FAILED,
@@ -535,7 +551,8 @@ class NextflowStepRunner:
                 pid=pid,
             )
         finally:
-            _remove_quiet(lock)
+            if not keep_lock:
+                _remove_quiet(lock)
 
     def _pipeline_for(self, step: PlanStep) -> PipelineSpec:
         """The executable spec of the step's pipeline.
