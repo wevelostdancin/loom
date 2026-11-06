@@ -1820,3 +1820,64 @@ def test_a_refused_later_execution_keeps_the_last_projected_outcome(
         service.execute_with_repairs(stale)
 
     assert service.last_run == first
+
+
+# --- the lineage root across a resumed service (Task 7 fix round 1) ----------
+
+
+def resumed_service(tmp_path: Path, registry: RegistryIndex, runner: Any) -> PlanService:
+    """A second PlanService on the same database: the state a resume starts from."""
+    return PlanService(
+        SessionStore(str(tmp_path / "loom.db")),
+        registry,
+        session_id=SESSION_ID,
+        workspace=tmp_path / "data",
+        read_roots=(tmp_path / "data", registry.path),
+        limits=PlanLimits(max_parallel=2, memory_budget_gb=64.0),
+        step_runner=runner,
+        base_work_dir=tmp_path / "work",
+        owner_instance_id="owner-resume",
+        boot_id="boot-resume",
+    )
+
+
+def test_a_resumed_service_projects_the_ledger_without_a_persisted_root(
+    tmp_path: Path,
+) -> None:
+    """A service that executed nothing here still reports the session outcome."""
+    registry = write_registry(tmp_path / "pipelines")
+    first = make_service(tmp_path, registry, StepRunner())
+    plan = first.compile_single("step-a")
+    first.save(plan)
+    first.execute_with_repairs(plan)
+    assert first.root_reference == (plan.plan_id, plan.revision)
+
+    resumed = resumed_service(tmp_path, registry, StepRunner())
+    outcome = resumed.session_outcome()
+
+    assert outcome is not None
+    assert outcome.status is PlanStatus.SUCCEEDED
+    assert outcome.plan_id == plan.plan_id
+    assert resumed.root_reference is None
+
+
+def test_a_resumed_service_projects_a_repair_from_its_root(tmp_path: Path) -> None:
+    """The active plan is the repair (another plan_id): its root is found anyway."""
+    registry = write_registry(tmp_path / "pipelines")
+    first = make_service(
+        tmp_path, registry, StepRunner(fail=frozenset({"step-a"}), fail_times=1, oom=True)
+    )
+    plan = first.compile_single("step-a")
+    first.save(plan)
+    first.execute_with_repairs(plan)
+    active = first.active()
+    assert active is not None and active.created_by == "repair"
+    assert active.plan_id != plan.plan_id
+
+    resumed = resumed_service(tmp_path, registry, StepRunner())
+    outcome = resumed.session_outcome()
+
+    assert outcome is not None
+    assert outcome.status is PlanStatus.SUCCEEDED
+    assert outcome.plan_id == plan.plan_id
+    assert [step.status for step in outcome.steps] == [StepStatus.SUCCEEDED]

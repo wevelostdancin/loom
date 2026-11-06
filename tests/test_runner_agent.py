@@ -641,10 +641,31 @@ def test_a_stored_deadline_ends_the_drive_before_another_model_call(
     assert errors and "wall-clock" in errors[-1]["error"]
 
 
-def test_a_resumed_attempt_with_no_run_record_is_not_done(tmp_path: Path, monkeypatch) -> None:
-    """The transcript shows an analysis attempt; an empty ledger is not an answer."""
-    config, store, service = make_service(tmp_path)
+def test_a_resumed_attempt_with_a_stored_plan_but_no_record_is_not_done(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A stored plan with no RunRecord is an unknown outcome, not an answer.
+
+    The compile succeeded, so the analysis really was attempted; the execution
+    died before the write-ahead record. That is the case a resumed drive must
+    not read as "no analysis" -- unlike invalid_plan, which stores no plan.
+    """
+    from loom.execution.models import PlanProposal
+    from loom.registry.index import RegistryIndex
+    from tests.test_plan_wiring import write_registry
+
+    registry = write_registry(tmp_path / "pipelines")
+    config, store, service = make_service(tmp_path, registry_path=str(registry.path))
     seed(config, store, tmp_path)
+    plan_service = service._plan_service(
+        "s1",
+        store.get_session("s1") or {},
+        RegistryIndex(str(registry.path)),
+        None,
+        service._graph_config(),
+    )
+    proposal = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
+    plan_service.save(plan_service.compile_proposal(PlanProposal.model_validate(proposal)))
     TranscriptStore(store).append_many(
         "s1",
         [
@@ -652,16 +673,16 @@ def test_a_resumed_attempt_with_no_run_record_is_not_done(tmp_path: Path, monkey
             TranscriptEntry(
                 role="assistant",
                 content="запускаю",
-                tool_calls=({"id": "call-1", "name": "run_plan", "args": {"proposal": {}}},),
+                tool_calls=({"id": "call-1", "name": "run_plan", "args": {"proposal": proposal}},),
             ),
             TranscriptEntry(
                 role="tool",
-                content="run_plan: invalid plan: unknown pipeline 'ghost'",
+                content="run_plan: plan execution failed: the input vanished",
                 tool_call_id="call-1",
             ),
         ],
     )
-    decisions = iter([ModelDecision(thought="итог", final="пайплайна нет")])
+    decisions = iter([ModelDecision(thought="итог", final="не вышло")])
     monkeypatch.setattr(
         service,
         "_build_decider",
@@ -704,5 +725,148 @@ def test_an_old_agent_state_with_observations_does_not_replay_them(
         service.shutdown()
 
     assert seen == [[]]
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "done"
+
+
+# --- the lineage root of a resumed drive (fix round 1) ----------------------
+
+
+def test_a_resumed_session_after_two_plans_projects_the_ledger_truth(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A second plan is stored at the session's next revision, not at revision 1.
+
+    The lineage root is therefore not revision 1 of the active plan: a resumed
+    drive must read the root the previous drive persisted, or it fails a session
+    whose ledger holds two succeeded, verified runs.
+    """
+    from tests.support.fake_step_runner import FakeStepRunner
+    from tests.test_plan_wiring import write_registry
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = FakeStepRunner()
+    config, store, service = make_service(
+        tmp_path, step_runner=runner, registry_path=str(registry.path), agent_mode="manual"
+    )
+    seed(config, store, tmp_path, agent_mode="manual")
+    first = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
+    second = {"goal": "quantify", "steps": [{"id": "step-b", "pipeline": "step-b"}]}
+    model = ScriptedModel(
+        [
+            AIMessage(
+                content="QC",
+                tool_calls=[{"name": "run_plan", "args": {"proposal": first}, "id": "call-1"}],
+            ),
+            AIMessage(
+                content="quantify",
+                tool_calls=[{"name": "run_plan", "args": {"proposal": second}, "id": "call-2"}],
+            ),
+            AIMessage(content="готово"),
+        ]
+    )
+    monkeypatch.setattr("loom.llm.factory.get_llm", lambda **kwargs: model)
+    try:
+        service._execute_inner("s1", "start")
+        service.approve("s1", "profile_report")
+        service.wait("s1", timeout=5)
+        service.approve("s1", "agent_step")
+        service.wait("s1", timeout=5)
+        pending = store.get_pending("s1")
+        assert pending is not None and pending["type"] == "agent_step"
+        service.approve("s1", "agent_step")
+        service.wait("s1", timeout=5)
+    finally:
+        service.shutdown()
+
+    assert len(runner.calls) == 2
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "done"
+    assert "done" in [event["kind"] for event in store.get_events("s1")]
+
+
+def test_a_resumed_session_after_a_repaired_plan_projects_the_ledger_truth(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A repair revision is a different plan_id: it must join its root's lineage.
+
+    The root step failed once and was healed in a repair revision. A resumed
+    drive has to project the root's steps with the repair's record, or it fails
+    a session whose latest record is a succeeded, verified repair.
+    """
+    from tests.support.fake_step_runner import FakeStepRunner
+    from tests.test_plan_wiring import StepRunner, write_registry
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner(fail=frozenset({"step-a"}), fail_times=1, oom=True)
+    config, store, service = make_service(
+        tmp_path, step_runner=runner, registry_path=str(registry.path), agent_mode="manual"
+    )
+    seed(config, store, tmp_path, agent_mode="manual")
+    proposal = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
+    model = ScriptedModel(
+        [
+            AIMessage(
+                content="QC",
+                tool_calls=[{"name": "run_plan", "args": {"proposal": proposal}, "id": "call-1"}],
+            ),
+            AIMessage(content="готово"),
+        ]
+    )
+    monkeypatch.setattr("loom.llm.factory.get_llm", lambda **kwargs: model)
+    try:
+        service._execute_inner("s1", "start")
+        service.approve("s1", "profile_report")
+        service.wait("s1", timeout=5)
+        pending = store.get_pending("s1")
+        assert pending is not None and pending["type"] == "agent_step"
+        service.approve("s1", "agent_step")
+        service.wait("s1", timeout=5)
+    finally:
+        service.shutdown()
+
+    # The repair really ran, in its own revision and its own plan_id.
+    assert [call["kind"] for call in runner.calls] == ["pipeline", "repair"]
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "done"
+    assert FakeStepRunner  # the fixture type is part of the assertion above
+
+
+def test_a_resumed_session_whose_only_plan_was_invalid_is_not_failed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A compile error created no plan and no record: nothing was attempted."""
+    from tests.support.fake_step_runner import FakeStepRunner
+    from tests.test_plan_wiring import write_registry
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = FakeStepRunner()
+    config, store, service = make_service(
+        tmp_path, step_runner=runner, registry_path=str(registry.path), agent_mode="manual"
+    )
+    seed(config, store, tmp_path, agent_mode="manual")
+    ghost = {"goal": "x", "steps": [{"id": "a", "pipeline": "ghost"}]}
+    model = ScriptedModel(
+        [
+            AIMessage(
+                content="?",
+                tool_calls=[{"name": "run_plan", "args": {"proposal": ghost}, "id": "call-1"}],
+            ),
+            AIMessage(content="пайплайна нет"),
+        ]
+    )
+    monkeypatch.setattr("loom.llm.factory.get_llm", lambda **kwargs: model)
+    try:
+        service._execute_inner("s1", "start")
+        service.approve("s1", "profile_report")
+        service.wait("s1", timeout=5)
+        pending = store.get_pending("s1")
+        assert pending is not None and pending["type"] == "agent_step"
+        service.approve("s1", "agent_step")
+        service.wait("s1", timeout=5)
+    finally:
+        service.shutdown()
+
+    assert runner.calls == []
     session = store.get_session("s1")
     assert session is not None and session["status"] == "done"

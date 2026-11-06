@@ -258,6 +258,24 @@ def _runtime_of(session: Mapping[str, Any] | None) -> str | None:
     return value if value in SESSION_RUNTIMES else None
 
 
+def _plan_reference(payload: object) -> tuple[str, int] | None:
+    """The persisted (plan_id, revision) of a lineage root, when it is usable.
+
+    A truncated or hand-edited fact must not fail a drive: an unusable
+    reference is treated as absent, and the service falls back to the active
+    revision.
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    plan_id = payload.get("plan_id")
+    revision = payload.get("revision")
+    if not isinstance(plan_id, str) or not plan_id:
+        return None
+    if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+        return None
+    return plan_id, revision
+
+
 #: Trace polling interval during a run (§8: 5 s).
 _TRACE_INTERVAL_S = 5.0
 
@@ -1204,9 +1222,14 @@ class SessionRunnerService:
         # The counters and the absolute deadline survive a restart; the
         # observations do not (the transcript is the provider history). An old
         # state that still carries observations loads with them ignored.
-        stored = self.store.get_fact(session_id, "agent_state")
-        state = LoopState.from_payload((stored or {}).get("state"))
+        stored = self.store.get_fact(session_id, "agent_state") or {}
+        state = LoopState.from_payload(stored.get("state"))
         resume_steps = state.steps
+        # The ROOT revision the previous drive executed. A resumed drive has no
+        # in-memory projection, and the root is not the active plan: a second
+        # plan of the session sits at a later session revision (no revision-1
+        # row exists for it), and a repair revision is a different plan_id.
+        root = {"ref": _plan_reference(stored.get("plan"))}
         pause_before = (
             (lambda current: current.steps > resume_steps)
             if _agent_mode_of(session, self.config.agent_mode) == "manual"
@@ -1253,7 +1276,11 @@ class SessionRunnerService:
         cursor = {"seq": entries[-1].seq if entries else 0}
         # A resumed drive has no in-memory plan projection: the ledger decides,
         # and an attempted analysis with no record is not an answer-only session.
-        attempted = any(
+        # "Attempted" means a plan was actually stored: invalid_plan and
+        # plan_conflict created none (the model was told why), while a stored
+        # plan with no RunRecord is an execution that never reached the
+        # write-ahead record -- an unknown outcome, never "no analysis".
+        attempted = plan_service.active() is not None and any(
             entry.role == ASSISTANT
             and any(str(call.get("name")) == "run_plan" for call in entry.tool_calls)
             for entry in entries
@@ -1284,12 +1311,13 @@ class SessionRunnerService:
 
         def persist_state(current: LoopState) -> None:
             """Counters, deadline, cursor and plan reference after a boundary."""
+            root["ref"] = plan_service.root_reference or root["ref"]
             self._persist_agent_state(
                 session_id,
                 current,
                 paused=False,
                 transcript_seq=cursor["seq"],
-                plan_service=plan_service,
+                plan=root["ref"],
             )
 
         if state.absolute_deadline_epoch is None:
@@ -1333,7 +1361,7 @@ class SessionRunnerService:
                 result.state or state,
                 paused=True,
                 transcript_seq=cursor["seq"],
-                plan_service=plan_service,
+                plan=root["ref"],
             )
             content = {
                 "steps": result.steps,
@@ -1350,7 +1378,7 @@ class SessionRunnerService:
             result.state or state,
             paused=False,
             transcript_seq=cursor["seq"],
-            plan_service=plan_service,
+            plan=root["ref"],
         )
         if result.stop.value == "cancelled":
             self.events.publish(session_id, "done", {"status": "cancelled"})
@@ -1380,7 +1408,7 @@ class SessionRunnerService:
             return
         # A failed analysis is a failed session, exactly like the graph path:
         # the graph fails a run whose exit code is not 0 before its done gate.
-        plan_failure = self._agent_plan_failure(plan_service, attempted=attempted)
+        plan_failure = self._agent_plan_failure(plan_service, attempted=attempted, root=root["ref"])
         if plan_failure is not None:
             self.events.publish(
                 session_id,
@@ -1413,26 +1441,33 @@ class SessionRunnerService:
         *,
         paused: bool,
         transcript_seq: int,
-        plan_service: PlanService,
+        plan: tuple[str, int] | None,
     ) -> None:
         """Record the counters a restart continues from (spec section 4).
 
         Only counters, the absolute deadline, the transcript cursor and the plan
         reference: observations are not durable, because the transcript is the
-        provider history and replaying one would answer a turn twice.
+        provider history and replaying one would answer a turn twice. The plan
+        reference is the ROOT revision of the last executed lineage, not the
+        active plan: a repair revision is a different plan_id and a second plan
+        sits at a later session revision, so neither identifies the root.
         """
         payload: dict[str, Any] = {
             "paused": paused,
             "state": dataclasses.asdict(state),
             "transcript_seq": transcript_seq,
         }
-        active = plan_service.active()
-        if active is not None:
-            payload["plan"] = {"plan_id": active.plan_id, "revision": active.revision}
+        if plan is not None:
+            payload["plan"] = {"plan_id": plan[0], "revision": plan[1]}
         self.store.set_fact(session_id, "agent_state", payload)
 
     @staticmethod
-    def _agent_plan_failure(plan_service: PlanService, *, attempted: bool = False) -> str | None:
+    def _agent_plan_failure(
+        plan_service: PlanService,
+        *,
+        attempted: bool = False,
+        root: tuple[str, int] | None = None,
+    ) -> str | None:
         """Why the agent's last plan is not a success, or None when none ran.
 
         The model's final answer is not the session outcome. The graph fails a
@@ -1444,14 +1479,16 @@ class SessionRunnerService:
         write-ahead record leaves the earlier projection in place, so an
         earlier failure is never erased by a refusal. A resumed drive has no
         in-memory projection at all, so the same projection is rebuilt from the
-        ledger (PlanService.session_outcome).
+        ledger (PlanService.session_outcome) for the ROOT revision the previous
+        drive persisted -- the root is neither revision 1 of the active plan nor
+        the active plan itself, and only the persisted pointer names it.
         An interrupted lineage is left to the done gate, which reports the open
         run as unverified_run; a session with no executed plan is not an
-        analysis at all (the answer-only path) -- unless the transcript shows a
-        run_plan call, which means the analysis was attempted and its outcome is
-        unknown, never "no analysis".
+        analysis at all (the answer-only path) -- unless a plan was stored and
+        the transcript shows a run_plan call, which means the analysis was
+        attempted and its outcome is unknown, never "no analysis".
         """
-        run = plan_service.session_outcome()
+        run = plan_service.session_outcome(root=root)
         if run is None:
             if attempted:
                 # A resumed drive has no in-memory projection, and the transcript

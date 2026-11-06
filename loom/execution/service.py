@@ -138,6 +138,10 @@ class PlanService:
         # ACTIVE plan may be a repair revision that contains only the repaired
         # steps, so it cannot answer whether the analysis succeeded.
         self._last_run: PlanRun | None = None
+        # The ROOT revision of that lineage. A resumed drive builds a new
+        # service, so the reference is persisted in the agent state and handed
+        # back through session_outcome(root=...).
+        self._root: tuple[str, int] | None = None
 
     # -- reads ---------------------------------------------------------------
 
@@ -155,6 +159,17 @@ class PlanService:
         place, so a failure is never erased by a refusal.
         """
         return self._last_run
+
+    @property
+    def root_reference(self) -> tuple[str, int] | None:
+        """(plan_id, revision) of the last lineage root this process executed.
+
+        Only a returned execution sets it, exactly like last_run: an attempt
+        that raises before it reaches a write-ahead record keeps the earlier
+        evidence. The drive persists it, so a resumed drive projects the same
+        lineage instead of guessing it from the active plan.
+        """
+        return self._root
 
     def active(self) -> ExecutionPlan | None:
         """The activated plan revision of the session, or None."""
@@ -381,6 +396,7 @@ class PlanService:
             repairs += 1
         projected = self._project(root, run, latest)
         self._last_run = projected
+        self._root = (root.plan_id, root.revision)
         return projected, log
 
     # -- lineage -------------------------------------------------------------
@@ -511,37 +527,114 @@ class PlanService:
             steps=steps,
         )
 
-    def session_outcome(self) -> PlanRun | None:
-        """The projected outcome of this session's plan lineage, or None.
+    def session_outcome(self, root: tuple[str, int] | None = None) -> PlanRun | None:
+        """The projected outcome of a plan lineage, or None when nothing ran.
 
         A resumed drive builds a new service, so the projection the previous
-        process returned is gone. The ledger still has every record: the lineage
-        root is revision 1 of the active plan, and its outcomes are read back
-        exactly like a repair resume does, so a repair revision cannot hide an
-        unrepaired root failure and a succeeded record is re-verified against
-        the disk. None means nothing of this lineage ever reached the ledger,
-        which the caller must not read as "no analysis was attempted".
+        process returned is gone. The ledger still has every record, and the
+        lineage root is the revision the previous drive persisted (root): it is
+        neither revision 1 of the active plan (a second plan of the session is
+        stored at a later session revision, so no revision-1 row exists for it)
+        nor the active plan itself (a repair revision is a different plan_id,
+        derived from its own goal and steps). The root's outcomes are read back
+        exactly like a repair resume does: every record of the root, plus every
+        repair revision whose step ids are a subset of the root's, so a healed
+        step overrides its failed root record and a repair cannot hide an
+        unrepaired failure. None means nothing of this lineage ever reached the
+        ledger, which the caller must not read as "no analysis was attempted".
         """
         if self._last_run is not None:
             return self._last_run
+        plan = self._lineage_root(root or self._root)
+        if plan is None:
+            return None
+        latest = self._lineage_steps(plan)
+        if not latest:
+            return None
+        return self._project(plan, None, latest)
+
+    def _lineage_root(self, reference: tuple[str, int] | None) -> ExecutionPlan | None:
+        """The stored root revision of the lineage, or the best evidence left.
+
+        reference is the durable pointer the drive persisted. Without one (a
+        drive that died inside the plan, before the boundary that persists it)
+        the active revision is the only evidence: a repair is resolved back to
+        the plan it heals, so the projection still covers the steps it did not
+        touch.
+        """
+        if reference is not None:
+            try:
+                return self.load(*reference)
+            except PlanNotFound:
+                return None
         active = self.active()
         if active is None:
             return None
+        if active.created_by != "repair":
+            return active
+        return self._covering_root(active) or active
+
+    def _covering_root(self, repair: ExecutionPlan) -> ExecutionPlan | None:
+        """The stored non-repair revision whose steps contain the repair's."""
+        ids = {step.id for step in repair.steps}
+        best: ExecutionPlan | None = None
+        for plan in self._lineage_plans():
+            if plan.created_by == "repair" or not ids <= {step.id for step in plan.steps}:
+                continue
+            if best is None or len(plan.steps) > len(best.steps):
+                best = plan
+        return best
+
+    def _lineage_plans(self) -> list[ExecutionPlan]:
+        """Every stored revision this session's RunRecords refer to."""
+        seen: dict[tuple[str, int], ExecutionPlan] = {}
+        for record in self.records():
+            key = (record.plan_id, record.revision)
+            if key in seen:
+                continue
+            try:
+                seen[key] = self.load(*key)
+            except PlanNotFound:
+                continue
+        return list(seen.values())
+
+    def _lineage_steps(self, root: ExecutionPlan) -> dict[str, StepRun]:
+        """Latest recorded outcome per ROOT step, repair revisions included.
+
+        A repair revision is a different plan_id, so filtering by plan_id alone
+        would drop the record that healed a step. A record of an unrelated plan
+        that reused a step id is excluded instead: the agent may run several
+        plans in one session.
+        """
+        steps = {step.id: step for step in root.steps}
+        plans: dict[tuple[str, int], ExecutionPlan] = {(root.plan_id, root.revision): root}
+        latest: dict[str, StepRun] = {}
+        for record in self.records():
+            plan = self._lineage_plan(record, steps, plans)
+            if plan is None or record.step_id not in steps:
+                continue
+            latest[record.step_id] = self._record_step_run(steps[record.step_id], record)
+        return latest
+
+    def _lineage_plan(
+        self,
+        record: RunRecord,
+        steps: Mapping[str, PlanStep],
+        cache: dict[tuple[str, int], ExecutionPlan],
+    ) -> ExecutionPlan | None:
+        """The stored revision of one record, when it belongs to the lineage."""
+        key = (record.plan_id, record.revision)
+        plan = cache.get(key)
+        if plan is not None:
+            return plan
         try:
-            root = self.load(active.plan_id, 1)
+            plan = self.load(*key)
         except PlanNotFound:
             return None
-        # Records of a different plan that reused a step id must not leak into
-        # this lineage: the agent may run several plans in one session.
-        steps = {step.id: step for step in root.steps}
-        latest = {
-            record.step_id: self._record_step_run(steps[record.step_id], record)
-            for record in self.records()
-            if record.plan_id == root.plan_id and record.step_id in steps
-        }
-        if not latest:
+        if plan.created_by != "repair" or not {step.id for step in plan.steps} <= steps.keys():
             return None
-        return self._project(root, None, latest)
+        cache[key] = plan
+        return plan
 
     # -- repair composition --------------------------------------------------
 
