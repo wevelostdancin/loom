@@ -85,7 +85,11 @@ def fake_launch(*, script: str = "raise SystemExit(0)", seen: list | None = None
                     "params": dict(request.params),
                     "inputs": dict(request.inputs),
                     "lock_exists": (work_dir / "launch.lock").exists(),
-                    "launch_json_exists": (work_dir / "launch.json").exists(),
+                    "launch_json": (
+                        json.loads((work_dir / "launch.json").read_text(encoding="utf-8"))
+                        if (work_dir / "launch.json").exists()
+                        else None
+                    ),
                 }
             )
         log = (work_dir / "runner.log").open("w", encoding="utf-8")
@@ -148,7 +152,9 @@ def test_a_step_launches_in_its_attempt_work_dir(tmp_path: Path, monkeypatch) ->
     assert seen[0]["run_id"] == "run-1"
     assert seen[0]["resume"] is False
     assert seen[0]["lock_exists"] is True
-    assert seen[0]["launch_json_exists"] is False
+    # The durable launch intent exists before the process, with a null pid.
+    assert seen[0]["launch_json"] is not None
+    assert seen[0]["launch_json"]["pid"] is None
     assert seen[0]["params"] == {"min_quality": 20}
     assert not (work_dir / "launch.lock").exists()
     assert not (work_dir / "launch.json").exists()
@@ -316,3 +322,52 @@ def test_cancellation_terminates_the_run(tmp_path: Path, monkeypatch) -> None:
     assert holder["result"].state is RunState.CANCELLED
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+def test_a_pre_cancelled_token_never_launches(tmp_path: Path, monkeypatch) -> None:
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    token = CancellationToken()
+    token.cancel()
+    work_dir = tmp_path / "work"
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    result = run_step(runner, work_dir, token)
+
+    assert result.state is RunState.CANCELLED
+    assert seen == []
+    assert not (work_dir / "launch.lock").exists()
+    assert not (work_dir / "launch.json").exists()
+
+
+def test_a_signalled_exit_is_not_a_plain_runner_failure(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "loom.execution.nextflow_runner.run_pipeline",
+        fake_launch(script="import os, signal; os.kill(os.getpid(), signal.SIGTERM)"),
+    )
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    result = run_step(runner, tmp_path / "work")
+
+    assert result.state is RunState.FAILED
+    assert result.exit_code is not None and result.exit_code < 0
+    assert result.error_code == "signalled"
+
+
+def test_an_existing_launch_record_is_never_launched_again(tmp_path: Path, monkeypatch) -> None:
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    (work_dir / "launch.json").write_text(
+        json.dumps({"run_id": "run-0", "pid": None, "start_time": "", "cmdline": ""}),
+        encoding="utf-8",
+    )
+    (work_dir / "launch.lock").write_text("", encoding="utf-8")
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    result = run_step(runner, work_dir)
+
+    assert result.state is RunState.INTERRUPTED
+    assert result.error_code == "open_run"
+    assert seen == []

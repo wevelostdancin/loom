@@ -1,20 +1,22 @@
 """NextflowStepRunner: launch one plan step with a durable launch intent.
 
 The runner owns exactly the process side of a step: it creates the launch lock
-before any Popen, records an atomic launch.json (run_id, pid, start_time) right
-after the process starts, waits for the exit code and cancels through the
+before any Popen, records an atomic launch.json (run_id, pid, start_time,
+cmdline) around the launch, waits for the exit code and cancels through the
 existing process-group helpers. RunLedger state (prelaunch/running/terminal)
 stays in the executor.
 
-Crash windows are explicit: a launch lock without a launch.json (or without a
-pid) means the process may or may not have started; the runner refuses to
-launch again and reports interrupted, and Task 8 recovery reconciles it.
+launch.json is the liveness source. A record with a null pid means the launch
+intent exists but the process id was not recorded yet (the Popen-to-write
+window); recovery treats it as interrupted, never as finished and never as a
+reason to launch again. nextflow.pid remains a legacy fallback only.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -39,6 +41,8 @@ from loom.runner.nextflow import (
     wait,
 )
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "LAUNCH_JSON",
     "LAUNCH_LOCK",
@@ -50,10 +54,13 @@ __all__ = [
 
 #: Created with O_EXCL before any Popen; its existence is the launch intent.
 LAUNCH_LOCK = "launch.lock"
-#: Atomic durable record of the launched process: run_id, pid, start_time.
+#: Atomic durable record of the launched process: run_id, pid, start_time,
+#: cmdline. pid is null between the lock and the post-Popen write.
 LAUNCH_JSON = "launch.json"
-#: Legacy liveness marker written by run_pipeline (compatibility/diagnostic).
+#: Legacy liveness marker written by run_pipeline (fallback/diagnostic only).
 LEGACY_PID = "nextflow.pid"
+#: A process ended by a signal: abnormal, never retried as a plain failure.
+SIGNALLED = "signalled"
 _POLL_S = 0.05
 _KILL_TIMEOUT_S = 10.0
 _PS_TIMEOUT_S = 5.0
@@ -108,21 +115,37 @@ def _read_launch(work_dir: Path) -> dict[str, object] | None:
     run_id = data.get("run_id")
     pid = data.get("pid")
     start_time = data.get("start_time")
+    cmdline = data.get("cmdline")
     if not isinstance(run_id, str) or not run_id:
         return None
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+    if pid is not None and (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0):
         return None
     if start_time is not None and not isinstance(start_time, str):
         return None
-    return {"run_id": run_id, "pid": pid, "start_time": start_time or ""}
+    if cmdline is not None and not isinstance(cmdline, str):
+        return None
+    return {
+        "run_id": run_id,
+        "pid": pid,
+        "start_time": start_time or "",
+        "cmdline": cmdline or "",
+    }
 
 
-def _write_launch(work_dir: Path, run_id: str, pid: int) -> None:
-    """Write launch.json atomically (tmp + rename) right after the launch."""
+def _write_launch(
+    work_dir: Path,
+    *,
+    run_id: str,
+    pid: int | None,
+    start_time: str | None = None,
+    cmdline: str | None = None,
+) -> None:
+    """Write launch.json atomically (tmp + rename)."""
     payload = {
         "run_id": run_id,
         "pid": pid,
-        "start_time": process_start_time(pid) or "",
+        "start_time": start_time or "",
+        "cmdline": cmdline or "",
     }
     target = work_dir / LAUNCH_JSON
     temporary = work_dir / f"{LAUNCH_JSON}.tmp"
@@ -153,47 +176,80 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _wait_until_not_live(work_dir: Path, timeout_s: float) -> bool:
-    """Wait until detect_run_state stops reporting a live pipeline."""
+def _normalized(value: str | None) -> str:
+    return " ".join((value or "").split()).lower()
+
+
+def _launch_liveness(meta: Mapping[str, object]) -> str:
+    """Classify the recorded process: live, dead, or unknown.
+
+    The launch record is authoritative: a live pid is only trusted when its
+    recorded start time and command line still match. A pid that is alive but
+    cannot be attributed is unknown - never killed, never cleaned up.
+    """
+    pid = meta.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return "unknown"  # launch intent without a recorded pid (crash window)
+    if not _pid_alive(pid):
+        return "dead"
+    recorded_start = str(meta.get("start_time") or "")
+    recorded_cmdline = str(meta.get("cmdline") or "")
+    if not recorded_start and not recorded_cmdline:
+        return "unknown"  # nothing can prove the pid is still ours
+    current_start = process_start_time(pid)
+    if recorded_start and current_start and recorded_start != current_start:
+        return "dead"  # the pid was recycled by another process
+    cmdline = process_cmdline(pid)
+    if cmdline is None:
+        return "unknown"  # alive but unattributable: never kill
+    normalized = _normalized(cmdline)
+    if not normalized or normalized.startswith("[") or "<defunct>" in normalized:
+        return "dead"  # zombie
+    if "nextflow" not in normalized:
+        return "dead"  # recycled by an unrelated process
+    if recorded_cmdline and _normalized(recorded_cmdline) != normalized:
+        return "dead"  # the pid now runs something else
+    return "live"
+
+
+def _wait_until_dead(work_dir: Path, meta: Mapping[str, object], timeout_s: float) -> bool:
+    """Poll the launch record until the recorded process is no longer live."""
     deadline = time.monotonic() + max(timeout_s, 0.0)
     while time.monotonic() < deadline:
-        if detect_run_state(work_dir) != "live":
+        if _launch_liveness(meta) != "live":
             return True
         time.sleep(_POLL_S)
-    return detect_run_state(work_dir) != "live"
+    return _launch_liveness(meta) != "live"
 
 
-def cancel_work_dir(work_dir: str | Path, *, grace_s: float = CANCEL_GRACE_S) -> bool:
+def cancel_work_dir(
+    work_dir: str | Path,
+    *,
+    grace_s: float = CANCEL_GRACE_S,
+    expected_run_id: str | None = None,
+) -> bool:
     """Terminate the run recorded in work_dir/launch.json; False if refused.
 
-    The durable record, pid liveness, recorded start time and command line must
-    all agree before any signal is sent, so a recycled pid can never kill an
-    unrelated process. SIGTERM goes to the launcher's process group; SIGKILL
-    escalates after grace_s. A refused or already-finished run is a no-op (the
-    caller raises HITL); stale metadata is cleaned up.
+    The durable record is the liveness source. A live pid is signalled only
+    when its recorded start time and command line still match and it is its own
+    process-group leader; SIGTERM goes to the group and SIGKILL escalates after
+    grace_s. A refused or unattributable run is a no-op and keeps its metadata
+    (the caller raises HITL); a confirmed dead run is cleaned up.
     """
     work_dir = Path(work_dir)
     meta = _read_launch(work_dir)
     if meta is None:
         return False
-    raw_pid = meta["pid"]
-    assert isinstance(raw_pid, int)  # _read_launch guarantees it
-    pid = raw_pid
-    if not _pid_alive(pid):
+    if expected_run_id is not None and meta["run_id"] != expected_run_id:
+        return False
+    liveness = _launch_liveness(meta)
+    if liveness == "dead":
         _cleanup_launch_files(work_dir)
         return False
-    if detect_run_state(work_dir) != "live":
-        _cleanup_launch_files(work_dir)
-        return False
-    recorded_start = str(meta["start_time"])
-    current_start = process_start_time(pid)
-    if recorded_start and current_start and recorded_start != current_start:
-        return False  # the pid was recycled by another process
-    cmdline = process_cmdline(pid)
-    if cmdline is None:
-        return False  # alive but unattributable: never kill
-    if "nextflow" not in cmdline.lower():
-        return False  # not our pipeline
+    if liveness == "unknown":
+        return False  # keep the record: recovery must reconcile it
+    pid = meta["pid"]
+    assert isinstance(pid, int)  # live implies a positive pid
     try:
         pgid = os.getpgid(pid)
     except OSError:
@@ -202,12 +258,18 @@ def cancel_work_dir(work_dir: str | Path, *, grace_s: float = CANCEL_GRACE_S) ->
         return False  # not the process-group leader run_pipeline created
     try:
         os.killpg(pgid, signal.SIGTERM)
-    except OSError:
+    except OSError as exc:
+        logger.warning("cancel_work_dir: SIGTERM failed for pid %s: %s", pid, exc)
         return False
-    if not _wait_until_not_live(work_dir, grace_s):
-        with contextlib.suppress(OSError):
+    if not _wait_until_dead(work_dir, meta, grace_s):
+        try:
             os.killpg(pgid, signal.SIGKILL)
-        _wait_until_not_live(work_dir, _KILL_TIMEOUT_S)
+        except OSError as exc:
+            logger.warning("cancel_work_dir: SIGKILL failed for pid %s: %s", pid, exc)
+            return False
+        if not _wait_until_dead(work_dir, meta, _KILL_TIMEOUT_S):
+            # Still alive: never delete the only record of a live process.
+            return False
     _cleanup_launch_files(work_dir)
     return True
 
@@ -272,7 +334,23 @@ class NextflowStepRunner:
             )
         os.close(descriptor)
         try:
-            state = detect_run_state(work_dir)
+            existing = _read_launch(work_dir)
+            if existing is not None:
+                liveness = _launch_liveness(existing)
+                if liveness == "dead":
+                    return StepExecution(
+                        state=RunState.INTERRUPTED,
+                        work_dir=work_dir,
+                        error_code="existing_run",
+                        error="this work dir already contains a finished run",
+                    )
+                return StepExecution(
+                    state=RunState.INTERRUPTED,
+                    work_dir=work_dir,
+                    error_code="open_run",
+                    error="a launch record already exists; recovery must reconcile it",
+                )
+            state = detect_run_state(work_dir)  # legacy nextflow.pid fallback
             if state == "live":
                 return StepExecution(
                     state=RunState.INTERRUPTED,
@@ -286,6 +364,17 @@ class NextflowStepRunner:
                     work_dir=work_dir,
                     error_code="existing_run",
                     error="this work dir already contains a finished run",
+                )
+            try:
+                # Durable intent before the process exists: a crash between the
+                # lock and the pid write leaves a record recovery can read.
+                _write_launch(work_dir, run_id=run_id, pid=None)
+            except OSError as exc:
+                return StepExecution(
+                    state=RunState.FAILED,
+                    work_dir=work_dir,
+                    error_code="prelaunch_failed",
+                    error=f"cannot record the launch intent: {exc}",
                 )
             try:
                 request = PipelineRunRequest(
@@ -303,6 +392,7 @@ class NextflowStepRunner:
                     resume=False,
                 )
             except (KeyError, OSError, RuntimeError, ValueError) as exc:
+                _remove_quiet(work_dir / LAUNCH_JSON)
                 return StepExecution(
                     state=RunState.FAILED,
                     work_dir=work_dir,
@@ -310,16 +400,43 @@ class NextflowStepRunner:
                     error=str(exc),
                 )
             pid = handle.process.pid if handle.process is not None else 0
-            try:
-                _write_launch(work_dir, run_id, pid)
-            except OSError as exc:
-                if handle.process is not None:
-                    cancel(handle)
+            if pid <= 0:
+                cancel(handle)
+                _remove_quiet(work_dir / LAUNCH_JSON)
                 return StepExecution(
                     state=RunState.FAILED,
                     work_dir=work_dir,
                     error_code="prelaunch_failed",
-                    error=f"cannot record the launch intent: {exc}",
+                    error="the launcher returned no process id",
+                )
+            meta = {
+                "pid": pid,
+                "start_time": process_start_time(pid) or "",
+                "cmdline": process_cmdline(pid) or "",
+            }
+            try:
+                _write_launch(
+                    work_dir,
+                    run_id=run_id,
+                    pid=pid,
+                    start_time=str(meta["start_time"]),
+                    cmdline=str(meta["cmdline"]),
+                )
+            except OSError as exc:
+                cancel(handle)
+                if _wait_until_dead(work_dir, meta, CANCEL_GRACE_S):
+                    _cleanup_launch_files(work_dir)
+                    return StepExecution(
+                        state=RunState.FAILED,
+                        work_dir=work_dir,
+                        error_code="prelaunch_failed",
+                        error=f"cannot record the launch intent: {exc}",
+                    )
+                return StepExecution(
+                    state=RunState.INTERRUPTED,
+                    work_dir=work_dir,
+                    error_code="open_run",
+                    error="cannot record the launch intent and the process is still alive",
                 )
 
             def on_cancel() -> None:
@@ -336,20 +453,29 @@ class NextflowStepRunner:
                 token.remove_callback(on_cancel)
                 unregister_run(run_id)
             _cleanup_launch_files(work_dir)
+            if code == 0:
+                return StepExecution(
+                    state=RunState.SUCCEEDED,
+                    exit_code=0,
+                    work_dir=work_dir,
+                    pid=pid,
+                )
             if token.cancelled:
                 return StepExecution(
                     state=RunState.CANCELLED,
                     exit_code=code,
                     work_dir=work_dir,
                     error_code="cancelled",
-                    pid=pid or None,
+                    pid=pid,
                 )
-            if code == 0:
+            if code < 0:
                 return StepExecution(
-                    state=RunState.SUCCEEDED,
-                    exit_code=0,
+                    state=RunState.FAILED,
+                    exit_code=code,
                     work_dir=work_dir,
-                    pid=pid or None,
+                    error_code=SIGNALLED,
+                    error=f"nextflow was terminated by signal {-code}",
+                    pid=pid,
                 )
             return StepExecution(
                 state=RunState.FAILED,
@@ -357,7 +483,7 @@ class NextflowStepRunner:
                 work_dir=work_dir,
                 error_code="runner_failed",
                 error=f"nextflow exited with {code}",
-                pid=pid or None,
+                pid=pid,
             )
         finally:
             _remove_quiet(lock)
