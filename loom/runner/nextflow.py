@@ -212,8 +212,14 @@ def run_pipeline(
         log_handle.close()  # the child inherited the fd; parent must not leak it
 
     # Liveness marker (WP2 graceful shutdown): detect_run_state() reads this
-    # pid to tell a live run from a finished/interrupted one.
-    (work_dir / "nextflow.pid").write_text(str(process.pid), encoding="utf-8")
+    # pid to tell a live run from a finished/interrupted one. The process is
+    # already running, so a marker-write failure must never turn the launch
+    # into a reported failure (launch.json is the liveness source since the
+    # execution layer was added).
+    try:
+        (work_dir / "nextflow.pid").write_text(str(process.pid), encoding="utf-8")
+    except OSError:
+        logger.warning("cannot write the legacy nextflow.pid marker in %s", work_dir, exc_info=True)
 
     handle = RunHandle(
         run_id=run_id,
@@ -235,6 +241,11 @@ def run_pipeline(
         resume,
     )
     return handle
+
+
+def process_cmdline(pid: int) -> str | None:
+    """Public attribution probe used by the execution layer's cancellation."""
+    return _process_cmdline(pid)
 
 
 def _process_cmdline(pid: int) -> str | None:
@@ -558,6 +569,7 @@ __all__ = [
     "check_nextflow",
     "detect_run_state",
     "get_active_run",
+    "process_cmdline",
     "run_pipeline",
     "unregister_run",
     "wait",

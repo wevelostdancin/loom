@@ -1,0 +1,368 @@
+"""NextflowStepRunner: launch one plan step with a durable launch intent.
+
+The runner owns exactly the process side of a step: it creates the launch lock
+before any Popen, records an atomic launch.json (run_id, pid, start_time) right
+after the process starts, waits for the exit code and cancels through the
+existing process-group helpers. RunLedger state (prelaunch/running/terminal)
+stays in the executor.
+
+Crash windows are explicit: a launch lock without a launch.json (or without a
+pid) means the process may or may not have started; the runner refuses to
+launch again and reports interrupted, and Task 8 recovery reconciles it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Protocol
+
+from loom.core.config import NextflowConfig
+from loom.execution.executor import CancellationToken, StepExecution
+from loom.execution.models import PlanStep, RunState
+from loom.registry.loader import PipelineSpec, load_pipeline
+from loom.registry.references import ReferenceEntry
+from loom.runner.nextflow import (
+    CANCEL_GRACE_S,
+    PipelineRunRequest,
+    cancel,
+    detect_run_state,
+    process_cmdline,
+    run_pipeline,
+    unregister_run,
+    wait,
+)
+
+__all__ = [
+    "LAUNCH_JSON",
+    "LAUNCH_LOCK",
+    "NextflowStepRunner",
+    "PipelineRegistry",
+    "cancel_work_dir",
+    "process_start_time",
+]
+
+#: Created with O_EXCL before any Popen; its existence is the launch intent.
+LAUNCH_LOCK = "launch.lock"
+#: Atomic durable record of the launched process: run_id, pid, start_time.
+LAUNCH_JSON = "launch.json"
+#: Legacy liveness marker written by run_pipeline (compatibility/diagnostic).
+LEGACY_PID = "nextflow.pid"
+_POLL_S = 0.05
+_KILL_TIMEOUT_S = 10.0
+_PS_TIMEOUT_S = 5.0
+
+
+class PipelineRegistry(Protocol):
+    """The slice of the registry the runner needs (RegistryIndex satisfies it)."""
+
+    def require_runnable(self, name: str) -> PipelineSpec: ...
+
+
+def process_start_time(pid: int) -> str | None:
+    """Best-effort process start time, used to detect a recycled pid.
+
+    /proc/<pid>/stat field 22 on Linux; ps -o lstart= on macOS/BSD. Returns
+    None when no probe can answer (never a guess).
+    """
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        raw = ""
+    if raw:
+        try:
+            fields = raw.rsplit(")", 1)[1].split()
+            return fields[19]
+        except (IndexError, ValueError):
+            return None
+    try:
+        probe = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_PS_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if probe.returncode != 0:
+        return None
+    value = probe.stdout.strip()
+    return value or None
+
+
+def _read_launch(work_dir: Path) -> dict[str, object] | None:
+    """Parse launch.json, or None when it is missing/unparseable/incomplete."""
+    try:
+        data = json.loads((work_dir / LAUNCH_JSON).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    run_id = data.get("run_id")
+    pid = data.get("pid")
+    start_time = data.get("start_time")
+    if not isinstance(run_id, str) or not run_id:
+        return None
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    if start_time is not None and not isinstance(start_time, str):
+        return None
+    return {"run_id": run_id, "pid": pid, "start_time": start_time or ""}
+
+
+def _write_launch(work_dir: Path, run_id: str, pid: int) -> None:
+    """Write launch.json atomically (tmp + rename) right after the launch."""
+    payload = {
+        "run_id": run_id,
+        "pid": pid,
+        "start_time": process_start_time(pid) or "",
+    }
+    target = work_dir / LAUNCH_JSON
+    temporary = work_dir / f"{LAUNCH_JSON}.tmp"
+    temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    os.replace(temporary, target)
+
+
+def _remove_quiet(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        path.unlink()
+
+
+def _cleanup_launch_files(work_dir: Path) -> None:
+    _remove_quiet(work_dir / LAUNCH_JSON)
+    _remove_quiet(work_dir / f"{LAUNCH_JSON}.tmp")
+    _remove_quiet(work_dir / LAUNCH_LOCK)
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _wait_until_not_live(work_dir: Path, timeout_s: float) -> bool:
+    """Wait until detect_run_state stops reporting a live pipeline."""
+    deadline = time.monotonic() + max(timeout_s, 0.0)
+    while time.monotonic() < deadline:
+        if detect_run_state(work_dir) != "live":
+            return True
+        time.sleep(_POLL_S)
+    return detect_run_state(work_dir) != "live"
+
+
+def cancel_work_dir(work_dir: str | Path, *, grace_s: float = CANCEL_GRACE_S) -> bool:
+    """Terminate the run recorded in work_dir/launch.json; False if refused.
+
+    The durable record, pid liveness, recorded start time and command line must
+    all agree before any signal is sent, so a recycled pid can never kill an
+    unrelated process. SIGTERM goes to the launcher's process group; SIGKILL
+    escalates after grace_s. A refused or already-finished run is a no-op (the
+    caller raises HITL); stale metadata is cleaned up.
+    """
+    work_dir = Path(work_dir)
+    meta = _read_launch(work_dir)
+    if meta is None:
+        return False
+    raw_pid = meta["pid"]
+    assert isinstance(raw_pid, int)  # _read_launch guarantees it
+    pid = raw_pid
+    if not _pid_alive(pid):
+        _cleanup_launch_files(work_dir)
+        return False
+    if detect_run_state(work_dir) != "live":
+        _cleanup_launch_files(work_dir)
+        return False
+    recorded_start = str(meta["start_time"])
+    current_start = process_start_time(pid)
+    if recorded_start and current_start and recorded_start != current_start:
+        return False  # the pid was recycled by another process
+    cmdline = process_cmdline(pid)
+    if cmdline is None:
+        return False  # alive but unattributable: never kill
+    if "nextflow" not in cmdline.lower():
+        return False  # not our pipeline
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        return False
+    if pgid != pid:
+        return False  # not the process-group leader run_pipeline created
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        return False
+    if not _wait_until_not_live(work_dir, grace_s):
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGKILL)
+        _wait_until_not_live(work_dir, _KILL_TIMEOUT_S)
+    _cleanup_launch_files(work_dir)
+    return True
+
+
+class NextflowStepRunner:
+    """Launch one plan step through the existing Nextflow runner.
+
+    Args:
+        registry: Resolves a step's pipeline name to its runnable spec.
+        config: Nextflow binary/profile/work-root settings.
+        session_id: Session the run belongs to (recorded in the request).
+        reference: Reference entry for pipelines that require one; Task 6
+            wires the session's resolved reference.
+
+    """
+
+    def __init__(
+        self,
+        registry: PipelineRegistry,
+        config: NextflowConfig,
+        *,
+        session_id: str,
+        reference: ReferenceEntry | None = None,
+    ) -> None:
+        self._registry = registry
+        self._config = config
+        self._session_id = session_id
+        self._reference = reference
+
+    def run(
+        self,
+        step: PlanStep,
+        inputs: Mapping[str, str],
+        token: CancellationToken,
+        *,
+        run_id: str,
+        work_dir: Path,
+    ) -> StepExecution:
+        """Launch one attempt, wait for it, and report the outcome."""
+        work_dir = Path(work_dir)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if token.cancelled:
+            return StepExecution(
+                state=RunState.CANCELLED, work_dir=work_dir, error_code="cancelled"
+            )
+        lock = work_dir / LAUNCH_LOCK
+        try:
+            descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            return StepExecution(
+                state=RunState.INTERRUPTED,
+                work_dir=work_dir,
+                error_code="open_run",
+                error="a launch lock already exists; recovery must reconcile it",
+            )
+        except OSError as exc:
+            return StepExecution(
+                state=RunState.FAILED,
+                work_dir=work_dir,
+                error_code="prelaunch_failed",
+                error=f"cannot create the launch lock: {exc}",
+            )
+        os.close(descriptor)
+        try:
+            state = detect_run_state(work_dir)
+            if state == "live":
+                return StepExecution(
+                    state=RunState.INTERRUPTED,
+                    work_dir=work_dir,
+                    error_code="open_run",
+                    error="a live run already owns this work dir",
+                )
+            if state == "finished":
+                return StepExecution(
+                    state=RunState.INTERRUPTED,
+                    work_dir=work_dir,
+                    error_code="existing_run",
+                    error="this work dir already contains a finished run",
+                )
+            try:
+                request = PipelineRunRequest(
+                    pipeline=self._pipeline_for(step),
+                    params=dict(step.params),
+                    inputs=dict(inputs),
+                    reference=self._reference,
+                    session_id=self._session_id,
+                )
+                handle = run_pipeline(
+                    request,
+                    self._config,
+                    run_id=run_id,
+                    work_dir=work_dir,
+                    resume=False,
+                )
+            except (KeyError, OSError, RuntimeError, ValueError) as exc:
+                return StepExecution(
+                    state=RunState.FAILED,
+                    work_dir=work_dir,
+                    error_code="prelaunch_failed",
+                    error=str(exc),
+                )
+            pid = handle.process.pid if handle.process is not None else 0
+            try:
+                _write_launch(work_dir, run_id, pid)
+            except OSError as exc:
+                if handle.process is not None:
+                    cancel(handle)
+                return StepExecution(
+                    state=RunState.FAILED,
+                    work_dir=work_dir,
+                    error_code="prelaunch_failed",
+                    error=f"cannot record the launch intent: {exc}",
+                )
+
+            def on_cancel() -> None:
+                cancel(handle)
+
+            token.on_cancel(on_cancel)
+            try:
+                code = wait(handle)
+            except BaseException:
+                if handle.process is not None:
+                    cancel(handle)
+                raise
+            finally:
+                token.remove_callback(on_cancel)
+                unregister_run(run_id)
+            _cleanup_launch_files(work_dir)
+            if token.cancelled:
+                return StepExecution(
+                    state=RunState.CANCELLED,
+                    exit_code=code,
+                    work_dir=work_dir,
+                    error_code="cancelled",
+                    pid=pid or None,
+                )
+            if code == 0:
+                return StepExecution(
+                    state=RunState.SUCCEEDED,
+                    exit_code=0,
+                    work_dir=work_dir,
+                    pid=pid or None,
+                )
+            return StepExecution(
+                state=RunState.FAILED,
+                exit_code=code,
+                work_dir=work_dir,
+                error_code="runner_failed",
+                error=f"nextflow exited with {code}",
+                pid=pid or None,
+            )
+        finally:
+            _remove_quiet(lock)
+
+    def _pipeline_for(self, step: PlanStep) -> PipelineSpec:
+        if step.source:
+            return load_pipeline(step.source)
+        return self._registry.require_runnable(step.pipeline)

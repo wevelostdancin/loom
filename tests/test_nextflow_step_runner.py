@@ -1,0 +1,318 @@
+"""NextflowStepRunner: one plan step launched with a durable launch intent.
+
+No real Nextflow here: the launch function is replaced by a fake "nextflow"
+subprocess, so the lock lifecycle, launch.json and cancellation are exercised
+for real while the suite stays fast.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from loom.core.config import NextflowConfig
+from loom.execution.executor import CancellationToken, StepRunner
+from loom.execution.models import PlanStep, RunState
+from loom.execution.nextflow_runner import NextflowStepRunner
+from loom.registry.loader import PipelineSpec
+from loom.runner.nextflow import RunHandle
+
+
+def pipeline_spec(name: str = "demo") -> PipelineSpec:
+    return PipelineSpec.model_validate(
+        {
+            "schema_version": 1,
+            "name": name,
+            "version": "1.0.0",
+            "description": "demo pipeline",
+            "analysis_type": "preprocessing",
+            "organism_scope": [],
+            "input_types": ["fastq"],
+            "reference_required": False,
+            "tier": "core",
+            "nextflow": {"pipeline": "pipelines/local/demo.nf", "revision": "v1"},
+            "parameters": [],
+            "thresholds": {},
+            "expected_outputs": [{"name": "out", "path": "results/out.txt", "format": "txt"}],
+        }
+    )
+
+
+class FakeRegistry:
+    def __init__(self, spec: PipelineSpec | None = None) -> None:
+        self.spec = spec or pipeline_spec()
+        self.requested: list[str] = []
+
+    def require_runnable(self, name: str) -> PipelineSpec:
+        self.requested.append(name)
+        return self.spec
+
+
+def make_step(**overrides) -> PlanStep:
+    payload = {
+        "id": "step",
+        "pipeline": "demo",
+        "params": {"min_quality": 20},
+        "inputs": {"in": "/data/s.fastq"},
+        "pipeline_content_hash": "a" * 64,
+    }
+    payload.update(overrides)
+    return PlanStep(**payload)
+
+
+def config(tmp_path: Path) -> NextflowConfig:
+    return NextflowConfig(work_dir=str(tmp_path / "nf"), profile="docker")
+
+
+def fake_launch(*, script: str = "raise SystemExit(0)", seen: list | None = None):
+    """A run_pipeline look-alike: asserts the lock, starts a real subprocess."""
+
+    def launch(request, cfg, *, run_id: str, work_dir, resume: bool) -> RunHandle:
+        work_dir = Path(work_dir)
+        if seen is not None:
+            seen.append(
+                {
+                    "run_id": run_id,
+                    "work_dir": work_dir,
+                    "resume": resume,
+                    "params": dict(request.params),
+                    "inputs": dict(request.inputs),
+                    "lock_exists": (work_dir / "launch.lock").exists(),
+                    "launch_json_exists": (work_dir / "launch.json").exists(),
+                }
+            )
+        log = (work_dir / "runner.log").open("w", encoding="utf-8")
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-c", script, "nextflow-fake"],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                cwd=str(work_dir),
+                start_new_session=True,
+            )
+        finally:
+            log.close()
+        return RunHandle(
+            run_id=run_id,
+            work_dir=work_dir,
+            trace_path=work_dir / "trace.txt",
+            params_file=work_dir / "params.yaml",
+            command=["nextflow", "run", "demo"],
+            process=process,
+        )
+
+    return launch
+
+
+def run_step(
+    runner: NextflowStepRunner,
+    work_dir: Path,
+    token: CancellationToken | None = None,
+    *,
+    run_id: str = "run-1",
+    step: PlanStep | None = None,
+):
+    return runner.run(
+        step or make_step(),
+        {"in": "/data/s.fastq"},
+        token or CancellationToken(),
+        run_id=run_id,
+        work_dir=work_dir,
+    )
+
+
+def test_the_runner_satisfies_the_executor_protocol(tmp_path: Path) -> None:
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    assert isinstance(runner, StepRunner)
+
+
+def test_a_step_launches_in_its_attempt_work_dir(tmp_path: Path, monkeypatch) -> None:
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    work_dir = tmp_path / "work"
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    result = run_step(runner, work_dir)
+
+    assert result.state is RunState.SUCCEEDED
+    assert result.exit_code == 0
+    assert result.pid is not None and result.pid > 0
+    assert seen[0]["run_id"] == "run-1"
+    assert seen[0]["resume"] is False
+    assert seen[0]["lock_exists"] is True
+    assert seen[0]["launch_json_exists"] is False
+    assert seen[0]["params"] == {"min_quality": 20}
+    assert not (work_dir / "launch.lock").exists()
+    assert not (work_dir / "launch.json").exists()
+
+
+def test_a_failing_run_reports_its_exit_code(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "loom.execution.nextflow_runner.run_pipeline",
+        fake_launch(script="raise SystemExit(3)"),
+    )
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    result = run_step(runner, tmp_path / "work")
+
+    assert result.state is RunState.FAILED
+    assert result.exit_code == 3
+    assert result.error_code == "runner_failed"
+
+
+def test_launch_json_is_durable_while_the_run_is_live(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "loom.execution.nextflow_runner.run_pipeline",
+        fake_launch(script="import time; time.sleep(30)"),
+    )
+    monkeypatch.setattr("loom.execution.nextflow_runner.process_start_time", lambda pid: "start-1")
+    work_dir = tmp_path / "work"
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+    token = CancellationToken()
+    holder: dict = {}
+
+    def run() -> None:
+        holder["result"] = run_step(runner, work_dir, token)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not (work_dir / "launch.json").exists():
+        time.sleep(0.01)
+    payload = json.loads((work_dir / "launch.json").read_text(encoding="utf-8"))
+    assert payload["run_id"] == "run-1"
+    assert isinstance(payload["pid"], int) and payload["pid"] > 0
+    assert isinstance(payload["start_time"], str) and payload["start_time"]
+    assert (work_dir / "launch.lock").exists()
+
+    token.cancel()
+    thread.join(timeout=15)
+
+    assert holder["result"].state is RunState.CANCELLED
+    assert not (work_dir / "launch.lock").exists()
+    assert not (work_dir / "launch.json").exists()
+
+
+def test_a_prelaunch_failure_removes_the_lock(tmp_path: Path, monkeypatch) -> None:
+    def explode(request, cfg, *, run_id, work_dir, resume):
+        raise ValueError("input validation failed: bad fastq")
+
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", explode)
+    work_dir = tmp_path / "work"
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    result = run_step(runner, work_dir)
+
+    assert result.state is RunState.FAILED
+    assert result.error_code == "prelaunch_failed"
+    assert "bad fastq" in (result.error or "")
+    assert not (work_dir / "launch.lock").exists()
+    assert not (work_dir / "launch.json").exists()
+
+
+def test_a_missing_pipeline_is_a_prelaunch_failure(tmp_path: Path, monkeypatch) -> None:
+    def explode(request, cfg, *, run_id, work_dir, resume):
+        raise AssertionError("must not launch an unknown pipeline")
+
+    class UnknownRegistry:
+        def require_runnable(self, name: str):
+            raise KeyError(name)
+
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", explode)
+    runner = NextflowStepRunner(UnknownRegistry(), config(tmp_path), session_id="s1")
+
+    result = run_step(runner, tmp_path / "work")
+
+    assert result.state is RunState.FAILED
+    assert result.error_code == "prelaunch_failed"
+
+
+def test_a_lock_without_a_pid_is_interrupted_not_relaunched(tmp_path: Path, monkeypatch) -> None:
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    (work_dir / "launch.lock").write_text("", encoding="utf-8")
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    result = run_step(runner, work_dir)
+
+    assert result.state is RunState.INTERRUPTED
+    assert result.error_code == "open_run"
+    assert seen == []
+    # The lock belongs to the crashed launch; recovery must still see it.
+    assert (work_dir / "launch.lock").exists()
+
+
+def test_a_live_run_is_not_launched_twice(tmp_path: Path, monkeypatch) -> None:
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", "nextflow-fake"],
+        start_new_session=True,
+    )
+    try:
+        (work_dir / "nextflow.pid").write_text(str(process.pid), encoding="utf-8")
+        runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+        result = run_step(runner, work_dir)
+
+        assert result.state is RunState.INTERRUPTED
+        assert result.error_code == "open_run"
+        assert seen == []
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def test_a_finished_run_is_not_launched_twice(tmp_path: Path, monkeypatch) -> None:
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    (work_dir / "nextflow.pid").write_text("999999", encoding="utf-8")
+    (work_dir / ".nextflow.log").write_text("done", encoding="utf-8")
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    result = run_step(runner, work_dir)
+
+    assert result.state is RunState.INTERRUPTED
+    assert result.error_code == "existing_run"
+    assert seen == []
+
+
+def test_cancellation_terminates_the_run(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "loom.execution.nextflow_runner.run_pipeline",
+        fake_launch(script="import time; time.sleep(30)"),
+    )
+    work_dir = tmp_path / "work"
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+    token = CancellationToken()
+    holder: dict = {}
+
+    def run() -> None:
+        holder["result"] = run_step(runner, work_dir, token)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not (work_dir / "launch.json").exists():
+        time.sleep(0.01)
+    pid = json.loads((work_dir / "launch.json").read_text(encoding="utf-8"))["pid"]
+    token.cancel()
+    thread.join(timeout=15)
+
+    assert holder["result"].state is RunState.CANCELLED
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
