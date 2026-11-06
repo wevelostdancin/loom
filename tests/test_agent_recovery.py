@@ -129,12 +129,14 @@ def backdate(store: SessionStore, *run_ids: str) -> None:
     store._conn.commit()
 
 
-def prelaunch_record(store: SessionStore, plan, work_dir, *, tool_call_id: str | None = None):
+def prelaunch_record(
+    store: SessionStore, plan, work_dir, *, tool_call_id: str | None = None, step=None
+):
     """The write-ahead record of the dead boot: intent exists, nothing launched."""
     ledger = dead_ledger(store)
     record = ledger.prepare(
         plan,
-        plan.steps[0],
+        step or plan.steps[0],
         1,
         str(work_dir),
         InputManifest.empty(),
@@ -143,8 +145,10 @@ def prelaunch_record(store: SessionStore, plan, work_dir, *, tool_call_id: str |
     return record, ledger
 
 
-def running_record(store: SessionStore, plan, work_dir, *, tool_call_id=None, pid: int = 4242):
-    record, ledger = prelaunch_record(store, plan, work_dir, tool_call_id=tool_call_id)
+def running_record(
+    store: SessionStore, plan, work_dir, *, tool_call_id=None, pid: int = 4242, step=None
+):
+    record, ledger = prelaunch_record(store, plan, work_dir, tool_call_id=tool_call_id, step=step)
     ledger.mark_launch_lock(record.run_id, str(Path(work_dir) / LAUNCH_LOCK))
     ledger.mark_running(record.run_id, pid)
     return record, ledger
@@ -833,16 +837,17 @@ def test_an_unkillable_timeout_record_is_adopted_and_cancelled(tmp_path: Path, a
 # --- the transcript is answered from the ledger, before any model call --------
 
 
-def _succeeded_record(store: SessionStore, plan, work_dir, *, tool_call_id: str | None):
-    record, ledger = prelaunch_record(store, plan, work_dir, tool_call_id=tool_call_id)
+def _succeeded_record(store: SessionStore, plan, work_dir, *, tool_call_id: str | None, step=None):
+    step = step or plan.steps[0]
+    record, ledger = prelaunch_record(store, plan, work_dir, tool_call_id=tool_call_id, step=step)
     ledger.mark_launch_lock(record.run_id, str(Path(work_dir) / LAUNCH_LOCK))
     ledger.mark_running(record.run_id, 4242)
-    materialize_outputs(plan.steps[0], work_dir)
+    materialize_outputs(step, work_dir)
     # Task 9: a verified success must have its trace on disk for provenance.
     (Path(work_dir) / "trace.txt").write_text(
         "task_id\tprocess\tstatus\n1\tSTEP-A\tCOMPLETED\n", encoding="utf-8"
     )
-    verification = verify_outputs(plan.steps[0], work_dir)
+    verification = verify_outputs(step, work_dir)
     ledger.freeze_outputs(record.run_id, verification.hashes)
     ledger.mark_verification(record.run_id, VerificationState.VERIFIED)
     ledger.finish(record.run_id, RunState.SUCCEEDED, exit_code=0)
@@ -1184,3 +1189,225 @@ def test_a_terminal_session_without_a_runtime_marker_is_not_paused(tmp_path: Pat
     assert session is not None and session["status"] == "done"
     assert store.get_pending(SESSION_ID) is None
     assert "hitl_pending" not in [event["kind"] for event in store.get_events(SESSION_ID)]
+
+
+# --- whole-branch review fix: already-frozen outputs and partially run plans --
+
+
+def _frozen_running_record(
+    store: SessionStore, plan, work_dir, *, tool_call_id=None, exit_code=None
+):
+    """A RUNNING record whose outputs were frozen before the process died.
+
+    The executor freezes the hashes in one transaction and finishes in another;
+    a kill in between leaves exactly this state (spec 4.6 "outputs are ready,
+    the record is still running"). The runner already removed its launch files.
+    """
+    record, ledger = running_record(store, plan, work_dir, tool_call_id=tool_call_id, pid=999_999)
+    materialize_outputs(plan.steps[0], work_dir)
+    verification = verify_outputs(plan.steps[0], work_dir)
+    ledger.freeze_outputs(record.run_id, verification.hashes)
+    if exit_code is not None:
+        store._conn.execute(
+            "UPDATE runs SET exit_code = ? WHERE run_id = ?", (exit_code, record.run_id)
+        )
+        store._conn.commit()
+    backdate(store, record.run_id)
+    return record
+
+
+def test_a_running_record_with_frozen_hashes_settles_without_a_second_freeze(
+    tmp_path: Path,
+) -> None:
+    """A kill between freeze_outputs and finish must not fail the recovery.
+
+    The hashes are already frozen, so freezing them again raises RunStateError
+    and the session would fail with the record stuck open forever. Recovery must
+    settle it as verified_without_exit_code and pause for a human.
+    """
+    runner = FakeStepRunner()
+    _config, store, service, _registry = recovery_session(tmp_path, runner=runner)
+    plan = stored_plan(service)
+    work_dir = work_dir_for(service, plan)
+    record = _frozen_running_record(store, plan, work_dir, tool_call_id="call-1")
+    TranscriptStore(store).append_many(
+        SESSION_ID,
+        [
+            TranscriptEntry(role="user", content="посчитай QC"),
+            TranscriptEntry(
+                role="assistant",
+                content="запускаю",
+                tool_calls=({"id": "call-1", "name": "run_plan", "args": {"proposal": PROPOSAL}},),
+            ),
+        ],
+    )
+
+    result = run_recovery(service)
+
+    assert result.resumed is False
+    assert result.reason == "verified_without_exit_code"
+    settled = record_of(store, record.run_id)
+    assert settled.state is RunState.VERIFIED_WITHOUT_EXIT_CODE
+    assert settled.exit_code is None
+    assert settled.output_hashes_frozen is True
+    session = store.get_session(SESSION_ID)
+    assert session is not None and session["status"] == "waiting_hitl"
+    assert runner.calls == []
+    answers = [
+        entry
+        for entry in TranscriptStore(store).load(SESSION_ID)
+        if entry.role == "tool" and entry.tool_call_id == "call-1"
+    ]
+    assert answers and "reconciled from the run ledger" in answers[0].content
+
+
+def test_a_running_record_with_frozen_hashes_and_exit_zero_succeeds_without_a_freeze(
+    tmp_path: Path,
+) -> None:
+    """A recorded exit 0 with frozen, verifying outputs finishes without a freeze."""
+    runner = FakeStepRunner()
+    _config, store, service, _registry = recovery_session(tmp_path, runner=runner)
+    plan = stored_plan(service)
+    work_dir = work_dir_for(service, plan)
+    record = _frozen_running_record(store, plan, work_dir, exit_code=0)
+    frozen = record_of(store, record.run_id).outputs
+
+    result = run_recovery(service)
+
+    assert result.resumed is True
+    settled = record_of(store, record.run_id)
+    assert settled.state is RunState.SUCCEEDED
+    assert settled.verification_state is VerificationState.VERIFIED
+    assert settled.exit_code == 0
+    # The frozen hashes were kept: nothing was re-hashed or re-frozen.
+    assert settled.outputs == frozen
+    assert runner.calls == []
+
+
+PARTIAL_PROPOSAL = {
+    "goal": "two steps",
+    "steps": [
+        {"id": "step-a", "pipeline": "step-a"},
+        {
+            "id": "step-b",
+            "pipeline": "step-b",
+            "needs": ["step-a"],
+            "inputs": {"in": "$steps.step-a.out"},
+        },
+    ],
+}
+
+
+def test_a_partially_executed_plan_is_re_driven_for_its_missing_steps(
+    tmp_path: Path,
+) -> None:
+    """A plan killed between two steps must run the missing one on resume.
+
+    step-a is terminal and verified, step-b has no write-ahead record yet (the
+    crash window between hashing step-a's outputs and preparing step-b). The
+    resumed drive must re-drive the stored revision, launch step-b exactly once,
+    and only then can the session be done with both steps in the ledger.
+    """
+    runner = FakeStepRunner(trace=True)
+    _config, store, service, _registry = recovery_session(tmp_path, runner=runner)
+    plan = stored_plan(service, proposal=PARTIAL_PROPOSAL)
+    _succeeded_record(store, plan, work_dir_for(service, plan, "step-a"), tool_call_id="call-1")
+    TranscriptStore(store).append_many(
+        SESSION_ID,
+        [
+            TranscriptEntry(role="user", content="посчитай QC"),
+            TranscriptEntry(
+                role="assistant",
+                content="запускаю",
+                tool_calls=(
+                    {
+                        "id": "call-1",
+                        "name": "run_plan",
+                        "args": {"proposal": PARTIAL_PROPOSAL},
+                    },
+                ),
+            ),
+        ],
+    )
+    store.set_fact(
+        SESSION_ID,
+        "agent_state",
+        {"plan": {"plan_id": plan.plan_id, "revision": plan.revision}},
+    )
+    service._build_decider = lambda *args: final_decider()  # type: ignore[method-assign]
+    try:
+        service._execute_inner(SESSION_ID, "resume")
+    finally:
+        service.shutdown()
+
+    # Only the missing step launched, once, in its own attempt.
+    assert [call["step"] for call in runner.calls] == ["step-b"]
+    records = RunLedger(store).runs_for_session(SESSION_ID)
+    by_step = {record.step_id: record for record in records}
+    assert set(by_step) == {"step-a", "step-b"}
+    assert by_step["step-b"].attempt == 1
+    assert by_step["step-b"].state is RunState.SUCCEEDED
+    assert by_step["step-b"].verification_state is VerificationState.VERIFIED
+    # The synthesized answer names every step, not only the recorded one.
+    answers = [
+        entry
+        for entry in TranscriptStore(store).load(SESSION_ID)
+        if entry.role == "tool" and entry.tool_call_id == "call-1"
+    ]
+    assert answers and "step-a" in answers[0].content and "step-b" in answers[0].content
+    # Done only with every step terminal and verified.
+    assert service._done_gate(SESSION_ID) is None
+    session = store.get_session(SESSION_ID)
+    assert session is not None and session["status"] == "done"
+
+
+def test_a_fully_recorded_plan_is_not_re_driven(tmp_path: Path) -> None:
+    """Every step terminal: a resume answers from the ledger and launches nothing."""
+    runner = FakeStepRunner()
+    _config, store, service, _registry = recovery_session(tmp_path, runner=runner)
+    plan = stored_plan(service, proposal=PARTIAL_PROPOSAL)
+    _succeeded_record(store, plan, work_dir_for(service, plan, "step-a"), tool_call_id="call-1")
+    _succeeded_record(
+        store,
+        plan,
+        work_dir_for(service, plan, "step-b"),
+        tool_call_id="call-1",
+        step=plan.steps[1],
+    )
+    TranscriptStore(store).append_many(
+        SESSION_ID,
+        [
+            TranscriptEntry(role="user", content="посчитай QC"),
+            TranscriptEntry(
+                role="assistant",
+                content="запускаю",
+                tool_calls=(
+                    {
+                        "id": "call-1",
+                        "name": "run_plan",
+                        "args": {"proposal": PARTIAL_PROPOSAL},
+                    },
+                ),
+            ),
+        ],
+    )
+    store.set_fact(
+        SESSION_ID,
+        "agent_state",
+        {"plan": {"plan_id": plan.plan_id, "revision": plan.revision}},
+    )
+    service._build_decider = lambda *args: final_decider()  # type: ignore[method-assign]
+    try:
+        service._execute_inner(SESSION_ID, "resume")
+    finally:
+        service.shutdown()
+
+    assert runner.calls == []
+    answers = [
+        entry
+        for entry in TranscriptStore(store).load(SESSION_ID)
+        if entry.role == "tool" and entry.tool_call_id == "call-1"
+    ]
+    assert answers and "step-a" in answers[0].content and "step-b" in answers[0].content
+    session = store.get_session(SESSION_ID)
+    assert session is not None and session["status"] == "done"

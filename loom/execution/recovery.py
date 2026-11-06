@@ -41,14 +41,19 @@ from loom.agent.transcript import (
 )
 from loom.core.hitl import pending_payload
 from loom.execution.ledger import RunLedger, RunOwnershipError, RunRecord
-from loom.execution.models import ExecutionPlan, RunState, VerificationState
+from loom.execution.models import (
+    TERMINAL_RUN_STATES,
+    ExecutionPlan,
+    RunState,
+    VerificationState,
+)
 from loom.execution.nextflow_runner import (
     LAUNCH_LOCK,
     LaunchState,
     clear_launch_record,
     inspect_launch,
 )
-from loom.execution.outputs import OutputVerification, verify_outputs
+from loom.execution.outputs import OutputVerification, verify_frozen, verify_outputs
 from loom.execution.plan_store import PlanNotFound, PlanStore
 from loom.execution.service import PlanService
 from loom.server.events import EventBus
@@ -205,11 +210,13 @@ def recover_session(
             adopted = ledger.adopt_stale_runs(session_id, owner, boot_id)
         except RunOwnershipError as exc:
             logger.warning("session %s: cannot adopt open runs: %s", session_id, exc)
-            _hitl(
+            return _pause(
                 service,
+                events,
                 session_id,
-                MANUAL_REVIEW,
-                {
+                kind=MANUAL_REVIEW,
+                reason="stale_owner",
+                content={
                     "reason": "run_interrupted",
                     "message": (
                         "не удалось подтвердить, что прошлый владелец мёртв;"
@@ -218,8 +225,9 @@ def recover_session(
                     "detail": str(exc),
                     "runs": [_run_summary(record) for record in open_runs],
                 },
+                ledger=ledger,
+                entries=entries,
             )
-            return RecoveryResult(False, "stale_owner", tuple(open_runs))
         if adopted:
             events.publish(
                 session_id,
@@ -247,29 +255,37 @@ def recover_session(
     for record in ledger.open_runs(session_id):
         decision = _reconcile_run(ledger, plans, record, cache, relaunch)
         if decision.kind == "hitl":
-            content = dict(decision.content)
-            _hitl(service, session_id, decision.reason, content)
-            events.publish(
+            return _pause(
+                service,
+                events,
                 session_id,
-                "recovery_hitl",
-                {"reason": decision.reason, **content},
+                kind=decision.reason,
+                reason=decision.reason,
+                content=decision.content,
+                ledger=ledger,
+                entries=entries,
             )
-            return RecoveryResult(False, decision.reason, tuple(ledger.open_runs(session_id)))
         if decision.kind == "retry":
             retry_plan = decision.plan
         # "settled", "refused" and "skip" need nothing further.
 
-    # 6. A plan that was saved but never reached a side effect is re-driven
-    #    from its stored revision: the same attempt, no recompile, no model.
+    # 6. A plan whose steps did not all reach a terminal record is re-driven
+    #    from its stored revision: the same attempts, no recompile, no model.
+    #    The decision is per STEP: a crash between two steps leaves a recorded
+    #    prefix, and re-running only the recorded revision would silently drop
+    #    the rest of the analysis.
     launch_plan = retry_plan
     tool_call_id: str | None = None
-    if launch_plan is None:
+    if launch_plan is None and not ledger.open_runs(session_id):
         pending_plan = _pending_run_plan(entries)
-        if pending_plan is not None and _never_started(active, ledger):
+        missing, recorded = _plan_state(active, ledger)
+        # A plan that never started needs the durable run_plan intent; a plan
+        # that already ran some steps is an interrupted execution either way.
+        if missing and (recorded or pending_plan is not None):
             launch_plan = active
             # The RunRecord of the re-driven plan must carry the provider call
             # it answers, exactly like the crashed drive would have done.
-            tool_call_id = pending_plan.call_id
+            tool_call_id = pending_plan.call_id if pending_plan is not None else None
     if launch_plan is not None and runtime == "agent" and status in {"running", "pending"}:
         failure = _execute_plan(
             service,
@@ -279,17 +295,20 @@ def recover_session(
             plan_service=plan_service,
         )
         if failure is not None:
-            _hitl(
+            return _pause(
                 service,
+                events,
                 session_id,
-                MANUAL_REVIEW,
-                {
+                kind=MANUAL_REVIEW,
+                reason=failure,
+                content={
                     "reason": failure,
                     "plan_id": launch_plan.plan_id,
                     "revision": launch_plan.revision,
                 },
+                ledger=ledger,
+                entries=entries,
             )
-            return RecoveryResult(False, failure, tuple(ledger.open_runs(session_id)))
 
     # 7. Answer the transcript from the ledger BEFORE any model call. The
     #    write-ahead record precedes the side effect, so a recorded call is
@@ -373,7 +392,14 @@ def _reconcile_running(
         return _Decision("hitl", INTERRUPTED_RUN, summary)
 
     exit_code = record.exit_code
-    verification = verify_outputs(step, work_dir)
+    # A kill between freeze_outputs and finish leaves the hashes frozen while
+    # the record is still running (spec 4.6 "outputs are ready"): the frozen
+    # hashes stay authoritative, so they are compared, never re-frozen.
+    verification = (
+        verify_frozen(step, work_dir, record.outputs or {})
+        if record.output_hashes_frozen
+        else verify_outputs(step, work_dir)
+    )
     if exit_code == 0 and verification.ok:
         # The exit code is durable evidence of a successful process: freeze and
         # finish without relaunching anything.
@@ -489,12 +515,27 @@ def _settle_attempt(
     return _Decision("settled", "relaunched")
 
 
+def _freeze_and_verify(
+    ledger: RunLedger, record: RunRecord, verification: OutputVerification
+) -> None:
+    """Freeze the output hashes once and mark the outputs verified.
+
+    freeze_outputs is a one-shot transition: the executor freezes the hashes in
+    one transaction and finishes the record in another, so a crash in between
+    leaves a RUNNING record whose hashes are already frozen. Re-freezing raises
+    RunStateError and would fail the whole recovery, so the freeze is skipped
+    when the hashes are durable. mark_verification is idempotent.
+    """
+    if not record.output_hashes_frozen:
+        ledger.freeze_outputs(record.run_id, verification.hashes)
+    ledger.mark_verification(record.run_id, VerificationState.VERIFIED)
+
+
 def _settle_succeeded(
     ledger: RunLedger, record: RunRecord, verification: OutputVerification
 ) -> None:
     """Freeze, verify and finish a run whose exit code 0 and outputs are proven."""
-    ledger.freeze_outputs(record.run_id, verification.hashes)
-    ledger.mark_verification(record.run_id, VerificationState.VERIFIED)
+    _freeze_and_verify(ledger, record, verification)
     ledger.finish(
         record.run_id,
         RunState.SUCCEEDED,
@@ -507,8 +548,7 @@ def _settle_verified_without_exit_code(
     ledger: RunLedger, record: RunRecord, verification: OutputVerification
 ) -> None:
     """Freeze and verify the outputs of a run whose exit code was lost."""
-    ledger.freeze_outputs(record.run_id, verification.hashes)
-    ledger.mark_verification(record.run_id, VerificationState.VERIFIED)
+    _freeze_and_verify(ledger, record, verification)
     ledger.finish(record.run_id, RunState.VERIFIED_WITHOUT_EXIT_CODE)
 
 
@@ -583,19 +623,31 @@ def _run_summary(record: RunRecord, liveness: str | None = None) -> dict[str, An
 # --- re-driving a saved plan ---------------------------------------------------
 
 
-def _never_started(active: ExecutionPlan | None, ledger: RunLedger) -> bool:
-    """True when the active revision was saved but never reached a side effect.
+def _plan_state(active: ExecutionPlan | None, ledger: RunLedger) -> tuple[list[str], bool]:
+    """(steps of the active revision without a terminal record, any record).
 
-    A saved plan with no RunRecord of its revision is only possible when the
-    process died between PlanStore.save and the write-ahead record -- and the
-    write-ahead record precedes the side effect, so nothing was launched.
+    The executor writes each step's RunRecord right before that step, so a plan
+    is executed step by step: a crash between two steps leaves a fully recorded
+    prefix. Asking "does the revision have any record" would read that prefix as
+    a finished plan and silently drop the remaining steps, so the decision is
+    per step. A step is done only when its LATEST record is terminal; a record
+    that is still open is handled by the reconciliation pass, not here.
     """
     if active is None:
-        return False
-    return not any(
-        (record.plan_id, record.revision) == (active.plan_id, active.revision)
-        for record in ledger.runs_for_session(active.session_id)
-    )
+        return [], False
+    latest: dict[str, RunRecord] = {}
+    recorded = False
+    for record in ledger.runs_for_session(active.session_id):
+        if (record.plan_id, record.revision) != (active.plan_id, active.revision):
+            continue
+        recorded = True
+        latest[record.step_id] = record
+    missing = [
+        step.id
+        for step in active.steps
+        if step.id not in latest or latest[step.id].state not in TERMINAL_RUN_STATES
+    ]
+    return missing, recorded
 
 
 def _pending_run_plan(entries: Sequence[TranscriptEntry]) -> PendingCall | None:
@@ -671,6 +723,35 @@ def _reconcile_transcript(
 
 
 # --- helpers -------------------------------------------------------------------
+
+
+def _pause(
+    service: RecoveryHost,
+    events: EventBus,
+    session_id: str,
+    *,
+    kind: str,
+    reason: str,
+    content: Mapping[str, Any],
+    ledger: RunLedger,
+    entries: Sequence[TranscriptEntry],
+) -> RecoveryResult:
+    """Answer the transcript, then pause on the explicit HITL decision.
+
+    kind is the pending type a human decides on; reason is the recovery result
+    code (they differ for the generic manual_review pause). The provider history
+    is reconciled before the pause, not only before a model call: the operator
+    (and the UI) read the transcript, and the resumed drive must never start from
+    an unanswered call. A corrupt history is reported too, but it does not replace
+    the run decision the human has to make.
+    """
+    invalid = _reconcile_transcript(service, session_id, entries, ledger)
+    if invalid is not None:
+        events.publish(session_id, "error", {"code": TranscriptInvalid.code, "error": invalid})
+    payload = dict(content)
+    _hitl(service, session_id, kind, payload)
+    events.publish(session_id, "recovery_hitl", {"type": kind, "reason": reason, **payload})
+    return RecoveryResult(False, reason, tuple(ledger.open_runs(session_id)))
 
 
 def _hitl(service: RecoveryHost, session_id: str, kind: str, content: Mapping[str, Any]) -> None:
