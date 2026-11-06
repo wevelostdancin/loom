@@ -123,10 +123,9 @@ def test_qc_verdicts_are_separate_from_reproducibility() -> None:
 
 
 def _qc_state(tmp_path: Path, *, approved: bool = False) -> dict:
+    """A fresh session state: prepare_run fixes the run context and the plan."""
     return {
         "messages": [],
-        "run_id": "run-1",
-        "work_dir": str(tmp_path / "main-work"),
         **({"qc_approved": True} if approved else {}),
     }
 
@@ -134,9 +133,13 @@ def _qc_state(tmp_path: Path, *, approved: bool = False) -> dict:
 def _preflight_nodes(tmp_path: Path, metrics: dict, *, calls: list | None = None):
     from loom.app.session_graph import make_stage_nodes
     from loom.core.config import NextflowConfig
+    from loom.execution.models import PlanLimits
+    from loom.execution.nextflow_runner import RunnerFnStepRunner
+    from loom.execution.service import PlanService
     from loom.registry.index import RegistryIndex
     from loom.registry.loader import AnalysisSpec, load_pipeline
     from loom.server.runner_service import RunResult
+    from loom.server.store import SessionStore
 
     calls = calls if calls is not None else []
 
@@ -145,6 +148,7 @@ def _preflight_nodes(tmp_path: Path, metrics: dict, *, calls: list | None = None
         results = Path(work_dir) / "results"
         results.mkdir(parents=True, exist_ok=True)
         (results / "qc_summary.json").write_text(json.dumps(metrics), encoding="utf-8")
+        (results / "qc_report.html").write_text("<html>qc</html>", encoding="utf-8")
         return RunResult(run_id=run_id, work_dir=Path(work_dir), exit_code=0)
 
     analysis = AnalysisSpec.model_validate(
@@ -157,15 +161,37 @@ def _preflight_nodes(tmp_path: Path, metrics: dict, *, calls: list | None = None
         }
     )
     pipeline = load_pipeline(ROOT / "pipelines" / "rnaseq-de-rice" / "pipeline.yaml")
+    # The manifest input must exist: the executor hashes literal inputs before
+    # any launch and refuses a path it cannot resolve.
+    sheet = tmp_path / "data" / "samplesheet.csv"
+    sheet.parent.mkdir(parents=True, exist_ok=True)
+    sheet.write_text("sample,fastq_1\nS1,reads/S1.fastq\n", encoding="utf-8")
+    registry = RegistryIndex(str(ROOT / "pipelines"))
+    config = NextflowConfig(work_dir=str(tmp_path / "nextflow"))
+    store = SessionStore(str(tmp_path / "loom.db"))
+    store.create_session("qc-gate", source="interactive")
+    service = PlanService(
+        store,
+        registry,
+        session_id="qc-gate",
+        workspace=tmp_path,
+        read_roots=(tmp_path, registry.path),
+        limits=PlanLimits(max_parallel=1, memory_budget_gb=64.0),
+        step_runner=RunnerFnStepRunner(runner, config, registry, session_id="qc-gate"),
+        base_work_dir=config.work_dir,
+        owner_instance_id="owner-qc",
+        boot_id="boot-qc",
+    )
     nodes = make_stage_nodes(
         analysis,
         pipeline,
         None,
-        NextflowConfig(work_dir=str(tmp_path / "nextflow")),
+        config,
         runner_fn=runner,
         session_id="qc-gate",
-        registry=RegistryIndex(str(ROOT / "pipelines")),
+        registry=registry,
         preflight_qc=True,
+        plan_service=service,
     )
     return nodes, calls
 

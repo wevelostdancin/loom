@@ -21,9 +21,9 @@ import os
 import signal
 import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from loom.core.config import NextflowConfig
 from loom.execution.executor import CancellationToken, StepExecution
@@ -48,6 +48,7 @@ __all__ = [
     "LAUNCH_LOCK",
     "NextflowStepRunner",
     "PipelineRegistry",
+    "RunnerFnStepRunner",
     "cancel_work_dir",
     "process_start_time",
 ]
@@ -523,3 +524,111 @@ class NextflowStepRunner:
         if step.source:
             return load_pipeline(step.source)
         return self._registry.require_runnable(step.pipeline)
+
+
+class RunnerFnStepRunner:
+    """Adapt a session synchronous launch function to the StepRunner protocol.
+
+    Temporary 6a bridge; Task 6b replaces it with NextflowStepRunner for every
+    production caller.
+
+    Task 6a routes the graph chain and QC-preflight plans through the existing
+    launch function (the trace-polling, cancel-aware wrapper the server already
+    builds) instead of inventing a second launch path. The launch function gets
+    the same PipelineRunRequest the legacy run node built; output verification
+    stays in the executor, so this adapter reports only the exit code and the
+    attempt work dir.
+
+    The pid this adapter reports is NOT the pipeline process. The legacy launch
+    is synchronous and does not report the pid of the child it spawns, so the
+    recorded pid is the launching (server) process: diagnostic only, and present
+    solely because the executor freezes outputs of a RUNNING record, i.e. it
+    refuses a success that carries no pid at all. Task 6b replaces this adapter
+    with NextflowStepRunner, which records the real child pid plus launch.json.
+
+    Args:
+        launch: ``(request, config, *, run_id, work_dir, resume) -> result`` with
+            a ``run_id``, ``work_dir`` and ``exit_code`` result.
+        config: Nextflow execution settings handed to the launch function.
+        registry: Resolves a step pipeline name to its runnable spec.
+        session_id: Session the run belongs to (recorded in the request).
+        reference: Reference entry of the session; passed only to pipelines that
+            require one (a pipeline that does not require a reference must not
+            receive the session reference, spec section 5).
+
+    """
+
+    def __init__(
+        self,
+        launch: Callable[..., Any],
+        config: NextflowConfig,
+        registry: PipelineRegistry,
+        *,
+        session_id: str,
+        reference: ReferenceEntry | None = None,
+    ) -> None:
+        self._launch = launch
+        self._config = config
+        self._registry = registry
+        self._session_id = session_id
+        self._reference = reference
+
+    def run(
+        self,
+        step: PlanStep,
+        inputs: Mapping[str, str],
+        token: CancellationToken,
+        *,
+        run_id: str,
+        work_dir: Path,
+    ) -> StepExecution:
+        """Launch one attempt synchronously and report its exit code."""
+        work_dir = Path(work_dir)
+        if token.cancelled:
+            return StepExecution(
+                state=RunState.CANCELLED, work_dir=work_dir, error_code="cancelled"
+            )
+        try:
+            spec = (
+                load_pipeline(step.source)
+                if step.source
+                else self._registry.require_runnable(step.pipeline)
+            )
+            request = PipelineRunRequest(
+                pipeline=spec,
+                params=dict(step.params),
+                inputs=dict(inputs),
+                reference=self._reference if spec.reference_required else None,
+                session_id=self._session_id,
+            )
+            result = self._launch(
+                request,
+                self._config,
+                run_id=run_id,
+                work_dir=work_dir,
+                resume=False,
+            )
+        except (KeyError, OSError, RuntimeError, ValueError) as exc:
+            # A pre-launch refusal (manifest, parameters, reference policy):
+            # the process never started, so this is a plain failed attempt.
+            return StepExecution(
+                state=RunState.FAILED,
+                work_dir=work_dir,
+                error_code="prelaunch_failed",
+                error=str(exc),
+            )
+        # Diagnostic only: the synchronous launch does not report its child pid,
+        # so this is the launching (server) process. The executor only needs a
+        # non-null pid to freeze outputs on a RUNNING record; 6b replaces this
+        # adapter with NextflowStepRunner and records the real child pid.
+        pid = os.getpid()
+        if result.exit_code == 0:
+            return StepExecution(state=RunState.SUCCEEDED, exit_code=0, work_dir=work_dir, pid=pid)
+        return StepExecution(
+            state=RunState.FAILED,
+            exit_code=result.exit_code,
+            work_dir=work_dir,
+            error_code="runner_failed",
+            error=f"the pipeline exited with {result.exit_code}",
+            pid=pid,
+        )

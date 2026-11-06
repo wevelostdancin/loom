@@ -82,6 +82,8 @@ class AgentState(_AgentStateCore, total=False):
     last_error: str | None  # last LLM-call error message for UI/report (audit №6)
     qc_preflight: dict | None  # optional QC gate result before the main run
     qc_approved: bool  # human forced the main run past a non-passing QC gate
+    active_plan: dict | None  # {"plan_id", "revision"} fixed before the run
+    qc_plan: dict | None  # the preflight plan revision fixed before the gate
 
 
 @dataclass

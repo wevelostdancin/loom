@@ -22,6 +22,9 @@ from langchain_core.messages import AIMessage
 from loom.app.session_graph import make_stage_nodes
 from loom.chains.registry import load_chain_by_id
 from loom.core.config import LoomConfig, NextflowConfig
+from loom.execution.models import PlanLimits
+from loom.execution.nextflow_runner import RunnerFnStepRunner
+from loom.execution.service import PlanService
 from loom.provenance.artifacts import LocalStore
 from loom.provenance.finalize import finalize_provenance
 from loom.provenance.report import render_interpretation_report
@@ -51,7 +54,7 @@ input_types: [fastq]
 reference_required: false
 tier: optional
 nextflow:
-  pipeline: pipelines/local/demo.nf
+  pipeline: demo/steps
   revision: "demo-v1"
 parameters: []
 thresholds: {{}}
@@ -124,18 +127,34 @@ class ChainRunner:
         return RunResult(run_id=run_id, work_dir=directory, exit_code=exit_code)
 
 
-#: Run id prepared by the prepare_run node; step dirs live under its work dir.
+#: Run id of the manual run_result fixture (finalize aggregation test).
 RUN_ID = "sess-chain-1-20260101T000000-deadbeef"
 
 
 def chain_state(tmp_path: Path) -> dict:
-    return {
-        "messages": [],
-        "run_id": RUN_ID,
-        "work_dir": str(tmp_path / "work" / RUN_ID),
-        "params": {},
-        "error_count": 0,
-    }
+    """A fresh session state: prepare_run fixes run_id/work_dir and the plan."""
+    return {"messages": [], "params": {}, "error_count": 0}
+
+
+def make_plan_service(registry: RegistryIndex, runner: ChainRunner, tmp_path: Path) -> PlanService:
+    """The session PlanService the chain node executes through."""
+    config = NextflowConfig(work_dir=str(tmp_path / "work"), max_concurrent_runs=2)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    store.create_session("sess-chain-1", source="interactive")
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    return PlanService(
+        store,
+        registry,
+        session_id="sess-chain-1",
+        workspace=data,
+        read_roots=(data, registry.path),
+        limits=PlanLimits(max_parallel=2, memory_budget_gb=64.0),
+        step_runner=RunnerFnStepRunner(runner, config, registry, session_id="sess-chain-1"),
+        base_work_dir=config.work_dir,
+        owner_instance_id="owner-chain-test",
+        boot_id="boot-chain-test",
+    )
 
 
 def make_nodes(
@@ -158,6 +177,7 @@ def make_nodes(
         chain=chain,
         data_dir=str(tmp_path / "data"),
         on_progress=(progress.append if progress is not None else None),
+        plan_service=make_plan_service(registry, runner, tmp_path),
     )
 
 
@@ -166,7 +186,7 @@ def test_a_two_step_chain_reports_fifty_then_hundred_percent(tmp_path: Path) -> 
     runner = ChainRunner()
     progress: list[dict] = []
     nodes = make_nodes(registry, runner, tmp_path, progress=progress)
-    state = chain_state(tmp_path)
+    state = nodes.prepare_run_fn(chain_state(tmp_path))
 
     result = nodes.run_pipeline_fn(state)
 
@@ -177,12 +197,13 @@ def test_a_two_step_chain_reports_fifty_then_hundred_percent(tmp_path: Path) -> 
     assert [step["status"] for step in run_result["steps"]] == ["ok", "ok"]
     assert all(step["exit_code"] == 0 for step in run_result["steps"])
     assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
-    # Each step is its own run in its own dir under the session work dir.
+    # Each step is its own write-ahead run in its own attempt directory, and
+    # the run ids are the ones the ledger assigned (the projection reports them).
     assert [call["run_id"] for call in runner.calls] == [
-        f"{RUN_ID}-a",
-        f"{RUN_ID}-b",
+        step["run_id"] for step in run_result["steps"]
     ]
-    assert Path(runner.calls[0]["work_dir"]).parent == Path(state["work_dir"])
+    assert [Path(call["work_dir"]).parent.name for call in runner.calls] == ["a", "b"]
+    assert all(Path(call["work_dir"]).name == "attempt-1" for call in runner.calls)
     # The second step consumed the first step's resolved expected output.
     assert runner.calls[1]["inputs"]["in"] == str(
         Path(runner.calls[0]["work_dir"]) / "results" / "step-a.txt"
@@ -205,7 +226,7 @@ def test_a_required_step_failure_skips_dependents_and_fails_the_run(tmp_path: Pa
     progress: list[dict] = []
     nodes = make_nodes(registry, runner, tmp_path, progress=progress)
 
-    result = nodes.run_pipeline_fn(chain_state(tmp_path))
+    result = nodes.run_pipeline_fn(nodes.prepare_run_fn(chain_state(tmp_path)))
 
     run_result = result["run_result"]
     assert run_result["exit_code"] == 1
@@ -230,31 +251,33 @@ def test_an_optional_step_failure_keeps_the_chain_going(tmp_path: Path) -> None:
     runner = ChainRunner(fail=frozenset({"step-a"}))
     nodes = make_nodes(registry, runner, tmp_path)
 
-    run_result = nodes.run_pipeline_fn(chain_state(tmp_path))["run_result"]
+    state = nodes.prepare_run_fn(chain_state(tmp_path))
+    run_result = nodes.run_pipeline_fn(state)["run_result"]
 
     assert run_result["exit_code"] == 0
     assert [(step["id"], step["status"]) for step in run_result["steps"]] == [
         ("a", "failed"),
         ("b", "ok"),
     ]
-    # a and b are independent here, and run_dag starts independent steps
-    # concurrently (docs/agent-auto.md §3.5): only "both ran" is contracted.
+    # a and b are independent here, and the PlanExecutor starts independent
+    # steps concurrently (docs/agent-auto.md §3.5): only "both ran" is contracted.
     assert sorted(call["pipeline"] for call in runner.calls) == ["step-a", "step-b"]
 
 
-def test_each_step_resumes_from_its_own_work_directory(tmp_path: Path) -> None:
+def test_re_entry_reuses_the_finished_steps_instead_of_relaunching(tmp_path: Path) -> None:
     registry = write_registry(tmp_path / "pipelines")
     runner = ChainRunner()
     nodes = make_nodes(registry, runner, tmp_path)
-    state = chain_state(tmp_path)
-    finished = Path(state["work_dir"]) / "a"
-    finished.mkdir(parents=True)
-    # A log without a live pid marker is a finished run: attach with -resume.
-    (finished / ".nextflow.log").write_text("log", encoding="utf-8")
+    state = nodes.prepare_run_fn(chain_state(tmp_path))
 
-    nodes.run_pipeline_fn(state)
+    first = nodes.run_pipeline_fn(state)
+    second = nodes.run_pipeline_fn(state)
 
-    assert [call["resume"] for call in runner.calls] == [True, False]
+    # A resumed node executes the same stored plan: the succeeded RunRecords
+    # are reused (frozen output hashes match), so no second launch happens.
+    assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
+    assert [call["resume"] for call in runner.calls] == [False, False]
+    assert second["run_result"]["steps"] == first["run_result"]["steps"]
 
 
 def test_finalize_aggregates_every_step_trace_into_one_crate(tmp_path: Path) -> None:

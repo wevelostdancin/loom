@@ -20,14 +20,21 @@ from typing import Any, cast
 
 from langchain_core.messages import AIMessage, HumanMessage
 
-from loom.chains.dag import run_dag
-from loom.chains.executor import StepResult, resolve_outputs
 from loom.core.agent_graph import AgentState, HitlConfig, build_graph
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.core.observations import StageResult, render_stage_observation
 from loom.core.prompts.system import SYSTEM_PROMPT
 from loom.core.prompts.templates import INTERPRET_TEMPLATE, PLAN_TEMPLATE
-from loom.explore.models import ChainSpec, ChainStep
+from loom.execution.executor import CancellationToken, StepExecution
+from loom.execution.models import (
+    ExecutionPlan,
+    PlanStatus,
+    PlanStep,
+    RunState,
+    StepStatus,
+)
+from loom.execution.service import PlanService
+from loom.explore.models import ChainSpec
 from loom.healing.orchestration import heal_with_strategies
 from loom.healing.strategies import build_failure_context, build_failure_payload
 from loom.provenance.outputs import extract_metric_outputs
@@ -90,6 +97,53 @@ _UNPINNED_REFERENCE_MARKER = "reference hash not pinned"
 #: Message surfaced to the API/UI when a run pauses for manual review because
 #: the reference is unpinned (``sha256 == PLACEHOLDER``).
 _UNPINNED_REFERENCE_MESSAGE = "reference unpinned — заполните sha256 или выберите agent-only путь"
+
+#: PlanRun/StepStatus values mapped onto the legacy ``run_result`` step statuses
+#: the UI and the provenance report already understand.
+_LEGACY_STEP_STATUS: dict[StepStatus, str] = {
+    StepStatus.SUCCEEDED: "ok",
+    StepStatus.SUCCEEDED_WITH_WARNINGS: "ok",
+    StepStatus.FAILED: "failed",
+    StepStatus.FAILED_OPTIONAL: "failed",
+    StepStatus.SKIPPED: "skipped",
+    StepStatus.CANCELLED: "cancelled",
+    StepStatus.INTERRUPTED: "interrupted",
+    StepStatus.PLANNED: "planned",
+    StepStatus.RUNNING: "running",
+}
+
+
+def _progress_status(execution: StepExecution) -> str:
+    """Legacy progress status of one finished step attempt (UI contract).
+
+    A step that never ran because a dependency failed has no execution state:
+    it reports ``skipped`` and still counts as completed, so the progress bar
+    reaches 100 even when the plan failed.
+    """
+    if execution.state is None:
+        return "skipped"
+    if execution.state is RunState.SUCCEEDED:
+        return "ok"
+    if execution.state is RunState.ACCEPTED_WITHOUT_EXIT_CODE:
+        return "ok"
+    if execution.state is RunState.CANCELLED:
+        return "cancelled"
+    if execution.state is RunState.INTERRUPTED:
+        return "interrupted"
+    return "failed"
+
+
+def _progress_payload(
+    step: PlanStep, execution: StepExecution, completed: int, total: int
+) -> dict[str, Any]:
+    """One ``pipeline_progress`` payload — the existing UI field contract."""
+    return {
+        "step": step.id,
+        "status": _progress_status(execution),
+        "completed_steps": completed,
+        "total_steps": total,
+        "percent": 100 if completed >= total else (completed * 100) // total,
+    }
 
 
 # --- Phase 3 helpers: strict-JSON LLM output for plan/interpret (plan §3) -----
@@ -217,6 +271,7 @@ def make_stage_nodes(
     chain: ChainSpec | None = None,
     data_dir: str | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
+    plan_service: PlanService | None = None,
 ) -> StageNodes:
     """Create the real stage nodes for one session (WP2, plan §2 WP1/WP2).
 
@@ -269,10 +324,14 @@ def make_stage_nodes(
         data_dir: Session data directory the chain inputs resolve against
             (``{data_dir}``, relative paths). Required when ``chain`` is set.
         on_progress: Callback receiving one ``pipeline_progress`` payload per
-            finished chain step, e.g.
+            finished plan step, e.g.
             ``{"step": "qc", "status": "ok", "completed_steps": 2,
             "total_steps": 2, "percent": 100}`` (the service publishes it on
             the session's event bus).
+        plan_service: The session's PlanService — the only compile -> save ->
+            execute path. Required by the chain and QC-preflight nodes; the
+            single-pipeline node still launches through ``runner_fn`` until
+            Task 6b moves it (documented 6a deviation).
 
     Returns:
         Stage node functions for :func:`build_session_graph`.
@@ -522,11 +581,41 @@ def make_stage_nodes(
         )
         return state
 
+    def _chain_base_inputs() -> dict[str, str]:
+        """The manifest inputs as the chain compiler resolves them."""
+        return {
+            key: value.replace("{data_dir}", data_dir or "")
+            for key, value in analysis.inputs.items()
+        }
+
+    def _compile_qc_plan(state: AgentState) -> ExecutionPlan | None:
+        """The QC preflight as its own one-step plan, or None when not gated."""
+        if not preflight_qc or plan_service is None or registry is None:
+            return None
+        if _pipeline_of(state).analysis_type == AnalysisType.QC_ASSESSMENT:
+            return None
+        try:
+            qc_spec = registry.get("qc-fastq")
+        except KeyError:
+            # The preflight node reports qc_unverifiable with the actionable
+            # reason; prepare_run must not fail the session over it.
+            return None
+        params = {
+            parameter.name: parameter.default
+            for parameter in qc_spec.parameters
+            if parameter.default is not None
+        }
+        return plan_service.compile_preflight(
+            "qc-fastq", inputs=dict(analysis.inputs), params=params
+        )
+
     def prepare_run(state: AgentState) -> AgentState:
-        """Fix run_id/work_dir in the state BEFORE the run blocks (§13.1).
+        """Fix run_id/work_dir and the plan revisions BEFORE the run blocks (§13.1).
 
         The checkpoint taken after this node is what allows a server restart
-        to resume the run instead of launching a second Nextflow process.
+        to resume: ``run_id``/``work_dir`` are fixed here, and so is the
+        ``plan_id``/``revision`` the run nodes execute. A resumed node loads
+        the stored revision from PlanStore and never recompiles it (spec §4.3).
         """
         if state.get("run_id"):
             return state  # already fixed in a previous checkpoint (resume)
@@ -534,136 +623,95 @@ def make_stage_nodes(
         run_id = f"{session_id}-{timestamp}-{uuid.uuid4().hex[:8]}"
         state["run_id"] = run_id
         state["work_dir"] = str(Path(nextflow_config.work_dir) / run_id)
+        if plan_service is None:
+            return state
+        # The preflight revision is activated first so the main plan stays the
+        # session's active one (recovery loads the active plan, spec §4.3).
+        qc_plan = _compile_qc_plan(state)
+        if qc_plan is not None:
+            plan_service.save(qc_plan)
+            state["qc_plan"] = {"plan_id": qc_plan.plan_id, "revision": qc_plan.revision}
+        if chain is not None:
+            plan = plan_service.compile_chain(chain, inputs=_chain_base_inputs())
+            plan_service.save(plan)
+            state["active_plan"] = {"plan_id": plan.plan_id, "revision": plan.revision}
         return state
 
     def run_chain(state: AgentState) -> AgentState:
-        """Execute the named chain as a DAG and record per-step provenance (S6a).
+        """Execute the checkpointed chain plan and project its PlanRun (S6a).
 
-        Each step is a full pipeline run with its own run id and work dir under
-        the session work dir, so ``detect_run_state`` resumes or refuses every
-        step independently. A step's outputs are its pipeline's
-        ``expected_outputs`` globs resolved against that step directory; the
-        next step references them as ``$steps.<id>.<name>``
-        (:func:`loom.chains.dag.run_dag` resolves the references).
+        The plan was compiled and saved by ``prepare_run`` before this node
+        blocked, so a resumed session loads the same revision instead of
+        planning again. Every step is a write-ahead RunRecord of the one
+        PlanExecutor: its declared outputs are verified, a matched failure is
+        repaired by a new immutable revision (never by mutating this one), and
+        the progress callback keeps the existing ``pipeline_progress`` payload.
         """
         spec = chain
         assert spec is not None  # dispatched only when a chain was resolved
-        if registry is None:
-            raise ValueError("chain execution requires a pipeline registry")
-        if not data_dir:
-            raise ValueError("chain execution requires the session data directory")
+        if plan_service is None:
+            raise ValueError("chain execution requires a plan service")
         run_id = state.get("run_id")
         work_dir = state.get("work_dir")
         if run_id is None or work_dir is None:
             raise ValueError("run_id/work_dir missing from state: prepare_run must run first")
-        from loom.runner.params import validate_params
-
-        index = registry
-        data_root = data_dir
+        plan_ref = state.get("active_plan")
+        if not plan_ref:
+            raise ValueError("no active plan in state: prepare_run must compile it first")
+        plan = plan_service.load(plan_ref["plan_id"], plan_ref["revision"])
         chain_root = Path(work_dir)
-        launched: dict[str, dict[str, Any]] = {}
-        base_inputs: dict[str, str] = {}
-        for key, value in analysis.inputs.items():
-            path = Path(value.replace("{data_dir}", data_root))
-            base_inputs[key] = str(path if path.is_absolute() else Path(data_root) / path)
 
-        def run_step(step: ChainStep, inputs: dict[str, str]) -> StepResult:
-            step_spec = index.require_runnable(step.pipeline)
-            step_work_dir = chain_root / step.id
-            run_state = detect_run_state(step_work_dir)
-            if run_state == "live":
-                raise RuntimeError(
-                    f"a Nextflow process is already running in {step_work_dir}; refusing "
-                    "to launch a duplicate (resolve the orphan process first)"
-                )
-            request = PipelineRunRequest(
-                pipeline=step_spec,
-                params=validate_params(
-                    step_spec, {**dict(analysis.parameters), **dict(step.params)}
-                ),
-                # The manifest's inputs are the base; the step's own resolved
-                # inputs (step references, {data_dir}) override them.
-                inputs={**base_inputs, **inputs},
-                reference=reference,
-                session_id=session_id,
-            )
-            result = runner_fn(
-                request,
-                nextflow_config,
-                run_id=f"{run_id}-{step.id}",
-                work_dir=step_work_dir,
-                resume=run_state == "finished",
-            )
-            launched[step.id] = {
-                "id": step.id,
-                "run_id": result.run_id,
-                "work_dir": str(result.work_dir),
-                "exit_code": result.exit_code,
-            }
-            if result.exit_code != 0:
-                return StepResult(
-                    step_id=step.id,
-                    status="failed",
-                    error=f"step {step.id!r} exited with code {result.exit_code}",
-                )
-            return StepResult(
-                step_id=step.id,
-                status="ok",
-                outputs=resolve_outputs(step_spec, step_work_dir),
-            )
-
-        def report_step(completed: int, total: int, result: StepResult) -> None:
+        def report_step(
+            completed: int, total: int, step: PlanStep, execution: StepExecution
+        ) -> None:
             """Publish the finished-step percent (the chain progress contract)."""
             if on_progress is None:
                 return
-            on_progress(
-                {
-                    "step": result.step_id,
-                    "status": result.status,
-                    "completed_steps": completed,
-                    "total_steps": total,
-                    "percent": 100 if completed >= total else (completed * 100) // total,
-                }
-            )
+            on_progress(_progress_payload(step, execution, completed, total))
 
-        run = run_dag(
-            spec,
-            run_step,
-            data_root,
-            max_parallel=nextflow_config.max_concurrent_runs,
+        run, interventions = plan_service.execute_with_repairs(
+            plan,
+            token=CancellationToken(),
             on_step_done=report_step,
+            interventions=state.get("interventions") or [],
+            on_intervention=on_intervention,
         )
-        steps: list[dict[str, Any]] = []
-        for result in run.results:
-            record = launched.get(result.step_id, {})
-            steps.append(
-                {
-                    "id": result.step_id,
-                    "status": result.status,
-                    "run_id": record.get("run_id"),
-                    "work_dir": record.get("work_dir") or str(chain_root / result.step_id),
-                    "exit_code": record.get("exit_code"),
-                }
-            )
-        exit_code = 0 if run.success else 1
+        state["interventions"] = interventions
+        steps: list[dict[str, Any]] = [
+            {
+                "id": step.step_id,
+                "status": _LEGACY_STEP_STATUS[step.status],
+                "run_id": step.run_id,
+                "work_dir": step.work_dir or str(chain_root / step.step_id),
+                "exit_code": step.exit_code,
+            }
+            for step in run.steps
+        ]
+        succeeded = run.status in (PlanStatus.SUCCEEDED, PlanStatus.SUCCEEDED_WITH_WARNINGS)
+        exit_code = 0 if succeeded else 1
         state["run_result"] = {
             "run_id": run_id,
             "work_dir": str(chain_root),
             "exit_code": exit_code,
             "chain": spec.id,
             "steps": steps,
+            "plan_id": run.plan_id,
+            "plan_revision": run.revision,
+            "plan_status": run.status.value,
         }
-        if run.success:
+        if succeeded:
             state["error_count"] = 0
         summary: dict[str, Any] = {
             "chain": spec.id,
             "exit_code": exit_code,
+            "plan_id": run.plan_id,
+            "revision": run.revision,
             "steps": [
                 {"id": item["id"], "status": item["status"], "exit_code": item["exit_code"]}
                 for item in steps
             ],
         }
-        errors = {result.step_id: result.error for result in run.results if result.error}
+        errors = {step.step_id: step.error for step in run.steps if step.error}
         if errors:
             summary["errors"] = errors
         state["messages"].append(
@@ -671,13 +719,37 @@ def make_stage_nodes(
                 content=render_stage_observation(
                     StageResult(
                         stage="run",
-                        status="ok" if run.success else "failed",
+                        status="ok" if succeeded else "failed",
                         summary=summary,
-                        artifacts={"work_dir": str(chain_root)} if run.success else {},
+                        artifacts={"work_dir": str(chain_root)} if succeeded else {},
                     )
                 )
             )
         )
+        failed = next(
+            (
+                step
+                for step in run.steps
+                if step.status in (StepStatus.FAILED, StepStatus.FAILED_OPTIONAL)
+            ),
+            None,
+        )
+        if failed is not None and failed.work_dir:
+            # The LLM sees a compact JSON failure observation; the raw log stays
+            # on disk and is referenced by path (plan §1.2).
+            failure = build_failure_context(Path(failed.work_dir), failed.exit_code)
+            state["messages"].append(
+                AIMessage(
+                    content=render_stage_observation(
+                        StageResult(
+                            stage="run",
+                            status="failed",
+                            summary=build_failure_payload(failure, failed.work_dir, interventions),
+                            escalation_hint="manual_review",
+                        )
+                    )
+                )
+            )
         return state
 
     def run_pipeline_node(state: AgentState) -> AgentState:
@@ -937,8 +1009,9 @@ def make_stage_nodes(
         """Optional QC gate: run qc-fastq and pause on non-passing data.
 
         The main pipeline never starts until the QC result is a pass, or a
-        human explicitly forces it. The QC work dir lives under the session
-        work dir, so a restart can reuse a finished QC summary.
+        human explicitly forces it. The preflight is a one-step plan of its own
+        revision; its RunRecords make a re-entry reuse the verified QC result
+        instead of launching the QC pipeline a second time.
         """
         if not preflight_qc:
             return state
@@ -974,49 +1047,32 @@ def make_stage_nodes(
                 )
             )
             return state
-        run_id = state.get("run_id")
         work_dir_raw = state.get("work_dir")
-        if run_id is None or work_dir_raw is None:
-            raise ValueError("run_id/work_dir missing from state: prepare_run must run first")
-        qc_run_id = f"{run_id}-qc"
-        qc_work_dir = Path(work_dir_raw) / "qc_preflight"
-        summary_path = qc_work_dir / "results" / "qc_summary.json"
+        if work_dir_raw is None:
+            raise ValueError("work_dir missing from state: prepare_run must run first")
+        plan_ref = state.get("qc_plan")
+        if plan_service is None or not plan_ref:
+            raise ValueError(
+                "QC preflight requires a compiled plan: prepare_run must compile it first"
+            )
+        qc_plan = plan_service.load(plan_ref["plan_id"], plan_ref["revision"])
+        plan_run = plan_service.execute(qc_plan)
+        step_run = plan_run.steps[0] if plan_run.steps else None
+        qc_work_dir = (
+            Path(step_run.work_dir)
+            if step_run is not None and step_run.work_dir
+            else Path(work_dir_raw) / "qc_preflight"
+        )
         outputs: dict[str, Any] = {}
         qc_error: str | None = None
-        if summary_path.is_file():
+        if plan_run.status in (PlanStatus.SUCCEEDED, PlanStatus.SUCCEEDED_WITH_WARNINGS):
             outputs = _extract_metric_outputs(qc_spec, qc_work_dir)
+        elif step_run is not None:
+            # A zero-byte summary is an empty_output failure: the step never
+            # counts as a passing preflight, whatever exit code it reported.
+            qc_error = step_run.error or f"QC step {step_run.status.value}"
         else:
-            params = {
-                parameter.name: parameter.default
-                for parameter in qc_spec.parameters
-                if parameter.default is not None
-            }
-            request = PipelineRunRequest(
-                pipeline=qc_spec,
-                params=params,
-                inputs=dict(analysis.inputs),
-                reference=None,
-                session_id=session_id,
-            )
-            run_state = detect_run_state(qc_work_dir)
-            if run_state == "live":
-                raise RuntimeError(
-                    f"a QC process is already running in {qc_work_dir}; refusing to launch a duplicate"
-                )
-            try:
-                result = runner_fn(
-                    request,
-                    nextflow_config,
-                    run_id=qc_run_id,
-                    work_dir=qc_work_dir,
-                    resume=run_state == "finished",
-                )
-                if result.exit_code != 0:
-                    qc_error = f"QC run exited with code {result.exit_code}"
-                else:
-                    outputs = _extract_metric_outputs(qc_spec, qc_work_dir)
-            except Exception as exc:
-                qc_error = f"QC run failed: {exc}"
+            qc_error = "QC plan produced no step result"
         verdict = compute_qc_verdict(outputs, qc_spec.thresholds)
         content: dict[str, Any] = {
             "verdict": verdict.verdict.value,
@@ -1100,6 +1156,7 @@ def build_session_graph(
     chain: ChainSpec | None = None,
     data_dir: str | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
+    plan_service: PlanService | None = None,
 ) -> Any:
     """Assemble the agent graph for one session (WP2, plan §2 WP1/WP2).
 
@@ -1126,7 +1183,9 @@ def build_session_graph(
             the selector is confident. Reproduce runs never take this path.
         chain: Chain named by the analysis manifest (planned execution, S6a).
         data_dir: Session data directory the chain inputs resolve against.
-        on_progress: Chain step callback publishing ``pipeline_progress``.
+        on_progress: Plan step callback publishing ``pipeline_progress``.
+        plan_service: The session's PlanService (compile -> save -> execute);
+            required by the chain and QC-preflight nodes.
 
     Returns:
         Compiled LangGraph with ``thread_id = session_id`` semantics.
@@ -1152,6 +1211,7 @@ def build_session_graph(
         chain=chain,
         data_dir=data_dir,
         on_progress=on_progress,
+        plan_service=plan_service,
     )
     return build_graph(
         llm=llm,

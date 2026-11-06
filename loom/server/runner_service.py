@@ -36,6 +36,8 @@ import contextlib
 import dataclasses
 import json
 import logging
+import os
+import socket
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -65,6 +67,11 @@ from loom.core.execution import ExecutionContext, make_execute_fn
 from loom.core.hitl import pending_payload
 from loom.core.sandbox import sandbox_policy_for
 from loom.decision.preflight import admission_decision
+from loom.execution.compiler import DEFAULT_MEMORY_GB
+from loom.execution.ledger import new_boot_id
+from loom.execution.models import PlanLimits
+from loom.execution.nextflow_runner import RunnerFnStepRunner
+from loom.execution.service import PlanService
 from loom.explore.models import POLICY_VERSION, ChainSpec, Decision, DecisionAction
 from loom.intake.profile import build_profile
 from loom.intake.profiling import profile_dataset
@@ -314,6 +321,11 @@ class SessionRunnerService:
         # registry itself. Locks are dropped at a terminal status.
         self._session_locks: dict[str, threading.Lock] = {}
         self._session_locks_guard = threading.Lock()
+        # Plan ownership (spec §4.5): every RunRecord this process writes is
+        # attributed to this instance and this boot. Task 8 replaces the pair
+        # with the execution lease; Task 6a only needs the attribution.
+        self._owner_instance_id = f"{socket.gethostname()}:{os.getpid()}"
+        self._boot_id = new_boot_id()
 
     # -- public API ------------------------------------------------------------
 
@@ -759,6 +771,14 @@ class SessionRunnerService:
         chain: ChainSpec | None = (
             load_chain_by_id(registry.path, analysis.chain) if analysis.chain else None
         )
+        plan_service = self._plan_service(
+            session_id,
+            session,
+            registry,
+            reference,
+            runner_fn,
+            graph_config,
+        )
 
         return build_session_graph(
             analysis=analysis,
@@ -779,6 +799,87 @@ class SessionRunnerService:
             chain=chain,
             data_dir=session.get("data_dir"),
             on_progress=_publish_progress,
+            plan_service=plan_service,
+        )
+
+    def _plan_service(
+        self,
+        session_id: str,
+        session: Mapping[str, Any],
+        registry: RegistryIndex,
+        reference: ReferenceEntry | None,
+        runner_fn: Callable[..., RunResult],
+        graph_config: LoomConfig,
+    ) -> PlanService:
+        """Build the session PlanService (the only compile -> save -> execute path).
+
+        The service owns the plan revisions and the RunRecords of this session.
+        Its step runner bridges to the session launch function (trace polling,
+        cancel registration and snapshot verification stay in the wrapper) so
+        the graph keeps every existing guarantee while the executor takes over
+        the scheduling, the write-ahead records and output verification.
+        """
+        data_dir = session.get("data_dir")
+        references = Path(self.config.references_path)
+        read_roots = tuple(
+            str(root)
+            for root in (
+                data_dir,
+                self.config.registry_path,
+                self.config.artifact_root,
+                self.config.nextflow.work_dir,
+                str(references if references.is_dir() else references.parent),
+                *self.config.data_roots,
+            )
+            if root
+        )
+        workspace = (
+            Path(str(data_dir))
+            if data_dir
+            else Path(self.config.artifact_root) / session_id / "workspace"
+        )
+        return PlanService(
+            self.store,
+            registry,
+            session_id=session_id,
+            workspace=workspace,
+            read_roots=read_roots,
+            limits=self._plan_limits(registry),
+            step_runner=RunnerFnStepRunner(
+                runner_fn,
+                graph_config.nextflow,
+                registry,
+                session_id=session_id,
+                reference=reference,
+            ),
+            base_work_dir=graph_config.nextflow.work_dir,
+            owner_instance_id=self._owner_instance_id,
+            boot_id=self._boot_id,
+        )
+
+    def _plan_limits(self, registry: RegistryIndex) -> PlanLimits:
+        """Bounds for the graph plans: the configured parallelism and a budget
+        that fits this registry.
+
+        The legacy DAG scheduler was unbounded; the executor refuses a step that
+        can never fit the plan budget, so the budget is derived from the largest
+        declared manifest instead of inventing a machine limit here.
+        """
+        parallel = max(1, int(self.config.nextflow.max_concurrent_runs))
+        try:
+            memory = max(
+                (
+                    float(spec.resources.memory_gb)
+                    for spec in registry.all_specs()
+                    if spec.resources is not None
+                ),
+                default=DEFAULT_MEMORY_GB,
+            )
+        except (FileNotFoundError, ValueError):
+            memory = DEFAULT_MEMORY_GB
+        return PlanLimits(
+            max_parallel=parallel,
+            memory_budget_gb=max(DEFAULT_MEMORY_GB, memory * parallel),
         )
 
     def _wrap_llm_with_cost(self, session_id: str, llm: Any) -> Any:
