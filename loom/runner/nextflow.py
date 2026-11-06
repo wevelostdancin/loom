@@ -277,7 +277,9 @@ def _process_cmdline(pid: int) -> str | None:
         return raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
     try:
         probe = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
+            # -ww: macOS truncates the command line to the display width
+            # without it, which would hide the launcher's name.
+            ["ps", "-p", str(pid), "-ww", "-o", "command="],
             capture_output=True,
             text=True,
             check=False,

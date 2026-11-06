@@ -185,9 +185,10 @@ def _launch_liveness(meta: Mapping[str, object]) -> str:
 
     The start time is the identity discriminator: it survives the launcher's
     exec into java, while the command line legitimately changes (bash launcher
-    -> java nextflow.cli.Launcher). The command line is therefore only checked
-    for still being a nextflow process. Anything that cannot be attributed is
-    unknown - never killed, never cleaned up.
+    -> java nextflow.cli.Launcher). Once the start time has proven the identity,
+    a command line that no longer mentions nextflow (java argv, a custom
+    launcher, a truncated probe) is not proof of death: it is unknown - never
+    killed, never cleaned up. Anything that cannot be attributed is unknown.
     """
     pid = meta.get("pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
@@ -209,7 +210,9 @@ def _launch_liveness(meta: Mapping[str, object]) -> str:
     if not normalized or normalized.startswith("[") or "<defunct>" in normalized:
         return "dead"  # zombie
     if "nextflow" not in normalized:
-        return "dead"  # recycled by an unrelated process
+        # Identity is already proven by the start time: the cmdline cannot
+        # veto it. Keep the record and kill nothing.
+        return "unknown"
     return "live"
 
 

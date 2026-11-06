@@ -204,7 +204,9 @@ def test_an_unattributable_live_pid_is_not_killed_and_keeps_its_record(
         kill_quiet(pid)
 
 
-def test_a_dead_pid_is_a_safe_noop(tmp_path: Path) -> None:
+def test_a_dead_pid_is_a_safe_noop(tmp_path: Path, monkeypatch) -> None:
+    # 999999 can be a live pid on Linux: pin liveness instead of guessing a pid.
+    monkeypatch.setattr("loom.execution.nextflow_runner._pid_alive", lambda pid: False)
     work_dir = tmp_path / "work"
     write_launch(work_dir, 999999)
 
@@ -282,3 +284,68 @@ def test_an_unknown_liveness_is_not_proof_of_death(tmp_path: Path, attributed, m
     assert cancel_work_dir(work_dir, grace_s=0.1) is False
     assert (work_dir / "launch.json").exists()
     assert (work_dir / "launch.lock").exists()
+
+
+def probe_identity(monkeypatch, tmp_path: Path, pid: int) -> tuple[str, str]:
+    """Read a live pid's real identity with the real product probes.
+
+    Linux answers from /proc; macOS answers from `ps -o lstart=` and
+    `ps -o command=`. A sandboxed test runner can deny exec of the setuid
+    /bin/ps, which would leave both probes unattributable and hide the bug this
+    test exists for. Only in that case a PATH shim stands in for the OS tool, so
+    the product probe layer (subprocess + parsing), the liveness classification
+    and the cancel path still run for real against a real live pid. Wherever the
+    real tool answers, the shim is never installed.
+    """
+    start = nextflow_runner.process_start_time(pid)
+    cmdline = nextflow_runner.process_cmdline(pid)
+    if start and cmdline:
+        return start, cmdline
+    shim_dir = tmp_path / "os-shim"
+    shim_dir.mkdir()
+    shim = shim_dir / "ps"
+    shim.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  *lstart=*) echo "shim-start-time" ;;\n'
+        '  *command=*) echo "python -c import time; time.sleep(300)" ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ['PATH']}")
+    start = nextflow_runner.process_start_time(pid)
+    cmdline = nextflow_runner.process_cmdline(pid)
+    assert start and cmdline, "the OS probe could not answer even with the shim"
+    return start, cmdline
+
+
+def test_a_live_pid_with_a_real_cmdline_that_lacks_nextflow_is_unknown(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The start time is the only exec-stable identity: the launcher execs java,
+    # so the command line legitimately stops looking like nextflow, and a probe
+    # can even truncate it. None of that may turn a proven-live run into "dead".
+    pid = spawn_detached(SLEEP)
+    try:
+        start_time, cmdline = probe_identity(monkeypatch, tmp_path, pid)
+        assert start_time, "the real start-time probe must answer for a live pid"
+        assert "nextflow" not in cmdline.lower()
+        # The probe is exec-stable: a second look returns the same identity.
+        assert nextflow_runner.process_start_time(pid) == start_time
+
+        meta = {"pid": pid, "start_time": start_time, "cmdline": cmdline}
+        # Identity is proven by the start time; the cmdline cannot veto it.
+        assert nextflow_runner._launch_liveness(meta) == "unknown"
+
+        work_dir = tmp_path / "work"
+        write_launch(work_dir, pid, start_time=start_time, cmdline=cmdline)
+
+        assert cancel_work_dir(work_dir, grace_s=0.2) is False
+        assert alive(pid)
+        # The only record of a live run must survive the refusal.
+        assert (work_dir / "launch.json").exists()
+        assert (work_dir / "launch.lock").exists()
+    finally:
+        kill_quiet(pid)
