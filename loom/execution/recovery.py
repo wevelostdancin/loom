@@ -400,6 +400,27 @@ def _reconcile_running(
         if record.output_hashes_frozen
         else verify_outputs(step, work_dir)
     )
+    if record.output_hashes_frozen and not verification.ok:
+        # The frozen digest is the durable record of this attempt and the disk no
+        # longer matches it. A resume cannot repair a one-shot freeze (freeze
+        # is refused once hashes are frozen), so finishing SUCCEEDED after a
+        # relaunch would record the OLD digest next to the NEW bytes. The
+        # evidence is invalidated (audited) and the attempt settled failed; the
+        # lineage projection then fails closed on the invalid record.
+        ledger.mark_verification(
+            record.run_id,
+            VerificationState.INVALID,
+            actor="recovery",
+        )
+        ledger.finish(
+            record.run_id,
+            RunState.FAILED,
+            result={
+                "error_code": "output_changed",
+                "error": verification.error or "the frozen outputs no longer verify",
+            },
+        )
+        return _Decision("settled", "frozen_outputs_changed")
     if exit_code == 0 and verification.ok:
         # The exit code is durable evidence of a successful process: freeze and
         # finish without relaunching anything.

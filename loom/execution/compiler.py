@@ -203,7 +203,10 @@ def _step_reference(spec: PipelineSpec, reference: ReferenceEntry | None) -> str
         # the session pauses for a human (the reference HITL), so the plan must
         # not claim a pinned reference it does not have.
         return None
-    return reference.sha256
+    # ReferenceEntry accepts uppercase hex (the registry is case-insensitive);
+    # PlanStep requires lowercase, and validate_plan compares the same
+    # normalized value, so the plan records one canonical digest.
+    return reference.sha256.lower()
 
 
 def _build_step(

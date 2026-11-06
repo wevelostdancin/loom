@@ -1195,3 +1195,21 @@ def test_a_changed_reference_rejects_the_stored_revision(
         validate_plan(plan, ref_registry, workspace, (), reference=other)
     with pytest.raises(ValueError, match="reference"):
         validate_plan(plan, ref_registry, workspace, (), reference=None)
+
+
+def test_an_uppercase_reference_digest_is_normalized(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """ReferenceEntry accepts uppercase; the plan records the lowercase digest.
+
+    PlanStep.reference_sha256 only accepts lowercase hex, so an uppercase pin
+    (legal in the registry) must be normalized when the plan is compiled -- and
+    validate_plan must compare the same normalized value.
+    """
+    upper = REFERENCE.model_copy(update={"sha256": "A" * 64})
+    plan = compile_single_pipeline(
+        "refp", ref_registry, "sess-1", workspace, (), limits, reference=upper
+    )
+
+    assert plan.steps[0].reference_sha256 == "a" * 64
+    assert validate_plan(plan, ref_registry, workspace, (), reference=upper) is None

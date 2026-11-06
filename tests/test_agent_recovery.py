@@ -1419,3 +1419,55 @@ def test_a_fully_recorded_plan_is_not_re_driven(tmp_path: Path) -> None:
     assert answers and "step-a" in answers[0].content and "step-b" in answers[0].content
     session = store.get_session(SESSION_ID)
     assert session is not None and session["status"] == "done"
+
+
+# --- whole-branch re-review P1-N2: a frozen digest is never a stale success ---
+
+
+class _RewritingRunner(FakeStepRunner):
+    """A resumed attempt writes bytes that differ from the frozen digest."""
+
+    def run(self, step, inputs, token, *, run_id, work_dir, resume: bool = False):
+        execution = super().run(
+            step, inputs, token, run_id=run_id, work_dir=work_dir, resume=resume
+        )
+        if resume:
+            for contract in step.outputs:
+                target = Path(work_dir) / contract.glob
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("rewritten\n", encoding="utf-8")
+        return execution
+
+
+def test_a_frozen_record_whose_outputs_changed_is_invalidated_not_succeeded(
+    tmp_path: Path, attributed
+) -> None:
+    """A one-shot freeze cannot be repaired by -resume: never a stale success.
+
+    The record finished with exit 0 and its outputs were frozen; the disk then
+    changed. A resume would write new bytes, but freeze_outputs is one-shot, so
+    finishing SUCCEEDED would record the OLD digest next to the NEW bytes. The
+    evidence is invalidated (audited) and the attempt is settled failed.
+    """
+    runner = _RewritingRunner()
+    _config, store, service, _registry = recovery_session(tmp_path, runner=runner)
+    plan = stored_plan(service)
+    work_dir = work_dir_for(service, plan)
+    record = _frozen_running_record(store, plan, work_dir, exit_code=0)
+    frozen = record_of(store, record.run_id).outputs
+    # The disk changes after the freeze: the durable digest no longer describes it.
+    for contract in plan.steps[0].outputs:
+        (work_dir / contract.glob).write_text("changed\n", encoding="utf-8")
+
+    result = run_recovery(service)
+
+    assert result.resumed is True
+    settled = record_of(store, record.run_id)
+    assert settled.state is RunState.FAILED
+    assert settled.verification_state is VerificationState.INVALID
+    assert settled.outputs == frozen  # the durable digest is never rewritten
+    assert runner.calls == []  # no -resume over a one-shot freeze
+    kinds = [event["kind"] for event in store.get_events(SESSION_ID)]
+    assert "run_verification_invalidated" in kinds
+    audit = [row["action"] for row in store.list_audit(session_id=SESSION_ID)]
+    assert "verification_invalidated" in audit
