@@ -516,6 +516,21 @@ class RunLedger:
             ).fetchall()
         return [_row_to_record(row) for row in rows]
 
+    def runs_for_session(self, session_id: str) -> list[RunRecord]:
+        """Every RunRecord of a session, oldest first (lineage projection).
+
+        A repair revision carries only the failed steps, so the outcomes of the
+        steps that already succeeded live in the ledger. Reading them back is
+        what lets a resumed session project its whole lineage without
+        re-executing or recompiling anything.
+        """
+        with self._store.locked() as conn:
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE session_id = ? ORDER BY created_at, run_id",
+                (session_id,),
+            ).fetchall()
+        return [_row_to_record(row) for row in rows]
+
     # -- write-ahead ---------------------------------------------------------
 
     def prepare(

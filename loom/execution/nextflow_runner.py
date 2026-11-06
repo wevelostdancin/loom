@@ -611,6 +611,11 @@ class RunnerFnStepRunner:
         except (KeyError, OSError, RuntimeError, ValueError) as exc:
             # A pre-launch refusal (manifest, parameters, reference policy):
             # the process never started, so this is a plain failed attempt.
+            # Known limitation of this temporary bridge: the synchronous launch
+            # does not distinguish a post-launch OSError/timeout from a
+            # pre-launch refusal, so such a failure is also reported as
+            # prelaunch_failed (non-retryable). NextflowStepRunner owns the
+            # real launch states from Task 6b on.
             return StepExecution(
                 state=RunState.FAILED,
                 work_dir=work_dir,

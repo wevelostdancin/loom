@@ -213,8 +213,16 @@ class PlanExecutor:
         plan: ExecutionPlan,
         token: CancellationToken,
         on_step_done: Callable[[int, int, PlanStep, StepExecution], None] | None = None,
+        *,
+        allow_superseded: bool = False,
     ) -> PlanRun:
-        """Run every step whose dependencies succeeded and return the PlanRun."""
+        """Run every step whose dependencies succeeded and return the PlanRun.
+
+        allow_superseded is the explicit replay of a stored revision that is no
+        longer the session active one (the QC preflight is activated before the
+        main plan). It never weakens the guard for the main lineage: only the
+        caller that owns such a revision passes it.
+        """
         plan.verify_integrity()
         report = on_step_done or (lambda completed, total, step, result: None)
         total = len(plan.steps)
@@ -297,7 +305,14 @@ class PlanExecutor:
                                 continue
                             if memory_used + step.resources.memory_gb > budget:
                                 continue
-                            future = pool.submit(self._execute_step, plan, step, token, work_dirs)
+                            future = pool.submit(
+                                self._execute_step,
+                                plan,
+                                step,
+                                token,
+                                work_dirs,
+                                allow_superseded,
+                            )
                             running[future] = step
                             pending.discard(step_id)
                             memory_used += step.resources.memory_gb
@@ -369,11 +384,14 @@ class PlanExecutor:
         step: PlanStep,
         token: CancellationToken,
         work_dirs: Mapping[str, Path],
+        allow_superseded: bool = False,
     ) -> tuple[StepExecution, str | None]:
         """Run one step with bounded retries; each attempt has its own work dir."""
         attempt = 1
         while True:
-            result, run_id, retryable = self._attempt(plan, step, attempt, token, work_dirs)
+            result, run_id, retryable = self._attempt(
+                plan, step, attempt, token, work_dirs, allow_superseded
+            )
             if result.state is RunState.SUCCEEDED and result.work_dir is not None:
                 work_dirs[step.id] = result.work_dir  # type: ignore[index]
             if not retryable or token.cancelled or attempt >= step.retry_policy.max_attempts:
@@ -387,6 +405,7 @@ class PlanExecutor:
         attempt: int,
         token: CancellationToken,
         work_dirs: Mapping[str, Path],
+        allow_superseded: bool = False,
     ) -> tuple[StepExecution, str | None, bool]:
         try:
             work_dir = self._work_dir(plan, step, attempt)
@@ -444,6 +463,7 @@ class PlanExecutor:
                 manifest,
                 idempotency_key=key,
                 request={"inputs": dict(inputs), "params": dict(step.params)},
+                allow_superseded=allow_superseded,
             )
         except (RunConflict, RunNotFound) as exc:
             return (

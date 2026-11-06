@@ -1056,7 +1056,10 @@ def make_stage_nodes(
                 "QC preflight requires a compiled plan: prepare_run must compile it first"
             )
         qc_plan = plan_service.load(plan_ref["plan_id"], plan_ref["revision"])
-        plan_run = plan_service.execute(qc_plan)
+        # The preflight revision is activated before the main plan, so it is
+        # superseded by design: replay it explicitly instead of bypassing the
+        # ledger. The main lineage keeps the active-pointer guard.
+        plan_run = plan_service.execute(qc_plan, allow_superseded=True)
         step_run = plan_run.steps[0] if plan_run.steps else None
         qc_work_dir = (
             Path(step_run.work_dir)

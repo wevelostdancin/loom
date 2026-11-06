@@ -30,13 +30,13 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
 from loom.healing.interventions import InterventionType
-from loom.registry.loader import ResourcesSpec
+from loom.registry.loader import PipelineSpec, ResourcesSpec
 from loom.runner.nextflow import PipelineRunRequest
 from loom.runner.stream import read_trace
 
@@ -53,6 +53,7 @@ __all__ = [
     "build_failure_observation",
     "build_failure_payload",
     "describe_request",
+    "intended_request_change",
     "match_strategy",
 ]
 
@@ -197,6 +198,29 @@ def describe_request(request: PipelineRunRequest) -> dict[str, Any]:
         else {"cpus": resources.cpus, "memory_gb": resources.memory_gb},
         "metadata": dict(request.metadata),
     }
+
+
+def intended_request_change(
+    strategy: Strategy,
+    pipeline: PipelineSpec,
+    params: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Before/after descriptors of the change a strategy would apply.
+
+    Builds the request the legacy healing loop would hand the strategy, applies
+    the strategy to a copy (the input is never mutated) and returns both
+    descriptors. Nothing is launched: the descriptors describe the intended
+    change only, so a caller whose plan revision cannot express it can still
+    publish a truthful intervention record.
+    """
+    request = PipelineRunRequest(
+        pipeline=pipeline,
+        params=dict(params),
+        inputs={},
+        reference=None,
+        session_id="healing",
+    )
+    return describe_request(request), describe_request(strategy.apply(request))
 
 
 class Strategy(Protocol):

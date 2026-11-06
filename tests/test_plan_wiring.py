@@ -22,10 +22,13 @@ from loom.core.config import NextflowConfig
 from loom.execution import (
     PlanConflict,
     PlanLimits,
+    PlanRun,
     PlanStatus,
     RunLedger,
     RunState,
     StepExecution,
+    StepRun,
+    StepStatus,
 )
 from loom.execution.service import PlanService
 from loom.registry.index import RegistryIndex
@@ -142,12 +145,14 @@ class StepRunner:
         fail: frozenset[str] = frozenset(),
         fail_times: int | None = None,
         oom: bool = False,
+        oom_pipelines: frozenset[str] | None = None,
         empty: frozenset[str] = frozenset(),
     ) -> None:
         self.calls: list[dict[str, Any]] = []
         self.fail = fail
         self.fail_times = fail_times
         self.oom = oom
+        self.oom_pipelines = oom_pipelines
         self.empty = empty
         self.failures: dict[str, int] = {}
 
@@ -177,11 +182,12 @@ class StepRunner:
             self.fail_times is None or attempts < self.fail_times
         )
         if failing:
-            if self.oom:
+            is_oom = self.oom if self.oom_pipelines is None else step.pipeline in self.oom_pipelines
+            if is_oom:
                 (work_dir / "runner.log").write_text("Killed\nCannot allocate memory\n")
             return StepExecution(
                 state=RunState.FAILED,
-                exit_code=137 if self.oom else 1,
+                exit_code=137 if is_oom else 1,
                 work_dir=work_dir,
                 error_code="runner_failed",
                 error="the pipeline failed",
@@ -580,3 +586,185 @@ def test_the_chain_heals_a_matched_failure_and_publishes_the_intervention(
     assert result["interventions"] == interventions
     # The repair revision is the active plan of the session.
     assert service.active().revision == 2
+
+
+# --- regression: a repaired lineage must not look successful -------------------
+
+
+def test_a_repaired_chain_also_runs_the_step_skipped_by_its_failed_producer(
+    tmp_path: Path,
+) -> None:
+    """A repaired producer must let its dependents run, not leave them skipped."""
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner(fail=frozenset({"step-a"}), fail_times=1, oom=True)
+    service = make_service(tmp_path, registry, runner)
+    nodes = chain_nodes(tmp_path, registry, service)
+
+    result = nodes.run_pipeline_fn(nodes.prepare_run_fn(chain_state(tmp_path)))
+
+    run_result = result["run_result"]
+    # The repair revision contains the repaired producer AND the step it blocked.
+    assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-a", "step-b"]
+    assert [(step["id"], step["status"]) for step in run_result["steps"]] == [
+        ("a", "ok"),
+        ("b", "ok"),
+    ]
+    assert run_result["exit_code"] == 0
+
+
+def test_a_required_failure_beside_a_repaired_step_still_fails_the_run(
+    tmp_path: Path,
+) -> None:
+    """The merged status must reflect every required step, not just the last run."""
+    registry = write_registry(
+        tmp_path / "pipelines",
+        steps=[{"id": "a", "pipeline": "step-a"}, {"id": "b", "pipeline": "step-b"}],
+    )
+    runner = StepRunner(
+        fail=frozenset({"step-a", "step-b"}),
+        fail_times=1,
+        oom_pipelines=frozenset({"step-b"}),
+    )
+    service = make_service(tmp_path, registry, runner)
+    nodes = chain_nodes(tmp_path, registry, service)
+
+    result = nodes.run_pipeline_fn(nodes.prepare_run_fn(chain_state(tmp_path)))
+
+    run_result = result["run_result"]
+    assert [(step["id"], step["status"]) for step in run_result["steps"]] == [
+        ("a", "failed"),
+        ("b", "ok"),
+    ]
+    assert run_result["exit_code"] == 1
+    assert run_result["plan_status"] == "failed"
+    # The LLM still sees the failure observation of the unrepaired step.
+    assert any('"error_class": "unknown"' in str(m.content) for m in result["messages"])
+
+
+def test_a_repair_step_whose_producer_failed_is_not_composed(tmp_path: Path) -> None:
+    """A failed producer artifact is never consumed by a repair."""
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner(fail=frozenset({"step-a"}))  # always fails, writes outputs
+    service = make_service(tmp_path, registry, runner)
+    plan = service.compile_chain(load_chain_by_id(registry.path, "demo"))
+    service.save(plan)
+
+    run = service.execute(plan)
+    producer = next(step for step in run.steps if step.step_id == "a")
+    assert producer.status is StepStatus.FAILED
+    # The failed producer did write its declared output, and the consumer failed
+    # for a strategy-matched reason: the artifact must still not be consumed.
+    consumer_work = tmp_path / "consumer"
+    consumer_work.mkdir()
+    (consumer_work / "runner.log").write_text("Killed\nCannot allocate memory\n")
+    fabricated = PlanRun(
+        run_id=run.run_id,
+        plan_id=run.plan_id,
+        revision=run.revision,
+        session_id=run.session_id,
+        status=PlanStatus.FAILED,
+        steps=(
+            producer,
+            StepRun(
+                step_id="b",
+                status=StepStatus.FAILED,
+                run_id="run-consumer",
+                work_dir=str(consumer_work),
+                exit_code=137,
+            ),
+        ),
+    )
+
+    assert service.compose_repair(plan, fabricated) is None
+
+
+def test_progress_does_not_regress_when_a_repair_has_several_steps(
+    tmp_path: Path,
+) -> None:
+    """The UI bar is monotonic: a repair run must not report 50 after 100."""
+    registry = write_registry(
+        tmp_path / "pipelines",
+        steps=[{"id": "a", "pipeline": "step-a"}, {"id": "b", "pipeline": "step-b"}],
+    )
+    runner = StepRunner(fail=frozenset({"step-a", "step-b"}), fail_times=1, oom=True)
+    service = make_service(tmp_path, registry, runner)
+    progress: list[dict] = []
+    nodes = chain_nodes(tmp_path, registry, service, progress=progress)
+
+    result = nodes.run_pipeline_fn(nodes.prepare_run_fn(chain_state(tmp_path)))
+
+    assert result["run_result"]["exit_code"] == 0
+    assert [payload["percent"] for payload in progress] == [50, 100]
+
+
+# --- regression: the QC preflight revision stays executable -------------------
+
+
+def test_a_chain_session_runs_its_qc_preflight_before_the_chain(tmp_path: Path) -> None:
+    """The preflight plan is superseded by the chain plan but must still run."""
+    registry = write_registry(tmp_path / "pipelines")
+    runner = QCRunner()
+    service = make_service(tmp_path, registry, runner)
+    nodes = chain_nodes(tmp_path, registry, service, preflight_qc=True)
+
+    state = nodes.prepare_run_fn(chain_state(tmp_path))
+    result = nodes.qc_preflight_fn(state)
+
+    assert result.get("hitl_pending") is None
+    assert result["qc_preflight"]["verdict"] == "qc_pass"
+    assert [call["pipeline"] for call in runner.calls] == ["qc-fastq"]
+
+    chain_result = nodes.run_pipeline_fn(state)
+
+    assert chain_result["run_result"]["exit_code"] == 0
+    assert [call["pipeline"] for call in runner.calls] == ["qc-fastq", "step-a", "step-b"]
+
+
+# --- regression: a repaired lineage resumes without a spurious failure --------
+
+
+def test_re_entry_after_a_repair_executes_the_healed_revision(tmp_path: Path) -> None:
+    """A crash after the repair must not replay the superseded revision."""
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner(fail=frozenset({"step-b"}), fail_times=1, oom=True)
+    service = make_service(tmp_path, registry, runner)
+    nodes = chain_nodes(tmp_path, registry, service)
+    checkpoint = nodes.prepare_run_fn(chain_state(tmp_path))
+
+    first = nodes.run_pipeline_fn(dict(checkpoint))
+    assert first["run_result"]["exit_code"] == 0
+
+    # The crash happened before the node checkpointed: the state still names
+    # the original (now superseded) revision.
+    second = nodes.run_pipeline_fn(dict(checkpoint))
+
+    assert second["run_result"]["exit_code"] == 0
+    assert [step["status"] for step in second["run_result"]["steps"]] == ["ok", "ok"]
+    # The succeeded records are reused: no step was launched a third time.
+    assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b", "step-b"]
+
+
+# --- regression: the intervention record is truthful -------------------------
+
+
+def test_the_intervention_records_the_intended_change_as_not_applied(
+    tmp_path: Path,
+) -> None:
+    """The record shows what the strategy intended, marked as not applied."""
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner(fail=frozenset({"step-b"}), fail_times=1, oom=True)
+    service = make_service(tmp_path, registry, runner)
+    plan = service.compile_chain(load_chain_by_id(registry.path, "demo"))
+    service.save(plan)
+    published: list[dict] = []
+
+    service.execute_with_repairs(plan, on_intervention=published.append)
+
+    record = published[0]
+    assert record["strategy"] == "oom"
+    assert record["after"]["applied"] is False
+    # The strategy intent (a fresh OOM default of 4 GB) is recorded even though
+    # this plan revision cannot express it and re-runs the sealed step.
+    assert record["before"]["resources"] is None
+    assert record["after"]["resources"] == {"cpus": 1, "memory_gb": 4}
+    assert record["after"]["kind"] == "repair"

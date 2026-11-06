@@ -24,7 +24,7 @@ a plan, a RunRecord or a process by itself.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,7 @@ from loom.execution.models import (
     PlanRun,
     PlanStatus,
     PlanStep,
+    RunState,
     StepRun,
     StepStatus,
     seal_plan,
@@ -48,8 +49,13 @@ from loom.execution.models import (
 )
 from loom.execution.plan_store import PlanConflict, PlanStore
 from loom.healing.interventions import Intervention
-from loom.healing.strategies import build_failure_context, match_strategy
+from loom.healing.strategies import (
+    build_failure_context,
+    intended_request_change,
+    match_strategy,
+)
 from loom.registry.index import RegistryIndex
+from loom.registry.loader import load_pipeline
 from loom.server.store import SessionStore
 
 logger = logging.getLogger(__name__)
@@ -232,8 +238,15 @@ class PlanService:
         *,
         token: CancellationToken | None = None,
         on_step_done: Callable[[int, int, PlanStep, Any], None] | None = None,
+        allow_superseded: bool = False,
     ) -> PlanRun:
-        """Re-validate and execute one stored plan revision."""
+        """Re-validate and execute one stored plan revision.
+
+        allow_superseded replays a stored revision that is no longer the
+        session active one (the QC preflight is activated before the main
+        plan). The active-pointer guard still protects the main lineage: only
+        the preflight node passes it.
+        """
         validate_plan(plan, self._registry, self._workspace, self._input_roots)
         executor = PlanExecutor(
             self._ledger,
@@ -243,7 +256,12 @@ class PlanService:
             self._boot,
             input_roots=self._input_roots,
         )
-        return executor.execute(plan, token or CancellationToken(), on_step_done)
+        return executor.execute(
+            plan,
+            token or CancellationToken(),
+            on_step_done,
+            allow_superseded=allow_superseded,
+        )
 
     def execute_with_repairs(
         self,
@@ -255,7 +273,14 @@ class PlanService:
         on_intervention: Callable[[dict], None] | None = None,
         max_repairs: int = MAX_REPAIRS_PER_RUN,
     ) -> tuple[PlanRun, list[dict]]:
-        """Execute a plan, repairing matched failures in new revisions.
+        """Execute a plan lineage, repairing matched failures in new revisions.
+
+        The checkpointed plan is the lineage root. A resume may find the
+        lineage at a later revision (a repair became the active plan), so the
+        current revision is executed instead of the superseded checkpoint, and
+        the outcomes already recorded for the root steps are read back from the
+        ledger: the returned PlanRun always covers every step of the root plan
+        with its latest outcome and a status derived from them.
 
         A repair revision is activated only after the previous PlanRun returned
         (every step terminal). PlanStore refuses the activation while any
@@ -263,16 +288,20 @@ class PlanService:
         no new revision and no published intervention.
         """
         log = list(interventions or [])
-        original = plan
-        latest: dict[str, StepRun] = {}
-        run = self.execute(plan, token=token, on_step_done=on_step_done)
+        root = plan
+        latest = self.lineage_outcomes(root)
+        current = self.lineage_current(root)
+        run = self.execute(current, token=token, on_step_done=on_step_done)
         latest.update({step.step_id: step for step in run.steps})
         repairs = 0
-        while run.status is PlanStatus.FAILED and repairs < max_repairs:
-            repair = self.compose_repair(plan, run)
+        while (
+            self._projected_status(root, latest.values()) is PlanStatus.FAILED
+            and repairs < max_repairs
+        ):
+            repair = self.compose_repair(current, run)
             if repair is None:
                 break
-            records = self._intervention_records(plan, run, repair)
+            records = self._intervention_records(current, run, repair)
             try:
                 self.save(repair)
             except PlanConflict as exc:
@@ -282,58 +311,148 @@ class PlanService:
             if on_intervention is not None:
                 for record in records:
                     on_intervention(record)
-            plan = repair
-            run = self.execute(repair, token=token, on_step_done=on_step_done)
+            current = repair
+            # Progress belongs to the plan the session started: a repair
+            # revision would restart the bar (100 -> 50) for the same session.
+            run = self.execute(repair, token=token)
             latest.update({step.step_id: step for step in run.steps})
             repairs += 1
-        if repairs:
-            # A repair revision contains only the failed steps; the session
-            # projection keeps every original step with its latest outcome and
-            # reports the identity of the revision that finished the lineage.
-            run = PlanRun(
-                run_id=run.run_id,
-                plan_id=run.plan_id,
-                revision=run.revision,
-                session_id=run.session_id,
-                status=run.status,
-                steps=tuple(latest[step.id] for step in original.steps if step.id in latest),
-            )
-        return run, log
+        return self._project(root, run, latest), log
+
+    # -- lineage -------------------------------------------------------------
+
+    def lineage_current(self, plan: ExecutionPlan) -> ExecutionPlan:
+        """The revision of this lineage a resume must execute.
+
+        A repair revision becomes the session active plan, so the checkpointed
+        root is superseded. Executing the stored root would be refused by the
+        ledger (it is not active) and report a spurious failure, so a resume
+        continues the lineage at its current revision. A revision that is not
+        a repair of this plan is never substituted: the caller keeps the
+        checkpointed plan and fails closed.
+        """
+        active = self.active()
+        if active is None or active.plan_id == plan.plan_id:
+            return plan
+        if active.created_by != "repair":
+            return plan
+        step_ids = {step.id for step in plan.steps}
+        if not all(step.kind == "repair" and step.id in step_ids for step in active.steps):
+            return plan
+        return active
+
+    def lineage_outcomes(self, plan: ExecutionPlan) -> dict[str, StepRun]:
+        """The latest recorded outcome of every step of a plan lineage.
+
+        A repair revision carries only the failed steps, so the outcome of a
+        step that already succeeded lives in the ledger. Reading it back is
+        what lets a resumed session project the whole lineage without
+        re-executing or recompiling anything.
+        """
+        optional = {step.id: step.optional for step in plan.steps}
+        latest: dict[str, StepRun] = {}
+        for record in self._ledger.runs_for_session(self._session_id):
+            if record.step_id in optional:
+                latest[record.step_id] = _record_step_run(record, optional[record.step_id])
+        return latest
+
+    def _projected_status(self, plan: ExecutionPlan, steps: Iterable[StepRun]) -> PlanStatus:
+        """The lineage status derived from the projected steps.
+
+        A required step that failed or was skipped can never be hidden by a
+        later repair run: the status is computed from the whole projection, so
+        a chain with one failed required step fails even when another step was
+        healed successfully.
+        """
+        optional = {step.id: step.optional for step in plan.steps}
+        statuses = [step.status for step in steps]
+        if any(status is StepStatus.CANCELLED for status in statuses):
+            return PlanStatus.CANCELLED
+        if any(status is StepStatus.INTERRUPTED for status in statuses):
+            return PlanStatus.INTERRUPTED
+        required_failed = any(
+            step.status not in (StepStatus.SUCCEEDED, StepStatus.SUCCEEDED_WITH_WARNINGS)
+            for step in steps
+            if not optional.get(step.step_id, False)
+        )
+        if required_failed:
+            return PlanStatus.FAILED
+        if any(step.status is not StepStatus.SUCCEEDED for step in steps):
+            return PlanStatus.SUCCEEDED_WITH_WARNINGS
+        return PlanStatus.SUCCEEDED
+
+    def _project(
+        self,
+        plan: ExecutionPlan,
+        last: PlanRun,
+        latest: Mapping[str, StepRun],
+    ) -> PlanRun:
+        """Project the lineage into one PlanRun: root steps, latest outcomes.
+
+        A step with no recorded outcome never ran (it was skipped because a
+        dependency failed), so it projects as skipped; the status is derived
+        from the projection, never copied from the last run.
+        """
+        steps = tuple(
+            latest.get(step.id) or StepRun(step_id=step.id, status=StepStatus.SKIPPED)
+            for step in plan.steps
+        )
+        return PlanRun(
+            run_id=last.run_id,
+            plan_id=last.plan_id,
+            revision=last.revision,
+            session_id=last.session_id,
+            status=self._projected_status(plan, steps),
+            steps=steps,
+        )
 
     # -- repair composition --------------------------------------------------
 
     def compose_repair(self, plan: ExecutionPlan, run: PlanRun) -> ExecutionPlan | None:
         """Derive the repair revision of a failed plan run, or None.
 
-        Pure: no plan is stored and no intervention is published here. Only
-        failed steps whose failure a healing strategy recognises become repair
-        steps; a step whose inputs cannot be resolved from the succeeded runs
-        (a missing producer artifact) is left out rather than re-run against a
-        stale path.
+        Pure: no plan is stored and no intervention is published here. A repair
+        target is a failed step whose failure a healing strategy recognises,
+        plus every step that never ran because such a failure blocked it (a
+        repaired producer must let its dependents run, otherwise the lineage can
+        never complete). A step whose inputs cannot be resolved from a
+        *succeeded* producer is left out rather than re-run against a stale or
+        failed artifact.
         """
         if run.plan_id != plan.plan_id:
             raise ValueError(f"run {run.run_id} belongs to plan {run.plan_id}, not {plan.plan_id}")
         by_id = {step.id: step for step in plan.steps}
         runs = {step.step_id: step for step in run.steps}
-        failed = [
-            step
-            for step in plan.steps
-            if runs.get(step.id) is not None
-            and runs[step.id].status in (StepStatus.FAILED, StepStatus.FAILED_OPTIONAL)
-            and runs[step.id].run_id is not None
-            and self._matched_strategy(runs[step.id]) is not None
-        ]
-        if not failed:
-            return None
         # Repair steps are built in plan order: a dependent step may only keep a
         # $steps reference to a producer that is itself in the repair revision.
         repair_ids: set[str] = set()
+        parents: dict[str, str] = {}
         steps: list[PlanStep] = []
-        for step in failed:
-            repaired = self._repair_step(step, by_id, runs, repair_ids)
+        for step in plan.steps:
+            step_run = runs.get(step.id)
+            if step_run is None:
+                continue
+            parent: str | None
+            if step_run.status in (StepStatus.FAILED, StepStatus.FAILED_OPTIONAL):
+                if step_run.run_id is None or self._matched_strategy(step_run) is None:
+                    continue
+                parent = step_run.run_id
+            elif step_run.status is StepStatus.SKIPPED:
+                # A step that never ran because a dependency failed: it is
+                # repaired with the producer that blocked it.
+                parent = next(
+                    (parents[dep] for dep in self._dependencies(step, by_id) if dep in parents),
+                    None,
+                )
+            else:
+                continue
+            if parent is None:
+                continue
+            repaired = self._repair_step(step, by_id, runs, repair_ids, parent)
             if repaired is not None:
                 steps.append(repaired)
                 repair_ids.add(step.id)
+                parents[step.id] = parent
         if not steps:
             return None
         return seal_plan(
@@ -345,14 +464,24 @@ class PlanService:
             revision=self.next_revision(),
         )
 
+    def _dependencies(self, step: PlanStep, by_id: Mapping[str, PlanStep]) -> tuple[str, ...]:
+        """Explicit needs plus the implicit dependency of every $steps reference."""
+        deps = list(step.needs)
+        for raw in step.inputs.values():
+            reference = step_reference(raw)
+            if reference is not None and reference[0] not in deps:
+                deps.append(reference[0])
+        return tuple(dep for dep in deps if dep in by_id)
+
     def _repair_step(
         self,
         step: PlanStep,
         by_id: Mapping[str, PlanStep],
         runs: Mapping[str, StepRun],
         repair_ids: set[str],
+        parent_run_id: str,
     ) -> PlanStep | None:
-        """One failed step as a repair step with resolved cross-revision inputs."""
+        """One failed or blocked step as a repair step with resolved inputs."""
         inputs: dict[str, str] = {}
         for name, raw in step.inputs.items():
             reference = step_reference(raw)
@@ -372,6 +501,13 @@ class PlanService:
             )
             if contract is None or producer_run is None or not producer_run.work_dir:
                 return None
+            if producer_run.status not in (
+                StepStatus.SUCCEEDED,
+                StepStatus.SUCCEEDED_WITH_WARNINGS,
+            ):
+                # The artifact of a failed or interrupted run is never consumed
+                # by a repair, even when the bytes happen to exist on disk.
+                return None
             try:
                 matches = contract.resolve_matches(producer_run.work_dir)
             except (OSError, RuntimeError, ValueError):
@@ -379,11 +515,10 @@ class PlanService:
             if not matches:
                 return None
             inputs[name] = str(matches[0])
-        failed = runs[step.id]
         return step.model_copy(
             update={
                 "kind": "repair",
-                "parent_run_id": failed.run_id,
+                "parent_run_id": parent_run_id,
                 "needs": tuple(dep for dep in step.needs if dep in repair_ids),
                 "inputs": inputs,
             }
@@ -399,36 +534,103 @@ class PlanService:
     def _intervention_records(
         self, plan: ExecutionPlan, run: PlanRun, repair: ExecutionPlan
     ) -> list[dict]:
-        """One intervention record per repair step, describing the new revision."""
+        """One truthful intervention per matched failure of the repaired run.
+
+        The repair revision re-runs the sealed step: validate_plan pins its
+        params and resources to the manifest, so a strategy resource change
+        cannot be applied inside the plan. The record therefore publishes the
+        change the strategy intended and states explicitly that this revision
+        does not apply it (the plan model cannot express it; Task 6b owns that).
+        """
         runs = {step.step_id: step for step in run.steps}
+        repair_ids = {step.id for step in repair.steps}
         records: list[dict] = []
-        for step in repair.steps:
-            failed = runs[step.id]
-            strategy = self._matched_strategy(failed)
+        for step in plan.steps:
+            step_run = runs.get(step.id)
+            if step_run is None or step.id not in repair_ids:
+                continue
+            if step_run.status not in (StepStatus.FAILED, StepStatus.FAILED_OPTIONAL):
+                continue
+            strategy = self._matched_strategy(step_run)
             if strategy is None:
                 continue
-            records.append(
-                Intervention(
-                    type=strategy.intervention_type,
-                    strategy=strategy.name,
-                    before={
-                        "pipeline": step.pipeline,
-                        "params": dict(step.params),
-                        "resources": {"memory_gb": step.resources.memory_gb},
-                        "run_id": failed.run_id,
-                        "work_dir": failed.work_dir,
-                        "exit_code": failed.exit_code,
-                        "error": failed.error,
-                    },
-                    after={
-                        "plan_id": repair.plan_id,
-                        "revision": repair.revision,
-                        "step": step.id,
-                        "kind": step.kind,
-                        "parent_run_id": step.parent_run_id,
-                        "params": dict(step.params),
-                        "resources": {"memory_gb": step.resources.memory_gb},
-                    },
-                ).as_dict()
-            )
+            before, after = self._intended_change(step, strategy)
+            record = Intervention(
+                type=strategy.intervention_type,
+                strategy=strategy.name,
+                before={
+                    **before,
+                    "run_id": step_run.run_id,
+                    "work_dir": step_run.work_dir,
+                    "exit_code": step_run.exit_code,
+                    "error": step_run.error,
+                },
+                after={
+                    **after,
+                    "plan_id": repair.plan_id,
+                    "revision": repair.revision,
+                    "steps": [item.id for item in repair.steps],
+                    "kind": "repair",
+                    "parent_run_id": step_run.run_id,
+                    # Explicit: the strategy intent is recorded, the sealed plan
+                    # is not mutated, so this revision re-runs the step without
+                    # applying the change (the plan model cannot express it).
+                    "applied": False,
+                },
+            ).as_dict()
+            records.append(record)
         return records
+
+    def _intended_change(
+        self, step: PlanStep, strategy: Any
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """The before/after descriptors of the change the strategy intends."""
+        fallback = {
+            "pipeline": step.pipeline,
+            "params": dict(step.params),
+            "resources": {"memory_gb": step.resources.memory_gb},
+            "metadata": {},
+        }
+        try:
+            spec = (
+                load_pipeline(step.source)
+                if step.source
+                else self._registry.require_runnable(step.pipeline)
+            )
+        except (KeyError, OSError, ValueError):
+            return dict(fallback), dict(fallback)
+        return intended_request_change(strategy, spec, step.params)
+
+
+def _record_step_run(record: RunRecord, optional: bool) -> StepRun:
+    """Project a stored RunRecord into the PlanRun step shape."""
+    detail = record.result if isinstance(record.result, Mapping) else {}
+    error_code = detail.get("error_code")
+    error = record.error or detail.get("error")
+    return StepRun(
+        step_id=record.step_id,
+        status=_record_status(record, optional),
+        run_id=record.run_id,
+        work_dir=record.work_dir,
+        exit_code=record.exit_code,
+        error_code=str(error_code) if error_code else None,
+        error=str(error) if error else None,
+    )
+
+
+def _record_status(record: RunRecord, optional: bool) -> StepStatus:
+    """The step status of one terminal (or still open) RunRecord.
+
+    An open record is never success: it projects as interrupted so the lineage
+    fails closed until recovery reconciles it (Task 8).
+    """
+    state = record.state
+    if state is RunState.SUCCEEDED:
+        return StepStatus.SUCCEEDED
+    if state is RunState.ACCEPTED_WITHOUT_EXIT_CODE:
+        return StepStatus.SUCCEEDED_WITH_WARNINGS
+    if state is RunState.CANCELLED:
+        return StepStatus.CANCELLED
+    if state is RunState.FAILED:
+        return StepStatus.FAILED_OPTIONAL if optional else StepStatus.FAILED
+    return StepStatus.INTERRUPTED
