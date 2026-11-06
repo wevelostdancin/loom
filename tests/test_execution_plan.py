@@ -951,11 +951,13 @@ def test_compilers_never_call_a_runner(
         calls.append("runner")
         raise AssertionError("a compiler must not launch a runner")
 
-    import loom.app.runner as app_runner
+    import loom.execution.nextflow_runner as step_runner
     import loom.runner.nextflow as nextflow_runner
 
+    # The only two places a launch could be reached from: the low-level
+    # definition and the execution layer that imports it by name.
     monkeypatch.setattr(nextflow_runner, "run_pipeline", _explode)
-    monkeypatch.setattr(app_runner, "default_runner_fn", _explode)
+    monkeypatch.setattr(step_runner, "run_pipeline", _explode)
 
     (workspace / "reads.fastq").write_text("ACGT")
     spec = make_spec("side-effect-free")

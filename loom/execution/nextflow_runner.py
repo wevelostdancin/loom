@@ -35,6 +35,7 @@ from loom.runner.nextflow import (
     PipelineRunRequest,
     cancel,
     detect_run_state,
+    get_active_run,
     process_cmdline,
     run_pipeline,
     unregister_run,
@@ -48,6 +49,7 @@ __all__ = [
     "LAUNCH_LOCK",
     "NextflowStepRunner",
     "PipelineRegistry",
+    "cancel_live_run",
     "cancel_work_dir",
     "process_start_time",
 ]
@@ -236,6 +238,22 @@ def _wait_until_dead(meta: Mapping[str, object], timeout_s: float) -> bool:
     return _launch_liveness(meta) == "dead"
 
 
+def cancel_live_run(run_id: str) -> bool:
+    """Cancel a run this process launched, by its executor run id.
+
+    The session service keeps the live run id of a plan step for shutdown and
+    batch cancel, and the low-level registry is keyed by that same id. Going
+    through the execution layer keeps the low-level runner module out of the
+    server: an unknown id is a no-op (the run finished, or another process
+    owns it) and never an error.
+    """
+    handle = get_active_run(run_id)
+    if handle is None:
+        return False
+    cancel(handle)
+    return True
+
+
 def cancel_work_dir(
     work_dir: str | Path,
     *,
@@ -297,8 +315,9 @@ class NextflowStepRunner:
         registry: Resolves a step's pipeline name to its runnable spec.
         config: Nextflow binary/profile/work-root settings.
         session_id: Session the run belongs to (recorded in the request).
-        reference: Reference entry for pipelines that require one; Task 6
-            wires the session's resolved reference.
+        reference: Reference entry for pipelines that require one. A step whose
+            pipeline does not require a reference never receives it, even when
+            the session resolved one (a chain mixes pipelines).
         run_timeout_s: Wall-clock cap for one launch; None takes the value of
             config.run_timeout_s (which the session service fills from
             LOOM_RUN_TIMEOUT_SECONDS). A timed-out run is cancelled and reaped,
@@ -411,11 +430,16 @@ class NextflowStepRunner:
                     error=f"cannot record the launch intent: {exc}",
                 )
             try:
+                spec = self._pipeline_for(step)
                 request = PipelineRunRequest(
-                    pipeline=self._pipeline_for(step),
+                    pipeline=spec,
                     params=dict(step.params),
                     inputs=dict(inputs),
-                    reference=self._reference,
+                    # A step only receives the session reference when its
+                    # pipeline requires one: an unrelated chain step must not
+                    # get a block it never asked for (the runner warns about
+                    # it and the pipeline may misread it).
+                    reference=self._reference if spec.reference_required else None,
                     session_id=self._session_id,
                 )
                 handle = run_pipeline(

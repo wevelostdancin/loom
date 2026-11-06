@@ -1,204 +1,312 @@
-"""The run_pipeline tool: launch a registered pipeline (spec §6).
+"""The agent's plan tools: run_plan and read_run (spec section 6).
 
-The launcher is injected, so tests use a fake and the real wiring stays in
-the runner service; inputs are confined to the session workspace.
+A model proposal is compiled by the server into an immutable ExecutionPlan,
+saved through PlanStore and executed by the one PlanExecutor; the tool never
+launches a process itself. Identity, limits and policy are server-owned, so a
+proposal cannot inject them (extra="forbid" refuses the attempt outright).
+
+read_run is the read side of the same ledger: the status, the per-step exit
+codes, the frozen outputs and a bounded log tail of a run the session owns.
 """
 
 from __future__ import annotations
 
-import time
-from collections.abc import Callable, Mapping
+import os
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
-from loom.agent.tools.base import (
-    ToolArgs,
-    ToolEffect,
-    ToolRegistry,
-    ToolResult,
-    ToolSpec,
-)
+from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.execution.executor import StepExecution
+from loom.execution.ledger import RunNotFound, RunRecord
+from loom.execution.models import PlanProposal, PlanRun, PlanStatus, PlanStep, StepStatus
+from loom.execution.plan_store import PlanConflict
+from loom.execution.service import PlanService
 
-__all__ = ["PipelineTools"]
+__all__ = [
+    "INVALID_PLAN",
+    "MAX_LOG_CHARS",
+    "PLAN_CONFLICT",
+    "PLAN_FAILED",
+    "UNKNOWN_RUN",
+    "PipelineTools",
+    "ReadRunArgs",
+    "RunPlanArgs",
+]
 
-#: (pipeline name, params, resolved inputs) -> run id
-Launch = Callable[[str, Mapping[str, Any], Mapping[str, str]], str]
-#: run id -> object with status/exit_code/error (or None when unknown)
-StatusOf = Callable[[str], Any]
-LogsOf = Callable[[str], str]
+#: The proposal cannot become a plan (unknown pipeline, bad params, bad graph).
+INVALID_PLAN = "invalid_plan"
+#: The session already has an open RunRecord: a new revision must wait.
+PLAN_CONFLICT = "plan_conflict"
+#: The plan ran but did not succeed; the per-step detail travels in data.
+PLAN_FAILED = "plan_failed"
+#: No RunRecord with this id belongs to this session.
+UNKNOWN_RUN = "unknown_run"
 
-_TERMINAL = frozenset({"done", "failed", "cancelled"})
-_MAX_LOG_CHARS = 20_000
+#: How much of a run log the model sees (the file itself stays on disk).
+MAX_LOG_CHARS = 4_000
+
+#: (completed, total, step, execution) of one finished step attempt.
+StepDone = Callable[[int, int, PlanStep, StepExecution], None]
+#: One repair revision published to the session.
+Intervention = Callable[[dict], None]
 
 
-class RunPipelineArgs(ToolArgs):
-    pipeline: str = Field(description="Registry name from the known-pipeline list.")
-    params: dict[str, Any] = Field(
-        default_factory=dict,
-        description="Manifest parameter overrides, e.g. min_quality / min_length.",
-    )
-    inputs: dict[str, str] = Field(
-        default_factory=dict,
+class RunPlanArgs(ToolArgs):
+    """The only thing the model may send: a declarative plan proposal."""
+
+    proposal: PlanProposal = Field(
         description=(
-            "Input name -> path: the selected data directory or an earlier "
-            "step's output (the work dir is printed by read_logs)."
-        ),
+            "Plan to run: {goal, steps: [{id, pipeline, inputs, params, needs, "
+            "optional}]}. Inputs are paths (the data dir or an earlier run's "
+            "output); params are manifest parameters."
+        )
     )
 
 
-class WaitRunArgs(ToolArgs):
-    run_id: str
-    timeout_s: int | float = 30
+class ReadRunArgs(ToolArgs):
+    """A run id the session owns (from run_plan)."""
+
+    run_id: str = Field(
+        min_length=1,
+        description="Run id from run_plan (or one of its steps).",
+    )
 
 
-class ReadLogsArgs(ToolArgs):
-    run_id: str
+def _proposal_error(exc: ValidationError) -> str:
+    """Compact, model-readable rendering of a proposal validation failure."""
+    details = []
+    for error in exc.errors():
+        location = ".".join(str(part) for part in error["loc"]) or "proposal"
+        details.append(f"{location}: {error['msg']}")
+    return f"invalid proposal ({'; '.join(details)})"
+
+
+def _record_detail(record: RunRecord) -> tuple[str | None, str | None]:
+    """The failure detail a RunRecord carries (the executor stores it in result)."""
+    detail = record.result if isinstance(record.result, Mapping) else {}
+    error_code = detail.get("error_code")
+    error = record.error or detail.get("error")
+    return (
+        str(error_code) if error_code else None,
+        str(error) if error else None,
+    )
+
+
+def _log_tail(work_dir: str | None) -> str:
+    """The last MAX_LOG_CHARS characters of the attempt's runner.log, or ''."""
+    if not work_dir:
+        return ""
+    path = Path(work_dir) / "runner.log"
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - MAX_LOG_CHARS))
+            raw = handle.read()
+    except OSError:
+        return ""
+    return raw.decode("utf-8", errors="replace")[-MAX_LOG_CHARS:]
 
 
 class PipelineTools:
-    """run_pipeline bound to one set of known pipelines and one workspace."""
+    """run_plan/read_run bound to one session's PlanService."""
 
     def __init__(
         self,
         *,
-        known_pipelines: set[str] | frozenset[str],
-        workspace: str | Path,
-        launch: Launch,
-        status_of: StatusOf | None = None,
-        logs_of: LogsOf | None = None,
-        input_roots: tuple[Path, ...] = (),
+        plan_service: PlanService,
+        on_step_done: StepDone | None = None,
+        on_intervention: Intervention | None = None,
     ) -> None:
-        self.pipelines = frozenset(known_pipelines)
-        self.workspace = Path(workspace).resolve()
-        self.input_roots = tuple(Path(item).resolve() for item in input_roots)
-        self.launch = launch
-        self.status_of = status_of
-        self.logs_of = logs_of
+        self._service = plan_service
+        self._on_step_done = on_step_done
+        self._on_intervention = on_intervention
 
-    def _inputs(self, raw: Any) -> dict[str, str]:
-        if raw is None:
-            return {}
-        if not isinstance(raw, Mapping):
-            raise ValueError("inputs must be a mapping of name -> path")
-        checked: dict[str, str] = {}
-        for key, value in raw.items():
-            if not isinstance(value, str) or not value:
-                raise ValueError(f"input {key!r} must be a path string")
-            candidate = Path(value)
-            if not candidate.is_absolute():
-                candidate = self.workspace / candidate
-            resolved = candidate.resolve()
-            allowed = (self.workspace, *self.input_roots)
-            if not any(resolved == root or root in resolved.parents for root in allowed):
-                raise ValueError(f"input {key!r} is outside the allowed roots: {value!r}")
-            if not resolved.exists():
-                raise ValueError(f"input {key!r} does not exist: {value!r}")
-            checked[str(key)] = str(resolved)
-        return checked
+    # -- run_plan -------------------------------------------------------------
 
-    def run_pipeline(self, args: Mapping[str, Any]) -> ToolResult:
-        name = args.get("pipeline")
-        if not isinstance(name, str) or not name:
-            return ToolResult(ok=False, error="pipeline is required")
-        if name not in self.pipelines:
-            return ToolResult(
-                ok=False, error=f"unknown pipeline {name!r}: known {sorted(self.pipelines)}"
+    def run_plan(self, args: Mapping[str, Any]) -> ToolResult:
+        """Compile, save and execute a proposal through the one executor."""
+        try:
+            proposal = PlanProposal.model_validate(args.get("proposal"))
+        except ValidationError as exc:  # the dispatcher validates first: defense in depth
+            return ToolResult(ok=False, error_code=INVALID_PLAN, error=_proposal_error(exc))
+        try:
+            plan = self._service.compile_proposal(proposal)
+        except (KeyError, ValueError) as exc:
+            return ToolResult(ok=False, error_code=INVALID_PLAN, error=f"invalid plan: {exc}")
+        try:
+            self._service.save(plan)
+        except PlanConflict as exc:
+            # An open RunRecord of this session blocks a new revision: the
+            # model must read the run, not start a second side effect.
+            return ToolResult(ok=False, error_code=PLAN_CONFLICT, error=str(exc))
+        try:
+            run, interventions = self._service.execute_with_repairs(
+                plan,
+                on_step_done=self._on_step_done,
+                on_intervention=self._on_intervention,
             )
-        params = args.get("params") or {}
-        if not isinstance(params, Mapping):
-            return ToolResult(ok=False, error="params must be an object")
-        try:
-            inputs = self._inputs(args.get("inputs"))
-        except ValueError as exc:
-            return ToolResult(ok=False, error=str(exc))
-        try:
-            run_id = self.launch(name, dict(params), inputs)
-        except Exception as exc:  # a queue/runner error is a result, not a crash
-            return ToolResult(ok=False, error=f"launch failed: {exc}")
-        return ToolResult(ok=True, output=f"запущен {name}, run_id={run_id}", run_id=run_id)
+        except Exception as exc:  # a refused execution is a result, not a crash
+            return ToolResult(
+                ok=False, error_code=PLAN_FAILED, error=f"plan execution failed: {exc}"
+            )
+        return self._plan_result(run, interventions)
 
-    def wait_run(self, args: Mapping[str, Any]) -> ToolResult:
-        run_id = args.get("run_id")
-        if not isinstance(run_id, str) or not run_id:
-            return ToolResult(ok=False, error="run_id is required")
-        if self.status_of is None:
-            return ToolResult(ok=False, error="run tracking is not configured")
-        raw_timeout = args.get("timeout_s", 30)
-        timeout = min(float(raw_timeout), 120.0) if isinstance(raw_timeout, int | float) else 30.0
-        deadline = time.monotonic() + max(timeout, 0.0)
-        while True:
-            state = self.status_of(run_id)
-            if state is None:
-                return ToolResult(ok=False, error=f"unknown run id {run_id!r}")
-            status = getattr(state, "status", "running")
-            if status in _TERMINAL:
-                if status != "done":
-                    error = getattr(state, "error", None)
-                    exit_code = getattr(state, "exit_code", None)
-                    detail = (
-                        f": {error}"
-                        if error
-                        else (f" (exit code {exit_code})" if exit_code is not None else "")
-                    )
-                    return ToolResult(ok=False, error=f"run {run_id} {status}{detail}")
-                return ToolResult(ok=True, output=f"run {run_id}: done", run_id=run_id)
-            if time.monotonic() >= deadline:
-                return ToolResult(ok=False, error=f"timeout: run {run_id} is still {status}")
-            time.sleep(0.05)
+    def _plan_result(self, run: PlanRun, interventions: Sequence[dict]) -> ToolResult:
+        """Project one PlanRun into the model-facing result."""
+        steps = [
+            {
+                "id": step.step_id,
+                "status": step.status.value,
+                "run_id": step.run_id,
+                "work_dir": step.work_dir,
+                "exit_code": step.exit_code,
+                "error_code": step.error_code,
+                "error": step.error,
+            }
+            for step in run.steps
+        ]
+        run_id = next((step.run_id for step in run.steps if step.run_id), None)
+        data: dict[str, Any] = {
+            "plan_id": run.plan_id,
+            "revision": run.revision,
+            "run_id": run_id,
+            "status": run.status.value,
+            "steps": steps,
+            "interventions": list(interventions),
+        }
+        summary = f"plan {run.plan_id} rev {run.revision}: {run.status.value}"
+        if steps:
+            summary += "; steps: " + ", ".join(f"{step['id']}={step['status']}" for step in steps)
+        succeeded = run.status in (PlanStatus.SUCCEEDED, PlanStatus.SUCCEEDED_WITH_WARNINGS)
+        if succeeded:
+            return ToolResult(ok=True, output=summary, summary=summary, data=data, run_id=run_id)
+        failed = next(
+            (
+                step
+                for step in run.steps
+                if step.status in (StepStatus.FAILED, StepStatus.FAILED_OPTIONAL)
+            ),
+            None,
+        )
+        if failed is not None:
+            error = (
+                f"plan failed at step {failed.step_id!r}"
+                f" ({failed.error_code or failed.status.value})"
+                + (f": {failed.error}" if failed.error else "")
+            )
+        else:
+            error = f"plan {run.status.value}"
+        return ToolResult(
+            ok=False,
+            error_code=PLAN_FAILED,
+            error=error,
+            summary=summary,
+            data=data,
+            run_id=run_id,
+        )
 
-    def read_logs(self, args: Mapping[str, Any]) -> ToolResult:
-        run_id = args.get("run_id")
-        if not isinstance(run_id, str) or not run_id:
-            return ToolResult(ok=False, error="run_id is required")
-        if self.logs_of is None:
-            return ToolResult(ok=False, error="run logs are not configured")
-        if self.status_of is not None:
-            state = self.status_of(run_id)
-            if state is None:
-                return ToolResult(ok=False, error=f"unknown run id {run_id!r}")
-            if getattr(state, "status", "running") == "running":
-                return ToolResult(ok=False, error=f"run {run_id} is still running; wait for it")
-        text = self.logs_of(run_id)
-        if len(text) > _MAX_LOG_CHARS:
-            text = text[-_MAX_LOG_CHARS:]
-        return ToolResult(ok=True, output=text, run_id=run_id)
+    # -- read_run -------------------------------------------------------------
+
+    def read_run(self, args: Mapping[str, Any]) -> ToolResult:
+        """Status, exit codes, outputs and a bounded log tail of one run."""
+        run_id = str(args.get("run_id") or "")
+        try:
+            record = self._service.record(run_id)
+        except RunNotFound:
+            return ToolResult(ok=False, error_code=UNKNOWN_RUN, error=f"unknown run id {run_id!r}")
+        steps = [self._record_entry(item) for item in self._revision_records(record)]
+        error_code, error = _record_detail(record)
+        data: dict[str, Any] = {
+            "run_id": record.run_id,
+            "session_id": record.session_id,
+            "plan_id": record.plan_id,
+            "revision": record.revision,
+            "step_id": record.step_id,
+            "attempt": record.attempt,
+            "state": record.state.value,
+            "verification": record.verification_state.value,
+            "exit_code": record.exit_code,
+            "work_dir": record.work_dir,
+            "error_code": error_code,
+            "error": error,
+            "outputs": self._outputs(record),
+            "steps": steps,
+            "log_tail": _log_tail(record.work_dir),
+        }
+        summary = f"run {run_id}: {record.state.value}"
+        if record.exit_code is not None:
+            summary += f" (exit code {record.exit_code})"
+        if steps:
+            summary += "; steps: " + ", ".join(
+                f"{step['step_id']}={step['state']}" for step in steps
+            )
+        if error:
+            summary += f"; error: {error}"
+        return ToolResult(ok=True, output=summary, summary=summary, data=data, run_id=run_id)
+
+    def _revision_records(self, record: RunRecord) -> list[RunRecord]:
+        """Latest record per step of the run's plan revision (the plan lineage)."""
+        latest: dict[str, RunRecord] = {}
+        for item in self._service.records():
+            if item.plan_id != record.plan_id or item.revision != record.revision:
+                continue
+            latest[item.step_id] = item
+        return list(latest.values())
+
+    def _record_entry(self, record: RunRecord) -> dict[str, Any]:
+        error_code, error = _record_detail(record)
+        return {
+            "step_id": record.step_id,
+            "attempt": record.attempt,
+            "state": record.state.value,
+            "verification": record.verification_state.value,
+            "exit_code": record.exit_code,
+            "work_dir": record.work_dir,
+            "outputs": self._outputs(record),
+            "error_code": error_code,
+            "error": error,
+        }
+
+    @staticmethod
+    def _outputs(record: RunRecord) -> list[dict[str, str]]:
+        """The frozen outputs as absolute paths (what a chained step can consume)."""
+        if not record.outputs:
+            return []
+        return [
+            {"path": str(Path(record.work_dir) / relative), "sha256": str(digest)}
+            for relative, digest in sorted(record.outputs.items())
+        ]
+
+    # -- registry -------------------------------------------------------------
 
     def register(self, registry: ToolRegistry) -> None:
-        known = ", ".join(sorted(self.pipelines)) or "none"
         registry.register(
             ToolSpec(
-                name="run_pipeline",
+                name="run_plan",
                 description=(
-                    "Launch a registered pipeline on workspace inputs; returns a run id. "
-                    f"Known pipelines: {known}."
+                    "Compile and run a plan on workspace inputs; returns the plan "
+                    "id, a run id and every step's status/exit code/work dir. "
+                    "Inputs are paths: the data directory or a previous run's "
+                    "output path from read_run."
                 ),
                 effect=ToolEffect.COMPUTE,
-                args_model=RunPipelineArgs,
-                run=self.run_pipeline,
+                args_model=RunPlanArgs,
+                run=self.run_plan,
             )
         )
-        if self.status_of is not None:
-            registry.register(
-                ToolSpec(
-                    name="wait_run",
-                    description=(
-                        "Wait until a launched run is done or failed (bounded timeout; "
-                        "pass timeout_s close to 120 for a real Nextflow run)."
-                    ),
-                    effect=ToolEffect.READ,
-                    args_model=WaitRunArgs,
-                    run=self.wait_run,
-                )
+        registry.register(
+            ToolSpec(
+                name="read_run",
+                description=(
+                    "Read a run: status, per-step exit codes and output paths, "
+                    "plus the log tail. Use the output paths to chain the next step."
+                ),
+                effect=ToolEffect.READ,
+                args_model=ReadRunArgs,
+                run=self.read_run,
             )
-        if self.logs_of is not None:
-            registry.register(
-                ToolSpec(
-                    name="read_logs",
-                    description="Read a run's log tail and its published result files.",
-                    effect=ToolEffect.READ,
-                    args_model=ReadLogsArgs,
-                    run=self.read_logs,
-                )
-            )
+        )

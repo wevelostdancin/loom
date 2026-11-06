@@ -17,7 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
-import loom.runner.nextflow as nextflow_module
+import loom.execution.nextflow_runner as step_runner_module
 import loom.server.api as api_module
 from loom.core.config import LoomConfig
 from loom.queue.batch import batch_summary, cancel_batch, create_batch
@@ -430,7 +430,8 @@ def test_cancel_batch_running_cancels_nextflow(
     """§9.1: a running element is cancelled through the live Nextflow handle."""
     runner = BlockingRunner()
     service = make_service(store, config, runner)
-    batch = create_batch(store, [analysis_yaml("r1")])
+    # The creator declares the runtime, like the API batch route does.
+    batch = create_batch(store, [analysis_yaml("r1")], runtimes=["graph"])
     session_id = batch.session_ids[0]
     run_once(store, service, config)
     assert store.get_session(session_id)["status"] == "running"
@@ -443,8 +444,10 @@ def test_cancel_batch_running_cancels_nextflow(
 
     cancelled: list[object] = []
     fake_handle = object()
-    monkeypatch.setattr(nextflow_module, "get_active_run", lambda run_id: fake_handle)
-    monkeypatch.setattr(nextflow_module, "cancel", lambda handle: cancelled.append(handle))
+    # The service reaches the process layer through the execution layer only,
+    # so that is the seam a test can intercept (the import-graph guard pins it).
+    monkeypatch.setattr(step_runner_module, "get_active_run", lambda run_id: fake_handle)
+    monkeypatch.setattr(step_runner_module, "cancel", lambda handle: cancelled.append(handle))
 
     result = cancel_batch(store, service, batch.batch_id)
     assert result == {"batch_id": batch.batch_id, "cancelled": 1}

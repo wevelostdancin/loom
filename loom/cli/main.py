@@ -189,9 +189,8 @@ def _execute_analysis(
     API uses. HITL pauses are resolved interactively through the service;
     the report is read from the artifact store at the end.
     """
-    from loom.agent.nextflow_worker import build_pipeline_launcher
     from loom.queue.worker import INTERACTIVE_PRIORITY, run_once
-    from loom.server.runner_service import SessionRunnerService
+    from loom.server.runner_service import SessionRunnerService, session_runtime
     from loom.server.store import SessionStore
 
     # spec.session is a human-readable label; the session_id (checkpointer
@@ -208,7 +207,6 @@ def _execute_analysis(
             config,
             llm=_build_llm(config),
             step_runner=_build_step_runner(config),
-            pipeline_launcher=build_pipeline_launcher(config),
         )
         store.create_session(
             session_id,
@@ -219,6 +217,8 @@ def _execute_analysis(
             mode="reproduce" if spec.pipeline else "explore",
             actor=config.actor,
             pipeline_name=spec.pipeline,
+            # The CLI declares the runtime the same way the API does.
+            runtime=session_runtime(config, agent_mode=config.agent_mode, chain=spec.chain),
         )
         store.enqueue(session_id, INTERACTIVE_PRIORITY)
         run_once(store, service, config)  # worker dispatch — same as the server
@@ -669,7 +669,6 @@ def worker(
     Used by docker-compose to scale workers independently of the API
     process; both share the durable sqlite queue (§11).
     """
-    from loom.agent.nextflow_worker import build_pipeline_launcher
     from loom.queue.worker import worker_loop
     from loom.server.api import configure_json_logging
     from loom.server.runner_service import SessionRunnerService
@@ -678,8 +677,8 @@ def worker(
     configure_json_logging()  # T15: one-JSON-per-line logs
     config = LoomConfig()
     store = SessionStore(config.db_path)
-    # The worker owns the agent's Nextflow launches (docs/agent-auto.md §6).
-    service = SessionRunnerService(store, config, pipeline_launcher=build_pipeline_launcher(config))
+    # The worker drives both runtimes through the one plan executor.
+    service = SessionRunnerService(store, config)
     try:
         worker_loop(store, service, config, interval_s=interval_s)
     finally:

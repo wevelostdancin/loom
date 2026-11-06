@@ -142,8 +142,10 @@ CREATE TABLE IF NOT EXISTS sessions (
   -- active immutable plan revision a recovery loads without replanning (§4.3)
   active_plan_id TEXT,
   active_plan_revision INTEGER,
-  -- agent | graph; written before a drive, never inferred (spec §4.2)
-  runtime TEXT NOT NULL DEFAULT 'graph'
+  -- agent | graph; written by the creator before a drive, never inferred
+  -- (spec §4.2). NULL is representable on purpose: the drive fails closed on a
+  -- row whose creator never declared a runtime instead of guessing one.
+  runtime TEXT DEFAULT 'graph'
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_batch ON sessions (batch_id);
@@ -435,7 +437,10 @@ def _migrate_sessions_add_pilot_columns(conn: sqlite3.Connection) -> None:
 _EXECUTION_COLUMNS: dict[str, str] = {
     "active_plan_id": "TEXT",
     "active_plan_revision": "INTEGER",
-    "runtime": "TEXT NOT NULL DEFAULT 'graph'",
+    # Existing rows become 'graph': nothing that ran before can claim the agent
+    # path. The column stays nullable so a creator that never declared a runtime
+    # leaves a row the drive refuses to guess about.
+    "runtime": "TEXT DEFAULT 'graph'",
 }
 
 
@@ -747,7 +752,7 @@ class SessionStore:
         actor: str | None = None,
         pipeline_name: str | None = None,
         agent_mode: str = "auto",
-        runtime: str = "graph",
+        runtime: str | None = "graph",
     ) -> None:
         """Insert a new session row with ``status='pending'``.
 
@@ -756,9 +761,11 @@ class SessionStore:
         explicitly non-authoritative. ``agent_mode`` is the run mode the operator
         picked (docs/agent-auto.md §4); it stays fixed for the session's life.
         ``runtime`` (agent|graph) is written with the row, so recovery routes on
-        the recorded marker instead of guessing (spec §4.2).
+        the recorded marker instead of guessing (spec §4.2). None records "the
+        creator did not declare one": the drive then stops for a human instead
+        of choosing a path.
         """
-        if runtime not in SESSION_RUNTIMES:
+        if runtime is not None and runtime not in SESSION_RUNTIMES:
             raise ValueError(
                 f"invalid runtime {runtime!r}: expected one of {sorted(SESSION_RUNTIMES)}"
             )
@@ -796,6 +803,30 @@ class SessionStore:
                 "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
             ).fetchone()
         return dict(row) if row is not None else None
+
+    @_rollback_on_error
+    def set_runtime(self, session_id: str, runtime: str) -> None:
+        """Record which runtime drives the session (agent|graph).
+
+        Written by the creator (creation) or by the enqueue path once the
+        manifest is known; a resume reads it instead of inferring a path
+        (spec §4.2).
+
+        Raises:
+            ValueError: An unknown runtime name or session.
+        """
+        if runtime not in SESSION_RUNTIMES:
+            raise ValueError(
+                f"invalid runtime {runtime!r}: expected one of {sorted(SESSION_RUNTIMES)}"
+            )
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE sessions SET runtime = ?, updated_at = ? WHERE session_id = ?",
+                (runtime, _now(), session_id),
+            )
+            self._commit()
+        if cursor.rowcount == 0:
+            raise ValueError(f"unknown session: {session_id}")
 
     @_rollback_on_error
     def update_task(
@@ -885,13 +916,21 @@ class SessionStore:
         priority: int,
         modes: list[str] | None = None,
         pipelines: list[str | None] | None = None,
+        runtimes: list[str] | None = None,
         actor: str | None = None,
     ) -> None:
         """Insert N sessions and their queue rows in ONE transaction (§9.1).
 
         A failure halfway through a batch must not leave orphaned sessions in
         the queue: either the whole batch exists or none of it does.
+        ``runtimes`` records each element's agent|graph decision, exactly like
+        create_session: the batch path must not leave the drive guessing.
         """
+        for runtime in runtimes or []:
+            if runtime not in SESSION_RUNTIMES:
+                raise ValueError(
+                    f"invalid runtime {runtime!r}: expected one of {sorted(SESSION_RUNTIMES)}"
+                )
         now = _now()
         with self._lock:
             try:
@@ -899,7 +938,7 @@ class SessionStore:
                     self._conn.execute(
                         "INSERT INTO sessions (session_id, batch_id, source, task_text,"
                         " analysis_yaml, status, created_at, updated_at, mode, actor,"
-                        " pipeline_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        " pipeline_name, runtime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             session_id,
                             batch_id,
@@ -912,6 +951,7 @@ class SessionStore:
                             (modes[index] if modes else "explore"),
                             actor,
                             pipelines[index] if pipelines else None,
+                            runtimes[index] if runtimes else None,
                         ),
                     )
                     self._conn.execute(

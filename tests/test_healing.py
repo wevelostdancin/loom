@@ -10,7 +10,6 @@ state and publishes ``intervention`` events on the SSE stream.
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
 
@@ -21,7 +20,6 @@ from langchain_core.messages import AIMessage
 
 from loom.core.config import NextflowConfig
 from loom.healing.interventions import Intervention, InterventionType
-from loom.healing.orchestration import heal_with_strategies
 from loom.healing.strategies import (
     DEFAULT_STRATEGIES,
     FailureContext,
@@ -36,7 +34,7 @@ from loom.registry.loader import AnalysisSpec, PipelineSpec
 from loom.runner.nextflow import PipelineRunRequest
 from loom.server import events as events_module
 from loom.server.api import create_app
-from loom.server.runner_service import RunResult, SessionRunnerService
+from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
 from tests.test_runner_service import wait_for_status
@@ -87,33 +85,11 @@ def make_failure(
     return FailureContext(exit_code=exit_code, stderr_tail=tail, trace_events=trace or [])
 
 
-class FakeHealingRunner:
-    """Fake launch fn writing an OOM failure log into the work dir (WP4).
-
-    Fails with exit 137 while ``fail_times`` is not exhausted (``None`` =
-    always fail), then succeeds. Records every call.
-    """
-
-    LOG_TEXT = "Error: Cannot allocate memory\nKilled\n"
-
-    TRACE_TSV = (
-        "task_id\tprocess\ttag\tstatus\t%cpu\tpeak_rss_mib\ttime\n"
-        "1\tNFCORE_RNASEQ:FASTQC\tsample\tFAILED\t0.0\t512 MB\t0:00:10\n"
-    )
-
-    def __init__(self, fail_times: int | None = None) -> None:
-        self.calls: list[dict] = []
-        self.fail_times = fail_times
-
-    def __call__(self, request, nextflow_config, *, run_id, work_dir, resume) -> RunResult:
-        self.calls.append({"run_id": run_id, "resume": resume})
-        work_dir = Path(work_dir)
-        work_dir.mkdir(parents=True, exist_ok=True)
-        (work_dir / "nextflow.pid").write_text(str(os.getpid()), encoding="utf-8")
-        (work_dir / "runner.log").write_text(self.LOG_TEXT, encoding="utf-8")
-        (work_dir / "trace.txt").write_text(self.TRACE_TSV, encoding="utf-8")
-        failed = self.fail_times is None or len(self.calls) <= self.fail_times
-        return RunResult(run_id=run_id, work_dir=work_dir, exit_code=137 if failed else 0)
+#: A trace row the failure context parses (the healed node reads trace.txt).
+TRACE_TSV = (
+    "task_id\tprocess\ttag\tstatus\t%cpu\tpeak_rss_mib\ttime\n"
+    "1\tNFCORE_RNASEQ:FASTQC\tsample\tFAILED\t0.0\t512 MB\t0:00:10\n"
+)
 
 
 # --- strategy selection ---------------------------------------------------------
@@ -243,7 +219,7 @@ class TestInterventionClassification:
 class TestFailureContext:
     def test_build_from_work_dir(self, tmp_path: Path) -> None:
         (tmp_path / "runner.log").write_text("x" * 9000 + "Killed\n", encoding="utf-8")
-        (tmp_path / "trace.txt").write_text(FakeHealingRunner.TRACE_TSV, encoding="utf-8")
+        (tmp_path / "trace.txt").write_text(TRACE_TSV, encoding="utf-8")
 
         failure = build_failure_context(tmp_path, 137)
 
@@ -257,82 +233,6 @@ class TestFailureContext:
         failure = build_failure_context(tmp_path, 1)
         assert failure.stderr_tail == ""
         assert failure.trace_events == []
-
-
-# --- healing loop (unit) ------------------------------------------------------------
-
-
-class TestHealingLoop:
-    def test_max_two_interventions_then_agent_retry_slot(self, tmp_path: Path) -> None:
-        runner = FakeHealingRunner()  # always fails with OOM
-        request = make_request({"cpus": 8, "memory_gb": 32})
-        published: list[dict] = []
-        work_dir = tmp_path / "run"
-
-        result, _request, interventions, healed = heal_with_strategies(
-            request,
-            RunResult(run_id="r", work_dir=work_dir, exit_code=137),
-            runner,
-            NextflowConfig(),
-            "r",
-            work_dir,
-            [],
-            published.append,
-        )
-
-        assert healed is True
-        assert result.exit_code == 137  # still failing after the loop
-        assert len(interventions) == 2  # plan §2 WP4: max 2 interventions
-        assert len(published) == 2
-        assert len(runner.calls) == 2
-        assert all(call["resume"] is True for call in runner.calls)
-        # before/after recorded per intervention (memory doubled, capped at 64)
-        assert interventions[0]["before"]["resources"]["memory_gb"] == 32
-        assert interventions[0]["after"]["resources"]["memory_gb"] == 64
-        assert interventions[1]["before"]["resources"]["memory_gb"] == 64
-        assert interventions[1]["after"]["resources"]["memory_gb"] == 64
-
-    def test_heals_on_first_intervention(self, tmp_path: Path) -> None:
-        # The initial failed run is synthetic (not a runner call), so the
-        # first healing re-run must already succeed → fail_times=0.
-        runner = FakeHealingRunner(fail_times=0)
-        work_dir = tmp_path / "run"
-        result, _request, interventions, healed = heal_with_strategies(
-            make_request({"cpus": 8, "memory_gb": 32}),
-            RunResult(run_id="r", work_dir=work_dir, exit_code=137),
-            runner,
-            NextflowConfig(),
-            "r",
-            work_dir,
-            [],
-            None,
-        )
-
-        assert healed is True
-        assert result.exit_code == 0
-        assert len(interventions) == 1
-        assert len(runner.calls) == 1
-
-    def test_unrecognised_failure_no_interventions(self, tmp_path: Path) -> None:
-        class QuietRunner(FakeHealingRunner):
-            LOG_TEXT = "some random failure\n"
-
-        runner = QuietRunner()
-        work_dir = tmp_path / "run"
-        _result, _request, interventions, healed = heal_with_strategies(
-            make_request(),
-            RunResult(run_id="r", work_dir=work_dir, exit_code=1),
-            runner,
-            NextflowConfig(),
-            "r",
-            work_dir,
-            [],
-            None,
-        )
-
-        assert healed is False
-        assert interventions == []
-        assert len(runner.calls) == 0  # no re-runs without a matching strategy
 
 
 # --- the single-pipeline node heals through a repair revision (6b) --------------------

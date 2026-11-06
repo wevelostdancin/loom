@@ -53,7 +53,13 @@ logger = logging.getLogger(__name__)
 #: Backwards-compatible private name (tests import it).
 _extract_metric_outputs = extract_metric_outputs
 
-__all__ = ["RunResult", "StageNodes", "build_session_graph", "make_stage_nodes"]
+__all__ = [
+    "RunResult",
+    "StageNodes",
+    "build_session_graph",
+    "make_stage_nodes",
+    "progress_payload",
+]
 
 
 @dataclass
@@ -132,10 +138,15 @@ def _progress_status(execution: StepExecution) -> str:
     return "failed"
 
 
-def _progress_payload(
+def progress_payload(
     step: PlanStep, execution: StepExecution, completed: int, total: int
 ) -> dict[str, Any]:
-    """One ``pipeline_progress`` payload — the existing UI field contract."""
+    """One ``pipeline_progress`` payload — the existing UI field contract.
+
+    Public because both runtimes project it: the graph nodes and the agent's
+    run_plan step callback publish the same fields (step, status,
+    completed_steps, total_steps, percent).
+    """
     return {
         "step": step.id,
         "status": _progress_status(execution),
@@ -674,7 +685,7 @@ def make_stage_nodes(
         state["active_plan"] = {"plan_id": plan.plan_id, "revision": plan.revision}
         return state
 
-    def run_chain(state: AgentState) -> AgentState:
+    def run_chain_plan(state: AgentState) -> AgentState:
         """Execute the checkpointed chain plan and project its PlanRun (S6a).
 
         The plan was compiled and saved by ``prepare_run`` before this node
@@ -704,7 +715,7 @@ def make_stage_nodes(
             """Publish the finished-step percent (the chain progress contract)."""
             if on_progress is None:
                 return
-            on_progress(_progress_payload(step, execution, completed, total))
+            on_progress(progress_payload(step, execution, completed, total))
 
         run, interventions = plan_service.execute_with_repairs(
             plan,
@@ -800,7 +811,7 @@ def make_stage_nodes(
         the progress callback keeps the existing ``pipeline_progress`` payload.
         """
         if chain is not None:
-            return run_chain(state)
+            return run_chain_plan(state)
         spec = _pipeline_of(state)
         run_id = state.get("run_id")
         work_dir = state.get("work_dir")
@@ -838,7 +849,7 @@ def make_stage_nodes(
             """Publish the finished-step percent (the single-pipeline contract)."""
             if on_progress is None:
                 return
-            on_progress(_progress_payload(step, execution, completed, total))
+            on_progress(progress_payload(step, execution, completed, total))
 
         interventions = list(state.get("interventions") or [])
         run, interventions = plan_service.execute_with_repairs(

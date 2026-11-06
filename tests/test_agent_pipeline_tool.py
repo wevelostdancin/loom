@@ -1,208 +1,241 @@
-"""run_pipeline tool over an injected runner (docs/agent-auto.md §6)."""
+"""The agent's plan tools: run_plan and read_run (spec section 6).
+
+Every call goes through the real ToolDispatcher and the real PlanService: the
+tool contract (strict args, structured result) and the execution contract
+(compile -> save -> execute, write-ahead records, verified outputs) are pinned
+together, because the whole point of the tools is that the agent has no second
+launch path.
+"""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 from loom.agent.tools.base import ToolDispatcher, ToolRegistry, ToolResult
-from loom.agent.tools.pipeline import PipelineTools
+from loom.agent.tools.pipeline import MAX_LOG_CHARS, PipelineTools
+from loom.execution.service import PlanService
+from tests.test_plan_wiring import (
+    SESSION_ID,
+    StepRunner,
+    make_service,
+    write_registry,
+)
+
+PROPOSAL = {
+    "goal": "QC the reads, then quantify",
+    "steps": [
+        {"id": "a", "pipeline": "step-a"},
+        {"id": "b", "pipeline": "step-b", "needs": ["a"]},
+    ],
+}
 
 
-def make(tmp_path: Path, launches: list[dict]) -> ToolRegistry:
-    registry = ToolRegistry()
-    tools = PipelineTools(
-        known_pipelines={"qc-fastq", "bacass"},
-        workspace=tmp_path,
-        launch=lambda name, params, inputs: (
-            launches.append({"pipeline": name, "params": params, "inputs": inputs}) or "run-42"
-        ),
-    )
-    tools.register(registry)
-    return registry
+def tools_for(
+    tmp_path: Path, runner: StepRunner | None = None
+) -> tuple[PipelineTools, PlanService, StepRunner]:
+    """The plan tools bound to a real PlanService over a tmp registry."""
+    registry = write_registry(tmp_path / "pipelines")
+    step_runner = runner or StepRunner()
+    service = make_service(tmp_path, registry, step_runner)
+    return PipelineTools(plan_service=service), service, step_runner
 
 
-def call(registry: ToolRegistry, name: str, arguments: dict) -> ToolResult:
+def call(tools: PipelineTools, name: str, arguments: dict) -> ToolResult:
     """Every tool call here goes through the real dispatcher, not the handler."""
+    registry = ToolRegistry()
+    tools.register(registry)
     return ToolDispatcher().run(registry.get(name), arguments)
 
 
-def test_run_pipeline_forwards_the_manifest_and_returns_the_run_id(tmp_path: Path) -> None:
-    launches: list[dict] = []
-    registry = make(tmp_path, launches)
+def runs(service: PlanService) -> list:
+    return service.records()
 
-    result = call(
-        registry, "run_pipeline", {"pipeline": "bacass", "params": {"assembler": "unicycler"}}
+
+# --- run_plan -----------------------------------------------------------------
+
+
+def test_run_plan_compiles_and_executes_the_proposal(tmp_path: Path) -> None:
+    tools, service, runner = tools_for(tmp_path)
+
+    result = call(tools, "run_plan", {"proposal": PROPOSAL})
+
+    assert result.ok, result.error
+    # The plan went through the one compile -> save -> execute path.
+    active = service.active()
+    assert active is not None and active.created_by == "proposal"
+    assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
+    # The result carries the plan identity, every step and its run.
+    assert result.data["plan_id"] == active.plan_id
+    assert result.data["revision"] == active.revision
+    assert result.data["status"] == "succeeded"
+    assert [step["id"] for step in result.data["steps"]] == ["a", "b"]
+    assert [step["status"] for step in result.data["steps"]] == ["succeeded", "succeeded"]
+    for step, launched in zip(result.data["steps"], runner.calls, strict=True):
+        assert step["run_id"] == launched["run_id"]
+        assert step["work_dir"] == str(launched["work_dir"])
+        assert step["exit_code"] == 0
+    # The top-level run id is a real ledger run the model can read back.
+    assert result.run_id == runner.calls[0]["run_id"]
+    assert result.summary and "succeeded" in result.summary
+
+
+def test_run_plan_rejects_an_injected_plan_field(tmp_path: Path) -> None:
+    """Identity, limits and policy are server-owned: the args model refuses them."""
+    tools, service, runner = tools_for(tmp_path)
+    for field, value in (
+        ("session_id", "other"),
+        ("plan_id", "plan-" + "a" * 64),
+        ("revision", 7),
+        ("limits", {"max_parallel": 99, "memory_budget_gb": 999.0}),
+        ("policy", "anything"),
+        ("plan_hash", "b" * 64),
+    ):
+        injected = {**PROPOSAL, field: value}
+
+        result = call(tools, "run_plan", {"proposal": injected})
+
+        assert result.ok is False, field
+        assert result.error_code == "invalid_arguments", field
+    assert runner.calls == []
+    assert runs(service) == []
+
+
+def test_an_invalid_proposal_is_an_error_and_creates_no_run_record(tmp_path: Path) -> None:
+    tools, service, runner = tools_for(tmp_path)
+    proposal = {"goal": "ghost", "steps": [{"id": "a", "pipeline": "no-such-pipeline"}]}
+
+    result = call(tools, "run_plan", {"proposal": proposal})
+
+    assert result.ok is False
+    assert result.error_code == "invalid_plan"
+    assert "no-such-pipeline" in (result.error or "")
+    assert runner.calls == []
+    assert runs(service) == []  # no plan, no RunRecord, no side effect
+
+
+def test_run_plan_refuses_to_replace_a_plan_with_an_open_run(tmp_path: Path) -> None:
+    """An open RunRecord of the session blocks a new revision (fail closed)."""
+    from loom.execution.ledger import RunLedger
+
+    tools, service, runner = tools_for(tmp_path)
+    plan = service.compile_single("step-a")
+    service.save(plan)
+    ledger = RunLedger(service.store, owner_instance_id="owner-other", boot_id="boot-other")
+    ledger.prepare(plan, plan.steps[0], 1, tmp_path / "work" / "open")
+
+    result = call(tools, "run_plan", {"proposal": PROPOSAL})
+
+    assert result.ok is False
+    assert result.error_code == "plan_conflict"
+    assert runner.calls == []
+
+
+def test_a_failed_plan_is_a_structured_failure_not_a_crash(tmp_path: Path) -> None:
+    tools, _service, runner = tools_for(tmp_path, StepRunner(fail=frozenset({"step-a"})))
+
+    result = call(tools, "run_plan", {"proposal": PROPOSAL})
+
+    assert result.ok is False
+    assert result.error_code == "plan_failed"
+    assert "step 'a'" in (result.error or "")
+    assert "runner_failed" in (result.error or "")
+    # The step detail is still there: the model reports, it does not guess.
+    assert [(step["id"], step["status"]) for step in result.data["steps"]] == [
+        ("a", "failed"),
+        ("b", "skipped"),
+    ]
+    assert runner.calls and runner.calls[0]["pipeline"] == "step-a"
+
+
+def test_run_plan_reports_every_finished_step(tmp_path: Path) -> None:
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner()
+    service = make_service(tmp_path, registry, runner)
+    seen: list[tuple[int, int, str]] = []
+    tools = PipelineTools(
+        plan_service=service,
+        on_step_done=lambda completed, total, step, execution: seen.append(
+            (completed, total, step.id)
+        ),
     )
 
-    assert result.ok
-    assert "run-42" in result.output
-    assert launches == [{"pipeline": "bacass", "params": {"assembler": "unicycler"}, "inputs": {}}]
+    result = call(tools, "run_plan", {"proposal": PROPOSAL})
+
+    assert result.ok, result.error
+    assert seen == [(1, 2, "a"), (2, 2, "b")]
 
 
-def test_invalid_arguments_never_reach_the_handler(tmp_path: Path) -> None:
-    launches: list[dict] = []
-    registry = make(tmp_path, launches)
-
-    dispatcher = ToolDispatcher()
-    missing = dispatcher.run(registry.get("run_pipeline"), {})
-    typed = dispatcher.run(registry.get("run_pipeline"), {"pipeline": 5})
-    extra = dispatcher.run(registry.get("run_pipeline"), {"pipeline": "bacass", "cmd": "rm"})
-
-    assert missing.error_code == typed.error_code == extra.error_code == "invalid_arguments"
-    assert launches == []
+# --- read_run -----------------------------------------------------------------
 
 
-def test_unknown_pipeline_is_refused_and_nothing_launches(tmp_path: Path) -> None:
-    launches: list[dict] = []
-    registry = make(tmp_path, launches)
+def test_read_run_returns_the_status_outputs_and_a_bounded_log_tail(tmp_path: Path) -> None:
+    tools, _service, runner = tools_for(tmp_path)
+    launched = call(tools, "run_plan", {"proposal": PROPOSAL})
+    run_id = launched.run_id
+    assert run_id is not None
+    work_dir = next(call["work_dir"] for call in runner.calls if call["run_id"] == run_id)
+    # A real log tail: the marker is the end of a file longer than the cap.
+    (work_dir / "runner.log").write_text("x" * (MAX_LOG_CHARS * 2) + "TAIL-MARKER")
 
-    result = call(registry, "run_pipeline", {"pipeline": "ghost"})
+    result = call(tools, "read_run", {"run_id": run_id})
+
+    assert result.ok, result.error
+    assert result.data["state"] == "succeeded"
+    assert result.data["verification"] == "verified"
+    assert result.data["exit_code"] == 0
+    assert result.data["plan_id"] == launched.data["plan_id"]
+    outputs = result.data["outputs"]
+    assert [item["path"] for item in outputs] == [str(work_dir / "results" / "step-a.txt")]
+    assert outputs[0]["sha256"]
+    # Every step of the plan revision is listed with its own outcome.
+    assert [step["step_id"] for step in result.data["steps"]] == ["a", "b"]
+    assert all(step["exit_code"] == 0 for step in result.data["steps"])
+    # The tail is bounded and ends at the end of the file.
+    assert len(result.data["log_tail"]) <= MAX_LOG_CHARS
+    assert result.data["log_tail"].endswith("TAIL-MARKER")
+
+
+def test_read_run_of_an_unknown_run_id_is_an_error(tmp_path: Path) -> None:
+    tools, _service, _runner = tools_for(tmp_path)
+
+    result = call(tools, "read_run", {"run_id": "run-ghost"})
 
     assert result.ok is False
-    assert "ghost" in (result.error or "")
-    assert launches == []
+    assert result.error_code == "unknown_run"
+    assert "run-ghost" in (result.error or "")
+    assert result.data == {}
 
 
-def test_inputs_outside_the_workspace_are_refused(tmp_path: Path) -> None:
-    launches: list[dict] = []
-    registry = make(tmp_path, launches)
-
-    result = call(
-        registry, "run_pipeline", {"pipeline": "bacass", "inputs": {"input": "/etc/passwd"}}
+def test_read_run_never_reads_another_sessions_run(tmp_path: Path) -> None:
+    tools, _service, _runner = tools_for(tmp_path)
+    foreign = make_service(
+        tmp_path,
+        write_registry(tmp_path / "foreign"),
+        StepRunner(),
+        session_id="sess-foreign",
     )
+    plan = foreign.compile_single("step-a")
+    foreign.save(plan)
+    foreign_run = foreign.execute(plan)
+
+    result = call(tools, "read_run", {"run_id": foreign_run.steps[0].run_id})
 
     assert result.ok is False
-    assert launches == []
+    assert result.error_code == "unknown_run"
 
 
-def test_launch_failure_is_reported_not_raised(tmp_path: Path) -> None:
-    registry = ToolRegistry()
-    PipelineTools(
-        known_pipelines={"bacass"},
-        workspace=tmp_path,
-        launch=lambda name, params, inputs: (_ for _ in ()).throw(RuntimeError("queue full")),
-    ).register(registry)
+def test_read_run_reports_a_failed_step_with_its_error(tmp_path: Path) -> None:
+    tools, _service, _runner = tools_for(tmp_path, StepRunner(fail=frozenset({"step-a"})))
+    launched = call(tools, "run_plan", {"proposal": PROPOSAL})
+    assert launched.run_id is not None
 
-    result = call(registry, "run_pipeline", {"pipeline": "bacass"})
+    result = call(tools, "read_run", {"run_id": launched.run_id})
 
-    assert result.ok is False
-    assert "queue full" in (result.error or "")
-
-
-def test_wait_run_polls_until_terminal(tmp_path: Path) -> None:
-    from types import SimpleNamespace
-
-    calls = {"n": 0}
-
-    def status_of(run_id: str):
-        calls["n"] += 1
-        if calls["n"] < 2:
-            return SimpleNamespace(status="running", exit_code=None, error=None)
-        return SimpleNamespace(status="done", exit_code=0, error=None)
-
-    registry = ToolRegistry()
-    PipelineTools(
-        known_pipelines={"bacass"},
-        workspace=tmp_path,
-        launch=lambda *args: "run-1",
-        status_of=status_of,
-        logs_of=lambda run_id: "assembly: ok",
-    ).register(registry)
-
-    result = call(registry, "wait_run", {"run_id": "run-1", "timeout_s": 2})
-
-    assert result.ok
-    assert "done" in result.output
-    assert calls["n"] >= 2
-
-
-def test_wait_run_times_out_without_hanging(tmp_path: Path) -> None:
-    from types import SimpleNamespace
-
-    registry = ToolRegistry()
-    PipelineTools(
-        known_pipelines={"bacass"},
-        workspace=tmp_path,
-        launch=lambda *args: "run-1",
-        status_of=lambda run_id: SimpleNamespace(status="running", exit_code=None, error=None),
-        logs_of=lambda run_id: "",
-    ).register(registry)
-
-    result = call(registry, "wait_run", {"run_id": "run-1", "timeout_s": 0.1})
-
-    assert result.ok is False
-    assert "timeout" in (result.error or "")
-
-
-def test_read_logs_returns_the_run_tail(tmp_path: Path) -> None:
-    from types import SimpleNamespace
-
-    registry = ToolRegistry()
-    PipelineTools(
-        known_pipelines={"bacass"},
-        workspace=tmp_path,
-        launch=lambda *args: "run-1",
-        status_of=lambda run_id: SimpleNamespace(status="done", exit_code=0, error=None),
-        logs_of=lambda run_id: "nextflow: process completed",
-    ).register(registry)
-
-    result = call(registry, "read_logs", {"run_id": "run-1"})
-
-    assert result.ok
-    assert "process completed" in result.output
-
-
-def test_read_logs_of_an_unknown_run_is_an_error(tmp_path: Path) -> None:
-    registry = ToolRegistry()
-    PipelineTools(
-        known_pipelines={"bacass"},
-        workspace=tmp_path,
-        launch=lambda *args: "run-1",
-        status_of=lambda run_id: None,
-        logs_of=lambda run_id: "",
-    ).register(registry)
-
-    result = call(registry, "read_logs", {"run_id": "ghost"})
-
-    assert result.ok is False
-    assert "unknown run" in (result.error or "")
-
-
-def test_wait_run_reports_a_failed_run(tmp_path: Path) -> None:
-    from types import SimpleNamespace
-
-    registry = ToolRegistry()
-    PipelineTools(
-        known_pipelines={"bacass"},
-        workspace=tmp_path,
-        launch=lambda *args: "run-1",
-        status_of=lambda run_id: SimpleNamespace(status="failed", exit_code=1, error=None),
-        logs_of=lambda run_id: "",
-    ).register(registry)
-
-    result = call(registry, "wait_run", {"run_id": "run-1"})
-
-    assert result.ok is False
-    assert "exit code 1" in (result.error or "")
-
-
-def test_inputs_may_live_in_a_declared_read_root(tmp_path: Path) -> None:
-    data = tmp_path / "data"
-    data.mkdir()
-    assembly = data / "assembly.fna"
-    assembly.write_text(">x\nACGT\n", encoding="utf-8")
-    launches: list[dict] = []
-    registry = ToolRegistry()
-    PipelineTools(
-        known_pipelines={"bacass"},
-        workspace=tmp_path / "ws",
-        launch=lambda name, params, inputs: launches.append(dict(inputs)) or "run-1",
-        input_roots=(data,),
-    ).register(registry)
-
-    result = call(
-        registry, "run_pipeline", {"pipeline": "bacass", "inputs": {"input": str(assembly)}}
-    )
-
-    assert result.ok
-    assert launches[0]["input"] == str(assembly.resolve())
+    assert result.ok, result.error  # reading a failed run is a successful read
+    assert result.data["state"] == "failed"
+    assert result.data["exit_code"] == 1
+    assert result.data["error_code"] == "runner_failed"
+    assert result.data["error"] == "the pipeline failed"
+    assert result.data["outputs"] == []
+    assert result.data["steps"][0]["state"] == "failed"
+    assert result.data["session_id"] == SESSION_ID

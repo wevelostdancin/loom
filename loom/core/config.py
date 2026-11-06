@@ -76,9 +76,6 @@ class LoomConfig:
     # Selector confidence threshold (WP1): below this → top-3 fallback for HITL.
     selector_confidence_threshold: float = 0.67
 
-    # Max automatic agent retries after self-healing interventions (§13.1, WP4).
-    max_agent_retries: int = 1
-
     # Bounded context (plan §1.1): the generate loop prunes the message
     # history deterministically — the last ``context_recent_turns`` messages
     # stay verbatim, older messages collapse to digests bounded by
@@ -424,7 +421,6 @@ class LoomConfig:
             "hitl_defaults": dict(self.hitl_defaults),
             "selector_confidence_threshold": self.selector_confidence_threshold,
             "selector_first_pass_samples": self.selector_first_pass_samples,
-            "max_agent_retries": self.max_agent_retries,
             "context_recent_turns": self.context_recent_turns,
             "context_max_observation_chars": self.context_max_observation_chars,
             "registry_path": self.registry_path,

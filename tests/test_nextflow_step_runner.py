@@ -26,7 +26,7 @@ from loom.registry.loader import PipelineSpec
 from loom.runner.nextflow import RunHandle
 
 
-def pipeline_spec(name: str = "demo") -> PipelineSpec:
+def pipeline_spec(name: str = "demo", *, reference_required: bool = False) -> PipelineSpec:
     return PipelineSpec.model_validate(
         {
             "schema_version": 1,
@@ -36,7 +36,7 @@ def pipeline_spec(name: str = "demo") -> PipelineSpec:
             "analysis_type": "preprocessing",
             "organism_scope": [],
             "input_types": ["fastq"],
-            "reference_required": False,
+            "reference_required": reference_required,
             "tier": "core",
             "nextflow": {"pipeline": "pipelines/local/demo.nf", "revision": "v1"},
             "parameters": [],
@@ -90,6 +90,7 @@ def fake_launch(
                     "resume": resume,
                     "params": dict(request.params),
                     "inputs": dict(request.inputs),
+                    "reference": request.reference,
                     "lock_exists": (work_dir / "launch.lock").exists(),
                     "launch_json": (
                         json.loads((work_dir / "launch.json").read_text(encoding="utf-8"))
@@ -184,6 +185,68 @@ def test_a_step_launches_in_its_attempt_work_dir(tmp_path: Path, monkeypatch) ->
     assert seen[0]["params"] == {"min_quality": 20}
     assert not (work_dir / "launch.lock").exists()
     assert not (work_dir / "launch.json").exists()
+
+
+def test_the_session_reference_is_passed_only_when_the_pipeline_requires_one(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A chain step without a reference must not receive the session block.
+
+    The runner used to hand every step the session reference; a pipeline that
+    does not require one then logged a warning per launch and received a
+    reference block it never asked for. The pipeline spec decides.
+    """
+    from loom.registry.references import ReferenceEntry
+
+    reference = ReferenceEntry(
+        organism="Oryza_sativa",
+        assembly="IRGSP-1.0",
+        source="Ensembl Plants",
+        source_release="release 59",
+        sha256="a" * 64,
+        annotation_quality="high",
+    )
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    runner = NextflowStepRunner(
+        FakeRegistry(pipeline_spec(reference_required=False)),
+        config(tmp_path),
+        session_id="s1",
+        reference=reference,
+    )
+
+    result = run_step(runner, tmp_path / "work")
+
+    assert result.state is RunState.SUCCEEDED
+    assert seen[0]["reference"] is None
+
+
+def test_a_reference_requiring_pipeline_still_receives_the_session_reference(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from loom.registry.references import ReferenceEntry
+
+    reference = ReferenceEntry(
+        organism="Oryza_sativa",
+        assembly="IRGSP-1.0",
+        source="Ensembl Plants",
+        source_release="release 59",
+        sha256="a" * 64,
+        annotation_quality="high",
+    )
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    runner = NextflowStepRunner(
+        FakeRegistry(pipeline_spec(reference_required=True)),
+        config(tmp_path),
+        session_id="s1",
+        reference=reference,
+    )
+
+    result = run_step(runner, tmp_path / "work")
+
+    assert result.state is RunState.SUCCEEDED
+    assert seen[0]["reference"] == reference
 
 
 def test_a_failing_run_reports_its_exit_code(tmp_path: Path, monkeypatch) -> None:

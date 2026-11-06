@@ -17,11 +17,11 @@ Bridges the HTTP API / CLI to [loom/core/agent_graph.py](loom/core/agent_graph.p
   (``thread_id = session_id``); reject writes ``reject_comment`` into the
   state first — the approve node turns it into a HumanMessage (§4);
 - graceful shutdown of Nextflow (§13.1): the ``prepare_run`` node fixes
-  ``run_id``/``work_dir`` in the checkpointed state BEFORE ``run_pipeline``
-  blocks on the process; on restart :meth:`SessionRunnerService.
-  resume_running_sessions` re-drives sessions that were ``running`` and the
-  run node attaches to the existing run (``-resume``) instead of launching
-  a second one.
+  ``run_id``/``work_dir`` and the active plan revision in the checkpointed
+  state BEFORE the run node blocks on the process; on restart
+  :meth:`SessionRunnerService.resume_running_sessions` re-drives sessions that
+  were ``running``, and an open RunRecord owned by the dead boot pauses the
+  session for a human instead of launching a second run (adoption is Task 8).
 
 Step events are accumulated in an in-memory per-session log and published
 through the WP3 event bus ([loom/server/events.py](loom/server/events.py)):
@@ -51,14 +51,18 @@ from langchain_core.runnables import RunnableConfig
 
 from loom.agent.budget import Budget
 from loom.agent.loop import AgentRun, LoopState
-from loom.agent.nextflow_worker import NextflowLauncher
 from loom.agent.session import run_agent_session
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.pipeline import PipelineTools
 from loom.app.checkpointer import make_checkpointer
 from loom.app.references import resolve_reference, resolve_reference_inputs
-from loom.app.session_graph import RunResult, build_session_graph, make_stage_nodes
+from loom.app.session_graph import (
+    RunResult,
+    build_session_graph,
+    make_stage_nodes,
+    progress_payload,
+)
 from loom.chains.registry import load_chain_by_id
 from loom.core.agent_graph import AgentState, HitlConfig
 from loom.core.config import LoomConfig
@@ -75,7 +79,7 @@ from loom.execution.models import (
     RunState,
     VerificationState,
 )
-from loom.execution.nextflow_runner import NextflowStepRunner
+from loom.execution.nextflow_runner import NextflowStepRunner, cancel_live_run
 from loom.execution.service import PlanService
 from loom.explore.models import POLICY_VERSION, ChainSpec, Decision, DecisionAction
 from loom.intake.profile import build_profile
@@ -91,14 +95,19 @@ from loom.provenance.finalize import finalize_agent_run, finalize_provenance
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import SCHEMA_VERSION, AnalysisSpec, PipelineSpec
 from loom.registry.references import ReferenceEntry
-from loom.runner import nextflow as nextflow_runner
 from loom.runner.stream import TraceEvent, tail_trace
 from loom.server.events import EventBus
-from loom.server.store import COMPUTE_PROVIDER, SessionStore
+from loom.server.store import COMPUTE_PROVIDER, SESSION_RUNTIMES, SessionStore
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["RunResult", "SessionRunnerService", "build_session_graph", "make_stage_nodes"]
+__all__ = [
+    "RunResult",
+    "SessionRunnerService",
+    "build_session_graph",
+    "make_stage_nodes",
+    "session_runtime",
+]
 
 #: Modes of driving the graph (see :meth:`SessionRunnerService._execute`).
 _MODE_START = "start"
@@ -125,22 +134,25 @@ _AGENT_SYSTEM_PROMPT = """Ты биоинструментальный агент
 
 Инструменты:
 - read_file / list_dir / glob / write_file — файлы сессионного workspace;
-- run_pipeline(pipeline, params, inputs) — запуск пайплайна реестра, возвращает run_id;
-- wait_run(run_id, timeout_s=120) — дождаться конца прогона;
-- read_logs(run_id) — хвост лога прогона, путь work dir и таблицы результатов.
+- run_plan(proposal) — скомпилировать и выполнить план анализа: proposal =
+  {goal, steps: [{id, pipeline, inputs, params, needs, optional}]}. Возвращает
+  plan_id, run_id и по каждому шагу статус, код возврата и каталог прогона;
+- read_run(run_id) — статус прогона, коды возврата и пути выходных файлов шагов,
+  хвост лога.
 
 Правила:
 - перед каждым вызовом инструмента одной короткой фразой по-русски объясни,
   что и зачем ты сейчас сделаешь: человек видит эти строки как ход работы;
-- числа для отчёта бери только из read_logs или файлов; не выдумывай метрики;
+- числа для отчёта бери только из read_run или файлов; не выдумывай метрики;
 - ключ входа бери из карточки пайплайна (например fastq: <каталог>), а не input;
-- цепочку продолжай по пути work dir из read_logs, а не по исходному каталогу;
+- цепочку продолжай по путям выходных файлов из read_run, а не по исходному
+  каталогу: путь выхода предыдущего шага — вход следующего;
 - входные данные читай по пути из строки "Данные"; сам workspace пуст;
 - не читай сами FASTQ (это бинарные gzip): числа даёт QC-пайплайн;
 - лишние пайплайны не запускай: хватает шагов из задания;
 - если задание не содержит цели анализа (приветствие, вопрос, уточнение), НИЧЕГО
   не запускай: опирайся на карточку профиля, коротко скажи, что видишь в данных,
-  и спроси, какой анализ нужен. Запуск пайплайна — ответ на задачу, а не на "привет";
+  и спроси, какой анализ нужен. Запуск плана — ответ на задачу, а не на "привет";
 - как только числа по всем шагам собраны, сразу верни ФИНАЛЬНЫЙ ответ —
   отчёт на русском с шагами, числами и ограничениями.
 """
@@ -216,25 +228,25 @@ def _agent_mode_of(session: Mapping[str, Any] | None, default: str = "auto") -> 
     return value if value in {"auto", "manual", "explore"} else default
 
 
-def _manifest_chain(session: Mapping[str, Any] | None) -> str | None:
-    """Chain id named by the stored analysis manifest, if any.
+def session_runtime(config: LoomConfig, *, agent_mode: str | None, chain: str | None) -> str:
+    """The runtime a new session is driven by, recorded at creation/enqueue.
 
-    A manifest that names a chain is planned execution (S6a): the free-form
-    agent loop would ignore that plan, so the session is driven through the
-    graph. A malformed manifest returns None here — parsing it is
-    :meth:`_load_context`'s job, and its error is the actionable one.
+    The agent loop owns a session unless the deployment keeps it off
+    (LOOM_AGENT_LOOP), the operator asked for the gated explore graph, or the
+    manifest names a chain (planned execution). The decision is persisted with
+    the row, so a resume routes on the marker instead of inferring a path from
+    a plan or a transcript (spec section 4.2).
     """
-    stored = (session or {}).get("analysis_yaml")
-    if not stored:
-        return None
-    try:
-        payload = yaml.safe_load(stored)
-    except yaml.YAMLError:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    chain = payload.get("chain")
-    return str(chain) if chain else None
+    mode = (agent_mode or config.agent_mode or "auto").strip().lower()
+    if not config.agent_loop or mode == "explore" or chain:
+        return "graph"
+    return "agent"
+
+
+def _runtime_of(session: Mapping[str, Any] | None) -> str | None:
+    """The recorded runtime of a session, or None when it was never declared."""
+    value = str((session or {}).get("runtime") or "").strip().lower()
+    return value if value in SESSION_RUNTIMES else None
 
 
 #: Trace polling interval during a run (§8: 5 s).
@@ -343,9 +355,9 @@ class SessionRunnerService:
             [loom/llm/factory.py](loom/llm/factory.py) on first run.
         execute_fn: Code executor; None →
             [loom/core/execution.py](loom/core/execution.py) ``execute``.
-        step_runner: Inner StepRunner of the graph plans; None → the real
-            ``NextflowStepRunner``. Tests inject a fake here; the
-            session concerns (trace polling, cancel registration, snapshot
+        step_runner: Inner StepRunner of the session plans (graph and agent);
+            None → the real ``NextflowStepRunner``. Tests inject a fake here;
+            the session concerns (trace polling, cancel registration, snapshot
             verification) are always applied around it.
         self_critic: Insert the self-critic node after generate.
 
@@ -364,7 +376,6 @@ class SessionRunnerService:
         max_workers: int = 2,
         events: EventBus | None = None,
         trace_interval_s: float = _TRACE_INTERVAL_S,
-        pipeline_launcher: Any = None,
     ) -> None:
         self.store = store
         self.config = config
@@ -379,14 +390,6 @@ class SessionRunnerService:
         self._injected_llm = llm
         self._injected_execute_fn = execute_fn
         self._injected_step_runner = step_runner
-        # Agent mode (§6): an injected launcher exposes run_pipeline/wait_run
-        # to the tool loop; without one the loop gets file tools only.
-        self._pipeline_launcher = pipeline_launcher
-        if isinstance(pipeline_launcher, NextflowLauncher):
-            # The agent launcher owns the Nextflow process of a run, so its
-            # trace poller lives there; the event bus lives here (§8).
-            pipeline_launcher.on_progress = self._publish_pipeline_progress
-            pipeline_launcher.trace_interval_s = self._trace_interval_s
         self._self_critic = self_critic
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="loom-session"
@@ -400,9 +403,6 @@ class SessionRunnerService:
         # process (set by the traced runner wrapper, popped when it returns);
         # sessions cancelled while their graph is still draining.
         self._active_run_ids: dict[str, str] = {}
-        # Agent path: every run id the loop launched, so a session cancel also
-        # stops the pipeline that is running in the background launcher.
-        self._agent_run_ids: dict[str, set[str]] = {}
         self._cancelled: set[str] = set()
         # T5.2: per-session lock making approve/reject/start atomic
         # (check → clear → update_status → _submit); the guard protects the
@@ -584,9 +584,7 @@ class SessionRunnerService:
         # whole process stop: terminate the live runs first (they escalate to
         # SIGKILL on a daemon thread).
         for run_id in list(self._active_run_ids.values()):
-            handle = nextflow_runner.get_active_run(run_id)
-            if handle is not None:
-                nextflow_runner.cancel(handle)
+            cancel_live_run(run_id)
         self._executor.shutdown(wait=wait)
         if self._checkpointer is not None:
             self._checkpointer.conn.close()
@@ -619,10 +617,9 @@ class SessionRunnerService:
             return status
         run_id = self._active_run_ids.get(session_id)
         if run_id is not None:
-            handle = nextflow_runner.get_active_run(run_id)
-            if handle is not None:
-                nextflow_runner.cancel(handle)
-        self._cancel_agent_runs(session_id)
+            # The traced step runner registered the plan step's live run id, so
+            # the agent path and the graph path are cancelled the same way.
+            cancel_live_run(run_id)
         # T5.8: only a graph still in flight drains through _finish (which
         # discards the entry); pending/waiting_hitl sessions never do, so
         # recording them would grow this set without bound.
@@ -768,6 +765,23 @@ class SessionRunnerService:
                 config = dataclasses.replace(config, references_path=str(local))
         return resolve_reference(config, analysis)
 
+    def _session_reference(self, session: Mapping[str, Any]) -> ReferenceEntry | None:
+        """The reference a plan step may need, from the stored manifest.
+
+        The agent path has no analysis context of its own: a proposal may name a
+        pipeline that requires a reference, so the manifest the session was
+        created with supplies it. A manifest without one yields None, and the
+        step runner hands the block only to a pipeline that requires it.
+        """
+        stored = session.get("analysis_yaml")
+        if not stored:
+            return None
+        try:
+            analysis = AnalysisSpec.model_validate(yaml.safe_load(stored))
+        except (yaml.YAMLError, ValueError):
+            return None
+        return self._resolve_reference(analysis, session.get("manifest_dir"))
+
     def _hitl_config(self, analysis: AnalysisSpec) -> HitlConfig:
         defaults = self.config.hitl_defaults
         return HitlConfig(
@@ -842,16 +856,7 @@ class SessionRunnerService:
             """S6a: one finished chain step → SSE event ``pipeline_progress``."""
             self._publish_pipeline_progress(session_id, payload)
 
-        # Optional wall-clock cap for the launch (LOOM_RUN_TIMEOUT_SECONDS):
-        # unset keeps the historical unbounded wait, but a configured cap
-        # stops a hung Nextflow from owning its slot forever.
-        graph_config = dataclasses.replace(
-            self.config,
-            nextflow=dataclasses.replace(
-                self.config.nextflow,
-                run_timeout_s=self.config.run_timeout_seconds,
-            ),
-        )
+        graph_config = self._graph_config()
         session = self.store.get_session(session_id) or {}
         require_pipeline_approval = (
             (session.get("mode") or "explore") == "explore"
@@ -889,6 +894,21 @@ class SessionRunnerService:
             data_dir=session.get("data_dir"),
             on_progress=_publish_progress,
             plan_service=plan_service,
+        )
+
+    def _graph_config(self) -> LoomConfig:
+        """The config a plan run sees: the wall-clock cap on the Nextflow config.
+
+        LOOM_RUN_TIMEOUT_SECONDS bounds one launch. Unset keeps the historical
+        unbounded wait, but a configured cap stops a hung Nextflow from owning
+        its session slot forever. Graph and agent runs share this one value.
+        """
+        return dataclasses.replace(
+            self.config,
+            nextflow=dataclasses.replace(
+                self.config.nextflow,
+                run_timeout_s=self.config.run_timeout_seconds,
+            ),
         )
 
     def _plan_service(
@@ -1139,7 +1159,11 @@ class SessionRunnerService:
     def _run_agent(self, session_id: str) -> None:
         """Drive the session with the tool-calling loop (docs/agent-auto.md §4).
 
-        The workspace is per session; the model is built lazily so a missing
+        The loop is a runtime of the same execution core: run_plan compiles a
+        PlanProposal into an immutable plan, saves it and executes it through
+        this session's PlanService, so an agent run is a write-ahead RunRecord
+        with verified outputs rather than a process the loop cannot see. The
+        workspace is per session; the model is built lazily so a missing
         provider key fails the session instead of the process.
         """
         session = self.store.get_session(session_id) or {}
@@ -1161,7 +1185,7 @@ class SessionRunnerService:
             task = f"{task}\n\nПрофиль данных (посчитан до запуска, используй в отчёте):\n{profile}"
         guide = self._pipeline_guide()
         if guide:
-            task = f"{task}\n\nПайплайны этой сборки (run_pipeline):\n{guide}"
+            task = f"{task}\n\nПайплайны этой сборки (run_plan):\n{guide}"
         workspace = Path(self.config.artifact_root) / session_id / "workspace"
         stored = self.store.get_fact(session_id, "agent_state")
         state: LoopState | None = None
@@ -1174,28 +1198,37 @@ class SessionRunnerService:
             if _agent_mode_of(session, self.config.agent_mode) == "manual"
             else None
         )
-        # A chained step consumes the previous step's published outputs, so the
-        # launcher work root is readable for the loop (read-only: writes stay in
-        # the session workspace).
-        work_root = getattr(self._pipeline_launcher, "work_root", None)
-        read_roots = (data_dir, Path(work_root)) if work_root is not None else (data_dir,)
+        # The plan attempts live under the Nextflow work dir, so a chained step
+        # can consume the previous run's published output (read-only: writes
+        # stay in the session workspace).
+        graph_config = self._graph_config()
+        read_roots = (data_dir, Path(graph_config.nextflow.work_dir))
+        registry_index = RegistryIndex(self.config.registry_path)
+        plan_service = self._plan_service(
+            session_id,
+            session,
+            registry_index,
+            self._session_reference(session),
+            graph_config,
+        )
+
+        def publish_step(completed: int, total: int, step: Any, execution: Any) -> None:
+            """One finished plan step -> the existing pipeline_progress payload."""
+            self._publish_pipeline_progress(
+                session_id, progress_payload(step, execution, completed, total)
+            )
+
+        def publish_intervention(record: dict) -> None:
+            """One repair revision -> SSE event kind intervention (WP4)."""
+            self.events.publish(session_id, "intervention", record)
+
         registry = ToolRegistry()
         WorkspaceFiles(workspace, read_roots=read_roots).register(registry)
-        if self._pipeline_launcher is not None:
-            try:
-                index = RegistryIndex(self.config.registry_path)
-                known = frozenset(spec.name for spec in index.all_specs())
-            except (FileNotFoundError, ValueError):
-                known = frozenset()
-            input_roots = (data_dir, *read_roots)
-            PipelineTools(
-                known_pipelines=known,
-                workspace=workspace,
-                launch=self._track_agent_run(session_id),
-                status_of=self._pipeline_launcher.status,
-                logs_of=self._pipeline_launcher.logs,
-                input_roots=input_roots,
-            ).register(registry)
+        PipelineTools(
+            plan_service=plan_service,
+            on_step_done=publish_step,
+            on_intervention=publish_intervention,
+        ).register(registry)
         result = run_agent_session(
             store=self.store,
             events=self.events,
@@ -1255,6 +1288,18 @@ class SessionRunnerService:
             self.store.update_status(session_id, "failed")
             self._cleanup_session(session_id)
             return
+        # Done is a claim about the ledger, not about the answer: every analysis
+        # RunRecord of the session must be terminal and verified (spec 4.6).
+        unverified = self._done_gate(session_id)
+        if unverified is not None:
+            self.events.publish(
+                session_id,
+                "error",
+                {"code": "unverified_run", "error": unverified},
+            )
+            self.store.update_status(session_id, "failed")
+            self._cleanup_session(session_id)
+            return
         self.events.publish(session_id, "done", {"status": "done"})
         self.store.update_status(session_id, "done")
         self._cleanup_session(session_id)
@@ -1298,37 +1343,6 @@ class SessionRunnerService:
             )
             lines.append(f"- {spec.name} [{spec.analysis_type.value}]{inputs}; params: {params}")
         return "\n".join(lines)
-
-    def _track_agent_run(self, session_id: str) -> Callable[..., str]:
-        """Wrap the launcher so a session cancel can stop the agent's runs."""
-
-        def launch(pipeline: str, params: Any, inputs: Any) -> str:
-            if isinstance(self._pipeline_launcher, NextflowLauncher):
-                # The launcher's trace poller needs the owning session (§8).
-                run_id = self._pipeline_launcher.launch_for_session(
-                    pipeline, params, inputs, session_id=session_id
-                )
-            else:
-                run_id = self._pipeline_launcher.launch(pipeline, params, inputs)
-            self._agent_run_ids.setdefault(session_id, set()).add(str(run_id))
-            return str(run_id)
-
-        return launch
-
-    def _cancel_agent_runs(self, session_id: str) -> None:
-        """Cancel the Nextflow runs the agent loop launched for this session.
-
-        Only the real worker guarantees ``cancel``; an injected test double
-        without one is skipped.
-        """
-        cancel = getattr(self._pipeline_launcher, "cancel", None)
-        if cancel is None:
-            return
-        for run_id in self._agent_run_ids.get(session_id, set()):
-            try:
-                cancel(run_id)
-            except Exception:
-                logger.exception("session %s: could not cancel agent run %s", session_id, run_id)
 
     def _build_decider(self, session_id: str, task: str, registry: ToolRegistry) -> Any:
         """Bind the configured chat model to the tool schemas of this session."""
@@ -1385,6 +1399,23 @@ class SessionRunnerService:
         self.store.update_status(session_id, "waiting_hitl")
         self.events.publish(session_id, "hitl_pending", pending_payload("profile_report", content))
         logger.info("session %s: profile report waits for the human", session_id)
+
+    def _pause_for_runtime(self, session_id: str) -> None:
+        """Fail closed when a session has no recorded runtime (spec 4.2).
+
+        A row without the marker was not created by a creator that declared
+        one, and guessing between the loop and the graph would resume a
+        session down a path nobody chose. The session stops for a human, who
+        cancels and resubmits (Task 8 owns recovering such a row).
+        """
+        content = {
+            "reason": "runtime_unknown",
+            "message": ("сессия не записала runtime (agent|graph): отмените её и создайте заново"),
+        }
+        self.store.set_pending(session_id, "manual_review", json.dumps(content, ensure_ascii=False))
+        self.store.update_status(session_id, "waiting_hitl")
+        self.events.publish(session_id, "hitl_pending", pending_payload("manual_review", content))
+        logger.info("session %s: no runtime marker - waiting for the human", session_id)
 
     def _pause_for_admission(self, session_id: str, decision: Decision) -> None:
         """Pause before compute with what the human has to fix or confirm (D10).
@@ -1493,11 +1524,20 @@ class SessionRunnerService:
         }
         if self._is_cancelled(session_id):
             return
+        session = self.store.get_session(session_id)
+        if session is None:
+            return  # deleted under this drive: there is no status left to set
+        # The runtime is recorded, never inferred (spec section 4.2): a row that
+        # never declared one stops for a human instead of guessing between the
+        # loop and the graph.
+        runtime = _runtime_of(session)
+        if runtime is None:
+            self._pause_for_runtime(session_id)
+            return
         # Pilot admission (docs/pilot.md D1): snapshot the input and refuse a
         # folder that has nothing to analyse before any heavy work starts.
         try:
-            session = self.store.get_session(session_id)
-            if mode == _MODE_START and session is not None and not self._admit(session_id, session):
+            if mode == _MODE_START and not self._admit(session_id, session):
                 return
         except Exception as exc:
             self._fail_session(session_id, exc)
@@ -1517,19 +1557,16 @@ class SessionRunnerService:
         if report is not None and mode == _MODE_START and agent_mode == "manual":
             self._pause_for_profile(session_id, report)
             return
-        # Agent runtime on (docs/agent-auto.md §4): the loop replaces the graph
-        # instead of driving it. A manifest that names a chain is the exception:
-        # it is planned execution (S6a), and the loop would ignore that plan, so
-        # the chain runs through the graph. Explore keeps the gated graph: the
-        # human confirms the selector's pipeline before compute.
-        if (
-            self.config.agent_loop
-            and mode == _MODE_START
-            and agent_mode != "explore"
-            and _manifest_chain(session) is None
-        ):
+        # The persisted marker decides the path, on start and on resume alike
+        # (spec section 4.2): a restart re-enters the runtime that owns the
+        # session, not whichever path a plan or a transcript suggests.
+        if runtime == "agent":
             try:
                 self._run_agent(session_id)
+            except SessionAbort as abort:
+                # A session-level abort (a cancel, a changed input) escapes the
+                # plan executor on purpose: the drive owns the outcome.
+                self._fail_session(session_id, abort.cause)
             except Exception as exc:
                 self._fail_session(session_id, exc)
             return
@@ -1661,7 +1698,6 @@ class SessionRunnerService:
         self._futures.pop(session_id, None)
         self._step_log.pop(session_id, None)
         self._cancelled.discard(session_id)
-        self._agent_run_ids.pop(session_id, None)
 
     def _record_hitl(self, session_id: str, snapshot: Any) -> None:
         """Persist the pending HITL point and pause the session (§4, §11)."""

@@ -10,6 +10,7 @@ is repaired by a new immutable revision only after every RunRecord is terminal.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ from loom.execution import (
     StepExecution,
     StepRun,
     StepStatus,
+    VerificationState,
 )
 from loom.execution.service import PlanService
 from loom.registry.index import RegistryIndex
@@ -1144,3 +1146,513 @@ def test_the_done_gate_refuses_done_while_a_run_awaits_a_human(tmp_path: Path) -
         ),
     )
     assert store.get_session(control)["status"] == "done"
+
+
+# --- the agent runtime through the same executor (Task 6c) --------------------
+
+#: A one-step proposal the agent may send: no literal inputs, a registry pipeline.
+AGENT_PROPOSAL = {"goal": "QC the reads", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
+
+
+def agent_config(tmp_path: Path, registry: RegistryIndex, **overrides: Any) -> Any:
+    """A config whose agent path plans against the tmp registry and work dir."""
+    from loom.core.config import LoomConfig
+
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    return LoomConfig(
+        db_path=str(tmp_path / "loom.db"),
+        artifact_root=str(tmp_path / "runs"),
+        registry_path=str(registry.path),
+        references_path=str(tmp_path / "references"),
+        data_roots=[str(data)],
+        nextflow=NextflowConfig(work_dir=str(tmp_path / "work"), max_concurrent_runs=2),
+        agent_loop=overrides.pop("agent_loop", True),
+        agent_mode=overrides.pop("agent_mode", "auto"),
+        agent_profiling=False,
+        **overrides,
+    )
+
+
+def agent_session(
+    tmp_path: Path,
+    registry: RegistryIndex,
+    runner: Any,
+    *,
+    runtime: str | None = "agent",
+    session_id: str = SESSION_ID,
+    status: str = "pending",
+    **overrides: Any,
+):
+    """A session service whose agent path runs plans through the injected runner."""
+    from loom.server.runner_service import SessionRunnerService
+    from tests.conftest import FakeLLM
+
+    config = agent_config(tmp_path, registry, **overrides)
+    store = SessionStore(config.db_path)
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    (data / "s1.fastq.gz").write_bytes(b"")
+    store.create_session(
+        session_id,
+        source="interactive",
+        task_text="посчитай QC",
+        data_dir=str(data),
+        mode="explore",
+        runtime=runtime,
+    )
+    if status != "pending":
+        store.update_status(session_id, status)
+    service = SessionRunnerService(
+        store,
+        config,
+        llm=FakeLLM([AIMessage(content="ok")]),
+        step_runner=runner,
+    )
+    return config, store, service
+
+
+def scripted_decider(decisions: list[Any]) -> Any:
+    """A decider answering in order, repeating the last decision."""
+    from loom.agent.loop import ModelDecision
+
+    calls = {"n": 0}
+
+    def decide(observations: list[str]) -> ModelDecision:
+        index = min(calls["n"], len(decisions) - 1)
+        calls["n"] += 1
+        return decisions[index]
+
+    return decide
+
+
+def test_an_agent_session_runs_its_plan_through_the_one_executor(tmp_path: Path) -> None:
+    """run_plan compiles, saves and executes through PlanService, not a launcher."""
+    from loom.agent.loop import ModelDecision
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner()
+    _config, store, service = agent_session(tmp_path, registry, runner)
+    decider = scripted_decider(
+        [
+            ModelDecision(thought="QC", tool="run_plan", arguments={"proposal": AGENT_PROPOSAL}),
+            ModelDecision(thought="итог", final="QC готов"),
+        ]
+    )
+    service._build_decider = lambda session_id, task, tools: decider  # type: ignore[method-assign]
+    try:
+        service._execute_inner(SESSION_ID, "start")
+    finally:
+        service.shutdown()
+
+    assert [call["pipeline"] for call in runner.calls] == ["step-a"]
+    assert [call["kind"] for call in runner.calls] == ["pipeline"]
+    session = store.get_session(SESSION_ID)
+    assert session is not None and session["status"] == "done"
+    # The agent's run is a durable, verified RunRecord of this session.
+    ledger = RunLedger(store, owner_instance_id="test", boot_id="test")
+    records = ledger.runs_for_session(SESSION_ID)
+    assert len(records) == 1
+    assert records[0].state is RunState.SUCCEEDED
+    assert records[0].verification_state is VerificationState.VERIFIED
+    actions = [row["action"] for row in store.decisions(SESSION_ID)]
+    assert "run_plan" in actions and actions[-1] == "final"
+
+
+def test_agent_progress_keeps_the_pipeline_progress_payload(tmp_path: Path) -> None:
+    """The bar is fed by the PlanRun step, not by the deleted run_dag."""
+    from loom.agent.loop import ModelDecision
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner()
+    _config, store, service = agent_session(tmp_path, registry, runner)
+    decider = scripted_decider(
+        [
+            ModelDecision(thought="QC", tool="run_plan", arguments={"proposal": AGENT_PROPOSAL}),
+            ModelDecision(thought="итог", final="готово"),
+        ]
+    )
+    service._build_decider = lambda session_id, task, tools: decider  # type: ignore[method-assign]
+    try:
+        service._execute_inner(SESSION_ID, "start")
+    finally:
+        service.shutdown()
+
+    events = [
+        event for event in store.get_events(SESSION_ID) if event["kind"] == "pipeline_progress"
+    ]
+    assert len(events) == 1
+    payload = json.loads(events[0]["payload"])
+    assert payload == {
+        "step": "step-a",
+        "status": "ok",
+        "completed_steps": 1,
+        "total_steps": 1,
+        "percent": 100,
+    }
+
+
+def test_an_invalid_agent_proposal_creates_no_run_record(tmp_path: Path) -> None:
+    from loom.agent.loop import ModelDecision
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner()
+    _config, store, service = agent_session(tmp_path, registry, runner)
+    decider = scripted_decider(
+        [
+            ModelDecision(
+                thought="?",
+                tool="run_plan",
+                arguments={"proposal": {"goal": "x", "steps": [{"id": "a", "pipeline": "ghost"}]}},
+            ),
+            ModelDecision(thought="итог", final="пайплайна нет"),
+        ]
+    )
+    service._build_decider = lambda session_id, task, tools: decider  # type: ignore[method-assign]
+    try:
+        service._execute_inner(SESSION_ID, "start")
+    finally:
+        service.shutdown()
+
+    assert runner.calls == []
+    ledger = RunLedger(store, owner_instance_id="test", boot_id="test")
+    assert ledger.runs_for_session(SESSION_ID) == []
+    row = next(item for item in store.decisions(SESSION_ID) if item["tool"] == "run_plan")
+    assert row["outcome"] == "error"
+    # The tool said *why*: an unknown pipeline is a structured refusal.
+    step = next(
+        json.loads(event["payload"])
+        for event in store.get_events(SESSION_ID)
+        if event["kind"] == "agent_step" and json.loads(event["payload"]).get("tool") == "run_plan"
+    )
+    assert step["error_code"] == "invalid_plan"
+    assert "ghost" in step["observation"]
+
+
+def test_an_agent_session_with_an_unverified_run_never_reaches_done(tmp_path: Path) -> None:
+    """The done gate reads the ledger: a run awaiting a human is not done."""
+    from loom.agent.loop import ModelDecision
+
+    class LostExitCode(StepRunner):
+        def run(self, step, inputs, token, *, run_id: str, work_dir: Path) -> StepExecution:
+            result = super().run(step, inputs, token, run_id=run_id, work_dir=work_dir)
+            return StepExecution(
+                state=RunState.SUCCEEDED, exit_code=None, work_dir=result.work_dir, pid=4242
+            )
+
+    registry = write_registry(tmp_path / "pipelines")
+    _config, store, service = agent_session(tmp_path, registry, LostExitCode())
+    decider = scripted_decider(
+        [
+            ModelDecision(thought="QC", tool="run_plan", arguments={"proposal": AGENT_PROPOSAL}),
+            ModelDecision(thought="итог", final="готово"),
+        ]
+    )
+    service._build_decider = lambda session_id, task, tools: decider  # type: ignore[method-assign]
+    try:
+        service._execute_inner(SESSION_ID, "start")
+    finally:
+        service.shutdown()
+
+    session = store.get_session(SESSION_ID)
+    assert session is not None and session["status"] == "failed"
+    errors = [
+        json.loads(event["payload"])
+        for event in store.get_events(SESSION_ID)
+        if event["kind"] == "error"
+    ]
+    assert errors and errors[-1]["code"] == "unverified_run"
+
+
+# --- the runtime marker decides the path, never a plan or a transcript --------
+
+
+def test_session_runtime_records_the_agent_and_graph_decisions(tmp_path: Path) -> None:
+    from loom.server.runner_service import session_runtime
+
+    registry = write_registry(tmp_path / "pipelines")
+    config = agent_config(tmp_path, registry)
+
+    assert session_runtime(config, agent_mode="auto", chain=None) == "agent"
+    assert session_runtime(config, agent_mode="manual", chain=None) == "agent"
+    # Explore keeps the gated graph; a chain is planned execution.
+    assert session_runtime(config, agent_mode="explore", chain=None) == "graph"
+    assert session_runtime(config, agent_mode="auto", chain="demo") == "graph"
+    # The deployment switch wins over the operator's mode.
+    from loom.core.config import LoomConfig
+
+    off = LoomConfig(db_path=str(tmp_path / "off.db"), agent_loop=False)
+    assert session_runtime(off, agent_mode="auto", chain=None) == "graph"
+
+
+def test_a_session_without_a_runtime_marker_pauses_for_hitl(tmp_path: Path) -> None:
+    """No marker means no guess: the session stops for a human (fail closed)."""
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner()
+    _config, store, service = agent_session(tmp_path, registry, runner, runtime=None)
+    try:
+        service._execute_inner(SESSION_ID, "start")
+    finally:
+        service.shutdown()
+
+    session = store.get_session(SESSION_ID)
+    assert session is not None and session["status"] == "waiting_hitl"
+    pending = store.get_pending(SESSION_ID)
+    assert pending is not None and pending["type"] == "manual_review"
+    content = json.loads(pending["content"])
+    assert content["reason"] == "runtime_unknown"
+    assert runner.calls == []
+    assert [event["kind"] for event in store.get_events(SESSION_ID)] == ["hitl_pending"]
+
+
+def test_a_resumed_agent_session_routes_on_the_marker_not_the_graph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from loom.agent.loop import ModelDecision
+
+    registry = write_registry(tmp_path / "pipelines")
+    _config, store, service = agent_session(tmp_path, registry, StepRunner(), status="running")
+    decider = scripted_decider([ModelDecision(thought="итог", final="готово")])
+    service._build_decider = lambda session_id, task, tools: decider  # type: ignore[method-assign]
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a resumed agent session must not enter the graph")
+
+    monkeypatch.setattr(service, "_load_context", boom)
+    try:
+        service._execute_inner(SESSION_ID, "resume")
+    finally:
+        service.shutdown()
+
+    session = store.get_session(SESSION_ID)
+    assert session is not None and session["status"] == "done"
+
+
+def test_a_resumed_graph_session_routes_on_the_marker_not_the_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = write_registry(tmp_path / "pipelines")
+    _config, store, service = agent_session(
+        tmp_path, registry, StepRunner(), runtime="graph", status="running"
+    )
+
+    calls: list[str] = []
+    monkeypatch.setattr(service, "_run_agent", lambda session_id: calls.append(session_id))
+    try:
+        service._execute_inner(SESSION_ID, "resume")
+    finally:
+        service.shutdown()
+
+    # The graph path owns the session; it fails here because the session has no
+    # checkpoint to resume from (nothing ran before the restart).
+    assert calls == []
+    session = store.get_session(SESSION_ID)
+    assert session is not None and session["status"] == "failed"
+
+
+def test_the_runtime_marker_survives_a_reopen_and_still_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A restart reads the marker from the row, not from a plan or transcript."""
+    from loom.agent.loop import ModelDecision
+    from loom.server.runner_service import SessionRunnerService
+    from tests.conftest import FakeLLM
+
+    registry = write_registry(tmp_path / "pipelines")
+    config = agent_config(tmp_path, registry)
+    first = SessionStore(config.db_path)
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    first.create_session(
+        SESSION_ID,
+        source="interactive",
+        task_text="посчитай QC",
+        data_dir=str(data),
+        mode="explore",
+        runtime="agent",
+    )
+    first.update_status(SESSION_ID, "running")
+    first.close()
+
+    reopened = SessionStore(config.db_path)
+    assert reopened.get_session(SESSION_ID)["runtime"] == "agent"
+    service = SessionRunnerService(reopened, config, llm=FakeLLM([AIMessage(content="ok")]))
+    decider = scripted_decider([ModelDecision(thought="итог", final="готово")])
+    service._build_decider = lambda session_id, task, tools: decider  # type: ignore[method-assign]
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("the graph must not take a resumed agent session")
+
+    monkeypatch.setattr(service, "_load_context", boom)
+    try:
+        service._execute_inner(SESSION_ID, "resume")
+        # The loop ran to its own final answer; the graph would have failed here.
+        session = reopened.get_session(SESSION_ID)
+        assert session is not None and session["status"] == "done"
+    finally:
+        service.shutdown()
+        reopened.close()
+
+
+def test_the_api_records_the_runtime_at_creation_and_enqueue(tmp_path: Path) -> None:
+    """The creator writes the marker; a later chain submission corrects it."""
+    from fastapi.testclient import TestClient
+
+    from loom.server.api import create_app
+
+    registry = write_registry(tmp_path / "pipelines")
+    config = agent_config(tmp_path, registry)
+    app = create_app(config)
+    client = TestClient(app)
+    try:
+        created = client.post(
+            "/sessions",
+            json={"task_text": "посчитай QC", "agent_mode": "auto"},
+        )
+        assert created.status_code == 201, created.text
+        session_id = created.json()["session_id"]
+        assert app.state.store.get_session(session_id)["runtime"] == "agent"
+
+        gated = client.post(
+            "/sessions",
+            json={"task_text": "посчитай QC", "agent_mode": "explore"},
+        )
+        assert gated.status_code == 201, gated.text
+        assert app.state.store.get_session(gated.json()["session_id"])["runtime"] == "graph"
+
+        # A manifest that names a chain is planned execution, not the loop: the
+        # enqueue path corrects the marker written at creation.
+        submitted = client.post(
+            f"/sessions/{session_id}/task",
+            json={"analysis_yaml": CHAIN_MANIFEST},
+        )
+        assert submitted.status_code == 200, submitted.text
+        assert app.state.store.get_session(session_id)["runtime"] == "graph"
+    finally:
+        app.state.service.shutdown()
+        app.state.store.close()
+
+
+# --- a legacy transcript still renders after the tools were removed ----------
+
+
+def test_a_legacy_wait_run_and_read_logs_transcript_still_renders(tmp_path: Path) -> None:
+    """Old decision rows and events survive: the UI/transcript path has no filter."""
+    from fastapi.testclient import TestClient
+
+    from loom.server.api import create_app
+
+    registry = write_registry(tmp_path / "pipelines")
+    config = agent_config(tmp_path, registry)
+    store = SessionStore(config.db_path)
+    session_id = "sess-legacy-transcript"
+    store.create_session(session_id, source="interactive", runtime="agent")
+    legacy = [
+        ("run_pipeline", "run-42"),
+        ("wait_run", "run-42"),
+        ("read_logs", "run-42"),
+    ]
+    for tool, run_id in legacy:
+        store.record_decision(
+            session_id,
+            kind="tool_call",
+            tool=tool,
+            action=tool,
+            outcome="ok",
+            rationale=f"{tool} {run_id}",
+        )
+        store.append_event(  # the same payload the live chain rendered
+            session_id,
+            "agent_step",
+            json.dumps({"node": tool, "tool": tool, "outcome": "ok", "run_id": run_id}),
+        )
+    app = create_app(config)
+    try:
+        response = TestClient(app).get(f"/sessions/{session_id}/observations")
+        assert response.status_code == 200
+        tools = [row["tool"] for row in response.json()["decisions"]]
+        assert tools == ["run_pipeline", "wait_run", "read_logs"]
+        events = [
+            json.loads(event["payload"])
+            for event in store.get_events(session_id)
+            if event["kind"] == "agent_step"
+        ]
+        assert [event["tool"] for event in events] == ["run_pipeline", "wait_run", "read_logs"]
+        assert all(event["run_id"] == "run-42" for event in events)
+    finally:
+        app.state.service.shutdown()
+        app.state.store.close()
+        store.close()
+
+
+def test_agent_progress_counts_a_skipped_step_as_completed(tmp_path: Path) -> None:
+    """The bar reaches 100 even when a failed producer skips its dependent."""
+    from loom.agent.loop import ModelDecision
+
+    proposal = {
+        "goal": "QC then quantify",
+        "steps": [
+            {"id": "a", "pipeline": "step-a"},
+            {"id": "b", "pipeline": "step-b", "needs": ["a"]},
+        ],
+    }
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner(fail=frozenset({"step-a"}))
+    _config, store, service = agent_session(tmp_path, registry, runner)
+    decider = scripted_decider(
+        [
+            ModelDecision(thought="QC", tool="run_plan", arguments={"proposal": proposal}),
+            ModelDecision(thought="итог", final="QC не прошёл"),
+        ]
+    )
+    service._build_decider = lambda session_id, task, tools: decider  # type: ignore[method-assign]
+    try:
+        service._execute_inner(SESSION_ID, "start")
+    finally:
+        service.shutdown()
+
+    payloads = [
+        json.loads(event["payload"])
+        for event in store.get_events(SESSION_ID)
+        if event["kind"] == "pipeline_progress"
+    ]
+    assert payloads == [
+        {"step": "a", "status": "failed", "completed_steps": 1, "total_steps": 2, "percent": 50},
+        {"step": "b", "status": "skipped", "completed_steps": 2, "total_steps": 2, "percent": 100},
+    ]
+
+
+def test_an_agent_repair_reaches_the_session_as_an_event(tmp_path: Path) -> None:
+    """A matched failure is repaired by a revision the session hears about."""
+    from loom.agent.loop import ModelDecision
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner(fail=frozenset({"step-a"}), fail_times=1, oom=True)
+    _config, store, service = agent_session(tmp_path, registry, runner)
+    decider = scripted_decider(
+        [
+            ModelDecision(
+                thought="QC",
+                tool="run_plan",
+                arguments={"proposal": AGENT_PROPOSAL},
+            ),
+            ModelDecision(thought="итог", final="QC готов"),
+        ]
+    )
+    service._build_decider = lambda session_id, task, tools: decider  # type: ignore[method-assign]
+    try:
+        service._execute_inner(SESSION_ID, "start")
+    finally:
+        service.shutdown()
+
+    assert [call["kind"] for call in runner.calls] == ["pipeline", "repair"]
+    records = [
+        json.loads(event["payload"])
+        for event in store.get_events(SESSION_ID)
+        if event["kind"] == "intervention"
+    ]
+    assert len(records) == 1
+    assert records[0]["strategy"] == "oom"
+    assert records[0]["after"]["kind"] == "repair"
+    session = store.get_session(SESSION_ID)
+    assert session is not None and session["status"] == "done"

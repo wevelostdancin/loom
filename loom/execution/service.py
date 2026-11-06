@@ -29,15 +29,17 @@ from pathlib import Path
 from typing import Any
 
 from loom.execution.compiler import (
+    compile_agent_proposal,
     compile_chain,
     compile_single_pipeline,
     validate_plan,
 )
 from loom.execution.executor import CancellationToken, PlanExecutor, StepRunner
-from loom.execution.ledger import RunLedger, RunRecord
+from loom.execution.ledger import RunLedger, RunNotFound, RunRecord
 from loom.execution.models import (
     ExecutionPlan,
     PlanLimits,
+    PlanProposal,
     PlanRun,
     PlanStatus,
     PlanStep,
@@ -156,6 +158,23 @@ class PlanService:
         active = self.active()
         return 1 if active is None else active.revision + 1
 
+    def record(self, run_id: str) -> RunRecord:
+        """One RunRecord of this session.
+
+        Raises:
+            RunNotFound: No such run, or the run belongs to another session
+                (a tool must never read across sessions).
+
+        """
+        record = self._ledger.get(run_id)
+        if record.session_id != self._session_id:
+            raise RunNotFound(f"run {run_id!r} does not belong to session {self._session_id!r}")
+        return record
+
+    def records(self) -> list[RunRecord]:
+        """Every RunRecord of this session, oldest first."""
+        return self._ledger.runs_for_session(self._session_id)
+
     # -- compile -------------------------------------------------------------
 
     def compile_chain(
@@ -190,6 +209,23 @@ class PlanService:
             self._limits,
             inputs=inputs,
             params=params,
+        )
+        return self._at_revision(plan, self.next_revision())
+
+    def compile_proposal(self, proposal: PlanProposal) -> ExecutionPlan:
+        """Compile an agent proposal into this session next revision.
+
+        The proposal carries only what to run and on which inputs; identity,
+        limits, outputs and provenance stay server-owned (compile_agent_proposal
+        refuses an unknown pipeline or a malformed graph before any side effect).
+        """
+        plan = compile_agent_proposal(
+            proposal,
+            self._registry,
+            self._session_id,
+            self._workspace,
+            self._read_roots,
+            self._limits,
         )
         return self._at_revision(plan, self.next_revision())
 
