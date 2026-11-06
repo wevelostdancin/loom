@@ -215,6 +215,7 @@ class PlanExecutor:
         on_step_done: Callable[[int, int, PlanStep, StepExecution], None] | None = None,
         *,
         allow_superseded: bool = False,
+        tool_call_id: str | None = None,
     ) -> PlanRun:
         """Run every step whose dependencies succeeded and return the PlanRun.
 
@@ -312,6 +313,7 @@ class PlanExecutor:
                                 token,
                                 work_dirs,
                                 allow_superseded,
+                                tool_call_id,
                             )
                             running[future] = step
                             pending.discard(step_id)
@@ -385,12 +387,13 @@ class PlanExecutor:
         token: CancellationToken,
         work_dirs: Mapping[str, Path],
         allow_superseded: bool = False,
+        tool_call_id: str | None = None,
     ) -> tuple[StepExecution, str | None]:
         """Run one step with bounded retries; each attempt has its own work dir."""
         attempt = 1
         while True:
             result, run_id, retryable = self._attempt(
-                plan, step, attempt, token, work_dirs, allow_superseded
+                plan, step, attempt, token, work_dirs, allow_superseded, tool_call_id
             )
             if result.state is RunState.SUCCEEDED and result.work_dir is not None:
                 work_dirs[step.id] = result.work_dir  # type: ignore[index]
@@ -406,6 +409,7 @@ class PlanExecutor:
         token: CancellationToken,
         work_dirs: Mapping[str, Path],
         allow_superseded: bool = False,
+        tool_call_id: str | None = None,
     ) -> tuple[StepExecution, str | None, bool]:
         try:
             work_dir = self._work_dir(plan, step, attempt)
@@ -464,6 +468,9 @@ class PlanExecutor:
                 idempotency_key=key,
                 request={"inputs": dict(inputs), "params": dict(step.params)},
                 allow_superseded=allow_superseded,
+                # The agent tool call that asked for this plan: reconciliation
+                # matches an unanswered call to the runs it produced.
+                tool_call_id=tool_call_id,
             )
         except (RunConflict, RunNotFound) as exc:
             return (

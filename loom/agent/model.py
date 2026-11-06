@@ -1,7 +1,10 @@
-"""Adapt a LangChain chat model into loop decisions (docs/agent-auto.md §5).
+"""Adapt a LangChain chat model into loop decisions (docs/agent-auto.md section 5).
 
-The adapter owns the conversation: the loop only reports observations, and the
-new ones are sent back as tool results correlated with the last tool-call id.
+The adapter owns the conversation, and the conversation is the durable
+transcript: the provider history is rebuilt from it on every call, so a restart
+sends the model exactly the turns it already answered. The loop reports
+observations only as a signal of what has been written; an answer the loop
+persisted itself is never mirrored twice.
 """
 
 from __future__ import annotations
@@ -9,23 +12,37 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from loom.agent.loop import PROMPT_PREFIX, ModelDecision
+from loom.agent.transcript import (
+    ASSISTANT,
+    SYSTEM,
+    TOOL,
+    USER,
+    MessageSink,
+    TranscriptEntry,
+    validate,
+)
 
 __all__ = ["ChatModelDecider"]
 
 #: usage metadata (or None) -> USD for this call
 PriceOf = Callable[[Mapping[str, Any] | None], float]
-#: usage metadata (or None) -> side effect (the session's token accounting)
+#: usage metadata (or None) -> side effect (the session token accounting)
 UsageSink = Callable[[Mapping[str, Any] | None], None]
+
+#: The answer of a call the loop will not execute (one tool call per step).
+NOT_EXECUTED = "not executed: one tool call per step"
+#: The answer of a call still open when the loop asks for a final answer.
+RECOVERY_ANSWER = "not executed: the loop asked for a final answer"
 
 
 def _reasoning(response: Any) -> str:
     """Provider-side reasoning text, when the model exposes it.
 
     DeepSeek-style endpoints return it separately from the answer, so it never
-    leaks into the final report; it is shown to the operator as the step's
+    leaks into the final report; it is shown to the operator as the step
     rationale instead.
     """
     extra = getattr(response, "additional_kwargs", None)
@@ -51,8 +68,62 @@ def _text(response: Any) -> str:
     return str(content or "")
 
 
+def _calls(raw: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Provider tool calls normalized to the transcript shape.
+
+    An id is what an answer is correlated with, so a provider that omits one
+    gets a stable placeholder instead of a call that can never be answered.
+    """
+    calls: list[dict[str, Any]] = []
+    for index, call in enumerate(raw):
+        calls.append(
+            {
+                "id": str(call.get("id") or f"call_{index}"),
+                "name": str(call.get("name") or ""),
+                "args": dict(call.get("args") or {}),
+            }
+        )
+    return calls
+
+
+def _to_message(entry: TranscriptEntry) -> Any:
+    """One transcript entry as the LangChain message a provider reads."""
+    if entry.role == SYSTEM:
+        return SystemMessage(content=entry.content)
+    if entry.role == USER:
+        return HumanMessage(content=entry.content)
+    if entry.role == ASSISTANT:
+        return AIMessage(
+            content=entry.content,
+            tool_calls=[
+                {
+                    "name": str(call.get("name") or ""),
+                    "args": dict(call.get("args") or {}),
+                    "id": str(call.get("id") or ""),
+                }
+                for call in entry.tool_calls
+            ],
+        )
+    return ToolMessage(content=entry.content, tool_call_id=entry.tool_call_id or "")
+
+
 class ChatModelDecider:
-    """One chat model, one conversation, one decision per ``decide`` call."""
+    """One chat model, one durable transcript, one decision per decide call.
+
+    Args:
+        model: The chat model (or a test double with bind_tools/invoke).
+        task: The user turn of a fresh session (already persisted, ignored).
+        tools: Tool schemas the model may call.
+        system: The system prompt of a fresh session.
+        cost_of: usage metadata -> USD for this call.
+        on_usage: usage metadata -> the session token accounting.
+        transcript: The stored transcript. A mutable list is the live view the
+            drive shares with its sink, so a message the loop persists is
+            visible here without a reload.
+        on_message: Persist a group of entries atomically. The sink must make
+            the group visible in the transcript passed above (the production
+            sink appends to that same list).
+    """
 
     def __init__(
         self,
@@ -63,59 +134,113 @@ class ChatModelDecider:
         system: str = "",
         cost_of: PriceOf | None = None,
         on_usage: UsageSink | None = None,
+        transcript: Sequence[TranscriptEntry] = (),
+        on_message: MessageSink | None = None,
     ) -> None:
         self._model = model.bind_tools(list(tools)) if tools else model
         self._cost_of = cost_of or (lambda usage: 0.0)
         self._on_usage = on_usage or (lambda usage: None)
-        self._messages: list[Any] = []
-        if system:
-            self._messages.append(SystemMessage(content=system))
-        self._messages.append(HumanMessage(content=task))
+        self._history: list[TranscriptEntry] = (
+            transcript if isinstance(transcript, list) else list(transcript)
+        )
+        self._sink = on_message
         self._seen = 0
-        self._last_call_id: str | None = None
+        if not self._history:
+            # A fresh session: the system prompt and the task are the first
+            # provider-visible turns, and they are durable like every other.
+            seeded: list[TranscriptEntry] = []
+            if system:
+                seeded.append(TranscriptEntry(role=SYSTEM, content=system))
+            seeded.append(TranscriptEntry(role=USER, content=task))
+            self._persist(seeded)
 
     def decide(self, observations: Sequence[str]) -> ModelDecision:
-        """Send new observations to the model and return its next step."""
-        while self._seen < len(observations):
-            text = observations[self._seen]
+        """Send the transcript to the model and return its next step."""
+        for text in observations[self._seen :]:
             self._seen += 1
-            if text.startswith(PROMPT_PREFIX):
-                # A loop-level recovery prompt is a user turn: answering the
-                # last tool call twice is rejected by every provider.
-                self._messages.append(HumanMessage(content=text[len(PROMPT_PREFIX) :]))
-                continue
-            self._messages.append(
-                ToolMessage(
-                    content=text,
-                    tool_call_id=self._last_call_id or "call_0",
-                )
-            )
-
-        response = self._model.invoke(self._messages)
-        self._messages.append(response)
+            self._absorb(text)
+        # The invariant every provider enforces: exactly one answer per call.
+        validate(self._history)
+        response = self._model.invoke([_to_message(entry) for entry in self._history])
         usage = getattr(response, "usage_metadata", None)
         cost = self._cost_of(usage)
         # Token accounting lives with the caller: the loop only needs the price.
         self._on_usage(usage)
         reasoning = _reasoning(response)
-        calls = getattr(response, "tool_calls", None) or []
+        calls = _calls(getattr(response, "tool_calls", None) or [])
         if calls:
-            call = calls[0]
-            self._last_call_id = call.get("id")
             # One tool call per step: every other id still needs an answer, or
             # the next request is rejected by the provider (unanswered ids).
-            for extra in calls[1:]:
-                self._messages.append(
-                    ToolMessage(
-                        content="not executed: one tool call per step",
-                        tool_call_id=extra.get("id") or "call_unknown",
-                    )
-                )
+            # They are written with the assistant turn, in one transaction.
+            self._persist(
+                [
+                    TranscriptEntry(
+                        role=ASSISTANT, content=_text(response), tool_calls=tuple(calls)
+                    ),
+                    *[
+                        TranscriptEntry(role=TOOL, content=NOT_EXECUTED, tool_call_id=call["id"])
+                        for call in calls[1:]
+                    ],
+                ]
+            )
+            first = calls[0]
             return ModelDecision(
                 thought="\n\n".join(part for part in (reasoning, _text(response)) if part),
-                tool=call.get("name"),
-                arguments=dict(call.get("args") or {}),
+                tool=first["name"],
+                arguments=dict(first["args"]),
                 cost_usd=cost,
+                tool_call_id=first["id"],
             )
         text = _text(response)
+        self._persist([TranscriptEntry(role=ASSISTANT, content=text)])
         return ModelDecision(thought=text, final=text, cost_usd=cost)
+
+    # -- the transcript ------------------------------------------------------
+
+    def _absorb(self, text: str) -> None:
+        """Mirror one loop observation into the transcript, exactly once."""
+        if text.startswith(PROMPT_PREFIX):
+            # A loop-level recovery prompt is a user turn: answering the last
+            # tool call twice is rejected by every provider. A user turn while a
+            # call is still open is rejected too, so every open call is closed
+            # first (the loop normally wrote its answer already; this is the
+            # safety net for a prompt that arrives without one).
+            pending = self._pending_call_id()
+            while pending is not None:
+                self._persist(
+                    [TranscriptEntry(role=TOOL, content=RECOVERY_ANSWER, tool_call_id=pending)]
+                )
+                pending = self._pending_call_id()
+            self._persist([TranscriptEntry(role=USER, content=text[len(PROMPT_PREFIX) :])])
+            return
+        call_id = self._pending_call_id()
+        if call_id is None:
+            # The loop persists every tool result itself, so this observation is
+            # already in the history: mirroring it again answers the call twice.
+            return
+        self._persist([TranscriptEntry(role=TOOL, content=text, tool_call_id=call_id)])
+
+    def _pending_call_id(self) -> str | None:
+        """The id of the last declared call that has no answer yet."""
+        answered: set[str] = set()
+        for entry in reversed(self._history):
+            if entry.role == TOOL and entry.tool_call_id:
+                answered.add(entry.tool_call_id)
+                continue
+            if entry.role == ASSISTANT and entry.tool_calls:
+                for call in entry.tool_calls:
+                    call_id = str(call.get("id") or "")
+                    if call_id and call_id not in answered:
+                        return call_id
+                return None
+            if entry.role in (USER, SYSTEM):
+                return None
+        return None
+
+    def _persist(self, group: Sequence[TranscriptEntry]) -> None:
+        """Write a group, keeping the live view in sync exactly once."""
+        if self._sink is not None:
+            self._sink(group)
+            if self._history and self._history[-1] is group[-1]:
+                return  # the sink made the group visible in the shared view
+        self._history.extend(group)

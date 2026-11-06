@@ -51,7 +51,7 @@ from loom.execution.models import (
     step_reference,
 )
 from loom.execution.outputs import verify_frozen
-from loom.execution.plan_store import PlanConflict, PlanStore
+from loom.execution.plan_store import PlanConflict, PlanNotFound, PlanStore
 from loom.healing.interventions import Intervention
 from loom.healing.strategies import (
     build_failure_context,
@@ -296,6 +296,7 @@ class PlanService:
         token: CancellationToken | None = None,
         on_step_done: Callable[[int, int, PlanStep, Any], None] | None = None,
         allow_superseded: bool = False,
+        tool_call_id: str | None = None,
     ) -> PlanRun:
         """Re-validate and execute one stored plan revision.
 
@@ -318,6 +319,7 @@ class PlanService:
             token or CancellationToken(),
             on_step_done,
             allow_superseded=allow_superseded,
+            tool_call_id=tool_call_id,
         )
 
     def execute_with_repairs(
@@ -329,6 +331,7 @@ class PlanService:
         interventions: Sequence[dict] | None = None,
         on_intervention: Callable[[dict], None] | None = None,
         max_repairs: int = MAX_REPAIRS_PER_RUN,
+        tool_call_id: str | None = None,
     ) -> tuple[PlanRun, list[dict]]:
         """Execute a plan lineage, repairing matched failures in new revisions.
 
@@ -348,7 +351,9 @@ class PlanService:
         root = plan
         latest = self.lineage_outcomes(root)
         current = self.lineage_current(root)
-        run = self.execute(current, token=token, on_step_done=on_step_done)
+        run = self.execute(
+            current, token=token, on_step_done=on_step_done, tool_call_id=tool_call_id
+        )
         latest.update({step.step_id: step for step in run.steps})
         repairs = 0
         while (
@@ -371,7 +376,7 @@ class PlanService:
             current = repair
             # Progress belongs to the plan the session started: a repair
             # revision would restart the bar (100 -> 50) for the same session.
-            run = self.execute(repair, token=token)
+            run = self.execute(repair, token=token, tool_call_id=tool_call_id)
             latest.update({step.step_id: step for step in run.steps})
             repairs += 1
         projected = self._project(root, run, latest)
@@ -482,27 +487,61 @@ class PlanService:
     def _project(
         self,
         plan: ExecutionPlan,
-        last: PlanRun,
+        last: PlanRun | None,
         latest: Mapping[str, StepRun],
     ) -> PlanRun:
         """Project the lineage into one PlanRun: root steps, latest outcomes.
 
         A step with no recorded outcome never ran (it was skipped because a
         dependency failed), so it projects as skipped; the status is derived
-        from the projection, never copied from the last run.
+        from the projection, never copied from the last run. last is None when
+        the projection is rebuilt from the ledger alone (a resumed drive has no
+        in-memory run to report): the header then names the root revision.
         """
         steps = tuple(
             latest.get(step.id) or StepRun(step_id=step.id, status=StepStatus.SKIPPED)
             for step in plan.steps
         )
         return PlanRun(
-            run_id=last.run_id,
-            plan_id=last.plan_id,
-            revision=last.revision,
-            session_id=last.session_id,
+            run_id=last.run_id if last is not None else f"{plan.plan_id}-r{plan.revision}",
+            plan_id=last.plan_id if last is not None else plan.plan_id,
+            revision=last.revision if last is not None else plan.revision,
+            session_id=last.session_id if last is not None else plan.session_id,
             status=self._projected_status(plan, steps),
             steps=steps,
         )
+
+    def session_outcome(self) -> PlanRun | None:
+        """The projected outcome of this session's plan lineage, or None.
+
+        A resumed drive builds a new service, so the projection the previous
+        process returned is gone. The ledger still has every record: the lineage
+        root is revision 1 of the active plan, and its outcomes are read back
+        exactly like a repair resume does, so a repair revision cannot hide an
+        unrepaired root failure and a succeeded record is re-verified against
+        the disk. None means nothing of this lineage ever reached the ledger,
+        which the caller must not read as "no analysis was attempted".
+        """
+        if self._last_run is not None:
+            return self._last_run
+        active = self.active()
+        if active is None:
+            return None
+        try:
+            root = self.load(active.plan_id, 1)
+        except PlanNotFound:
+            return None
+        # Records of a different plan that reused a step id must not leak into
+        # this lineage: the agent may run several plans in one session.
+        steps = {step.id: step for step in root.steps}
+        latest = {
+            record.step_id: self._record_step_run(steps[record.step_id], record)
+            for record in self.records()
+            if record.plan_id == root.plan_id and record.step_id in steps
+        }
+        if not latest:
+            return None
+        return self._project(root, None, latest)
 
     # -- repair composition --------------------------------------------------
 

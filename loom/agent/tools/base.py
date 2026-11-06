@@ -171,6 +171,10 @@ class ToolRegistry:
         except KeyError:
             raise KeyError(f"unknown tool {name!r}: known {sorted(self._tools)}") from None
 
+    def effects(self) -> dict[str, ToolEffect]:
+        """Effect by tool name: reconciliation classifies an unanswered call."""
+        return {name: spec.effect for name, spec in self._tools.items()}
+
     def specs(self) -> list[dict[str, Any]]:
         """OpenAI-style function declarations built from the args models."""
         result: list[dict[str, Any]] = []

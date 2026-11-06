@@ -6,16 +6,18 @@ LangChain adapter is a thin wrapper rather than a second implementation.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
 from loom.agent.budget import Budget, BudgetExceeded
 from loom.agent.tools.base import TOOL_ERROR, ToolDispatcher, ToolRegistry, ToolResult
+from loom.agent.transcript import TOOL, TranscriptEntry
 
 __all__ = [
     "PROMPT_PREFIX",
@@ -53,26 +55,52 @@ class AgentStop(StrEnum):
 
 @dataclass(frozen=True)
 class ModelDecision:
-    """One step: call a tool with arguments, or finish with an answer."""
+    """One step: call a tool with arguments, or finish with an answer.
+
+    tool_call_id is the provider id of the call the loop is about to execute. A
+    decider that sets it has already persisted the assistant turn (with every
+    call it declared) in the durable transcript, so the loop can write the
+    answer under the same id and the session can reconcile an unanswered call
+    from the RunLedger instead of executing it twice.
+    """
 
     thought: str
     tool: str | None = None
     arguments: Mapping[str, Any] = field(default_factory=dict)
     final: str | None = None
     cost_usd: float = 0.0
+    tool_call_id: str | None = None
 
 
 @dataclass
 class LoopState:
-    """Everything needed to resume a paused manual run exactly where it stopped."""
+    """The counters a resumed drive continues from.
 
-    observations: list[str] = field(default_factory=list)
+    Observations are deliberately absent: the provider history is the durable
+    transcript, and replaying an observation would send the model a turn it has
+    already answered. absolute_deadline_epoch is wall-clock epoch seconds, so a
+    restart continues the original budget instead of granting a fresh one.
+    """
+
     steps: int = 0
     spent_usd: float = 0.0
     tool_calls: int = 0
     previous_hash: str | None = None
     repeats: int = 0
     idle: int = 0
+    absolute_deadline_epoch: float | None = None
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, Any] | None) -> LoopState:
+        """Load a stored state, ignoring keys this version does not know.
+
+        An older release stored observations next to the counters; they are
+        ignored (never replayed), so the transcript stays the only history.
+        """
+        if not isinstance(payload, Mapping):
+            return cls()
+        known = {item.name for item in dataclasses.fields(cls)}
+        return cls(**{key: value for key, value in payload.items() if key in known})
 
 
 @dataclass(frozen=True)
@@ -110,6 +138,9 @@ def run_loop(
     pause_before: Callable[[LoopState], bool] | None = None,
     should_stop: Callable[[], bool] | None = None,
     dispatcher: ToolDispatcher | None = None,
+    on_message: Callable[[Sequence[TranscriptEntry]], None] | None = None,
+    before_tool: Callable[[ModelDecision], None] | None = None,
+    on_state: Callable[[LoopState], None] | None = None,
 ) -> AgentRun:
     """Run until the model finishes, the budget is spent, or progress stalls.
 
@@ -118,13 +149,20 @@ def run_loop(
     ``dispatcher`` is the single tool invocation point (validated arguments in,
     structured ToolResult out); the loop never touches ``spec.run``.
     """
+    # on_message persists a provider-visible message in the durable transcript:
+    # a tool answer is written under its call id before the next model call, and
+    # a call the loop refuses to execute is answered as not executed, so the
+    # history never ends with an unmatched tool_call. before_tool reports the
+    # call the loop is about to execute (run_plan records its tool_call_id).
     record = journal or (lambda row: None)
     dispatcher = dispatcher or ToolDispatcher()
     state = state or LoopState()
     budget.steps = state.steps
     budget.spent_usd = state.spent_usd
     budget.tool_calls = state.tool_calls
-    observations: list[str] = list(state.observations)
+    # Observations are never replayed: the transcript is the provider history,
+    # and a resumed drive starts a new run of the loop.
+    observations: list[str] = []
     previous_hash: str | None = state.previous_hash
     repeats = state.repeats
     idle = state.idle
@@ -133,15 +171,29 @@ def run_loop(
     seen_outputs: set[str] = set()
     recent_hashes: deque[str] = deque(maxlen=max(2, 2 * max_repeats + 2))
 
+    def answer(call_id: str | None, text: str) -> None:
+        """Persist one tool answer before the next provider call."""
+        if on_message is None or not call_id:
+            return
+        on_message([TranscriptEntry(role=TOOL, content=text, tool_call_id=call_id)])
+
     def snapshot() -> LoopState:
-        state.observations = list(observations)
         state.steps = budget.steps
         state.spent_usd = budget.spent_usd
         state.tool_calls = budget.tool_calls
         state.previous_hash = previous_hash
         state.repeats = repeats
         state.idle = idle
-        return state
+        # A copy: a consumer (the drive's state sink, the run result) must not
+        # observe later mutations of the live counters.
+        return dataclasses.replace(state)
+
+    def checkpoint() -> LoopState:
+        """Persist the counters at a boundary (a crash keeps the budget spent)."""
+        current = snapshot()
+        if on_state is not None:
+            on_state(current)
+        return current
 
     def stop(kind: AgentStop, reason: str, **extra: Any) -> AgentRun:
         record(
@@ -158,7 +210,7 @@ def run_loop(
             reason=reason,
             steps=budget.steps,
             observations=tuple(observations),
-            state=snapshot(),
+            state=checkpoint(),
         )
 
     while True:
@@ -178,7 +230,7 @@ def run_loop(
                 reason="manual mode paused after the last step",
                 steps=budget.steps,
                 observations=tuple(observations),
-                state=snapshot(),
+                state=checkpoint(),
             )
         try:
             budget.check()
@@ -208,7 +260,7 @@ def run_loop(
                 steps=budget.steps,
                 final=decision.final,
                 observations=tuple(observations),
-                state=snapshot(),
+                state=checkpoint(),
             )
 
         if not decision.tool:
@@ -229,6 +281,7 @@ def run_loop(
                     "rationale": str(exc),
                 }
             )
+            answer(decision.tool_call_id, f"{tool}: error: {exc}")
             observations.append(f"{tool}: error: {exc}")
             idle = 0
             continue
@@ -237,19 +290,33 @@ def run_loop(
         repeats = repeats + 1 if action_hash == previous_hash else 1
         previous_hash = action_hash
         recent_hashes.append(action_hash)
-        if recent_hashes.count(action_hash) > max_repeats:
+        repeated = recent_hashes.count(action_hash)
+        if repeated > max_repeats:
+            # The call is declared but will never run: answer it, or the
+            # transcript ends with an unmatched tool_call and the next provider
+            # request is rejected.
+            answer(
+                decision.tool_call_id,
+                f"{tool}: not executed: the same action was repeated {repeated} times",
+            )
             return stop(
                 AgentStop.LOOP,
-                f"the same action was repeated {recent_hashes.count(action_hash)} times",
+                f"the same action was repeated {repeated} times",
                 inputs_hash=action_hash,
             )
 
+        if before_tool is not None:
+            before_tool(decision)
         try:
             result = dispatcher.run(spec, decision.arguments)
         except Exception as exc:  # a tool bug is an observation, not a crash
             result = ToolResult(ok=False, error_code=TOOL_ERROR, error=f"{tool} failed: {exc}")
         budget.charge_tool_call()
         observation = result.observation
+        # Durable before the next provider call: a crash after the side effect
+        # leaves an answered call, and a crash before it leaves an unanswered
+        # one the session reconciles from the RunLedger.
+        answer(decision.tool_call_id, f"{tool}: {observation}")
         record(
             {
                 "kind": "tool_call",
@@ -274,6 +341,7 @@ def run_loop(
             }
         )
         observations.append(f"{tool}: {observation}")
+        checkpoint()
 
         fresh_output = bool(result.ok and observation and observation not in seen_outputs)
         if observation:

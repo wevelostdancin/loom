@@ -28,8 +28,17 @@ class Budget:
     steps: int = 0
     tool_calls: int = 0
     started_at: float = field(default_factory=time.monotonic)
+    #: Wall-clock deadline in epoch seconds, persisted with the loop state: a
+    #: restart continues the original budget instead of granting a fresh one.
+    #: None keeps the in-process limit from started_at.
+    absolute_deadline_epoch: float | None = None
 
     def check(self, *, now: float | None = None) -> None:
+        """Refuse the next model call when any limit is spent.
+
+        now is epoch seconds when the session has an absolute deadline (the
+        durable clock) and monotonic seconds otherwise (the in-process one).
+        """
         if self.steps >= self.max_steps:
             raise BudgetExceeded(f"step budget exhausted ({self.steps}/{self.max_steps})")
         if self.spent_usd >= self.max_usd:
@@ -40,6 +49,14 @@ class Budget:
             raise BudgetExceeded(
                 f"tool-call budget exhausted ({self.tool_calls}/{self.max_tool_calls})"
             )
+        if self.absolute_deadline_epoch is not None:
+            current_epoch = time.time() if now is None else now
+            over = current_epoch - self.absolute_deadline_epoch
+            if over >= 0:
+                raise BudgetExceeded(
+                    f"wall-clock budget exhausted (the session deadline passed {over / 60:.0f} min ago)"
+                )
+            return
         current = time.monotonic() if now is None else now
         elapsed = (current - self.started_at) / 60
         if elapsed >= self.max_wall_minutes:

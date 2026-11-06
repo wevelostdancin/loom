@@ -153,3 +153,93 @@ def test_usage_reaches_the_accounting_sink() -> None:
     decider.decide([])
 
     assert seen == [{"input_tokens": 10, "output_tokens": 5}]
+
+
+def test_a_resumed_decider_rebuilds_the_provider_history_from_the_transcript() -> None:
+    """The transcript is the only history: nothing is re-seeded, nothing lost."""
+    from loom.agent.transcript import TranscriptEntry
+
+    transcript = [
+        TranscriptEntry(role="system", content="ты агент"),
+        TranscriptEntry(role="user", content="задача"),
+        TranscriptEntry(
+            role="assistant",
+            content="",
+            tool_calls=({"id": "call_1", "name": "list_dir", "args": {}},),
+        ),
+        TranscriptEntry(role="tool", content="list_dir: files", tool_call_id="call_1"),
+    ]
+    model = FakeModel([response("готово")])
+    written: list[object] = []
+
+    decider = ChatModelDecider(model, task="t", transcript=transcript, on_message=written.extend)
+    decision = decider.decide([])
+
+    assert decision.final == "готово"
+    messages = model.seen[-1]
+    assert [type(message).__name__ for message in messages] == [
+        "SystemMessage",
+        "HumanMessage",
+        "AIMessage",
+        "ToolMessage",
+    ]
+    assert messages[2].tool_calls[0]["id"] == "call_1"
+    assert messages[3].tool_call_id == "call_1"
+    # The stored turns are not written again: only the new answer is.
+    assert [entry.role for entry in written] == ["assistant"]
+
+
+def test_the_decider_seeds_the_system_prompt_and_the_task() -> None:
+    from loom.agent.transcript import TranscriptEntry
+
+    model = FakeModel([response("готово")])
+    written: list[list[TranscriptEntry]] = []
+
+    decider = ChatModelDecider(
+        model, task="профилируй", system="ты агент", on_message=written.append
+    )
+    decider.decide([])
+
+    assert [(entry.role, entry.content) for entry in written[0]] == [
+        ("system", "ты агент"),
+        ("user", "профилируй"),
+    ]
+    assert [type(message).__name__ for message in model.seen[-1]] == [
+        "SystemMessage",
+        "HumanMessage",
+    ]
+
+
+def test_the_decider_writes_the_assistant_turn_and_its_stubs_in_one_group() -> None:
+    from loom.agent.transcript import TranscriptEntry
+
+    model = FakeModel(
+        [
+            response(
+                "two",
+                [
+                    {"name": "list_dir", "args": {}, "id": "call_a"},
+                    {"name": "list_dir", "args": {}, "id": "call_b"},
+                ],
+            )
+        ]
+    )
+    written: list[list[TranscriptEntry]] = []
+    decider = ChatModelDecider(
+        model,
+        task="t",
+        transcript=[TranscriptEntry(role="user", content="t")],
+        on_message=written.append,
+    )
+
+    decision = decider.decide([])
+
+    assert decision.tool_call_id == "call_a"
+    assert [(entry.role, entry.tool_call_id) for entry in written[0]] == [
+        ("assistant", None),
+        ("tool", "call_b"),
+    ]
+    assert written[0][0].tool_calls == (
+        {"id": "call_a", "name": "list_dir", "args": {}},
+        {"id": "call_b", "name": "list_dir", "args": {}},
+    )

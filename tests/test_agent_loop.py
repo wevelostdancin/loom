@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from loom.agent.budget import Budget
-from loom.agent.loop import PROMPT_PREFIX, AgentStop, ModelDecision, run_loop
+from loom.agent.loop import PROMPT_PREFIX, AgentStop, LoopState, ModelDecision, run_loop
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolSpec
 from loom.agent.tools.files import WorkspaceFiles
 
@@ -283,3 +283,104 @@ def test_should_stop_cancels_the_loop(tmp_path: Path) -> None:
     )
 
     assert run.stop is AgentStop.CANCELLED
+
+
+def test_before_tool_reports_the_call_the_loop_is_about_to_execute(tmp_path: Path) -> None:
+    seen: list[ModelDecision] = []
+    decide = scripted(
+        [
+            ModelDecision(
+                thought="write",
+                tool="write_file",
+                arguments={"path": "a.txt", "content": "x"},
+                tool_call_id="call_a",
+            ),
+            ModelDecision(thought="done", final="ok"),
+        ]
+    )
+
+    run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=5),
+        before_tool=seen.append,
+    )
+
+    assert [(decision.tool, decision.tool_call_id) for decision in seen] == [
+        ("write_file", "call_a")
+    ]
+
+
+def test_a_tool_answer_is_written_under_the_decision_call_id(tmp_path: Path) -> None:
+    from loom.agent.transcript import TranscriptEntry
+
+    written: list[TranscriptEntry] = []
+    decide = scripted(
+        [
+            ModelDecision(
+                thought="write",
+                tool="write_file",
+                arguments={"path": "a.txt", "content": "x"},
+                tool_call_id="call_a",
+            ),
+            ModelDecision(thought="done", final="ok"),
+        ]
+    )
+
+    run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=5),
+        on_message=written.extend,
+    )
+
+    assert [(entry.role, entry.tool_call_id) for entry in written] == [("tool", "call_a")]
+    assert written[0].content.startswith("write_file: ")
+
+
+def test_a_decision_without_a_call_id_writes_no_transcript(tmp_path: Path) -> None:
+    """A legacy decider has no provider id to correlate an answer with."""
+    written: list[object] = []
+    decide = scripted(
+        [
+            ModelDecision(
+                thought="write", tool="write_file", arguments={"path": "a.txt", "content": "x"}
+            ),
+            ModelDecision(thought="done", final="ok"),
+        ]
+    )
+
+    run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=5),
+        on_message=written.extend,
+    )
+
+    assert written == []
+
+
+def test_on_state_persists_the_counters_at_each_boundary(tmp_path: Path) -> None:
+    states: list[LoopState] = []
+    decide = scripted(
+        [
+            ModelDecision(
+                thought="write",
+                tool="write_file",
+                arguments={"path": "a.txt", "content": "x"},
+                tool_call_id="call_a",
+            ),
+            ModelDecision(thought="done", final="ok"),
+        ]
+    )
+
+    run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=5),
+        on_state=states.append,
+    )
+
+    # One checkpoint after the tool boundary and one at the final answer.
+    assert [state.steps for state in states] == [1, 2]
+    assert states[-1].tool_calls == 1

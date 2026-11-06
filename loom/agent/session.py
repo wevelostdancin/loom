@@ -14,6 +14,7 @@ from loom.agent.budget import Budget
 from loom.agent.loop import AgentRun, LoopState, ModelDecision, run_loop
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.files import WorkspaceFiles
+from loom.agent.transcript import MessageSink
 from loom.server.events import EventBus
 from loom.server.store import SessionStore
 
@@ -56,8 +57,16 @@ def run_agent_session(
     state: LoopState | None = None,
     pause_before: Callable[[LoopState], bool] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    on_message: MessageSink | None = None,
+    on_state: Callable[[LoopState], None] | None = None,
+    before_tool: Callable[[ModelDecision], None] | None = None,
 ) -> AgentRun:
-    """Run the loop for one session, journaling every decision as it happens."""
+    """Run the loop for one session, journaling every decision as it happens.
+
+    on_message is the durable transcript sink: the loop writes every tool answer
+    through it before the next model call. on_state persists the counters and
+    the deadline at each boundary; before_tool reports the call about to run.
+    """
     workspace = Path(workspace)
     workspace.mkdir(parents=True, exist_ok=True)
     tools = registry or ToolRegistry()
@@ -107,4 +116,7 @@ def run_agent_session(
         state=state,
         pause_before=pause_before,
         should_stop=should_stop,
+        on_message=on_message,
+        on_state=on_state,
+        before_tool=before_tool,
     )

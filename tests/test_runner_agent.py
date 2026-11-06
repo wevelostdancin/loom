@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import gzip
 import json
+import time
 from pathlib import Path
 
+from langchain_core.messages import AIMessage
+
 from loom.agent.loop import ModelDecision
+from loom.agent.transcript import TranscriptEntry, TranscriptStore
 from loom.core.config import LoomConfig
 from loom.server.runner_service import SessionRunnerService, session_runtime
 from loom.server.store import SessionStore
@@ -397,3 +401,308 @@ def test_the_agent_prompt_carries_the_profile_card(tmp_path: Path) -> None:
     assert "образцов: 2" in card and "Q30: 0.98" in card
     assert "adapters_present" in card and "два образца" in card
     assert missing is None
+
+
+# --- the durable transcript across a resume (Task 7) -------------------------
+
+
+class ScriptedModel:
+    """A chat model answering a scripted list; every history must be valid."""
+
+    def __init__(self, responses: list[AIMessage]) -> None:
+        if not responses:
+            raise ValueError("ScriptedModel needs at least one response")
+        self.responses = list(responses)
+        self.seen: list[list[object]] = []
+
+    def bind_tools(self, tools: list[dict[str, object]]) -> ScriptedModel:
+        return self
+
+    def invoke(self, messages: list[object]) -> AIMessage:
+        assert_provider_valid(messages)
+        self.seen.append(list(messages))
+        return self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+
+
+def assert_provider_valid(messages: list[object]) -> None:
+    """The invariant every provider enforces: one answer per tool call."""
+    from langchain_core.messages import ToolMessage
+
+    open_ids: set[str] = set()
+    for message in messages:
+        calls = getattr(message, "tool_calls", None) or []
+        if calls:
+            assert not open_ids, f"a new assistant turn while {sorted(open_ids)} are unanswered"
+            open_ids = {str(call["id"]) for call in calls}
+            continue
+        if isinstance(message, ToolMessage):
+            assert message.tool_call_id in open_ids, (
+                f"tool answer for {message.tool_call_id} has no open call"
+            )
+            open_ids.discard(str(message.tool_call_id))
+    assert not open_ids, f"the provider history ends with unanswered calls {sorted(open_ids)}"
+
+
+def test_run_plan_records_the_tool_call_id_of_the_call(tmp_path: Path, monkeypatch) -> None:
+    """Reconciliation matches an unanswered call to the runs it produced."""
+    from tests.support.fake_step_runner import FakeStepRunner
+    from tests.test_plan_wiring import write_registry
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = FakeStepRunner()
+    config, store, service = make_service(
+        tmp_path, step_runner=runner, registry_path=str(registry.path)
+    )
+    seed(config, store, tmp_path)
+    proposal = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
+    decisions = iter(
+        [
+            ModelDecision(
+                thought="запущу QC",
+                tool="run_plan",
+                arguments={"proposal": proposal},
+                tool_call_id="call-1",
+            ),
+            ModelDecision(thought="готово", final="QC запущен"),
+        ]
+    )
+    monkeypatch.setattr(
+        service,
+        "_build_decider",
+        lambda session_id, task, registry: lambda observations: next(decisions),
+    )
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    from loom.execution.ledger import RunLedger
+
+    records = RunLedger(store, owner_instance_id="test", boot_id="test").runs_for_session("s1")
+    assert [record.tool_call_id for record in records] == ["call-1"]
+
+
+def test_a_manual_resume_reconciles_an_unanswered_plan_call_from_the_ledger(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A crash after the assistant write is resumed without a second launch."""
+    from tests.support.fake_step_runner import FakeStepRunner
+    from tests.test_plan_wiring import write_registry
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = FakeStepRunner()
+    config, store, service = make_service(
+        tmp_path,
+        step_runner=runner,
+        registry_path=str(registry.path),
+        agent_mode="manual",
+    )
+    seed(config, store, tmp_path, agent_mode="manual")
+    proposal = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
+    model = ScriptedModel(
+        [
+            AIMessage(
+                content="запущу QC",
+                tool_calls=[{"name": "run_plan", "args": {"proposal": proposal}, "id": "call-1"}],
+            ),
+            AIMessage(content="QC запущен"),
+        ]
+    )
+    monkeypatch.setattr("loom.llm.factory.get_llm", lambda **kwargs: model)
+    try:
+        service._execute_inner("s1", "start")
+        pending = store.get_pending("s1")
+        assert pending is not None and pending["type"] == "profile_report"
+
+        service.approve("s1", "profile_report")
+        service.wait("s1", timeout=5)
+        pending = store.get_pending("s1")
+        assert pending is not None and pending["type"] == "agent_step"
+        assert len(runner.calls) == 1
+
+        # The process died between the assistant write and the tool answer.
+        store._conn.execute("DELETE FROM agent_messages WHERE session_id = 's1' AND role = 'tool'")
+        store._conn.commit()
+
+        service.approve("s1", "agent_step")
+        service.wait("s1", timeout=5)
+    finally:
+        service.shutdown()
+
+    # The call is answered from the ledger, and the plan is never re-executed.
+    assert len(runner.calls) == 1
+    answers = [
+        entry
+        for entry in TranscriptStore(store).load("s1")
+        if entry.role == "tool" and entry.tool_call_id == "call-1"
+    ]
+    assert answers and "reconciled from the run ledger" in answers[0].content
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "done"
+
+
+def test_a_resumed_session_with_an_unanswered_write_fails_closed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config, store, service = make_service(tmp_path)
+    seed(config, store, tmp_path)
+    TranscriptStore(store).append_many(
+        "s1",
+        [
+            TranscriptEntry(role="user", content="посчитай QC"),
+            TranscriptEntry(
+                role="assistant",
+                content="пишу",
+                tool_calls=(
+                    {
+                        "id": "call-1",
+                        "name": "write_file",
+                        "args": {"path": "a.txt", "content": "x"},
+                    },
+                ),
+            ),
+        ],
+    )
+
+    def boom(*args, **kwargs):
+        raise AssertionError("the model must not be called with an invalid history")
+
+    monkeypatch.setattr(service, "_build_decider", boom)
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "failed"
+    errors = [
+        json.loads(event["payload"]) for event in store.get_events("s1") if event["kind"] == "error"
+    ]
+    assert errors and errors[-1]["code"] == "transcript_invalid"
+    assert "done" not in [event["kind"] for event in store.get_events("s1")]
+
+
+def test_the_absolute_deadline_is_persisted_before_the_first_model_call(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config, store, service = make_service(tmp_path)
+    seed(config, store, tmp_path)
+    seen: dict[str, object] = {}
+
+    def decide(observations: list[str]) -> ModelDecision:
+        seen["agent_state"] = store.get_fact("s1", "agent_state")
+        return ModelDecision(thought="готово", final="ответ")
+
+    monkeypatch.setattr(service, "_build_decider", lambda *args: decide)
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    stored = seen["agent_state"]
+    assert isinstance(stored, dict)
+    state = stored["state"]
+    assert "observations" not in state
+    expected = time.time() + config.agent_max_minutes * 60
+    assert abs(state["absolute_deadline_epoch"] - expected) < 60
+
+
+def test_a_stored_deadline_ends_the_drive_before_another_model_call(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config, store, service = make_service(tmp_path)
+    seed(config, store, tmp_path)
+    store.set_fact(
+        "s1",
+        "agent_state",
+        {
+            "paused": False,
+            "state": {"steps": 1, "absolute_deadline_epoch": time.time() - 60},
+        },
+    )
+    calls = {"n": 0}
+
+    def decide(observations: list[str]) -> ModelDecision:
+        calls["n"] += 1
+        return ModelDecision(thought="готово", final="ответ")
+
+    monkeypatch.setattr(service, "_build_decider", lambda *args: decide)
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    assert calls["n"] == 0
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "failed"
+    errors = [
+        json.loads(event["payload"]) for event in store.get_events("s1") if event["kind"] == "error"
+    ]
+    assert errors and "wall-clock" in errors[-1]["error"]
+
+
+def test_a_resumed_attempt_with_no_run_record_is_not_done(tmp_path: Path, monkeypatch) -> None:
+    """The transcript shows an analysis attempt; an empty ledger is not an answer."""
+    config, store, service = make_service(tmp_path)
+    seed(config, store, tmp_path)
+    TranscriptStore(store).append_many(
+        "s1",
+        [
+            TranscriptEntry(role="user", content="посчитай QC"),
+            TranscriptEntry(
+                role="assistant",
+                content="запускаю",
+                tool_calls=({"id": "call-1", "name": "run_plan", "args": {"proposal": {}}},),
+            ),
+            TranscriptEntry(
+                role="tool",
+                content="run_plan: invalid plan: unknown pipeline 'ghost'",
+                tool_call_id="call-1",
+            ),
+        ],
+    )
+    decisions = iter([ModelDecision(thought="итог", final="пайплайна нет")])
+    monkeypatch.setattr(
+        service,
+        "_build_decider",
+        lambda session_id, task, registry: lambda observations: next(decisions),
+    )
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "failed"
+    errors = [
+        json.loads(event["payload"]) for event in store.get_events("s1") if event["kind"] == "error"
+    ]
+    assert errors and errors[-1]["code"] == "plan_failed"
+    assert "done" not in [event["kind"] for event in store.get_events("s1")]
+
+
+def test_an_old_agent_state_with_observations_does_not_replay_them(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config, store, service = make_service(tmp_path)
+    seed(config, store, tmp_path)
+    store.set_fact(
+        "s1",
+        "agent_state",
+        {"paused": True, "state": {"observations": ["an old 20k dump"], "steps": 0}},
+    )
+    seen: list[list[str]] = []
+
+    def decide(observations: list[str]) -> ModelDecision:
+        seen.append(list(observations))
+        return ModelDecision(thought="готово", final="ответ")
+
+    monkeypatch.setattr(service, "_build_decider", lambda *args: decide)
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    assert seen == [[]]
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "done"

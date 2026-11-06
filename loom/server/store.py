@@ -79,17 +79,18 @@ class SequenceTable(StrEnum):
     """Allowlisted journal tables that own a per-session monotonic sequence.
 
     The enum is the only way to name a table in SessionStore.next_session_seq;
-    no caller-supplied identifier ever reaches the SQL text. Task 7 adds
-    'agent_messages' here together with its table.
+    no caller-supplied identifier ever reaches the SQL text.
     """
 
     EVENTS = "events"
     DECISIONS = "decisions"
+    AGENT_MESSAGES = "agent_messages"
 
 
 _SEQUENCE_TABLES: dict[SequenceTable, str] = {
     SequenceTable.EVENTS: "events",
     SequenceTable.DECISIONS: "decisions",
+    SequenceTable.AGENT_MESSAGES: "agent_messages",
 }
 
 #: Current shape of the durable store. Bump it when adding a migration below.
@@ -254,6 +255,22 @@ CREATE TABLE IF NOT EXISTS decisions (
   outcome TEXT NOT NULL,         -- ok | error | cache_hit | skipped
   artifacts TEXT,                -- JSON list of relative artifact paths
   skill TEXT,                    -- knowledge entry that led to the action
+  PRIMARY KEY (session_id, seq)
+);
+
+-- Durable provider-visible transcript (spec section 4, Task 7): one row per
+-- system/user/assistant/tool message. seq is the per-session order the provider
+-- history is rebuilt from, so a restart sends the model the same conversation
+-- instead of replaying observations. The assistant turn carries every tool call
+-- it declared (tool_calls_json), and each call gets exactly one tool row.
+CREATE TABLE IF NOT EXISTS agent_messages (
+  session_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  role TEXT NOT NULL,            -- system | user | assistant | tool
+  content TEXT NOT NULL DEFAULT '',
+  tool_call_id TEXT,             -- tool role: the call this row answers
+  tool_calls_json TEXT,          -- assistant role: JSON list of {id, name, args}
+  created_at TEXT NOT NULL,
   PRIMARY KEY (session_id, seq)
 );
 
@@ -1562,6 +1579,7 @@ class SessionStore:
                     "share_links",
                     "assistant_outputs",
                     "session_facts",
+                    "agent_messages",
                     "runs",
                     "plans",
                     "execution_leases",

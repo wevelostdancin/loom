@@ -124,6 +124,14 @@ class PipelineTools:
         self._service = plan_service
         self._on_step_done = on_step_done
         self._on_intervention = on_intervention
+        # The provider id of the call the loop is executing right now (set by
+        # the loop's before_tool hook): it is persisted on the RunRecord, so a
+        # resumed session matches an unanswered call to the runs it produced.
+        self._tool_call_id: str | None = None
+
+    def begin_call(self, tool_call_id: str | None) -> None:
+        """Record the tool call the loop is about to execute."""
+        self._tool_call_id = tool_call_id
 
     # -- run_plan -------------------------------------------------------------
 
@@ -148,6 +156,7 @@ class PipelineTools:
                 plan,
                 on_step_done=self._on_step_done,
                 on_intervention=self._on_intervention,
+                tool_call_id=self._tool_call_id,
             )
         except Exception as exc:  # a refused execution is a result, not a crash
             return ToolResult(

@@ -40,7 +40,7 @@ import os
 import socket
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -50,11 +50,19 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 
 from loom.agent.budget import Budget
-from loom.agent.loop import AgentRun, LoopState
+from loom.agent.loop import AgentRun, LoopState, ModelDecision
 from loom.agent.session import run_agent_session
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.pipeline import PipelineTools
+from loom.agent.transcript import (
+    ASSISTANT,
+    MessageSink,
+    TranscriptEntry,
+    TranscriptInvalid,
+    TranscriptStore,
+    reconcile,
+)
 from loom.app.checkpointer import make_checkpointer
 from loom.app.references import resolve_reference, resolve_reference_inputs
 from loom.app.session_graph import (
@@ -415,6 +423,11 @@ class SessionRunnerService:
         # with the execution lease; Task 6a only needs the attribution.
         self._owner_instance_id = f"{socket.gethostname()}:{os.getpid()}"
         self._boot_id = new_boot_id()
+        # The live transcript view and its sink of the drive in progress, keyed
+        # by session. _build_decider is the seam the session tests replace with a
+        # scripted model, so the real decider receives the transcript here
+        # instead of through a signature those tests already pin.
+        self._transcripts: dict[str, tuple[list[TranscriptEntry], MessageSink]] = {}
 
     # -- public API ------------------------------------------------------------
 
@@ -1188,12 +1201,12 @@ class SessionRunnerService:
         if guide:
             task = f"{task}\n\nПайплайны этой сборки (run_plan):\n{guide}"
         workspace = Path(self.config.artifact_root) / session_id / "workspace"
+        # The counters and the absolute deadline survive a restart; the
+        # observations do not (the transcript is the provider history). An old
+        # state that still carries observations loads with them ignored.
         stored = self.store.get_fact(session_id, "agent_state")
-        state: LoopState | None = None
-        resume_steps = 0
-        if stored and stored.get("paused"):
-            state = LoopState(**(stored.get("state") or {}))
-            resume_steps = state.steps
+        state = LoopState.from_payload((stored or {}).get("state"))
+        resume_steps = state.steps
         pause_before = (
             (lambda current: current.steps > resume_steps)
             if _agent_mode_of(session, self.config.agent_mode) == "manual"
@@ -1225,11 +1238,75 @@ class SessionRunnerService:
 
         registry = ToolRegistry()
         WorkspaceFiles(workspace, read_roots=read_roots).register(registry)
-        PipelineTools(
+        pipeline_tools = PipelineTools(
             plan_service=plan_service,
             on_step_done=publish_step,
             on_intervention=publish_intervention,
-        ).register(registry)
+        )
+        pipeline_tools.register(registry)
+        # The durable transcript is the only provider history: every tool answer
+        # is written before the next model call, and an unanswered call a crash
+        # left behind is reconciled from the ledger before the model is asked
+        # anything.
+        transcript = TranscriptStore(self.store)
+        entries = transcript.load(session_id)
+        cursor = {"seq": entries[-1].seq if entries else 0}
+        # A resumed drive has no in-memory plan projection: the ledger decides,
+        # and an attempted analysis with no record is not an answer-only session.
+        attempted = any(
+            entry.role == ASSISTANT
+            and any(str(call.get("name")) == "run_plan" for call in entry.tool_calls)
+            for entry in entries
+        )
+        try:
+            answers = reconcile(
+                entries,
+                effects=registry.effects(),
+                records_for=lambda call_id: [
+                    record for record in plan_service.records() if record.tool_call_id == call_id
+                ],
+            )
+        except TranscriptInvalid as exc:
+            self.events.publish(session_id, "error", {"code": exc.code, "error": str(exc)})
+            self.store.update_status(session_id, "failed")
+            self._cleanup_session(session_id)
+            return
+        if answers:
+            transcript.append_many(session_id, answers)
+            entries.extend(answers)
+
+        def persist(group: Sequence[TranscriptEntry]) -> None:
+            """Persist a provider-visible group atomically (the loop's sink)."""
+            batch = list(group)
+            seqs = transcript.append_many(session_id, batch)
+            entries.extend(batch)
+            cursor["seq"] = seqs[-1] if seqs else cursor["seq"]
+
+        def persist_state(current: LoopState) -> None:
+            """Counters, deadline, cursor and plan reference after a boundary."""
+            self._persist_agent_state(
+                session_id,
+                current,
+                paused=False,
+                transcript_seq=cursor["seq"],
+                plan_service=plan_service,
+            )
+
+        if state.absolute_deadline_epoch is None:
+            state.absolute_deadline_epoch = time.time() + self.config.agent_max_minutes * 60
+        # The deadline is durable BEFORE the first model call: a restart keeps
+        # the original wall clock instead of granting a fresh budget.
+        persist_state(state)
+
+        def before_tool(decision: ModelDecision) -> None:
+            """Tell run_plan which provider call asked for the plan."""
+            pipeline_tools.begin_call(decision.tool_call_id)
+
+        self._transcripts[session_id] = (entries, persist)
+        try:
+            decider = self._build_decider(session_id, task, registry)
+        finally:
+            self._transcripts.pop(session_id, None)
         result = run_agent_session(
             store=self.store,
             events=self.events,
@@ -1239,18 +1316,24 @@ class SessionRunnerService:
                 max_usd=self.config.agent_max_usd,
                 max_steps=self.config.agent_max_steps,
                 max_wall_minutes=self.config.agent_max_minutes,
+                absolute_deadline_epoch=state.absolute_deadline_epoch,
             ),
-            decider=self._build_decider(session_id, task, registry),
+            decider=decider,
             registry=registry,
             state=state,
             pause_before=pause_before,
             should_stop=lambda: self._is_cancelled(session_id),
+            on_message=persist,
+            on_state=persist_state,
+            before_tool=before_tool,
         )
         if result.stop.value == "paused":
-            self.store.set_fact(
+            self._persist_agent_state(
                 session_id,
-                "agent_state",
-                {"paused": True, "state": dataclasses.asdict(result.state)},  # type: ignore[arg-type]
+                result.state or state,
+                paused=True,
+                transcript_seq=cursor["seq"],
+                plan_service=plan_service,
             )
             content = {
                 "steps": result.steps,
@@ -1262,7 +1345,13 @@ class SessionRunnerService:
             self.store.update_status(session_id, "waiting_hitl")
             self.events.publish(session_id, "hitl_pending", pending_payload("agent_step", content))
             return
-        self.store.set_fact(session_id, "agent_state", {"paused": False})
+        self._persist_agent_state(
+            session_id,
+            result.state or state,
+            paused=False,
+            transcript_seq=cursor["seq"],
+            plan_service=plan_service,
+        )
         if result.stop.value == "cancelled":
             self.events.publish(session_id, "done", {"status": "cancelled"})
             self.store.update_status(session_id, "cancelled")
@@ -1291,7 +1380,7 @@ class SessionRunnerService:
             return
         # A failed analysis is a failed session, exactly like the graph path:
         # the graph fails a run whose exit code is not 0 before its done gate.
-        plan_failure = self._agent_plan_failure(plan_service)
+        plan_failure = self._agent_plan_failure(plan_service, attempted=attempted)
         if plan_failure is not None:
             self.events.publish(
                 session_id,
@@ -1317,24 +1406,62 @@ class SessionRunnerService:
         self.store.update_status(session_id, "done")
         self._cleanup_session(session_id)
 
+    def _persist_agent_state(
+        self,
+        session_id: str,
+        state: LoopState,
+        *,
+        paused: bool,
+        transcript_seq: int,
+        plan_service: PlanService,
+    ) -> None:
+        """Record the counters a restart continues from (spec section 4).
+
+        Only counters, the absolute deadline, the transcript cursor and the plan
+        reference: observations are not durable, because the transcript is the
+        provider history and replaying one would answer a turn twice.
+        """
+        payload: dict[str, Any] = {
+            "paused": paused,
+            "state": dataclasses.asdict(state),
+            "transcript_seq": transcript_seq,
+        }
+        active = plan_service.active()
+        if active is not None:
+            payload["plan"] = {"plan_id": active.plan_id, "revision": active.revision}
+        self.store.set_fact(session_id, "agent_state", payload)
+
     @staticmethod
-    def _agent_plan_failure(plan_service: PlanService) -> str | None:
+    def _agent_plan_failure(plan_service: PlanService, *, attempted: bool = False) -> str | None:
         """Why the agent's last plan is not a success, or None when none ran.
 
         The model's final answer is not the session outcome. The graph fails a
         session whose run exit code is not 0 before its done gate; the agent
-        path must agree, and the evidence is the merged ROOT projection
-        execute_with_repairs returned. The ACTIVE plan may be a repair revision
-        that contains only the repaired steps, so it cannot answer whether the
-        analysis succeeded; and a later attempt that fails before it reaches a
+        path must agree, and the evidence is the merged ROOT projection of the
+        plan lineage. The ACTIVE plan may be a repair revision that contains
+        only the repaired steps, so it cannot answer whether the analysis
+        succeeded; and a later attempt that fails before it reaches a
         write-ahead record leaves the earlier projection in place, so an
-        earlier failure is never erased by a refusal.
+        earlier failure is never erased by a refusal. A resumed drive has no
+        in-memory projection at all, so the same projection is rebuilt from the
+        ledger (PlanService.session_outcome).
         An interrupted lineage is left to the done gate, which reports the open
         run as unverified_run; a session with no executed plan is not an
-        analysis at all (the answer-only path).
+        analysis at all (the answer-only path) -- unless the transcript shows a
+        run_plan call, which means the analysis was attempted and its outcome is
+        unknown, never "no analysis".
         """
-        run = plan_service.last_run
+        run = plan_service.session_outcome()
         if run is None:
+            if attempted:
+                # A resumed drive has no in-memory projection, and the transcript
+                # shows a run_plan call: this is not an answer-only session, so an
+                # empty ledger means the analysis outcome is unknown. Claiming
+                # done would report an analysis that never ran.
+                return (
+                    "the transcript shows an analysis attempt but the ledger has no"
+                    " run record for this session"
+                )
             return None  # no plan ever executed: the done gate decides
         if run.status in (PlanStatus.SUCCEEDED, PlanStatus.SUCCEEDED_WITH_WARNINGS):
             return None
@@ -1416,6 +1543,7 @@ class SessionRunnerService:
             except Exception:
                 logger.exception("session %s: agent cost accounting failed", session_id)
 
+        transcript, sink = self._transcripts.get(session_id, ((), None))
         return ChatModelDecider(
             model,
             task=task,
@@ -1423,6 +1551,8 @@ class SessionRunnerService:
             system=_AGENT_SYSTEM_PROMPT,
             cost_of=cost_of,
             on_usage=on_usage,
+            transcript=transcript,
+            on_message=sink,
         ).decide
 
     def _pause_for_profile(self, session_id: str, report: ProfileReport) -> None:
