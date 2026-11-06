@@ -133,6 +133,11 @@ class PlanService:
             else (*self._read_roots, self._workspace, self._base)
         )
         self._input_roots = tuple(Path(root) for root in roots if Path(root).is_dir())
+        # The last lineage projection execute_with_repairs returned (the merged
+        # ROOT view). The agent path reads it to decide the session outcome: the
+        # ACTIVE plan may be a repair revision that contains only the repaired
+        # steps, so it cannot answer whether the analysis succeeded.
+        self._last_run: PlanRun | None = None
 
     # -- reads ---------------------------------------------------------------
 
@@ -140,6 +145,16 @@ class PlanService:
     def session_id(self) -> str:
         """The session whose plans and runs this service owns."""
         return self._session_id
+
+    @property
+    def last_run(self) -> PlanRun | None:
+        """The last projected plan lineage, or None when no plan executed.
+
+        Only a returned execution updates it: a later attempt that raises
+        before it reaches a write-ahead record leaves the earlier evidence in
+        place, so a failure is never erased by a refusal.
+        """
+        return self._last_run
 
     def active(self) -> ExecutionPlan | None:
         """The activated plan revision of the session, or None."""
@@ -359,7 +374,9 @@ class PlanService:
             run = self.execute(repair, token=token)
             latest.update({step.step_id: step for step in run.steps})
             repairs += 1
-        return self._project(root, run, latest), log
+        projected = self._project(root, run, latest)
+        self._last_run = projected
+        return projected, log
 
     # -- lineage -------------------------------------------------------------
 
@@ -382,19 +399,6 @@ class PlanService:
         if not all(step.kind == "repair" and step.id in step_ids for step in active.steps):
             return plan
         return active
-
-    def lineage_status(self, plan: ExecutionPlan) -> PlanStatus | None:
-        """The projected status of a plan lineage, or None when nothing ran.
-
-        A repair revision becomes the session active plan, so a checkpointed
-        root may be superseded; the status is derived from every recorded
-        outcome of the lineage, never from the last run. None means no step of
-        the plan has a recorded run: an unexecuted plan is not a success.
-        """
-        outcomes = self.lineage_outcomes(plan)
-        if not outcomes:
-            return None
-        return self._projected_status(plan, outcomes.values())
 
     def lineage_outcomes(self, plan: ExecutionPlan) -> dict[str, StepRun]:
         """The latest recorded outcome of every step of a plan lineage.

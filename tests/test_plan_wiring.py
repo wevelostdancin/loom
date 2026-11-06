@@ -1702,3 +1702,121 @@ def test_an_agent_session_whose_plan_failed_is_not_done(tmp_path: Path) -> None:
     records = ledger.runs_for_session(SESSION_ID)
     assert len(records) == 1
     assert records[0].state is RunState.FAILED
+
+
+def test_an_agent_session_with_an_unrepaired_root_failure_is_not_done(tmp_path: Path) -> None:
+    """A repair revision must not hide a still-failed root step.
+
+    Step a fails with an unrecognised error (never repaired), step b fails once
+    with an OOM (repaired in revision 2). The merged root projection is FAILED,
+    so the session is failed even though the ACTIVE plan is the repair.
+    """
+    from loom.agent.loop import ModelDecision
+
+    proposal = {
+        "goal": "two steps",
+        "steps": [
+            {"id": "a", "pipeline": "step-a"},
+            {"id": "b", "pipeline": "step-b"},
+        ],
+    }
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner(
+        fail=frozenset({"step-a", "step-b"}),
+        fail_times=1,
+        oom_pipelines=frozenset({"step-b"}),
+    )
+    _config, store, service = agent_session(tmp_path, registry, runner)
+    decider = scripted_decider(
+        [
+            ModelDecision(thought="два шага", tool="run_plan", arguments={"proposal": proposal}),
+            ModelDecision(thought="итог", final="готово"),
+        ]
+    )
+    service._build_decider = lambda session_id, task, tools: decider  # type: ignore[method-assign]
+    try:
+        service._execute_inner(SESSION_ID, "start")
+    finally:
+        service.shutdown()
+
+    # The repair really ran: b has a second, successful record.
+    ledger = RunLedger(store, owner_instance_id="test", boot_id="test")
+    records = ledger.runs_for_session(SESSION_ID)
+    assert [(record.step_id, record.revision) for record in records].count(("b", 2)) == 1
+    session = store.get_session(SESSION_ID)
+    assert session is not None and session["status"] == "failed"
+    kinds = [event["kind"] for event in store.get_events(SESSION_ID)]
+    assert "done" not in kinds
+    errors = [
+        json.loads(event["payload"])
+        for event in store.get_events(SESSION_ID)
+        if event["kind"] == "error"
+    ]
+    assert errors and errors[-1]["code"] == "plan_failed"
+
+
+def test_an_agent_session_with_a_later_recordless_failure_is_not_done(tmp_path: Path) -> None:
+    """A later run_plan that leaves no record must not erase an earlier failure.
+
+    The second proposal carries an input that exists at compile time but not at
+    execution time, so the executor fails the step before the write-ahead
+    record (invalid_inputs). The earlier failed plan is still the outcome.
+    """
+    from loom.agent.loop import ModelDecision
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = StepRunner(fail=frozenset({"step-a"}))
+    _config, store, service = agent_session(tmp_path, registry, runner)
+    missing = tmp_path / "data" / "missing.fastq"
+    second = {
+        "goal": "again",
+        "steps": [
+            {"id": "a", "pipeline": "step-a", "inputs": {"in": str(missing)}},
+        ],
+    }
+    decider = scripted_decider(
+        [
+            ModelDecision(thought="QC", tool="run_plan", arguments={"proposal": AGENT_PROPOSAL}),
+            ModelDecision(thought="ещё раз", tool="run_plan", arguments={"proposal": second}),
+            ModelDecision(thought="итог", final="готово"),
+        ]
+    )
+    service._build_decider = lambda session_id, task, tools: decider  # type: ignore[method-assign]
+    try:
+        service._execute_inner(SESSION_ID, "start")
+    finally:
+        service.shutdown()
+
+    # The second plan left no record; the first failed plan still decides.
+    ledger = RunLedger(store, owner_instance_id="test", boot_id="test")
+    records = ledger.runs_for_session(SESSION_ID)
+    assert len(records) == 1 and records[0].state is RunState.FAILED
+    session = store.get_session(SESSION_ID)
+    assert session is not None and session["status"] == "failed"
+    assert "done" not in [event["kind"] for event in store.get_events(SESSION_ID)]
+
+
+def test_a_refused_later_execution_keeps_the_last_projected_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An execution that raises before any record must not erase the evidence."""
+    registry = write_registry(tmp_path / "pipelines")
+    service = make_service(tmp_path, registry, StepRunner(fail=frozenset({"step-a"})))
+    plan = service.compile_single("step-a")
+    service.save(plan)
+    first, _ = service.execute_with_repairs(plan)
+    assert first.status is PlanStatus.FAILED
+
+    stale = service.compile_single("step-a")
+    service.save(stale)
+
+    def refuse(*args: object, **kwargs: object) -> object:
+        # The stored revision no longer re-validates (a drifted registry, a
+        # changed manifest): execute refuses before any write-ahead record.
+        raise ValueError("pipeline content hash does not match the registry manifest")
+
+    monkeypatch.setattr(service, "execute", refuse)
+    with pytest.raises(ValueError, match="content hash"):
+        service.execute_with_repairs(stale)
+
+    assert service.last_run == first

@@ -244,7 +244,9 @@ def call_violations(root: Path = ROOT) -> list[str]:
             module, _, symbol = target.rpartition(".")
             if symbol not in LAUNCH_SYMBOLS:
                 continue
-            if _reaches_legacy(module) or _reaches_low_level(module):
+            if _hands_out_launcher(module):
+                # Covers the low-level module, its submodules, the loom.runner
+                # package re-export and the deleted legacy module.
                 violations.append(f"{importer}:{node.lineno}: calls {target}")
     return violations
 
@@ -407,3 +409,15 @@ def test_an_ordinary_module_has_no_violations(tmp_path: Path) -> None:
 
     assert import_violations(root) == []
     assert call_violations(root) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import loom.runner\nloom.runner.run_pipeline(None, None)\n",
+        "import loom.runner as runner\nrunner.run_pipeline(None, None)\n",
+    ],
+)
+def test_a_call_through_the_package_reexport_is_a_violation(tmp_path: Path, source: str) -> None:
+    """loom.runner re-exports run_pipeline: a package attribute call must fail."""
+    assert call_violations(_probe_tree(tmp_path, source)) != []

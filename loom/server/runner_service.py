@@ -1319,27 +1319,28 @@ class SessionRunnerService:
 
     @staticmethod
     def _agent_plan_failure(plan_service: PlanService) -> str | None:
-        """Why the agent's last plan is not a success, or None when there is none.
+        """Why the agent's last plan is not a success, or None when none ran.
 
         The model's final answer is not the session outcome. The graph fails a
         session whose run exit code is not 0 before its done gate; the agent
-        path must agree, and the evidence is the ledger: the active plan is the
-        last lineage, and its status is projected from every recorded outcome
-        (a repair revision is the active plan after it heals a failed step).
+        path must agree, and the evidence is the merged ROOT projection
+        execute_with_repairs returned. The ACTIVE plan may be a repair revision
+        that contains only the repaired steps, so it cannot answer whether the
+        analysis succeeded; and a later attempt that fails before it reaches a
+        write-ahead record leaves the earlier projection in place, so an
+        earlier failure is never erased by a refusal.
         An interrupted lineage is left to the done gate, which reports the open
-        run as unverified_run; a plan that never executed is not an analysis.
+        run as unverified_run; a session with no executed plan is not an
+        analysis at all (the answer-only path).
         """
-        plan = plan_service.active()
-        if plan is None:
-            return None  # the answer-only path: no analysis run at all
-        status = plan_service.lineage_status(plan)
-        if status is None:
-            return None  # saved but never executed: run_plan already said why
-        if status in (PlanStatus.SUCCEEDED, PlanStatus.SUCCEEDED_WITH_WARNINGS):
+        run = plan_service.last_run
+        if run is None:
+            return None  # no plan ever executed: the done gate decides
+        if run.status in (PlanStatus.SUCCEEDED, PlanStatus.SUCCEEDED_WITH_WARNINGS):
             return None
-        if status is PlanStatus.INTERRUPTED:
+        if run.status is PlanStatus.INTERRUPTED:
             return None  # the done gate reports the open run (unverified_run)
-        return f"the last plan {plan.plan_id} rev {plan.revision} is {status.value}"
+        return f"the last plan {run.plan_id} rev {run.revision} is {run.status.value}"
 
     def _profile_summary(self, session_id: str) -> str | None:
         """Compact profile card for the agent prompt (already stored as a fact)."""
