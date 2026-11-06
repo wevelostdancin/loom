@@ -1656,3 +1656,49 @@ def test_an_agent_repair_reaches_the_session_as_an_event(tmp_path: Path) -> None
     assert records[0]["after"]["kind"] == "repair"
     session = store.get_session(SESSION_ID)
     assert session is not None and session["status"] == "done"
+
+
+def test_an_agent_session_whose_plan_failed_is_not_done(tmp_path: Path) -> None:
+    """A failed analysis is a failed session, exactly like the graph path.
+
+    The graph fails a session whose run_result exit code is not 0 before its
+    done gate; the agent path must agree. A terminal-but-unverified FAILED
+    record is not a success, whatever the model writes in its final answer.
+    """
+    from loom.agent.loop import ModelDecision
+
+    registry = write_registry(tmp_path / "pipelines")
+    _config, store, service = agent_session(
+        tmp_path, registry, StepRunner(fail=frozenset({"step-a"}))
+    )
+    decider = scripted_decider(
+        [
+            ModelDecision(
+                thought="QC",
+                tool="run_plan",
+                arguments={"proposal": AGENT_PROPOSAL},
+            ),
+            ModelDecision(thought="итог", final="QC готов"),
+        ]
+    )
+    service._build_decider = lambda session_id, task, tools: decider  # type: ignore[method-assign]
+    try:
+        service._execute_inner(SESSION_ID, "start")
+    finally:
+        service.shutdown()
+
+    session = store.get_session(SESSION_ID)
+    assert session is not None and session["status"] == "failed"
+    kinds = [event["kind"] for event in store.get_events(SESSION_ID)]
+    assert "done" not in kinds
+    errors = [
+        json.loads(event["payload"])
+        for event in store.get_events(SESSION_ID)
+        if event["kind"] == "error"
+    ]
+    assert errors and errors[-1]["code"] == "plan_failed"
+    # The ledger still holds the evidence: the run is a terminal failure.
+    ledger = RunLedger(store, owner_instance_id="test", boot_id="test")
+    records = ledger.runs_for_session(SESSION_ID)
+    assert len(records) == 1
+    assert records[0].state is RunState.FAILED

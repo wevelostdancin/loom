@@ -383,6 +383,19 @@ class PlanService:
             return plan
         return active
 
+    def lineage_status(self, plan: ExecutionPlan) -> PlanStatus | None:
+        """The projected status of a plan lineage, or None when nothing ran.
+
+        A repair revision becomes the session active plan, so a checkpointed
+        root may be superseded; the status is derived from every recorded
+        outcome of the lineage, never from the last run. None means no step of
+        the plan has a recorded run: an unexecuted plan is not a success.
+        """
+        outcomes = self.lineage_outcomes(plan)
+        if not outcomes:
+            return None
+        return self._projected_status(plan, outcomes.values())
+
     def lineage_outcomes(self, plan: ExecutionPlan) -> dict[str, StepRun]:
         """The latest recorded outcome of every step of a plan lineage.
 

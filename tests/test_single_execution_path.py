@@ -9,6 +9,8 @@ reads the production import graph and the AST directly.
 
 The guard is deliberately static: it checks the source tree, not a mocked
 runtime, so a new direct caller fails here even if nothing executes it in CI.
+The scan functions take a root so the guard can be probed with a synthetic
+module tree; the tests below run it over the real checkout.
 """
 
 from __future__ import annotations
@@ -49,14 +51,14 @@ DELETED_MODULES = (
 )
 
 
-def production_modules() -> list[Path]:
-    """Every production module under loom/."""
-    return sorted(PRODUCTION.rglob("*.py"))
+def production_modules(root: Path = ROOT) -> list[Path]:
+    """Every production module under <root>/loom."""
+    return sorted((root / "loom").rglob("*.py"))
 
 
-def module_name(path: Path) -> str:
+def module_name(path: Path, root: Path = ROOT) -> str:
     """Dotted module name of a production file (its package for __init__)."""
-    parts = list(path.relative_to(ROOT).with_suffix("").parts)
+    parts = list(path.relative_to(root).with_suffix("").parts)
     if parts and parts[-1] == "__init__":
         parts.pop()
     return ".".join(parts)
@@ -81,6 +83,19 @@ def _reaches_low_level(module: str) -> bool:
 
 def _reaches_legacy(module: str) -> bool:
     return module == LEGACY_RUNNER or module.startswith(LEGACY_RUNNER + ".")
+
+
+def _hands_out_launcher(module: str) -> bool:
+    """Whether importing the whole module can hand out a launch symbol.
+
+    Covers the low-level module, its package (whose __all__ re-exports
+    run_pipeline) and the deleted legacy module.
+    """
+    return (
+        module in (LOW_LEVEL, LOW_LEVEL_PACKAGE)
+        or module.startswith(LOW_LEVEL + ".")
+        or _reaches_legacy(module)
+    )
 
 
 def _imported(importer: str, tree: ast.AST, is_package: bool) -> list[tuple[str, str | None, int]]:
@@ -146,18 +161,40 @@ def _call_target(node: ast.Call, aliases: dict[str, str]) -> str | None:
     return f"{origin}.{tail}" if tail else origin
 
 
-def import_violations() -> list[str]:
+def _dynamic_import_reaches_launcher(node: ast.Call) -> bool:
+    """Whether a call imports the launcher module dynamically from a literal.
+
+    __import__("loom.runner.nextflow") and
+    importlib.import_module("loom.runner.nextflow") are static facts: the
+    argument is a literal, so the guard reads it exactly like an import
+    statement. A computed argument is out of a static guard's reach and is not
+    guessed at.
+    """
+    func = node.func
+    is_import = (isinstance(func, ast.Name) and func.id in {"__import__", "import_module"}) or (
+        isinstance(func, ast.Attribute) and func.attr == "import_module"
+    )
+    if not is_import or not node.args:
+        return False
+    argument = node.args[0]
+    if not isinstance(argument, ast.Constant) or not isinstance(argument.value, str):
+        return False
+    return _hands_out_launcher(argument.value)
+
+
+def import_violations(root: Path = ROOT) -> list[str]:
     """Imports that hand a production module the launch path.
 
     The rule is the boundary, not a style: an outsider may import a named,
     non-launch primitive (the request model, the cancel helper, the readiness
     probe) — those cannot start a process. It may never import the runner
     module object (which would hand out run_pipeline), a launch symbol under any
-    name, or the deleted legacy module.
+    name, a star import of a module that re-exports one, or the deleted legacy
+    module.
     """
     violations: list[str] = []
-    for path in production_modules():
-        importer = module_name(path)
+    for path in production_modules(root):
+        importer = module_name(path, root)
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         is_package = path.name == "__init__.py"
         for module, symbol, lineno in _imported(importer, tree, is_package):
@@ -172,6 +209,12 @@ def import_violations() -> list[str]:
                     f"{importer}:{lineno}: imports the launch function {symbol} from {module}"
                 )
                 continue
+            if symbol == "*":
+                # A star import hands out every public name, including
+                # run_pipeline (the low-level module and the package __all__).
+                if _hands_out_launcher(module):
+                    violations.append(f"{importer}:{lineno}: star-imports {module}")
+                continue
             if symbol is None and _reaches_low_level(module):
                 violations.append(f"{importer}:{lineno}: imports the module {module}")
             elif symbol == "nextflow" and module == LOW_LEVEL_PACKAGE:
@@ -180,17 +223,20 @@ def import_violations() -> list[str]:
     return violations
 
 
-def call_violations() -> list[str]:
+def call_violations(root: Path = ROOT) -> list[str]:
     """Calls to a launch function reached through a module or symbol alias."""
     violations: list[str] = []
-    for path in production_modules():
-        importer = module_name(path)
+    for path in production_modules(root):
+        importer = module_name(path, root)
         if importer in ALLOWED_IMPORTERS:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         aliases = _bound_names(tree)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
+                continue
+            if _dynamic_import_reaches_launcher(node):
+                violations.append(f"{importer}:{node.lineno}: dynamically imports the runner")
                 continue
             target = _call_target(node, aliases)
             if target is None:
@@ -203,33 +249,33 @@ def call_violations() -> list[str]:
     return violations
 
 
-def definitions(name: str) -> list[str]:
+def definitions(name: str, root: Path = ROOT) -> list[str]:
     """Modules defining a module-level function/class called name."""
     found: list[str] = []
-    for path in production_modules():
+    for path in production_modules(root):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and (
                 node.name == name
             ):
-                found.append(module_name(path))
+                found.append(module_name(path, root))
     return found
 
 
-def references(name: str) -> list[str]:
+def references(name: str, root: Path = ROOT) -> list[str]:
     """Modules mentioning name as a name, attribute or import."""
     found: list[str] = []
-    for path in production_modules():
+    for path in production_modules(root):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if (isinstance(node, ast.Name) and node.id == name) or (
                 isinstance(node, ast.Attribute) and node.attr == name
             ):
-                found.append(f"{module_name(path)}:{node.lineno}")
+                found.append(f"{module_name(path, root)}:{node.lineno}")
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
                 for alias in node.names:
                     if alias.name == name or alias.asname == name:
-                        found.append(f"{module_name(path)}:{node.lineno}")
+                        found.append(f"{module_name(path, root)}:{node.lineno}")
     return found
 
 
@@ -304,3 +350,60 @@ def test_run_plan_takes_only_a_plan_proposal() -> None:
     result = ToolDispatcher().run(spec, {"pipeline": "qc-fastq", "params": {}})
     assert result.ok is False
     assert result.error_code == "invalid_arguments"
+
+
+# --- the guard itself: a synthetic module must not slip through --------------
+
+
+def _probe_tree(tmp_path: Path, source: str) -> Path:
+    """A throwaway tree with one module under loom/, scanned like the real one."""
+    root = tmp_path / "tree"
+    module = root / "loom" / "probe.py"
+    module.parent.mkdir(parents=True)
+    module.write_text(source, encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from loom.runner.nextflow import *\n",
+        "from loom.runner import *\n",
+        "from loom.app.runner import *\n",
+    ],
+)
+def test_a_star_import_of_the_launcher_is_a_violation(tmp_path: Path, source: str) -> None:
+    """A star import hands out run_pipeline without ever naming it."""
+    assert import_violations(_probe_tree(tmp_path, source)) != []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'import importlib\nimportlib.import_module("loom.runner.nextflow")\n',
+        'from importlib import import_module\nimport_module("loom.runner.nextflow")\n',
+        '__import__("loom.runner.nextflow")\n',
+    ],
+)
+def test_a_dynamic_import_of_the_launcher_is_a_violation(tmp_path: Path, source: str) -> None:
+    """A literal dynamic import is a static fact the guard can read."""
+    assert call_violations(_probe_tree(tmp_path, source)) != []
+
+
+def test_a_named_non_launch_import_stays_allowed(tmp_path: Path) -> None:
+    """The ruled boundary: a named non-launch primitive cannot start a process."""
+    root = _probe_tree(
+        tmp_path,
+        "from loom.runner.nextflow import PipelineRunRequest, check_nextflow\n",
+    )
+
+    assert import_violations(root) == []
+    assert call_violations(root) == []
+
+
+def test_an_ordinary_module_has_no_violations(tmp_path: Path) -> None:
+    """The guard does not fire on a module that only uses the execution layer."""
+    root = _probe_tree(tmp_path, "from loom.execution.service import PlanService\n")
+
+    assert import_violations(root) == []
+    assert call_violations(root) == []

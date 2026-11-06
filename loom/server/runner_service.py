@@ -76,6 +76,7 @@ from loom.execution.ledger import RunLedger, new_boot_id
 from loom.execution.models import (
     TERMINAL_RUN_STATES,
     PlanLimits,
+    PlanStatus,
     RunState,
     VerificationState,
 )
@@ -1288,6 +1289,18 @@ class SessionRunnerService:
             self.store.update_status(session_id, "failed")
             self._cleanup_session(session_id)
             return
+        # A failed analysis is a failed session, exactly like the graph path:
+        # the graph fails a run whose exit code is not 0 before its done gate.
+        plan_failure = self._agent_plan_failure(plan_service)
+        if plan_failure is not None:
+            self.events.publish(
+                session_id,
+                "error",
+                {"code": "plan_failed", "error": plan_failure},
+            )
+            self.store.update_status(session_id, "failed")
+            self._cleanup_session(session_id)
+            return
         # Done is a claim about the ledger, not about the answer: every analysis
         # RunRecord of the session must be terminal and verified (spec 4.6).
         unverified = self._done_gate(session_id)
@@ -1303,6 +1316,30 @@ class SessionRunnerService:
         self.events.publish(session_id, "done", {"status": "done"})
         self.store.update_status(session_id, "done")
         self._cleanup_session(session_id)
+
+    @staticmethod
+    def _agent_plan_failure(plan_service: PlanService) -> str | None:
+        """Why the agent's last plan is not a success, or None when there is none.
+
+        The model's final answer is not the session outcome. The graph fails a
+        session whose run exit code is not 0 before its done gate; the agent
+        path must agree, and the evidence is the ledger: the active plan is the
+        last lineage, and its status is projected from every recorded outcome
+        (a repair revision is the active plan after it heals a failed step).
+        An interrupted lineage is left to the done gate, which reports the open
+        run as unverified_run; a plan that never executed is not an analysis.
+        """
+        plan = plan_service.active()
+        if plan is None:
+            return None  # the answer-only path: no analysis run at all
+        status = plan_service.lineage_status(plan)
+        if status is None:
+            return None  # saved but never executed: run_plan already said why
+        if status in (PlanStatus.SUCCEEDED, PlanStatus.SUCCEEDED_WITH_WARNINGS):
+            return None
+        if status is PlanStatus.INTERRUPTED:
+            return None  # the done gate reports the open run (unverified_run)
+        return f"the last plan {plan.plan_id} rev {plan.revision} is {status.value}"
 
     def _profile_summary(self, session_id: str) -> str | None:
         """Compact profile card for the agent prompt (already stored as a fact)."""
