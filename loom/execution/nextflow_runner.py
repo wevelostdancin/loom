@@ -95,6 +95,10 @@ def process_start_time(pid: int) -> str | None:
             text=True,
             check=False,
             timeout=_PS_TIMEOUT_S,
+            # lstart= is a formatted date: pin the formatting environment so a
+            # record written under one TZ/locale still matches after a restart
+            # under another (a mismatch would read as a recycled pid).
+            env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
         )
     except (OSError, subprocess.SubprocessError):
         return None

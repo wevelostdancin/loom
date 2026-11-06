@@ -349,3 +349,37 @@ def test_a_live_pid_with_a_real_cmdline_that_lacks_nextflow_is_unknown(
         assert (work_dir / "launch.lock").exists()
     finally:
         kill_quiet(pid)
+
+
+def test_the_start_time_probe_pins_timezone_and_locale(monkeypatch) -> None:
+    # launch.json is compared after a restart, possibly under another TZ or
+    # locale: an unpinned "ps -o lstart=" string would mismatch, the live run
+    # would be judged dead and its only record deleted without a signal.
+    captured: dict = {}
+
+    def fake_run(args, **kwargs):
+        captured["args"] = args
+        captured["env"] = kwargs.get("env")
+        return subprocess.CompletedProcess(args, 0, stdout="Thu Nov  6 10:00:00 2026\n", stderr="")
+
+    class NoProc:
+        @staticmethod
+        def read_text(*args, **kwargs) -> str:
+            raise OSError("no /proc on this platform")
+
+    monkeypatch.setattr("loom.execution.nextflow_runner.Path", lambda path: NoProc())
+    monkeypatch.setattr("loom.execution.nextflow_runner.subprocess.run", fake_run)
+
+    assert nextflow_runner.process_start_time(os.getpid()) == "Thu Nov  6 10:00:00 2026"
+    env = captured["env"]
+    assert env is not None, "the probe must pin the environment it formats the time in"
+    assert env["TZ"] == "UTC"
+    assert env["LC_ALL"] == "C"
+    # Merged over os.environ, not replaced: the probe still finds ps.
+    assert env.get("PATH") == os.environ.get("PATH")
+
+    def failing_run(args, **kwargs):
+        return subprocess.CompletedProcess(args, 1, stdout="", stderr="ps: no such process")
+
+    monkeypatch.setattr("loom.execution.nextflow_runner.subprocess.run", failing_run)
+    assert nextflow_runner.process_start_time(os.getpid()) is None
