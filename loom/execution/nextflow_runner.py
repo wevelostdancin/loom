@@ -183,9 +183,11 @@ def _normalized(value: str | None) -> str:
 def _launch_liveness(meta: Mapping[str, object]) -> str:
     """Classify the recorded process: live, dead, or unknown.
 
-    The launch record is authoritative: a live pid is only trusted when its
-    recorded start time and command line still match. A pid that is alive but
-    cannot be attributed is unknown - never killed, never cleaned up.
+    The start time is the identity discriminator: it survives the launcher's
+    exec into java, while the command line legitimately changes (bash launcher
+    -> java nextflow.cli.Launcher). The command line is therefore only checked
+    for still being a nextflow process. Anything that cannot be attributed is
+    unknown - never killed, never cleaned up.
     """
     pid = meta.get("pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
@@ -193,11 +195,12 @@ def _launch_liveness(meta: Mapping[str, object]) -> str:
     if not _pid_alive(pid):
         return "dead"
     recorded_start = str(meta.get("start_time") or "")
-    recorded_cmdline = str(meta.get("cmdline") or "")
-    if not recorded_start and not recorded_cmdline:
-        return "unknown"  # nothing can prove the pid is still ours
+    if not recorded_start:
+        return "unknown"  # no exec-stable identity: never kill
     current_start = process_start_time(pid)
-    if recorded_start and current_start and recorded_start != current_start:
+    if current_start is None:
+        return "unknown"  # cannot compare the identity
+    if recorded_start != current_start:
         return "dead"  # the pid was recycled by another process
     cmdline = process_cmdline(pid)
     if cmdline is None:
@@ -207,19 +210,23 @@ def _launch_liveness(meta: Mapping[str, object]) -> str:
         return "dead"  # zombie
     if "nextflow" not in normalized:
         return "dead"  # recycled by an unrelated process
-    if recorded_cmdline and _normalized(recorded_cmdline) != normalized:
-        return "dead"  # the pid now runs something else
     return "live"
 
 
-def _wait_until_dead(work_dir: Path, meta: Mapping[str, object], timeout_s: float) -> bool:
-    """Poll the launch record until the recorded process is no longer live."""
+def _wait_until_dead(meta: Mapping[str, object], timeout_s: float) -> bool:
+    """Poll the launch record until the recorded process is confirmed dead.
+
+    Only "dead" counts: an unknown liveness is not proof of death, so a cancel
+    that cannot confirm death must keep the record for recovery.
+    """
     deadline = time.monotonic() + max(timeout_s, 0.0)
+    delay = _POLL_S
     while time.monotonic() < deadline:
-        if _launch_liveness(meta) != "live":
+        if _launch_liveness(meta) == "dead":
             return True
-        time.sleep(_POLL_S)
-    return _launch_liveness(meta) != "live"
+        time.sleep(delay)
+        delay = min(delay * 1.5, 0.5)
+    return _launch_liveness(meta) == "dead"
 
 
 def cancel_work_dir(
@@ -231,15 +238,17 @@ def cancel_work_dir(
     """Terminate the run recorded in work_dir/launch.json; False if refused.
 
     The durable record is the liveness source. A live pid is signalled only
-    when its recorded start time and command line still match and it is its own
+    when its recorded start time still identifies it and it is its own
     process-group leader; SIGTERM goes to the group and SIGKILL escalates after
     grace_s. A refused or unattributable run is a no-op and keeps its metadata
     (the caller raises HITL); a confirmed dead run is cleaned up.
     """
     work_dir = Path(work_dir)
+    if not (work_dir / LAUNCH_JSON).exists():
+        return False
     meta = _read_launch(work_dir)
     if meta is None:
-        return False
+        return False  # unparseable metadata is HITL, never a reason to delete
     if expected_run_id is not None and meta["run_id"] != expected_run_id:
         return False
     liveness = _launch_liveness(meta)
@@ -261,13 +270,13 @@ def cancel_work_dir(
     except OSError as exc:
         logger.warning("cancel_work_dir: SIGTERM failed for pid %s: %s", pid, exc)
         return False
-    if not _wait_until_dead(work_dir, meta, grace_s):
+    if not _wait_until_dead(meta, grace_s):
         try:
             os.killpg(pgid, signal.SIGKILL)
         except OSError as exc:
             logger.warning("cancel_work_dir: SIGKILL failed for pid %s: %s", pid, exc)
             return False
-        if not _wait_until_dead(work_dir, meta, _KILL_TIMEOUT_S):
+        if not _wait_until_dead(meta, _KILL_TIMEOUT_S):
             # Still alive: never delete the only record of a live process.
             return False
     _cleanup_launch_files(work_dir)
@@ -334,8 +343,16 @@ class NextflowStepRunner:
             )
         os.close(descriptor)
         try:
-            existing = _read_launch(work_dir)
-            if existing is not None:
+            if (work_dir / LAUNCH_JSON).exists():
+                existing = _read_launch(work_dir)
+                if existing is None:
+                    # Unparseable metadata is HITL: never guess and never launch.
+                    return StepExecution(
+                        state=RunState.INTERRUPTED,
+                        work_dir=work_dir,
+                        error_code="open_run",
+                        error="launch.json is unparseable; recovery must reconcile it",
+                    )
                 liveness = _launch_liveness(existing)
                 if liveness == "dead":
                     return StepExecution(
@@ -393,12 +410,19 @@ class NextflowStepRunner:
                 )
             except (KeyError, OSError, RuntimeError, ValueError) as exc:
                 _remove_quiet(work_dir / LAUNCH_JSON)
+                _remove_quiet(work_dir / f"{LAUNCH_JSON}.tmp")
                 return StepExecution(
                     state=RunState.FAILED,
                     work_dir=work_dir,
                     error_code="prelaunch_failed",
                     error=str(exc),
                 )
+            except BaseException:
+                # A manifest error (e.g. a malformed reproduce YAML) must not
+                # leave a phantom launch intent behind.
+                _remove_quiet(work_dir / LAUNCH_JSON)
+                _remove_quiet(work_dir / f"{LAUNCH_JSON}.tmp")
+                raise
             pid = handle.process.pid if handle.process is not None else 0
             if pid <= 0:
                 cancel(handle)
@@ -424,7 +448,7 @@ class NextflowStepRunner:
                 )
             except OSError as exc:
                 cancel(handle)
-                if _wait_until_dead(work_dir, meta, CANCEL_GRACE_S):
+                if _wait_until_dead(meta, CANCEL_GRACE_S):
                     _cleanup_launch_files(work_dir)
                     return StepExecution(
                         state=RunState.FAILED,

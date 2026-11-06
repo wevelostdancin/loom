@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from loom.core.config import NextflowConfig
 from loom.execution.executor import CancellationToken, StepRunner
@@ -71,7 +72,12 @@ def config(tmp_path: Path) -> NextflowConfig:
     return NextflowConfig(work_dir=str(tmp_path / "nf"), profile="docker")
 
 
-def fake_launch(*, script: str = "raise SystemExit(0)", seen: list | None = None):
+def fake_launch(
+    *,
+    script: str = "raise SystemExit(0)",
+    seen: list | None = None,
+    gate: threading.Event | None = None,
+):
     """A run_pipeline look-alike: asserts the lock, starts a real subprocess."""
 
     def launch(request, cfg, *, run_id: str, work_dir, resume: bool) -> RunHandle:
@@ -92,6 +98,9 @@ def fake_launch(*, script: str = "raise SystemExit(0)", seen: list | None = None
                     ),
                 }
             )
+        if gate is not None:
+            # Hold the launch so the test can read the intent record first.
+            assert gate.wait(timeout=10), "the test never released the launch"
         log = (work_dir / "runner.log").open("w", encoding="utf-8")
         try:
             process = subprocess.Popen(
@@ -130,6 +139,23 @@ def run_step(
         run_id=run_id,
         work_dir=work_dir,
     )
+
+
+def wait_for_launch_pid(work_dir: Path, timeout: float = 5.0) -> dict:
+    """Poll launch.json until the post-Popen record (a real pid) is on disk.
+
+    The runner writes the durable intent (pid null) before Popen and the real
+    record afterwards, so waiting for the file alone can observe the intent.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if (work_dir / "launch.json").exists():
+            payload = json.loads((work_dir / "launch.json").read_text(encoding="utf-8"))
+            pid = payload.get("pid")
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                return payload
+        time.sleep(0.01)
+    raise AssertionError("launch.json never recorded a pid")
 
 
 def test_the_runner_satisfies_the_executor_protocol(tmp_path: Path) -> None:
@@ -175,9 +201,10 @@ def test_a_failing_run_reports_its_exit_code(tmp_path: Path, monkeypatch) -> Non
 
 
 def test_launch_json_is_durable_while_the_run_is_live(tmp_path: Path, monkeypatch) -> None:
+    gate = threading.Event()
     monkeypatch.setattr(
         "loom.execution.nextflow_runner.run_pipeline",
-        fake_launch(script="import time; time.sleep(30)"),
+        fake_launch(script="import time; time.sleep(30)", gate=gate),
     )
     monkeypatch.setattr("loom.execution.nextflow_runner.process_start_time", lambda pid: "start-1")
     work_dir = tmp_path / "work"
@@ -190,12 +217,20 @@ def test_launch_json_is_durable_while_the_run_is_live(tmp_path: Path, monkeypatc
 
     thread = threading.Thread(target=run)
     thread.start()
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and not (work_dir / "launch.json").exists():
-        time.sleep(0.01)
-    payload = json.loads((work_dir / "launch.json").read_text(encoding="utf-8"))
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (work_dir / "launch.json").exists():
+            time.sleep(0.01)
+        # Phase one: the intent exists before the process, with a null pid.
+        intent = json.loads((work_dir / "launch.json").read_text(encoding="utf-8"))
+        assert intent["run_id"] == "run-1"
+        assert intent["pid"] is None
+        assert (work_dir / "launch.lock").exists()
+    finally:
+        gate.set()
+    # Phase two: the real record replaces the intent once the pid is known.
+    payload = wait_for_launch_pid(work_dir)
     assert payload["run_id"] == "run-1"
-    assert isinstance(payload["pid"], int) and payload["pid"] > 0
     assert isinstance(payload["start_time"], str) and payload["start_time"]
     assert (work_dir / "launch.lock").exists()
 
@@ -312,10 +347,7 @@ def test_cancellation_terminates_the_run(tmp_path: Path, monkeypatch) -> None:
 
     thread = threading.Thread(target=run)
     thread.start()
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and not (work_dir / "launch.json").exists():
-        time.sleep(0.01)
-    pid = json.loads((work_dir / "launch.json").read_text(encoding="utf-8"))["pid"]
+    pid = wait_for_launch_pid(work_dir)["pid"]
     token.cancel()
     thread.join(timeout=15)
 
@@ -371,3 +403,32 @@ def test_an_existing_launch_record_is_never_launched_again(tmp_path: Path, monke
     assert result.state is RunState.INTERRUPTED
     assert result.error_code == "open_run"
     assert seen == []
+
+
+def test_an_unparseable_launch_record_is_hitl(tmp_path: Path, monkeypatch) -> None:
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    (work_dir / "launch.json").write_text("{not json", encoding="utf-8")
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    result = run_step(runner, work_dir)
+
+    assert result.state is RunState.INTERRUPTED
+    assert result.error_code == "open_run"
+    assert seen == []
+
+
+def test_a_manifest_error_leaves_no_launch_intent(tmp_path: Path) -> None:
+    manifest = tmp_path / "broken.yaml"
+    manifest.write_text("not: [valid", encoding="utf-8")
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+    work_dir = tmp_path / "work"
+
+    # load_pipeline -> yaml.safe_load raises yaml.parser.ParserError (a YAMLError).
+    with pytest.raises(yaml.YAMLError):
+        run_step(runner, work_dir, step=make_step(source=str(manifest)))
+
+    assert not (work_dir / "launch.json").exists()
+    assert not (work_dir / "launch.lock").exists()

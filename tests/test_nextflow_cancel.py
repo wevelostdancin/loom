@@ -155,6 +155,8 @@ def test_unparseable_metadata_is_a_safe_noop(tmp_path: Path) -> None:
     (work_dir / "launch.json").write_text("{not json", encoding="utf-8")
 
     assert cancel_work_dir(work_dir) is False
+    # HITL: an unreadable record is never a reason to delete the evidence.
+    assert (work_dir / "launch.json").exists()
 
 
 def test_a_recycled_pid_is_not_killed(tmp_path: Path, attributed) -> None:
@@ -246,3 +248,37 @@ def test_cleanup_is_idempotent(tmp_path: Path, attributed) -> None:
     assert cancel_work_dir(work_dir, grace_s=0.2) is True
     assert wait_dead(pid)
     assert cancel_work_dir(work_dir) is False
+
+
+def test_a_launcher_that_execs_java_stays_live(tmp_path: Path, attributed, monkeypatch) -> None:
+    # nextflow's launcher execs java: the command line legitimately changes,
+    # the start time does not. A different cmdline must not mark the run dead.
+    monkeypatch.setattr(
+        "loom.execution.nextflow_runner.process_cmdline",
+        lambda pid: "java -cp nextflow.jar nextflow.cli.Launcher run demo.nf",
+    )
+    pid = spawn_detached(SLEEP)
+    work_dir = tmp_path / "work"
+    write_launch(work_dir, pid, cmdline="bash /opt/nextflow run demo.nf")
+
+    assert cancel_work_dir(work_dir, grace_s=0.2) is True
+    assert wait_dead(pid)
+
+
+def test_an_unknown_liveness_is_not_proof_of_death(tmp_path: Path, attributed, monkeypatch) -> None:
+    calls = {"n": 0}
+
+    def liveness(meta) -> str:
+        calls["n"] += 1
+        return "live" if calls["n"] == 1 else "unknown"
+
+    monkeypatch.setattr("loom.execution.nextflow_runner._launch_liveness", liveness)
+    monkeypatch.setattr("loom.execution.nextflow_runner._KILL_TIMEOUT_S", 0.1)
+    monkeypatch.setattr("os.getpgid", lambda pid: pid)
+    monkeypatch.setattr("os.killpg", lambda pgid, sig: None)
+    work_dir = tmp_path / "work"
+    write_launch(work_dir, os.getpid())
+
+    assert cancel_work_dir(work_dir, grace_s=0.1) is False
+    assert (work_dir / "launch.json").exists()
+    assert (work_dir / "launch.lock").exists()
