@@ -41,6 +41,7 @@ from loom.execution.models import (
 from loom.explore.models import ChainSpec, ChainStep, DataKind
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import PipelineSpec
+from loom.registry.references import ReferenceEntry
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_PIPELINES = REPO_ROOT / "pipelines"
@@ -57,6 +58,7 @@ def _pipeline_payload(
     parameters: list[dict[str, Any]] | None = None,
     passthrough: bool = False,
     memory_gb: int = 1,
+    reference_required: bool = False,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "schema_version": 1,
@@ -66,7 +68,7 @@ def _pipeline_payload(
         "analysis_type": "preprocessing",
         "organism_scope": [],
         "input_types": ["fastq"],
-        "reference_required": False,
+        "reference_required": reference_required,
         "tier": "core",
         "status": status,
         "nextflow": {"pipeline": f"pipelines/local/{name}.nf", "revision": "v1"},
@@ -1120,3 +1122,76 @@ def test_output_size_contract_is_explicit(workspace: Path) -> None:
     assert directory.min_bytes == 0
     with pytest.raises(ValidationError):
         OutputContract(name="d", glob="results/d", kind="dir", min_bytes=5)
+
+
+# --- the reference digest is part of the plan (spec 4.1/4.5) ------------------
+
+
+REFERENCE = ReferenceEntry(
+    organism="Oryza_sativa",
+    assembly="IRGSP-1.0",
+    source="Ensembl Plants",
+    source_release="release 59",
+    sha256="a" * 64,
+    annotation_quality="high",
+)
+
+
+@pytest.fixture
+def ref_registry(registry_dir: Path) -> RegistryIndex:
+    write_pipeline(registry_dir, "refp", reference_required=True)
+    return RegistryIndex(registry_dir)
+
+
+def test_a_reference_required_pipeline_carries_its_digest(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """Spec 4.1: the pinned reference digest is part of the plan."""
+    plan = compile_single_pipeline(
+        "refp", ref_registry, "sess-1", workspace, (), limits, reference=REFERENCE
+    )
+
+    assert plan.steps[0].reference_sha256 == REFERENCE.sha256
+
+
+def test_a_pipeline_without_a_reference_keeps_none(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    plan = compile_single_pipeline(
+        "demo", registry, "sess-1", workspace, (), limits, reference=REFERENCE
+    )
+
+    assert plan.steps[0].reference_sha256 is None
+
+
+def test_the_reference_digest_changes_the_plan_identity(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """A re-proposal under a changed reference is a different plan, not a reuse."""
+    other = REFERENCE.model_copy(update={"sha256": "b" * 64})
+    first = compile_single_pipeline(
+        "refp", ref_registry, "sess-1", workspace, (), limits, reference=REFERENCE
+    )
+    second = compile_single_pipeline(
+        "refp", ref_registry, "sess-1", workspace, (), limits, reference=other
+    )
+
+    assert first.steps[0].reference_sha256 == REFERENCE.sha256
+    assert second.steps[0].reference_sha256 == other.sha256
+    assert first.plan_id != second.plan_id
+
+
+def test_a_changed_reference_rejects_the_stored_revision(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """A stored revision pinned to another digest fails closed before execution."""
+    plan = compile_single_pipeline(
+        "refp", ref_registry, "sess-1", workspace, (), limits, reference=REFERENCE
+    )
+    other = REFERENCE.model_copy(update={"sha256": "b" * 64})
+
+    assert validate_plan(plan, ref_registry, workspace, (), reference=REFERENCE) is None
+    with pytest.raises(ValueError, match="reference"):
+        validate_plan(plan, ref_registry, workspace, (), reference=other)
+    with pytest.raises(ValueError, match="reference"):
+        validate_plan(plan, ref_registry, workspace, (), reference=None)

@@ -1406,6 +1406,8 @@ class SessionRunnerService:
             base_work_dir=graph_config.nextflow.work_dir,
             owner_instance_id=self._owner_instance_id,
             boot_id=self._boot_id,
+            # A plan pins the reference digest its steps consume (spec 4.1).
+            reference=reference,
         )
 
     def recovery_plan_service(self, session_id: str) -> PlanService:
@@ -2541,17 +2543,22 @@ class SessionRunnerService:
         )
 
     def _unknown_exit_blocker(self, session_id: str) -> str | None:
-        """Why a terminal run without an exit code still blocks done.
+        """Why a run without an exit code still blocks done.
 
-        A verified run with a lost exit code waits for the explicit
-        accept_without_exit_code transition; only that audited state is done.
+        Only a state whose remedy exists blocks here: a VERIFIED_WITHOUT_EXIT_CODE
+        record waits for the explicit accept_without_exit_code transition, and a
+        SUCCEEDED record without a code is a defensive check (the ledger cannot
+        produce one). A FAILED or CANCELLED terminal run is a recorded outcome --
+        it may never have had a process at all (a prelaunch failure) -- and its
+        status is carried by the plan/step projection; blocking done on it would
+        demand a remedy that cannot exist for it.
         """
         for record in self._ledger().runs_for_session(session_id):
-            if record.state not in TERMINAL_RUN_STATES or record.exit_code is not None:
-                continue
-            if record.state is not RunState.ACCEPTED_WITHOUT_EXIT_CODE:
+            if record.state is RunState.SUCCEEDED and record.exit_code is None:
+                return f"run {record.run_id} succeeded without an exit code"
+            if record.state is RunState.VERIFIED_WITHOUT_EXIT_CODE:
                 return (
-                    f"run {record.run_id} is {record.state.value} without an exit code:"
+                    f"run {record.run_id} is verified_without_exit_code:"
                     " a lost exit code needs an explicit accept_without_exit_code"
                 )
         return None

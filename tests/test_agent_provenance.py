@@ -874,3 +874,29 @@ def test_an_accepted_run_without_an_exit_code_is_done_with_a_warning(env: Env) -
     assert "unknown" in report
     assert "alice" in report
     assert "accepted_without_exit_code" in report
+
+
+def test_plan_facts_carry_the_reference_digest(env: Env) -> None:
+    """A step that consumes a reference exposes its pinned digest in the facts."""
+    reference = "a" * 64
+    plan = plan_for(
+        PlanStep(
+            id="qc",
+            pipeline="demo",
+            outputs=(contract(),),
+            resources=ResourceRequest(memory_gb=1.0),
+            retry_policy=RetryPolicy(max_attempts=1),
+            pipeline_content_hash=CONTENT_HASH,
+            reference_sha256=reference,
+        )
+    )
+
+    facts = build_agent_facts(env.store, env.session_id, plan=plan, runs=[])
+
+    assert facts.plan is not None
+    assert facts.plan.steps[0].reference_sha256 == reference
+    crate = build_crate(env.session_id, [], facts=facts)
+    plan_entity = next(
+        entity for entity in crate["@graph"] if str(entity.get("@id", "")).startswith("#plan-plan-")
+    )
+    assert reference in plan_entity["text"]

@@ -60,6 +60,7 @@ from loom.healing.strategies import (
 )
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import load_pipeline
+from loom.registry.references import ReferenceEntry
 from loom.server.store import SessionStore
 
 logger = logging.getLogger(__name__)
@@ -105,6 +106,7 @@ class PlanService:
         owner_instance_id: str,
         boot_id: str,
         input_roots: Sequence[str | Path] | None = None,
+        reference: ReferenceEntry | None = None,
     ) -> None:
         self.store = store
         self._registry = registry
@@ -112,6 +114,10 @@ class PlanService:
         self._workspace = Path(workspace)
         self._read_roots = tuple(Path(root) for root in read_roots)
         self._base = Path(base_work_dir)
+        # The session's resolved reference: a step whose pipeline requires one
+        # pins its digest in the plan (spec 4.1), and execution re-checks it so a
+        # changed reference can never reuse an old verified RunRecord.
+        self._reference = reference
         # The attempt space is created once here: it is the executor's work-dir
         # root and a read root for repair inputs, so an input manifest must be
         # able to resolve it before the first step exists.
@@ -219,6 +225,7 @@ class PlanService:
             self._read_roots,
             self._limits,
             inputs=inputs,
+            reference=self._reference,
         )
         return self._at_revision(plan, self.next_revision())
 
@@ -239,6 +246,7 @@ class PlanService:
             self._limits,
             inputs=inputs,
             params=params,
+            reference=self._reference,
         )
         return self._at_revision(plan, self.next_revision())
 
@@ -256,6 +264,7 @@ class PlanService:
             self._workspace,
             self._read_roots,
             self._limits,
+            reference=self._reference,
         )
         return self._at_revision(plan, self.next_revision())
 
@@ -320,7 +329,13 @@ class PlanService:
         plan). The active-pointer guard still protects the main lineage: only
         the preflight node passes it.
         """
-        validate_plan(plan, self._registry, self._workspace, self._input_roots)
+        validate_plan(
+            plan,
+            self._registry,
+            self._workspace,
+            self._input_roots,
+            reference=self._reference,
+        )
         executor = PlanExecutor(
             self._ledger,
             self._runner,

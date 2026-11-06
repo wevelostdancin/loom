@@ -30,6 +30,7 @@ from loom.execution.models import (
 from loom.explore.models import ChainSpec
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import PipelineSpec
+from loom.registry.references import PLACEHOLDER_SHA256, ReferenceEntry
 from loom.runner.params import validate_params
 
 __all__ = [
@@ -187,6 +188,24 @@ def _content_hash(spec: PipelineSpec, registry: RegistryIndex) -> str:
     return pipeline_content_hash(spec, registry_root=Path(registry.path).resolve())
 
 
+def _step_reference(spec: PipelineSpec, reference: ReferenceEntry | None) -> str | None:
+    """The pinned reference digest a step consumes, or None (spec 4.1).
+
+    Only a pipeline that requires a reference pins one: a step whose pipeline
+    does not ask for it must not carry a digest it never used (the digest is
+    part of plan_id and of the idempotency key, so an unrelated reference would
+    fork the plan identity for no reason).
+    """
+    if not spec.reference_required or reference is None:
+        return None
+    if reference.sha256 == PLACEHOLDER_SHA256:
+        # An unpinned stub is not a digest: the runner refuses it at launch and
+        # the session pauses for a human (the reference HITL), so the plan must
+        # not claim a pinned reference it does not have.
+        return None
+    return reference.sha256
+
+
 def _build_step(
     *,
     step_id: str,
@@ -201,6 +220,7 @@ def _build_step(
     source: str | None,
     workspace: Path,
     read_roots: tuple[Path, ...],
+    reference: ReferenceEntry | None,
 ) -> PlanStep:
     return PlanStep(
         id=step_id,
@@ -214,6 +234,7 @@ def _build_step(
         resources=_resources_for(spec),
         retry_policy=RetryPolicy(),
         pipeline_content_hash=pipeline_hash,
+        reference_sha256=_step_reference(spec, reference),
         parent_run_id=parent_run_id,
         source=source,
     )
@@ -228,8 +249,14 @@ def compile_chain(
     limits: PlanLimits,
     *,
     inputs: Mapping[str, str] | None = None,
+    reference: ReferenceEntry | None = None,
 ) -> ExecutionPlan:
-    """Compile an explicit chain; base inputs are merged under each step's own."""
+    """Compile an explicit chain; base inputs are merged under each step's own.
+
+    reference is the session's resolved reference entry: a step whose pipeline
+    requires one pins its sha256 in the plan (spec 4.1), so the plan identity and
+    the idempotency key carry the exact digest the run consumed.
+    """
     ws, roots = _roots(workspace, read_roots)
     base = _compile_inputs(inputs or {}, workspace=ws, read_roots=roots)
     steps = tuple(
@@ -246,6 +273,7 @@ def compile_chain(
             source=None,
             workspace=ws,
             read_roots=roots,
+            reference=reference,
         )
         for chain_step in chain.steps
         for spec in (_require_runnable(registry, chain_step.pipeline),)
@@ -266,6 +294,8 @@ def compile_agent_proposal(
     workspace: str | Path,
     read_roots: Sequence[str | Path],
     limits: PlanLimits,
+    *,
+    reference: ReferenceEntry | None = None,
 ) -> ExecutionPlan:
     """Compile a model proposal; identity, limits and outputs stay server-owned."""
     ws, roots = _roots(workspace, read_roots)
@@ -290,6 +320,7 @@ def compile_agent_proposal(
                 source=None,
                 workspace=ws,
                 read_roots=roots,
+                reference=reference,
             )
         )
     return seal_plan(
@@ -311,6 +342,7 @@ def compile_single_pipeline(
     *,
     inputs: Mapping[str, str] | None = None,
     params: Mapping[str, Any] | None = None,
+    reference: ReferenceEntry | None = None,
 ) -> ExecutionPlan:
     """Compile one registry pipeline as a one-step plan."""
     ws, roots = _roots(workspace, read_roots)
@@ -328,6 +360,7 @@ def compile_single_pipeline(
         source=None,
         workspace=ws,
         read_roots=roots,
+        reference=reference,
     )
     return seal_plan(
         session_id=session_id,
@@ -349,6 +382,7 @@ def compile_explicit_pipeline(
     registry: RegistryIndex,
     inputs: Mapping[str, str] | None = None,
     params: Mapping[str, Any] | None = None,
+    reference: ReferenceEntry | None = None,
 ) -> ExecutionPlan:
     """Compile a reproduce manifest that is not necessarily in the registry.
 
@@ -373,6 +407,7 @@ def compile_explicit_pipeline(
         source=source,
         workspace=ws,
         read_roots=roots,
+        reference=reference,
     )
     return seal_plan(
         session_id=session_id,
@@ -388,8 +423,16 @@ def validate_plan(
     registry: RegistryIndex,
     workspace: str | Path,
     read_roots: Sequence[str | Path],
+    *,
+    reference: ReferenceEntry | None = None,
 ) -> None:
-    """Re-check a stored plan before execution; any drift fails closed."""
+    """Re-check a stored plan before execution; any drift fails closed.
+
+    reference is the session's CURRENT resolved entry: a stored step that pinned
+    another digest (the registry legitimately changed its reference) must not be
+    executed, because its RunRecord idempotency key would silently reuse the old
+    verified attempt instead of running against the new reference.
+    """
     plan.verify_integrity()
     ws, roots = _roots(workspace, read_roots)
     for step in plan.steps:
@@ -425,4 +468,8 @@ def validate_plan(
         if step.resources != _resources_for(spec):
             raise ValueError(
                 f"step {step.id!r}: resource request does not match the registry manifest"
+            )
+        if step.reference_sha256 != _step_reference(spec, reference):
+            raise ValueError(
+                f"step {step.id!r}: reference digest does not match the resolved reference"
             )

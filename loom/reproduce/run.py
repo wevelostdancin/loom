@@ -9,6 +9,7 @@ from the manifest, not from the selector or the LLM.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import logging
 import uuid
@@ -25,6 +26,7 @@ from loom.execution.ledger import new_boot_id
 from loom.execution.models import PlanLimits, PlanStatus
 from loom.execution.nextflow_runner import NextflowStepRunner
 from loom.execution.service import PlanService
+from loom.provenance.agent_facts import AgentFacts, build_agent_facts
 from loom.provenance.etl import build_crate, save_crate, validate_crate
 from loom.provenance.expected import load_expected_results
 from loom.provenance.outputs import extract_metric_outputs
@@ -36,6 +38,34 @@ from loom.reproduce.plan import ReproducePlan, build_plan, render_checklist
 from loom.server.store import SessionStore
 
 logger = logging.getLogger(__name__)
+
+
+def _facts_evidence(
+    facts: AgentFacts, output_root: Path
+) -> tuple[str, str, dict[str, tuple[str, str]]]:
+    """Write the facts document and its run traces next to the crate.
+
+    A reproduction is a self-contained directory: the facts and the traces the
+    crate references live beside ro-crate-metadata.json instead of a global
+    artifact store, so the crate can be read on its own.
+    """
+    data = json.dumps(
+        facts.model_dump(mode="json"), indent=2, sort_keys=True, ensure_ascii=False
+    ).encode("utf-8")
+    (output_root / "agent-facts.json").write_bytes(data)
+    traces: dict[str, tuple[str, str]] = {}
+    for run in facts.runs:
+        if run.trace_path is None:
+            continue
+        source = Path(run.trace_path)
+        if not source.is_file():
+            continue
+        payload = source.read_bytes()
+        name = f"trace-{run.run_id}.txt"
+        (output_root / name).write_bytes(payload)
+        traces[run.run_id] = (name, hashlib.sha256(payload).hexdigest())
+    return "agent-facts.json", hashlib.sha256(data).hexdigest(), traces
+
 
 #: Verdicts that mean "the paper's result was reproduced".
 SUCCESS_VERDICTS = {
@@ -236,6 +266,7 @@ def reproduce(
             runtime="graph",
             data_dir=str(plan.paper_dir),
         )
+        resolved_entry = plan.reference_entry if not plan.paper.smoke else None
         service = PlanService(
             store,
             registry,
@@ -247,11 +278,12 @@ def reproduce(
                 registry,
                 nf_config,
                 session_id=session,
-                reference=plan.reference_entry if not plan.paper.smoke else None,
+                reference=resolved_entry,
             ),
             base_work_dir=work_root,
             owner_instance_id=f"reproduce:{session}",
             boot_id=new_boot_id(),
+            reference=resolved_entry,
         )
         execution_plan = compile_explicit_pipeline(
             pipeline,
@@ -263,6 +295,7 @@ def reproduce(
             registry=registry,
             inputs=inputs,
             params=dict(plan.paper.analysis.parameters),
+            reference=resolved_entry,
         )
         service.save(execution_plan)
     except (KeyError, OSError, RuntimeError, ValueError) as exc:
@@ -392,6 +425,20 @@ def reproduce(
         )
         if candidate.is_file()
     ]
+    # The reproduction is a stored plan with a verified RunRecord: its crate is
+    # built from those facts (plan, run, frozen output digests, environment),
+    # not only from params/files/verdict. The facts document and the traces it
+    # references travel with the crate, so the run directory is self-contained.
+    facts = build_agent_facts(
+        store,
+        session,
+        plan=execution_plan,
+        environment={
+            "nextflow_profile": nf_config.profile,
+            "nextflow_binary": nf_config.nextflow_path or "nextflow",
+        },
+    )
+    facts_name, facts_sha, crate_traces = _facts_evidence(facts, output_root)
     crate = build_crate(
         session,
         [],
@@ -399,6 +446,10 @@ def reproduce(
         files=crate_files,
         verdict=verdict.verdict.value,
         thresholds=thresholds,
+        facts=facts,
+        facts_file=facts_name,
+        facts_sha256=facts_sha,
+        traces=crate_traces,
     )
     crate_dir = save_crate(crate, output_root)
     try:
@@ -412,6 +463,11 @@ def reproduce(
         "pipeline": pipeline.name,
         "revision": pipeline.nextflow.revision,
         "reference_sha256": resolved.sha256 if resolved else None,
+        # The durable evidence of this reproduction: the stored plan revision
+        # and the verified run, both readable from run_dir/run.db.
+        "plan_id": execution_plan.plan_id,
+        "plan_revision": execution_plan.revision,
+        "run_id": run_id,
         "params": plan.paper.analysis.parameters,
         "inputs": inputs,
         "verdict": verdict.verdict.value,

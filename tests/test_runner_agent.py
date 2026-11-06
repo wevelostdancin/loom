@@ -19,6 +19,7 @@ from loom.agent.transcript import TranscriptEntry, TranscriptStore
 from loom.core.config import LoomConfig
 from loom.server.runner_service import SessionRunnerService, session_runtime
 from loom.server.store import SessionStore
+from tests.support.fake_step_runner import FakeStepRunner
 
 
 def write_pair(root: Path, sample: str = "S1", reads: int = 600) -> None:
@@ -906,3 +907,122 @@ def test_two_services_cannot_drive_one_session(tmp_path: Path, monkeypatch) -> N
     # The foreign owner keeps its lease: nobody stole the session.
     assert store.claim_execution("s1", "another-host:2", "another-boot", 300) is False
     assert store.heartbeat_execution("s1", "other-host:1", "other-boot", 300) is True
+
+
+# --- whole-branch review P1-E: a recorded failure is not an unknown exit ------
+
+
+class _PrelaunchFailRunner(FakeStepRunner):
+    """The optional step fails before a process exists (no exit code at all)."""
+
+    def run(self, step, inputs, token, *, run_id, work_dir, resume: bool = False):
+        from loom.execution.executor import StepExecution
+        from loom.execution.models import RunState
+
+        if step.optional:
+            self.calls.append(
+                {
+                    "step": step.id,
+                    "kind": step.kind,
+                    "pipeline": step.pipeline,
+                    "run_id": run_id,
+                    "work_dir": Path(work_dir),
+                    "inputs": dict(inputs),
+                    "params": dict(step.params),
+                    "resume": resume,
+                }
+            )
+            return StepExecution(
+                state=RunState.FAILED,
+                work_dir=Path(work_dir),
+                error_code="prelaunch_failed",
+                error="the launcher returned no process id",
+            )
+        return super().run(step, inputs, token, run_id=run_id, work_dir=work_dir, resume=resume)
+
+
+def test_an_optional_step_failing_before_launch_does_not_block_done(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A FAILED terminal run without an exit code is a recorded outcome.
+
+    Its only possible remedy (accept_without_exit_code) requires
+    verified_without_exit_code, so blocking done on it makes the session fail
+    with no way out even though every required step succeeded.
+    """
+    from loom.execution.ledger import RunLedger
+    from loom.execution.models import RunState
+    from tests.test_plan_wiring import write_registry
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = _PrelaunchFailRunner(trace=True)
+    config, store, service = make_service(
+        tmp_path, step_runner=runner, registry_path=str(registry.path)
+    )
+    seed(config, store, tmp_path)
+    proposal = {
+        "goal": "two steps",
+        "steps": [
+            {"id": "req", "pipeline": "step-a"},
+            {"id": "opt", "pipeline": "step-b", "optional": True},
+        ],
+    }
+    decisions = iter(
+        [
+            ModelDecision(thought="запущу", tool="run_plan", arguments={"proposal": proposal}),
+            ModelDecision(thought="итог", final="готово"),
+        ]
+    )
+    monkeypatch.setattr(
+        service, "_build_decider", lambda session_id, task, registry: lambda obs: next(decisions)
+    )
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    records = RunLedger(store).runs_for_session("s1")
+    optional = next(record for record in records if record.step_id == "opt")
+    assert optional.state is RunState.FAILED
+    assert optional.exit_code is None
+    assert service._unknown_exit_blocker("s1") is None
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "done"
+    assert "done" in [event["kind"] for event in store.get_events("s1")]
+    assert FakeStepRunner  # the fixture type is part of the scenario above
+
+
+def test_a_verified_run_without_an_exit_code_still_blocks_done(tmp_path: Path) -> None:
+    """The lost-exit state is the one that needs an explicit human accept."""
+    from loom.execution.ledger import InputManifest, RunLedger
+    from loom.execution.models import PlanProposal, RunState, VerificationState
+    from loom.execution.outputs import verify_outputs
+    from tests.support.fake_step_runner import materialize_outputs
+    from tests.test_plan_wiring import write_registry
+
+    registry = write_registry(tmp_path / "pipelines")
+    config, store, service = make_service(tmp_path, registry_path=str(registry.path))
+    seed(config, store, tmp_path)
+    store.update_status("s1", "running")
+    plan_service = service.recovery_plan_service("s1")
+    plan = plan_service.compile_proposal(
+        PlanProposal.model_validate(
+            {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
+        )
+    )
+    plan_service.save(plan)
+    work_dir = tmp_path / "work" / "attempt-1"
+    ledger = RunLedger(store, owner_instance_id="old-owner", boot_id="old-boot")
+    record = ledger.prepare(plan, plan.steps[0], 1, str(work_dir), InputManifest.empty())
+    ledger.mark_launch_lock(record.run_id, str(work_dir / "launch.lock"))
+    ledger.mark_running(record.run_id, 4242)
+    materialize_outputs(plan.steps[0], work_dir)
+    verification = verify_outputs(plan.steps[0], work_dir)
+    ledger.freeze_outputs(record.run_id, verification.hashes)
+    ledger.mark_verification(record.run_id, VerificationState.VERIFIED)
+    ledger.finish(record.run_id, RunState.VERIFIED_WITHOUT_EXIT_CODE)
+
+    blocker = service._unknown_exit_blocker("s1")
+    assert blocker is not None
+    assert "verified_without_exit_code" in blocker
+    service.shutdown()

@@ -101,7 +101,15 @@ def stored_plan(service: SessionRunnerService, session_id: str = SESSION_ID, pro
 def work_dir_for(service: SessionRunnerService, plan, step_id: str = "step-a", attempt: int = 1):
     """The attempt work dir the executor would use for this plan."""
     base = Path(service._graph_config().nextflow.work_dir).resolve()
-    return base / "agent" / plan.session_id / plan.plan_id / step_id / f"attempt-{attempt}"
+    return (
+        base
+        / "agent"
+        / plan.session_id
+        / plan.plan_id
+        / f"r{plan.revision}"
+        / step_id
+        / f"attempt-{attempt}"
+    )
 
 
 @pytest.fixture

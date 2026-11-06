@@ -618,3 +618,33 @@ def test_a_hung_pipeline_times_out_instead_of_hanging(tmp_path, fake_nextflow, m
     assert any("timeout" in line.lower() for line in lines)
     # The 0.5 s cap (not the 30 s sleep) ended the run.
     assert elapsed < 10
+
+
+def test_the_reproduce_crate_carries_the_plan_run_and_frozen_outputs(
+    tmp_path, fake_nextflow, monkeypatch
+) -> None:
+    """Spec 7: a reproduction crate is built from its plan/run evidence.
+
+    The reproduce run already stores an ExecutionPlan and a verified RunRecord in
+    run_root/run.db; the crate must carry those entities (plan, run, frozen output
+    digests), not only params/files/verdict.
+    """
+    monkeypatch.setenv("FAKE_GENE_A", "Os01g0100100")
+    monkeypatch.setenv("FAKE_GENE_B", "Os01g0100200")
+    paper, _ = make_workspace(tmp_path)
+    result = reproduce(paper, config=make_config(tmp_path, fake_nextflow), echo=lambda _: None)
+
+    assert result.exit_code == 0, result.error
+    crate_dir = Path(result.crate_path)
+    graph = json.loads((crate_dir / "ro-crate-metadata.json").read_text())["@graph"]
+    ids = {str(entity.get("@id")) for entity in graph}
+    assert any(item.startswith("#plan-plan-") for item in ids)
+    assert result.run_id is not None
+    assert f"#run-{result.run_id}" in ids
+    outputs = [entity for entity in graph if str(entity.get("@id")).startswith("data/runs/")]
+    assert outputs and all(entity.get("sha256") for entity in outputs)
+    # The facts document travels with the crate; no model text is evidence.
+    assert (crate_dir / "agent-facts.json").is_file()
+    manifest = json.loads((crate_dir / "reproduction.json").read_text())
+    assert manifest["plan_id"].startswith("plan-")
+    assert manifest["run_id"] == result.run_id

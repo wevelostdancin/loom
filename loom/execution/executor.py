@@ -869,9 +869,24 @@ class PlanExecutor:
         )
 
     def _work_dir(self, plan: ExecutionPlan, step: PlanStep, attempt: int) -> Path:
+        """The attempt's work dir, scoped by session, plan, revision and attempt.
+
+        The revision segment mirrors the ledger's uniqueness: (plan_id,
+        revision, step_id, attempt) is one side effect, so an identical
+        re-proposal at revision N+1 gets its own directory. Sharing the parent
+        would put revision N's outputs and launch record in front of revision
+        N+1 -- a real runner would refuse with "existing_run", and a runner
+        without that guard could verify stale outputs as the new revision.
+        """
         base = self._base.resolve()
         work = (
-            base / "agent" / plan.session_id / plan.plan_id / step.id / f"attempt-{attempt}"
+            base
+            / "agent"
+            / plan.session_id
+            / plan.plan_id
+            / f"r{plan.revision}"
+            / step.id
+            / f"attempt-{attempt}"
         ).resolve()
         if work != base and base not in work.parents:
             raise ValueError(f"work dir {work} escapes the base dir {base}")

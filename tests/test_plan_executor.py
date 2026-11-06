@@ -295,7 +295,9 @@ def test_changed_outputs_invalidate_the_record_and_fail_closed(env: Env) -> None
     execute(env, plan, FakeRunner())
     record = env.ledger.find(session_id="s1", step_id="a")
     assert record is not None
-    target = env.base / "agent" / "s1" / plan.plan_id / "a" / "attempt-1" / "results" / "out.txt"
+    target = (
+        env.base / "agent" / "s1" / plan.plan_id / "r1" / "a" / "attempt-1" / "results" / "out.txt"
+    )
     target.write_text("tampered", encoding="utf-8")
 
     def must_not_run(step, inputs, token, *, run_id, work_dir):
@@ -479,7 +481,7 @@ def test_a_prelaunch_record_is_never_duplicated(env: Env) -> None:
     """
     plan = plan_for(step("a"))
     env.plan_store.save(plan)
-    work_dir = env.base / "agent" / "s1" / plan.plan_id / "a" / "attempt-1"
+    work_dir = env.base / "agent" / "s1" / plan.plan_id / "r1" / "a" / "attempt-1"
     key = compute_idempotency_key(plan, plan.steps[0], 1, InputManifest.empty())
     foreign = RunLedger(env.store, owner_instance_id="owner-b", boot_id="boot-b")
     record = foreign.prepare(plan, "a", 1, work_dir, idempotency_key=key)
@@ -503,7 +505,7 @@ def test_an_adopted_prelaunch_record_is_retried_in_the_same_attempt(env: Env) ->
     """
     plan = plan_for(step("a"))
     env.plan_store.save(plan)
-    work_dir = env.base / "agent" / "s1" / plan.plan_id / "a" / "attempt-1"
+    work_dir = env.base / "agent" / "s1" / plan.plan_id / "r1" / "a" / "attempt-1"
     key = compute_idempotency_key(plan, plan.steps[0], 1, InputManifest.empty())
     record = env.ledger.prepare(plan, "a", 1, work_dir, idempotency_key=key)
     runner = FakeRunner()
@@ -570,7 +572,9 @@ def test_a_changed_output_is_never_retried(env: Env) -> None:
     plan = plan_for(step("a", max_attempts=2))
     runner = FakeRunner()
     execute(env, plan, runner)
-    target = env.base / "agent" / "s1" / plan.plan_id / "a" / "attempt-1" / "results" / "out.txt"
+    target = (
+        env.base / "agent" / "s1" / plan.plan_id / "r1" / "a" / "attempt-1" / "results" / "out.txt"
+    )
     target.write_text("tampered", encoding="utf-8")
 
     result = execute(env, plan, runner)
@@ -603,7 +607,9 @@ def test_an_invalidated_record_cannot_be_resurrected(env: Env) -> None:
     plan = plan_for(step("a"))
     runner = FakeRunner()
     execute(env, plan, runner)
-    target = env.base / "agent" / "s1" / plan.plan_id / "a" / "attempt-1" / "results" / "out.txt"
+    target = (
+        env.base / "agent" / "s1" / plan.plan_id / "r1" / "a" / "attempt-1" / "results" / "out.txt"
+    )
     original = target.read_text(encoding="utf-8")
     target.write_text("tampered", encoding="utf-8")
     assert execute(env, plan, runner).status is PlanStatus.FAILED
@@ -632,7 +638,7 @@ def test_a_step_reference_resolves_to_the_dependency_output(env: Env) -> None:
 
     assert result.status is PlanStatus.SUCCEEDED
     expected = (
-        env.base / "agent" / "s1" / plan.plan_id / "a" / "attempt-1" / "results" / "a.txt"
+        env.base / "agent" / "s1" / plan.plan_id / "r1" / "a" / "attempt-1" / "results" / "a.txt"
     ).resolve()
     assert runner.calls[1]["inputs"]["in"] == str(expected)
 
@@ -796,3 +802,63 @@ def test_a_nul_literal_input_fails_as_invalid_inputs(env: Env) -> None:
     assert result.status is PlanStatus.FAILED
     assert step_run(result, "a").error_code == "invalid_inputs"
     assert runner.calls == []
+
+
+# --- the attempt work dir is revision-scoped (whole-branch review P1-C) ------
+
+
+def test_two_revisions_of_the_same_plan_get_distinct_work_dirs(env: Env) -> None:
+    """Ledger uniqueness is revision-scoped; the work dir must be too."""
+    first_plan = plan_for(step("a"))
+    first = execute(env, first_plan, FakeRunner())
+    second_plan = seal_plan(
+        session_id="s1",
+        goal="demo goal",
+        steps=(step("a"),),
+        limits=PlanLimits(max_parallel=2, memory_budget_gb=8.0),
+        revision=2,
+    )
+    assert second_plan.plan_id == first_plan.plan_id
+    runner = FakeRunner()
+    second = execute(env, second_plan, runner)
+
+    first_dir = Path(step_run(first, "a").work_dir)
+    second_dir = Path(step_run(second, "a").work_dir)
+    assert first_dir != second_dir
+    assert first_dir.parent.parent.name == "r1"
+    assert second_dir.parent.parent.name == "r2"
+    assert [call["work_dir"] for call in runner.calls] == [second_dir]
+
+
+def test_a_reproposal_after_a_partial_run_launches_in_a_fresh_dir(env: Env) -> None:
+    """Revision N+1 must not inherit revision N's outputs or launch record."""
+    first_plan = plan_for(step("a"))
+    first = execute(env, first_plan, FakeRunner())
+    first_dir = Path(step_run(first, "a").work_dir)
+    # A crashed attempt leaves its durable launch record behind. Revision N+1
+    # must not find it (a real runner would refuse with "existing_run").
+    (first_dir / "launch.json").write_text(
+        '{"run_id": "old", "pid": null, "start_time": "", "cmdline": ""}',
+        encoding="utf-8",
+    )
+    seen_at_launch: list[bool] = []
+
+    def behaviour(step, inputs, token, *, run_id, work_dir):
+        seen_at_launch.append((Path(work_dir) / "results" / "out.txt").exists())
+        return FakeRunner._succeed(step, Path(work_dir))
+
+    second_plan = seal_plan(
+        session_id="s1",
+        goal="demo goal",
+        steps=(step("a"),),
+        limits=PlanLimits(max_parallel=2, memory_budget_gb=8.0),
+        revision=2,
+    )
+    second = execute(env, second_plan, FakeRunner(behaviour))
+
+    assert second.status is PlanStatus.SUCCEEDED
+    second_dir = Path(step_run(second, "a").work_dir)
+    assert second_dir != first_dir
+    # Nothing from the previous revision was visible to the new attempt.
+    assert seen_at_launch == [False]
+    assert (first_dir / "launch.json").is_file()
