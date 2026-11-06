@@ -260,7 +260,7 @@ def test_a_changed_input_after_admission_refuses_the_graph_run(tmp_path, monkeyp
 
     config = graph_config(tmp_path, pilot_admission=True, explore_requires_pipeline_approval=False)
     store = SessionStore(config.db_path)
-    runner = FakeStepRunner()
+    runner = FakeStepRunner(trace=True)
     service = SessionRunnerService(
         store,
         config,

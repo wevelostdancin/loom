@@ -66,6 +66,9 @@ class FakeRunner(FakeStepRunner):
         super().__init__(
             fail=frozenset({"rnaseq-de-rice"}) if exit_code else frozenset(),
             block=self.release if block else None,
+            # Task 9: a verified success must leave its trace, or the graph
+            # done gate (like the agent one) refuses done.
+            trace=True,
         )
 
 
@@ -403,7 +406,7 @@ class ProducingRunner(FakeStepRunner):
                 encoding="utf-8",
             )
 
-        super().__init__(on_run=write_de_table)
+        super().__init__(on_run=write_de_table, trace=True)
 
 
 class TestVerdictFromOutputs:

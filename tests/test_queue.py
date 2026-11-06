@@ -69,7 +69,7 @@ class BlockingRunner(FakeStepRunner):
     def __init__(self) -> None:
         self.release = threading.Event()
         self.started: list[str] = []
-        super().__init__(block=self.release)
+        super().__init__(block=self.release, trace=True)
 
     def run(self, step, inputs, token, *, run_id, work_dir):
         self.started.append(run_id)
@@ -312,7 +312,7 @@ def test_worker_startup_recovery_is_best_effort(
     store: SessionStore, config: LoomConfig, monkeypatch
 ) -> None:
     """Recovery failures (and services without the hook) never kill the worker."""
-    service = make_service(store, config, FakeStepRunner())
+    service = make_service(store, config, FakeStepRunner(trace=True))
 
     def boom() -> list[str]:
         raise RuntimeError("store unavailable")
@@ -333,7 +333,7 @@ def test_worker_startup_recovery_is_best_effort(
 
 
 def test_worker_marks_failed_on_invalid_yaml(store: SessionStore, config: LoomConfig) -> None:
-    service = make_service(store, config, FakeStepRunner())
+    service = make_service(store, config, FakeStepRunner(trace=True))
     bad = enqueue_session(store, "schema_version: 1\n", priority=10)  # missing fields
 
     assert run_once(store, service, config) is True
@@ -342,7 +342,7 @@ def test_worker_marks_failed_on_invalid_yaml(store: SessionStore, config: LoomCo
 
 
 def test_worker_marks_failed_on_unknown_pipeline(store: SessionStore, config: LoomConfig) -> None:
-    service = make_service(store, config, FakeStepRunner())
+    service = make_service(store, config, FakeStepRunner(trace=True))
     bad = enqueue_session(
         store, analysis_yaml("u1").replace("rnaseq-de-rice", "no-such"), priority=10
     )
@@ -413,7 +413,7 @@ def test_get_sessions_by_batch(store: SessionStore) -> None:
 
 
 def test_cancel_batch_pending(store: SessionStore, config: LoomConfig) -> None:
-    service = make_service(store, config, FakeStepRunner())
+    service = make_service(store, config, FakeStepRunner(trace=True))
     batch = create_batch(store, [analysis_yaml("p1"), analysis_yaml("p2")])
 
     result = cancel_batch(store, service, batch.batch_id)
@@ -462,7 +462,7 @@ def test_cancel_batch_running_cancels_nextflow(
 
 
 def test_cancel_batch_leaves_terminal_elements(store: SessionStore, config: LoomConfig) -> None:
-    service = make_service(store, config, FakeStepRunner())
+    service = make_service(store, config, FakeStepRunner(trace=True))
     batch = create_batch(store, [analysis_yaml("d1")])
     done_id = batch.session_ids[0]
     store.update_status(done_id, "done")
@@ -488,7 +488,7 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        step_runner=FakeStepRunner(),
+        step_runner=FakeStepRunner(trace=True),
     )
     return TestClient(app)
 

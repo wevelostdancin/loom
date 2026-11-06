@@ -46,7 +46,7 @@ def test_empty_registry_fails_session_with_actionable_message(tmp_path) -> None:
     # The classifier must never be reached: a hard configuration error is
     # detected before any LLM call.
     llm = FakeLLM([AIMessage(content='{"pipeline": null, "rationale": "unused"}')])
-    runner = FakeStepRunner()
+    runner = FakeStepRunner(trace=True)
     service = SessionRunnerService(store, config, llm=llm, step_runner=runner)
     session_id = "sess-empty-registry"
     # Text-only session → the selector path (analysis.pipeline is None).

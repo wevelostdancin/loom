@@ -248,7 +248,7 @@ class TestRunnerWritesCosts:
             app.state.store,
             config,
             llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-            step_runner=FakeStepRunner(),
+            step_runner=FakeStepRunner(trace=True),
         )
         client = TestClient(app)
         session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]

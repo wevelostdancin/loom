@@ -97,7 +97,7 @@ def make_app(
             app.state.store,
             config,
             llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-            step_runner=FakeStepRunner(),
+            step_runner=FakeStepRunner(trace=True),
         )
         apps.append(app)
         return app

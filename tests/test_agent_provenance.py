@@ -622,8 +622,8 @@ def test_a_failed_optional_step_is_visible_with_a_warning_status(env: Env) -> No
 # --- the done gate -----------------------------------------------------------
 
 
-def _context(env: Env) -> tuple:
-    analysis = AnalysisSpec(schema_version=1, session=env.session_id, inputs={})
+def _context(env: Env, session_id: str | None = None) -> tuple:
+    analysis = AnalysisSpec(schema_version=1, session=session_id or env.session_id, inputs={})
     registry = RegistryIndex(Path(__file__).resolve().parents[1] / "pipelines")
     return analysis, None, registry
 
@@ -682,6 +682,116 @@ def test_finish_with_a_failed_plan_status_does_not_publish_done(env: Env, monkey
     assert env.store.get_session(env.session_id)["status"] == "failed"
     errors = [json.loads(event["payload"]) for event in events if event["kind"] == "error"]
     assert errors and errors[-1]["code"] == "plan_failed"
+
+
+def test_a_graph_session_without_a_trace_does_not_reach_done(env: Env) -> None:
+    """The graph path applies the same evidence gate as the agent path.
+
+    A verified success without its trace is not an auditable analysis: the
+    crate would be written without the run's trace and the session would claim
+    done. The control session (same run, trace present) must reach done.
+    """
+    plan = plan_for(step("qc"))
+    env.plan_store.save(plan)
+    record = record_run(
+        env, plan, plan.steps[0], outputs={"results/out.txt": b"output\n"}, trace=False
+    )
+    service = _service(env)
+    try:
+        service._finish(
+            env.session_id,
+            SimpleNamespace(
+                values={
+                    "run_result": {
+                        "run_id": "r1",
+                        "work_dir": record.work_dir,
+                        "exit_code": 0,
+                        "plan_status": "succeeded",
+                    }
+                }
+            ),
+            _context(env),
+        )
+    finally:
+        service.shutdown()
+
+    events = env.store.get_events(env.session_id)
+    assert "done" not in [event["kind"] for event in events]
+    assert env.store.get_session(env.session_id)["status"] == "failed"
+    errors = [json.loads(event["payload"]) for event in events if event["kind"] == "error"]
+    assert errors and errors[-1]["code"] == "provenance_failed"
+    assert "trace" in errors[-1]["error"]
+
+    # Control: the same run with its trace is a done session.
+    control = "s2"
+    env.store.create_session(control, source="interactive", mode="explore", runtime="agent")
+    control_plan = plan_for(step("qc"), session_id=control)
+    env.plan_store.save(control_plan)
+    control_record = record_run(
+        env,
+        control_plan,
+        control_plan.steps[0],
+        outputs={"results/out.txt": b"output\n"},
+        trace=True,
+    )
+    control_service = _service(env)
+    try:
+        control_service._finish(
+            control,
+            SimpleNamespace(
+                values={
+                    "run_result": {
+                        "run_id": "r2",
+                        "work_dir": control_record.work_dir,
+                        "exit_code": 0,
+                        "plan_status": "succeeded",
+                    }
+                }
+            ),
+            _context(env, control),
+        )
+    finally:
+        control_service.shutdown()
+
+    control_events = env.store.get_events(control)
+    assert "done" in [event["kind"] for event in control_events]
+    assert env.store.get_session(control)["status"] == "done"
+
+
+def test_a_graph_session_without_a_plan_body_does_not_reach_done(env: Env) -> None:
+    plan = plan_for(step("qc"))
+    env.plan_store.save(plan)
+    record = record_run(
+        env, plan, plan.steps[0], outputs={"results/out.txt": b"output\n"}, trace=True
+    )
+    with env.store.write_transaction() as conn:
+        conn.execute("DELETE FROM plans WHERE plan_id = ?", (plan.plan_id,))
+
+    service = _service(env)
+    try:
+        service._finish(
+            env.session_id,
+            SimpleNamespace(
+                values={
+                    "run_result": {
+                        "run_id": "r1",
+                        "work_dir": record.work_dir,
+                        "exit_code": 0,
+                        "plan_status": "succeeded",
+                    }
+                }
+            ),
+            _context(env),
+        )
+    finally:
+        service.shutdown()
+
+    events = env.store.get_events(env.session_id)
+    assert "done" not in [event["kind"] for event in events]
+    assert env.store.get_session(env.session_id)["status"] == "failed"
+    errors = [json.loads(event["payload"]) for event in events if event["kind"] == "error"]
+    assert errors and errors[-1]["code"] == "provenance_failed"
+    assert "plan body" in errors[-1]["error"]
 
 
 def test_finish_without_a_crate_key_does_not_publish_done(env: Env, monkeypatch) -> None:

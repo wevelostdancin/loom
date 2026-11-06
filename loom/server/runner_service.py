@@ -2678,6 +2678,39 @@ class SessionRunnerService:
             )
             self.store.update_status(session_id, "failed")
             return
+        # The ruled evidence contract applies to the graph path exactly like the
+        # agent path: a verified success without its trace, or a plan without
+        # its body, is not an auditable analysis. The finalizer returns the
+        # facts it used; a stand-in or failed finalizer cannot bypass the gate,
+        # so the facts are rebuilt from the durable state.
+        facts = getattr(provenance, "facts", None)
+        if facts is None:
+            facts = build_agent_facts(
+                self.store,
+                session_id,
+                environment=self._provenance_environment(),
+            )
+        missing = facts.missing_evidence()
+        if missing:
+            self.events.publish(
+                session_id,
+                "error",
+                {
+                    "code": "provenance_failed",
+                    "error": "incomplete analysis evidence: " + "; ".join(missing),
+                },
+            )
+            self.store.update_status(session_id, "failed")
+            return
+        blocker = facts.done_blocker()
+        if blocker is not None:
+            self.events.publish(
+                session_id,
+                "error",
+                {"code": "unverified_run", "error": blocker},
+            )
+            self.store.update_status(session_id, "failed")
+            return
         if not self._provenance_artifacts(provenance):
             # A successful pipeline without its audit trail is not a
             # verifiable success. Mark it failed rather than serving done

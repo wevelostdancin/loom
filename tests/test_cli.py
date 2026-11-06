@@ -199,7 +199,7 @@ def test_run_executes_graph_and_prints_report(
     monkeypatch.setenv("LOOM_ARTIFACT_ROOT", str(tmp_path / "runs"))
 
     llm = FakeLLM([AIMessage(content="<solution>ok</solution>")])
-    fake = FakeStepRunner()
+    fake = FakeStepRunner(trace=True)
 
     import loom.cli.main as cli_main
 
@@ -233,7 +233,7 @@ def test_run_session_id_unique_per_run(tmp_path: Path, monkeypatch: pytest.Monke
         "_build_llm",
         lambda config: FakeLLM([AIMessage(content="<solution>ok</solution>")]),
     )
-    monkeypatch.setattr(cli_main, "_build_step_runner", lambda config: FakeStepRunner())
+    monkeypatch.setattr(cli_main, "_build_step_runner", lambda config: FakeStepRunner(trace=True))
 
     session_ids: list[str] = []
     for i in range(2):
@@ -276,7 +276,7 @@ def test_run_selector_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     # test on the selector dispatch path.
     monkeypatch.setenv("LOOM_EXPLORE_REQUIRE_APPROVAL", "0")
     monkeypatch.setattr(cli_main, "_build_llm", lambda config: llm)
-    monkeypatch.setattr(cli_main, "_build_step_runner", lambda config: FakeStepRunner())
+    monkeypatch.setattr(cli_main, "_build_step_runner", lambda config: FakeStepRunner(trace=True))
 
     result = runner.invoke(
         app,
@@ -319,7 +319,7 @@ def test_cli_and_server_identical_node_sequence(
         store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>done</solution>")]),
-        step_runner=FakeStepRunner(),
+        step_runner=FakeStepRunner(trace=True),
     )
     server_app = create_app(config, service=service)
     client = TestClient(server_app)
@@ -351,7 +351,7 @@ def test_cli_and_server_identical_node_sequence(
         "_build_llm",
         lambda config: FakeLLM([AIMessage(content="<solution>done</solution>")]),
     )
-    monkeypatch.setattr(cli_main, "_build_step_runner", lambda config: FakeStepRunner())
+    monkeypatch.setattr(cli_main, "_build_step_runner", lambda config: FakeStepRunner(trace=True))
 
     result = runner.invoke(app, ["run", str(path), "--db", str(tmp_path / "cli.db")])
     assert result.exit_code == 0

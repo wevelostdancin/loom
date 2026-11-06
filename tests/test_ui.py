@@ -139,7 +139,7 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        step_runner=FakeStepRunner(),
+        step_runner=FakeStepRunner(trace=True),
     )
     return TestClient(app)
 

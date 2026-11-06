@@ -127,7 +127,7 @@ def make_selector_service(tmp_path, selector_responses: list[str]):
         explore_requires_pipeline_approval=False,
     )
     store = SessionStore(config.db_path)
-    runner = FakeStepRunner()
+    runner = FakeStepRunner(trace=True)
     responses = [AIMessage(content=text) for text in selector_responses]
     responses.append(AIMessage(content="<solution>done</solution>"))
     llm = FakeLLM(responses)

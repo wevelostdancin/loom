@@ -141,10 +141,16 @@ def _store_traces(
 
 @dataclass(frozen=True)
 class ProvenanceResult:
-    """The two artifacts a done session must have produced."""
+    """The artifacts a done session must have produced, plus its evidence.
+
+    facts is the AgentFacts the crate was built from. The done gate applies
+    missing_evidence()/done_blocker() to it, so a session cannot be done when
+    the evidence behind its crate is incomplete (graph and agent paths alike).
+    """
 
     crate_key: str
     report_key: str
+    facts: AgentFacts | None = None
 
     def __post_init__(self) -> None:
         if not self.crate_key:
@@ -401,7 +407,7 @@ def finalize_provenance(
                 session_id,
                 pipeline.name,
             )
-        return ProvenanceResult(crate_key=crate_key, report_key=report_key)
+        return ProvenanceResult(crate_key=crate_key, report_key=report_key, facts=facts)
     if pipeline is None:
         # T10.10: selector path — the chosen pipeline lives in the graph
         # state (select node / HITL approve), not in analysis.yaml; resolve
@@ -527,7 +533,7 @@ def finalize_provenance(
     )
     report_key = artifacts.put_bytes(session_id, "report.md", report_md.encode("utf-8"))
     store.add_artifact(session_id, "report", report_key)
-    return ProvenanceResult(crate_key=crate_key, report_key=report_key)
+    return ProvenanceResult(crate_key=crate_key, report_key=report_key, facts=facts)
 
 
 def finalize_agent_run(
@@ -592,4 +598,4 @@ def finalize_agent_run(
     report_key = artifacts.put_bytes(session_id, "report.md", report_md.encode("utf-8"))
     store.add_artifact(session_id, "report", report_key)
     logger.info("session %s: agent-loop provenance written", session_id)
-    return ProvenanceResult(crate_key=crate_key, report_key=report_key)
+    return ProvenanceResult(crate_key=crate_key, report_key=report_key, facts=facts)

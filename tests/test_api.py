@@ -59,7 +59,7 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        step_runner=FakeStepRunner(),
+        step_runner=FakeStepRunner(trace=True),
     )
     return TestClient(app)
 
@@ -310,7 +310,7 @@ def test_submit_task_respects_max_concurrent_runs(
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        step_runner=FakeStepRunner(block=release),
+        step_runner=FakeStepRunner(block=release, trace=True),
     )
     client = TestClient(app)
     first = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
@@ -417,7 +417,7 @@ expected_outputs:
     responses = [AIMessage(content=selector_json) for _ in range(3)]
     responses.append(AIMessage(content="<solution>done</solution>"))
     app.state.service = SessionRunnerService(
-        app.state.store, config, llm=FakeLLM(responses), step_runner=FakeStepRunner()
+        app.state.store, config, llm=FakeLLM(responses), step_runner=FakeStepRunner(trace=True)
     )
     client = TestClient(app)
 
@@ -552,7 +552,7 @@ def test_events_stream_heartbeat(monkeypatch: pytest.MonkeyPatch, tmp_path) -> N
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        step_runner=FakeStepRunner(block=release),
+        step_runner=FakeStepRunner(block=release, trace=True),
     )
     client = TestClient(app)
     session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
@@ -597,7 +597,7 @@ def test_events_stream_ends_on_cancel(monkeypatch: pytest.MonkeyPatch, tmp_path)
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        step_runner=FakeStepRunner(),
+        step_runner=FakeStepRunner(trace=True),
     )
     client = TestClient(app)
     session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
@@ -665,7 +665,7 @@ def token_client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
         app.state.store,
         config,
         llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        step_runner=FakeStepRunner(),
+        step_runner=FakeStepRunner(trace=True),
     )
     return TestClient(app)
 
