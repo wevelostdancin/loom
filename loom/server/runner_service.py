@@ -340,8 +340,14 @@ class _TracedStepRunner:
         *,
         run_id: str,
         work_dir: Path,
+        resume: bool = False,
     ) -> Any:
-        """Run one attempt and report the outcome of the inner runner."""
+        """Run one attempt and report the outcome of the inner runner.
+
+        resume=True is the spec 4.6 same-attempt retry (Nextflow -resume). The
+        normal call shape is unchanged: the keyword is forwarded only when it is
+        set, so every StepRunner that does not know it keeps working.
+        """
         service = self._service
         if service._is_cancelled(self._session_id):
             # The cancel arrived while the agent was still thinking: do not
@@ -366,6 +372,10 @@ class _TracedStepRunner:
         # Nextflow process while this call blocks on it.
         service._active_run_ids[self._session_id] = str(run_id)
         try:
+            if resume:
+                return self._inner.run(
+                    step, inputs, token, run_id=run_id, work_dir=work_dir, resume=True
+                )
             return self._inner.run(step, inputs, token, run_id=run_id, work_dir=work_dir)
         finally:
             service._active_run_ids.pop(self._session_id, None)

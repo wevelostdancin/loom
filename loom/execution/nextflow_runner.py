@@ -174,6 +174,12 @@ def _cleanup_launch_files(work_dir: Path) -> None:
     _remove_quiet(work_dir / LAUNCH_LOCK)
 
 
+def _remove_launch_intent(work_dir: Path) -> None:
+    """Remove the launch record only, never the lock this process now holds."""
+    _remove_quiet(work_dir / LAUNCH_JSON)
+    _remove_quiet(work_dir / f"{LAUNCH_JSON}.tmp")
+
+
 @dataclass(frozen=True)
 class LaunchState:
     """The durable launch record of one attempt work dir (spec 4.6).
@@ -408,8 +414,16 @@ class NextflowStepRunner:
         *,
         run_id: str,
         work_dir: Path,
+        resume: bool = False,
     ) -> StepExecution:
-        """Launch one attempt, wait for it, and report the outcome."""
+        """Launch one attempt, wait for it, and report the outcome.
+
+        resume=True re-launches the SAME attempt in the same work dir with
+        Nextflow -resume (spec 4.6: a finished process whose outputs do not
+        verify). It is the only mode that accepts an existing dead launch
+        record: a live or unattributable one is still refused, and the default
+        (resume=False) keeps every normal attempt's behaviour unchanged.
+        """
         work_dir = Path(work_dir)
         work_dir.mkdir(parents=True, exist_ok=True)
         if token.cancelled:
@@ -420,12 +434,25 @@ class NextflowStepRunner:
         try:
             descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError:
-            return StepExecution(
-                state=RunState.INTERRUPTED,
-                work_dir=work_dir,
-                error_code="open_run",
-                error="a launch lock already exists; recovery must reconcile it",
-            )
+            # A resume of a confirmed dead process may take over its stale lock;
+            # anything else is the Popen window and must never be launched into.
+            if not resume or _launch_liveness(_read_launch(work_dir) or {}) != "dead":
+                return StepExecution(
+                    state=RunState.INTERRUPTED,
+                    work_dir=work_dir,
+                    error_code="open_run",
+                    error="a launch lock already exists; recovery must reconcile it",
+                )
+            _remove_quiet(lock)
+            try:
+                descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except OSError as exc:
+                return StepExecution(
+                    state=RunState.INTERRUPTED,
+                    work_dir=work_dir,
+                    error_code="open_run",
+                    error=f"the stale launch lock cannot be taken over: {exc}",
+                )
         except OSError as exc:
             return StepExecution(
                 state=RunState.FAILED,
@@ -450,19 +477,25 @@ class NextflowStepRunner:
                         error="launch.json is unparseable; recovery must reconcile it",
                     )
                 liveness = _launch_liveness(existing)
-                if liveness == "dead":
+                if liveness != "dead":
+                    # Live or unattributable: never a duplicate, never a cleanup.
+                    return StepExecution(
+                        state=RunState.INTERRUPTED,
+                        work_dir=work_dir,
+                        error_code="open_run",
+                        error="a launch record already exists; recovery must reconcile it",
+                    )
+                if not resume:
                     return StepExecution(
                         state=RunState.INTERRUPTED,
                         work_dir=work_dir,
                         error_code="existing_run",
                         error="this work dir already contains a finished run",
                     )
-                return StepExecution(
-                    state=RunState.INTERRUPTED,
-                    work_dir=work_dir,
-                    error_code="open_run",
-                    error="a launch record already exists; recovery must reconcile it",
-                )
+                # An explicit -resume of a confirmed dead process: the old
+                # intent is replaced by the new one below (the lock this process
+                # now holds stays).
+                _remove_launch_intent(work_dir)
             state = detect_run_state(work_dir)  # legacy nextflow.pid fallback
             if state == "live":
                 return StepExecution(
@@ -471,7 +504,7 @@ class NextflowStepRunner:
                     error_code="open_run",
                     error="a live run already owns this work dir",
                 )
-            if state == "finished":
+            if state == "finished" and not resume:
                 return StepExecution(
                     state=RunState.INTERRUPTED,
                     work_dir=work_dir,
@@ -507,7 +540,7 @@ class NextflowStepRunner:
                     self._config,
                     run_id=run_id,
                     work_dir=work_dir,
-                    resume=False,
+                    resume=resume,
                 )
             except (KeyError, OSError, RuntimeError, ValueError) as exc:
                 _remove_quiet(work_dir / LAUNCH_JSON)

@@ -107,6 +107,7 @@ class FakeStepRunner:
         *,
         run_id: str,
         work_dir: Path,
+        resume: bool = False,
     ) -> StepExecution:
         work_dir = Path(work_dir)
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -119,6 +120,9 @@ class FakeStepRunner:
                 "work_dir": work_dir,
                 "inputs": dict(inputs),
                 "params": dict(step.params),
+                # Task 8: the same-attempt retry (Nextflow -resume) is visible to
+                # the tests that pin it.
+                "resume": resume,
             }
         )
         if self.trace:

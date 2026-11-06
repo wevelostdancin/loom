@@ -1049,3 +1049,131 @@ def test_corrupt_launch_metadata_needs_an_explicit_dead_assertion(tmp_path: Path
         assert "run.process_dead_asserted" in actions
     finally:
         service.shutdown()
+
+
+# --- fix round 1: spec 4.6 branches that must not pause -----------------------
+
+
+def test_a_finished_run_with_unverifiable_outputs_is_resumed_in_the_same_attempt(
+    tmp_path: Path, attributed
+) -> None:
+    """Spec 4.6: known exit code + unverifiable outputs -> -resume, same attempt.
+
+    The process finished (the launch record is dead) and its exit code 0 is
+    durable, but a declared output is missing. The same attempt is resumed in the
+    same work dir (Nextflow -resume): no new attempt, no new RunRecord and no
+    recompile. The resumed attempt produces the output, so the record is settled
+    from the verified evidence.
+    """
+    runner = FakeStepRunner()
+    _config, store, service, _registry = recovery_session(tmp_path, runner=runner)
+    plan = stored_plan(service)
+    work_dir = work_dir_for(service, plan)
+    record, _dead = running_record(store, plan, work_dir, pid=999_999)
+    write_launch(work_dir, 999_999, run_id=record.run_id, start_time="start-gone")
+    store._conn.execute("UPDATE runs SET exit_code = 0 WHERE run_id = ?", (record.run_id,))
+    store._conn.commit()
+    backdate(store, record.run_id)
+    assert not (work_dir / "results").exists()
+
+    result = run_recovery(service)
+
+    assert result.resumed is True
+    assert [(call["run_id"], call["resume"]) for call in runner.calls] == [(record.run_id, True)]
+    assert [Path(call["work_dir"]) for call in runner.calls] == [work_dir]
+    settled = record_of(store, record.run_id)
+    assert settled.attempt == 1
+    assert settled.state is RunState.SUCCEEDED
+    assert settled.verification_state is VerificationState.VERIFIED
+    assert settled.output_hashes_frozen is True
+    # One attempt, one record, the same stored plan: nothing was recompiled.
+    records = RunLedger(store).runs_for_session(SESSION_ID)
+    assert [item.run_id for item in records] == [record.run_id]
+    assert PlanStore(store).active_for_session(SESSION_ID).plan_id == plan.plan_id
+
+
+def test_a_resumed_attempt_that_still_cannot_verify_pauses_for_a_human(
+    tmp_path: Path, attributed
+) -> None:
+    """Still unverifiable after -resume: a human decides, never a stale success."""
+    runner = FakeStepRunner(empty=frozenset({"step-a"}))
+    _config, store, service, _registry = recovery_session(tmp_path, runner=runner)
+    plan = stored_plan(service)
+    work_dir = work_dir_for(service, plan)
+    record, _dead = running_record(store, plan, work_dir, pid=999_999)
+    write_launch(work_dir, 999_999, run_id=record.run_id, start_time="start-gone")
+    store._conn.execute("UPDATE runs SET exit_code = 0 WHERE run_id = ?", (record.run_id,))
+    store._conn.commit()
+    backdate(store, record.run_id)
+
+    result = run_recovery(service)
+
+    assert result.resumed is False
+    assert result.reason == "interrupted_run"
+    assert [(call["run_id"], call["resume"]) for call in runner.calls] == [(record.run_id, True)]
+    assert record_of(store, record.run_id).state is RunState.RUNNING
+    pending = pending_of(store)
+    assert pending["type"] == "interrupted_run"
+    assert json.loads(pending["content"])["run_id"] == record.run_id
+
+
+def test_a_running_record_without_a_pid_or_lock_is_retried_when_the_dir_is_clean(
+    tmp_path: Path,
+) -> None:
+    """Spec 4.6: running without pid and lock is a safe retry when nothing ran."""
+    runner = FakeStepRunner()
+    _config, store, service, _registry = recovery_session(tmp_path, runner=runner)
+    plan = stored_plan(service)
+    work_dir = work_dir_for(service, plan)
+    record, _dead = running_record(store, plan, work_dir, pid=999_999)
+    store._conn.execute("UPDATE runs SET pid = NULL WHERE run_id = ?", (record.run_id,))
+    store._conn.commit()
+    backdate(store, record.run_id)
+
+    result = run_recovery(service)
+
+    assert result.resumed is True
+    assert [(call["run_id"], call["resume"]) for call in runner.calls] == [(record.run_id, False)]
+    settled = record_of(store, record.run_id)
+    assert settled.attempt == 1
+    assert settled.state is RunState.SUCCEEDED
+    assert [item.run_id for item in RunLedger(store).runs_for_session(SESSION_ID)] == [
+        record.run_id
+    ]
+
+
+def test_a_running_record_without_a_pid_or_lock_but_with_artifacts_pauses(
+    tmp_path: Path,
+) -> None:
+    """Leftover artifacts are never a stale success: the human decides."""
+    runner = FakeStepRunner()
+    _config, store, service, _registry = recovery_session(tmp_path, runner=runner)
+    plan = stored_plan(service)
+    work_dir = work_dir_for(service, plan)
+    work_dir.mkdir(parents=True)
+    (work_dir / "trace.txt").write_text("stale\n", encoding="utf-8")
+    record, _dead = running_record(store, plan, work_dir, pid=999_999)
+    store._conn.execute("UPDATE runs SET pid = NULL WHERE run_id = ?", (record.run_id,))
+    store._conn.commit()
+    backdate(store, record.run_id)
+
+    result = run_recovery(service)
+
+    assert result.resumed is False
+    assert result.reason == "interrupted_run"
+    assert runner.calls == []
+    assert record_of(store, record.run_id).state is RunState.RUNNING
+
+
+def test_a_terminal_session_without_a_runtime_marker_is_not_paused(tmp_path: Path) -> None:
+    """A terminal status wins over a missing marker: never a late HITL pause."""
+    _config, store, service, _registry = recovery_session(tmp_path, runtime=None, status="done")
+
+    result = run_recovery(service)
+
+    assert result.resumed is False
+    assert result.reason == "terminal"
+    session = store.get_session(SESSION_ID)
+    assert session is not None and session["status"] == "done"
+    assert store.get_pending(SESSION_ID) is None
+    assert "hitl_pending" not in [event["kind"] for event in store.get_events(SESSION_ID)]

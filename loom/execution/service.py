@@ -34,7 +34,7 @@ from loom.execution.compiler import (
     compile_single_pipeline,
     validate_plan,
 )
-from loom.execution.executor import CancellationToken, PlanExecutor, StepRunner
+from loom.execution.executor import CancellationToken, PlanExecutor, StepExecution, StepRunner
 from loom.execution.ledger import RunLedger, RunNotFound, RunRecord
 from loom.execution.models import (
     ExecutionPlan,
@@ -335,6 +335,36 @@ class PlanService:
             on_step_done,
             allow_superseded=allow_superseded,
             tool_call_id=tool_call_id,
+        )
+
+    def relaunch_attempt(
+        self,
+        record: RunRecord,
+        step: PlanStep,
+        *,
+        resume: bool,
+    ) -> StepExecution:
+        """Re-launch one stored attempt in place (spec 4.6), no new record.
+
+        Recovery calls this for the same-attempt retries the table names: a
+        running record with no pid and no lock in a clean work dir (nothing ran,
+        resume=False) and a finished process with a known exit code whose outputs
+        do not verify (resume=True, Nextflow -resume). The inputs and the work
+        dir are the ones the write-ahead record captured, so this is the same
+        attempt: no new RunRecord, no new plan revision, no recompile.
+        """
+        inputs: dict[str, str] = {}
+        if isinstance(record.request, Mapping):
+            captured = record.request.get("inputs")
+            if isinstance(captured, Mapping):
+                inputs = {str(name): str(value) for name, value in captured.items()}
+        return self._runner.run(
+            step,
+            inputs,
+            CancellationToken(),
+            run_id=record.run_id,
+            work_dir=Path(record.work_dir),
+            resume=resume,
         )
 
     def execute_with_repairs(

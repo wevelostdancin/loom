@@ -135,6 +135,7 @@ class StepRunner(Protocol):
         *,
         run_id: str,
         work_dir: Path,
+        resume: bool = False,
     ) -> StepExecution: ...
 
 

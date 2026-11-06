@@ -600,3 +600,75 @@ def test_a_timeout_that_cannot_reap_the_process_keeps_its_launch_record(
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=10)
+
+
+def test_a_finished_run_is_resumed_in_place_with_the_same_attempt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Spec 4.6: -resume re-launches the same attempt in the same work dir.
+
+    The launch record of a finished process is dead; a resume may replace it and
+    launch with -resume. No new work dir, no new run id.
+    """
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    (work_dir / "launch.json").write_text(
+        json.dumps({"run_id": "run-1", "pid": 999_999, "start_time": "start-gone", "cmdline": ""}),
+        encoding="utf-8",
+    )
+    (work_dir / "launch.lock").write_text("", encoding="utf-8")
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    result = runner.run(
+        make_step(),
+        {"in": "/data/s.fastq"},
+        CancellationToken(),
+        run_id="run-1",
+        work_dir=work_dir,
+        resume=True,
+    )
+
+    assert result.state is RunState.SUCCEEDED
+    assert seen and seen[0]["resume"] is True
+    assert seen[0]["lock_exists"] is True
+    assert seen[0]["work_dir"] == work_dir
+
+
+def test_a_live_run_is_never_resumed(tmp_path: Path, monkeypatch) -> None:
+    """A resume is a launch: it must not touch a process that may be alive."""
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    monkeypatch.setattr("loom.execution.nextflow_runner.process_start_time", lambda pid: "start-1")
+    monkeypatch.setattr(
+        "loom.execution.nextflow_runner.process_cmdline", lambda pid: "nextflow run demo"
+    )
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    (work_dir / "launch.json").write_text(
+        json.dumps(
+            {
+                "run_id": "run-1",
+                "pid": os.getpid(),
+                "start_time": "start-1",
+                "cmdline": "nextflow run demo",
+            }
+        ),
+        encoding="utf-8",
+    )
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    result = runner.run(
+        make_step(),
+        {"in": "/data/s.fastq"},
+        CancellationToken(),
+        run_id="run-1",
+        work_dir=work_dir,
+        resume=True,
+    )
+
+    assert result.state is RunState.INTERRUPTED
+    assert result.error_code == "open_run"
+    assert seen == []
+    assert (work_dir / "launch.json").exists()
