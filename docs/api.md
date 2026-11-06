@@ -162,6 +162,13 @@ never makes it selectable automatically; approval and promotion are two separate
 | POST | `/sessions/{id}/approve` | approve the pending gate: `{"type": "...", "content": null}` |
 | POST | `/sessions/{id}/reject` | reject with a comment: `{"type": "...", "comment": "..."}` |
 | POST | `/sessions/{id}/cancel` | cancel a pending/waiting/running session; terminal sessions are returned unchanged |
+| POST | `/sessions/{id}/runs/{run_id}/cancel` | stop one open run of this session (SIGTERM → SIGKILL, launch lock cleared only after a confirmed death); audited, `409` when refused |
+| POST | `/sessions/{id}/runs/{run_id}/accept` | accept a `verified_without_exit_code` run: terminal, exit code stays `null`, a `warning` (`exit_code_unknown`) event is published; audited, `409` when refused |
+
+`POST /sessions/{id}/approve` carries the gate-specific body: a selector fallback needs
+`{"pipeline": "<name>"}`, and accepting a run whose exit code was lost needs
+`{"accept_unverified_exit": true}` (the API refuses a bare approve). Approving an `interrupted_run`
+pause is refused while its launch record says the process is live or unattributable.
 
 `POST /sessions` accepts an optional body; `{}` is enough for the selector flow. `POST /task` accepts
 exactly one of:
@@ -276,8 +283,17 @@ data: {"stage":"plan","status":"done"}
 - the stream ends after the session reaches a terminal status;
 - a keep-alive comment is sent while the run is idle.
 
-Event kinds: `stage`, `agent_step`, `pipeline_progress`, `intervention`, `hitl_pending`, `verdict`,
-`error`, `done`. The `verdict` payload carries `authoritative: true|false`, matching the run mode.
+Event kinds: `stage`, `agent_step`, `pipeline_progress`, `intervention`, `hitl_pending`,
+`profile_report`, `verdict`, `error`, `warning`, `done`, `recovery_started`, `recovery_adopted`,
+`recovery_resumed`, `recovery_hitl`. The `verdict` payload carries `authoritative: true|false`,
+matching the run mode.
+
+`pipeline_progress` for a planned run carries exactly
+`{"step", "status", "completed_steps", "total_steps", "percent"}`; a skipped or failed step still
+counts as completed, so the bar never stalls on a branch that cannot run. A Nextflow trace row
+carries `process` / `tag` / `percent_cpu` instead. `warning` carries
+`{"code": "exit_code_unknown", "run_id", "actor", "message"}` when a run is accepted without an
+exit code; `recovery_*` narrates what a restart found and settled.
 
 The SPA uses `GET /journal` for the initial replay and then the SSE stream for live updates.
 

@@ -830,17 +830,19 @@ export const actions = {
 
   async answerPending(
     decision: "approve" | "reject",
-    options: { comment?: string; choice?: string } = {},
+    options: { comment?: string; choice?: string; content?: Record<string, unknown> } = {},
   ): Promise<void> {
     const { currentId, fold, current } = getState();
     const pending: Pending | null = fold?.pending ?? current?.pending ?? null;
     if (!currentId || !pending) return;
     try {
       if (decision === "approve") {
+        // The gate names the body it needs (the accept route is explicit); a
+        // pipeline choice is the one gate whose content comes from the card.
         const content =
           pending.type === "pipeline_choice"
             ? { pipeline: options.choice ?? firstCandidate(pending) }
-            : {};
+            : { ...(options.content ?? {}) };
         await api.approve(currentId, pending.type, content);
       } else {
         await api.reject(

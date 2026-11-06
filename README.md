@@ -154,6 +154,9 @@ was started.
 **Analysis and orchestration**
 
 - LangGraph agent core with explicit HITL gates and a reject-and-retry flow.
+- One durable execution core: the agent plan, explicit chains, single pipelines, QC preflight,
+  healing and reproduce all compile to a typed plan and run through one write-ahead executor
+  (`run_plan` / `read_run`), with restart recovery, a durable transcript and a facts-first report.
 - LLM pipeline selector with confidence escalation, keyword fallback and an agent-only answer path.
 - Curated registry of five core pipelines (see [Pipeline registry](#pipeline-registry)).
 - Shell-free Nextflow runner with pydantic parameter validation.
@@ -776,6 +779,14 @@ A rejected gate returns the flow to the previous stage with the reviewer's comme
 be forgotten: **Ждут меня** lists every `waiting_hitl` run oldest-first with its age and escalation
 state (reminder after 2 h, overdue after 24 h by default). `LOOM_HITL_AUTO_CANCEL_HOURS` optionally
 cancels overdue runs in the worker. Every approve/reject/cancel is attributed in the audit trail.
+
+An open run has its own two pauses (not graph gates). The same decisions are also explicit
+operator routes — `POST /sessions/{id}/runs/{run_id}/cancel` and `.../accept`, both audited:
+
+| Pause | What the operator decides |
+|---|---|
+| `interrupted_run` | cancel (a live process is stopped and the launch lock is cleared only after a confirmed death; a run whose process cannot be confirmed dead keeps its record and the cancel is refused) or, only once the process is confirmed dead, continue — the attempt is recorded failed either way, never as a success |
+| `verified_without_exit_code` | accept the verified outputs without an exit code (`{"accept_unverified_exit": true}`; terminal, with an actor and the `exit_code_unknown` warning) or cancel |
 
 ### Results and provenance
 

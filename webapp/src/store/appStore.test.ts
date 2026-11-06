@@ -329,3 +329,51 @@ describe("HITL candidate names", () => {
     expect(candidates(pending)).toEqual(["rnaseq-de", "metabarcoding-16s"]);
   });
 });
+
+describe("HITL approve body", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function withPending(type: string) {
+    return {
+      ...detail("A", "waiting_hitl"),
+      pending: { type, content: { run_id: "run-1" }, created_at: null },
+    };
+  }
+
+  it("sends the explicit accept body for a verified run without an exit code", async () => {
+    const { actions } = await import("./appStore");
+    let body: unknown = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/approve")) {
+          body = JSON.parse(String(init?.body ?? "{}"));
+          return json({ status: "running" });
+        }
+        return json(withPending("verified_without_exit_code"));
+      }),
+    );
+
+    await actions.openSession("A");
+    await actions.answerPending("approve", { content: { accept_unverified_exit: true } });
+
+    // The accept route is explicit: the API refuses a bare approve.
+    expect(body).toEqual({
+      type: "verified_without_exit_code",
+      content: { accept_unverified_exit: true },
+    });
+  });
+});

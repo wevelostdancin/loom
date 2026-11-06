@@ -15,6 +15,27 @@ const TITLES: Record<string, string> = {
   admission: "Проверьте данные перед запуском",
   profile_report: "Профиль данных готов: продолжать?",
   agent_step: "Агент ждёт продолжения",
+  interrupted_run: "Прогон прерван",
+  verified_without_exit_code: "Выход процесса неизвестен",
+};
+
+/** Actions a gate offers with its own wording (defaults: Утвердить / Отклонить). */
+interface TypeActions {
+  approve: string;
+  reject: string;
+}
+
+/**
+ * Gates whose decision is not a plain "approve the plan".
+ *
+ * - interrupted_run: the attempt process may still be alive, so cancelling is
+ *   the safe route; continuing is offered only for a confirmed death.
+ * - verified_without_exit_code: the outputs verified but the process exit is
+ *   unknown, so accepting is an explicit, audited, never-successful decision.
+ */
+const TYPE_ACTIONS: Record<string, TypeActions> = {
+  interrupted_run: { approve: "Продолжить", reject: "Отменить прогон" },
+  verified_without_exit_code: { approve: "Принять без кода выхода", reject: "Отменить прогон" },
 };
 
 const HINTS: Record<string, string> = {
@@ -32,18 +53,56 @@ const HINTS: Record<string, string> = {
     "Платформа измерила данные до запуска: тип, качество, риски и варианты. Подтвердите, чтобы продолжить; отказ завершит сессию без compute.",
   agent_step:
     "Агент выполнил очередной шаг и остановился по настройке manual. Подтвердите, чтобы он пошёл дальше; отказ завершит сессию.",
+  interrupted_run:
+    "Процесс прогона мог пережить перезапуск сервера, поэтому отмена — безопасный путь: она останавливает прогон и закрывает сессию. Продолжить можно только когда процесс подтверждённо завершён (liveness = dead).",
+  verified_without_exit_code:
+    "Выходы прогона проверены, но код выхода процесса утерян. Принятие фиксируется с автором решения и предупреждением: это не проверенный успех. Отмена закрывает сессию без результата.",
 };
 
 /** Keys with their own UI (radio cards) — never repeated in the value grid. */
-const HIDDEN_KEYS = new Set(["candidates", "candidate_details", "outputs", "work_dir"]);
+const HIDDEN_KEYS = new Set([
+  "candidates",
+  "candidate_details",
+  "outputs",
+  "work_dir",
+  // A machine directive for the API, not a fact to read back at the operator.
+  "options",
+]);
 
 export interface HitlCardProps {
   pending: Pending;
   busy: boolean;
-  onApprove: (choice?: string) => void;
+  /** `content` is the extra approve body the gate needs (the accept route). */
+  onApprove: (choice?: string, content?: Record<string, unknown>) => void;
   onReject: (comment: string) => void;
   /** Require a comment before rejecting (default: optional). */
   commentRequired?: boolean;
+}
+
+/**
+ * Whether the gate offers its approve action at all.
+ *
+ * An interrupted run may only be continued once its process is confirmed
+ * dead: approving a live or unattributable process is how a run gets
+ * duplicated, so the card offers cancel only until then.
+ */
+function approveAvailable(pending: Pending): boolean {
+  if (pending.type !== "interrupted_run") return true;
+  const content = pending.content;
+  if (!content || typeof content !== "object" || Array.isArray(content)) return false;
+  // The durable launch record is the only proof that the process is gone.
+  return (content as Record<string, unknown>).liveness === "dead";
+}
+
+/**
+ * The explicit approve body a gate needs.
+ *
+ * Accepting a verified run without an exit code is terminal and audited, so
+ * the API refuses an accept that does not say so; every other gate approves
+ * with no extra content.
+ */
+export function approveContent(pending: Pending): Record<string, unknown> {
+  return pending.type === "verified_without_exit_code" ? { accept_unverified_exit: true } : {};
 }
 
 interface Candidate {
@@ -185,6 +244,12 @@ export function HitlCard({
   const hint = HINTS[pending.type] ?? "Требуется решение оператора.";
   // Older payloads predate the interaction kind; approval is the honest default.
   const interaction = pending.interaction_type ?? "approval";
+  // A gate with its own decision wording (an open run, a lost exit code).
+  const actions = TYPE_ACTIONS[pending.type];
+  const approveLabel = actions?.approve ?? "Утвердить";
+  const rejectLabel = actions?.reject ?? "Отклонить";
+  const rejectSubmitLabel = actions?.reject ?? "Отправить отклонение";
+  const canApprove = approveAvailable(pending);
 
   // A new gate is a new decision: drop the previous lock and comment.
   useEffect(() => {
@@ -240,11 +305,11 @@ export function HitlCard({
   const disabled = busy || locked;
 
   const approve = useCallback(() => {
-    if (disabled) return;
+    if (disabled || !canApprove) return;
     if (options.length > 0 && !choice) return;
     if (!guard()) return;
-    onApprove(options.length > 0 ? choice : undefined);
-  }, [choice, disabled, guard, onApprove, options.length]);
+    onApprove(options.length > 0 ? choice : undefined, approveContent(pending));
+  }, [canApprove, choice, disabled, guard, onApprove, options.length, pending]);
 
   const reject = useCallback(() => {
     if (disabled) return;
@@ -395,7 +460,7 @@ export function HitlCard({
               onClick={reject}
               aria-keyshortcuts="N"
             >
-              Отправить отклонение
+              {rejectSubmitLabel}
             </button>
             <button type="button" className="tx-btn" onClick={() => setRejecting(false)}>
               Назад
@@ -403,15 +468,17 @@ export function HitlCard({
           </>
         ) : (
           <>
-            <button
-              type="button"
-              className="tx-btn tx-btn-primary"
-              disabled={disabled || (options.length > 0 && !choice)}
-              onClick={approve}
-              aria-keyshortcuts="Y"
-            >
-              <Icon name="check" size={14} /> Утвердить
-            </button>
+            {canApprove ? (
+              <button
+                type="button"
+                className="tx-btn tx-btn-primary"
+                disabled={disabled || (options.length > 0 && !choice)}
+                onClick={approve}
+                aria-keyshortcuts="Y"
+              >
+                <Icon name="check" size={14} /> {approveLabel}
+              </button>
+            ) : null}
             <button
               type="button"
               className="tx-btn tx-btn-danger-ghost"
@@ -419,9 +486,12 @@ export function HitlCard({
               onClick={() => setRejecting(true)}
               aria-keyshortcuts="N"
             >
-              Отклонить…
+              {rejectLabel}…
             </button>
-            <span className="tx-hitl-keys">Y — утвердить · N — отклонить</span>
+            <span className="tx-hitl-keys">
+              {canApprove ? `Y — ${approveLabel.toLowerCase()} · ` : ""}
+              {`N — ${rejectLabel.toLowerCase()}`}
+            </span>
           </>
         )}
       </div>

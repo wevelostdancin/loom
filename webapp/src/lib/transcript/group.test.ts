@@ -481,3 +481,93 @@ describe("buildTranscript — chain continuity", () => {
     expect(agent.steps).toHaveLength(2);
   });
 });
+
+describe("buildTranscript — plan tools", () => {
+  const call = (tool: string, extra: Record<string, unknown> = {}) => ({
+    node: tool,
+    tool,
+    action: tool,
+    outcome: "ok",
+    rationale: "решение",
+    arguments: extra,
+    observation: "",
+  });
+
+  it("labels run_plan and read_run without the raw tool id", () => {
+    const events = [
+      ev(1, "agent_step", call("run_plan", { proposal: { goal: "QC" } }), T0),
+      ev(2, "agent_step", call("read_run", { run_id: "run-1" }), T1),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    const agent = items[0];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+    expect(agent.steps.map((step) => step.label)).toEqual(["Запуск плана", "Чтение прогона"]);
+    for (const step of agent.steps) {
+      expect(step.label).not.toContain("run_plan");
+      expect(step.label).not.toContain("read_run");
+    }
+  });
+
+  it("still labels a legacy wait_run/read_logs replay", () => {
+    const events = [
+      ev(1, "agent_step", call("run_pipeline", { pipeline: "qc" }), T0),
+      ev(2, "agent_step", call("wait_run", { run_id: "run-1" }), T1),
+      ev(3, "agent_step", call("read_logs", { run_id: "run-1" }), T2),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "done" });
+    const agent = items[0];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+    expect(agent.steps.map((step) => step.label)).toEqual([
+      "Запуск пайплайна",
+      "Ожидание прогона",
+      "Чтение лога",
+    ]);
+  });
+});
+
+describe("buildTranscript — warnings and recovery", () => {
+  it("keeps an accepted-without-exit-code warning visible in the stage", () => {
+    const events = [
+      ev(1, "stage", { node: "interpret" }, T0),
+      ev(2, "warning", { code: "exit_code_unknown", run_id: "run-1", actor: "operator" }, T1),
+      ev(3, "done", { status: "done" }, T2),
+    ];
+    const items = buildTranscript(events, foldEvents(events), {
+      status: "done",
+      created_at: T0,
+      updated_at: T2,
+    });
+    const interpret = group(items, 0);
+    expect(interpret.steps.map((step) => step.kind)).toEqual(["stage", "warning"]);
+    expect(interpret.steps[1]?.status).toBe("warn");
+    expect(interpret.steps[1]?.label).toContain("exit_code_unknown");
+  });
+
+  it("renders a warning with no open stage as its own group", () => {
+    const events = [ev(1, "warning", { code: "exit_code_unknown" }, T0)];
+    const items = buildTranscript(events, foldEvents(events), { status: "done" });
+    const warning = group(items, 0);
+    expect(warning.label).toBe("Предупреждение");
+    expect(warning.status).toBe("warn");
+  });
+
+  it("narrates a recovery as one group of informational rows", () => {
+    const events = [
+      ev(1, "recovery_started", { runtime: "agent", open_runs: ["run-1"] }, T0),
+      ev(2, "recovery_adopted", { run_ids: ["run-1"] }, T1),
+      ev(3, "recovery_resumed", { runtime: "agent", open_runs: [] }, T2),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    const recovery = group(items, 0);
+    expect(recovery.label).toBe("Восстановление");
+    expect(recovery.status).toBe("info");
+    expect(recovery.statusLabel).toBe("сведения");
+    expect(recovery.steps.map((step) => step.kind)).toEqual([
+      "recovery_started",
+      "recovery_adopted",
+      "recovery_resumed",
+    ]);
+    expect(recovery.steps[0]?.label).toContain("agent");
+    expect(recovery.steps[0]?.label).not.toBe("recovery_started");
+  });
+});

@@ -37,7 +37,7 @@ export interface TranscriptProps {
   state: AppState;
   fold: FoldResult;
   busy: boolean;
-  onApprove: (choice?: string) => void;
+  onApprove: (choice?: string, content?: Record<string, unknown>) => void;
   onReject: (comment: string) => void;
   /** Deep link from a tool row into the graph view. */
   onOpenGraph?: (nodeId: string | null) => void;

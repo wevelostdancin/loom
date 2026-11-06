@@ -55,6 +55,10 @@ const TOOL_LABEL: Record<string, string> = {
   read_file: "Чтение файла",
   glob: "Поиск файлов",
   write_file: "Запись файла",
+  // The current plan tools: a run is planned and read back, never driven by hand.
+  run_plan: "Запуск плана",
+  read_run: "Чтение прогона",
+  // Legacy replays of a pre-plan session still carry the old tool ids.
   run_pipeline: "Запуск пайплайна",
   wait_run: "Ожидание прогона",
   read_logs: "Чтение лога",
@@ -294,6 +298,16 @@ function stepLabel(event: SessionEvent): string | null {
       return `Запрос решения · ${str(payload.type) ?? "?"}`;
     case "error":
       return `Ошибка · ${str(payload.error) ?? str(payload.exit_code) ?? "?"}`;
+    case "warning":
+      return `Предупреждение · ${str(payload.code) ?? str(payload.message) ?? "?"}`;
+    case "recovery_started":
+      return `Восстановление · ${str(payload.runtime) ?? "сессия"}`;
+    case "recovery_adopted":
+      return "Прогоны прошлого запуска приняты";
+    case "recovery_resumed":
+      return "Восстановление продолжено";
+    case "recovery_hitl":
+      return `Восстановление остановлено · ${str(payload.reason) ?? "?"}`;
     default:
       return null;
   }
@@ -304,9 +318,15 @@ function stepStatus(event: SessionEvent): ToolStatus {
     case "error":
       return "error";
     case "intervention":
+    case "warning":
       return "warn";
     case "hitl_pending":
       return "waiting";
+    case "recovery_started":
+    case "recovery_adopted":
+    case "recovery_resumed":
+    case "recovery_hitl":
+      return "info";
     default:
       return "done";
   }
@@ -599,6 +619,38 @@ export function buildTranscript(
         }
         break;
       }
+      case "warning": {
+        // A warning is a fact about the run (a lost exit code, an applied
+        // intervention that was not applied): it belongs to the open stage, or
+        // to its own block when nothing else is running.
+        const step = newStep(event, key);
+        if (open) {
+          open.steps.push(step);
+          builder.points.push({ time, step, block: open });
+        } else {
+          open = makeGroup(`warning:${key}`, "Предупреждение", null, key);
+          open.steps.push(step);
+          builder.blocks.push(open);
+          builder.points.push({ time, step, block: open });
+        }
+        break;
+      }
+      case "recovery_started":
+      case "recovery_adopted":
+      case "recovery_resumed":
+      case "recovery_hitl": {
+        // The recovery narrative (spec §4.6) is one block: a restart is one
+        // story, not four unrelated rows.
+        const groupKey = "recovery:session";
+        if (!open || open.key !== groupKey) {
+          open = makeGroup(groupKey, "Восстановление", null, key);
+          builder.blocks.push(open);
+        }
+        const step = newStep(event, key);
+        open.steps.push(step);
+        builder.points.push({ time, step, block: open });
+        break;
+      }
       case "hitl_pending": {
         open = null;
         const type = str(payload.type) ?? "manual_review";
@@ -744,8 +796,10 @@ export function buildTranscript(
       block.status = "error";
     } else if (block.key.startsWith("gate:")) {
       block.status = "waiting";
-    } else if (block.key.startsWith("intervention:")) {
+    } else if (block.key.startsWith("intervention:") || block.key.startsWith("warning:")) {
       block.status = "warn";
+    } else if (block.key.startsWith("recovery:")) {
+      block.status = "info";
     } else if (block.key.startsWith("error:")) {
       block.status = "error";
     } else if (block === lastStage && !finished) {

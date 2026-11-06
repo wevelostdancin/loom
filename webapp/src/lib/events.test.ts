@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { SessionEvent } from "../api/types";
+import { EVENT_KINDS, type SessionEvent } from "../api/types";
 import { appendEvents, foldEvents, GATE_NODES, shortcutEdges } from "./events";
 
 function event(seq: number, kind: string, payload: Record<string, unknown> = {}): SessionEvent {
@@ -254,5 +254,117 @@ describe("appendEvents", () => {
     const second = [event(2, "hitl_pending", { type: "pipeline_choice" })];
     const appended = appendEvents(first, second);
     expect(appended).toEqual(foldEvents([...first, ...second]));
+  });
+});
+
+describe("foldEvents — durable execution contract", () => {
+  it("reads the pinned PlanRun progress payload (all five fields)", () => {
+    const fold = foldEvents([
+      event(1, "pipeline_progress", {
+        step: "trim",
+        status: "ok",
+        completed_steps: 1,
+        total_steps: 2,
+        percent: 50,
+      }),
+      event(2, "pipeline_progress", {
+        step: "quant",
+        status: "skipped",
+        completed_steps: 2,
+        total_steps: 2,
+        percent: 100,
+      }),
+    ]);
+    // The bar follows the server completed/total, not the status word: a
+    // skipped step is still a completed step of the plan.
+    expect(fold.progress).toBe(100);
+    expect(fold.log[0]?.text).toContain("trim");
+    expect(fold.log[0]?.text).toContain("ok");
+    expect(fold.log[0]?.text).toContain("1/2");
+    expect(fold.log[0]?.text).toContain("50%");
+    expect(fold.log[1]?.text).toContain("2/2");
+    expect(fold.log[1]?.text).toContain("100%");
+    // A skipped step is not a success claim.
+    expect(fold.log[1]?.tone).toBe("neutral");
+  });
+
+  it("keeps a warning distinct from success and from error", () => {
+    const fold = foldEvents([
+      event(1, "warning", {
+        code: "exit_code_unknown",
+        run_id: "run-1",
+        actor: "operator",
+        message: "the run was accepted without an exit code",
+      }),
+      event(2, "done", { status: "done" }),
+    ]);
+    expect(fold.log[0]?.kind).toBe("warning");
+    expect(fold.log[0]?.tone).toBe("warn");
+    expect(fold.log[0]?.text).toContain("exit_code_unknown");
+    expect(fold.error).toBeNull();
+    expect(fold.finished).toBe(true);
+  });
+
+  it("narrates a recovery without inventing a failure", () => {
+    const fold = foldEvents([
+      event(1, "recovery_started", {
+        owner: "boot-b",
+        boot_id: "boot-b",
+        runtime: "agent",
+        open_runs: ["run-1"],
+      }),
+      event(2, "recovery_adopted", { run_ids: ["run-1"], owner: "boot-b" }),
+      event(3, "recovery_resumed", { runtime: "agent", open_runs: [] }),
+    ]);
+    expect(fold.log.map((entry) => entry.kind)).toEqual([
+      "recovery_started",
+      "recovery_adopted",
+      "recovery_resumed",
+    ]);
+    expect(fold.log[0]?.text).toContain("agent");
+    expect(fold.log[0]?.text).not.toBe("recovery_started");
+    expect(fold.error).toBeNull();
+    expect(fold.finished).toBe(false);
+  });
+
+  it("lets hitl_pending own the gate when recovery publishes both", () => {
+    const fold = foldEvents([
+      event(1, "hitl_pending", {
+        type: "interrupted_run",
+        interaction_type: "correction",
+        content: { run_id: "run-1", liveness: "live" },
+      }),
+      event(2, "recovery_hitl", { reason: "interrupted_run", run_id: "run-1", liveness: "live" }),
+    ]);
+    expect(fold.pending?.type).toBe("interrupted_run");
+    expect(fold.log.at(-1)?.kind).toBe("recovery_hitl");
+  });
+
+  it("labels every published kind instead of echoing the raw slug", () => {
+    // A done event is folded into the completion card and never logged.
+    for (const kind of EVENT_KINDS.filter((item) => item !== "done")) {
+      const fold = foldEvents([event(1, kind, { node: "plan" })]);
+      expect(fold.log[0]?.text, kind).not.toBe(kind);
+    }
+  });
+
+  it("still folds a legacy wait_run/read_logs replay", () => {
+    const fold = foldEvents([
+      event(1, "agent_step", { node: "run_pipeline", tool: "run_pipeline", outcome: "ok" }),
+      event(2, "pipeline_progress", { process: "FASTQC", status: "running", tag: "S1" }),
+      event(3, "agent_step", { node: "wait_run", tool: "wait_run", outcome: "ok" }),
+      event(4, "agent_step", { node: "read_logs", tool: "read_logs", outcome: "ok" }),
+      event(5, "done", { status: "done" }),
+    ]);
+    expect(fold.log.map((entry) => entry.kind)).toEqual([
+      "agent_step",
+      "pipeline_progress",
+      "agent_step",
+      "agent_step",
+    ]);
+    expect(fold.processes[0]?.process).toBe("FASTQC");
+    expect(fold.progress).toBeNull();
+    expect(fold.finished).toBe(true);
+    expect(fold.error).toBeNull();
   });
 });

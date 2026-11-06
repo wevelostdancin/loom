@@ -273,7 +273,7 @@ export function App() {
 
   const answer = async (
     decision: "approve" | "reject",
-    options: { comment?: string; choice?: string },
+    options: { comment?: string; choice?: string; content?: Record<string, unknown> },
   ) => {
     setAnswering(true);
     try {
@@ -608,7 +608,7 @@ export function App() {
               state={state}
               fold={fold}
               busy={answering}
-              onApprove={(choice) => void answer("approve", { choice })}
+              onApprove={(choice, content) => void answer("approve", { choice, content })}
               onReject={(comment) => void answer("reject", { comment })}
               onOpenGraph={(node) => {
                 void actions.setTab("graph");

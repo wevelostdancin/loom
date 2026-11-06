@@ -1,7 +1,16 @@
 # Плановое исполнение: цепочка шагов в сессии (дизайн)
 
-> Статус: S6a (исполнение цепочки, процент, provenance шагов) и S6d
-> (determinate-полоса) реализованы; S6c (голый каталог FASTQ) — следующий срез.
+> **Superseded для executor, прогресса и provenance.** Документ описывал
+> исполнение цепочки до появления единого durable execution core. Источник
+> истины — `docs/superpowers/specs/2026-11-05-agent-foundation-design.md`
+> (§4.4 executor, §4.6 recovery, §4.9 provenance). Ниже сохранена история
+> решения S6a/S6d: `run_dag` больше не production-путь (он удалён, цепочка
+> компилируется в `ExecutionPlan`), а `pipeline_progress` публикуется шагом
+> PlanRun.
+>
+> Статус на момент написания: S6a (исполнение цепочки, процент, provenance
+> шагов) и S6d (determinate-полоса) реализованы; S6c (голый каталог FASTQ) —
+> следующий срез.
 
 ## Зачем
 

@@ -402,9 +402,17 @@ export const EVENT_KINDS = [
   "pipeline_progress",
   "intervention",
   "hitl_pending",
+  "profile_report",
   "verdict",
   "error",
+  // A truthful warning: a run accepted without an exit code is not a success.
+  "warning",
   "done",
+  // Recovery narrative (spec §4.6): what a restart found and settled.
+  "recovery_started",
+  "recovery_adopted",
+  "recovery_resumed",
+  "recovery_hitl",
   "assistant",
 ] as const;
 

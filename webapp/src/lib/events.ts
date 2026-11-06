@@ -194,22 +194,42 @@ function logText(event: SessionEvent): string {
       if (str(payload.action) === "final") return "финальный ответ";
       return `шаг агента · ${str(payload.node) ?? "?"}${str(payload.mode) ? ` (${str(payload.mode)})` : ""}`;
     case "pipeline_progress": {
+      // Two shapes share this kind: a PlanRun step carries the pinned
+      // {step, status, completed_steps, total_steps, percent} contract, an old
+      // replay carries a Nextflow process row (process/tag/percent_cpu).
       const label = str(payload.process) ?? str(payload.step) ?? "процесс";
       const percent = num(payload.percent);
+      const completed = num(payload.completed_steps);
+      const total = num(payload.total_steps);
+      const count = completed !== null && total !== null ? ` · ${completed}/${total}` : "";
       return `${label} · ${str(payload.status) ?? "?"}${
         str(payload.tag) ? ` [${str(payload.tag)}]` : ""
-      }${percent !== null ? ` · ${percent}%` : ""}`;
+      }${count}${percent !== null ? ` · ${percent}%` : ""}`;
     }
     case "intervention":
       return `интервенция · ${str(payload.strategy) ?? str(payload.reason) ?? "самолечение"}`;
     case "hitl_pending":
       return `ожидает подтверждения · ${str(payload.type) ?? "?"}`;
+    case "profile_report":
+      return "профиль данных готов";
     case "verdict":
       return `вердикт · ${str(payload.verdict) ?? "?"}`;
     case "error":
       return `ошибка · ${str(payload.error) ?? str(payload.exit_code) ?? "?"}`;
+    case "warning":
+      return `предупреждение · ${str(payload.code) ?? str(payload.message) ?? "?"}`;
     case "done":
       return `завершено · ${str(payload.status) ?? "done"}`;
+    case "recovery_started":
+      return `восстановление · ${str(payload.runtime) ?? "сессия"}`;
+    case "recovery_adopted":
+      return "прогоны прошлого запуска приняты";
+    case "recovery_resumed":
+      return "восстановление продолжено";
+    case "recovery_hitl":
+      return `восстановление остановлено · ${str(payload.reason) ?? "?"}`;
+    case "assistant":
+      return "ассистент";
     default:
       return event.kind;
   }
@@ -218,6 +238,8 @@ function logText(event: SessionEvent): string {
 function logTone(kind: string, payload: Record<string, unknown>): LogEntry["tone"] {
   if (kind === "error") return "error";
   if (kind === "intervention") return "warn";
+  // A warning is neither a success nor a failure: it is a fact worth reading.
+  if (kind === "warning" || kind === "recovery_started" || kind === "recovery_hitl") return "warn";
   if (kind === "verdict" || kind === "done") return "success";
   if (kind === "pipeline_progress") {
     const status = str(payload.status);
