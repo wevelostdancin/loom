@@ -244,6 +244,81 @@ def test_a_changed_input_is_detected_before_launch(tmp_path) -> None:
     assert decision.blocked_on == "snapshot_changed"
 
 
+def test_a_changed_input_after_admission_refuses_the_graph_run(tmp_path, monkeypatch) -> None:
+    """The snapshot re-check inside the plan executor must refuse the session.
+
+    Task 6b fix: the check runs in the graph's step runner, so a session-level
+    abort must escape the executor's "a runner must not take the plan down"
+    handler. If it is swallowed there, the step becomes an interrupted run and
+    the session pauses as `run_interrupted`: the refusal contract (decision
+    fact `blocked_on=snapshot_changed`, `done: refused`, no launch) is lost.
+    """
+    import yaml
+
+    from loom.registry.loader import AnalysisSpec
+    from tests.support.fake_step_runner import FakeStepRunner, graph_config
+
+    config = graph_config(tmp_path, pilot_admission=True, explore_requires_pipeline_approval=False)
+    store = SessionStore(config.db_path)
+    runner = FakeStepRunner()
+    service = SessionRunnerService(
+        store,
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>done</solution>")]),
+        step_runner=runner,
+    )
+    dataset = tmp_path / "healthy"
+    dataset.mkdir()
+    write_pair(dataset)
+    (dataset / "samplesheet.csv").write_text(
+        "sample,fastq_1,fastq_2\nS1,S1_R1.fastq,S1_R2.fastq\n", encoding="utf-8"
+    )
+    analysis_yaml = f"""schema_version: 1
+pipeline: rnaseq-de-rice
+session: sess-changed-graph
+inputs:
+  fastq_dir: {dataset}
+  samplesheet: {dataset / "samplesheet.csv"}
+reference:
+  organism: Oryza_sativa
+  assembly: IRGSP-1.0
+  source: Ensembl Plants
+  source_release: "release 59"
+parameters:
+  contrast: stress_vs_control
+follow_up: null
+"""
+    session_id = "sess-changed-graph"
+    store.create_session(
+        session_id,
+        source="interactive",
+        task_text="E. coli WGS",
+        mode="explore",
+        data_dir=str(dataset),
+        analysis_yaml=analysis_yaml,
+    )
+    analysis = AnalysisSpec.model_validate(yaml.safe_load(analysis_yaml))
+
+    # Admission ran and recorded the snapshot; the drive start must not take a
+    # second one — the change lands in the window between admission and launch
+    # (a real race while the agent plans).
+    assert service._admit(session_id, store.get_session(session_id)) is True
+    monkeypatch.setattr(service, "_admit", lambda *_args, **_kwargs: True)
+    (dataset / "S1_R1.fastq").write_text(FASTQ + FASTQ, encoding="utf-8")
+
+    service.start_session(session_id, analysis)
+
+    assert wait_status(store, session_id, {"refused", "waiting_hitl", "failed"}) == "refused"
+    decision = store.get_fact(session_id, "decision")
+    assert decision is not None
+    assert decision["blocked_on"] == "snapshot_changed"
+    # The pipeline never ran on the changed bytes.
+    assert runner.calls == []
+    terminal = [e for e in service.events.replay(session_id) if e.kind in {"done", "error"}]
+    assert [e.kind for e in terminal] == ["done"]
+    assert terminal[0].payload["status"] == "refused"
+
+
 def test_a_changed_input_refuses_instead_of_failing(tmp_path) -> None:
     from loom.server.runner_service import SnapshotChanged
 

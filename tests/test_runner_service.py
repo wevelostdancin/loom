@@ -771,6 +771,42 @@ class TestCancelSession:
         assert store.get_session(session_id)["status"] == "cancelled"
         assert store.get_pending(session_id) is None
 
+    def test_a_cancel_before_launch_aborts_the_drive_not_the_step(self, tmp_path) -> None:
+        """A cancel that arrives before the launch is a session abort (6b fix).
+
+        The graph's step runner raises SessionAbort (a BaseException) so the
+        plan executor cannot turn the session-level decision into an
+        interrupted step; the drive then ends the session as cancelled, never
+        as a manual-review pause for a run that never started.
+        """
+        from loom.execution.executor import CancellationToken
+        from loom.execution.models import PlanStep
+        from loom.server.runner_service import SessionAbort, _TracedStepRunner
+
+        _config, _store, service, runner, _llm, _analysis = make_service(tmp_path)
+        session_id = "sess-cancel-before-launch"
+        service._cancelled.add(session_id)
+        traced = _TracedStepRunner(service, runner, session_id)
+        step = PlanStep(
+            id="step",
+            pipeline="rnaseq-de-rice",
+            params={},
+            inputs={},
+            pipeline_content_hash="a" * 64,
+        )
+
+        with pytest.raises(SessionAbort) as caught:
+            traced.run(
+                step,
+                {},
+                CancellationToken(),
+                run_id="run-1",
+                work_dir=tmp_path / "work",
+            )
+
+        assert isinstance(caught.value.cause, RuntimeError)
+        assert runner.calls == []
+
 
 class TestStartSessionRefusal:
     """A stale dispatch must never resurrect a terminal/paused session."""

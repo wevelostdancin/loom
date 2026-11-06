@@ -432,3 +432,39 @@ def test_a_manifest_error_leaves_no_launch_intent(tmp_path: Path) -> None:
 
     assert not (work_dir / "launch.json").exists()
     assert not (work_dir / "launch.lock").exists()
+
+
+def test_a_run_that_exceeds_the_wall_clock_cap_fails_as_timeout(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """LOOM_RUN_TIMEOUT_SECONDS bounds a plan step (Task 6b fix).
+
+    A hung Nextflow used to own the session's concurrency slot forever: the
+    runner waited without a cap. The cap is a distinct, non-retryable failure
+    that still names the pid, and the timed-out process is cancelled and reaped
+    (not left as an orphan writing into a reused work dir).
+    """
+    seen: list[dict] = []
+    monkeypatch.setattr(
+        "loom.execution.nextflow_runner.run_pipeline",
+        fake_launch(script="import time; time.sleep(30)", seen=seen),
+    )
+    cfg = NextflowConfig(work_dir=str(tmp_path / "nf"), profile="docker", run_timeout_s=0.3)
+    runner = NextflowStepRunner(FakeRegistry(), cfg, session_id="s1")
+    work_dir = tmp_path / "work"
+
+    started = time.monotonic()
+    result = run_step(runner, work_dir)
+    elapsed = time.monotonic() - started
+
+    assert seen and seen[0]["run_id"] == "run-1"
+    assert result.state is RunState.FAILED
+    assert result.error_code == "timeout"
+    assert result.pid is not None and result.pid > 0
+    assert "did not finish within" in (result.error or "")
+    # The cap (not the 30 s sleep) ended the run.
+    assert elapsed < 10
+    # The launch intent is gone and the process was reaped, not orphaned.
+    assert not (work_dir / "launch.json").exists()
+    with pytest.raises(ProcessLookupError):
+        os.kill(result.pid, 0)

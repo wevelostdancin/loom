@@ -299,6 +299,10 @@ class NextflowStepRunner:
         session_id: Session the run belongs to (recorded in the request).
         reference: Reference entry for pipelines that require one; Task 6
             wires the session's resolved reference.
+        run_timeout_s: Wall-clock cap for one launch; None takes the value of
+            config.run_timeout_s (which the session service fills from
+            LOOM_RUN_TIMEOUT_SECONDS). A timed-out run is cancelled and reaped,
+            never left owning the session's concurrency slot.
 
     """
 
@@ -309,11 +313,13 @@ class NextflowStepRunner:
         *,
         session_id: str,
         reference: ReferenceEntry | None = None,
+        run_timeout_s: float | None = None,
     ) -> None:
         self._registry = registry
         self._config = config
         self._session_id = session_id
         self._reference = reference
+        self._run_timeout_s = config.run_timeout_s if run_timeout_s is None else run_timeout_s
 
     def run(
         self,
@@ -475,7 +481,19 @@ class NextflowStepRunner:
 
             token.on_cancel(on_cancel)
             try:
-                code = wait(handle)
+                code = wait(handle, timeout_s=self._run_timeout_s)
+            except TimeoutError as exc:
+                # The wall-clock cap cancelled and reaped the process: the run
+                # has no exit code, and it is not retryable (a retry would just
+                # burn the slot again). The pid still identifies the process.
+                _cleanup_launch_files(work_dir)
+                return StepExecution(
+                    state=RunState.FAILED,
+                    work_dir=work_dir,
+                    error_code="timeout",
+                    error=str(exc),
+                    pid=pid,
+                )
             except BaseException:
                 if handle.process is not None:
                     cancel(handle)

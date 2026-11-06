@@ -503,6 +503,17 @@ class PlanExecutor:
                 record.run_id,
                 False,
             )
+        except BaseException as exc:
+            # A session-level abort (a BaseException outside Exception, e.g. a
+            # refusal or a cancel) is not a plan outcome: close the write-ahead
+            # record and let the session handler decide, never a step result.
+            with contextlib.suppress(Exception):
+                self._ledger.finish(
+                    record.run_id,
+                    RunState.CANCELLED,
+                    result={"error_code": "session_aborted", "error": str(exc)},
+                )
+            raise
         result = self._finish(record, step, execution)
         retryable = (
             result.state is RunState.FAILED and (result.error_code or "") in _RETRYABLE_ERROR_CODES

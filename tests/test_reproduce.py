@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import stat
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,7 @@ FAKE_NEXTFLOW = textwrap.dedent(
     if [ -n "$FAKE_GENE_A" ]; then printf '%s\\t2.0\\n' "$FAKE_GENE_A" >> results/differential/de.tsv; fi
     if [ -n "$FAKE_GENE_B" ]; then printf '%s\\t-1.0\\n' "$FAKE_GENE_B" >> results/differential/de.tsv; fi
     if [ -n "$FAKE_EXTRA_GENE" ]; then printf '%s\\t0.5\\n' "$FAKE_EXTRA_GENE" >> results/differential/de.tsv; fi
+    if [ -n "$FAKE_HANG" ]; then sleep 30; fi
     exit "${FAKE_EXIT_CODE:-0}"
     """
 )
@@ -588,3 +590,31 @@ def test_reproduce_executes_a_one_step_plan_through_the_executor(
     assert runs[0]["state"] == "succeeded"
     assert runs[0]["verification_state"] == "verified"
     assert runs[0]["work_dir"] == str(work_dir)
+
+
+def test_a_hung_pipeline_times_out_instead_of_hanging(tmp_path, fake_nextflow, monkeypatch) -> None:
+    """`--timeout` bounds a reproduction (Task 6b fix).
+
+    The CLI accepted a timeout and never used it, so a hung Nextflow blocked
+    the reproduction forever. The cap must reach the step runner: the run fails
+    as a timeout, the process is reaped, and the report says so.
+    """
+    monkeypatch.setenv("FAKE_HANG", "1")
+    paper, _ = make_workspace(tmp_path)
+    lines: list[str] = []
+
+    started = time.monotonic()
+    result = reproduce(
+        paper,
+        config=make_config(tmp_path, fake_nextflow),
+        timeout_s=0.5,
+        echo=lines.append,
+    )
+    elapsed = time.monotonic() - started
+
+    assert result.exit_code == 1
+    assert result.stage == "run"
+    assert "timeout" in (result.error or "").lower()
+    assert any("timeout" in line.lower() for line in lines)
+    # The 0.5 s cap (not the 30 s sleep) ended the run.
+    assert elapsed < 10

@@ -197,6 +197,11 @@ def reproduce(
     elif plan.paper.smoke and "test" not in nf_config.profile:
         echo("note: smoke run — set LOOM_NEXTFLOW_PROFILE=test,docker (or --profile)")
     nf_config = dataclasses.replace(nf_config, work_dir=str(run_root / "work"))
+    if timeout_s is not None:
+        # The CLI --timeout is a hard cap on the Nextflow process: it must reach
+        # the step runner (which cancels and reaps a hung run), not just be
+        # accepted and ignored.
+        nf_config = dataclasses.replace(nf_config, run_timeout_s=timeout_s)
 
     # The reproduction is a stored one-step plan executed by the same executor
     # as every other analytical path: compile -> PlanStore.save -> PlanExecutor
@@ -275,6 +280,19 @@ def reproduce(
     run_work_dir = Path(step_run.work_dir) if step_run and step_run.work_dir else work_root
     echo(f"work dir: {run_work_dir}")
     if plan_run.status not in (PlanStatus.SUCCEEDED, PlanStatus.SUCCEEDED_WITH_WARNINGS):
+        if step_run is not None and step_run.error_code == "timeout":
+            # A timed-out run has no exit code: report the cap that stopped it,
+            # not a phantom exit status.
+            echo(f"FAIL timeout: {step_run.error}")
+            return ReproductionResult(
+                exit_code=1,
+                plan=plan,
+                run_id=run_id,
+                run_dir=run_root,
+                work_dir=run_work_dir,
+                stage="run",
+                error=f"timeout: {step_run.error}",
+            )
         exit_code = step_run.exit_code if step_run and step_run.exit_code is not None else 1
         log_path = run_work_dir / "runner.log"
         echo(f"FAIL pipeline exited {exit_code}; last lines of {log_path}:")

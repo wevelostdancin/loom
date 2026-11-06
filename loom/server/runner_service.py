@@ -166,6 +166,23 @@ class SnapshotChanged(RuntimeError):
         )
 
 
+class SessionAbort(BaseException):
+    """A session-level abort that must escape the plan executor.
+
+    The executor turns any Exception from a StepRunner into an INTERRUPTED step
+    ("a runner must not take the plan down"), which is right for a launch
+    failure but wrong for a session-level decision: a changed input or a cancel
+    ends the whole session, and the run node must not turn it into a
+    manual-review pause. Deriving from BaseException keeps it out of that
+    handler; the drive unwraps it into _fail_session, which owns the
+    refusal/cancel contract.
+    """
+
+    def __init__(self, cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
 def _resolve_manifest_inputs(
     analysis: AnalysisSpec, manifest_dir: str | Path | None
 ) -> AnalysisSpec:
@@ -275,8 +292,14 @@ class _TracedStepRunner:
         if service._is_cancelled(self._session_id):
             # The cancel arrived while the agent was still thinking: do not
             # launch the hours-long pipeline, abort the drive instead.
-            raise RuntimeError(f"session {self._session_id} was cancelled")
-        service._verify_snapshot(self._session_id)
+            raise SessionAbort(RuntimeError(f"session {self._session_id} was cancelled"))
+        try:
+            service._verify_snapshot(self._session_id)
+        except SnapshotChanged as exc:
+            # The refusal is a session decision, not a failed step: it must
+            # reach the drive's refusal handler (decision fact, refused
+            # status), not become an interrupted run that pauses for a human.
+            raise SessionAbort(exc) from exc
         stop = threading.Event()
         tail = threading.Thread(
             target=service._tail_trace,
@@ -1572,6 +1595,10 @@ class SessionRunnerService:
                 self._record_hitl(session_id, snapshot)
             else:
                 self._finish(session_id, snapshot, (analysis, pipeline, registry))
+        except SessionAbort as abort:
+            # A session-level abort escaped the plan executor on purpose (it
+            # derives from BaseException): the drive, not the step, decides.
+            self._fail_session(session_id, abort.cause)
         except Exception as exc:
             self._fail_session(session_id, exc)
 
