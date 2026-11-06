@@ -395,7 +395,10 @@ export interface TaskAcceptance {
   status: string;
 }
 
-/** Kinds the server publishes today (`EVENT_KINDS` in `events.py`). */
+/**
+ * Server-published session kinds (`EVENT_KINDS` in `events.py`) plus the
+ * assistant-endpoint kind, which is not a session journal event.
+ */
 export const EVENT_KINDS = [
   "stage",
   "agent_step",

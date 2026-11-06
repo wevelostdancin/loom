@@ -326,8 +326,11 @@ replay не ломается.
 ### 15.2. Durable recovery
 
 - До первого side effect пишется write-ahead `RunRecord` (work_dir, attempt,
-  input manifest); `launch.json` — источник liveness, голый `os.kill(pid, 0)`
-  не используется.
+  input manifest); `launch.json` — источник liveness. Голый `os.kill(pid, 0)`
+  — только первая проверка «процесс вообще существует»: если он не отвечает,
+  прогон мёртв. Идентичность доказывают записанный `start_time` (он переживает
+  exec в java) и `cmdline`; без сравнимого `start_time` состояние `unknown` и
+  процесс не убивается и не очищается.
 - Перед drive сессия берёт execution lease в SQLite: два процесса не ведут одну
   сессию, чужой живой owner не трогается.
 - После рестарта `recover_session` читает runtime-маркер (`agent`/`graph`),
