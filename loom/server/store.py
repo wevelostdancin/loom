@@ -117,6 +117,9 @@ FACT_KINDS = frozenset(
         "results_digest",
         "claims",
         "attestation",
+        # Task 9: the execution environment of the runs (profile, versions) —
+        # provenance records it in the crate instead of guessing at finalize.
+        "environment",
     }
 )
 

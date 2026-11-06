@@ -10,9 +10,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from loom.core.config import LoomConfig
+from loom.provenance.agent_facts import AgentFacts
 from loom.provenance.artifacts import LocalStore
 from loom.provenance.etl import build_crate, save_crate
-from loom.provenance.report import generate_report, render_interpretation_report
+from loom.provenance.report import (
+    generate_report,
+    render_agent_report,
+    render_interpretation_report,
+)
 from loom.provenance.verdict import (
     Verdict,
     compute_verdict,
@@ -533,10 +538,14 @@ class TestVerdictStoreAndApi:
 
 
 class TestAgentOnlyRocrate:
-    """Agent-only sessions (no ground_truth) still get a minimal RO-Crate (§14)."""
+    """Answer-only sessions get a facts-first crate and report (Task 9).
+
+    The old path recorded the generated code and the execution observations as
+    crate entities. Task 9 removes it: text the model produced is not evidence.
+    """
 
     def _snapshot(self) -> Any:
-        """Final graph state of an agent-only session (code + output in history)."""
+        """Final graph state of an answer-only session (code + answer in history)."""
         from types import SimpleNamespace
 
         from langchain_core.messages import AIMessage, HumanMessage
@@ -559,7 +568,7 @@ class TestAgentOnlyRocrate:
             }
         )
 
-    def test_agent_only_session_writes_minimal_crate(
+    def test_agent_only_session_writes_a_facts_first_crate(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # The autouse isolation fixture points LOOM_ARTIFACT_ROOT at tmp_path;
@@ -578,7 +587,7 @@ class TestAgentOnlyRocrate:
         analysis = AnalysisSpec(schema_version=1, session="sess-agent", inputs={})
         registry = RegistryIndex(Path(__file__).resolve().parents[1] / "pipelines")
 
-        finalize_provenance(
+        result = finalize_provenance(
             store,
             events,
             config,
@@ -587,48 +596,50 @@ class TestAgentOnlyRocrate:
             (analysis, None, registry),
         )
 
+        assert result.crate_key and result.report_key
         crate_path = tmp_path / "runs" / "sess-agent" / "ro-crate-metadata.json"
         assert crate_path.is_file()
         crate = json.loads(crate_path.read_text(encoding="utf-8"))
         assert crate["@context"][0] == "https://w3id.org/ro/crate/1.1/context"
         graph = {entity["@id"]: entity for entity in crate["@graph"]}
         assert graph["./"]["@type"] == "Dataset"
+        assert graph["#session"]["analysis_performed"] is False
 
-        code = graph["#generated-code"]
-        assert code["@type"] == "SoftwareSourceCode"
-        assert "print('rows=3')" in code["text"]
+        # No answer, execute block or observation body is evidence.
+        assert not any(entity.get("@type") == "SoftwareSourceCode" for entity in crate["@graph"])
+        assert not any(entity["@id"].startswith("#output-") for entity in crate["@graph"])
+        assert "print('rows=3')" not in json.dumps(crate)
+        assert "rows=3" not in json.dumps(crate)
 
-        output_entities = [
-            entity
-            for entity in crate["@graph"]
-            if entity["@type"] == "PropertyValue" and entity["@id"].startswith("#output-")
-        ]
-        assert output_entities
-        assert any("rows=3" in str(entity["value"]) for entity in output_entities)
-
-        # The report artifact is still registered alongside the crate.
         kinds = {artifact["kind"] for artifact in store.get_artifacts("sess-agent")}
-        assert {"report", "ro_crate"} <= kinds
+        assert {"agent_facts", "report", "ro_crate"} <= kinds
+
+        report = (tmp_path / "runs" / "sess-agent" / "report.md").read_text(encoding="utf-8")
+        assert "## Interpretation" in report
+        assert "There are 3 rows." in report[report.index("## Interpretation") :]
+        assert "analysis performed: no" in report
 
     def test_agent_only_crate_round_trips_with_rocrate(self, tmp_path: Path) -> None:
-        """The minimal crate is valid RO-Crate 1.1 (round-trip, §14.2)."""
+        """The facts-first answer-only crate is valid RO-Crate 1.1 (§14.2)."""
         pytest.importorskip("rocrate")
         from loom.provenance.etl import validate_crate
 
+        facts = AgentFacts(
+            session_id="sess-agent", runtime="agent", mode="explore", analysis_performed=False
+        )
         crate = build_crate(
             "sess-agent",
             [],
-            code="print('rows=3')",
-            outputs={"observation-0": "rows=3"},
+            facts=facts,
+            facts_file="agent-facts.json",
+            facts_sha256="f" * 64,
         )
         dest = save_crate(crate, tmp_path / "crate")
         loaded = validate_crate(dest)
         graph = loaded.data["@graph"]
-        assert any(entity["@type"] == "SoftwareSourceCode" for entity in graph)
-        assert any(
-            entity["@type"] == "PropertyValue" and entity["@id"].startswith("#output-")
-            for entity in graph
-        )
+        assert any(entity["@id"] == "#session" for entity in graph)
+        assert any(entity["@id"] == "data/agent-facts.json" for entity in graph)
+        assert not any(entity.get("@type") == "SoftwareSourceCode" for entity in graph)
 
 
 class TestPipelineRunWithoutGroundTruth:
@@ -766,14 +777,23 @@ class TestPipelineRunWithoutGroundTruth:
 # --- agent-loop provenance (S4) ---------------------------------------------------------
 
 
+def _answer_facts(session_id: str = "sess-1") -> AgentFacts:
+    """An answer-only session: no plan, no run, no output."""
+    return AgentFacts(
+        session_id=session_id,
+        runtime="agent",
+        mode="explore",
+        analysis_performed=False,
+    )
+
+
 class TestAgentLoopReport:
-    """The agent loop's answer becomes the session report (docs/agent-auto.md §3.2)."""
+    """The loop's final text is the Interpretation, never a fact (§3.2)."""
 
-    def test_report_names_the_answer_and_the_journal(self) -> None:
-        from loom.provenance.report import render_agent_report
-
+    def test_the_report_is_facts_first_and_the_answer_is_the_interpretation(self) -> None:
         text = render_agent_report(
             "sess-1",
+            _answer_facts(),
             "There are 3 rows.",
             mode="explore",
             steps=2,
@@ -784,22 +804,24 @@ class TestAgentLoopReport:
         )
 
         assert text.startswith("# Loom session report")
-        assert "There are 3 rows." in text
+        marker = text.index("## Interpretation")
+        assert "There are 3 rows." in text[marker:]
         assert "Exploratory run" in text
         assert "read_file" in text
         assert "## Journal" in text
+        assert "## Answer" not in text
+        assert "analysis performed: no" in text
 
     def test_an_empty_journal_omits_the_section(self) -> None:
-        from loom.provenance.report import render_agent_report
-
-        text = render_agent_report("sess-1", "answer", mode=None, steps=0, decisions=())
+        text = render_agent_report("sess-1", _answer_facts(), "answer", mode=None, steps=0)
 
         assert "## Journal" not in text
-        assert "## Answer" in text
+        assert "## Interpretation" in text
+        assert "## Answer" not in text
 
 
 class TestAgentLoopFinalize:
-    """A done agent-loop session leaves a report and a minimal RO-Crate (§14)."""
+    """A done agent-loop session leaves a facts-first report and crate (§14)."""
 
     def test_finalize_writes_report_and_crate_without_a_verdict(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -821,20 +843,23 @@ class TestAgentLoopFinalize:
                 rationale="save the answer",
             )
 
-            finalize_agent_run(
+            result = finalize_agent_run(
                 store,
                 config,
                 "sess-loop",
-                final="There are 3 rows.",
+                facts=_answer_facts("sess-loop"),
+                interpretation="There are 3 rows.",
                 steps=2,
             )
 
+            assert result.crate_key and result.report_key
             assert store.get_latest_verdict("sess-loop") is None
             kinds = {row["kind"] for row in store.get_artifacts("sess-loop")}
-            assert {"report", "ro_crate"} <= kinds
+            assert {"agent_facts", "report", "ro_crate"} <= kinds
 
             report = (tmp_path / "runs" / "sess-loop" / "report.md").read_text(encoding="utf-8")
-            assert "There are 3 rows." in report
+            marker = report.index("## Interpretation")
+            assert "There are 3 rows." in report[marker:]
             assert "write_file" in report
 
             crate = json.loads(
@@ -842,10 +867,10 @@ class TestAgentLoopFinalize:
                     encoding="utf-8"
                 )
             )
-            assert any(
-                entity.get("@id") == "#output-answer"
-                and "There are 3 rows." in str(entity.get("value"))
-                for entity in crate["@graph"]
+            assert any(entity["@id"] == "#session" for entity in crate["@graph"])
+            assert not any(entity.get("@id") == "#output-answer" for entity in crate["@graph"])
+            assert not any(
+                entity.get("@type") == "SoftwareSourceCode" for entity in crate["@graph"]
             )
         finally:
             store.close()

@@ -531,6 +531,23 @@ class RunLedger:
             ).fetchall()
         return [_row_to_record(row) for row in rows]
 
+    def frozen_outputs(self, run_id: str) -> dict[str, Any]:
+        """The output hashes frozen at completion, exactly as recorded.
+
+        Provenance reads these values; it never re-hashes a work dir, so a file
+        mutated after completion keeps its recorded digest (the ledger's
+        verification state is what flags the drift, never a new digest).
+
+        Raises:
+            RunNotFound: No such run.
+            RunStateError: The record has no frozen output hashes.
+
+        """
+        record = self.get(run_id)
+        if not record.output_hashes_frozen:
+            raise RunStateError(f"run {run_id} has no frozen output hashes")
+        return dict(record.outputs or {})
+
     # -- write-ahead ---------------------------------------------------------
 
     def prepare(

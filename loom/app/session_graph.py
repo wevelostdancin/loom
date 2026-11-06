@@ -962,7 +962,8 @@ def make_stage_nodes(
         # is that step's attempt dir, so its declared outputs are there.
         if (
             has_pipeline
-            and run_result.get("exit_code", 0) == 0
+            # No default: a missing exit code is unknown, not a success.
+            and run_result.get("exit_code") == 0
             and run_result.get("work_dir")
             and not run_result.get("chain")
         ):

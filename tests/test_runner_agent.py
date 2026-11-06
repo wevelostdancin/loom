@@ -132,7 +132,7 @@ def test_the_agent_can_run_a_plan(tmp_path: Path, monkeypatch) -> None:
     from tests.test_plan_wiring import write_registry
 
     registry = write_registry(tmp_path / "pipelines")
-    runner = FakeStepRunner()
+    runner = FakeStepRunner(trace=True)
     config, store, service = make_service(
         tmp_path, step_runner=runner, registry_path=str(registry.path)
     )
@@ -449,7 +449,7 @@ def test_run_plan_records_the_tool_call_id_of_the_call(tmp_path: Path, monkeypat
     from tests.test_plan_wiring import write_registry
 
     registry = write_registry(tmp_path / "pipelines")
-    runner = FakeStepRunner()
+    runner = FakeStepRunner(trace=True)
     config, store, service = make_service(
         tmp_path, step_runner=runner, registry_path=str(registry.path)
     )
@@ -490,7 +490,7 @@ def test_a_manual_resume_reconciles_an_unanswered_plan_call_from_the_ledger(
     from tests.test_plan_wiring import write_registry
 
     registry = write_registry(tmp_path / "pipelines")
-    runner = FakeStepRunner()
+    runner = FakeStepRunner(trace=True)
     config, store, service = make_service(
         tmp_path,
         step_runner=runner,
@@ -745,7 +745,7 @@ def test_a_resumed_session_after_two_plans_projects_the_ledger_truth(
     from tests.test_plan_wiring import write_registry
 
     registry = write_registry(tmp_path / "pipelines")
-    runner = FakeStepRunner()
+    runner = FakeStepRunner(trace=True)
     config, store, service = make_service(
         tmp_path, step_runner=runner, registry_path=str(registry.path), agent_mode="manual"
     )
@@ -840,7 +840,7 @@ def test_a_resumed_session_whose_only_plan_was_invalid_is_not_failed(
     from tests.test_plan_wiring import write_registry
 
     registry = write_registry(tmp_path / "pipelines")
-    runner = FakeStepRunner()
+    runner = FakeStepRunner(trace=True)
     config, store, service = make_service(
         tmp_path, step_runner=runner, registry_path=str(registry.path), agent_mode="manual"
     )

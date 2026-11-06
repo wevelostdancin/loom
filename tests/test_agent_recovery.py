@@ -180,7 +180,9 @@ def test_a_resumed_agent_session_routes_on_the_runtime_marker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A stored plan does not decide the runtime: the marker does."""
-    _config, store, service, _registry = recovery_session(tmp_path, runtime="agent")
+    _config, store, service, _registry = recovery_session(
+        tmp_path, runtime="agent", runner=FakeStepRunner(trace=True)
+    )
     stored_plan(service)
     service._build_decider = lambda *args: final_decider()  # type: ignore[method-assign]
 
@@ -836,6 +838,10 @@ def _succeeded_record(store: SessionStore, plan, work_dir, *, tool_call_id: str 
     ledger.mark_launch_lock(record.run_id, str(Path(work_dir) / LAUNCH_LOCK))
     ledger.mark_running(record.run_id, 4242)
     materialize_outputs(plan.steps[0], work_dir)
+    # Task 9: a verified success must have its trace on disk for provenance.
+    (Path(work_dir) / "trace.txt").write_text(
+        "task_id\tprocess\tstatus\n1\tSTEP-A\tCOMPLETED\n", encoding="utf-8"
+    )
     verification = verify_outputs(plan.steps[0], work_dir)
     ledger.freeze_outputs(record.run_id, verification.hashes)
     ledger.mark_verification(record.run_id, VerificationState.VERIFIED)
@@ -942,7 +948,8 @@ def test_a_crash_between_saving_the_plan_and_launching_it_resumes_without_a_dupl
         runtime="agent",
     )
     store.update_status(SESSION_ID, "running")
-    runner = FakeStepRunner()
+    # Task 9: a verified run must leave its trace, so the resumed launch writes one.
+    runner = FakeStepRunner(trace=True)
     first = SessionRunnerService(
         store,
         config,

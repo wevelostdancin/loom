@@ -9,20 +9,24 @@ the server layer.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-import re
 import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from loom.core.config import LoomConfig
+from loom.execution.models import ExecutionPlan
+from loom.execution.plan_store import PlanNotFound, PlanStore
 from loom.llm.cost import render_usage_summary
+from loom.provenance.agent_facts import AgentFacts, ProvenanceError, build_agent_facts
 from loom.provenance.artifacts import LocalStore
 from loom.provenance.etl import build_crate, save_crate, validate_crate
 from loom.provenance.expected import load_expected_results
-from loom.provenance.report import generate_report, mode_notice, render_agent_report
+from loom.provenance.report import generate_report, render_agent_report
 from loom.provenance.verdict import compute_verdict
 from loom.registry.enums import AnalysisType
 from loom.registry.index import RegistryIndex
@@ -34,61 +38,6 @@ if TYPE_CHECKING:
     from loom.server.store import SessionStore
 
 logger = logging.getLogger(__name__)
-
-#: ``<execute>`` code blocks appended by the generate node (core/agent_graph.py).
-_EXECUTE_RE = re.compile(r"<execute>(.*?)</execute>", re.DOTALL | re.IGNORECASE)
-#: ``<observation>`` blocks appended by the execute/stage nodes (core/agent_graph.py).
-_OBSERVATION_RE = re.compile(r"<observation>(.*?)</observation>", re.DOTALL | re.IGNORECASE)
-
-
-def _message_text(message: Any) -> str:
-    """Text content of a graph message (``BaseMessage`` or plain string)."""
-    return str(getattr(message, "content", message))
-
-
-def _is_stage_observation(body: str) -> bool:
-    """Whether an ``<observation>`` body is a stage JSON payload, not raw output.
-
-    Stage nodes render ``<observation>{json}</observation>`` via
-    :func:`loom.core.observations.render_stage_observation`; the execute node
-    appends the raw stdout instead. Only the latter is a session output.
-    """
-    try:
-        payload = json.loads(body)
-    except json.JSONDecodeError:
-        return False
-    return isinstance(payload, dict) and "stage" in payload
-
-
-def _extract_generated_code(messages: Sequence[Any]) -> str:
-    """Concatenate the ``<execute>`` code blocks from the agent history (§14).
-
-    The agent-only path has no pipeline trace; the generated glue code lives
-    in the ``<execute>`` blocks the generate node appended to the message
-    history. Blocks are joined in order with a blank line.
-    """
-    blocks = [
-        match.group(1).strip()
-        for message in messages
-        for match in _EXECUTE_RE.finditer(_message_text(message))
-    ]
-    return "\n\n".join(block for block in blocks if block)
-
-
-def _extract_agent_outputs(messages: Sequence[Any]) -> dict[str, str]:
-    """Collect the execution ``<observation>`` bodies from the agent history (§14).
-
-    Stage observations (the JSON payloads rendered by
-    :func:`loom.core.observations.render_stage_observation`) are skipped — only
-    the raw execution outputs are recorded as the session's outputs.
-    """
-    outputs: dict[str, str] = {}
-    for message in messages:
-        for match in _OBSERVATION_RE.finditer(_message_text(message)):
-            body = match.group(1).strip()
-            if body and not _is_stage_observation(body):
-                outputs[f"observation-{len(outputs)}"] = body
-    return outputs
 
 
 def _manifest_dir(values: Mapping[str, Any], explicit: str | Path | None) -> Path:
@@ -190,6 +139,151 @@ def _store_traces(
     return files, refs
 
 
+@dataclass(frozen=True)
+class ProvenanceResult:
+    """The two artifacts a done session must have produced."""
+
+    crate_key: str
+    report_key: str
+
+    def __post_init__(self) -> None:
+        if not self.crate_key:
+            raise ValueError("provenance result needs a crate key")
+        if not self.report_key:
+            raise ValueError("provenance result needs a report key")
+
+
+def _environment(config: LoomConfig) -> dict[str, str]:
+    """Environment facts the crate records (profile and the binary name)."""
+    return {
+        "nextflow_profile": config.nextflow.profile,
+        "nextflow_binary": config.nextflow.nextflow_path or "nextflow",
+    }
+
+
+def _facts_document(facts: AgentFacts) -> bytes:
+    """Deterministic bytes of the stored facts artifact."""
+    return json.dumps(
+        facts.model_dump(mode="json"), indent=2, sort_keys=True, ensure_ascii=False
+    ).encode("utf-8")
+
+
+def _store_facts(
+    artifacts: LocalStore, store: SessionStore, session_id: str, facts: AgentFacts
+) -> tuple[str, str, str]:
+    """Store the facts document; return (name, sha256, artifact key)."""
+    data = _facts_document(facts)
+    key = artifacts.put_bytes(session_id, "agent-facts.json", data)
+    store.add_artifact(session_id, "agent_facts", key)
+    return "agent-facts.json", hashlib.sha256(data).hexdigest(), key
+
+
+def _store_run_traces(
+    artifacts: LocalStore, store: SessionStore, session_id: str, facts: AgentFacts
+) -> dict[str, tuple[str, str]]:
+    """Copy every run trace; return run_id -> (artifact name, sha256)."""
+    traces: dict[str, tuple[str, str]] = {}
+    for run in facts.runs:
+        if run.trace_path is None:
+            continue
+        source = Path(run.trace_path)
+        if not source.is_file():
+            continue
+        data = source.read_bytes()
+        name = f"trace-{run.run_id}.txt"
+        key = artifacts.put_bytes(session_id, name, data)
+        store.add_artifact(session_id, "trace", key)
+        traces[run.run_id] = (name, hashlib.sha256(data).hexdigest())
+    return traces
+
+
+def _save_crate(
+    artifacts: LocalStore,
+    store: SessionStore,
+    session_id: str,
+    crate: Mapping[str, Any],
+    *,
+    interventions: Sequence[Mapping[str, Any]] | None = None,
+    verdict: str | None = None,
+    thresholds: Mapping[str, float] | None = None,
+) -> str:
+    """Write the crate artifact; a validation failure never withholds it (T9.2)."""
+    with tempfile.TemporaryDirectory(prefix="loom-crate-") as tmp:
+        crate_dir = save_crate(
+            crate,
+            tmp,
+            interventions=interventions,
+            verdict=verdict,
+            thresholds=thresholds,
+        )
+        key = artifacts.put_file(
+            session_id, "ro-crate-metadata.json", crate_dir / "ro-crate-metadata.json"
+        )
+        try:
+            validate_crate(crate_dir)
+        except Exception as exc:
+            logger.warning("session %s: RO-Crate validation failed: %s", session_id, exc)
+    store.add_artifact(session_id, "ro_crate", key)
+    return key
+
+
+def _graph_facts(
+    store: SessionStore,
+    session_id: str,
+    values: Mapping[str, Any],
+    config: LoomConfig,
+) -> AgentFacts:
+    """Facts of a graph session: the plan root the graph executed, plus the ledger."""
+    plan: ExecutionPlan | None = None
+    reference = values.get("active_plan")
+    if isinstance(reference, Mapping):
+        plan_id = reference.get("plan_id")
+        revision = reference.get("revision")
+        if isinstance(plan_id, str) and isinstance(revision, int):
+            try:
+                plan = PlanStore(store).load(plan_id, revision)
+            except (PlanNotFound, ValueError):
+                plan = None
+    return build_agent_facts(
+        store,
+        session_id,
+        plan=plan,
+        environment=_environment(config),
+        interventions=list(values.get("interventions") or []),
+    )
+
+
+def _trace_evidence(
+    artifacts: LocalStore,
+    store: SessionStore,
+    session_id: str,
+    *,
+    work_dir: str | Path | None,
+    steps: Sequence[Mapping[str, Any]],
+) -> tuple[list[Path], list[Any], dict[str, str]]:
+    """Copy the run trace(s) and return (crate files, trace events, artifact refs).
+
+    A chain keeps every step's trace; a single run keeps its one file. The
+    copies are named after the step so two step traces never collide on
+    data/trace.txt.
+    """
+    refs: dict[str, str] = {}
+    if steps:
+        traces = _step_traces(steps)
+        files, stored = _store_traces(artifacts, store, session_id, traces)
+        for step_id, key in stored:
+            refs[f"trace:{step_id}"] = key
+        events = [event for _, path in traces for event in read_trace(path)]
+        return files, events, refs
+    trace_path = Path(work_dir) / "trace.txt" if work_dir else None
+    if trace_path is not None and trace_path.is_file():
+        key = artifacts.put_file(session_id, "trace.txt", trace_path)
+        store.add_artifact(session_id, "trace", key)
+        refs["trace"] = key
+        return [trace_path], read_trace(trace_path), refs
+    return [], [], refs
+
+
 def finalize_provenance(
     store: SessionStore,
     events: EventBus,
@@ -199,23 +293,16 @@ def finalize_provenance(
     context: tuple[AnalysisSpec, PipelineSpec | None, RegistryIndex],
     *,
     manifest_dir: str | Path | None = None,
-) -> None:
+) -> ProvenanceResult:
     """Synchronous provenance finalization (WP5 hook, §12, §14).
 
-    ``context`` is the ``(analysis, pipeline, registry)`` tuple resolved by
-    the graph drive (T11.5) — no second context load.
+    context is the (analysis, pipeline, registry) tuple resolved by the graph
+    drive (T11.5) — no second context load. The crate and the report are built
+    from AgentFacts (plans, runs, frozen hashes, traces, environment,
+    approvals); the graph text is never evidence.
 
-    Args:
-        store: Durable session store (verdicts, artifacts, cost summary).
-        events: Event bus (the ``verdict`` SSE event is published here).
-        config: Loom configuration (``artifact_root``).
-        session_id: Session identifier.
-        snapshot: Final LangGraph state snapshot.
-        context: ``(analysis, pipeline, registry)`` resolved by the driver.
-        manifest_dir: Directory the analysis manifest lives in; used to
-            resolve ``analysis.expected_results`` paths. When omitted, a
-            ``manifest_dir`` graph-state value is used. There is no cwd
-            fallback: file-backed expected results require an explicit anchor.
+    Returns:
+        The written crate and report keys (a done session must carry both).
 
     """
     values = snapshot.values or {}
@@ -223,8 +310,14 @@ def finalize_provenance(
     session = store.get_session(session_id) or {}
     mode = str(session.get("mode") or "explore")
     run_result = values.get("run_result") or {}
-    exit_code = run_result.get("exit_code", 0)
+    # No default: a missing exit code is unknown, never 0.
+    exit_code = run_result.get("exit_code")
     failed_run = exit_code not in (None, 0)
+    facts = _graph_facts(store, session_id, values, config)
+    artifacts = LocalStore(config.artifact_root)
+    facts_name, facts_sha, facts_key = _store_facts(artifacts, store, session_id, facts)
+    run_traces = _store_run_traces(artifacts, store, session_id, facts)
+    fact_interventions = [record.model_dump(mode="json") for record in facts.interventions]
     ground_truth: Mapping[str, Any] | None = analysis.ground_truth
     expected_thresholds: dict[str, float] = {}
     if analysis.expected_results is not None:
@@ -235,7 +328,7 @@ def finalize_provenance(
             str(name): float(value) for name, value in declared_thresholds.items()
         }
         # File-backed expected results replace the flat ground_truth map: the
-        # metrics need label sets and gene → log2FC mappings, not strings.
+        # metrics need label sets and gene -> log2FC mappings, not strings.
         if loaded:
             ground_truth = loaded
         else:
@@ -246,91 +339,69 @@ def finalize_provenance(
             )
     is_qc = pipeline is not None and pipeline.analysis_type == AnalysisType.QC_ASSESSMENT
     if not ground_truth and not is_qc:
-        # No verdict is possible without expected results (§12) — but a
-        # session that produced an interpretation still has a report to serve
-        # (agent-only answer path: the ``interpret`` node renders it, and the
-        # report endpoint reads the ``report`` artifact).
-        artifacts = LocalStore(config.artifact_root)
-        report_md = values.get("report")
-        if report_md:
-            notice = mode_notice(mode)
-            text = f"{notice}\n\n{report_md}" if notice else str(report_md)
-            key = artifacts.put_bytes(session_id, "report.md", text.encode("utf-8"))
-            store.add_artifact(session_id, "report", key)
-
-        if pipeline is None:
-            # Agent-only path: no pipeline ran, so there is no trace — record
-            # the generated code and execution outputs from the message history.
-            messages = list(values.get("messages") or [])
-            crate = build_crate(
+        # No verdict is possible without expected results (§12) — but the
+        # session still owes a facts-first report and a crate. The graph's
+        # rendered interpretation is appended as the Interpretation section;
+        # it never becomes a fact of the report.
+        work_dir = run_result.get("work_dir") or values.get("work_dir")
+        steps = _run_steps(run_result)
+        crate_files, trace_events, _trace_refs = _trace_evidence(
+            artifacts, store, session_id, work_dir=work_dir, steps=steps
+        )
+        qc_preflight = values.get("qc_preflight")
+        if isinstance(qc_preflight, Mapping):
+            qc_key = artifacts.put_bytes(
                 session_id,
-                [],
-                code=_extract_generated_code(messages) or None,
-                outputs=_extract_agent_outputs(messages) or None,
+                "qc_preflight.json",
+                json.dumps(dict(qc_preflight), ensure_ascii=False).encode("utf-8"),
             )
-            log_message = (
-                "session %s: no usable ground truth — verdict skipped, "
-                "minimal agent-only RO-Crate written (WP5, §12, §14)"
-            )
-        else:
-            # A real pipeline ran (e.g. data retrieval): keep its trace and
-            # params in the crate. This is execution provenance, not a
-            # reproducibility verdict — data-retrieval pipelines have no metric.
-            work_dir = run_result.get("work_dir") or values.get("work_dir")
-            steps = _run_steps(run_result)
-            traces = _step_traces(steps)
-            if steps:
-                # Chain run (S6a): every step owns its trace file — keep all of
-                # them, not only the last step's.
-                crate_files, _refs = _store_traces(artifacts, store, session_id, traces)
-                crate = build_crate(
-                    session_id,
-                    [event for _, path in traces for event in read_trace(path)],
-                    params=dict(values.get("params") or {}),
-                    interventions=list(values.get("interventions") or []),
-                    files=crate_files,
-                    verdict=None,
-                    thresholds=dict(pipeline.thresholds),
-                )
-            else:
-                trace_path = Path(work_dir) / "trace.txt" if work_dir else None
-                trace_events = (
-                    read_trace(trace_path)
-                    if trace_path is not None and trace_path.is_file()
-                    else []
-                )
-                if trace_path is not None and trace_path.is_file():
-                    trace_key = artifacts.put_file(session_id, "trace.txt", trace_path)
-                    store.add_artifact(session_id, "trace", trace_key)
-                crate = build_crate(
-                    session_id,
-                    trace_events,
-                    params=dict(values.get("params") or {}),
-                    interventions=list(values.get("interventions") or []),
-                    files=[trace_path] if trace_path is not None and trace_path.is_file() else None,
-                    verdict=None,
-                    thresholds=dict(pipeline.thresholds),
-                )
-            log_message = (
-                "session %s: pipeline '%s' ran without expected results — "
-                "verdict skipped, execution-only RO-Crate written"
-            )
-
-        with tempfile.TemporaryDirectory(prefix="loom-crate-") as tmp:
-            crate_dir = save_crate(crate, tmp)
-            key = artifacts.put_file(
-                session_id, "ro-crate-metadata.json", crate_dir / "ro-crate-metadata.json"
-            )
-            try:
-                validate_crate(crate_dir)
-            except Exception as exc:
-                logger.warning("session %s: RO-Crate validation failed: %s", session_id, exc)
-        store.add_artifact(session_id, "ro_crate", key)
+            store.add_artifact(session_id, "qc_preflight", qc_key)
+        thresholds = dict(pipeline.thresholds) if pipeline is not None else {}
+        crate = build_crate(
+            session_id,
+            trace_events,
+            params=dict(values.get("params") or {}),
+            interventions=fact_interventions,
+            files=crate_files,
+            verdict=None,
+            thresholds=thresholds,
+            facts=facts,
+            facts_file=facts_name,
+            facts_sha256=facts_sha,
+            traces=run_traces,
+        )
+        crate_key = _save_crate(
+            artifacts,
+            store,
+            session_id,
+            crate,
+            interventions=fact_interventions,
+            thresholds=thresholds,
+        )
+        report_md = render_agent_report(
+            session_id,
+            facts,
+            str(values.get("report") or ""),
+            mode=mode,
+            decisions=store.decisions(session_id),
+            cost=render_usage_summary(store.get_cost_summary(session_id)),
+        )
+        report_key = artifacts.put_bytes(session_id, "report.md", report_md.encode("utf-8"))
+        store.add_artifact(session_id, "report", report_key)
         if pipeline is None:
-            logger.info(log_message, session_id)
+            logger.info(
+                "session %s: no usable ground truth — verdict skipped,"
+                " facts-first agent crate and report written (WP5, §12, §14)",
+                session_id,
+            )
         else:
-            logger.info(log_message, session_id, pipeline.name)
-        return
+            logger.info(
+                "session %s: pipeline '%s' ran without expected results —"
+                " verdict skipped, execution-only crate written",
+                session_id,
+                pipeline.name,
+            )
+        return ProvenanceResult(crate_key=crate_key, report_key=report_key)
     if pipeline is None:
         # T10.10: selector path — the chosen pipeline lives in the graph
         # state (select node / HITL approve), not in analysis.yaml; resolve
@@ -394,8 +465,7 @@ def finalize_provenance(
             sorted(thresholds),
         )
 
-    artifacts = LocalStore(config.artifact_root)
-    artifact_refs: dict[str, str] = {}
+    artifact_refs = {}
     qc_preflight = values.get("qc_preflight")
     if isinstance(qc_preflight, Mapping):
         qc_key = artifacts.put_bytes(
@@ -406,55 +476,39 @@ def finalize_provenance(
         store.add_artifact(session_id, "qc_preflight", qc_key)
         artifact_refs["qc_preflight"] = qc_key
     work_dir = run_result.get("work_dir") or values.get("work_dir")
-    trace_path = Path(work_dir) / "trace.txt" if work_dir else None
     steps = _run_steps(run_result)
-    traces = _step_traces(steps)
+    crate_files, trace_events, trace_refs = _trace_evidence(
+        artifacts, store, session_id, work_dir=work_dir, steps=steps
+    )
+    artifact_refs.update(trace_refs)
 
-    # Trace artifact (§13.2: Nextflow logs are kept with the run). A chain run
-    # keeps every step's trace (S6a); a single pipeline keeps its one file.
-    if steps:
-        crate_files, refs = _store_traces(artifacts, store, session_id, traces)
-        for step_id, key in refs:
-            artifact_refs[f"trace:{step_id}"] = key
-        trace_events = [event for _, path in traces for event in read_trace(path)]
-    else:
-        if trace_path is not None and trace_path.is_file():
-            key = artifacts.put_file(session_id, "trace.txt", trace_path)
-            store.add_artifact(session_id, "trace", key)
-            artifact_refs["trace"] = key
-        trace_events = read_trace(trace_path) if trace_path is not None else []
-        crate_files = [trace_path] if trace_path is not None and trace_path.is_file() else []
-
-    # RO-Crate (§14): build/save never need the optional package;
-    # round-trip validation runs only when rocrate is installed.
-    if trace_path is not None or steps:
-        crate = build_crate(
-            session_id,
-            trace_events,
-            params=dict(values.get("params") or {}),
-            interventions=interventions,
-            files=crate_files,
-            verdict=result.verdict.value,
-            thresholds=thresholds,
-        )
-        with tempfile.TemporaryDirectory(prefix="loom-crate-") as tmp:
-            crate_dir = save_crate(
-                crate,
-                tmp,
-                interventions=interventions,
-                verdict=result.verdict.value,
-                thresholds=thresholds,
-            )
-            key = artifacts.put_file(
-                session_id, "ro-crate-metadata.json", crate_dir / "ro-crate-metadata.json"
-            )
-            try:
-                validate_crate(crate_dir)
-            except Exception as exc:
-                # Validation failure must not prevent report generation (T9.2).
-                logger.warning("session %s: RO-Crate validation failed: %s", session_id, exc)
-        store.add_artifact(session_id, "ro_crate", key)
-        artifact_refs["ro_crate"] = key
+    # RO-Crate (§14): build/save never need the optional package; round-trip
+    # validation runs only when rocrate is installed. The facts are always
+    # part of the crate, even for a run without a trace.
+    crate = build_crate(
+        session_id,
+        trace_events,
+        params=dict(values.get("params") or {}),
+        interventions=fact_interventions,
+        files=crate_files,
+        verdict=result.verdict.value,
+        thresholds=thresholds,
+        facts=facts,
+        facts_file=facts_name,
+        facts_sha256=facts_sha,
+        traces=run_traces,
+    )
+    crate_key = _save_crate(
+        artifacts,
+        store,
+        session_id,
+        crate,
+        interventions=fact_interventions,
+        verdict=result.verdict.value,
+        thresholds=thresholds,
+    )
+    artifact_refs["ro_crate"] = crate_key
+    artifact_refs["agent_facts"] = facts_key
 
     # Markdown report (§14.2: the report is part of the crate hasPart).
     # WP6: the usage section is the real token aggregate from the costs table.
@@ -471,8 +525,9 @@ def finalize_provenance(
         qc_preflight=qc_preflight if isinstance(qc_preflight, Mapping) else None,
         steps=steps or None,
     )
-    key = artifacts.put_bytes(session_id, "report.md", report_md.encode("utf-8"))
-    store.add_artifact(session_id, "report", key)
+    report_key = artifacts.put_bytes(session_id, "report.md", report_md.encode("utf-8"))
+    store.add_artifact(session_id, "report", report_key)
+    return ProvenanceResult(crate_key=crate_key, report_key=report_key)
 
 
 def finalize_agent_run(
@@ -480,43 +535,55 @@ def finalize_agent_run(
     config: LoomConfig,
     session_id: str,
     *,
-    final: str,
-    steps: int,
-) -> None:
-    """Write provenance for a session finished by the agent loop (§3.2, §14).
+    facts: AgentFacts,
+    interpretation: str,
+    steps: int = 0,
+) -> ProvenanceResult:
+    """Write the loop session's provenance from facts only (§3.2, §14).
 
-    The loop path never reaches :func:`finalize_provenance`: there is no graph
-    snapshot, no pipeline trace and no ground truth. The session still owes
-    the same two artifacts — the report served by
-    ``GET /sessions/{id}/report`` and a minimal RO-Crate — so this mirrors the
-    agent-only branch of the graph path with the loop's own evidence.
+    The report and the crate are rendered from AgentFacts: the final answer is
+    appended verbatim as the Interpretation, never as a fact. A missing piece
+    of evidence (plan body, input manifest, trace of a verified run) raises
+    ProvenanceError — an un-auditable session is not a done session.
 
     Args:
-        store: Durable session store (journal, artifacts, cost summary).
-        config: Loom configuration (``artifact_root``).
+        store: Durable session store (artifacts, journal, costs).
+        config: Loom configuration (artifact_root).
         session_id: Session identifier.
-        final: The agent's final answer (the report body).
+        facts: The deterministic evidence document of this session.
+        interpretation: The model's final answer (report Interpretation).
         steps: Model steps the loop took.
 
+    Returns:
+        The written crate and report keys.
+
+    Raises:
+        ProvenanceError: The facts do not carry the evidence a crate needs.
+
     """
+    missing = facts.missing_evidence()
+    if missing:
+        raise ProvenanceError("incomplete analysis evidence: " + "; ".join(missing))
     session = store.get_session(session_id) or {}
     mode = str(session.get("mode") or "explore")
-    crate = build_crate(session_id, [], outputs={"answer": final})
     artifacts = LocalStore(config.artifact_root)
-    with tempfile.TemporaryDirectory(prefix="loom-crate-") as tmp:
-        crate_dir = save_crate(crate, tmp)
-        crate_key = artifacts.put_file(
-            session_id, "ro-crate-metadata.json", crate_dir / "ro-crate-metadata.json"
-        )
-        try:
-            validate_crate(crate_dir)
-        except Exception as exc:
-            # Validation failure must not withhold the report (T9.2).
-            logger.warning("session %s: RO-Crate validation failed: %s", session_id, exc)
-    store.add_artifact(session_id, "ro_crate", crate_key)
+    facts_name, facts_sha, _facts_key = _store_facts(artifacts, store, session_id, facts)
+    run_traces = _store_run_traces(artifacts, store, session_id, facts)
+    fact_interventions = [record.model_dump(mode="json") for record in facts.interventions]
+    crate = build_crate(
+        session_id,
+        [],
+        interventions=fact_interventions,
+        facts=facts,
+        facts_file=facts_name,
+        facts_sha256=facts_sha,
+        traces=run_traces,
+    )
+    crate_key = _save_crate(artifacts, store, session_id, crate, interventions=fact_interventions)
     report_md = render_agent_report(
         session_id,
-        final,
+        facts,
+        interpretation,
         mode=mode,
         steps=steps,
         decisions=store.decisions(session_id),
@@ -525,3 +592,4 @@ def finalize_agent_run(
     report_key = artifacts.put_bytes(session_id, "report.md", report_md.encode("utf-8"))
     store.add_artifact(session_id, "report", report_key)
     logger.info("session %s: agent-loop provenance written", session_id)
+    return ProvenanceResult(crate_key=crate_key, report_key=report_key)

@@ -357,9 +357,19 @@ def test_finalize_aggregates_every_step_trace_into_one_crate(tmp_path: Path) -> 
     # Every step's trace rows are actions in the one crate; every trace file is
     # part of it (the "hasPart" list points at the File entities).
     assert {action["name"] for action in graph["CreateAction"]} == {"STEP-A", "STEP-B"}
-    assert {item["name"] for item in graph["File"]} == {"trace-a.txt", "trace-b.txt"}
+    # The step traces plus the stored agent-facts document (Task 9) are the
+    # crate's files; the facts carry the session metadata even without a run.
+    assert {item["name"] for item in graph["File"]} == {
+        "trace-a.txt",
+        "trace-b.txt",
+        "agent-facts.json",
+    }
     has_part = next(entity["hasPart"] for entity in crate["@graph"] if entity.get("@id") == "./")
-    assert {item["@id"] for item in has_part} == {"data/trace-a.txt", "data/trace-b.txt"}
+    assert {item["@id"] for item in has_part} == {
+        "data/trace-a.txt",
+        "data/trace-b.txt",
+        "data/agent-facts.json",
+    }
 
 
 def wait_for_status(

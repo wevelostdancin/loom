@@ -34,6 +34,7 @@ from loom.execution import (
     VerificationState,
 )
 from loom.execution.service import PlanService
+from loom.provenance.finalize import ProvenanceResult
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec
 from loom.server.store import SessionStore
@@ -1097,7 +1098,11 @@ def test_the_done_gate_refuses_done_while_a_run_awaits_a_human(tmp_path: Path) -
     ledger.mark_verification(record.run_id, VerificationState.VERIFIED)
     ledger.finish(record.run_id, RunState.VERIFIED_WITHOUT_EXIT_CODE)
 
-    service._finalize_provenance = lambda *args, **kwargs: True  # type: ignore[method-assign]
+    # Task 9: done requires the crate and report keys; a finalizer stand-in
+    # must return them (the real one writes the artifacts).
+    service._finalize_provenance = lambda *args, **kwargs: ProvenanceResult(  # type: ignore[method-assign]
+        crate_key="crate", report_key="report"
+    )
     snapshot = SimpleNamespace(
         values={
             "pipeline": "step-a",

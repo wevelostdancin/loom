@@ -114,8 +114,13 @@ from loom.llm.cost import (
     CostTrackingLLM,
     detect_provider,
 )
+from loom.provenance.agent_facts import AgentFacts, build_agent_facts
 from loom.provenance.artifacts import LocalStore
-from loom.provenance.finalize import finalize_agent_run, finalize_provenance
+from loom.provenance.finalize import (
+    ProvenanceResult,
+    finalize_agent_run,
+    finalize_provenance,
+)
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import SCHEMA_VERSION, AnalysisSpec, PipelineSpec
 from loom.registry.references import ReferenceEntry
@@ -673,6 +678,19 @@ class SessionRunnerService:
             owner_instance_id=self._owner_instance_id,
             boot_id=self._boot_id,
         )
+
+    def _provenance_environment(self) -> dict[str, str]:
+        """Environment facts the provenance records (profile and binary name).
+
+        A nextflow -version probe would spawn a process during finalization, so
+        the version is recorded only when a session fact already carries it
+        (build_agent_facts merges that fact); the profile and the binary are
+        always known here.
+        """
+        return {
+            "nextflow_profile": self.config.nextflow.profile,
+            "nextflow_binary": self.config.nextflow.nextflow_path or "nextflow",
+        }
 
     def _hitl_run_id(
         self, pending: Mapping[str, Any] | None, content: Mapping[str, Any] | None
@@ -1831,9 +1849,33 @@ class SessionRunnerService:
             "results_digest",
             {"final": result.final, "steps": result.steps},
         )
+        # The provenance is built from plans and runs, never from the answer:
+        # the facts carry the root revision's plan body, every RunRecord, the
+        # frozen hashes, the traces and the audit trail.
+        root_plan = None
+        if root["ref"] is not None:
+            try:
+                root_plan = plan_service.load(*root["ref"])
+            except Exception:
+                logger.warning(
+                    "session %s: the stored root plan %s is unavailable for provenance",
+                    session_id,
+                    root["ref"],
+                    exc_info=True,
+                )
+        facts = build_agent_facts(
+            self.store,
+            session_id,
+            plan=root_plan,
+            runs=plan_service.records(),
+            environment=self._provenance_environment(),
+        )
         # S4: the report must exist before the terminal event — a done session
-        # whose report 404s is not a finished session (§3.2, §14).
-        if not self._finalize_agent(session_id, result):
+        # whose report 404s is not a finished session (§3.2, §14). A missing
+        # piece of evidence (plan body, input manifest, trace) fails the
+        # session: an un-auditable analysis is not done.
+        provenance = self._finalize_agent(session_id, result, facts)
+        if not self._provenance_artifacts(provenance):
             self.events.publish(
                 session_id,
                 "error",
@@ -1860,6 +1902,8 @@ class SessionRunnerService:
         # Done is a claim about the ledger, not about the answer: every analysis
         # RunRecord of the session must be terminal and verified (spec 4.6).
         unverified = self._done_gate(session_id)
+        if unverified is None:
+            unverified = facts.done_blocker() or self._unknown_exit_blocker(session_id)
         if unverified is not None:
             self.events.publish(
                 session_id,
@@ -1869,6 +1913,7 @@ class SessionRunnerService:
             self.store.update_status(session_id, "failed")
             self._cleanup_session(session_id)
             return
+        self._publish_accept_warnings(session_id)
         self.events.publish(session_id, "done", {"status": "done"})
         self.store.update_status(session_id, "done")
         self._cleanup_session(session_id)
@@ -2487,6 +2532,86 @@ class SessionRunnerService:
                 return f"run {record.run_id} succeeded without verified outputs"
         return None
 
+    def _provenance_artifacts(self, result: Any) -> bool:
+        """Whether a finalizer returned both artifact keys (done needs both)."""
+        return (
+            isinstance(result, ProvenanceResult)
+            and bool(result.crate_key)
+            and bool(result.report_key)
+        )
+
+    def _unknown_exit_blocker(self, session_id: str) -> str | None:
+        """Why a terminal run without an exit code still blocks done.
+
+        A verified run with a lost exit code waits for the explicit
+        accept_without_exit_code transition; only that audited state is done.
+        """
+        for record in self._ledger().runs_for_session(session_id):
+            if record.state not in TERMINAL_RUN_STATES or record.exit_code is not None:
+                continue
+            if record.state is not RunState.ACCEPTED_WITHOUT_EXIT_CODE:
+                return (
+                    f"run {record.run_id} is {record.state.value} without an exit code:"
+                    " a lost exit code needs an explicit accept_without_exit_code"
+                )
+        return None
+
+    def _accepted_without_exit_code(self, session_id: str) -> list[tuple[str, str | None]]:
+        """(run_id, actor) of every accepted run; the actor comes from its event."""
+        actors: dict[str, str] = {}
+        for event in self.store.get_events(session_id):
+            if event["kind"] != "run_accepted_without_exit_code":
+                continue
+            try:
+                payload = json.loads(event["payload"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(payload, dict):
+                run_id = payload.get("run_id")
+                actor = payload.get("actor")
+                if isinstance(run_id, str) and isinstance(actor, str):
+                    actors[run_id] = actor
+        accepted: list[tuple[str, str | None]] = []
+        for record in self._ledger().runs_for_session(session_id):
+            if record.state is RunState.ACCEPTED_WITHOUT_EXIT_CODE:
+                accepted.append((record.run_id, actors.get(record.run_id)))
+        return accepted
+
+    def _publish_accept_warnings(self, session_id: str) -> None:
+        """A done session with a lost exit code says so; never a silent success.
+
+        The accept route already publishes this warning; a resumed drive must
+        not duplicate it for the same run.
+        """
+        published: set[str] = set()
+        for event in self.store.get_events(session_id):
+            if event["kind"] != "warning":
+                continue
+            try:
+                payload = json.loads(event["payload"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(payload, dict) and payload.get("code") == "exit_code_unknown":
+                run_id = payload.get("run_id")
+                if isinstance(run_id, str):
+                    published.add(run_id)
+        for run_id, actor in self._accepted_without_exit_code(session_id):
+            if run_id in published:
+                continue
+            self.events.publish(
+                session_id,
+                "warning",
+                {
+                    "code": "exit_code_unknown",
+                    "run_id": run_id,
+                    "actor": actor,
+                    "message": (
+                        "the run was accepted without an exit code: its outputs verified,"
+                        " but the process exit is unknown"
+                    ),
+                },
+            )
+
     def _finish(
         self,
         session_id: str,
@@ -2495,15 +2620,18 @@ class SessionRunnerService:
     ) -> None:
         """Set the terminal status from the final graph state (§8: error/done).
 
-        ``context`` is the ``(analysis, pipeline, registry)`` tuple already
-        resolved by :meth:`_execute_inner` (T11.5) — the provenance
-        finalizer reuses it instead of re-reading the store.
+        context is the (analysis, pipeline, registry) tuple already resolved by
+        ``_execute_inner`` (T11.5) — the provenance finalizer reuses it
+        instead of re-reading the store. Done is a claim about the ledger and
+        the artifacts: every analysis run must be terminal and verified, a
+        missing exit code must be explicitly accepted, and both the crate and
+        the report must exist.
         """
         cancelled = session_id in self._cancelled
         self._cleanup_session(session_id)
         if cancelled:
             # WP7 (§9.1): the session was cancelled while the graph was still
-            # draining — the terminal status stays ``cancelled`` (§11).
+            # draining — the terminal status stays cancelled (§11).
             self.events.publish(session_id, "done", {"status": "cancelled"})
             self.store.update_status(session_id, "cancelled")
             return
@@ -2514,21 +2642,24 @@ class SessionRunnerService:
             with contextlib.suppress(ValueError):
                 self.store.set_pipeline_name(session_id, str(selected_pipeline))
         run_result = (snapshot.values or {}).get("run_result") or {}
-        exit_code = run_result.get("exit_code", 0)
+        # No default: a missing exit code is unknown, never 0.
+        exit_code = run_result.get("exit_code")
         failed_run = exit_code not in (None, 0)
         # WP5 (§12): every terminal run leaves provenance, including a failed
         # pipeline. Finalize BEFORE the status so SSE clients never observe a
         # terminal state whose report is not yet written.
-        provenance_ok = self._finalize_provenance(session_id, snapshot, context)
+        provenance = self._finalize_provenance(session_id, snapshot, context)
         if failed_run:
             # Publish BEFORE the terminal status (see _execute error path, §8).
             self.events.publish(session_id, "error", {"exit_code": exit_code})
             self.store.update_status(session_id, "failed")
             return
         unverified = self._done_gate(session_id)
+        if unverified is None:
+            unverified = self._unknown_exit_blocker(session_id)
         if unverified is not None:
             # Done needs proof: the ledger, not the graph text, decides whether
-            # every analysis run is terminal and verified.
+            # every analysis run is terminal, verified and has an exit code.
             self.events.publish(
                 session_id,
                 "error",
@@ -2536,7 +2667,18 @@ class SessionRunnerService:
             )
             self.store.update_status(session_id, "failed")
             return
-        if not provenance_ok:
+        plan_status = run_result.get("plan_status")
+        if plan_status in {"failed", "interrupted", "cancelled"}:
+            # The ledger's own projection of the plan lineage. A failed optional
+            # step projects as succeeded_with_warnings and is not blocked here.
+            self.events.publish(
+                session_id,
+                "error",
+                {"code": "plan_failed", "error": f"the plan is {plan_status}"},
+            )
+            self.store.update_status(session_id, "failed")
+            return
+        if not self._provenance_artifacts(provenance):
             # A successful pipeline without its audit trail is not a
             # verifiable success. Mark it failed rather than serving done
             # with a missing report.
@@ -2550,56 +2692,62 @@ class SessionRunnerService:
             )
             self.store.update_status(session_id, "failed")
             return
+        self._publish_accept_warnings(session_id)
         self.events.publish(session_id, "done", {"status": "done"})
         self.store.update_status(session_id, "done")
 
-    def _finalize_agent(self, session_id: str, result: AgentRun) -> bool:
+    def _finalize_agent(
+        self,
+        session_id: str,
+        result: AgentRun,
+        facts: AgentFacts,
+    ) -> ProvenanceResult | None:
         """Write the loop session's provenance: report + crate, no verdict (§3.2, §14).
 
-        Same policy as :meth:`_finalize_provenance`: the worker thread logs the
-        failure and the caller decides the terminal status — a session without
-        its audit trail is not reported as done.
+        Same policy as :meth:`_finalize_provenance`: the worker thread logs
+        the failure and the caller decides the terminal status — a session
+        without its audit trail is not reported as done.
         """
         try:
-            finalize_agent_run(
+            return finalize_agent_run(
                 self.store,
                 self.config,
                 session_id,
-                final=str(result.final or ""),
+                facts=facts,
+                interpretation=str(result.final or ""),
                 steps=result.steps,
             )
         except Exception:
             logger.exception("session %s: agent provenance finalization failed", session_id)
-            return False
-        return True
+            return None
 
     def _finalize_provenance(
         self,
         session_id: str,
         snapshot: Any,
         context: tuple[AnalysisSpec, PipelineSpec | None, RegistryIndex],
-    ) -> bool:
-        """WP5 hook: verdict → ``verdicts``, artifacts → LocalStore, report (§12, §14).
+    ) -> ProvenanceResult | None:
+        """WP5 hook: verdict → verdicts, artifacts → LocalStore, report (§12, §14).
 
-        Returns `True` when the audit trail was written. Exceptions are
-        logged here (a worker-thread finalizer must not escape), but the
-        caller still decides the terminal status: a successful pipeline whose
-        provenance failed cannot be reported as done. Runs without expected
-        results get no verdict, but still get their report/crate.
+        Returns the written artifact keys, or None when the audit trail could
+        not be written. Exceptions are logged here (a worker-thread finalizer
+        must not escape), but the caller still decides the terminal status: a
+        successful pipeline whose provenance failed cannot be reported as done.
+        Runs without expected results get no verdict, but still get their
+        facts-first report and crate.
         """
         try:
-            self._finalize_provenance_inner(session_id, snapshot, context)
+            return self._finalize_provenance_inner(session_id, snapshot, context)
         except Exception:
             logger.exception("session %s: provenance finalization failed", session_id)
-            return False
-        return True
+            return None
 
     def _finalize_provenance_inner(
         self,
         session_id: str,
         snapshot: Any,
         context: tuple[AnalysisSpec, PipelineSpec | None, RegistryIndex],
-    ) -> None:
+    ) -> ProvenanceResult:
         """Synchronous provenance finalization (see :meth:`_finalize_provenance`).
 
         ``context`` is the ``(analysis, pipeline, registry)`` tuple resolved
@@ -2608,7 +2756,7 @@ class SessionRunnerService:
         [loom/provenance/finalize.py](loom/provenance/finalize.py) (T14).
         """
         session = self.store.get_session(session_id) or {}
-        finalize_provenance(
+        return finalize_provenance(
             self.store,
             self.events,
             self.config,

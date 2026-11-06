@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from loom.provenance.agent_facts import AgentFacts
 from loom.provenance.verdict import MetricResult, VerdictResult
 
 __all__ = [
@@ -259,27 +260,196 @@ def generate_report(
     return "\n".join(lines)
 
 
+def _exit_text(exit_code: int | None) -> str:
+    """A missing exit code is unknown; it is never rendered as 0."""
+    return "unknown" if exit_code is None else str(exit_code)
+
+
+def _facts_session_section(facts: AgentFacts, *, steps: int = 0) -> list[str]:
+    """Session metadata and the analysis flag (the facts-first header)."""
+    lines = [
+        "## Session",
+        "",
+        f"- session: `{facts.session_id}`",
+        f"- runtime: {facts.runtime or 'unknown'}",
+        f"- mode: {facts.mode or 'unknown'}",
+        f"- analysis performed: {'yes' if facts.analysis_performed else 'no'}",
+    ]
+    if steps:
+        lines.append(f"- model steps: {steps}")
+    if facts.transcript is not None:
+        lines.append(f"- transcript entries: {facts.transcript.entries}")
+    if facts.analysis_performed:
+        lines.append(f"- plan status: {facts.plan_status or 'n/a'}")
+        if facts.plan is not None:
+            lines.append(f"- plan: `{facts.plan.plan_id}` revision {facts.plan.revision}")
+    lines.append("")
+    return lines
+
+
+def _facts_plan_section(facts: AgentFacts) -> list[str]:
+    """The stored plan: identity, hash and the resolved steps."""
+    plan = facts.plan
+    if plan is None:
+        return []
+    lines = [
+        "## Plan",
+        "",
+        f"- plan_id: `{plan.plan_id}`",
+        f"- revision: {plan.revision}",
+        f"- plan_hash: `{plan.plan_hash or 'n/a'}`",
+        f"- created by: {plan.created_by or 'n/a'}",
+        f"- goal: {plan.goal or 'n/a'}",
+        "",
+    ]
+    if plan.steps:
+        lines.extend(
+            [
+                "| step | pipeline | optional | content hash | params hash |",
+                "|---|---|---|---|---|",
+            ]
+        )
+        for step in plan.steps:
+            lines.append(
+                f"| `{step.id}` | {step.pipeline} | {'yes' if step.optional else 'no'} "
+                f"| `{step.pipeline_content_hash}` | `{step.params_hash}` |"
+            )
+        lines.append("")
+    return lines
+
+
+def _facts_runs_section(facts: AgentFacts) -> list[str]:
+    """Every RunRecord: state, verification, exit code and work dir."""
+    if not facts.runs:
+        return ["## Runs", "", "_No analysis run was recorded._", ""]
+    lines = [
+        "## Runs",
+        "",
+        "| run_id | step | attempt | state | verification | exit code | work dir |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for run in facts.runs:
+        lines.append(
+            f"| `{run.run_id}` | `{run.step_id}` | {run.attempt} "
+            f"| {run.state.value} | {run.verification_state.value} "
+            f"| {_exit_text(run.exit_code)} | `{run.work_dir}` |"
+        )
+    lines.append("")
+    with_outputs = [run for run in facts.runs if run.outputs]
+    if with_outputs:
+        lines.extend(
+            [
+                "### Output hashes (frozen at completion)",
+                "",
+                "| run | path | sha256 |",
+                "|---|---|---|",
+            ]
+        )
+        for run in with_outputs:
+            for output in run.outputs:
+                lines.append(f"| `{run.run_id}` | `{output.path}` | `{output.sha256}` |")
+        lines.append("")
+    with_inputs = [run for run in facts.runs if run.inputs]
+    if with_inputs:
+        lines.extend(
+            [
+                "### Inputs (hashed before the launch)",
+                "",
+                "| run | path | size | sha256 |",
+                "|---|---|---|---|",
+            ]
+        )
+        for run in with_inputs:
+            for entry in run.inputs:
+                lines.append(
+                    f"| `{run.run_id}` | `{entry.path}` | {entry.size} | `{entry.sha256}` |"
+                )
+        lines.append("")
+    return lines
+
+
+def _facts_warnings_section(facts: AgentFacts) -> list[str]:
+    """Accepted runs without an exit code: done-with-warning, never success."""
+    accepted = [run for run in facts.runs if run.state.value == "accepted_without_exit_code"]
+    if not accepted:
+        return []
+    lines = ["## Warnings", ""]
+    for run in accepted:
+        actor = run.accepted_actor or "unknown actor"
+        lines.append(
+            f"- run `{run.run_id}` is `accepted_without_exit_code` by"
+            f" `{actor}`: the exit code is unknown"
+        )
+    lines.append("")
+    return lines
+
+
+def _facts_environment_section(facts: AgentFacts) -> list[str]:
+    if not facts.environment:
+        return []
+    return [
+        "## Environment",
+        "",
+        *[f"- `{item.name}`: {item.value}" for item in facts.environment],
+        "",
+    ]
+
+
+def _facts_approvals_section(facts: AgentFacts) -> list[str]:
+    if not facts.approvals:
+        return []
+    lines = ["## Approvals", ""]
+    for approval in facts.approvals:
+        detail = f" — {approval.detail}" if approval.detail else ""
+        lines.append(f"- {approval.created_at} `{approval.action}` by `{approval.actor}`{detail}")
+    lines.append("")
+    return lines
+
+
+def _facts_interventions_section(facts: AgentFacts) -> list[str]:
+    if not facts.interventions:
+        return ["_No self-healing interventions were applied._"]
+    lines = []
+    for record in facts.interventions:
+        lines.append(
+            f"{record.index + 1}. **{record.strategy or 'unknown'}** "
+            f"(type: `{record.type}`, at {record.timestamp or 'n/a'})"
+        )
+        if record.before is not None or record.after is not None:
+            lines.append(f"   - before: `{record.before}`")
+            lines.append(f"   - after: `{record.after}`")
+        if record.applied is False:
+            lines.append(
+                "   - applied: not applied - the sealed plan was not mutated;"
+                " the repair revision re-ran the step without this change"
+            )
+    return lines
+
+
 def render_agent_report(
     session_id: str,
-    final: str,
+    facts: AgentFacts,
+    interpretation: str,
     *,
     mode: str | None = None,
     steps: int = 0,
     decisions: Sequence[Mapping[str, Any]] = (),
     cost: str | None = None,
 ) -> str:
-    """Render the report of a session finished by the agent loop (§3.2).
+    """Render the session report facts-first (§3.2, §14).
 
-    The loop has no verdict to report — there is no ground truth to compare
-    against (§12) — and no pipeline trace of its own: the evidence is the
-    answer plus the journal rows already written to ``decisions``.
+    The body is rendered from AgentFacts only: the plan, every run, the frozen
+    output and input hashes, the environment, the approvals and the
+    interventions. The model's final text is appended verbatim under
+    Interpretation — it can never become a fact of the report.
 
     Args:
         session_id: Session identifier.
-        final: The agent's final answer.
+        facts: Deterministic evidence document (see build_agent_facts).
+        interpretation: The model's final answer, appended after the facts.
         mode: Run mode (reproduce/explore) for the trust banner.
         steps: Model steps the loop took.
-        decisions: Journal rows (see ``SessionStore.decisions``).
+        decisions: Durable journal rows (see SessionStore.decisions).
         cost: Pre-rendered usage section body (WP6 aggregate).
 
     Returns:
@@ -290,28 +460,32 @@ def render_agent_report(
     notice = mode_notice(mode)
     if notice:
         lines.extend([notice, ""])
-    lines.extend(
-        [
-            f"- session: `{session_id}`",
-            "- runtime: agent loop",
-            f"- steps: {steps}",
-            "",
-            "## Answer",
-            "",
-            final.strip() or "_No answer was recorded._",
-        ]
-    )
+    lines.extend(_facts_session_section(facts, steps=steps))
+    if facts.analysis_performed:
+        lines.extend(_facts_plan_section(facts))
+        lines.extend(_facts_runs_section(facts))
+        lines.extend(_facts_warnings_section(facts))
+        lines.extend(_facts_environment_section(facts))
+        lines.extend(_facts_approvals_section(facts))
+        lines.extend(["## Interventions", "", *_facts_interventions_section(facts), ""])
     if decisions:
-        lines.extend(["", "## Journal", ""])
+        lines.extend(["## Journal", ""])
         for row in decisions:
+            # Structured decision facts only: the free-form rationale is
+            # model-authored text and stays in the journal API, never here.
             action = str(row.get("action") or row.get("kind") or "step")
             outcome = str(row.get("outcome") or "ok")
-            rationale = str(row.get("rationale") or "").strip()
-            entry = f"- `{action}` — {outcome}"
-            if rationale:
-                entry += f" — {rationale}"
-            lines.append(entry)
-    lines.extend(["", "## Usage", "", cost or _USAGE_PLACEHOLDER, ""])
+            lines.append(f"- `{action}` — {outcome}")
+        lines.append("")
+    lines.extend(["## Usage", "", cost or _USAGE_PLACEHOLDER, ""])
+    lines.extend(
+        [
+            "## Interpretation",
+            "",
+            interpretation.strip() or "_No interpretation was recorded._",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 

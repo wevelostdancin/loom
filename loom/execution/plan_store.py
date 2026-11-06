@@ -161,6 +161,37 @@ class PlanStore:
             )
         return plan
 
+    def revisions_for_session(self, session_id: str) -> list[ExecutionPlan]:
+        """Every stored revision of a session, oldest revision first.
+
+        Provenance must be able to name the plan body behind every RunRecord,
+        including a repair revision that is no longer active. Each body is
+        re-verified against its stored hash, so a tampered row is refused here
+        instead of entering an audit artifact.
+
+        Raises:
+            ValueError: A stored row is corrupt or its hash does not match.
+
+        """
+        with self._store.locked() as conn:
+            rows = conn.execute(
+                "SELECT plan_id, revision, plan_hash, body_json FROM plans"
+                " WHERE session_id = ? ORDER BY revision, plan_id",
+                (session_id,),
+            ).fetchall()
+        plans: list[ExecutionPlan] = []
+        for row in rows:
+            plan_id = str(row["plan_id"])
+            revision = int(row["revision"])
+            plan = _decode_plan(row["body_json"], plan_id, revision)
+            if plan.plan_hash != row["plan_hash"]:
+                raise ValueError(
+                    f"plan_hash mismatch for {plan_id} revision {revision}:"
+                    " the stored body was modified"
+                )
+            plans.append(plan)
+        return plans
+
     def active_for_session(self, session_id: str) -> ExecutionPlan | None:
         """Load the activated revision (not merely the newest stored row)."""
         with self._store.locked() as conn:

@@ -20,6 +20,8 @@ from langchain_core.messages import AIMessage
 
 from loom.core.config import LoomConfig
 from loom.execution.ledger import RunLedger
+from loom.provenance.artifacts import LocalStore
+from loom.provenance.finalize import ProvenanceResult
 from loom.queue.worker import run_once
 from loom.registry.loader import AnalysisSpec
 from loom.server.api import create_app
@@ -248,8 +250,15 @@ class TestEndToEnd:
         captured: dict = {}
 
         def fake_finalize(*_args, **kwargs):
+            # Task 9: done requires both artifact keys, so the stand-in writes
+            # them (the real finalizer writes the same two artifacts).
             captured.update(kwargs)
-            return True
+            artifacts = LocalStore(_config.artifact_root)
+            crate = artifacts.put_bytes(session_id, "ro-crate-metadata.json", b"{}")
+            store.add_artifact(session_id, "ro_crate", crate)
+            report = artifacts.put_bytes(session_id, "report.md", b"# report")
+            store.add_artifact(session_id, "report", report)
+            return ProvenanceResult(crate_key=crate, report_key=report)
 
         monkeypatch.setattr("loom.server.runner_service.finalize_provenance", fake_finalize)
         store.create_session(
