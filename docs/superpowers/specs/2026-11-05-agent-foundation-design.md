@@ -240,8 +240,10 @@ Idempotency key = sha256(canonical JSON):
 
 Источник liveness для новых runs — atomic launch.json + detect_run_state
 (pid/cmdline/start_time); nextflow.pid остаётся legacy fallback. Конфликт или
-unparseable metadata — interrupted/HITL. Голый os.kill(pid, 0) не используется;
-pid в RunRecord диагностический.
+unparseable metadata — interrupted/HITL. Голый os.kill(pid, 0) — только первая
+проверка существования процесса; идентичность доказывают записанный start_time
+и cmdline, а отсутствующий или несравнимый start_time оставляет состояние
+unknown (процесс не убивается и не очищается); pid в RunRecord диагностический.
 
 - succeeded + output hashes совпадают: reuse, процесса нет.
 - succeeded + outputs исчезли/изменились: verification_state=invalid, новый
