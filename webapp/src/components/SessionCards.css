@@ -7,6 +7,60 @@
   padding-top: 8px;
 }
 
+/* One dock above the composer: a 32px summary that expands to the cards. */
+.context-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 8px;
+}
+
+.context-dock-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-stroke);
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  text-align: left;
+  cursor: pointer;
+}
+
+.context-dock-title {
+  color: var(--loom-label-1);
+  font-weight: 500;
+}
+
+.context-dock-chip {
+  padding: 1px 8px;
+  border-radius: var(--loom-r-pill);
+  background: var(--loom-active);
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-micro);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.context-dock-chevron {
+  display: inline-flex;
+  margin-left: auto;
+  color: var(--loom-label-caption);
+  transition: transform var(--loom-t-fast) var(--loom-ease);
+}
+
+.context-dock[data-collapsed="true"] .context-dock-chevron {
+  transform: rotate(-90deg);
+}
+
+.context-dock .context-stack {
+  padding-top: 0;
+}
+
 .context-card {
   padding: 8px 12px;
   border-radius: var(--loom-r-panel);

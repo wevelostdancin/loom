@@ -136,6 +136,8 @@ export function applyJobNotices(jobs: JobRow[], inbox: InboxItem[], sessionId: s
  */
 export function SessionCards() {
   const app = useAppState();
+  // One dock: a compact summary that expands into the full card stack.
+  const [open, setOpen] = useState(() => storedOpen("loom-dock-open", true));
 
   // Quiet freshness while the stack is on screen: goal rounds advance at round
   // boundaries and the agent writes checklist items mid-drive.
@@ -149,11 +151,48 @@ export function SessionCards() {
   }, [app.currentId]);
 
   if (!app.currentId) return null;
+  const jobs = applyJobNotices(app.fold?.jobs ?? [], app.inbox, app.currentId);
+  const done = app.todos.filter((item) => item.status === "done").length;
+  const hasContent = app.goal !== null || jobs.length > 0 || app.todos.length > 0;
+  if (!hasContent) return null;
+  const toggle = () => {
+    setOpen((value) => {
+      rememberOpen("loom-dock-open", !value);
+      return !value;
+    });
+  };
   return (
-    <div className="context-stack">
-      <JobsCard jobs={applyJobNotices(app.fold?.jobs ?? [], app.inbox, app.currentId)} />
-      <TodoCard items={app.todos} />
-      <GoalBar />
+    <div className="context-dock" data-collapsed={!open}>
+      <button
+        type="button"
+        className="context-dock-head"
+        aria-expanded={open}
+        onClick={toggle}
+        title={open ? "Свернуть контекст" : "Развернуть контекст"}
+      >
+        <span className="context-dock-title">Контекст</span>
+        {app.goal ? (
+          <span className="context-dock-chip">
+            Цель · раунд {app.goal.rounds}/{app.goal.max_rounds}
+          </span>
+        ) : null}
+        {app.todos.length > 0 ? (
+          <span className="context-dock-chip">
+            Чек-лист {done}/{app.todos.length}
+          </span>
+        ) : null}
+        {jobs.length > 0 ? <span className="context-dock-chip">Задачи {jobs.length}</span> : null}
+        <span className="context-dock-chevron" aria-hidden="true">
+          <Icon name="chevron" size={13} />
+        </span>
+      </button>
+      {open ? (
+        <div className="context-stack">
+          <JobsCard jobs={jobs} />
+          <TodoCard items={app.todos} />
+          <GoalBar />
+        </div>
+      ) : null}
     </div>
   );
 }
