@@ -15,6 +15,7 @@ const TITLES: Record<string, string> = {
   admission: "Проверьте данные перед запуском",
   profile_report: "Профиль данных готов: продолжать?",
   agent_step: "Агент ждёт продолжения",
+  agent_question: "Агент задаёт вопрос",
   interrupted_run: "Прогон прерван",
   verified_without_exit_code: "Выход процесса неизвестен",
   effect_approval: "Подтвердить действие инструмента",
@@ -38,6 +39,7 @@ const TYPE_ACTIONS: Record<string, TypeActions> = {
   interrupted_run: { approve: "Продолжить", reject: "Отменить прогон" },
   verified_without_exit_code: { approve: "Принять без кода выхода", reject: "Отменить прогон" },
   effect_approval: { approve: "Разрешить", reject: "Запретить" },
+  agent_question: { approve: "Ответить", reject: "Пропустить" },
 };
 
 const HINTS: Record<string, string> = {
@@ -61,6 +63,8 @@ const HINTS: Record<string, string> = {
     "Выходы прогона проверены, но код выхода процесса утерян. Принятие фиксируется с автором решения и предупреждением: это не проверенный успех. Отмена закрывает сессию без результата.",
   effect_approval:
     "Инструмент собирается выполнить действие с побочным эффектом. Проверьте инструмент, аргументы, риск и найденные причины: разрешение выполнит вызов один раз, запрет вернёт агенту отказ.",
+  agent_question:
+    "Агенту не хватает решения или факта. Ответьте на вопросы — он продолжит с вашим ответом; «Пропустить» заставит его действовать с явными допущениями.",
 };
 
 /** Keys with their own UI (radio cards) — never repeated in the value grid. */
@@ -172,6 +176,37 @@ function readCandidates(content: unknown): Candidate[] {
   return [];
 }
 
+export interface QuestionSpec {
+  question: string;
+  options: string[];
+  multi_select: boolean;
+}
+
+/** The questions of an agent_question gate, defensively read from the payload. */
+export function readQuestions(content: unknown): QuestionSpec[] {
+  if (!content || typeof content !== "object" || Array.isArray(content)) return [];
+  const raw = (content as Record<string, unknown>).questions;
+  if (!Array.isArray(raw)) return [];
+  const out: QuestionSpec[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    const question = str(record.question);
+    if (!question) continue;
+    const options = Array.isArray(record.options)
+      ? record.options.filter(
+          (value): value is string => typeof value === "string" && value.length > 0,
+        )
+      : [];
+    out.push({
+      question,
+      options,
+      multi_select: record.multi_select === true && options.length > 0,
+    });
+  }
+  return out;
+}
+
 function displayValue(value: unknown): string {
   if (value == null) return "—";
   if (typeof value === "string") return value;
@@ -232,8 +267,17 @@ export function HitlCard({
   const options = useMemo(() => readCandidates(pending.content), [pending.content]);
   const entries = useMemo(() => readEntries(pending.content), [pending.content]);
   const raw = useMemo(() => payloadText(pending.content).trim(), [pending.content]);
+  const questions = useMemo(
+    () => (pending.type === "agent_question" ? readQuestions(pending.content) : []),
+    [pending],
+  );
 
   const [choice, setChoice] = useState(() => options[0]?.name ?? "");
+  const [answers, setAnswers] = useState<Record<string, string | string[]>>({});
+  const questionAnswered = questions.some((_, index) => {
+    const value = answers[`q${index}`];
+    return Array.isArray(value) ? value.length > 0 : Boolean(value?.trim());
+  });
   // The gate heading is focused for screen readers on mount; the ring it would
   // paint makes the title look like a text field, so suppress it until the
   // operator actually reaches for the keyboard.
@@ -244,8 +288,17 @@ export function HitlCard({
   const submittedRef = useRef(false);
   const timerRef = useRef<number | null>(null);
 
-  const title = TITLES[pending.type] ?? pending.type;
-  const hint = HINTS[pending.type] ?? "Требуется решение оператора.";
+  const contentRecord =
+    pending.content && typeof pending.content === "object" && !Array.isArray(pending.content)
+      ? (pending.content as Record<string, unknown>)
+      : null;
+  const effectTool = pending.type === "effect_approval" ? str(contentRecord?.tool) : null;
+  const title =
+    effectTool === "download" ? "Скачать данные из базы?" : (TITLES[pending.type] ?? pending.type);
+  const hint =
+    effectTool === "download"
+      ? "Агент просит скачать запись в workspace. Проверьте источник, формат и путь: разрешение выполнит загрузку один раз, запрет вернёт агенту отказ."
+      : (HINTS[pending.type] ?? "Требуется решение оператора.");
   // Older payloads predate the interaction kind; approval is the honest default.
   const interaction = pending.interaction_type ?? "approval";
   // A gate with its own decision wording (an open run, a lost exit code).
@@ -260,10 +313,11 @@ export function HitlCard({
     submittedRef.current = false;
     setLocked(false);
     setChoice(options[0]?.name ?? "");
+    setAnswers({});
     setComment("");
     setRejecting(false);
     if (timerRef.current != null) window.clearTimeout(timerRef.current);
-  }, [options]);
+  }, [options, pending]);
 
   // Focus only when the user is not already busy elsewhere: a gate arriving
   // mid-typing must not yank the caret out of the search field.
@@ -310,10 +364,26 @@ export function HitlCard({
 
   const approve = useCallback(() => {
     if (disabled || !canApprove) return;
+    if (pending.type === "agent_question") {
+      if (!questionAnswered) return;
+      if (!guard()) return;
+      onApprove(undefined, { answers });
+      return;
+    }
     if (options.length > 0 && !choice) return;
     if (!guard()) return;
     onApprove(options.length > 0 ? choice : undefined, approveContent(pending));
-  }, [canApprove, choice, disabled, guard, onApprove, options.length, pending]);
+  }, [
+    answers,
+    canApprove,
+    choice,
+    disabled,
+    guard,
+    onApprove,
+    options.length,
+    pending,
+    questionAnswered,
+  ]);
 
   const reject = useCallback(() => {
     if (disabled) return;
@@ -379,59 +449,120 @@ export function HitlCard({
         {hint}
       </p>
 
-      {options.length > 0 ? (
-        <div className="tx-hitl-cands" role="radiogroup" aria-label="Кандидаты">
-          {options.map((option) => (
-            <label
-              key={option.name}
-              className="tx-hitl-cand"
-              data-selected={choice === option.name ? "true" : undefined}
-            >
-              <input
-                type="radio"
-                name={`hitl-${pending.type}`}
-                value={option.name}
-                checked={choice === option.name}
-                onChange={() => setChoice(option.name)}
-              />
-              <span className="tx-mono tx-hitl-cand-name">{option.name}</span>
-              {option.confidence != null ? (
-                <span className="tx-hitl-cand-conf">{option.confidence.toFixed(2)}</span>
-              ) : null}
-              {option.warnings.length > 0 ? (
-                <span className="tx-hitl-cand-warnings">
-                  {option.warnings.map((warning) => (
-                    <span className="tx-hitl-cand-warning" key={warning}>
-                      {warning}
+      {pending.type === "agent_question" ? (
+        <div className="tx-questions">
+          {questions.length === 0 ? (
+            <p className="tx-hitl-hint">Вопрос не передан: ответьте комментарием.</p>
+          ) : null}
+          {questions.map((question, index) => {
+            const qid = `q${index}`;
+            const value = answers[qid];
+            const selected = Array.isArray(value) ? value : [];
+            return (
+              <fieldset className="tx-question" key={qid}>
+                <legend className="tx-question-text">{question.question}</legend>
+                {question.options.map((option) => (
+                  <label
+                    className="tx-question-option"
+                    key={option}
+                    data-selected={
+                      question.multi_select
+                        ? selected.includes(option)
+                          ? "true"
+                          : undefined
+                        : value === option
+                          ? "true"
+                          : undefined
+                    }
+                  >
+                    <input
+                      type={question.multi_select ? "checkbox" : "radio"}
+                      name={`question-${index}`}
+                      checked={question.multi_select ? selected.includes(option) : value === option}
+                      onChange={() => {
+                        if (question.multi_select) {
+                          const next = selected.includes(option)
+                            ? selected.filter((item) => item !== option)
+                            : [...selected, option];
+                          setAnswers((previous) => ({ ...previous, [qid]: next }));
+                        } else {
+                          setAnswers((previous) => ({ ...previous, [qid]: option }));
+                        }
+                      }}
+                    />
+                    <span>{option}</span>
+                  </label>
+                ))}
+                <label className="tx-question-free">
+                  <span>{question.options.length > 0 ? "Свой ответ" : "Ответ"}</span>
+                  <input
+                    value={typeof value === "string" ? value : ""}
+                    onChange={(event) =>
+                      setAnswers((previous) => ({ ...previous, [qid]: event.target.value }))
+                    }
+                  />
+                </label>
+              </fieldset>
+            );
+          })}
+        </div>
+      ) : (
+        <>
+          {options.length > 0 ? (
+            <div className="tx-hitl-cands" role="radiogroup" aria-label="Кандидаты">
+              {options.map((option) => (
+                <label
+                  key={option.name}
+                  className="tx-hitl-cand"
+                  data-selected={choice === option.name ? "true" : undefined}
+                >
+                  <input
+                    type="radio"
+                    name={`hitl-${pending.type}`}
+                    value={option.name}
+                    checked={choice === option.name}
+                    onChange={() => setChoice(option.name)}
+                  />
+                  <span className="tx-mono tx-hitl-cand-name">{option.name}</span>
+                  {option.confidence != null ? (
+                    <span className="tx-hitl-cand-conf">{option.confidence.toFixed(2)}</span>
+                  ) : null}
+                  {option.warnings.length > 0 ? (
+                    <span className="tx-hitl-cand-warnings">
+                      {option.warnings.map((warning) => (
+                        <span className="tx-hitl-cand-warning" key={warning}>
+                          {warning}
+                        </span>
+                      ))}
                     </span>
-                  ))}
-                </span>
-              ) : null}
-            </label>
-          ))}
-        </div>
-      ) : null}
-
-      {entries.length > 0 ? (
-        <dl className="tx-hitl-kv">
-          {entries.map((entry) => (
-            <div className="tx-hitl-kv-row" key={entry.key}>
-              <dt className="tx-hitl-kv-key">{entry.key}</dt>
-              <dd className="tx-hitl-kv-value" data-long={entry.long ? "true" : undefined}>
-                {entry.value}
-              </dd>
+                  ) : null}
+                </label>
+              ))}
             </div>
-          ))}
-        </dl>
-      ) : raw && options.length === 0 ? (
-        <div className="tx-hitl-raw">
-          <div className="tx-hitl-raw-head">
-            <span className="tx-hitl-raw-label">payload</span>
-            <CopyButton text={raw} label="Скопировать payload" />
-          </div>
-          <pre className="tx-hitl-pre">{raw}</pre>
-        </div>
-      ) : null}
+          ) : null}
+
+          {entries.length > 0 ? (
+            <dl className="tx-hitl-kv">
+              {entries.map((entry) => (
+                <div className="tx-hitl-kv-row" key={entry.key}>
+                  <dt className="tx-hitl-kv-key">{entry.key}</dt>
+                  <dd className="tx-hitl-kv-value" data-long={entry.long ? "true" : undefined}>
+                    {entry.value}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          ) : raw && options.length === 0 ? (
+            <div className="tx-hitl-raw">
+              <div className="tx-hitl-raw-head">
+                <span className="tx-hitl-raw-label">payload</span>
+                <CopyButton text={raw} label="Скопировать payload" />
+              </div>
+              <pre className="tx-hitl-pre">{raw}</pre>
+            </div>
+          ) : null}
+        </>
+      )}
 
       {rejecting ? (
         <div className="tx-hitl-reject">
@@ -476,7 +607,12 @@ export function HitlCard({
               <button
                 type="button"
                 className="tx-btn tx-btn-primary"
-                disabled={disabled || (options.length > 0 && !choice)}
+                disabled={
+                  disabled ||
+                  (pending.type === "agent_question"
+                    ? !questionAnswered
+                    : options.length > 0 && !choice)
+                }
                 onClick={approve}
                 aria-keyshortcuts="Y"
               >

@@ -8,11 +8,11 @@ const cases = [
   { name: "welcome", hash: "", wait: "Что проанализируем?" },
   { name: "transcript", hash: `#/s/${DONE_ID}/transcript`, wait: ".tx" },
   { name: "hitl", hash: `#/s/${WAIT_ID}/transcript`, wait: ".tx-hitl" },
-  { name: "graph", hash: `#/s/${DONE_ID}/graph`, wait: "2 процесса" },
   { name: "report", hash: `#/s/${DONE_ID}/report`, wait: "Значимых генов" },
   { name: "cost", hash: `#/s/${DONE_ID}/cost`, wait: "deepseek" },
   { name: "batch", hash: "", nav: "Партии", wait: "batch-7f21" },
   { name: "pipelines", hash: "", nav: "Пайплайны", wait: "rnaseq-de" },
+  { name: "skills", hash: "", nav: "Скиллы", wait: "fastq-qc" },
 ];
 
 for (const item of cases) {

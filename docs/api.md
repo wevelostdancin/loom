@@ -153,6 +153,7 @@ never makes it selectable automatically; approval and promotion are two separate
 |---|---|---|
 | POST | `/sessions` | create a session → `{"session_id"}` (`201`) |
 | POST | `/sessions/{id}/task` | submit `task_text` or `analysis_yaml`; enqueues the session |
+| POST | `/sessions/{id}/messages` | follow-up turn of a finished agent session: `{"task_text": "..."}` |
 | GET | `/sessions` | session browser: `status`, `q`, `limit`, `offset` → `items` + `total` |
 | GET | `/sessions/{id}` | session header in one call: pending, verdict, cost, artifacts, `last_seq` |
 | GET | `/sessions/{id}/state` | cheap status + `last_seq` poll (reconnect cursor) |
@@ -164,6 +165,17 @@ never makes it selectable automatically; approval and promotion are two separate
 | POST | `/sessions/{id}/cancel` | cancel a pending/waiting/running session; terminal sessions are returned unchanged |
 | POST | `/sessions/{id}/runs/{run_id}/cancel` | stop one open run of this session (SIGTERM → SIGKILL, launch lock cleared only after a confirmed death); audited, `409` when refused |
 | POST | `/sessions/{id}/runs/{run_id}/accept` | accept a `verified_without_exit_code` run: terminal, exit code stays `null`, a `warning` (`exit_code_unknown`) event is published; audited, `409` when refused |
+
+## Skills
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/skills` | catalog: source, enabled, pipelines, path |
+| POST | `/skills` | create a user skill (writes `~/.loom/skills`) |
+| GET | `/skills/{name}` | one skill with its body |
+| PUT | `/skills/{name}` | update a user skill |
+| PATCH | `/skills/{name}` | `{"enabled": false}` — hide from the agent without deleting |
+| DELETE | `/skills/{name}` | move a user skill to `.trash` |
 
 `POST /sessions/{id}/approve` carries the gate-specific body: a selector fallback needs
 `{"pipeline": "<name>"}`, and accepting a run whose exit code was lost needs

@@ -180,7 +180,8 @@ class LoomConfig:
     #: untouched until the auto-mode surface lands.
     agent_profiling: bool = False
     #: How the agent reports: "auto" runs to the end and reports once,
-    #: "manual" pauses after the profile and after every step.
+    #: "manual" pauses after the profile and after every step, "explore"
+    #: researches first and gates run_plan behind an approval.
     agent_mode: str = "auto"
     #: Run the tool-calling loop instead of the legacy graph (docs/agent-auto.md
     #: §4). Off by default: the legacy execution path stays the default.
@@ -208,8 +209,9 @@ class LoomConfig:
     #: a preview plus a reference.
     agent_tool_result_chars: int = 12000
     #: Comma-separated tool effects that need an operator approval before they
-    #: run. Default asks only for shell and network (no such tool exists yet);
-    #: set "write,shell,network" to gate file writes too.
+    #: run. Default asks for shell and network: a database search is read-only,
+    #: while download (a network effect) always waits for the operator. Set
+    #: "write,shell,network" to gate file writes too.
     agent_ask_effects: str = "shell,network"
     #: Comma-separated path globs always refused (e.g. "*.env,.git/*").
     agent_deny_globs: str = ""
@@ -218,6 +220,19 @@ class LoomConfig:
     #: Optional LLM risk assessment for an approval payload. The assessor only
     #: adds findings; the deterministic floors stay final.
     agent_approval_llm: bool = False
+    #: NCBI E-utilities credentials (optional). A key raises the rate limit;
+    #: the email is sent as the polite pool identity.
+    ncbi_api_key: str = ""
+    ncbi_email: str = ""
+    #: Public-database response cache; empty means <artifact_root>/cache/network.
+    network_cache_dir: str = ""
+    #: Wall-clock cap of one public-database request (seconds).
+    network_timeout_s: float = 20.0
+    #: Bundled skills (repository) and the operator's own skills.
+    skills_path: str = "./skills"
+    user_skills_path: str = "~/.loom/skills"
+    #: Enable/disable state, kept outside the repository.
+    skills_state_path: str = "~/.loom/skills.json"
 
     #: Reference trust policy (docs/pilot.md D3): "curated" allows curated and
     #: user-provided references only; "tofu" additionally offers downloads that
@@ -428,6 +443,27 @@ class LoomConfig:
                 "no",
                 "off",
             }
+        env_ncbi_key = os.getenv("LOOM_NCBI_API_KEY") or os.getenv("NCBI_API_KEY")
+        if env_ncbi_key is not None:
+            self.ncbi_api_key = env_ncbi_key.strip()
+        env_ncbi_email = os.getenv("LOOM_NCBI_EMAIL") or os.getenv("NCBI_EMAIL")
+        if env_ncbi_email is not None:
+            self.ncbi_email = env_ncbi_email.strip()
+        env_network_cache = os.getenv("LOOM_NETWORK_CACHE_DIR")
+        if env_network_cache is not None:
+            self.network_cache_dir = env_network_cache.strip()
+        env_network_timeout = os.getenv("LOOM_NETWORK_TIMEOUT_S")
+        if env_network_timeout:
+            self.network_timeout_s = float(env_network_timeout)
+        env_skills_path = os.getenv("LOOM_SKILLS_PATH")
+        if env_skills_path is not None:
+            self.skills_path = env_skills_path.strip()
+        env_user_skills = os.getenv("LOOM_USER_SKILLS_PATH")
+        if env_user_skills is not None:
+            self.user_skills_path = env_user_skills.strip()
+        env_skills_state = os.getenv("LOOM_SKILLS_STATE")
+        if env_skills_state is not None:
+            self.skills_state_path = env_skills_state.strip()
         env_agent_profiling = os.getenv("LOOM_AGENT_PROFILING")
         if env_agent_profiling is not None:
             self.agent_profiling = env_agent_profiling.strip().lower() not in {
@@ -439,9 +475,9 @@ class LoomConfig:
         env_agent_mode = os.getenv("LOOM_AGENT_MODE")
         if env_agent_mode:
             agent_mode = env_agent_mode.strip().lower()
-            if agent_mode not in {"auto", "manual"}:
+            if agent_mode not in {"auto", "manual", "explore"}:
                 raise ValueError(
-                    f"LOOM_AGENT_MODE must be 'auto' or 'manual', got {env_agent_mode!r}"
+                    f"LOOM_AGENT_MODE must be 'auto', 'manual' or 'explore', got {env_agent_mode!r}"
                 )
             self.agent_mode = agent_mode
         env_demo = os.getenv("LOOM_DEMO_PATH")

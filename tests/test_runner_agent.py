@@ -309,23 +309,35 @@ def test_manual_mode_pauses_after_each_agent_step(tmp_path: Path, monkeypatch) -
     assert actions[-1] == "final"
 
 
-def test_explore_mode_keeps_the_gated_graph(tmp_path: Path, monkeypatch) -> None:
-    """Explore is the operator's choice, not the deployment default: the loop
-    must not take over a session that asked for the gated path."""
+def test_explore_mode_runs_the_agent_and_gates_run_plan(tmp_path: Path, monkeypatch) -> None:
+    """Explore is the agent's research mode, not the legacy graph: it reads and
+    asks, and run_plan stops for the operator before compute is spent."""
     config, store, service = make_service(tmp_path)
     seed(config, store, tmp_path, agent_mode="explore")
-
-    def boom(*args, **kwargs):
-        raise ValueError("graph path")
-
-    monkeypatch.setattr(service, "_load_context", boom)
+    decisions = iter(
+        [
+            ModelDecision(
+                thought="предложу план",
+                tool="run_plan",
+                arguments={"proposal": {"goal": "test", "steps": []}},
+                tool_call_id="call_plan",
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        service,
+        "_build_decider",
+        lambda session_id, task, registry: lambda observations: next(decisions),
+    )
     try:
         service._execute_inner("s1", "start")
     finally:
         service.shutdown()
 
     session = store.get_session("s1")
-    assert session is not None and session["status"] == "failed"
+    assert session is not None and session["status"] == "waiting_hitl"
+    pending = store.get_pending("s1")
+    assert pending is not None and pending["type"] == "effect_approval"
     actions = [row["action"] for row in store.decisions("s1")]
     assert actions[0] == "profile"
     assert "final" not in actions
@@ -365,15 +377,15 @@ def test_agent_calls_land_in_the_costs_table(tmp_path: Path, monkeypatch) -> Non
     assert rows[0]["output_tokens"] == 30
 
 
-def test_a_done_agent_session_serves_its_report(tmp_path: Path, monkeypatch) -> None:
-    """The loop leaves provenance before done: /report is not a 404 (§3.2)."""
+def test_a_conversation_has_no_report(tmp_path: Path, monkeypatch) -> None:
+    """An answer-only session is a chat: no crate, no report, no verdict."""
     from fastapi.testclient import TestClient
 
     from loom.server.api import create_app
 
     config, store, service = make_service(tmp_path)
     seed(config, store, tmp_path)
-    decisions = iter([ModelDecision(thought="готово", final="анализ завершён")])
+    decisions = iter([ModelDecision(thought="готово", final="просто ответ")])
     monkeypatch.setattr(
         service,
         "_build_decider",
@@ -384,20 +396,32 @@ def test_a_done_agent_session_serves_its_report(tmp_path: Path, monkeypatch) -> 
     finally:
         service.shutdown()
 
-    kinds = {row["kind"] for row in store.get_artifacts("s1")}
-    assert {"report", "ro_crate"} <= kinds
+    assert store.get_session("s1")["status"] == "done"
+    assert not any(row["kind"] in {"report", "ro_crate"} for row in store.get_artifacts("s1"))
     assert store.get_latest_verdict("s1") is None
 
     response = TestClient(create_app(config)).get("/sessions/s1/report")
-    assert response.status_code == 200
-    assert "анализ завершён" in response.text
+    assert response.status_code == 404
 
 
-def test_a_failed_finalization_does_not_report_done(tmp_path: Path, monkeypatch) -> None:
-    """No audit trail means no done: the session fails with provenance_failed."""
-    config, store, service = make_service(tmp_path)
+def test_a_failed_analysis_finalization_is_not_done(tmp_path: Path, monkeypatch) -> None:
+    """No audit trail means no done for an ANALYSIS; a chat has no audit trail."""
+    from tests.support.fake_step_runner import FakeStepRunner
+    from tests.test_plan_wiring import write_registry
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = FakeStepRunner(trace=True)
+    config, store, service = make_service(
+        tmp_path, step_runner=runner, registry_path=str(registry.path)
+    )
     seed(config, store, tmp_path)
-    decisions = iter([ModelDecision(thought="готово", final="ответ")])
+    proposal = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
+    decisions = iter(
+        [
+            ModelDecision(thought="запущу QC", tool="run_plan", arguments={"proposal": proposal}),
+            ModelDecision(thought="готово", final="анализ завершён"),
+        ]
+    )
     monkeypatch.setattr(
         service,
         "_build_decider",
@@ -1101,3 +1125,75 @@ def test_a_verified_run_without_an_exit_code_still_blocks_done(tmp_path: Path) -
     assert blocker is not None
     assert "verified_without_exit_code" in blocker
     service.shutdown()
+
+
+def test_a_session_without_data_is_a_conversation(tmp_path: Path, monkeypatch) -> None:
+    """The screenshot error: no data_dir must be a chat, not a failed session."""
+    _config, store, service = make_service(tmp_path)
+    store.create_session(
+        "s1",
+        source="test",
+        task_text="привет",
+        mode="explore",
+        agent_mode="auto",
+        runtime="agent",
+    )
+    monkeypatch.setattr(
+        service,
+        "_build_decider",
+        lambda session_id, task, registry: (
+            lambda observations: ModelDecision(thought="отвечаю", final="привет! чем помочь?")
+        ),
+    )
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "done"
+    digest = store.get_fact("s1", "results_digest")
+    assert digest["final"] == "привет! чем помочь?"
+    assert digest["analysis"] is False
+    # A conversation is not an analysis: no report, no crate.
+    assert not any(row["kind"] in {"report", "ro_crate"} for row in store.get_artifacts("s1"))
+    done = [
+        json.loads(event["payload"]) for event in store.get_events("s1") if event["kind"] == "done"
+    ]
+    assert done and done[-1]["analysis"] is False
+
+
+def test_the_agent_sees_skills_network_and_code_tools(tmp_path: Path, monkeypatch) -> None:
+    skills_root = tmp_path / "skills"
+    (skills_root / "demo-skill").mkdir(parents=True)
+    (skills_root / "demo-skill" / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: demo\nwhen: always\n"
+        "pipelines: []\nversion: 1\n---\n# body\n",
+        encoding="utf-8",
+    )
+    config, store, service = make_service(
+        tmp_path,
+        skills_path=str(skills_root),
+        user_skills_path=str(tmp_path / "user-skills"),
+        skills_state_path=str(tmp_path / "skills.json"),
+    )
+    seed(config, store, tmp_path)
+    captured: dict[str, object] = {}
+
+    def decider(session_id, task, registry):
+        captured["task"] = task
+        captured["tools"] = registry.effects()
+        return lambda observations: ModelDecision(thought="готово", final="ok")
+
+    monkeypatch.setattr(service, "_build_decider", decider)
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    task = str(captured["task"])
+    assert "demo-skill" in task
+    tools = captured["tools"]
+    assert isinstance(tools, dict)
+    assert {"skill", "ncbi", "uniprot", "run_python", "ask_user"} <= set(tools)
+    assert store.get_session("s1")["status"] == "done"

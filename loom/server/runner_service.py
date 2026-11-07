@@ -58,12 +58,18 @@ from loom.agent.output import (
 )
 from loom.agent.policy import ApprovalRequired, EffectPolicy, PolicyDecision
 from loom.agent.session import run_agent_session
+from loom.agent.skills_service import SkillsService
+from loom.agent.tools.ask import AskUserTool, QuestionRequired
 from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry
+from loom.agent.tools.code import CodeTools
 from loom.agent.tools.files import WorkspaceFiles
+from loom.agent.tools.knowledge import SkillTools
+from loom.agent.tools.network import NetworkTools
 from loom.agent.tools.pipeline import PipelineTools
 from loom.agent.transcript import (
     ASSISTANT,
     TOOL,
+    USER,
     MessageSink,
     TranscriptEntry,
     TranscriptInvalid,
@@ -167,31 +173,50 @@ _ADMISSION_KINDS = {
 #: Tool-use protocol of the agent loop (§5, §6). The task text says what to do;
 #: this says how the tools are driven, and that the answer is a final message —
 #: without it the loop wanders over an empty workspace and stops with no report.
-_AGENT_SYSTEM_PROMPT = """Ты биоинструментальный агент платформы Loom.
+_AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универсальный ассистент и биоинформатик.
+Ты ведёшь полноценный диалог на любые темы и переключаешься на биоинформатику,
+когда задача про данные, анализ, литературу или пайплайны.
 
-Инструменты:
-- read_file / list_dir / glob / write_file — файлы сессионного workspace;
-- run_plan(proposal) — скомпилировать и выполнить план анализа: proposal =
-  {goal, steps: [{id, pipeline, inputs, params, needs, optional}]}. Возвращает
-  plan_id, run_id и по каждому шагу статус, код возврата и каталог прогона;
-- read_run(run_id) — статус прогона, коды возврата и пути выходных файлов шагов,
-  хвост лога.
+Инструменты (вызывай по одному за шаг):
+- read_file / list_dir / glob / write_file — файлы сессионного workspace и
+  read-only каталогов данных; пиши только в workspace;
+- run_python — Python в песочнице (pandas/numpy/matplotlib): таблицы, статистика,
+  графики, произвольный разбор данных; переменные сохраняются между вызовами;
+  сети и подпроцессов нет;
+- run_plan(proposal) — план анализа из зарегистрированных пайплайнов:
+  {goal, steps: [{id, pipeline, inputs, params, needs, optional}]};
+- read_run(run_id) — статус, коды возврата, выходные пути и хвост лога прогона;
+- ncbi / uniprot / ensembl / pdb / literature / kegg — публичные базы: поиск,
+  записи, последовательности, статьи;
+- web_fetch / download — страница/API как текст; download качает файл или запись
+  из базы (source=ncbi/uniprot/ensembl/pdb/kegg или прямой url) в workspace.
+  Скачивание всегда уходит оператору на подтверждение: перед вызовом объясни,
+  что и зачем качаешь; если база не отдаёт данные напрямую (например, сырые
+  риды SRA), предложи оператору скачать их самому и продолжи с локальным путём;
+- skill(name) — загрузить знание: когда применять, какой пайплайн, параметры,
+  ловушки; каталог скиллов уже в задании;
+- ask_user(questions) — задать оператору 1-4 вопроса, если без решения нельзя
+  двигаться; варианты — в options, свободный ответ — без options.
 
 Правила:
-- перед каждым вызовом инструмента одной короткой фразой по-русски объясни,
-  что и зачем ты сейчас сделаешь: человек видит эти строки как ход работы;
-- числа для отчёта бери только из read_run или файлов; не выдумывай метрики;
-- ключ входа бери из карточки пайплайна (например fastq: <каталог>), а не input;
-- цепочку продолжай по путям выходных файлов из read_run, а не по исходному
-  каталогу: путь выхода предыдущего шага — вход следующего;
-- входные данные читай по пути из строки "Данные"; сам workspace пуст;
-- не читай сами FASTQ (это бинарные gzip): числа даёт QC-пайплайн;
-- лишние пайплайны не запускай: хватает шагов из задания;
-- если задание не содержит цели анализа (приветствие, вопрос, уточнение), НИЧЕГО
-  не запускай: опирайся на карточку профиля, коротко скажи, что видишь в данных,
-  и спроси, какой анализ нужен. Запуск плана — ответ на задачу, а не на "привет";
-- как только числа по всем шагам собраны, сразу верни ФИНАЛЬНЫЙ ответ —
-  отчёт на русском с шагами, числами и ограничениями.
+- перед вызовом инструмента одной короткой фразой по-русски объясни, что и
+  зачем делаешь: человек видит эти строки как ход работы;
+- данные не обязательны: если каталог не выбран, посмотри workspace и доступные
+  корни данных, а если пути всё равно нет — спроси оператора через ask_user;
+  никогда не выдумывай путь и не утверждай, что видел файл, которого не читал;
+- сначала дешёвая разведка (list_dir, read_file, размеры/шапки таблиц), потом
+  compute; не запускай тяжёлое, чтобы «посмотреть»;
+- числа, идентификаторы и метрики бери только из инструментов и файлов;
+- для зарегистрированных анализов используй скилл и run_plan; для таблиц,
+  статистики и нестандартных форматов — run_python; не дублируй одно другим;
+- вход пайплайна бери из карточки (например fastq: <каталог>); цепочку продолжай
+  по выходным путям read_run, а не по исходному каталогу;
+- не читай FASTQ/BAM целиком: это бинарные/gzip-файлы, числа даёт QC-пайплайн;
+- если задача — приветствие, вопрос или уточнение, ничего не запускай: ответь по
+  существу (при наличии данных — коротко скажи, что видишь) и спроси, что нужно;
+- спрашивай только то, что нельзя выяснить из данных; 1-4 вопроса за раз;
+- когда ответ готов, верни ФИНАЛЬНЫЙ ответ на русском: что сделано, какие числа
+  и идентификаторы, что осталось неизвестным и какие ограничения.
 """
 
 #: Prompt of the auxiliary summary call (Hermes context-compaction pattern).
@@ -291,13 +316,13 @@ def session_runtime(config: LoomConfig, *, agent_mode: str | None, chain: str | 
     """The runtime a new session is driven by, recorded at creation/enqueue.
 
     The agent loop owns a session unless the deployment keeps it off
-    (LOOM_AGENT_LOOP), the operator asked for the gated explore graph, or the
-    manifest names a chain (planned execution). The decision is persisted with
-    the row, so a resume routes on the marker instead of inferring a path from
-    a plan or a transcript (spec section 4.2).
+    (LOOM_AGENT_LOOP) or the manifest names a chain (planned execution).
+    Explore is an agent mode too: it reads and queries first, and gates the
+    expensive run_plan behind an approval instead of routing to the legacy
+    graph. The decision is persisted with the row, so a resume routes on the
+    marker instead of inferring a path from a plan or a transcript (spec §4.2).
     """
-    mode = (agent_mode or config.agent_mode or "auto").strip().lower()
-    if not config.agent_loop or mode == "explore" or chain:
+    if not config.agent_loop or chain:
         return "graph"
     return "agent"
 
@@ -653,6 +678,23 @@ class SessionRunnerService:
                     stored = {}
                 stored["decision"] = "approve"
                 self.store.set_fact(session_id, "effect_approval", stored)
+            if type == "agent_question" and pending is not None:
+                # The answer is a durable fact; the resumed drive appends it as
+                # the tool answer of the still-open ask_user call.
+                try:
+                    stored = json.loads(pending.get("content") or "{}")
+                except json.JSONDecodeError:
+                    stored = {}
+                answers = (content or {}).get("answers")
+                self.store.set_fact(
+                    session_id,
+                    "agent_answer",
+                    {
+                        "call_id": stored.get("call_id"),
+                        "questions": stored.get("questions") or [],
+                        "answers": answers if isinstance(answers, dict) else {},
+                    },
+                )
             self.store.clear_pending(session_id)
             self.store.update_status(session_id, "running")
             payload = dict(content or {})
@@ -663,9 +705,61 @@ class SessionRunnerService:
             # Pauses that happen before the graph exists (admission, the
             # profile report, an agent step) re-enter the start path, which is
             # idempotent: facts already recorded are not recomputed.
-            pre_graph = {"admission", "profile_report", "agent_step", "effect_approval"}
+            pre_graph = {
+                "admission",
+                "profile_report",
+                "agent_step",
+                "effect_approval",
+                "agent_question",
+            }
             mode = _MODE_START if type in pre_graph else _MODE_RESUME
             self._submit(session_id, mode, approve_content=payload)
+
+    def continue_session(self, session_id: str, text: str) -> None:
+        """Append a user turn to a finished agent session and drive it again.
+
+        The durable transcript is the conversation: a follow-up is one USER row,
+        not a new session. The per-turn counters restart, so a new turn gets a
+        fresh step/USD budget and wall clock; the costs table still accumulates
+        the session total and the plan root stays with the session. Only an agent
+        session can continue; the graph is driven by manifests, not chat.
+        """
+        with self._session_lock(session_id):
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise ValueError(f"unknown session: {session_id}")
+            if _runtime_of(session) != "agent":
+                raise ValueError("only agent sessions can continue a conversation")
+            status = str(session.get("status") or "")
+            if status not in {"done", "failed", "refused", "cancelled"}:
+                raise ValueError(
+                    f"session {session_id} is {status!r}: wait for it to finish before a follow-up"
+                )
+            message = text.strip()
+            if not message:
+                raise ValueError("the follow-up message is empty")
+            transcript = TranscriptStore(self.store)
+            seq = transcript.append(session_id, TranscriptEntry(role=USER, content=message))
+            stored = self.store.get_fact(session_id, "agent_state") or {}
+            state = LoopState.from_payload(stored.get("state"))
+            state.steps = 0
+            state.spent_usd = 0.0
+            state.tool_calls = 0
+            state.previous_hash = None
+            state.repeats = 0
+            state.idle = 0
+            state.absolute_deadline_epoch = time.time() + self.config.agent_max_minutes * 60
+            payload: dict[str, Any] = {
+                "paused": False,
+                "state": dataclasses.asdict(state),
+                "transcript_seq": seq,
+            }
+            if stored.get("plan") is not None:
+                payload["plan"] = stored["plan"]
+            self.store.set_fact(session_id, "agent_state", payload)
+            self.store.update_status(session_id, "running")
+            self._cancelled.discard(session_id)
+            self._submit(session_id, _MODE_RESUME)
 
     def reject(self, session_id: str, type: str, comment: str) -> None:
         """Reject the pending step: comment → HumanMessage → previous stage (§4).
@@ -694,6 +788,27 @@ class SessionRunnerService:
                     stored = {}
                 stored.update({"decision": "reject", "comment": comment})
                 self.store.set_fact(session_id, "effect_approval", stored)
+                self.store.clear_pending(session_id)
+                self.store.update_status(session_id, "running")
+                self._submit(session_id, _MODE_START)
+                return
+            if type == "agent_question" and pending is not None:
+                # Declining a question is not declining the session: the model
+                # continues with explicit assumptions instead of stalling.
+                try:
+                    stored = json.loads(pending.get("content") or "{}")
+                except json.JSONDecodeError:
+                    stored = {}
+                self.store.set_fact(
+                    session_id,
+                    "agent_answer",
+                    {
+                        "call_id": stored.get("call_id"),
+                        "questions": stored.get("questions") or [],
+                        "declined": True,
+                        "comment": comment,
+                    },
+                )
                 self.store.clear_pending(session_id)
                 self.store.update_status(session_id, "running")
                 self._submit(session_id, _MODE_START)
@@ -1699,26 +1814,54 @@ class SessionRunnerService:
         provider key fails the session instead of the process.
         """
         session = self.store.get_session(session_id) or {}
-        if not session.get("data_dir"):
-            raise ValueError("agent mode needs a data directory on the session")
-        data_dir = Path(str(session["data_dir"])).resolve()
-        task = str(session.get("task_text") or "Профилируй данные и отчитайся.")
-        files = (
-            sorted(item.name for item in data_dir.iterdir() if item.is_file())[:50]
-            if data_dir.is_dir()
-            else []
+        # Data is optional (docs/agent-auto.md §4): a session may be a plain
+        # conversation, a request to find the data itself, or an analysis of a
+        # folder the operator picked. Only a picked folder is injected as the
+        # selected dataset; otherwise the agent discovers the mounted roots and
+        # its own workspace and asks the human when it still needs a path.
+        data_dir: Path | None = (
+            Path(str(session["data_dir"])).resolve() if session.get("data_dir") else None
         )
-        task = (
-            f"{task}\n\nДанные: {data_dir} (эти пути можно читать, но не менять).\n"
-            f"Файлы: {', '.join(files) if files else 'нет'}"
-        )
+        workspace = Path(self.config.artifact_root) / session_id / "workspace"
+        task = str(session.get("task_text") or "Поздоровайся и спроси, чем помочь.")
+        if data_dir is not None:
+            files = (
+                sorted(item.name for item in data_dir.iterdir() if item.is_file())[:50]
+                if data_dir.is_dir()
+                else []
+            )
+            task = (
+                f"{task}\n\nДанные: {data_dir} (эти пути можно читать, но не менять).\n"
+                f"Файлы: {', '.join(files) if files else 'нет'}"
+            )
+        else:
+            task = (
+                f"{task}\n\nКаталог данных не выбран. Workspace сессии: {workspace}.\n"
+                f"{self._data_roots_summary()}"
+            )
+        agent_mode = _agent_mode_of(session, self.config.agent_mode)
+        if agent_mode == "explore":
+            task = (
+                "Режим Explore: сначала исследуй данные и вопрос (list_dir, read_file, "
+                "run_python, публичные базы), предложи план и задай вопросы; run_plan "
+                "выполнится только после подтверждения оператора.\n\n" + task
+            )
         profile = self._profile_summary(session_id)
         if profile:
             task = f"{task}\n\nПрофиль данных (посчитан до запуска, используй в отчёте):\n{profile}"
         guide = self._pipeline_guide()
         if guide:
             task = f"{task}\n\nПайплайны этой сборки (run_plan):\n{guide}"
-        workspace = Path(self.config.artifact_root) / session_id / "workspace"
+        skills = self.skills_service().registry()
+        catalog = skills.catalog()
+        if catalog:
+            lines = []
+            for item in catalog:
+                when = f" — когда: {item['when']}" if item["when"] else ""
+                lines.append(f"- {item['name']}: {item['description']}{when}")
+            task = f"{task}\n\nСкиллы (вызови skill(name), когда задача совпадает):\n" + "\n".join(
+                lines
+            )
         # The counters and the absolute deadline survive a restart; the
         # observations do not (the transcript is the provider history). An old
         # state that still carries observations loads with them ignored.
@@ -1731,15 +1874,22 @@ class SessionRunnerService:
         # row exists for it), and a repair revision is a different plan_id.
         root = {"ref": _plan_reference(stored.get("plan"))}
         pause_before = (
-            (lambda current: current.steps > resume_steps)
-            if _agent_mode_of(session, self.config.agent_mode) == "manual"
-            else None
+            (lambda current: current.steps > resume_steps) if agent_mode == "manual" else None
         )
         # The plan attempts live under the Nextflow work dir, so a chained step
         # can consume the previous run's published output (read-only: writes
         # stay in the session workspace).
         graph_config = self._graph_config()
-        read_roots = (data_dir, Path(graph_config.nextflow.work_dir))
+        # Read roots: the picked folder (when there is one), the mounted data
+        # roots the agent may discover, and the Nextflow work dir whose outputs
+        # a chained step consumes. Writes stay in the session workspace.
+        read_roots: tuple[Path, ...] = (Path(graph_config.nextflow.work_dir),)
+        if data_dir is not None:
+            read_roots = (data_dir, *read_roots)
+        configured_roots = tuple(
+            Path(item).resolve() for item in self.config.data_roots if Path(item).is_dir()
+        )
+        read_roots = (*configured_roots, *read_roots)
         registry_index = RegistryIndex(self.config.registry_path)
         plan_service = self._plan_service(
             session_id,
@@ -1775,6 +1925,33 @@ class SessionRunnerService:
 
         registry = ToolRegistry()
         WorkspaceFiles(workspace, read_roots=read_roots).register(registry)
+        SkillTools(skills).register(registry)
+        AskUserTool().register(registry)
+        NetworkTools(
+            cache_dir=(
+                Path(self.config.network_cache_dir)
+                if self.config.network_cache_dir
+                else Path(self.config.artifact_root) / "cache" / "network"
+            ),
+            ncbi_api_key=self.config.ncbi_api_key,
+            ncbi_email=self.config.ncbi_email,
+            workspace=workspace,
+            timeout_s=self.config.network_timeout_s,
+        ).register(registry)
+        # A general-purpose Python REPL inside the existing sandbox: registered
+        # pipelines cover known assays, this covers everything else (tables,
+        # statistics, plots) without giving the agent the host.
+        code_tools = CodeTools(
+            policy=sandbox_policy_for(
+                read_roots=read_roots,
+                workspace=workspace,
+                allow_shell=False,
+                memory_mb=self.config.sandbox_memory_mb,
+                enabled=self.config.sandbox_enabled,
+            ),
+            workspace=workspace,
+        )
+        code_tools.register(registry)
         pipeline_tools = PipelineTools(
             plan_service=plan_service,
             on_step_done=publish_step,
@@ -1793,6 +1970,9 @@ class SessionRunnerService:
         entries = self._resolve_effect_approval(
             session_id, entries, transcript, registry, pipeline_tools, workspace
         )
+        # A question the operator answered (or declined) is the one missing tool
+        # answer: append it before the provider sees the history again.
+        entries = self._resolve_agent_question(session_id, entries, transcript)
         cursor = {"seq": entries[-1].seq if entries else 0}
         # A resumed drive has no in-memory plan projection: the ledger decides,
         # and an attempted analysis with no record is not an answer-only session.
@@ -1880,6 +2060,9 @@ class SessionRunnerService:
                 for value in self.config.agent_ask_effects.split(",")
                 if value.strip()
             ),
+            # Explore reads and queries freely but never spends compute on a
+            # pipeline without the operator seeing the plan first.
+            ask_tools=frozenset({"run_plan"}) if agent_mode == "explore" else frozenset(),
             deny_globs=tuple(
                 item.strip() for item in self.config.agent_deny_globs.split(",") if item.strip()
             ),
@@ -1959,6 +2142,26 @@ class SessionRunnerService:
                 plan=root["ref"],
             )
             return
+        except QuestionRequired as question:
+            payload = {"call_id": question.call_id, "questions": list(question.questions)}
+            self.store.set_pending(
+                session_id, "agent_question", json.dumps(payload, ensure_ascii=False)
+            )
+            self.store.update_status(session_id, "waiting_hitl")
+            self.events.publish(
+                session_id, "hitl_pending", pending_payload("agent_question", payload)
+            )
+            self._persist_agent_state(
+                session_id,
+                state,
+                paused=True,
+                transcript_seq=cursor["seq"],
+                plan=root["ref"],
+            )
+            logger.info("session %s: the agent waits for an answer", session_id)
+            return
+        finally:
+            code_tools.close()
         if result.stop.value == "paused":
             self._persist_agent_state(
                 session_id,
@@ -1985,17 +2188,19 @@ class SessionRunnerService:
             plan=root["ref"],
         )
         if result.stop.value == "cancelled":
-            self.events.publish(session_id, "done", {"status": "cancelled"})
+            self.events.publish(
+                session_id,
+                "done",
+                {
+                    "status": "cancelled",
+                    "analysis": attempted or plan_service.active() is not None,
+                },
+            )
             self.store.update_status(session_id, "cancelled")
             self._cleanup_session(session_id)
             return
         if result.final is None:
             raise RuntimeError(f"agent stopped: {result.reason}")
-        self.store.set_fact(
-            session_id,
-            "results_digest",
-            {"final": result.final, "steps": result.steps},
-        )
         # The provenance is built from plans and runs, never from the answer:
         # the facts carry the root revision's plan body, every RunRecord, the
         # frozen hashes, the traces and the audit trail.
@@ -2017,7 +2222,28 @@ class SessionRunnerService:
             runs=plan_service.records(),
             environment=self._provenance_environment(),
         )
-        # S4: the report must exist before the terminal event — a done session
+        self.store.set_fact(
+            session_id,
+            "results_digest",
+            {
+                "final": result.final,
+                "steps": result.steps,
+                "analysis": facts.analysis_performed,
+            },
+        )
+        # A conversation is not an analysis: no crate, no report, no
+        # reproducibility verdict. The answer and the tool chain are the
+        # deliverable; the report belongs to a pipeline run.
+        if not facts.analysis_performed:
+            self.events.publish(
+                session_id,
+                "done",
+                {"status": "done", "analysis": False, "final": result.final},
+            )
+            self.store.update_status(session_id, "done")
+            self._cleanup_session(session_id)
+            return
+        # S4: the report must exist before the terminal event — a done analysis
         # whose report 404s is not a finished session (§3.2, §14). A missing
         # piece of evidence (plan body, input manifest, trace) fails the
         # session: an un-auditable analysis is not done.
@@ -2061,7 +2287,9 @@ class SessionRunnerService:
             self._cleanup_session(session_id)
             return
         self._publish_accept_warnings(session_id)
-        self.events.publish(session_id, "done", {"status": "done"})
+        self.events.publish(
+            session_id, "done", {"status": "done", "analysis": True, "final": result.final}
+        )
         self.store.update_status(session_id, "done")
         self._cleanup_session(session_id)
 
@@ -2163,6 +2391,45 @@ class SessionRunnerService:
             lines.append(f"риск [{risk.get('level')}] {risk.get('code')}: {risk.get('message')}")
         for line in report.get("summary") or []:
             lines.append(str(line))
+        return "\n".join(lines)
+
+    def skills_service(self) -> SkillsService:
+        """Skills of this deployment: bundled repository skills + user skills."""
+        try:
+            pipelines = {spec.name for spec in RegistryIndex(self.config.registry_path).all_specs()}
+        except (FileNotFoundError, ValueError):
+            pipelines = set()
+        return SkillsService(
+            bundled_root=self.config.skills_path,
+            user_root=self.config.user_skills_path,
+            state_path=self.config.skills_state_path,
+            pipelines=pipelines,
+        )
+
+    def _data_roots_summary(self) -> str:
+        """Mounted data roots and their top level, so the agent can look around.
+
+        Names only (no file contents): the agent decides what to read with the
+        file tools, and a long listing must not flood the prompt.
+        """
+        roots = [Path(item).resolve() for item in self.config.data_roots]
+        roots = [root for root in roots if root.is_dir()]
+        if not roots:
+            return (
+                "Настроенные корни данных не заданы (LOOM_DATA_ROOTS). "
+                "Спроси пользователя путь, если он нужен для задачи."
+            )
+        lines = ["Доступные корни данных (read-only, можно смотреть через list_dir/read_file):"]
+        for root in roots[:10]:
+            try:
+                entries = sorted(
+                    (item.name + "/" if item.is_dir() else item.name)
+                    for item in list(root.iterdir())[:25]
+                )
+            except OSError:
+                entries = []
+            listing = ", ".join(entries) if entries else "пусто"
+            lines.append(f"- {root}: {listing}")
         return "\n".join(lines)
 
     def _pipeline_guide(self) -> str:
@@ -2271,6 +2538,74 @@ class SessionRunnerService:
             },
         )
         self.store.set_fact(session_id, "effect_approval", {**payload, "resolved": True})
+        return entries
+
+    def _resolve_agent_question(
+        self,
+        session_id: str,
+        entries: list[TranscriptEntry],
+        transcript: TranscriptStore,
+    ) -> list[TranscriptEntry]:
+        """Append the operator's answer to the open ask_user call, exactly once.
+
+        The assistant turn that declared the call is already durable; only its
+        tool answer is missing. A declined question is answered too, so the
+        model continues with explicit assumptions instead of stalling.
+        """
+        payload = self.store.get_fact(session_id, "agent_answer") or {}
+        if not payload or payload.get("resolved"):
+            return entries
+        call_id = str(payload.get("call_id") or "")
+        pending = {call.call_id: call for call in pending_calls(entries)}
+        if not call_id or call_id not in pending:
+            self.store.set_fact(session_id, "agent_answer", {**payload, "resolved": True})
+            return entries
+        questions = payload.get("questions")
+        questions = questions if isinstance(questions, list) else []
+        if payload.get("declined"):
+            comment = str(payload.get("comment") or "без комментария")
+            text = (
+                f"ask_user: оператор не ответил ({comment}). "
+                "Продолжай с явно названными разумными допущениями."
+            )
+        else:
+            answers = payload.get("answers")
+            answers = answers if isinstance(answers, dict) else {}
+            lines: list[str] = []
+            for index, item in enumerate(questions):
+                if not isinstance(item, Mapping):
+                    continue
+                qid = str(item.get("qid") or f"q{index}")
+                value = answers.get(qid)
+                if isinstance(value, list):
+                    value = ", ".join(str(part) for part in value)
+                answer = str(value).strip() if value is not None else ""
+                lines.append(f"Q: {item.get('question')}\nA: {answer or 'не отвечено'}")
+            text = "ask_user answers:\n" + ("\n".join(lines) if lines else "нет вопросов")
+        entry = TranscriptEntry(role=TOOL, content=text, tool_call_id=call_id)
+        transcript.append(session_id, entry)
+        entries.append(entry)
+        self.store.record_decision(
+            session_id,
+            kind="tool_call",
+            tool="ask_user",
+            action="ask_user",
+            rationale="operator answer to the agent question",
+            outcome="ok",
+        )
+        self.events.publish(
+            session_id,
+            "agent_step",
+            {
+                "node": "ask_user",
+                "tool": "ask_user",
+                "action": "ask_user",
+                "outcome": "ok",
+                "rationale": "operator answer to the agent question",
+                "observation": text[:4_000],
+            },
+        )
+        self.store.set_fact(session_id, "agent_answer", {**payload, "resolved": True})
         return entries
 
     def _build_decider(self, session_id: str, task: str, registry: ToolRegistry) -> Any:

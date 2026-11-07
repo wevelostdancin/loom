@@ -26,12 +26,12 @@ import { actions, useAppState } from "./store/appStore";
 import { ArtifactsPanel } from "./views/ArtifactsPanel";
 import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
-import { GraphView } from "./views/GraphView";
 import { InboxView } from "./views/InboxView";
 import { LoginView } from "./views/LoginView";
 import { ObservationsView } from "./views/ObservationsView";
 import { PipelinesView } from "./views/PipelinesView";
 import { ReportView } from "./views/ReportView";
+import { SkillsView } from "./views/SkillsView";
 
 type Theme = "dark" | "light";
 
@@ -40,6 +40,7 @@ const VIEW_TITLE: Record<ShellView, string> = {
   inbox: "Ждут меня",
   batch: "Партии",
   pipelines: "Пайплайны",
+  skills: "Скиллы",
 };
 
 function useTheme(): [Theme, (theme: Theme) => void] {
@@ -260,7 +261,17 @@ export function App() {
   const send = async (input: ComposerInput): Promise<boolean> => {
     setSending(true);
     try {
-      const accepted = await actions.sendTask(input);
+      // A finished agent session is a conversation: a new message is the next
+      // turn of the same transcript, not a fresh session. Picking a data folder
+      // still means "new analysis" and creates a session.
+      const terminal = ["done", "failed", "refused", "cancelled"].includes(status ?? "");
+      const canContinue = Boolean(
+        state.currentId && terminal && input.taskText?.trim() && !input.dataDir,
+      );
+      const accepted =
+        canContinue && state.currentId
+          ? await actions.continueSession(state.currentId, input.taskText?.trim() ?? "")
+          : await actions.sendTask(input);
       if (accepted) {
         setSeed("");
         setView("sessions");
@@ -368,6 +379,14 @@ export function App() {
         run: () => navigate("pipelines"),
       },
       {
+        id: "skills",
+        group: "Перейти",
+        label: "Скиллы",
+        icon: "list",
+        hint: "G K",
+        run: () => navigate("skills"),
+      },
+      {
         id: "report",
         group: "Сессия",
         label: "Отчёт",
@@ -385,16 +404,6 @@ export function App() {
         run: () => {
           setView("sessions");
           void actions.setTab("cost");
-        },
-      },
-      {
-        id: "graph",
-        group: "Сессия",
-        label: "Граф",
-        icon: "graph",
-        run: () => {
-          setView("sessions");
-          void actions.setTab("graph");
         },
       },
       {
@@ -462,6 +471,7 @@ export function App() {
       },
       "g b": () => navigate("batch"),
       "g p": () => navigate("pipelines"),
+      "g k": () => navigate("skills"),
       "/": () => {
         navigate("sessions");
         actions.toggleSidebar(true);
@@ -489,18 +499,26 @@ export function App() {
     const parts = [title ?? "Loom"];
     if (status) parts.push(STATUS_LABEL[status]);
     if (state.tab !== "transcript") {
-      parts.push(
-        state.tab === "graph"
-          ? "Граф"
-          : state.tab === "report"
-            ? "Отчёт"
-            : state.tab === "cost"
-              ? "Токены"
-              : "Наблюдения",
-      );
+      parts.push(state.tab === "report" ? "Отчёт" : state.tab === "cost" ? "Токены" : "Наблюдения");
     }
     setAnnouncement(parts.join(". "));
   }, [title, status, state.tab, view]);
+
+  // A conversation has only the transcript. If a deep link or a previous tab
+  // points at the report of a chat, move back to the chat instead of showing
+  // an empty inspector.
+  useEffect(() => {
+    // Wait for the journal: an empty fold is "unknown", not "chat". A chat
+    // with a deep-linked report tab is moved back once its events arrive.
+    if (
+      view === "sessions" &&
+      fold.analysis === false &&
+      state.events.length > 0 &&
+      state.tab !== "transcript"
+    ) {
+      void actions.setTab("transcript");
+    }
+  }, [fold.analysis, state.events.length, state.tab, view]);
 
   if (!state.booted) {
     return <div className="empty">Загружаю Loom…</div>;
@@ -518,14 +536,16 @@ export function App() {
 
   const composer =
     view === "sessions" && state.currentId && state.tab === "transcript" ? (
-      fold.pending ? (
+      fold.pending || status === "running" || status === "pending" ? (
         <div className="composer-wrap">
           <div className="composer-lock">
-            Примите решение по точке утверждения, чтобы продолжить
+            {fold.pending
+              ? "Примите решение по точке утверждения, чтобы продолжить"
+              : "Агент работает…"}
           </div>
         </div>
       ) : (
-        <Composer onSend={send} busy={sending} agentMode={agentMode} onAgentMode={setAgentMode} />
+        <Composer onSend={send} busy={sending} agentMode={agentMode} />
       )
     ) : null;
 
@@ -547,6 +567,7 @@ export function App() {
     if (view === "batch")
       return <BatchView onOpen={(id) => (id ? void actions.openSession(id) : undefined)} />;
     if (view === "pipelines") return <PipelinesView />;
+    if (view === "skills") return <SkillsView />;
     if (!state.currentId)
       return (
         <Welcome
@@ -570,17 +591,6 @@ export function App() {
       );
     }
     switch (state.tab) {
-      case "graph":
-        return (
-          <div className="content-wide graph-page">
-            <GraphView
-              fold={fold}
-              status={status}
-              nodeId={state.graphNode}
-              onNodeChange={(node) => actions.setGraphNode(node)}
-            />
-          </div>
-        );
       case "report":
         return (
           <div className="content-wide split">
@@ -610,10 +620,6 @@ export function App() {
               busy={answering}
               onApprove={(choice, content) => void answer("approve", { choice, content })}
               onReject={(comment) => void answer("reject", { comment })}
-              onOpenGraph={(node) => {
-                void actions.setTab("graph");
-                actions.setGraphNode(node);
-              }}
               onRetry={() => void actions.retrySession()}
               onOpenReport={() => void actions.setTab("report")}
               jumpRef={transcriptJump}
@@ -709,14 +715,9 @@ export function App() {
           }
           mode={current?.session.mode ?? null}
           agentMode={current?.session.agent_mode ?? null}
+          analysis={fold.analysis}
         />
-        <div
-          className={`main-body${
-            view === "sessions" && state.tab === "graph" && state.currentId ? " is-graph" : ""
-          }`}
-        >
-          {body()}
-        </div>
+        <div className="main-body">{body()}</div>
         {composer}
         <StatusBar status={status} connected={state.connected} cost={state.cost} />
       </main>

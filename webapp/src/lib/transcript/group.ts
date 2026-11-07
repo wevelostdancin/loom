@@ -151,6 +151,14 @@ export interface UserTurnItem {
   clock: string | null;
 }
 
+/** The assistant's final answer: a normal chat message, not a report. */
+export interface AssistantItem {
+  type: "assistant";
+  id: string;
+  text: string;
+  clock: string | null;
+}
+
 export interface HitlItem {
   type: "hitl";
   id: string;
@@ -217,6 +225,7 @@ export interface ProfileItem {
 
 export type TranscriptItem =
   | UserTurnItem
+  | AssistantItem
   | StageGroupItem
   | AgentItem
   | HitlItem
@@ -332,7 +341,7 @@ function stepStatus(event: SessionEvent): ToolStatus {
   }
 }
 
-type BlockItem = StageGroupItem | AgentItem | HitlItem | VerdictItem | ProfileItem;
+type BlockItem = StageGroupItem | AgentItem | HitlItem | VerdictItem | ProfileItem | AssistantItem;
 
 interface StepPoint {
   time: number | null;
@@ -562,6 +571,22 @@ export function buildTranscript(
     const payload = event.payload ?? {};
     const time = parseTime(event.created_at);
     const node = str(payload.node);
+    // The loop's final step is the assistant's answer, not a tool row: a chat
+    // reply belongs in the conversation, not in the tool chain.
+    if (event.kind === "agent_step" && str(payload.action) === "final") {
+      const text = str(payload.final) ?? str(payload.rationale);
+      if (text) {
+        open = null;
+        openAgent = null;
+        builder.blocks.push({
+          type: "assistant",
+          id: `assistant-${key}`,
+          text,
+          clock: clockOf(event.created_at),
+        });
+        continue;
+      }
+    }
     // The chain is a run of consecutive agent steps; a progress tick belongs
     // to the step that is running, so it must not split the chain in two.
     if (event.kind !== "agent_step" && !CHAIN_NEUTRAL.has(event.kind)) openAgent = null;
@@ -842,7 +867,7 @@ export function buildTranscript(
     });
   }
 
-  if (completion) {
+  if (completion && fold.analysis !== false) {
     const started = parseTime(session?.created_at) ?? builder.points[0]?.time ?? null;
     const ended =
       parseTime(session?.updated_at) ??

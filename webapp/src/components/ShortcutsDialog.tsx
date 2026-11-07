@@ -11,6 +11,7 @@ const GROUPS: { title: string; rows: { keys: string[]; label: string }[] }[] = [
       { keys: ["G", "S"], label: "Анализы" },
       { keys: ["G", "B"], label: "Партии" },
       { keys: ["G", "P"], label: "Пайплайны" },
+      { keys: ["G", "K"], label: "Скиллы" },
       { keys: ["?"], label: "Эта справка" },
     ],
   },
@@ -22,16 +23,6 @@ const GROUPS: { title: string; rows: { keys: string[]; label: string }[] }[] = [
       { keys: ["Y"], label: "Утвердить точку" },
       { keys: ["N"], label: "Отклонить точку" },
       { keys: ["Esc"], label: "Закрыть диалог / снять выбор" },
-    ],
-  },
-  {
-    title: "Граф",
-    rows: [
-      { keys: ["+"], label: "Приблизить" },
-      { keys: ["−"], label: "Отдалить" },
-      { keys: ["0"], label: "Сбросить масштаб" },
-      { keys: ["F"], label: "Вписать в экран" },
-      { keys: ["↑", "↓", "←", "→"], label: "Перемещение по дереву" },
     ],
   },
 ];

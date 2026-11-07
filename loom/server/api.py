@@ -42,6 +42,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from loom import __version__
+from loom.agent.skills_service import SkillError, SkillsService
 from loom.chains.registry import load_chain_by_id
 from loom.core.config import LoomConfig
 from loom.core.hitl import interaction_type_of
@@ -333,6 +334,56 @@ class PipelineMutationResponse(BaseModel):
     entry: dict
 
 
+class SkillView(BaseModel):
+    """One skill as the management UI lists it (no body)."""
+
+    name: str
+    description: str
+    when: str
+    pipelines: list[str]
+    version: str
+    source: str
+    path: str
+    enabled: bool
+    unknown_pipelines: list[str] = Field(default_factory=list)
+
+
+class SkillDetail(SkillView):
+    body: str
+
+
+class SkillListResponse(BaseModel):
+    skills: list[SkillView]
+    roots: dict[str, str]
+
+
+class SkillCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    description: str
+    when: str = ""
+    pipelines: list[str] = Field(default_factory=list)
+    version: str = "1"
+    body: str
+
+
+class SkillUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    description: str | None = None
+    when: str | None = None
+    pipelines: list[str] | None = None
+    version: str | None = None
+    body: str | None = None
+
+
+class SkillToggleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+
+
 class SessionCreated(BaseModel):
     session_id: str
 
@@ -367,6 +418,14 @@ class TaskRequest(BaseModel):
 
 class TaskAccepted(BaseModel):
     status: str = "accepted"
+
+
+class ContinueRequest(BaseModel):
+    """One follow-up turn of an agent conversation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_text: str
 
 
 class LlmSettingsRequest(BaseModel):
@@ -1139,6 +1198,93 @@ def create_app(
         )
         return PipelineMutationResponse(entry=_pipeline_entry(spec))
 
+    # -- skills (docs/agent-auto.md §7; the management UI) --------------------
+
+    def _skill_service() -> SkillsService:
+        return app.state.service.skills_service()
+
+    @app.get("/skills", response_model=SkillListResponse, dependencies=secure)
+    async def list_skills() -> SkillListResponse:
+        service = _skill_service()
+        return SkillListResponse(
+            skills=[SkillView(**item) for item in service.list_skills()],
+            roots=service.roots,
+        )
+
+    @app.get("/skills/{name}", response_model=SkillDetail, dependencies=secure)
+    async def get_skill(name: str) -> SkillDetail:
+        try:
+            return SkillDetail(**_skill_service().detail(name))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.patch("/skills/{name}", response_model=SkillDetail, dependencies=secure)
+    async def toggle_skill(name: str, request: SkillToggleRequest) -> SkillDetail:
+        try:
+            detail = _skill_service().set_enabled(name, request.enabled)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (SkillError, ValueError) as exc:
+            raise HTTPException(
+                status_code=exc.status if isinstance(exc, SkillError) else 422, detail=str(exc)
+            ) from exc
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "skill.enable" if request.enabled else "skill.disable",
+            None,
+            f"name={name}",
+        )
+        return SkillDetail(**detail)
+
+    @app.post("/skills", response_model=SkillDetail, status_code=201, dependencies=secure)
+    async def create_skill(request: SkillCreateRequest) -> SkillDetail:
+        try:
+            detail = _skill_service().create(
+                name=request.name,
+                description=request.description,
+                when=request.when,
+                pipelines=request.pipelines,
+                version=request.version,
+                body=request.body,
+            )
+        except SkillError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        app.state.store.add_audit(
+            app.state.config.actor, "skill.create", None, f"name={request.name}"
+        )
+        return SkillDetail(**detail)
+
+    @app.put("/skills/{name}", response_model=SkillDetail, dependencies=secure)
+    async def update_skill(name: str, request: SkillUpdateRequest) -> SkillDetail:
+        try:
+            detail = _skill_service().update(
+                name,
+                description=request.description,
+                when=request.when,
+                pipelines=request.pipelines,
+                version=request.version,
+                body=request.body,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except SkillError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        app.state.store.add_audit(app.state.config.actor, "skill.update", None, f"name={name}")
+        return SkillDetail(**detail)
+
+    @app.delete("/skills/{name}", dependencies=secure)
+    async def delete_skill(name: str) -> dict[str, str]:
+        try:
+            result = _skill_service().delete(name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except SkillError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        app.state.store.add_audit(app.state.config.actor, "skill.delete", None, f"name={name}")
+        return result
+
     # -- sessions (durable store §11; graph execution — Этап 1) ----------------
 
     @app.post("/sessions", response_model=SessionCreated, status_code=201, dependencies=secure)
@@ -1319,6 +1465,26 @@ def create_app(
             "session.submit",
             session_id,
             f"mode={session_mode}",
+        )
+        return TaskAccepted()
+
+    @app.post(
+        "/sessions/{session_id}/messages",
+        response_model=TaskAccepted,
+        dependencies=secure,
+    )
+    async def continue_session(session_id: str, request: ContinueRequest) -> TaskAccepted:
+        """Append a follow-up turn to a finished agent session (one dialogue)."""
+        _get_session(app, session_id)
+        try:
+            app.state.service.continue_session(session_id, request.task_text)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "session.message",
+            session_id,
+            "follow-up",
         )
         return TaskAccepted()
 

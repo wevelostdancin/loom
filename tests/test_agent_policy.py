@@ -69,6 +69,24 @@ def test_a_deny_glob_wins_over_an_allow_glob(tmp_path: Path) -> None:
     assert allowed.action is PolicyAction.ALLOW
 
 
+def test_a_database_search_is_free_but_a_download_asks(tmp_path: Path) -> None:
+    from loom.agent.tools.network import NetworkTools
+
+    registry = ToolRegistry()
+    NetworkTools(workspace=tmp_path).register(registry)
+    policy = EffectPolicy(workspace=tmp_path)
+
+    search = policy.check(registry.get("ncbi"), {"action": "search", "term": "CRISPR"})
+    download = policy.check(
+        registry.get("download"),
+        {"source": "uniprot", "identifier": "P38398", "path": "brca1.fa"},
+    )
+
+    assert search.action is PolicyAction.ALLOW
+    assert download.action is PolicyAction.ASK
+    assert "network" in download.findings[0]
+
+
 def test_a_write_can_be_configured_to_ask(tmp_path: Path) -> None:
     policy = EffectPolicy(workspace=tmp_path, ask_effects=frozenset({ToolEffect.WRITE}))
 

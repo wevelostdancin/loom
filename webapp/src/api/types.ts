@@ -395,6 +395,45 @@ export interface TaskAcceptance {
   status: string;
 }
 
+/** One skill in the management list (the body is loaded on demand). */
+export interface SkillItem {
+  name: string;
+  description: string;
+  when: string;
+  pipelines: string[];
+  version: string;
+  source: "bundled" | "user";
+  path: string;
+  enabled: boolean;
+  unknown_pipelines: string[];
+}
+
+export interface SkillDetail extends SkillItem {
+  body: string;
+}
+
+export interface SkillListResponse {
+  skills: SkillItem[];
+  roots: Record<string, string>;
+}
+
+export interface SkillInput {
+  name: string;
+  description: string;
+  when?: string;
+  pipelines?: string[];
+  version?: string;
+  body: string;
+}
+
+export interface SkillUpdateInput {
+  description?: string;
+  when?: string;
+  pipelines?: string[];
+  version?: string;
+  body?: string;
+}
+
 /**
  * Server-published session kinds (`EVENT_KINDS` in `events.py`) plus the
  * assistant-endpoint kind, which is not a session journal event.

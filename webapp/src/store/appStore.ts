@@ -219,9 +219,11 @@ function parseHash(): { sessionId: string | null; tab: TabKey; node: string | nu
       window.location.hash,
     );
   if (!match) return { sessionId: null, tab: "transcript", node: null };
+  const rawTab = match[2] as TabKey | undefined;
   return {
     sessionId: safeDecode(match[1] ?? ""),
-    tab: (match[2] as TabKey | undefined) ?? "transcript",
+    // The graph tab was removed: an old deep link opens the transcript.
+    tab: rawTab === "graph" ? "transcript" : (rawTab ?? "transcript"),
     node: match[3] ? safeDecode(match[3]) : null,
   };
 }
@@ -766,6 +768,20 @@ export const actions = {
           : "Explore-запуск поставлен в очередь",
         "success",
       );
+      return true;
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), "error");
+      return false;
+    }
+  },
+
+  async continueSession(sessionId: string, taskText: string): Promise<boolean> {
+    try {
+      await api.continueSession(sessionId, taskText);
+      await actions.refreshDetail();
+      await actions.refreshSessions();
+      if (!getState().connected) actions.connect(sessionId);
+      toast("Сообщение отправлено", "success");
       return true;
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), "error");

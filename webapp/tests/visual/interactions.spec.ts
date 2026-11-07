@@ -1,7 +1,7 @@
 /**
  * Keyboard and pointer interactions that screenshots cannot prove: the
- * command palette, the shortcuts sheet, graph selection/deep link, and the
- * density preference surviving a reload.
+ * command palette, the shortcuts sheet, and the density preference surviving
+ * a reload.
  */
 
 import AxeBuilder from "@axe-core/playwright";
@@ -21,12 +21,11 @@ test("command palette filters and navigates", async ({ page }) => {
   await page.getByRole("button", { name: "Команды" }).click();
   const input = page.getByRole("combobox", { name: "Поиск команд" });
   await expect(input).toBeFocused();
-  await input.fill("граф");
-  await expect(page.getByRole("option", { name: /Граф/ })).toBeVisible();
+  await input.fill("скиллы");
+  await expect(page.getByRole("option", { name: /Скиллы/ })).toBeVisible();
   await page.keyboard.press("Enter");
   await expect(page.getByRole("dialog", { name: "Команды" })).toHaveCount(0);
-  await expect(page.locator(".graph-view")).toBeVisible();
-  expect(await page.evaluate(() => location.hash)).toContain("/graph");
+  await expect(page.getByRole("heading", { name: "Скиллы" })).toBeVisible();
 });
 
 test("? opens the shortcut sheet and Escape closes it", async ({ page }) => {
@@ -35,24 +34,9 @@ test("? opens the shortcut sheet and Escape closes it", async ({ page }) => {
   await page.keyboard.type("?");
   const dialog = page.getByRole("dialog", { name: "Горячие клавиши" });
   await expect(dialog).toBeVisible();
-  await expect(dialog.getByText("Сбросить масштаб")).toBeVisible();
+  await expect(dialog.getByText("Скиллы")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
-});
-
-test("graph selection opens the inspector and deep-links, Escape clears", async ({ page }) => {
-  await page.goto(`/#/s/${DONE_ID}/graph`);
-  await page.locator(".graph-view").waitFor();
-  const node = page.locator('[role="treeitem"]').filter({ hasText: "Параметры" }).first();
-  await node.click();
-  const inspector = page.locator(".graph-inspector");
-  await expect(inspector).toBeVisible();
-  await expect(inspector.getByText("Параметры").first()).toBeVisible();
-  expect(await page.evaluate(() => location.hash)).toContain("node=");
-
-  await page.keyboard.press("Escape");
-  await expect(inspector).toHaveCount(0);
-  expect(await page.evaluate(() => location.hash)).not.toContain("node=");
 });
 
 test("compact density applies and survives a reload", async ({ page }) => {
@@ -74,8 +58,8 @@ test("g b sequence navigates to batches", async ({ page }) => {
 });
 
 test("skip link focuses main without rewriting the session hash", async ({ page }) => {
-  await page.goto(`/#/s/${DONE_ID}/graph`);
-  await page.locator(".graph-view").waitFor();
+  await page.goto(HASH);
+  await page.locator(".tx").waitFor();
   const before = await page.evaluate(() => location.hash);
   await page.locator(".skip-link").focus();
   await page.keyboard.press("Enter");
@@ -95,14 +79,6 @@ test("shortcut sheet keeps Tab inside the dialog", async ({ page }) => {
   expect(await dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true);
 });
 
-test("Escape clears a deep-linked graph node without focusing the canvas", async ({ page }) => {
-  await page.goto(`/#/s/${DONE_ID}/graph?node=approve_params`);
-  await expect(page.locator(".graph-inspector")).toBeVisible();
-  await page.keyboard.press("Escape");
-  await expect(page.locator(".graph-inspector")).toHaveCount(0);
-  expect(await page.evaluate(() => location.hash)).not.toContain("node=");
-});
-
 test("IME composition Escape does not close the palette", async ({ page }) => {
   await page.goto(HASH);
   await page.getByRole("button", { name: "Команды" }).click();
@@ -119,22 +95,6 @@ test("IME composition Escape does not close the palette", async ({ page }) => {
 test("malformed launch token does not hang the boot screen", async ({ page }) => {
   await page.goto("/#token=%");
   await expect(page.locator(".welcome, .login-card").first()).toBeVisible();
-});
-
-test("malformed node deep link keeps the app authenticated", async ({ page }) => {
-  await page.goto(`/#/s/${DONE_ID}/graph?node=%`);
-  await expect(page.locator(".graph-view")).toBeVisible();
-  await expect(page.locator(".login-card")).toHaveCount(0);
-});
-
-test("mid-session hash change keeps the graph node and hash", async ({ page }) => {
-  await page.goto(HASH);
-  await page.locator(".tx").waitFor();
-  await page.evaluate((id) => {
-    window.location.hash = `#/s/${id}/graph?node=approve_params`;
-  }, DONE_ID);
-  await expect(page.locator(".graph-inspector")).toBeVisible();
-  expect(await page.evaluate(() => location.hash)).toContain("node=approve_params");
 });
 
 test("report 401 expires the session", async ({ page }) => {
@@ -323,69 +283,6 @@ test("HITL heading does not render as a text field", async ({ page }) => {
   const title = page.locator(".tx-hitl-title");
   await expect(title).toBeFocused();
   expect(await title.evaluate((element) => getComputedStyle(element).outlineStyle)).toBe("none");
-});
-
-test("graph opens at a legible scale with no card text collisions", async ({ page }) => {
-  await page.goto(`/#/s/${DONE_ID}/graph`);
-  await page.locator(".graph-stage").waitFor();
-  const metrics = await page.evaluate(() => {
-    const stage = document.querySelector<HTMLElement>(".graph-stage");
-    const layer = document.querySelector<HTMLElement>(".graph-layer");
-    if (!stage || !layer) return null;
-    const stageRect = stage.getBoundingClientRect();
-    const matrix = new DOMMatrixReadOnly(getComputedStyle(layer).transform);
-    const nodes = [...layer.querySelectorAll<HTMLElement>(".gnode")].map((node) =>
-      node.getBoundingClientRect(),
-    );
-    return {
-      scale: matrix.a,
-      stage: {
-        top: stageRect.top,
-        bottom: stageRect.bottom,
-        left: stageRect.left,
-        right: stageRect.right,
-      },
-      content: {
-        top: Math.min(...nodes.map((rect) => rect.top)),
-        bottom: Math.max(...nodes.map((rect) => rect.bottom)),
-        left: Math.min(...nodes.map((rect) => rect.left)),
-        right: Math.max(...nodes.map((rect) => rect.right)),
-      },
-    };
-  });
-  expect(metrics, "graph rendered").not.toBeNull();
-  if (!metrics) throw new Error("graph rendered no nodes");
-  expect(metrics.scale, "unrounded fit scale").toBeGreaterThanOrEqual(0.95);
-  expect(metrics.content.top, "top node inside the stage").toBeGreaterThanOrEqual(
-    metrics.stage.top,
-  );
-  expect(metrics.content.bottom, "bottom node inside the stage").toBeLessThanOrEqual(
-    metrics.stage.bottom,
-  );
-  expect(metrics.content.left, "left node inside the stage").toBeGreaterThanOrEqual(
-    metrics.stage.left,
-  );
-  expect(metrics.content.right, "right node inside the stage").toBeLessThanOrEqual(
-    metrics.stage.right,
-  );
-
-  const badCards = await page.locator(".gnode").evaluateAll((nodes) =>
-    nodes.flatMap((node) => {
-      const title = node.querySelector<HTMLElement>(".gnode-title");
-      const meta = node.querySelector<HTMLElement>(".gnode-meta");
-      if (!title || !meta) return [];
-      const range = document.createRange();
-      range.selectNodeContents(title);
-      const textRect = range.getBoundingClientRect();
-      const metaRect = meta.getBoundingClientRect();
-      const problems = [];
-      if (textRect.bottom > metaRect.top + 0.5) problems.push("line overlaps status");
-      if (title.scrollWidth > title.clientWidth + 1) problems.push("ellipsized");
-      if (title.scrollHeight > title.clientHeight + 1) problems.push("vertically clipped");
-      return problems.length ? [{ label: title.textContent, problems }] : [];
-    }),
-  );
-  expect(badCards, "every graph title fits above its status line").toEqual([]);
 });
 
 test("completion translates the verdict and folds cost into details", async ({ page }) => {

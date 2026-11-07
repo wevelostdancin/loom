@@ -30,6 +30,10 @@ import type {
   SessionState,
   SessionStatus,
   SessionSummary,
+  SkillDetail,
+  SkillInput,
+  SkillListResponse,
+  SkillUpdateInput,
   TaskAcceptance,
   Verdict,
 } from "./types";
@@ -144,6 +148,12 @@ export const api = {
     request<TaskAcceptance>(`/sessions/${encodeURIComponent(id)}/task`, {
       method: "POST",
       body: JSON.stringify(body),
+    }),
+
+  continueSession: (id: string, taskText: string) =>
+    request<TaskAcceptance>(`/sessions/${encodeURIComponent(id)}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ task_text: taskText }),
     }),
 
   llmSettings: () => request<LlmSettingsView>("/settings/llm"),
@@ -288,6 +298,33 @@ export const api = {
     request<{ batch_id: string; session_ids: string[] }>("/batch", {
       method: "POST",
       body: JSON.stringify({ analysis_yamls: analysisYamls }),
+    }),
+
+  skills: () => request<SkillListResponse>("/skills"),
+
+  skill: (name: string) => request<SkillDetail>("/skills/" + encodeURIComponent(name)),
+
+  createSkill: (body: SkillInput) =>
+    request<SkillDetail>("/skills", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  updateSkill: (name: string, body: SkillUpdateInput) =>
+    request<SkillDetail>("/skills/" + encodeURIComponent(name), {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+
+  toggleSkill: (name: string, enabled: boolean) =>
+    request<SkillDetail>("/skills/" + encodeURIComponent(name), {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    }),
+
+  deleteSkill: (name: string) =>
+    request<{ deleted: string; trash: string }>("/skills/" + encodeURIComponent(name), {
+      method: "DELETE",
     }),
 };
 

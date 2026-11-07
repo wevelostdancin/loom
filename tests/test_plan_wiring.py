@@ -1380,8 +1380,9 @@ def test_session_runtime_records_the_agent_and_graph_decisions(tmp_path: Path) -
 
     assert session_runtime(config, agent_mode="auto", chain=None) == "agent"
     assert session_runtime(config, agent_mode="manual", chain=None) == "agent"
-    # Explore keeps the gated graph; a chain is planned execution.
-    assert session_runtime(config, agent_mode="explore", chain=None) == "graph"
+    # Explore is an agent mode (research first, compute behind approval).
+    assert session_runtime(config, agent_mode="explore", chain=None) == "agent"
+    # A chain is planned execution and stays on the graph runtime.
     assert session_runtime(config, agent_mode="auto", chain="demo") == "graph"
     # The deployment switch wins over the operator's mode.
     from loom.core.config import LoomConfig
@@ -1523,7 +1524,8 @@ def test_the_api_records_the_runtime_at_creation_and_enqueue(tmp_path: Path) -> 
             json={"task_text": "посчитай QC", "agent_mode": "explore"},
         )
         assert gated.status_code == 201, gated.text
-        assert app.state.store.get_session(gated.json()["session_id"])["runtime"] == "graph"
+        # Explore is an agent mode: research first, compute behind approval.
+        assert app.state.store.get_session(gated.json()["session_id"])["runtime"] == "agent"
 
         # A manifest that names a chain is planned execution, not the loop: the
         # enqueue path corrects the marker written at creation.

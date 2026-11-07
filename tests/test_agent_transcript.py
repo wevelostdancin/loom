@@ -380,7 +380,7 @@ def test_the_tool_result_is_written_with_the_same_call_id_before_the_next_call(
     assert [entry.role for entry in first] == ["system", "user"]
     answers = [entry for entry in second if entry.role == "tool"]
     assert [entry.tool_call_id for entry in answers] == ["call_a"]
-    assert "looked" in answers[0].content
+    assert "ran" in answers[0].content
 
 
 def test_a_pause_never_leaves_an_unanswered_call(tmp_path: Path) -> None:

@@ -5,7 +5,6 @@ import { Icon } from "./Icons";
 
 export const TABS: { key: TabKey; label: string }[] = [
   { key: "transcript", label: "Ход" },
-  { key: "graph", label: "Граф" },
   { key: "report", label: "Отчёт" },
   { key: "cost", label: "Токены" },
   { key: "observations", label: "Наблюдения" },
@@ -30,12 +29,15 @@ export function Header({
   onJumpToNow,
   mode,
   agentMode,
+  analysis,
 }: {
   title: string | null;
   status: SessionStatus | null;
   sessionId: string | null;
   mode?: RunMode | null;
   agentMode?: AgentMode | null;
+  /** False for a conversation: report/cost/observations tabs are hidden. */
+  analysis?: boolean | null;
   updatedAt: string | null;
   connected: boolean;
   tab: TabKey;
@@ -54,6 +56,9 @@ export function Header({
 }) {
   const canStop = status === "running" || status === "waiting_hitl" || status === "pending";
   const canJump = canStop;
+  // A conversation has no report, no cost view and no observations: only the
+  // chat itself. Pipeline sessions keep the full inspector.
+  const tabs = analysis === false ? TABS.filter((item) => item.key === "transcript") : TABS;
   return (
     <header className="main-head">
       <button
@@ -69,7 +74,7 @@ export function Header({
         <Icon name="menu" />
       </button>
       <div className="main-title-wrap">
-        {sessionId && (tab === "transcript" || tab === "graph") ? (
+        {sessionId && tab === "transcript" ? (
           <h1 className="main-title" title={title ?? "Loom"}>
             {title ?? "Loom"}
           </h1>
@@ -145,7 +150,7 @@ export function Header({
       </div>
       {sessionId ? (
         <div className="header-tabs" role="tablist" aria-label="Представление анализа">
-          {TABS.map((item) => (
+          {tabs.map((item) => (
             <button
               key={item.key}
               type="button"
@@ -159,9 +164,9 @@ export function Header({
               onKeyDown={(event) => {
                 if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
                 event.preventDefault();
-                const index = TABS.findIndex((entry) => entry.key === item.key);
+                const index = tabs.findIndex((entry) => entry.key === item.key);
                 const delta = event.key === "ArrowRight" ? 1 : -1;
-                const next = TABS[(index + delta + TABS.length) % TABS.length];
+                const next = tabs[(index + delta + tabs.length) % tabs.length];
                 if (next) {
                   onTab(next.key);
                   window.setTimeout(() => document.getElementById(`tab-${next.key}`)?.focus(), 0);

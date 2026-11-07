@@ -18,6 +18,7 @@ from typing import Any
 from loom.agent.budget import Budget, BudgetExceeded
 from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS, apply_output_budget
 from loom.agent.policy import ApprovalRequired, EffectPolicy, PolicyAction, PolicyDecision
+from loom.agent.tools.ask import QuestionRequired
 from loom.agent.tools.base import TOOL_ERROR, ToolDispatcher, ToolRegistry, ToolResult
 from loom.agent.transcript import TOOL, TranscriptEntry
 
@@ -267,6 +268,7 @@ def run_loop(
                     "action": "final",
                     "outcome": "ok",
                     "rationale": decision.thought,
+                    "final": decision.final,
                     "cost_usd": decision.cost_usd,
                     "skill": skill,
                 }
@@ -364,6 +366,10 @@ def run_loop(
                 raise ApprovalRequired(payload)
         try:
             result = dispatcher.run(spec, decision.arguments)
+        except QuestionRequired as question:
+            # A question is a pause, not a result: the drive persists the gate
+            # and answers this exact call on resume.
+            raise QuestionRequired(question.questions, call_id=decision.tool_call_id) from question
         except Exception as exc:  # a tool bug is an observation, not a crash
             result = ToolResult(ok=False, error_code=TOOL_ERROR, error=f"{tool} failed: {exc}")
         if spill is not None:

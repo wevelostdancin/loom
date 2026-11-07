@@ -714,27 +714,35 @@ def _execute_plan(
 
 
 def _deferred_calls(store: Any, session_id: str) -> frozenset[str]:
-    """Calls whose answer waits for an operator effect approval.
+    """Calls whose answer waits for an operator decision.
 
-    Such a call is intentionally unanswered: recovery must not reconcile it
-    from the ledger (which would report "not executed") and must not fail the
-    session. The resumed drive executes the approved call exactly once.
+    Two kinds are intentionally unanswered: an effect approval (the resumed
+    drive executes the approved call once) and an ask_user question (the resumed
+    drive appends the operator's answer). Recovery must not reconcile either
+    from the ledger, which would report "not executed" and lose the gate.
     """
-    payload = store.get_fact(session_id, "effect_approval")
-    if payload is None:
-        # Before the operator decides, the gate is the pending row; after the
-        # decision the row is cleared and the fact carries the call id.
-        pending = store.get_pending(session_id)
-        if not pending or str(pending.get("type")) != "effect_approval":
-            return frozenset()
-        try:
-            payload = json.loads(str(pending.get("content") or "{}"))
-        except json.JSONDecodeError:
-            return frozenset()
-    if not isinstance(payload, dict) or payload.get("resolved"):
-        return frozenset()
-    call_id = payload.get("call_id")
-    return frozenset({call_id}) if isinstance(call_id, str) and call_id else frozenset()
+    deferred: set[str] = set()
+    for fact_kind, pending_type in (
+        ("effect_approval", "effect_approval"),
+        ("agent_answer", "agent_question"),
+    ):
+        payload = store.get_fact(session_id, fact_kind)
+        if payload is None:
+            # Before the operator decides, the gate is the pending row; after
+            # the decision the row is cleared and the fact carries the call id.
+            pending = store.get_pending(session_id)
+            if not pending or str(pending.get("type")) != pending_type:
+                continue
+            try:
+                payload = json.loads(str(pending.get("content") or "{}"))
+            except json.JSONDecodeError:
+                continue
+        if not isinstance(payload, dict) or payload.get("resolved"):
+            continue
+        call_id = payload.get("call_id")
+        if isinstance(call_id, str) and call_id:
+            deferred.add(call_id)
+    return frozenset(deferred)
 
 
 def _reconcile_transcript(

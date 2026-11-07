@@ -109,6 +109,8 @@ FACT_KINDS = frozenset(
         "agent_state",
         # The operator's approve/reject of a tool effect (agent hardening).
         "effect_approval",
+        # The operator's answer to an ask_user question (agent conversation).
+        "agent_answer",
         "profile_report",
         "sequence_compatibility",
         "decision",

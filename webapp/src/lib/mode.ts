@@ -29,9 +29,9 @@ export const AGENT_MODE_LABEL: Record<AgentMode, string> = {
 };
 
 export const AGENT_MODE_HINT: Record<AgentMode, string> = {
-  auto: "Агент пройдёт задачу целиком и отчитается один раз.",
+  auto: "Агент пройдёт задачу целиком и отчитается один раз; данные можно не указывать.",
   manual: "Агент останавливается после профиля и каждого шага — вы подтверждаете.",
-  explore: "Разведка: выбор пайплайна подтверждает человек, verdict не заявляется.",
+  explore: "Разведка: читает данные и публичные базы, спрашивает; run_plan — после подтверждения.",
 };
 
 export function agentModeOf(value: string | null | undefined): AgentMode {

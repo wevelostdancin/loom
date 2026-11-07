@@ -94,6 +94,8 @@ RUN uv sync --frozen --no-install-project \
 COPY loom ./loom
 COPY web ./web
 COPY pipelines ./pipelines
+# Bundled skills (docs/agent-auto.md §7): the agent's catalog and the Skills UI.
+COPY skills ./skills
 COPY references ./references
 # One-click synthetic demo (POST /demo reads examples/synthetic-rnaseq).
 COPY examples ./examples

@@ -229,7 +229,7 @@ describe("buildTranscript — completion", () => {
   });
 
   it("maps a cancelled done event to a cancelled completion", () => {
-    const events = [ev(1, "done", { status: "cancelled" }, T1)];
+    const events = [ev(1, "done", { status: "cancelled", analysis: true }, T1)];
     const items = buildTranscript(events, foldEvents(events), { status: "running" });
     expect(items[0]).toMatchObject({ type: "completion", status: "cancelled" });
   });
@@ -241,7 +241,7 @@ describe("buildTranscript — completion", () => {
   });
 
   it("reads the refusal from a done frame when the summary still says running", () => {
-    const events = [ev(1, "done", { status: "refused" }, T1)];
+    const events = [ev(1, "done", { status: "refused", analysis: true }, T1)];
     const items = buildTranscript(events, foldEvents(events), { status: "running" });
     expect(items[0]).toMatchObject({ type: "completion", status: "refused" });
   });
@@ -569,5 +569,40 @@ describe("buildTranscript — warnings and recovery", () => {
     ]);
     expect(recovery.steps[0]?.label).toContain("agent");
     expect(recovery.steps[0]?.label).not.toBe("recovery_started");
+  });
+});
+
+describe("buildTranscript — conversation", () => {
+  it("renders the final answer as an assistant message, not a report card", () => {
+    const events = [
+      ev(1, "agent_step", {
+        tool: "read_file",
+        action: "read_file",
+        rationale: "прочитаю файл",
+        arguments: { path: "notes.md" },
+        observation: "ok",
+      }),
+      ev(2, "agent_step", { action: "final", final: "привет, вот ответ" }),
+      ev(3, "done", { status: "done", analysis: false }),
+    ];
+    const fold = foldEvents(events);
+    const items = buildTranscript(events, fold, { status: "done", task_text: "привет" });
+
+    expect(types(items)).toEqual(["user", "agent", "assistant"]);
+    expect(items[2]).toMatchObject({ type: "assistant", text: "привет, вот ответ" });
+    expect(fold.analysis).toBe(false);
+  });
+
+  it("keeps the completion card for an analysis", () => {
+    const events = [
+      ev(1, "agent_step", { tool: "run_plan", action: "run_plan", observation: "ok" }),
+      ev(2, "agent_step", { action: "final", final: "анализ готов" }),
+      ev(3, "done", { status: "done", analysis: true }),
+    ];
+    const fold = foldEvents(events);
+    const items = buildTranscript(events, fold, { status: "done", task_text: "QC" });
+
+    expect(types(items)).toEqual(["user", "agent", "assistant", "completion"]);
+    expect(fold.analysis).toBe(true);
   });
 });

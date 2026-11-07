@@ -51,7 +51,11 @@ services:
       - LOOM_AGENT_LOOP=1
       - LOOM_AGENT_MODE=auto
       - LOOM_AGENT_PROFILING=1
-      - LOOM_AGENT_MAX_STEPS=24
+      # A conversation turn is not a single analysis: allow a longer research
+      # loop and a larger per-turn budget than the conservative code default.
+      - LOOM_AGENT_MAX_STEPS=80
+      - LOOM_AGENT_MAX_USD=5
+      - LOOM_AGENT_MAX_MINUTES=240
     volumes:
       - loom-data:/data
       # Read-only synthetic FASTQ of the live demo (LOOM_DATA_ROOTS=/data makes
@@ -86,11 +90,18 @@ services:
       - LOOM_NEXTFLOW_WORK_DIR=/data/loom_work
       # Same shared sqlite queue DB as the api service (see above).
       - LOOM_DB_PATH=/data/loom.db
+      # The worker drives the sessions, so it needs the same data roots the
+      # API advertises; otherwise the agent sees "no data roots" and the
+      # DataPicker/roots disagree with the running loop.
+      - LOOM_DATA_ROOTS=/data
+      - LOOM_ACTOR=${LOOM_ACTOR:-pilot}
       # Agent runtime: the worker drives the sessions (see the api service).
       - LOOM_AGENT_LOOP=1
       - LOOM_AGENT_MODE=auto
       - LOOM_AGENT_PROFILING=1
-      - LOOM_AGENT_MAX_STEPS=24
+      - LOOM_AGENT_MAX_STEPS=80
+      - LOOM_AGENT_MAX_USD=5
+      - LOOM_AGENT_MAX_MINUTES=240
     volumes:
       - loom-data:/data
       # Read-only synthetic FASTQ of the live demo (see the api service).

@@ -8,6 +8,8 @@ import {
   type MutableRefObject,
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 import type { FoldResult } from "../lib/events";
 import { formatVerdict, plural } from "../lib/format";
@@ -15,6 +17,7 @@ import {
   activeStage,
   buildTranscript,
   type AgentItem,
+  type AssistantItem,
   type StageGroupItem,
   type TranscriptItem,
   type VerdictItem,
@@ -52,6 +55,17 @@ const VIRTUALIZE_ABOVE = 200;
 const STAGE_HEADER = 32;
 const STEP_ROW = 28;
 const ROW_GAP = 20;
+
+const AssistantMessage = memo(function AssistantMessage({ item }: { item: AssistantItem }) {
+  return (
+    <div className="tx-assistant">
+      <div className="tx-assistant-body">
+        <ReactMarkdown remarkPlugins={[remarkGfm]}>{item.text}</ReactMarkdown>
+      </div>
+      {item.clock ? <time className="tx-assistant-clock">{item.clock}</time> : null}
+    </div>
+  );
+});
 
 const VerdictRow = memo(function VerdictRow({ item }: { item: VerdictItem }) {
   return (
@@ -252,6 +266,8 @@ export function Transcript({
       switch (item.type) {
         case "user":
           return <Turn item={item} />;
+        case "assistant":
+          return <AssistantMessage item={item} />;
         case "stage":
           return (
             <StepGroup

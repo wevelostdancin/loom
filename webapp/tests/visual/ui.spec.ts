@@ -50,13 +50,12 @@ const SCENES: Scene[] = [
   scene("transcript-hitl", ".tx-hitl", "Утвердить параметры", {
     hash: hash("transcript", WAIT_ID),
   }),
-  // "2 процесса" comes from the pipeline_progress events, not the chrome.
-  scene("graph", ".graph-view", "2 процесса", { hash: hash("graph") }),
   scene("report", ".report", "Значимых генов", { hash: hash("report") }),
   scene("cost", ".cost-view", "deepseek", { hash: hash("cost") }),
   scene("observations", ".obs-view", "из кэша", { hash: hash("observations") }),
   scene("batch", ".main-body", "batch-7f21", { nav: "Партии" }),
   scene("pipelines", ".main-body", "rnaseq-de", { nav: "Пайплайны" }),
+  scene("skills", ".sv", "fastq-qc", { nav: "Скиллы" }),
   scene("settings", '[role="dialog"]', "Внешний вид", {
     hash: hash("transcript"),
     click: "Настройки",

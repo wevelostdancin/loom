@@ -43,8 +43,35 @@ const data = JSON.parse(read("data.json")) as {
   batches: BatchSummary[];
   batchItems: BatchItem[];
 };
+/** Skills are small enough to inline: no fixture file is needed. */
+const SKILLS = [
+  {
+    name: "fastq-qc",
+    description: "Read-level QC of FASTQ before assembly",
+    when: "Short reads",
+    pipelines: ["fastq-qc-local"],
+    version: "1",
+    source: "bundled" as const,
+    path: "/app/skills/fastq-qc/SKILL.md",
+    enabled: true,
+    unknown_pipelines: [],
+  },
+  {
+    name: "my-qc",
+    description: "My own QC recipe",
+    when: "FASTQ arrives",
+    pipelines: [],
+    version: "1",
+    source: "user" as const,
+    path: "/home/loom/.loom/skills/my-qc/SKILL.md",
+    enabled: false,
+    unknown_pipelines: [],
+  },
+];
+
 /** Paths the SPA owns; everything else is a static asset. */
-const API_PATH = /^\/(auth|sessions|pipelines|batches|batch|settings|health|ready|metrics)\b/;
+const API_PATH =
+  /^\/(auth|sessions|pipelines|batches|batch|settings|health|ready|metrics|skills)\b/;
 
 const BATCH_ID = data.batches[0]?.batch_id ?? "batch-7f21";
 
@@ -153,6 +180,18 @@ export async function stubApi(
       return json(route, view);
     }
     if (pathname === "/pipelines") return json(route, { entries: data.pipelines, errors: [] });
+    if (pathname === "/skills") {
+      return json(route, {
+        skills: SKILLS,
+        roots: { bundled: "/app/skills", user: "/home/loom/.loom/skills" },
+      });
+    }
+    if (pathname.startsWith("/skills/")) {
+      const name = decodeURIComponent(pathname.slice("/skills/".length));
+      const skill = SKILLS.find((item) => item.name === name);
+      if (!skill) return json(route, { detail: "skill not found" }, 404);
+      return json(route, { ...skill, body: "# Когда применять\n\nТекст скилла." });
+    }
     if (pathname === "/batches") return json(route, { items: data.batches });
     if (pathname === `/batch/${BATCH_ID}/items`) {
       return json(route, { batch_id: BATCH_ID, items: data.batchItems });

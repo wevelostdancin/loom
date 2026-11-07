@@ -177,28 +177,17 @@
 /* Entry 1 of the ledger. The left rule is neutral here; the gate uses amber,
  * the result uses green — one anatomy, the rule carries the state. */
 .tx-brief {
-  padding: 12px 16px 14px;
-  border-left: 2px solid var(--loom-border-3);
-  border-radius: var(--loom-r-md);
-  background: var(--loom-bg-l1);
-}
-
-.tx-brief-head {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-  margin-bottom: 4px;
-}
-
-.tx-brief-label {
-  font-size: var(--loom-fs-caption);
-  line-height: var(--loom-lh-caption);
-  font-weight: 500;
-  color: var(--loom-label-3);
+  max-width: min(680px, 86%);
+  margin-left: auto;
+  padding: 10px 14px 8px;
+  border-radius: 16px 16px 4px 16px;
+  background: var(--loom-bubble);
 }
 
 .tx-brief-clock {
-  margin-left: auto;
+  display: block;
+  margin-top: 2px;
+  text-align: right;
   font-family: var(--loom-font-code);
   font-size: var(--loom-fs-micro);
   line-height: var(--loom-lh-micro);
@@ -214,6 +203,108 @@
   line-height: var(--loom-lh-reading);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------- assistant */
+
+/* The model's answer is a chat message, not a result card: no green rule, no
+ * "analysis finished" chrome. Markdown is rendered because the model writes it. */
+.tx-assistant {
+  display: grid;
+  gap: 4px;
+  padding: 2px 0 2px 2px;
+}
+
+.tx-assistant-body {
+  max-width: var(--loom-measure-reading);
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-reading);
+  line-height: var(--loom-lh-reading);
+  overflow-wrap: anywhere;
+}
+
+.tx-assistant-body > :first-child {
+  margin-top: 0;
+}
+
+.tx-assistant-body > :last-child {
+  margin-bottom: 0;
+}
+
+.tx-assistant-body p,
+.tx-assistant-body ul,
+.tx-assistant-body ol,
+.tx-assistant-body pre,
+.tx-assistant-body blockquote,
+.tx-assistant-body table {
+  margin: 0 0 10px;
+}
+
+.tx-assistant-body h1,
+.tx-assistant-body h2,
+.tx-assistant-body h3 {
+  margin: 16px 0 8px;
+  font-size: var(--loom-fs-title);
+  line-height: var(--loom-lh-title);
+}
+
+.tx-assistant-body ul,
+.tx-assistant-body ol {
+  padding-left: 22px;
+}
+
+.tx-assistant-body li + li {
+  margin-top: 4px;
+}
+
+.tx-assistant-body a {
+  color: var(--loom-link);
+  text-underline-offset: 2px;
+}
+
+.tx-assistant-body code {
+  padding: 1px 4px;
+  border-radius: var(--loom-r-xs);
+  background: var(--loom-code-inline);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-code);
+}
+
+.tx-assistant-body pre {
+  padding: 10px 12px;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-code-bg);
+  overflow: auto;
+}
+
+.tx-assistant-body pre code {
+  padding: 0;
+  background: transparent;
+}
+
+.tx-assistant-body blockquote {
+  padding-left: 12px;
+  border-left: 2px solid var(--loom-border-3);
+  color: var(--loom-label-2);
+}
+
+.tx-assistant-body table {
+  border-collapse: collapse;
+  font-size: var(--loom-fs-caption);
+}
+
+.tx-assistant-body th,
+.tx-assistant-body td {
+  padding: 4px 8px;
+  border: 0.5px solid var(--loom-border-2);
+  text-align: left;
+}
+
+.tx-assistant-clock {
+  color: var(--loom-label-caption);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-micro);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ------------------------------------------------------- step group */
@@ -731,6 +822,81 @@
   font-size: var(--loom-fs-ui);
   line-height: var(--loom-lh-ui);
   color: var(--loom-label-2);
+}
+
+.tx-questions {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.tx-question {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l1);
+  box-shadow: inset 0 0 0 1px var(--loom-border-2);
+}
+
+.tx-question-text {
+  padding: 0;
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-body);
+  font-weight: 600;
+  line-height: var(--loom-lh-body);
+}
+
+.tx-question-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: var(--loom-r-sm);
+  cursor: pointer;
+}
+
+.tx-question-option:hover {
+  background: var(--loom-hover);
+}
+
+.tx-question-option[data-selected="true"] {
+  background: var(--loom-accent-weak);
+  box-shadow: inset 0 0 0 1px var(--loom-accent);
+}
+
+.tx-question-option input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--loom-accent);
+}
+
+.tx-question-free {
+  display: grid;
+  gap: 4px;
+  margin-top: 2px;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+}
+
+.tx-question-free input {
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 0.5px solid var(--loom-border-2);
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-input-bg);
+  color: var(--loom-label-1);
+  font: inherit;
+}
+
+.tx-question-free input:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: 1px;
 }
 
 .tx-hitl-cands {

@@ -43,6 +43,8 @@ _BY_TYPE: dict[str, InteractionType] = {
     "interrupted_run": InteractionType.CORRECTION,
     # A verified run whose exit code was lost: accept it explicitly, or cancel.
     "verified_without_exit_code": InteractionType.APPROVAL,
+    # The agent needs a decision or a missing fact from the operator.
+    "agent_question": InteractionType.CHOICE,
 }
 
 

@@ -58,6 +58,12 @@ export interface FoldResult {
   processes: ProcessProgress[];
   finished: boolean;
   /**
+   * Whether the session performed an analysis (a plan/run exists). `null`
+   * while the journal has no terminal event; `false` means the session was a
+   * conversation and has no report.
+   */
+  analysis: boolean | null;
+  /**
    * Percent of the planned chain finished so far (S6a), or `null` when the
    * journal carries no percent. The chain strip turns determinate only with a
    * real number: an invented 0% would claim knowledge the journal lacks.
@@ -273,6 +279,10 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
   let verdict: Verdict | null = null;
   let error: string | null = null;
   let finished = false;
+  let analysis: boolean | null = null;
+  // Old journals predate the done.analysis flag: infer an analysis from the
+  // events that only a pipeline run emits.
+  let sawAnalysis = false;
   let progress: number | null = null;
 
   const mark = (id: string, status: NodeStatus, detail?: string | null) => {
@@ -284,6 +294,15 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
 
   for (const event of events) {
     const payload = event.payload ?? {};
+    if (
+      event.kind === "stage" ||
+      event.kind === "pipeline_progress" ||
+      event.kind === "verdict" ||
+      event.kind === "intervention" ||
+      (event.kind === "agent_step" && ["run_plan", "read_run"].includes(str(payload.tool) ?? ""))
+    ) {
+      sawAnalysis = true;
+    }
     switch (event.kind) {
       case "stage":
       case "agent_step": {
@@ -369,6 +388,7 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
       }
       case "done": {
         finished = true;
+        analysis = typeof payload.analysis === "boolean" ? payload.analysis : sawAnalysis;
         for (const node of graph.nodes) {
           if (node.status !== "idle" && node.status !== "error") node.status = "done";
         }
@@ -396,6 +416,7 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
     error,
     processes: [...processes.values()],
     finished,
+    analysis: analysis ?? sawAnalysis,
     progress,
   };
 }

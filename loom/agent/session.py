@@ -120,6 +120,9 @@ def run_agent_session(
                 "run_id": row.get("run_id"),
                 "error_code": row.get("error_code"),
                 "full_output": row.get("full_output"),
+                # The final answer is a chat message, not a tool observation:
+                # the transcript renders it as the assistant turn.
+                "final": row.get("final"),
             },
         )
 

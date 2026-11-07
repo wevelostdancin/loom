@@ -353,6 +353,13 @@ def test_the_model_sees_the_summary_plus_a_reference_not_the_full_output() -> No
     assert run.observations[0].endswith("[full output: artifacts/read-1.txt]")
 
 
+def test_a_summary_does_not_hide_the_tool_output() -> None:
+    """The journal summary is metadata; the model still needs the answer body."""
+    result = ToolResult(ok=True, output='{"ids":[1,2]}', summary="ncbi search: 13 characters")
+
+    assert result.observation == '{"ids":[1,2]}'
+
+
 def test_a_full_output_reference_never_echoes_the_body() -> None:
     big = "x" * 50_000
 
