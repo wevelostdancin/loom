@@ -425,6 +425,50 @@ textarea::placeholder {
   padding: 8px 0 12px;
 }
 
+/* Context-first composer: the @path / /skill list floats over the textarea. */
+.composer-suggest {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 240px;
+  margin: 0 0 6px;
+  padding: 4px;
+  overflow: auto;
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-prominent);
+}
+
+.composer-suggest-item {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--loom-r-sm);
+  background: transparent;
+  color: var(--loom-label-1);
+  text-align: left;
+  cursor: pointer;
+}
+
+.composer-suggest-item[aria-selected="true"] {
+  background: var(--loom-active);
+}
+
+.composer-suggest-label {
+  flex: none;
+  font-size: var(--loom-fs-caption);
+}
+
+.composer-suggest-hint {
+  overflow: hidden;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .composer {
   position: relative;
   padding: 10px 12px 8px;

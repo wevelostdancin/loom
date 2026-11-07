@@ -1,11 +1,38 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 
-import type { AgentMode } from "../api/types";
+import { api } from "../api/client";
+import type { AgentMode, SkillItem } from "../api/types";
 import { AGENT_MODES, AGENT_MODE_HINT, AGENT_MODE_LABEL } from "../lib/mode";
 import { actions, useAppState } from "../store/appStore";
 import { DataPicker } from "./DataPicker";
 import { Icon } from "./Icons";
 import { SessionCards } from "./SessionCards";
+
+export interface ComposerSuggestion {
+  kind: "path" | "skill";
+  start: number;
+  query: string;
+}
+
+/** The `@path` or `/skill` token the caret is inside, if any. */
+export function detectSuggestion(text: string, caret: number): ComposerSuggestion | null {
+  const before = text.slice(0, Math.max(0, Math.min(caret, text.length)));
+  const match = /(^|\s)([@/])([^\s@/]*)$/.exec(before);
+  if (!match) return null;
+  const prefix = match[2] ?? "";
+  const query = (match[3] ?? "").toLowerCase();
+  return {
+    kind: prefix === "@" ? "path" : "skill",
+    start: before.length - query.length - 1,
+    query,
+  };
+}
 
 export interface ComposerInput {
   taskText?: string;
@@ -45,6 +72,10 @@ export function Composer({
   const [confirmRewind, setConfirmRewind] = useState(false);
   const confirmTimer = useRef<number | null>(null);
   const ref = useRef<HTMLTextAreaElement | null>(null);
+  // Context-first composer: `@` lists mounted data roots, `/` lists skills.
+  const [suggestion, setSuggestion] = useState<ComposerSuggestion | null>(null);
+  const [active, setActive] = useState(0);
+  const [skills, setSkills] = useState<SkillItem[]>([]);
   const app = useAppState();
 
   // The flow controls exist only while a drive is going (the DSH pattern):
@@ -71,6 +102,92 @@ export function Composer({
     },
     [],
   );
+
+  useEffect(() => {
+    if (suggestion?.kind !== "skill" || skills.length > 0) return;
+    let cancelled = false;
+    void api
+      .skills()
+      .then((response) => {
+        if (!cancelled) setSkills(response.skills.filter((skill) => skill.enabled));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [suggestion, skills.length]);
+
+  const options = useMemo(() => {
+    if (!suggestion) return [];
+    if (suggestion.kind === "path") {
+      return (app.pilot?.data_roots ?? [])
+        .filter(
+          (root) =>
+            root.exists &&
+            (root.label.toLowerCase().includes(suggestion.query) ||
+              root.path.toLowerCase().includes(suggestion.query)),
+        )
+        .map((root) => ({ value: root.path, label: root.label, hint: root.path }));
+    }
+    return skills
+      .filter(
+        (skill) =>
+          skill.name.toLowerCase().includes(suggestion.query) ||
+          skill.description.toLowerCase().includes(suggestion.query),
+      )
+      .map((skill) => ({ value: skill.name, label: skill.name, hint: skill.description }));
+  }, [suggestion, app.pilot, skills]);
+
+  const applySuggestion = (option: { value: string }) => {
+    if (!suggestion) return;
+    const caret = ref.current?.selectionStart ?? value.length;
+    const before = value.slice(0, suggestion.start);
+    const after = value.slice(caret);
+    const insert = suggestion.kind === "path" ? option.value : "/" + option.value;
+    setValue(before + insert + " " + after);
+    setSuggestion(null);
+    setActive(0);
+    window.requestAnimationFrame(() => {
+      const element = ref.current;
+      if (!element) return;
+      element.focus();
+      const position = before.length + insert.length + 1;
+      element.setSelectionRange(position, position);
+    });
+  };
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (suggestion && options.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setActive((index) => (index + 1) % options.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setActive((index) => (index - 1 + options.length) % options.length);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setSuggestion(null);
+        return;
+      }
+      if (
+        event.key === "Tab" ||
+        (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing)
+      ) {
+        event.preventDefault();
+        const option = options[active];
+        if (option) applySuggestion(option);
+        return;
+      }
+    }
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      submit();
+    }
+  };
 
   const canSubmit = value.trim().length > 0 && !busy && !disabled;
 
@@ -111,6 +228,30 @@ export function Composer({
     <div className="composer-wrap">
       {/* The card stack above the composer (jobs / checklist / goal bar). */}
       <SessionCards />
+      {suggestion && options.length > 0 ? (
+        <div
+          className="composer-suggest"
+          role="listbox"
+          aria-label={suggestion.kind === "path" ? "Каталоги данных" : "Скиллы"}
+        >
+          {options.slice(0, 8).map((option, index) => (
+            <button
+              type="button"
+              role="option"
+              aria-selected={index === active}
+              key={option.value}
+              className="composer-suggest-item"
+              onMouseDown={(event) => {
+                event.preventDefault();
+                applySuggestion(option);
+              }}
+            >
+              <span className="composer-suggest-label">{option.label}</span>
+              <span className="composer-suggest-hint mono">{option.hint}</span>
+            </button>
+          ))}
+        </div>
+      ) : null}
       <form
         className="composer"
         onSubmit={(event) => {
@@ -130,13 +271,13 @@ export function Composer({
           }
           aria-label={driveActive ? "Сообщение агенту" : "Текст задачи"}
           aria-describedby="composer-hint"
-          onChange={(event) => setValue(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              submit();
-            }
+          onChange={(event) => {
+            const text = event.target.value;
+            setValue(text);
+            setSuggestion(detectSuggestion(text, event.target.selectionStart ?? text.length));
+            setActive(0);
           }}
+          onKeyDown={onKeyDown}
         />
         {dataDir && !driveActive ? (
           <div className="composer-data">
