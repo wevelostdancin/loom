@@ -1,0 +1,95 @@
+"""delegate_research: an isolated, read-only child loop (frontier audit A7)."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.agent.tools.research import ResearchTools
+
+
+class _EchoArgs(ToolArgs):
+    text: str = ""
+
+
+class _WriteArgs(ToolArgs):
+    path: str
+
+
+class _ScriptedModel:
+    """Two turns: one tool call, then the synthesis."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.bound: list[dict] = []
+
+    def bind_tools(self, tools):
+        self.bound = list(tools)
+        return self
+
+    def invoke(self, messages):
+        self.calls += 1
+        if self.calls == 1:
+            return SimpleNamespace(
+                content="looking",
+                tool_calls=[{"id": "c1", "name": "echo", "args": {"text": "x"}}],
+                usage_metadata=None,
+            )
+        return SimpleNamespace(content="synthesis: x", tool_calls=[], usage_metadata=None)
+
+
+def _parent_registry() -> ToolRegistry:
+    registry = ToolRegistry()
+    registry.register(
+        ToolSpec(
+            name="echo",
+            description="echo",
+            effect=ToolEffect.READ,
+            args_model=_EchoArgs,
+            run=lambda args: ToolResult(ok=True, output=f"echo:{args['text']}"),
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="write",
+            description="write",
+            effect=ToolEffect.WRITE,
+            args_model=_WriteArgs,
+            run=lambda args: ToolResult(ok=True, output="wrote"),
+        )
+    )
+    return registry
+
+
+def test_delegate_returns_the_child_synthesis_and_hides_mutating_tools() -> None:
+    parent = _parent_registry()
+    ResearchTools(model_factory=_ScriptedModel, registry=parent).register(parent)
+
+    result = ResearchTools(model_factory=_ScriptedModel, registry=parent).delegate(
+        {"task": "find x"}
+    )
+
+    assert result.ok
+    assert result.output == "synthesis: x"
+    assert result.data["steps"] == 2
+    assert "echo" in result.data["tools"]
+    assert "write" not in result.data["tools"]
+
+
+def test_delegate_refuses_when_no_read_only_tools_exist() -> None:
+    parent = ToolRegistry()
+    parent.register(
+        ToolSpec(
+            name="write",
+            description="write",
+            effect=ToolEffect.WRITE,
+            args_model=_WriteArgs,
+            run=lambda args: ToolResult(ok=True, output="wrote"),
+        )
+    )
+    tools = ResearchTools(model_factory=_ScriptedModel, registry=parent)
+
+    result = tools.delegate({"task": "find x"})
+
+    assert not result.ok
+    assert "no read-only tools" in (result.error or "")

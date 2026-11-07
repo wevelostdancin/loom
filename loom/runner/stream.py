@@ -21,11 +21,11 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-__all__ = ["TraceEvent", "read_trace", "tail_trace"]
+__all__ = ["StepProgress", "TraceEvent", "read_trace", "summarize_progress", "tail_trace"]
 
 #: Columns of the Nextflow trace TSV mapped onto TraceEvent fields. Several
 #: spellings are accepted because the header changed across Nextflow versions
@@ -119,6 +119,54 @@ def _parse_row(line: str, columns: dict[str, int]) -> TraceEvent | None:
         peak_rss=_parse_float(cell("peak_rss"), to_mib=True),
         elapsed=cell("elapsed").strip(),
         raw=line.rstrip("\n"),
+    )
+
+
+#: Task statuses that count as a completed process in a trace summary.
+_COMPLETED_STATUSES = frozenset({"COMPLETED", "CACHED"})
+#: Task statuses that count as a failed process in a trace summary.
+_FAILED_STATUSES = frozenset({"FAILED", "ABORTED"})
+
+
+@dataclass(frozen=True)
+class StepProgress:
+    """Aggregate progress of one Nextflow step from its trace rows.
+
+    The trace file only lists finished tasks, so ``total`` stays unknown unless
+    the caller supplies an estimate; ``completed``, ``failed``, ``current`` and
+    ``by_process`` are always facts from the rows themselves.
+    """
+
+    completed: int
+    failed: int
+    total: int | None
+    current: str | None
+    by_process: dict[str, int]
+
+
+def summarize_progress(
+    events: Sequence[TraceEvent], *, expected: int | None = None
+) -> StepProgress:
+    """Summarize trace events into the live progress payload of one step."""
+    completed = 0
+    failed = 0
+    by_process: dict[str, int] = {}
+    current: str | None = None
+    for event in events:
+        status = event.status.upper()
+        if status in _COMPLETED_STATUSES:
+            completed += 1
+            if event.process:
+                by_process[event.process] = by_process.get(event.process, 0) + 1
+                current = event.process
+        elif status in _FAILED_STATUSES:
+            failed += 1
+    return StepProgress(
+        completed=completed,
+        failed=failed,
+        total=expected,
+        current=current,
+        by_process=by_process,
     )
 
 

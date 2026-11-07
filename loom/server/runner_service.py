@@ -75,6 +75,7 @@ from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.knowledge import SkillTools
 from loom.agent.tools.network import NetworkTools
 from loom.agent.tools.pipeline import PipelineTools
+from loom.agent.tools.research import ResearchTools
 from loom.agent.tools.shell import ShellTools
 from loom.agent.tools.tasks import TaskTools
 from loom.agent.transcript import (
@@ -150,7 +151,7 @@ from loom.provenance.finalize import (
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import SCHEMA_VERSION, AnalysisSpec, PipelineSpec
 from loom.registry.references import ReferenceEntry
-from loom.runner.stream import TraceEvent, tail_trace
+from loom.runner.stream import TraceEvent, summarize_progress, tail_trace
 from loom.server.events import EventBus
 from loom.server.store import COMPUTE_PROVIDER, SESSION_RUNTIMES, SessionStore
 
@@ -1932,11 +1933,24 @@ class SessionRunnerService:
 
     def _tail_trace(self, session_id: str, trace_path: Path, stop: threading.Event) -> None:
         """Poll the trace file and publish ``pipeline_progress`` events (§8)."""
+        events: list[TraceEvent] = []
         try:
             for trace_event in tail_trace(
                 trace_path, stop.is_set, interval_s=self._trace_interval_s
             ):
-                self._publish_pipeline_progress(session_id, trace_event)
+                events.append(trace_event)
+                summary = summarize_progress(events)
+                payload = _trace_payload(trace_event)
+                # The live aggregate of the step: how many tasks finished, how
+                # many failed, the latest process and the per-process counts.
+                payload["progress"] = {
+                    "completed": summary.completed,
+                    "failed": summary.failed,
+                    "total": summary.total,
+                    "current": summary.current,
+                    "by_process": summary.by_process,
+                }
+                self._publish_pipeline_progress(session_id, payload)
         except Exception:
             # Background poller: never break the run because tracing failed.
             logger.exception("session %s: trace polling failed", session_id)
@@ -2218,6 +2232,30 @@ class SessionRunnerService:
             ncbi_email=self.config.ncbi_email,
             workspace=workspace,
             timeout_s=self.config.network_timeout_s,
+        ).register(registry)
+        # A read-only research subagent (audit A7): raw literature/database
+        # traffic stays out of the main context, only the synthesis returns.
+        def research_usage(usage: Mapping[str, Any] | None) -> None:
+            try:
+                self.store.add_cost(
+                    session_id,
+                    "agent",
+                    int((usage or {}).get("input_tokens") or 0),
+                    int((usage or {}).get("output_tokens") or 0),
+                    0.0,
+                )
+            except Exception:
+                logger.exception("session %s: research cost accounting failed", session_id)
+
+        def research_model() -> Any:
+            from loom.llm.factory import get_llm
+
+            return self._injected_llm or get_llm(config=self.config)
+
+        ResearchTools(
+            model_factory=research_model,
+            registry=registry,
+            on_usage=research_usage,
         ).register(registry)
         pipeline_tools = PipelineTools(
             plan_service=plan_service,

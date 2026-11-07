@@ -183,6 +183,14 @@ class ToolRegistry:
         """Effect by tool name: reconciliation classifies an unanswered call."""
         return {name: spec.effect for name, spec in self._tools.items()}
 
+    def all(self) -> dict[str, ToolSpec]:
+        """A read-only view of every registered spec, keyed by name.
+
+        Delegation builds a narrower registry from this view; the returned dict
+        is a copy, so a caller cannot register into the parent by mutating it.
+        """
+        return dict(self._tools)
+
     def specs(self) -> list[dict[str, Any]]:
         """OpenAI-style function declarations built from the args models."""
         result: list[dict[str, Any]] = []
