@@ -21,6 +21,21 @@ Scenarios:
 | test_agent_scenarios.py::test_cost_reservation_refuses_the_call_before_it_is_made | The USD guard reserves before the call and refuses the over-budget call. |
 | test_agent_scenarios.py::test_a_pending_call_is_answered_before_a_new_model_call | The provider history never ends with an unanswered tool call. |
 
+Task-level probes on the deterministic synthetic fixture
+(examples/synthetic-rnaseq) — the platform must bring a bio task to an honest
+result. See docs/evals.md for what each one proves:
+
+| File | Property |
+|---|---|
+| test_task_scenarios.py::test_the_fixture_reads_profile_to_metrics_and_an_admission_verdict | Synthetic FASTQs profile into report metrics, the admission verdict is obtained both ways, and the QC pipeline judges the same reads with a quality verdict whose metrics land in the report. |
+| test_task_scenarios.py::test_the_pipeline_run_on_the_fixture_reaches_an_honest_verdict | The fixture pipeline runs through the production launch path and is judged `reproduced` against the ground truth; the report and the crate are written. |
+| test_task_scenarios.py::test_the_crate_is_assembled_from_run_facts_never_from_model_text | The RO-Crate is a projection of the ledger facts (run, hashed inputs, parameters); the model's final text is only ever the report's Interpretation. |
+| test_task_scenarios.py::test_an_answer_only_session_is_never_dressed_up_as_an_analysis | A conversation is done with no crate, no report and no verdict; the facts say analysis_performed=false and the answer is an Interpretation, not a result. |
+
+The task probes need no model, no network and no Nextflow: the pipeline probe
+runs the fixture's own stages (bin/synthetic.py) through a stand-in nextflow
+binary, the pattern tests/test_reproduce.py established.
+
 Add a scenario when a new invariant is worth protecting across releases; keep
 it deterministic and fast. A scenario that needs a real provider belongs in a
 nightly job, not here.
