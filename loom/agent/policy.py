@@ -37,7 +37,11 @@ SHELL_MODES = ("off", "ask", "on")
 
 #: Commands no approval can authorize (the operator cannot override a floor).
 HARDLINE_SHELL = (
-    r"rm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+/(?:\s|$)",
+    # rm aimed at the filesystem root: any mix of r/f/recursive/force flags
+    # (clustered or separate, any order), the target being / or /* at the end.
+    r"\brm\s+(?:-(?:[rRfF]{1,8}|-rec[a-z]*|-forc[a-z]*|-)\s+)+/\*?\s*$",
+    r"\bfind\s+/\*?\s+-delete\b",
+    r"\bfind\s+/\*?\s+-exec\s+rm\b",
     r"\bmkfs(?:\.|\s|$)",
     r"\bdd\s+[^\n]*\bof=/dev/(?:sd|nvme|disk)",
     r"\b(?:shutdown|reboot|halt|poweroff)\b",
@@ -128,6 +132,9 @@ class EffectPolicy:
 
     def check(self, spec: ToolSpec, arguments: Mapping[str, Any]) -> PolicyDecision:
         """Classify one call; never executes anything."""
+        denied = self._denied_path(arguments)
+        if denied is not None:
+            return denied
         if spec.name in self.ask_tools:
             return self._ask(
                 spec.name,
@@ -147,14 +154,32 @@ class EffectPolicy:
             provenance=f"{spec.effect.value} effect has no external side effect",
         )
 
+    def _denied_path(self, arguments: Mapping[str, Any]) -> PolicyDecision | None:
+        """The user deny floor: a `path` argument is checked for every effect."""
+        raw = arguments.get("path")
+        if not isinstance(raw, str) or not raw:
+            return None
+        denied = _matches(self.deny_globs, raw)
+        if denied is None:
+            return None
+        return PolicyDecision(
+            action=PolicyAction.DENY,
+            risk="high",
+            findings=(f"path matches the deny list: {denied}",),
+            provenance="user deny-glob",
+        )
+
     def _check_write(self, arguments: Mapping[str, Any]) -> PolicyDecision:
         raw = arguments.get("path")
         if not isinstance(raw, str) or not raw:
-            return PolicyDecision(
-                action=PolicyAction.DENY,
-                risk="high",
-                findings=("a write without a path cannot be authorized",),
-                provenance="hardline: missing path",
+            # A write without a path (skill_write names a skill, not a file) has
+            # no target to check against the guards: ask the operator instead of
+            # killing a legitimate effect. Hardline checks below stay final.
+            return self._ask(
+                "write",
+                arguments,
+                risk="medium",
+                findings=("a write without a path requires operator approval",),
             )
         path = Path(raw)
         if path.is_absolute() or ".." in path.parts:
@@ -163,14 +188,6 @@ class EffectPolicy:
                 risk="high",
                 findings=(f"path escapes the workspace: {raw}",),
                 provenance="hardline: path must stay inside the workspace",
-            )
-        denied = _matches(self.deny_globs, raw)
-        if denied is not None:
-            return PolicyDecision(
-                action=PolicyAction.DENY,
-                risk="high",
-                findings=(f"path matches the deny list: {denied}",),
-                provenance="user deny-glob",
             )
         allowed = _matches(self.allow_globs, raw)
         if allowed is not None:

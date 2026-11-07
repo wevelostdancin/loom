@@ -6,8 +6,11 @@ from pathlib import Path
 
 import pytest
 
+from loom.agent.budget import Budget
+from loom.agent.loop import ModelDecision, run_loop
+from loom.agent.policy import ApprovalRequired, EffectPolicy, PolicyAction
 from loom.agent.skills_service import SkillError, SkillsService, make_skill_write_tool
-from loom.agent.tools.base import ToolDispatcher, ToolEffect
+from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry
 
 
 def service(tmp_path: Path, *, pipelines: set[str] | None = None) -> SkillsService:
@@ -139,3 +142,41 @@ def test_delete_moves_the_user_skill_to_trash(tmp_path: Path) -> None:
     assert not (tmp_path / "user" / "temp" / "SKILL.md").exists()
     assert (Path(result["trash"]) / "SKILL.md").exists()
     assert "temp" not in {item["name"] for item in skills.list_skills()}
+
+
+def test_skill_write_without_a_path_asks_for_approval_then_saves(tmp_path: Path) -> None:
+    skills = service(tmp_path)
+    spec = make_skill_write_tool(skills)
+    registry = ToolRegistry()
+    registry.register(spec)
+    policy = EffectPolicy(workspace=tmp_path)
+    arguments = {"name": "mlst-reading", "description": "d", "body": "# b"}
+
+    verdict = policy.check(spec, arguments)
+    assert verdict.action is PolicyAction.ASK
+
+    approved: list[str] = []
+
+    def approve(decided, verdict):
+        approved.append(decided.tool)
+        return {"call_id": decided.tool_call_id, "tool": decided.tool}
+
+    with pytest.raises(ApprovalRequired):
+        run_loop(
+            decide=lambda observations: ModelDecision(
+                thought="save",
+                tool="skill_write",
+                arguments=arguments,
+                tool_call_id="call_1",
+            ),
+            registry=registry,
+            budget=Budget(max_steps=5),
+            policy=policy,
+            on_approval=approve,
+        )
+    assert approved == ["skill_write"]
+
+    # the approval resume executes the pending call once (loop.py)
+    result = ToolDispatcher().run(spec, arguments)
+    assert result.ok
+    assert (tmp_path / "user" / "mlst-reading" / "SKILL.md").exists()

@@ -87,6 +87,24 @@ def test_a_database_search_is_free_but_a_download_asks(tmp_path: Path) -> None:
     assert "network" in download.findings[0]
 
 
+def test_a_deny_glob_refuses_a_path_on_any_effect(tmp_path: Path) -> None:
+    from loom.agent.tools.network import NetworkTools
+
+    registry = ToolRegistry()
+    NetworkTools(workspace=tmp_path).register(registry)
+    policy = EffectPolicy(workspace=tmp_path, deny_globs=("*.fa",))
+
+    download = policy.check(
+        registry.get("download"),
+        {"source": "uniprot", "identifier": "P38398", "path": "brca1.fa"},
+    )
+    read = policy.check(_spec(ToolEffect.READ), {"path": "brca1.fa"})
+
+    assert download.action is PolicyAction.DENY
+    assert "deny list" in download.findings[0]
+    assert read.action is PolicyAction.DENY
+
+
 def test_a_write_can_be_configured_to_ask(tmp_path: Path) -> None:
     policy = EffectPolicy(workspace=tmp_path, ask_effects=frozenset({ToolEffect.WRITE}))
 
@@ -103,6 +121,37 @@ def test_a_hardline_shell_command_is_denied_even_when_shell_asks(tmp_path: Path)
 
     assert decision.action is PolicyAction.DENY
     assert "hardline" in decision.provenance
+
+
+def test_the_hardline_floor_denies_every_form_of_wiping_root(tmp_path: Path) -> None:
+    commands = (
+        "rm -rf /",
+        "rm -rf /*",
+        "rm -r -f /",
+        "rm -f -r /",
+        "rm -fr /",
+        "rm --recursive --force /",
+        "rm --force --recursive /",
+        "rm -r --force /",
+        "find / -delete",
+        "find / -exec rm -rf {} +",
+    )
+
+    for shell_mode in ("off", "ask", "on"):
+        policy = EffectPolicy(workspace=tmp_path, shell_mode=shell_mode)
+        for command in commands:
+            decision = policy.check(_spec(ToolEffect.SHELL), {"command": command})
+            assert decision.action is PolicyAction.DENY, (shell_mode, command)
+            assert "hardline" in decision.provenance, (shell_mode, command)
+
+
+def test_a_local_recursive_rm_is_not_hardline(tmp_path: Path) -> None:
+    policy = EffectPolicy(workspace=tmp_path, shell_mode="on")
+
+    decision = policy.check(_spec(ToolEffect.SHELL), {"command": "rm -rf ./build"})
+
+    assert decision.action is PolicyAction.ALLOW
+    assert "hardline" not in decision.provenance
 
 
 def test_an_ordinary_shell_command_asks(tmp_path: Path) -> None:
