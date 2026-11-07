@@ -101,6 +101,9 @@ SCHEMA_VERSION = 1
 #: gated path where the human confirms the pipeline before compute.
 AGENT_MODES = frozenset({"auto", "manual", "explore"})
 
+#: Memory kinds (spec §1.3): what the agent keeps between sessions.
+MEMORY_KINDS = frozenset({"fact", "preference", "skill_hint"})
+
 #: Fact kinds of the pilot's append-only session log (docs/pilot.md §6.3).
 FACT_KINDS = frozenset(
     {
@@ -279,6 +282,17 @@ CREATE TABLE IF NOT EXISTS agent_messages (
   tool_calls_json TEXT,          -- assistant role: JSON list of {id, name, args}
   created_at TEXT NOT NULL,
   PRIMARY KEY (session_id, seq)
+);
+
+-- Agent memory (spec §1.3): durable cross-session facts and preferences,
+-- extracted after a session ends and injected into later prompts. kind is one
+-- of fact|preference|skill_hint; session_id is the source session.
+CREATE TABLE IF NOT EXISTS memories (
+  id INTEGER PRIMARY KEY,
+  session_id TEXT,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS pipeline_validations (
@@ -1096,6 +1110,63 @@ class SessionStore:
             }
             for row in rows
         ]
+
+    def add_memory(
+        self, text: str, kind: str, session_id: str | None = None
+    ) -> int:
+        """Store one durable memory fact; return its id."""
+        if kind not in MEMORY_KINDS:
+            raise ValueError(f"unknown memory kind {kind!r}: expected one of {sorted(MEMORY_KINDS)}")
+        text = text.strip()
+        if not text:
+            raise ValueError("memory text is empty")
+        with self.write_transaction() as conn:
+            cursor = conn.execute(
+                "INSERT INTO memories (session_id, kind, text, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (session_id, kind, text, _now()),
+            )
+        return int(cursor.lastrowid or 0)
+
+    def search_memories(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        """Memories whose text mentions the query words (case-insensitive).
+
+        ponytail: LIKE matching, not FTS5 — the store has no FTS pattern and
+        the corpus is small; add FTS5 when memory search measurably falls short.
+        """
+        words = [f"%{word.lower()}%" for word in query.split() if word.strip()]
+        if not words:
+            return []
+        clause = " OR ".join("LOWER(text) LIKE ?" for _ in words)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id, session_id, kind, text, created_at FROM memories"
+                f" WHERE {clause} ORDER BY id DESC LIMIT ?",
+                (*words, max(1, int(limit))),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def search_sessions(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        """Sessions whose task or transcript mentions the query words."""
+        words = [f"%{word.lower()}%" for word in query.split() if word.strip()]
+        if not words:
+            return []
+        match = " OR ".join("LOWER(COALESCE(s.task_text, '')) LIKE ?" for _ in words)
+        transcript = " OR ".join("LOWER(m.content) LIKE ?" for _ in words)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT s.session_id, s.task_text, s.status, s.created_at,"
+                f" (SELECT SUBSTR(m.content, 1, 200) FROM agent_messages m"
+                f"  WHERE m.session_id = s.session_id"
+                f"  AND ({transcript})"
+                f"  ORDER BY m.seq LIMIT 1) AS snippet"
+                f" FROM sessions s WHERE ({match})"
+                f"  OR EXISTS (SELECT 1 FROM agent_messages m"
+                f"   WHERE m.session_id = s.session_id AND ({transcript}))"
+                f" ORDER BY s.created_at DESC LIMIT ?",
+                (*words, *words, *words, max(1, int(limit))),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def record_decision(
         self,

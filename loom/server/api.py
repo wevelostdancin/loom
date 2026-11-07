@@ -956,6 +956,13 @@ def create_app(
         content = getattr(reply, "content", reply)
         return {"ok": True, "detail": str(content)[:200]}
 
+    # Registered before the browser routers: their /sessions/{session_id} route
+    # would otherwise shadow this literal path (memory §1.3).
+    @app.get("/sessions/search", dependencies=secure)
+    async def search_sessions(q: str) -> dict[str, Any]:
+        """Past sessions whose task or transcript mentions the query."""
+        return {"results": app.state.store.search_sessions(q)}
+
     # Browser surface (WP11): login/logout, the session browser the SPA reads,
     # and the SPA itself. All additive — the bearer API above is unchanged.
     app.include_router(build_public_router(app.state.config))

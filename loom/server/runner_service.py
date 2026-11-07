@@ -51,6 +51,7 @@ from langchain_core.runnables import RunnableConfig
 
 from loom.agent.budget import Budget
 from loom.agent.loop import AgentRun, LoopState, ModelDecision
+from loom.agent.memory import MemoryTools, collect_prompt_memories, extract_memories
 from loom.agent.output import (
     apply_output_budget,
     output_reference,
@@ -58,7 +59,7 @@ from loom.agent.output import (
 )
 from loom.agent.policy import ApprovalRequired, EffectPolicy, PolicyDecision
 from loom.agent.session import run_agent_session
-from loom.agent.skills_service import SkillsService
+from loom.agent.skills_service import SkillsService, make_skill_write_tool
 from loom.agent.tools.ask import AskUserTool, QuestionRequired
 from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry
 from loom.agent.tools.code import CodeTools
@@ -66,6 +67,7 @@ from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.knowledge import SkillTools
 from loom.agent.tools.network import NetworkTools
 from loom.agent.tools.pipeline import PipelineTools
+from loom.agent.tools.shell import ShellTools
 from loom.agent.transcript import (
     ASSISTANT,
     TOOL,
@@ -1868,6 +1870,10 @@ class SessionRunnerService:
             task = f"{task}\n\nСкиллы (вызови skill(name), когда задача совпадает):\n" + "\n".join(
                 lines
             )
+        # What past sessions already know about the user (spec §1.3).
+        remembered = collect_prompt_memories(self.store, task)
+        if remembered:
+            task = f"{task}\n\n{remembered}"
         # The counters and the absolute deadline survive a restart; the
         # observations do not (the transcript is the provider history). An old
         # state that still carries observations loads with them ignored.
@@ -1932,7 +1938,10 @@ class SessionRunnerService:
         registry = ToolRegistry()
         WorkspaceFiles(workspace, read_roots=read_roots).register(registry)
         SkillTools(skills).register(registry)
+        registry.register(make_skill_write_tool(self.skills_service()))
+        MemoryTools(self.store).register(registry)
         AskUserTool().register(registry)
+        ShellTools(workspace=workspace).register(registry)
         NetworkTools(
             cache_dir=(
                 Path(self.config.network_cache_dir)
@@ -1944,20 +1953,6 @@ class SessionRunnerService:
             workspace=workspace,
             timeout_s=self.config.network_timeout_s,
         ).register(registry)
-        # A general-purpose Python REPL inside the existing sandbox: registered
-        # pipelines cover known assays, this covers everything else (tables,
-        # statistics, plots) without giving the agent the host.
-        code_tools = CodeTools(
-            policy=sandbox_policy_for(
-                read_roots=read_roots,
-                workspace=workspace,
-                allow_shell=False,
-                memory_mb=self.config.sandbox_memory_mb,
-                enabled=self.config.sandbox_enabled,
-            ),
-            workspace=workspace,
-        )
-        code_tools.register(registry)
         pipeline_tools = PipelineTools(
             plan_service=plan_service,
             on_step_done=publish_step,
@@ -2079,6 +2074,38 @@ class SessionRunnerService:
             ),
             risk_assessor=risk_assessor,
         )
+
+        # A general-purpose Python REPL inside the existing sandbox: registered
+        # pipelines cover known assays, this covers everything else (tables,
+        # statistics, plots) without giving the agent the host. PTC: code inside
+        # the sandbox may call other tools through the same registry, dispatcher
+        # and effect policy; each call is journaled as a sub-step.
+        def journal_ptc(tool: str, arguments: Mapping[str, Any], observation: str) -> None:
+            """One sandboxed tools.* call as a journal sub-step (spec §3.3)."""
+            self.store.record_decision(
+                session_id,
+                kind="tool_call",
+                tool=tool,
+                action="ptc_call",
+                rationale=f"run_python → tools.{tool}({json.dumps(dict(arguments), ensure_ascii=False)[:300]})",
+                outcome="ok" if not observation.startswith("error") else "error",
+            )
+
+        code_tools = CodeTools(
+            policy=sandbox_policy_for(
+                read_roots=read_roots,
+                workspace=workspace,
+                allow_shell=False,
+                memory_mb=self.config.sandbox_memory_mb,
+                enabled=self.config.sandbox_enabled,
+            ),
+            workspace=workspace,
+            registry=registry,
+            dispatcher=ToolDispatcher(),
+            effect_policy=policy,
+            on_tool_call=journal_ptc,
+        )
+        code_tools.register(registry)
 
         def request_approval(decision: ModelDecision, verdict: PolicyDecision) -> dict[str, object]:
             """Persist the pending gate; the loop then raises ApprovalRequired."""
@@ -2230,6 +2257,23 @@ class SessionRunnerService:
             runs=plan_service.records(),
             environment=self._provenance_environment(),
         )
+        # Memory (spec §1.3): best-effort distillation of durable user facts
+        # at the terminal point; a missing model or a parse failure stores
+        # nothing and never blocks finalization.
+        try:
+            from loom.llm.factory import get_llm as _get_memory_llm
+
+            _memory_llm = _get_memory_llm(
+                model=self.config.agent_compact_model or None, config=self.config
+            )
+            _conversation = "\n".join(
+                f"{entry.role}: {entry.content}"
+                for entry in TranscriptStore(self.store).load(session_id)
+                if entry.content
+            )
+            extract_memories(self.store, _memory_llm, _conversation)
+        except Exception:
+            logger.debug("memory extraction skipped for %s", session_id, exc_info=True)
         self.store.set_fact(
             session_id,
             "results_digest",
