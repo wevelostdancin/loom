@@ -42,6 +42,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from loom import __version__
+from loom.agent import goals
 from loom.agent.skills_service import SkillError, SkillsService
 from loom.chains.registry import load_chain_by_id
 from loom.core.config import LoomConfig
@@ -78,6 +79,7 @@ from loom.registry.on_demand import (
     request_pipeline,
 )
 from loom.runner.nextflow import check_nextflow
+from loom.server import scheduler
 from loom.server.assistant import build_assistant_router
 from loom.server.events import format_sse
 from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
@@ -456,6 +458,66 @@ class RewindResponse(BaseModel):
     """The conversation rewound to the last user turn; the drive re-runs."""
 
     status: str = "running"
+
+
+class GoalRequest(BaseModel):
+    """Body of POST /sessions/{id}/goal: the objective to pursue (Task 6a)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    objective: str = Field(min_length=1, max_length=2000)
+
+
+class GoalView(BaseModel):
+    """One goal as the API reports it (the goal_state fact, spec §2.4)."""
+
+    id: str
+    objective: str
+    phase: str
+    rounds: int
+    max_rounds: int
+
+
+class GoalCloseResponse(BaseModel):
+    """POST /sessions/{id}/goal/close: the goal is done, the driver stops."""
+
+    phase: str = "complete"
+
+
+class TodoItemView(BaseModel):
+    text: str
+    status: str
+
+
+class TodosResponse(BaseModel):
+    """GET /sessions/{id}/todos: the todo_state fact projection."""
+
+    items: list[TodoItemView]
+
+
+class ScheduleRequest(BaseModel):
+    """Body of POST /schedules: one-shot 'at' or fixed-rate 'every' (Task 6a)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str
+    at: str | None = None
+    every_minutes: int | None = None
+    task_text: str = Field(min_length=1, max_length=2000)
+
+
+class ScheduleView(BaseModel):
+    id: str
+    kind: str
+    at: str | None = None
+    every_minutes: int | None = None
+    task_text: str
+    next_run_at: str
+    created_at: str
+
+
+class ScheduleListResponse(BaseModel):
+    items: list[ScheduleView]
 
 
 class LlmSettingsRequest(BaseModel):
@@ -1623,6 +1685,96 @@ def create_app(
             "rewound to the last user turn",
         )
         return RewindResponse(status=status)
+
+    # -- goals / todos / schedules (Task 6a, spec §2.4) -----------------------
+
+    @app.post("/sessions/{session_id}/goal", response_model=GoalView, dependencies=secure)
+    async def set_goal(session_id: str, request: GoalRequest) -> GoalView:
+        """Start (or re-arm) the session's one active goal (the round budget resets)."""
+        _get_session(app, session_id)
+        try:
+            goal = goals.set_active(app.state.store, session_id, request.objective)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        app.state.store.add_audit(
+            app.state.config.actor, "session.goal", session_id, request.objective[:200]
+        )
+        return GoalView(**goal)
+
+    @app.get("/sessions/{session_id}/goal", response_model=GoalView | None, dependencies=secure)
+    async def get_goal(session_id: str) -> GoalView | None:
+        """The session's goal, or null when it has none."""
+        _get_session(app, session_id)
+        goal = goals.get_goal(app.state.store, session_id)
+        return GoalView(**goal) if goal else None
+
+    @app.post(
+        "/sessions/{session_id}/goal/close",
+        response_model=GoalCloseResponse,
+        dependencies=secure,
+    )
+    async def close_goal(session_id: str) -> GoalCloseResponse:
+        """Close the goal: the round-driver stops at the next terminal point."""
+        _get_session(app, session_id)
+        try:
+            goals.close(app.state.store, session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        app.state.store.add_audit(app.state.config.actor, "session.goal_close", session_id)
+        return GoalCloseResponse()
+
+    @app.get("/sessions/{session_id}/todos", response_model=TodosResponse, dependencies=secure)
+    async def get_todos(session_id: str) -> TodosResponse:
+        """The todo list the agent keeps in the todo_state fact."""
+        _get_session(app, session_id)
+        stored = app.state.store.get_fact(session_id, "todo_state") or {}
+        items = [
+            TodoItemView(text=str(item.get("text", "")), status=str(item.get("status", "pending")))
+            for item in (stored.get("items") or [])
+            if isinstance(item, dict)
+        ]
+        return TodosResponse(items=items)
+
+    @app.post(
+        "/schedules",
+        response_model=ScheduleView,
+        status_code=201,
+        dependencies=secure,
+    )
+    async def create_schedule(request: ScheduleRequest) -> ScheduleView:
+        """Register one schedule: kind='at' once, or 'every' fixed-rate."""
+        try:
+            row = scheduler.create(
+                app.state.store,
+                kind=request.kind,
+                task_text=request.task_text,
+                at=request.at,
+                every_minutes=request.every_minutes,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "schedule.create",
+            None,
+            f"{request.kind}: {request.task_text[:200]}",
+        )
+        return ScheduleView(**row)
+
+    @app.get("/schedules", response_model=ScheduleListResponse, dependencies=secure)
+    async def list_schedules() -> ScheduleListResponse:
+        """Every scheduled task, soonest fire first."""
+        return ScheduleListResponse(
+            items=[ScheduleView(**row) for row in app.state.store.list_schedules()]
+        )
+
+    @app.delete("/schedules/{schedule_id}", dependencies=secure)
+    async def delete_schedule(schedule_id: str) -> dict[str, bool]:
+        """Remove one schedule; a deleted schedule never fires."""
+        if not app.state.store.delete_schedule(schedule_id):
+            raise HTTPException(status_code=404, detail="unknown schedule")
+        app.state.store.add_audit(app.state.config.actor, "schedule.delete", None, schedule_id)
+        return {"ok": True}
 
     @app.get("/sessions/{session_id}/events", dependencies=secure)
     async def session_events(

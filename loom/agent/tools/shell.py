@@ -23,6 +23,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from loom.agent.jobs import JobLimitError, JobRegistry
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.core.sandbox import SandboxPolicy, SandboxStartError
 from loom.core.sandbox_container import DockerExecutor
@@ -37,14 +38,25 @@ class BashArgs(ToolArgs):
     command: str
     cwd: str | None = None
     timeout: int = 120
+    #: Start the command as a background job (returns job_id; poll read_job).
+    background: bool = False
 
 
 class ShellTools:
     """The bash tool bound to one session workspace."""
 
-    def __init__(self, *, workspace: str | Path, policy: SandboxPolicy | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        workspace: str | Path,
+        policy: SandboxPolicy | None = None,
+        session_id: str | None = None,
+        jobs: JobRegistry | None = None,
+    ) -> None:
         self._workspace = Path(workspace).resolve()
         self._policy = policy
+        self._session_id = session_id
+        self._jobs = jobs if jobs is not None else JobRegistry()
 
     def register(self, registry: ToolRegistry) -> None:
         registry.register(
@@ -53,7 +65,9 @@ class ShellTools:
                 description=(
                     "Run one bash command inside the session workspace (bash -c). Output is "
                     "bounded by the tool budget and a timeout kills the command's process "
-                    "group. Every command is recorded in the run journal."
+                    "group. Every command is recorded in the run journal. Set background=true "
+                    "to start a long command as a job instead (returns job_id; poll it with "
+                    "read_job)."
                 ),
                 effect=ToolEffect.SHELL,
                 args_model=BashArgs,
@@ -72,6 +86,16 @@ class ShellTools:
         except ValueError as exc:
             return ToolResult(ok=False, error=f"bash: {exc}")
         policy = self._policy or SandboxPolicy(workspace=self._workspace)
+        if bool(args.get("background")):
+            if policy.backend == "container":
+                # ponytail: the container executor is synchronous; a background
+                # container job needs its own handle tracking (Task 10).
+                return ToolResult(
+                    ok=False,
+                    error="bash: background=true is not supported with the container backend yet",
+                    data={"command": command, "cwd": str(cwd), "exit_code": None},
+                )
+            return self._run_background(command, timeout_s, cwd)
         if policy.backend == "container":
             return self._run_container(command, timeout_s, cwd, policy)
         started = time.monotonic()
@@ -124,6 +148,34 @@ class ShellTools:
             output=text,
             summary=f"bash: {command} (exit 0, {elapsed:.1f}s)",
             data=data,
+        )
+
+    def _run_background(self, command: str, timeout_s: int, cwd: Path) -> ToolResult:
+        """Start the command as a job; the result carries its job_id (Task 6a)."""
+        try:
+            job = self._jobs.start(
+                session_id=self._session_id,
+                command=command,
+                cwd=cwd,
+                timeout_s=timeout_s,
+            )
+        except JobLimitError as exc:
+            return ToolResult(
+                ok=False,
+                error=f"bash: {exc}",
+                data={"command": command, "cwd": str(cwd), "exit_code": None},
+            )
+        except OSError as exc:
+            return ToolResult(
+                ok=False,
+                error=f"bash: cannot start the command: {exc}",
+                data={"command": command, "cwd": str(cwd), "exit_code": None},
+            )
+        return ToolResult(
+            ok=True,
+            output=f"job {job.job_id} started in the background; poll it with read_job",
+            summary=f"bash: {command} (background job {job.job_id})",
+            data={"job_id": job.job_id, "command": command, "background": True},
         )
 
     def _run_container(

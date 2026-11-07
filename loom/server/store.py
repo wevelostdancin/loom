@@ -115,6 +115,9 @@ AGENT_MODES = frozenset({"auto", "manual", "explore"})
 #: Memory kinds (spec §1.3): what the agent keeps between sessions.
 MEMORY_KINDS = frozenset({"fact", "preference", "skill_hint"})
 
+#: Inbox notification kinds (Task 6a): what may ping the pilot Inbox.
+NOTIFICATION_KINDS = frozenset({"job_done", "schedule_fired"})
+
 #: Fact kinds of the pilot's append-only session log (docs/pilot.md §6.3).
 FACT_KINDS = frozenset(
     {
@@ -140,6 +143,9 @@ FACT_KINDS = frozenset(
         # Task 9: the execution environment of the runs (profile, versions) —
         # provenance records it in the crate instead of guessing at finalize.
         "environment",
+        # Task 6a: the goal round-driver state and the todo card (spec §2.4).
+        "goal_state",
+        "todo_state",
     }
 )
 
@@ -388,6 +394,29 @@ CREATE TABLE IF NOT EXISTS execution_leases (
   boot_id TEXT NOT NULL,
   heartbeat_at TEXT NOT NULL,
   expires_at TEXT NOT NULL
+);
+
+-- Scheduled tasks (Task 6a, spec §2.4): one-shot 'at' and fixed-rate
+-- 'every' rows the queue worker's tick turns into sessions.
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,           -- at | every
+  at TEXT,                      -- ISO datetime, kind=at
+  every_minutes INTEGER,        -- interval minutes, kind=every
+  task_text TEXT NOT NULL,
+  next_run_at TEXT NOT NULL,    -- ISO datetime of the next fire
+  created_at TEXT NOT NULL
+);
+
+-- Inbox notifications (Task 6a): a finished background job or a fired
+-- schedule pings the pilot Inbox. Content is a JSON payload; a row is
+-- visible through list_hitl_inbox while its session row exists.
+CREATE TABLE IF NOT EXISTS notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  kind TEXT NOT NULL,           -- job_done | schedule_fired
+  content TEXT NOT NULL,        -- JSON
+  created_at TEXT NOT NULL
 );
 """
 
@@ -1047,6 +1076,63 @@ class SessionStore:
             rows = self._conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
+    # -- scheduled tasks (Task 6a, spec §2.4) ---------------------------------
+
+    @_rollback_on_error
+    def create_schedule(
+        self,
+        schedule_id: str,
+        *,
+        kind: str,
+        task_text: str,
+        next_run_at: str,
+        at: str | None = None,
+        every_minutes: int | None = None,
+    ) -> None:
+        """Insert one scheduled task row (body validation is the scheduler's)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO scheduled_tasks (id, kind, at, every_minutes, task_text,"
+                " next_run_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (schedule_id, kind, at, every_minutes, task_text, next_run_at, _now()),
+            )
+            self._commit()
+
+    def list_schedules(self) -> list[dict]:
+        """Every scheduled task, soonest fire first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM scheduled_tasks ORDER BY next_run_at, id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_schedule(self, schedule_id: str) -> dict | None:
+        """One scheduled task row, or None when unknown/deleted."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM scheduled_tasks WHERE id = ?", (schedule_id,)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    @_rollback_on_error
+    def delete_schedule(self, schedule_id: str) -> bool:
+        """Remove one scheduled task; False when it was already gone."""
+        with self._lock:
+            cursor = self._conn.execute("DELETE FROM scheduled_tasks WHERE id = ?", (schedule_id,))
+            self._commit()
+        return cursor.rowcount > 0
+
+    @_rollback_on_error
+    def reschedule(self, schedule_id: str, next_run_at: str) -> bool:
+        """Move the next fire of a recurring task; False when unknown."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE scheduled_tasks SET next_run_at = ? WHERE id = ?",
+                (next_run_at, schedule_id),
+            )
+            self._commit()
+        return cursor.rowcount > 0
+
     # -- explore facts / validations (docs/pilot.md §5) -----------------------
 
     @_rollback_on_error
@@ -1469,8 +1555,45 @@ class SessionStore:
         if cursor.rowcount == 0:
             raise ValueError(f"unknown session: {session_id}")
 
+    @_rollback_on_error
+    def add_notification(
+        self, session_id: str, kind: str, payload: Mapping[str, object] | str
+    ) -> int:
+        """Append one Inbox notification (job_done / schedule_fired).
+
+        The payload is stored as JSON text (a string verbatim), like a fact.
+
+        Raises:
+            ValueError: If kind is not one of NOTIFICATION_KINDS.
+        """
+        if kind not in NOTIFICATION_KINDS:
+            raise ValueError(
+                f"invalid notification kind {kind!r}: expected one of {sorted(NOTIFICATION_KINDS)}"
+            )
+        text = (
+            payload
+            if isinstance(payload, str)
+            else json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        )
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT INTO notifications (session_id, kind, content, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (session_id, kind, text, _now()),
+            )
+            self._commit()
+            return int(cursor.lastrowid or 0)
+
     def list_hitl_inbox(self) -> list[dict]:
         """Every run waiting for a human, oldest first (pilot HITL inbox).
+
+        Notifications (Task 6a: a finished background job, a fired schedule)
+        are appended after the waiting runs so they light up the same Inbox.
+        A notification row carries waiting_since=None on purpose: it is not a
+        decision that ages, so it never escalates and the HITL auto-cancel
+        sweep (which keys on the age) never touches it. Notifications
+        accumulate (ponytail: no dismiss surface yet; a pruning/dismiss
+        endpoint comes with the UI that needs one).
 
         Returns:
             Session rows decorated with pending_type, pending_content
@@ -1484,7 +1607,14 @@ class SessionStore:
                 " WHERE s.status = 'waiting_hitl'"
                 " ORDER BY p.created_at ASC, s.session_id ASC"
             ).fetchall()
-        return [dict(row) for row in rows]
+            notices = self._conn.execute(
+                "SELECT s.session_id, s.status, s.mode, s.task_text, s.actor,"
+                " n.kind AS pending_type, n.content AS pending_content,"
+                " NULL AS waiting_since"
+                " FROM notifications n JOIN sessions s ON s.session_id = n.session_id"
+                " ORDER BY n.created_at ASC, n.id ASC"
+            ).fetchall()
+        return [dict(row) for row in rows] + [dict(row) for row in notices]
 
     def estimate_for_pipeline(self, pipeline_name: str) -> list[float]:
         """Historical wall-clock seconds for finished runs of one pipeline.

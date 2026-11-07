@@ -272,3 +272,97 @@ def test_flow_control_only_applies_to_a_drive_that_exists(client: TestClient) ->
     client.app.state.store.update_status("s2", "cancelled")
     assert client.post("/sessions/s2/rewind").status_code == 409
     assert client.post("/sessions/nope/pause").status_code == 404
+
+
+# -- goals / todos / schedules (Task 6a, spec §2.4) ---------------------------
+
+
+def test_goal_endpoints_upsert_read_and_close(client: TestClient) -> None:
+    """POST/GET /goal and /goal/close: one active goal per session."""
+    _seed(client)
+    assert client.get("/sessions/s1/goal").json() is None
+
+    created = client.post("/sessions/s1/goal", json={"objective": "сделай отчёт"})
+
+    assert created.status_code == 200
+    goal = created.json()
+    assert goal["objective"] == "сделай отчёт"
+    assert goal["phase"] == "active"
+    assert goal["rounds"] == 0
+    assert goal["max_rounds"] == 32
+    assert client.get("/sessions/s1/goal").json() == goal
+
+    closed = client.post("/sessions/s1/goal/close")
+
+    assert closed.json() == {"phase": "complete"}
+    assert client.get("/sessions/s1/goal").json()["phase"] == "complete"
+    # An unknown session has no goal and cannot get one.
+    assert client.get("/sessions/nope/goal").status_code == 404
+
+
+def test_todos_written_by_the_agent_are_readable_through_the_api(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """(б) todo_write writes the fact; GET /sessions/{id}/todos reads it."""
+    service = client.app.state.service
+    _seed(client)
+    decisions = iter(
+        [
+            ModelDecision(
+                thought="запишу план",
+                tool="todo_write",
+                arguments={
+                    "items": [
+                        {"text": "сделать X", "status": "pending"},
+                        {"text": "сделать Y", "status": "done"},
+                    ]
+                },
+            ),
+            ModelDecision(thought="готово", final="задачи записаны"),
+        ]
+    )
+    monkeypatch.setattr(
+        service,
+        "_build_decider",
+        lambda session_id, task, registry: lambda observations: next(decisions),
+    )
+    service._submit("s1", "start")
+    service.wait("s1", timeout=10)
+
+    response = client.get("/sessions/s1/todos")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "items": [
+            {"text": "сделать X", "status": "pending"},
+            {"text": "сделать Y", "status": "done"},
+        ]
+    }
+
+
+def test_schedule_endpoints_create_list_and_delete(client: TestClient) -> None:
+    created = client.post(
+        "/schedules",
+        json={"kind": "at", "at": "2026-11-08T10:00:00+00:00", "task_text": "прогони qc"},
+    )
+
+    assert created.status_code == 201
+    row = created.json()
+    assert row["kind"] == "at"
+    assert row["next_run_at"] == "2026-11-08T10:00:00+00:00"
+    assert client.get("/schedules").json() == {"items": [row]}
+
+    deleted = client.delete(f"/schedules/{row['id']}")
+
+    assert deleted.status_code == 200
+    assert deleted.json() == {"ok": True}
+    assert client.get("/schedules").json() == {"items": []}
+    assert client.delete(f"/schedules/{row['id']}").status_code == 404
+    # Bodies that do not match their kind are refused.
+    assert client.post("/schedules", json={"kind": "at", "task_text": "x"}).status_code == 422
+    assert (
+        client.post(
+            "/schedules", json={"kind": "every", "every_minutes": 30, "task_text": "x"}
+        ).status_code
+        == 201
+    )

@@ -50,6 +50,8 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 
 from loom.agent.budget import Budget
+from loom.agent.goals import drive_message, take_round
+from loom.agent.jobs import JobRecord, JobRegistry, notify_job_done
 from loom.agent.loop import AgentRun, LoopState, ModelDecision
 from loom.agent.memory import MemoryTools, collect_prompt_memories, extract_memories
 from loom.agent.output import (
@@ -68,6 +70,7 @@ from loom.agent.tools.knowledge import SkillTools
 from loom.agent.tools.network import NetworkTools
 from loom.agent.tools.pipeline import PipelineTools
 from loom.agent.tools.shell import ShellTools
+from loom.agent.tools.tasks import TaskTools
 from loom.agent.transcript import (
     ASSISTANT,
     TOOL,
@@ -604,6 +607,9 @@ class SessionRunnerService:
         # read-modify-write shared by the API thread and the drive thread).
         self._pause_requested: set[str] = set()
         self._steer_lock = threading.Lock()
+        # Task 6a (spec §2.5): process-local background jobs; a finished job
+        # journals itself and pings the Inbox through the on_done hook.
+        self._jobs = JobRegistry(on_done=self._on_job_done)
 
     # -- public API ------------------------------------------------------------
 
@@ -2127,7 +2133,8 @@ class SessionRunnerService:
         registry.register(make_skill_write_tool(self.skills_service()))
         MemoryTools(self.store).register(registry)
         AskUserTool().register(registry)
-        ShellTools(workspace=workspace).register(registry)
+        ShellTools(workspace=workspace, session_id=session_id, jobs=self._jobs).register(registry)
+        TaskTools(store=self.store, session_id=session_id, jobs=self._jobs).register(registry)
         NetworkTools(
             cache_dir=(
                 Path(self.config.network_cache_dir)
@@ -3098,6 +3105,10 @@ class SessionRunnerService:
             if claimed:
                 self._release_execution(session_id)
             self._end_drive(session_id)
+            # Task 6a (spec §2.4): the goal round-driver fires at the terminal
+            # point — after the lease and the in-process guard are released, so
+            # the automatic continuation can claim the session cleanly.
+            self._maybe_drive_goal(session_id)
 
     def _recover(self, session_id: str) -> RecoveryResult | None:
         """Reconcile the session before the drive; None when it cannot run.
@@ -3135,6 +3146,49 @@ class SessionRunnerService:
         """Drop the lease at the terminal/cancel/pause boundary of the drive."""
         with contextlib.suppress(Exception):
             self.store.release_execution(session_id, self._owner_instance_id, self._boot_id)
+
+    def _on_job_done(self, job: JobRecord) -> None:
+        """A finished background job -> journal row + Inbox notice (Task 6a)."""
+        notify_job_done(self.store, job)
+        # Instant job status over SSE on top of the Inbox notice: the webapp
+        # fold closes its job row on this event instead of waiting for the
+        # next inbox poll (session_id is None for a detached job).
+        if job.session_id is not None:
+            self.events.publish(
+                job.session_id,
+                "agent_step",
+                {
+                    "node": "bash",
+                    "tool": "bash",
+                    "action": "job_done",
+                    "outcome": "ok" if job.exit_code == 0 else "error",
+                    "job_id": job.job_id,
+                    "exit_code": job.exit_code,
+                    "observation": f"job {job.job_id} finished (exit {job.exit_code})",
+                },
+            )
+
+    def _maybe_drive_goal(self, session_id: str) -> None:
+        """Goal round-driver (spec §2.4): terminal drive + active goal = one turn.
+
+        While the goal is active and its round budget is not spent, the
+        finished drive is continued with one automatic turn ("Продолжь цель: …")
+        and the round is counted in the goal_state fact. Best-effort: a
+        continuation that cannot start (a concurrent cancel, a deleted
+        session) is logged and dropped, never raised into the finished drive.
+        """
+        try:
+            session = self.store.get_session(session_id) or {}
+            if str(session.get("status") or "") not in {"done", "failed"}:
+                return
+            if _runtime_of(session) != "agent":
+                return
+            goal = take_round(self.store, session_id)
+            if goal is None:
+                return
+            self.continue_session(session_id, drive_message(goal))
+        except Exception:
+            logger.debug("session %s: goal round was not continued", session_id, exc_info=True)
 
     def _drive(
         self,

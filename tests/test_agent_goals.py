@@ -1,0 +1,158 @@
+"""Goals and the round-driver (Task 6a, spec §2.4).
+
+One active goal per session, kept in the goal_state fact; a terminal drive
+of a session with an active goal re-submits a continue turn until the goal's
+round limit stops the loop.
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from loom.agent import goals
+from loom.agent.loop import ModelDecision
+from loom.agent.transcript import TranscriptStore
+from loom.server.store import SessionStore
+from tests.test_runner_agent import make_service
+
+
+def make_goal_store(tmp_path: Path) -> SessionStore:
+    return SessionStore(str(tmp_path / "loom.db"))
+
+
+def test_a_goal_upserts_one_active_objective(tmp_path: Path, monkeypatch) -> None:
+    store = make_goal_store(tmp_path)
+    monkeypatch.setenv("LOOM_AGENT_GOAL_ROUNDS", "5")
+
+    goal = goals.set_active(store, "s1", "сделай отчёт по данным")
+
+    assert goal["objective"] == "сделай отчёт по данным"
+    assert goal["phase"] == "active"
+    assert goal["rounds"] == 0
+    assert goal["max_rounds"] == 5
+    assert goals.get_goal(store, "s1") == goal
+
+    again = goals.set_active(store, "s1", "и ещё сводку")
+    assert again["id"] == goal["id"]  # one active goal, upserted
+    assert again["objective"] == "и ещё сводку"
+    assert again["rounds"] == 0  # a re-post re-arms the budget
+
+
+def test_rounds_default_to_the_env_limit(tmp_path: Path, monkeypatch) -> None:
+    store = make_goal_store(tmp_path)
+    monkeypatch.delenv("LOOM_AGENT_GOAL_ROUNDS", raising=False)
+
+    goal = goals.set_active(store, "s1", "цель")
+
+    assert goal["max_rounds"] == 32
+
+
+def test_close_finishes_the_goal_and_the_next_one_is_new(tmp_path: Path) -> None:
+    store = make_goal_store(tmp_path)
+    first = goals.set_active(store, "s1", "первая")
+
+    closed = goals.close(store, "s1")
+
+    assert closed["phase"] == "complete"
+    assert goals.get_goal(store, "s1")["phase"] == "complete"
+    second = goals.set_active(store, "s1", "вторая")
+    assert second["id"] != first["id"]
+    assert second["phase"] == "active"
+
+
+def test_take_round_claims_one_drive_until_the_limit(tmp_path: Path) -> None:
+    store = make_goal_store(tmp_path)
+    goals.set_active(store, "s1", "цель", max_rounds=2)
+
+    first = goals.take_round(store, "s1")
+    second = goals.take_round(store, "s1")
+
+    assert first is not None and first["rounds"] == 1
+    assert second is not None and second["rounds"] == 2
+    assert goals.take_round(store, "s1") is None  # the limit stops the loop
+    assert goals.drive_message(second) == "Продолжь цель: цель"
+
+
+def test_take_round_never_continues_a_closed_goal(tmp_path: Path) -> None:
+    store = make_goal_store(tmp_path)
+    goals.set_active(store, "s1", "цель")
+    goals.close(store, "s1")
+
+    assert goals.take_round(store, "s1") is None
+
+
+def test_an_active_goal_keeps_driving_the_session_until_its_round_limit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """(а) A terminal drive + an active goal = an automatic continue turn."""
+    monkeypatch.setenv("LOOM_AGENT_GOAL_ROUNDS", "2")
+    _config, store, service = make_service(tmp_path)
+    store.create_session(
+        "s1",
+        source="test",
+        task_text="собери отчёт",
+        mode="explore",
+        agent_mode="auto",
+        runtime="agent",
+    )
+    goals.set_active(store, "s1", "сделай отчёт по данным")
+    monkeypatch.setattr(
+        service,
+        "_build_decider",
+        lambda session_id, task, registry: (
+            lambda observations: ModelDecision(thought="шаг", final="готово")
+        ),
+    )
+    try:
+        service._execute_inner("s1", "start")
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            current = goals.get_goal(store, "s1") or {}
+            if current.get("rounds") == 2 and not service._futures:
+                # A claimed round may still sit between its claim and the
+                # continue submit: settle before declaring the chain over.
+                time.sleep(0.2)
+                if not service._futures:
+                    break
+            time.sleep(0.02)
+    finally:
+        service.shutdown()
+
+    assert store.get_session("s1")["status"] == "done"
+    assert (goals.get_goal(store, "s1") or {})["rounds"] == 2
+    turns = [
+        entry.content
+        for entry in TranscriptStore(store).load("s1")
+        if entry.content.startswith("Продолжь цель:")
+    ]
+    assert turns == ["Продолжь цель: сделай отчёт по данным"] * 2
+
+
+def test_a_closed_goal_does_not_continue_the_session(tmp_path: Path, monkeypatch) -> None:
+    _config, store, service = make_service(tmp_path)
+    store.create_session(
+        "s1",
+        source="test",
+        task_text="собери отчёт",
+        mode="explore",
+        agent_mode="auto",
+        runtime="agent",
+    )
+    goals.set_active(store, "s1", "сделай отчёт")
+    goals.close(store, "s1")
+    monkeypatch.setattr(
+        service,
+        "_build_decider",
+        lambda session_id, task, registry: (
+            lambda observations: ModelDecision(thought="шаг", final="готово")
+        ),
+    )
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    assert store.get_session("s1")["status"] == "done"
+    entries = TranscriptStore(store).load("s1")
+    assert not any(entry.content.startswith("Продолжь цель:") for entry in entries)

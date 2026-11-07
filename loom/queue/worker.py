@@ -39,6 +39,7 @@ from loom.core.config import LoomConfig
 from loom.pilot.hitl import enforce_hitl_timeouts
 from loom.registry.loader import AnalysisSpec
 from loom.server.runner_service import SessionRunnerService
+from loom.server.scheduler import run_due
 from loom.server.store import SessionStore
 
 __all__ = [
@@ -94,6 +95,12 @@ def run_once(store: SessionStore, service: SessionRunnerService, config: LoomCon
         enforce_hitl_timeouts(store, service, config)
     except Exception:
         logger.exception("queue: HITL timeout sweep failed")
+    # Task 6a (spec §2.4): the schedule tick — fire what came due. Best-effort
+    # like the sweep above: a broken schedule must not stop dispatch.
+    try:
+        run_due(store)
+    except Exception:
+        logger.exception("queue: schedule sweep failed")
     if len(store.list_sessions(status="running")) >= _max_concurrent_runs(config):
         return False
     session_id = store.dequeue()
