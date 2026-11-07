@@ -92,6 +92,7 @@ const SCHEDULES = [
     every_minutes: 30,
     task_text: "Проверять новые FASTQ во входящих",
     next_run_at: "2026-11-07T18:00:00Z",
+    created_at: "2026-11-07T09:00:00Z",
   },
   {
     id: "sch-2",
@@ -100,6 +101,7 @@ const SCHEDULES = [
     every_minutes: null,
     task_text: "Утренний обзор результатов",
     next_run_at: "2026-11-08T09:30:00Z",
+    created_at: "2026-11-07T09:00:00Z",
   },
 ];
 
@@ -238,7 +240,7 @@ export async function stubApi(
     }
 
     if (pathname === "/schedules") {
-      if (method === "POST") return json(route, { ...SCHEDULES[0], id: "sch-new" });
+      if (method === "POST") return json(route, { ...SCHEDULES[0], id: "sch-new" }, 201);
       return json(route, { items: SCHEDULES });
     }
     if (pathname.startsWith("/schedules/")) return json(route, { ok: true });

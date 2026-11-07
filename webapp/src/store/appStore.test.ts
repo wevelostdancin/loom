@@ -656,6 +656,7 @@ describe("schedules CRUD (мок-клиент)", () => {
       every_minutes: 30,
       task_text: "проверить входящие FASTQ",
       next_run_at: "2026-11-07T18:00:00Z",
+      created_at: "2026-11-07T09:00:00Z",
     },
     {
       id: "sch-2",
@@ -664,10 +665,11 @@ describe("schedules CRUD (мок-клиент)", () => {
       every_minutes: null,
       task_text: "утренний обзор результатов",
       next_run_at: "2026-11-08T09:30:00Z",
+      created_at: "2026-11-07T09:00:00Z",
     },
   ];
 
-  it("loads the list from either response shape", async () => {
+  it("loads the schedule list from the items envelope", async () => {
     const { actions, getState } = await import("./appStore");
     vi.stubGlobal(
       "fetch",
@@ -675,14 +677,6 @@ describe("schedules CRUD (мок-клиент)", () => {
     );
     await actions.refreshSchedules();
     expect(getState().schedules.map((item) => item.id)).toEqual(["sch-1", "sch-2"]);
-
-    // "GET /schedules -> список": a bare list is the same contract.
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => json(list)),
-    );
-    await actions.refreshSchedules();
-    expect(getState().schedules).toHaveLength(2);
   });
 
   it("creates a schedule and refreshes the list", async () => {

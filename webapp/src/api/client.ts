@@ -366,11 +366,7 @@ export const api = {
 
   todos: (id: string) => request<TodosResponse>(`/sessions/${encodeURIComponent(id)}/todos`),
 
-  schedules: async () => {
-    // "GET /schedules -> список": a bare list or an {items} envelope both fit.
-    const body = await request<Schedule[] | { items: Schedule[] }>("/schedules");
-    return Array.isArray(body) ? body : body.items;
-  },
+  schedules: async () => (await request<{ items: Schedule[] }>("/schedules")).items,
 
   createSchedule: (body: ScheduleInput) =>
     request<Schedule>("/schedules", { method: "POST", body: JSON.stringify(body) }),

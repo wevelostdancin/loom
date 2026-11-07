@@ -450,15 +450,17 @@ export interface JobInfo {
 
 export type ScheduleKind = "at" | "every";
 
+/** One schedule as `GET /schedules` lists it (`{items: Schedule[]}`). */
 export interface Schedule {
   id: string;
   kind: ScheduleKind;
   /** ISO datetime — kind "at". */
-  at?: string | null;
+  at: string | null;
   /** Minutes between runs — kind "every". */
-  every_minutes?: number | null;
+  every_minutes: number | null;
   task_text: string;
   next_run_at: string;
+  created_at: string;
 }
 
 /** POST /schedules body: `at` for kind "at", `every_minutes` for kind "every". */

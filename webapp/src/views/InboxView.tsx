@@ -17,7 +17,15 @@ const PENDING_LABEL: Record<string, string> = {
   manual_review: "Ручная проверка",
   qc_gate: "QC-контроль",
   admission: "Допуск к запуску",
+  // Task 6a notifications: facts in the same Inbox, not decisions to make.
+  job_done: "фоновая задача завершена",
+  schedule_fired: "запущено расписанием",
 };
+
+/** Notification kinds are facts, not asks: they never wait and never age. */
+function isNotice(pendingType: string | null): boolean {
+  return pendingType === "job_done" || pendingType === "schedule_fired";
+}
 
 export function InboxView({
   items,
@@ -69,11 +77,20 @@ export function InboxView({
         </div>
       ) : (
         <ul className="inbox-list">
-          {items.map((item) => {
+          {items.map((item, index) => {
             const mode = modeOf(item.mode);
+            const notice = isNotice(item.pending_type);
             return (
-              <li key={item.session_id} className="inbox-row" data-escalation={item.escalation}>
-                <span className="status-dot" data-tone="wait" aria-hidden="true" />
+              <li
+                key={`${item.session_id}-${item.pending_type ?? "hitl"}-${index}`}
+                className="inbox-row"
+                data-escalation={item.escalation}
+              >
+                <span
+                  className="status-dot"
+                  data-tone={notice ? undefined : "wait"}
+                  aria-hidden="true"
+                />
                 <div className="inbox-main">
                   <div className="inbox-title">{taskTitle(item.task_text, item.session_id)}</div>
                   <div className="inbox-meta">
@@ -83,26 +100,34 @@ export function InboxView({
                     <span>
                       {PENDING_LABEL[item.pending_type ?? ""] ?? item.pending_type ?? "Решение"}
                     </span>
-                    <span className="inbox-kind">
-                      {INTERACTION_LABEL[item.interaction_type ?? "approval"]}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>{formatRelative(item.waiting_since)}</span>
-                    <span className="inbox-age">{Math.round(item.age_hours)} ч</span>
+                    {notice ? null : (
+                      <span className="inbox-kind">
+                        {INTERACTION_LABEL[item.interaction_type ?? "approval"]}
+                      </span>
+                    )}
+                    {notice ? null : (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{formatRelative(item.waiting_since)}</span>
+                        <span className="inbox-age">{Math.round(item.age_hours)} ч</span>
+                      </>
+                    )}
                   </div>
                 </div>
-                <span
-                  className="chip inbox-escalation"
-                  data-tone={
-                    item.escalation === "overdue"
-                      ? "err"
-                      : item.escalation === "reminder"
-                        ? "wait"
-                        : "idle"
-                  }
-                >
-                  {ESCALATION_LABEL[item.escalation]}
-                </span>
+                {notice ? null : (
+                  <span
+                    className="chip inbox-escalation"
+                    data-tone={
+                      item.escalation === "overdue"
+                        ? "err"
+                        : item.escalation === "reminder"
+                          ? "wait"
+                          : "idle"
+                    }
+                  >
+                    {ESCALATION_LABEL[item.escalation]}
+                  </span>
+                )}
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
