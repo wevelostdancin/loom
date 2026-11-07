@@ -18,6 +18,7 @@ import { Sidebar } from "./components/Sidebar";
 import { Toasts } from "./components/Toasts";
 import { Transcript } from "./components/Transcript";
 import { ChainBar } from "./components/transcript/ChainBar";
+import { SessionTimeline } from "./components/transcript/SessionTimeline";
 import { activeNode, foldEvents } from "./lib/events";
 import { STATUS_LABEL, taskTitle } from "./lib/format";
 import { useHotkeys } from "./lib/useHotkeys";
@@ -754,6 +755,9 @@ export function App() {
             }
             percent={fold.chain.percent}
           />
+        ) : null}
+        {state.tab === "transcript" && state.currentId ? (
+          <SessionTimeline events={state.events} />
         ) : null}
         <div className="main-body">{body()}</div>
         {composer}

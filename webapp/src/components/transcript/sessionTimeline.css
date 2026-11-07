@@ -1,0 +1,40 @@
+/* The session's wall clock at a glance: one segment per interval. */
+.session-timeline {
+  display: flex;
+  gap: 2px;
+  height: 6px;
+  margin: 0 var(--loom-sp-4) var(--loom-sp-2);
+  overflow: hidden;
+  border-radius: var(--loom-r-pill);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-stroke);
+}
+
+.session-timeline-seg {
+  min-width: 2px;
+  background: var(--loom-idle);
+}
+
+.session-timeline-seg[data-tone="run"] {
+  background: var(--loom-accent);
+}
+
+.session-timeline-seg[data-tone="wait"] {
+  background: var(--loom-now);
+}
+
+.session-timeline-seg[data-tone="warn"] {
+  background: var(--loom-warn);
+}
+
+.session-timeline-seg[data-tone="err"] {
+  background: var(--loom-error);
+}
+
+.session-timeline-seg[data-tone="ok"] {
+  background: var(--loom-success);
+}
+
+.session-timeline-seg[data-tone="info"] {
+  background: var(--loom-label-dimmed);
+}
