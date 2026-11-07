@@ -10,6 +10,7 @@ persisted itself is never mirrored twice.
 from __future__ import annotations
 
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any
@@ -100,13 +101,16 @@ def _calls(raw: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Provider tool calls normalized to the transcript shape.
 
     An id is what an answer is correlated with, so a provider that omits one
-    gets a stable placeholder instead of a call that can never be answered.
+    gets a placeholder instead of a call that can never be answered. The
+    placeholder is unique per decide call: a second anonymous turn must not
+    claim the first one's id, or the history answers one call twice.
     """
+    token = uuid.uuid4().hex[:8]
     calls: list[dict[str, Any]] = []
     for index, call in enumerate(raw):
         calls.append(
             {
-                "id": str(call.get("id") or f"call_{index}"),
+                "id": str(call.get("id") or f"call_{token}_{index}"),
                 "name": str(call.get("name") or ""),
                 "args": dict(call.get("args") or {}),
             }

@@ -769,3 +769,90 @@ def test_a_manual_resume_with_two_parallel_calls_passes_a_strict_provider(
     assert answered == ["call_a", "call_b"]
     # The resumed drive never re-added the task or the system prompt.
     assert [entry.role for entry in resumed.load()][:2] == ["system", "user"]
+
+
+# --- the seq the sink writes is the seq the live view sees -------------------
+
+
+def test_append_backfills_the_seq_into_the_written_objects(tmp_path: Path) -> None:
+    """The live view a sink shares carries the durable order too: compaction
+    refuses a covered range it cannot name (seq <= 0)."""
+    store = make_store(tmp_path)
+    transcript = TranscriptStore(store)
+    one = TranscriptEntry(role="user", content="привет")
+    two = TranscriptEntry(role="assistant", content="")
+
+    assert transcript.append(SESSION, one) == 1
+    group = [
+        TranscriptEntry(role="user", content="дальше"),
+        TranscriptEntry(role="assistant", content="ок"),
+    ]
+    assert transcript.append_many(SESSION, group) == [2, 3]
+
+    assert one.seq == 1
+    assert two.seq == 0  # never written: no seq is claimed
+    assert [entry.seq for entry in group] == [2, 3]
+
+
+def test_a_mixed_history_still_gets_a_valid_compaction_marker(tmp_path: Path) -> None:
+    """Rows loaded with their seq next to fresh sink writes."""
+    from loom.agent.compaction import compact, parse_marker
+
+    store = make_store(tmp_path)
+    transcript = TranscriptStore(store)
+    body = "x" * 4_000
+    transcript.append_many(
+        SESSION,
+        [
+            TranscriptEntry(role="system", content="ты агент"),
+            TranscriptEntry(role="user", content="посчитай QC"),
+        ],
+    )
+    history = transcript.load(SESSION)  # loaded rows carry their seq
+    fresh = [TranscriptEntry(role="assistant", content=body) for _ in range(3)]
+    transcript.append_many(SESSION, fresh)  # a sink writes without a seq
+    history.extend(fresh)  # the mixed live view
+
+    marker = compact(history, max_tokens=100, tail_tokens=10)
+
+    assert marker is not None
+    parsed = parse_marker(marker)
+    assert parsed is not None
+    assert parsed.from_seq > 0
+    assert parsed.to_seq >= parsed.from_seq
+
+
+def test_rewind_cuts_to_the_last_real_user_turn(tmp_path: Path) -> None:
+    """A compaction marker or a recovery prompt is not a turn boundary."""
+    from loom.agent.compaction import COMPACTION_PREFIX
+    from loom.agent.loop import PROMPT_PREFIX
+    from loom.agent.transcript import rewind_keep_seq
+
+    store = make_store(tmp_path)
+    transcript = TranscriptStore(store)
+    marker = COMPACTION_PREFIX + '{"from_seq": 1, "to_seq": 2}\nсводка'
+    nudge = PROMPT_PREFIX + "верни финальный ответ"
+    transcript.append_many(
+        SESSION,
+        [
+            TranscriptEntry(role="user", content="посчитай QC"),
+            TranscriptEntry(role="assistant", content="запускаю"),
+            TranscriptEntry(role="user", content=marker),
+            TranscriptEntry(role="user", content="ещё данные по S2"),
+            TranscriptEntry(role="assistant", content="второй ход"),
+            TranscriptEntry(role="user", content=nudge),
+        ],
+    )
+
+    keep = rewind_keep_seq(transcript.load(SESSION))
+    transcript.truncate(SESSION, keep)
+
+    remaining = transcript.load(SESSION)
+    # Everything through the operator's real message stays, including the
+    # marker before it; the synthetic nudge after it goes.
+    assert [entry.content for entry in remaining] == [
+        "посчитай QC",
+        "запускаю",
+        marker,
+        "ещё данные по S2",
+    ]

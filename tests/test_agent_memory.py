@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from loom.agent.loop import ModelDecision
 from loom.agent.memory import MemoryTools, collect_prompt_memories, extract_memories
 from loom.agent.tools.base import ToolDispatcher, ToolRegistry
 from loom.server.store import SessionStore
+from tests.test_runner_agent import make_service
 
 
 def make_store(tmp_path: Path) -> SessionStore:
@@ -99,3 +101,34 @@ def test_memories_survive_session_deletion(tmp_path: Path) -> None:
     store.add_memory("durable fact", "fact", session_id="s1")
     store.delete_session("s1")
     assert store.search_memories("durable") != []
+
+
+def test_a_memory_store_failure_does_not_kill_the_drive(tmp_path: Path, monkeypatch) -> None:
+    """Memories are best-effort: a store failure must not end the drive."""
+    _config, store, service = make_service(tmp_path)
+    store.create_session(
+        "s1",
+        source="test",
+        task_text="собери отчёт",
+        mode="explore",
+        agent_mode="auto",
+        runtime="agent",
+    )
+
+    def boom(query: str, limit: int = 3):
+        raise RuntimeError("memory store down")
+
+    monkeypatch.setattr(store, "search_memories", boom)
+    monkeypatch.setattr(
+        service,
+        "_build_decider",
+        lambda session_id, task, registry: (
+            lambda observations: ModelDecision(thought="шаг", final="готово")
+        ),
+    )
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    assert store.get_session("s1")["status"] == "done"

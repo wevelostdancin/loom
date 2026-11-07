@@ -648,3 +648,55 @@ def test_pause_before_stops_at_the_boundary_and_a_resume_continues_the_counters(
     assert second.stop is AgentStop.FINAL
     assert second.final == "ответ"
     assert second.steps == 2  # continued from 1, not restarted
+
+
+def bounded(decision_for, limit: int = 30):
+    """A decider that refuses to spin forever.
+
+    Anti-loop guards must stop these runs within a few steps; the cap turns an
+    unbounded loop into a loud failure instead of a hung test.
+    """
+    counter = {"n": 0}
+
+    def decide(observations: list[str]) -> ModelDecision:
+        counter["n"] += 1
+        if counter["n"] > limit:
+            raise RuntimeError("the loop did not stop")
+        return decision_for(counter["n"])
+
+    return decide
+
+
+def test_error_paths_count_as_no_progress(tmp_path: Path) -> None:
+    """Budgets of 0 are unlimited: only the guards may stop this run."""
+    decide = bounded(lambda step: ModelDecision(thought="?", tool=f"nope{step}", arguments={}))
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(),
+        no_progress_window=3,
+    )
+
+    # An error observation is no new artifact: the nudge is spent, and a second
+    # no-progress step stops the run instead of spinning on error paths.
+    assert run.stop is AgentStop.NO_PROGRESS
+    assert run.steps == 4
+    assert any(item.startswith(PROMPT_PREFIX) for item in run.observations)
+
+
+def test_a_repeated_unknown_tool_is_stopped_by_the_repeat_guard(tmp_path: Path) -> None:
+    """The repeat guard sees an action before the registry lookup does."""
+    same = ModelDecision(thought="?", tool="ghost", arguments={})
+    decide = bounded(lambda step: same)
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(),
+        max_repeats=2,
+    )
+
+    assert run.stop is AgentStop.LOOP
+    assert run.steps == 3
+    assert any("unknown tool" in observation for observation in run.observations)

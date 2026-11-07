@@ -480,3 +480,36 @@ def test_a_retried_stream_does_not_double_the_deltas_already_shown() -> None:
 
     assert decision.final == "Привет, я завершил анализ"
     assert deltas == ["Привет, я завер"]
+
+
+def test_two_turns_with_anonymous_tool_calls_stay_provider_valid() -> None:
+    """A provider that omits call ids must not make the second turn collide
+    with the first: one placeholder answered twice is a dead session."""
+    from loom.agent.transcript import TranscriptEntry, validate
+
+    model = FakeModel(
+        [
+            response("первый ход", [{"name": "list_dir", "args": {}}]),
+            response("второй ход", [{"name": "list_dir", "args": {}}]),
+            response("готово"),
+        ]
+    )
+    history: list[TranscriptEntry] = []
+    decider = ChatModelDecider(
+        model,
+        task="t",
+        transcript=history,
+        on_message=lambda group: history.extend(group),
+    )
+
+    observations: list[str] = []
+    first = decider.decide(observations)
+    observations.append(f"{first.tool}: файлы")  # the loop answers the call
+    second = decider.decide(observations)
+    observations.append("list_dir: ещё файлы")
+    decision = decider.decide(observations)
+
+    assert first.tool_call_id and second.tool_call_id
+    assert first.tool_call_id != second.tool_call_id
+    assert decision.final == "готово"
+    validate(history)

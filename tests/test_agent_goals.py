@@ -7,6 +7,7 @@ round limit stops the loop.
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 
@@ -156,3 +157,38 @@ def test_a_closed_goal_does_not_continue_the_session(tmp_path: Path, monkeypatch
     assert store.get_session("s1")["status"] == "done"
     entries = TranscriptStore(store).load("s1")
     assert not any(entry.content.startswith("Продолжь цель:") for entry in entries)
+
+
+def test_concurrent_take_round_claims_never_exceed_the_limit(tmp_path: Path, monkeypatch) -> None:
+    """Two drivers must not both claim the same round (atomic claim)."""
+    store = make_goal_store(tmp_path)
+    goals.set_active(store, "s1", "цель", max_rounds=3)
+    # A slow read widens the read-modify-write window: without an atomic
+    # claim, every thread reads the same round and overshoots the limit.
+    real_get = store.get_fact
+
+    def slow_get(session_id: str, kind: str):
+        result = real_get(session_id, kind)
+        time.sleep(0.01)
+        return result
+
+    monkeypatch.setattr(store, "get_fact", slow_get)
+    claims: list[dict] = []
+    guard = threading.Lock()
+    start = threading.Barrier(8)
+
+    def worker() -> None:
+        start.wait()
+        claimed = goals.take_round(store, "s1")
+        if claimed is not None:
+            with guard:
+                claims.append(claimed)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(claims) == 3
+    assert (goals.get_goal(store, "s1") or {})["rounds"] == 3

@@ -477,28 +477,9 @@ def run_loop(
                 # A stop mid-batch: what did not run is still answered.
                 turn_unexecuted(turn, "cancelled by the operator")
                 return stop(AgentStop.CANCELLED, "cancelled by the operator")
-            try:
-                spec = registry.get(call.tool)
-            except KeyError as exc:
-                # A hallucinated name is feedback, not a fatal error: the model can
-                # correct itself, and the repeat guard bounds the attempts.
-                record(
-                    {
-                        "kind": "tool_call",
-                        "tool": call.tool,
-                        "action": call.tool,
-                        "outcome": "error",
-                        "rationale": str(exc),
-                    }
-                )
-                turn_answer(turn, call, f"{call.tool}: error: {exc}")
-                observations.append(f"{call.tool}: error: {exc}")
-                idle = 0
-                continue
-            if not spec.parallel_safe:
-                # An exclusive call is a barrier: the parallel group before it
-                # finishes first, then this call runs alone.
-                turn_flush(turn)
+            # The repeat guard sees EVERY declared action, including one the
+            # registry or the policy will refuse: an error path must not switch
+            # loop detection off.
             action_hash = _action_hash(call.tool, call.arguments)
             repeats = repeats + 1 if action_hash == previous_hash else 1
             previous_hash = action_hash
@@ -519,6 +500,28 @@ def run_loop(
                     f"the same action was repeated {repeated} times",
                     inputs_hash=action_hash,
                 )
+            try:
+                spec = registry.get(call.tool)
+            except KeyError as exc:
+                # A hallucinated name is feedback, not a fatal error: the model can
+                # correct itself, and the repeat guard bounds the attempts.
+                record(
+                    {
+                        "kind": "tool_call",
+                        "tool": call.tool,
+                        "action": call.tool,
+                        "outcome": "error",
+                        "rationale": str(exc),
+                    }
+                )
+                turn_answer(turn, call, f"{call.tool}: error: {exc}")
+                observations.append(f"{call.tool}: error: {exc}")
+                idle += 1  # an error is no new artifact
+                continue
+            if not spec.parallel_safe:
+                # An exclusive call is a barrier: the parallel group before it
+                # finishes first, then this call runs alone.
+                turn_flush(turn)
 
             if before_tool is not None:
                 before_tool(_call_decision(decision, call))
@@ -544,7 +547,7 @@ def run_loop(
                         }
                     )
                     observations.append(text)
-                    idle = 0
+                    idle += 1  # a refused action is no new artifact
                     continue
                 if verdict.action is PolicyAction.ASK:
                     if on_approval is None:
@@ -554,7 +557,7 @@ def run_loop(
                         )
                         turn_answer(turn, call, text)
                         observations.append(text)
-                        idle = 0
+                        idle += 1  # a refused action is no new artifact
                         continue
                     payload = on_approval(_call_decision(decision, call), verdict) or {}
                     # The runner persists the pending gate and catches this to end

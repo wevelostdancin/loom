@@ -81,6 +81,7 @@ from loom.agent.transcript import (
     TranscriptStore,
     pending_calls,
     reconcile,
+    rewind_keep_seq,
 )
 from loom.app.checkpointer import make_checkpointer
 from loom.app.references import resolve_reference, resolve_reference_inputs
@@ -998,7 +999,7 @@ class SessionRunnerService:
                 pass  # the drive ended with an error: the rewind still applies
         transcript = TranscriptStore(self.store)
         entries = transcript.load(session_id)
-        keep = max((entry.seq for entry in entries if entry.role == USER), default=0)
+        keep = rewind_keep_seq(entries)
         transcript.truncate(session_id, keep)
         # The rewound turn re-runs from its user message: fresh per-turn
         # counters and wall clock (continue_session semantics), same plan root.
@@ -2059,7 +2060,10 @@ class SessionRunnerService:
                 lines
             )
         # What past sessions already know about the user (spec §1.3).
-        remembered = collect_prompt_memories(self.store, task)
+        try:
+            remembered = collect_prompt_memories(self.store, task)
+        except Exception:  # memories are best-effort: a store failure never kills the drive
+            remembered = ""
         if remembered:
             task = f"{task}\n\n{remembered}"
         # The counters and the absolute deadline survive a restart; the

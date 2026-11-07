@@ -6,14 +6,15 @@ active|complete, ``rounds`` counts the automatic continue turns already
 spent, and ``max_rounds`` (LOOM_AGENT_GOAL_ROUNDS, default 32) is the limit
 that stops the loop.
 
-ponytail: take_round is a read-modify-write without a lock — safe because
-exactly one drive owns a session (the execution lease); a multi-driver
-version needs the store to claim the round atomically.
+take_round claims a round atomically: the goal_state read-modify-write runs
+under a module lock, so concurrent drivers can never both claim the same
+round and overshoot the round limit.
 """
 
 from __future__ import annotations
 
 import os
+import threading
 import uuid
 from collections.abc import Mapping
 
@@ -34,6 +35,10 @@ GOAL_PHASES = frozenset({"active", "complete"})
 
 #: Default round budget of one goal (env LOOM_AGENT_GOAL_ROUNDS overrides).
 DEFAULT_MAX_ROUNDS = 32
+
+#: One goal_state read-modify-write at a time: a round claim must not lose an
+#: increment to a concurrent claimant.
+_claim_lock = threading.Lock()
 
 
 def round_budget() -> int:
@@ -107,17 +112,19 @@ def take_round(store: SessionStore, session_id: str) -> dict | None:
 
     A round is claimable while the goal is active and its budget is not
     spent; the claimed state is persisted with rounds incremented before the
-    caller submits the continue turn.
+    caller submits the continue turn. The claim is atomic: two concurrent
+    callers can never both read the same round and overshoot the limit.
     """
-    goal = get_goal(store, session_id)
-    if goal is None or goal.get("phase") != "active":
-        return None
-    rounds = int(goal.get("rounds") or 0)
-    if rounds >= int(goal.get("max_rounds") or 0):
-        return None
-    updated = {**goal, "rounds": rounds + 1}
-    store.set_fact(session_id, "goal_state", updated)
-    return updated
+    with _claim_lock:
+        goal = get_goal(store, session_id)
+        if goal is None or goal.get("phase") != "active":
+            return None
+        rounds = int(goal.get("rounds") or 0)
+        if rounds >= int(goal.get("max_rounds") or 0):
+            return None
+        updated = {**goal, "rounds": rounds + 1}
+        store.set_fact(session_id, "goal_state", updated)
+        return updated
 
 
 def drive_message(goal: Mapping[str, object]) -> str:

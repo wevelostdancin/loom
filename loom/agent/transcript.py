@@ -40,6 +40,7 @@ __all__ = [
     "TranscriptStore",
     "pending_calls",
     "reconcile",
+    "rewind_keep_seq",
     "validate",
 ]
 
@@ -134,6 +135,7 @@ class TranscriptStore:
         with self._store.write_transaction() as conn:
             seq = self._store.next_session_seq(session_id, SequenceTable.AGENT_MESSAGES)
             self._insert(conn, session_id, seq, entry)
+        self._stamp(entry, seq)
         return seq
 
     def append_many(self, session_id: str, entries: Sequence[TranscriptEntry]) -> list[int]:
@@ -155,6 +157,8 @@ class TranscriptStore:
                 seq = self._store.next_session_seq(session_id, SequenceTable.AGENT_MESSAGES)
                 self._insert(conn, session_id, seq, entry)
                 seqs.append(seq)
+        for entry, seq in zip(group, seqs, strict=True):
+            self._stamp(entry, seq)
         return seqs
 
     def truncate(self, session_id: str, keep_through_seq: int) -> int:
@@ -200,6 +204,17 @@ class TranscriptStore:
                 _call_id(call)
 
     @staticmethod
+    def _stamp(entry: TranscriptEntry, seq: int) -> None:
+        """Backfill the allocated seq into the recorded object.
+
+        The sink shares these objects with the live view, and compaction
+        refuses a covered range it cannot name (seq <= 0): the durable order
+        must be visible on the object, not only in the table.
+        """
+        if not entry.seq:
+            object.__setattr__(entry, "seq", seq)
+
+    @staticmethod
     def _insert(conn: Any, session_id: str, seq: int, entry: TranscriptEntry) -> None:
         tool_calls = [dict(call) for call in entry.tool_calls]
         conn.execute(
@@ -216,6 +231,28 @@ class TranscriptStore:
                 _now(),
             ),
         )
+
+
+def rewind_keep_seq(entries: Sequence[TranscriptEntry]) -> int:
+    """The seq a rewind cuts after: the last REAL user turn (spec §1.2).
+
+    Synthetic user rows are not turn boundaries: a compaction marker or a loop
+    recovery prompt is an appended row, and rewinding to one would drop the
+    operator's actual message. Their prefixes live in compaction and loop
+    (both build on this module), so they are imported lazily.
+    """
+    from loom.agent.compaction import COMPACTION_PREFIX
+    from loom.agent.loop import PROMPT_PREFIX
+
+    synthetic = (COMPACTION_PREFIX, PROMPT_PREFIX)
+    return max(
+        (
+            entry.seq
+            for entry in entries
+            if entry.role == USER and not entry.content.startswith(synthetic)
+        ),
+        default=0,
+    )
 
 
 def pending_calls(entries: Sequence[TranscriptEntry]) -> list[PendingCall]:
