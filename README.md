@@ -135,7 +135,7 @@ was started.
 
 | Component | Responsibility |
 |---|---|
-| **Agent core** (`loom/core`) | LangGraph graph, planning, self-critique, context and observations, sandboxed code execution |
+| **Agent core** (`loom/agent`, `loom/core`) | Tool-calling loop, deterministic plan driver, context and observations, sandboxed code execution |
 | **Selector** (`loom/selector`) | LLM classifier, confidence escalation, keyword fallback, agent-only answer path |
 | **Explore** (`loom/explore`, `loom/intake`, `loom/chains`) | pilot contracts: data profile, sequence compatibility, typed chain execution |
 | **Decision** (`loom/decision`, `loom/registry/attestation.py`) | ExecutionPlan, admission gate (auto/ask/refuse), immutable capability attestation |
@@ -153,7 +153,8 @@ was started.
 
 **Analysis and orchestration**
 
-- LangGraph agent core with explicit HITL gates and a reject-and-retry flow.
+- One runtime per session: the agent loop for conversations, a deterministic PlanService driver
+  for explicit manifests and chains — with HITL gates and a reject-and-retry flow.
 - One durable execution core: the agent plan, explicit chains, single pipelines, QC preflight,
   healing and reproduce all compile to a typed plan and run through one write-ahead executor
   (`run_plan` / `read_run`), with restart recovery, a durable transcript and a facts-first report.
@@ -1103,13 +1104,13 @@ The guard scripts are also runnable locally: `python ci/check_forbidden_deps.py`
 
 ```text
 loom/                       # Python package
-  app/                      # graph wiring, checkpointer, reference/runner adapters
+  app/                      # deterministic plan driver, reference/runner adapters
   assistant/                # experiment design and interpretation service
   cli/                      # Typer entry point (loom/cli/main.py)
-  core/                     # LangGraph agent, execution, context, prompts, sandbox
+  core/                     # execution core, context, prompts, sandbox
   healing/                  # self-healing strategies and orchestration
   llm/                      # provider detection and cost accounting
-  mcp/                      # isolated MCP client (not wired into the graph)
+  mcp/                      # isolated MCP client (not wired into the agent loop)
   pilot/                    # share, export, retention, HITL inbox, data picker
   provenance/               # verdicts, RO-Crate, report, artifact store
   queue/                    # durable worker and batch orchestration
@@ -1156,9 +1157,9 @@ Makefile                    # init / up / down / logs / check / open / demo / te
 - **Shell off by default** — the agent's `bash` tool is gated by `LOOM_AGENT_SHELL` (`ask` requires an
   operator approval per command, `on` allows non-hardline commands); every executed command is
   journaled into the run record and the RO-Crate. R execution is not implemented.
-- **Legacy graph runtime** — interactive sessions run on the agent loop; `LOOM_AGENT_LOOP=0` still
-  selects the LangGraph path while the deterministic chain/reproduce driver is ported to
-  `PlanService` (tracked in the roadmap).
+- **One execution path** — there is no runtime switch: interactive sessions run the agent loop and
+  an explicit manifest or chain runs the deterministic PlanService driver. A stored `graph` marker
+  from an older release is migrated to `agent` on open.
 - **Not implemented** — pipeline chaining (`follow_up` must be `null`), a real-paper tool-defaults
   registry, an embedding-retrieval selector, OAuth, DOI minting, diagnostic reports, threshold
   calibration, an R SDK, Postgres-backed workflows, MCP wired into the graph, and cloud executors
@@ -1172,7 +1173,6 @@ Makefile                    # init / up / down / logs / check / open / demo / te
 
 **Near term**
 
-- Remove the legacy LangGraph runtime once chains and reproduce run on `PlanService`.
 - Pin real `sha256` values and `source_release` entries in the reference registry.
 - Validate the remaining core pipelines against their pinned nf-core revisions.
 - Finish the first real-provider end-to-end run and publish its evidence.

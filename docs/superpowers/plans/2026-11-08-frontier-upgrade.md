@@ -4,8 +4,8 @@
 > chosen by the user: «реализовать все заметки до конца»). Steps use checkbox syntax.
 
 > **Status (2026-11-08, после независимого ревью):** задачи 1–6 и 8–16 реализованы и
-> покрыты тестами; задача 7 частична — агент стал рантаймом по умолчанию, но legacy-граф
-> остаётся для явных манифестов, chains и `LOOM_AGENT_LOOP=0`. Два осознанных отступления
+> покрыты тестами; задача 7 завершена — legacy-граф удалён, явные манифесты и chains ведёт
+> детерминированный `PlanService`-драйвер (`loom/app/plan_driver.py`). Два осознанных отступления
 > от исходных набросков: Task 3 бросает actionable-ошибку ASK из песочницы вместо
 > блокирующего аппрува (эскалация — сессионный grant), Task 8 пинит референс инструментом
 > `pin_reference` до планирования, а не шагом плана (пиннинг обязан предшествовать
@@ -96,32 +96,28 @@ docs/superpowers/specs/2026-11-07-ui-brief.md (аудиты 2026-11-07/08 в и�
 **Files:** loom/core/agent_graph.py (delete), loom/app/session_graph.py (delete),
 loom/server/runner_service.py, loom/server/store.py, tests
 
-**Почему отдельная волна.** Граф — не мёртвый код: он обслуживает `LOOM_AGENT_LOOP=0`,
-явные chain-манифесты и детерминированный `reproduce`, и его тесты
-(`test_graph`, `test_checkpointer`, `test_chain_session`, `test_plan_wiring`,
-`test_reference_hitl`, `test_qc`, `test_healing`, `test_pilot`,
-`test_import_shims`) проверяют реальные HITL/resume-сценарии. Удаление требует
-портирования этих путей на PlanService, а не удаления файлов.
+**Почему отдельная волна.** Граф обслуживал `LOOM_AGENT_LOOP=0`, явные
+chain-манифесты и детерминированный `reproduce`, и его тесты проверяли реальные
+HITL/resume-сценарии. Удаление потребовало портирования этих путей на PlanService,
+а не удаления файлов.
 
-**Порядок миграции:**
-1. `reproduce`: `loom/reproduce/run.py` уже оркестрирует validate → run → judge;
-   заменить graph-драйвер на `PlanService` + существующий finalize, оставить
-   `runtime="graph"` только для уже сохранённых строк.
-2. Chains: компилировать `ChainSpec` в `ExecutionPlan` при старте сессии и вести
-   его через `PlanService`; HITL-гейты становятся plan-level approvals
-   (`approve_plan`), а не узлами LangGraph.
-3. **Interactive — сделано:** агент стал рантаймом по умолчанию
-   (`agent_loop: bool = True`); `session_runtime` отдаёт `graph` только явному
-   манифесту (reproduce), chain или legacy-переключателю `LOOM_AGENT_LOOP=0`.
-   Осталось: мигрировать старые строки `runtime="graph"` в `agent` после дренажа.
-4. Удалить `loom/core/agent_graph.py`, `loom/app/session_graph.py`,
-   `make_checkpointer`/SqliteSaver и маркер `graph`; переписать/удалить тесты
-   графа на тесты PlanService.
-5. Полный прогон, визуальные проверки не затрагиваются, коммит.
+**Что сделано:**
+1. `reproduce` (`loom/reproduce/run.py`) и pilot-демо ведёт `PlanService`;
+   `runtime`-маркер больше не различает рантаймы (всегда `agent`).
+2. Chains компилируются в `ExecutionPlan` при старте сессии и идут через
+   `PlanService`; HITL-гейты — паузы durable-состояния драйвера
+   (`planned_state`), а не узлы LangGraph.
+3. Interactive: агент — единственный интерактивный рантайм; путь выбирается по
+   durable-манифесту (явный pipeline/chain → детерминированный драйвер).
+4. Удалены `loom/core/agent_graph.py`, `loom/app/session_graph.py`,
+   `make_checkpointer`/SqliteSaver, shims и маркер `graph`; схема v3 мигрирует
+   сохранённые строки `runtime='graph'` в `agent`; `langgraph` убран из зависимостей.
+5. Тесты графа переписаны на драйвер/PlanService (chain, QC, healing, reference,
+   HITL-гейты, demo), полный прогон зелёный.
 
 - [x] Тест: новая интерактивная сессия не возвращает graph; явный манифест и chain — возвращают.
-- [ ] Тест: reproduce и chain идут через PlanService без LangGraph.
-- [ ] Удаление файлов и тестов графа, зелёный прогон, коммит.
+- [x] Тест: reproduce и chain идут через PlanService без LangGraph.
+- [x] Удаление файлов и тестов графа, зелёный прогон, коммит.
 
 ### Task 8: Reference-шаг плана
 **Files:** loom/execution/models.py, loom/execution/compiler.py, loom/execution/service.py,

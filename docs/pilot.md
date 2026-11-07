@@ -1033,7 +1033,7 @@ Production auto остаётся выключенным, пока одновре
 
 Конкретные места для исправления:
 
-- старый маршрут выбора pipeline — [session_graph.py](loom/app/session_graph.py#L287-L342);
+- детерминированный маршрут явного манифеста/chain — [plan_driver.py](loom/app/plan_driver.py);
 - цепочка E. coli — [ecoli_wgs.yaml](pipelines/chains/ecoli_wgs.yaml#L3-L15);
 - несоответствие MLST — [main.nf](pipelines/mlst/main.nf#L17-L25) и [pipeline.yaml](pipelines/mlst/pipeline.yaml#L21-L24);
 - жёсткая метка self-verified — [report_sections.py](loom/provenance/report_sections.py#L174-L199);
@@ -1056,8 +1056,8 @@ Production auto остаётся выключенным, пока одновре
 ### 13.3. Изменяется
 
 - loom/server/store.py — refused, append-only session_facts, latest projection.
-- loom/app/session_graph.py — snapshot, compatibility, build_plan, decide,
-  run_chain, verify.
+- loom/app/plan_driver.py — snapshot, compatibility, build_plan, decide,
+  run_chain, verify (детерминированный драйвер; интерактивные сессии — агент).
 - loom/server/runner_service.py — референс разрешается после выбора
   пайплайна; snapshot проверяется перед запуском.
 - loom/provenance/finalize.py и report.py — verification, decision, trust
