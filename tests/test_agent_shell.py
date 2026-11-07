@@ -9,6 +9,8 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import pytest
+
 from loom.agent.budget import Budget
 from loom.agent.loop import ModelDecision, run_loop
 from loom.agent.policy import EffectPolicy, PolicyAction
@@ -16,6 +18,7 @@ from loom.agent.tools.base import ToolRegistry, ToolSpec
 from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.network import NetworkTools
 from loom.agent.tools.shell import ShellTools
+from loom.core.sandbox import SandboxPolicy, SandboxResponse
 
 
 def bash_spec(tmp_path: Path) -> ToolSpec:
@@ -160,3 +163,46 @@ def test_read_only_tools_are_parallel_safe_but_mutating_ones_are_not(
         assert registry.get(name).parallel_safe is True, name
     for name in ("bash", "write_file", "download"):
         assert registry.get(name).parallel_safe is False, name
+
+
+# -- container backend (Task 10) ----------------------------------------------
+
+
+def test_bash_container_backend_uses_the_container_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LOOM_SANDBOX_BACKEND", "container")
+    calls: list[tuple[str, float]] = []
+
+    class FakeDocker:
+        def __init__(self, policy: SandboxPolicy) -> None:
+            pass
+
+        def run_command(self, command: str, timeout_s: float = 120, *, cwd=None) -> SandboxResponse:
+            calls.append((command, timeout_s))
+            return SandboxResponse(output="from-docker", exit_code=0)
+
+    monkeypatch.setattr("loom.agent.tools.shell.DockerExecutor", FakeDocker)
+
+    result = ShellTools(workspace=tmp_path).run({"command": "echo hi", "cwd": None, "timeout": 7})
+
+    assert result.ok
+    assert result.output == "from-docker"
+    assert calls == [("echo hi", 7)]
+
+
+def test_bash_container_backend_fails_closed_without_docker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # fail closed: the command must NOT quietly run on the host instead.
+    monkeypatch.setenv("LOOM_SANDBOX_BACKEND", "container")
+    monkeypatch.setattr("loom.core.sandbox_container.shutil.which", lambda *_: None)
+    marker = tmp_path / "marker.txt"
+
+    result = ShellTools(workspace=tmp_path).run(
+        {"command": f"touch {marker}", "cwd": None, "timeout": 10}
+    )
+
+    assert not result.ok
+    assert "SANDBOX_UNAVAILABLE" in (result.error or "")
+    assert not marker.exists()

@@ -38,6 +38,11 @@ __all__ = [
     "sandbox_policy_for",
 ]
 
+#: Env switch for the executor backend (Task 10): the isolated process worker
+#: (default) or the docker container sandbox (loom.core.sandbox_container).
+BACKEND_ENV = "LOOM_SANDBOX_BACKEND"
+BACKENDS = ("process", "container")
+
 
 def _system_read_roots() -> tuple[Path, ...]:
     roots: set[Path] = set()
@@ -74,6 +79,11 @@ class SandboxPolicy:
             sandbox-exec/bwrap.
         memory_mb: Address-space limit for the child.
         file_size_mb: Maximum file size a child may create.
+        backend: Which executor runs the code: "process" (the isolated worker
+            process, the default) or "container" (docker; fails closed with
+            SANDBOX_UNAVAILABLE when docker is unavailable — never a silent
+            fallback). None reads LOOM_SANDBOX_BACKEND at construction time;
+            an unset variable counts as "process".
     """
 
     read_roots: tuple[Path, ...] = ()
@@ -82,6 +92,14 @@ class SandboxPolicy:
     memory_mb: int = 4096
     file_size_mb: int = 256
     enabled: bool = True
+    backend: str | None = None
+
+    def __post_init__(self) -> None:
+        backend = self.backend or (os.environ.get(BACKEND_ENV, "") or "process").strip().lower()
+        if backend not in BACKENDS:
+            raise ValueError(f"{BACKEND_ENV} must be one of {'/'.join(BACKENDS)}, got {backend!r}")
+        # frozen dataclass: resolve the env default once, at construction.
+        object.__setattr__(self, "backend", backend)
 
     def resolved_read_roots(self) -> tuple[Path, ...]:
         roots = {Path(item).resolve(strict=False) for item in self.read_roots}

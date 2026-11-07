@@ -7,6 +7,10 @@ approach), and every executed command returns its full command line in the
 summary so the run journal and the RO-Crate env/log record it.
 
 Whether the tool may run at all is the policy's call (LOOM_AGENT_SHELL).
+
+With the container backend (LOOM_SANDBOX_BACKEND=container) the command runs
+in a locked-down docker container instead of the host shell, and an
+unavailable docker is a hard error — never a silent host fallback.
 """
 
 from __future__ import annotations
@@ -20,6 +24,8 @@ from pathlib import Path
 from typing import Any
 
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.core.sandbox import SandboxPolicy, SandboxStartError
+from loom.core.sandbox_container import DockerExecutor
 
 __all__ = ["BashArgs", "ShellTools"]
 
@@ -36,8 +42,9 @@ class BashArgs(ToolArgs):
 class ShellTools:
     """The bash tool bound to one session workspace."""
 
-    def __init__(self, *, workspace: str | Path) -> None:
+    def __init__(self, *, workspace: str | Path, policy: SandboxPolicy | None = None) -> None:
         self._workspace = Path(workspace).resolve()
+        self._policy = policy
 
     def register(self, registry: ToolRegistry) -> None:
         registry.register(
@@ -64,6 +71,9 @@ class ShellTools:
             cwd = self._cwd(args.get("cwd"))
         except ValueError as exc:
             return ToolResult(ok=False, error=f"bash: {exc}")
+        policy = self._policy or SandboxPolicy(workspace=self._workspace)
+        if policy.backend == "container":
+            return self._run_container(command, timeout_s, cwd, policy)
         started = time.monotonic()
         try:
             process = subprocess.Popen(
@@ -107,6 +117,49 @@ class ShellTools:
                 output=text,
                 summary=f"bash: {command} (exit {code}, {elapsed:.1f}s)",
                 error=f"bash: exit code {code}\n{text}".rstrip(),
+                data=data,
+            )
+        return ToolResult(
+            ok=True,
+            output=text,
+            summary=f"bash: {command} (exit 0, {elapsed:.1f}s)",
+            data=data,
+        )
+
+    def _run_container(
+        self, command: str, timeout_s: int, cwd: Path, policy: SandboxPolicy
+    ) -> ToolResult:
+        """Run the command in the docker sandbox; fail closed without docker."""
+        started = time.monotonic()
+        try:
+            response = DockerExecutor(policy).run_command(command, timeout_s=timeout_s, cwd=cwd)
+        except SandboxStartError as exc:
+            return ToolResult(
+                ok=False,
+                error=f"bash: {exc}",
+                data={"command": command, "cwd": str(cwd), "exit_code": None, "timed_out": False},
+            )
+        elapsed = time.monotonic() - started
+        text = response.output
+        data = {
+            "command": command,
+            "cwd": str(cwd),
+            "exit_code": response.exit_code,
+            "timed_out": response.timed_out,
+        }
+        if response.timed_out:
+            return ToolResult(
+                ok=False,
+                summary=f"bash: {command} (timed out after {timeout_s}s)",
+                error=f"bash: timed out after {timeout_s}s; the container was killed\n{text}".rstrip(),
+                data=data,
+            )
+        if response.exit_code != 0:
+            return ToolResult(
+                ok=False,
+                output=text,
+                summary=f"bash: {command} (exit {response.exit_code}, {elapsed:.1f}s)",
+                error=f"bash: exit code {response.exit_code}\n{text}".rstrip(),
                 data=data,
             )
         return ToolResult(

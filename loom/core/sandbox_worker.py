@@ -98,10 +98,38 @@ _WRITE_EVENTS = frozenset(
 )
 
 
+def _system_read_roots() -> tuple[Path, ...]:
+    """The worker's own runtime roots; imports must stay readable.
+
+    Mirrors loom.core.sandbox._system_read_roots but is computed on this side:
+    in a container backend the parent's host paths do not exist, so the worker
+    derives its own (the same set for the process backend — same interpreter).
+    """
+    roots: set[Path] = set()
+    for raw in (sys.prefix, sys.base_prefix, "/usr", "/System", "/Library", "/opt/homebrew"):
+        try:
+            path = Path(raw).resolve(strict=False)
+        except OSError:
+            continue
+        if path.exists():
+            roots.add(path)
+    try:
+        import site
+
+        for item in site.getsitepackages():
+            path = Path(item).resolve(strict=False)
+            if path.exists():
+                roots.add(path)
+    except Exception:
+        pass
+    return tuple(sorted(roots, key=str))
+
+
 class _Policy:
     def __init__(self, config: dict[str, Any]) -> None:
-        self.read_roots = tuple(
-            Path(item).resolve(strict=False) for item in config.get("read_roots", []) if item
+        self.read_roots = (
+            tuple(Path(item).resolve(strict=False) for item in config.get("read_roots", []) if item)
+            + _system_read_roots()
         )
         self.write_roots = tuple(
             Path(item).resolve(strict=False) for item in config.get("write_roots", []) if item

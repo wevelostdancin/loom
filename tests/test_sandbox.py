@@ -4,8 +4,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from loom.core.execution import ExecutionContext, execute
-from loom.core.sandbox import SandboxPolicy
+import pytest
+
+from loom.core.execution import ExecutionContext, execute, run_python_repl
+from loom.core.sandbox import (
+    SandboxedPython,
+    SandboxPolicy,
+    SandboxResponse,
+    sandbox_policy_for,
+)
 
 
 def _context(tmp_path: Path, *, read_root: Path | None = None) -> ExecutionContext:
@@ -101,3 +108,68 @@ def test_shell_is_refused_by_default(tmp_path: Path) -> None:
 
     assert result.exit_code == 1
     assert "LOOM_SANDBOX_ALLOW_SHELL" in result.error
+
+
+# -- container backend switch (Task 10) ---------------------------------------
+
+
+def test_default_backend_is_the_process_sandbox(tmp_path: Path) -> None:
+    policy = SandboxPolicy(workspace=tmp_path / "workspace")
+
+    assert policy.backend == "process"
+    assert isinstance(ExecutionContext(policy).sandbox(), SandboxedPython)
+
+
+def test_env_switch_selects_the_container_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LOOM_SANDBOX_BACKEND", raising=False)
+    assert sandbox_policy_for(workspace=tmp_path / "workspace").backend == "process"
+
+    monkeypatch.setenv("LOOM_SANDBOX_BACKEND", "container")
+    assert sandbox_policy_for(workspace=tmp_path / "workspace").backend == "container"
+
+    monkeypatch.setenv("LOOM_SANDBOX_BACKEND", "containerr")
+    with pytest.raises(ValueError, match="LOOM_SANDBOX_BACKEND"):
+        sandbox_policy_for(workspace=tmp_path / "workspace")
+
+
+def test_container_backend_routes_run_python_to_the_container_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    class FakeDocker:
+        def __init__(self, policy: SandboxPolicy) -> None:
+            calls.append("init")
+
+        def run(self, code: str, timeout_s: float = 600) -> SandboxResponse:
+            calls.append(code)
+            return SandboxResponse(output="from-docker", exit_code=0)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("loom.core.execution.DockerExecutor", FakeDocker)
+    context = ExecutionContext(SandboxPolicy(backend="container", workspace=tmp_path / "workspace"))
+
+    output = run_python_repl("print('hello')", context=context)
+    context.close()
+
+    assert output == "from-docker"
+    assert calls == ["init", "print('hello')"]
+
+
+def test_container_backend_without_docker_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # fail closed: the code must not quietly fall back to the process sandbox.
+    monkeypatch.setattr("loom.core.sandbox_container.shutil.which", lambda *_: None)
+    context = ExecutionContext(SandboxPolicy(backend="container", workspace=tmp_path / "workspace"))
+
+    result = execute("print('must-not-run')", context=context, timeout_s=10)
+    context.close()
+
+    assert result.exit_code == 1
+    assert "SANDBOX_UNAVAILABLE" in (result.error or "")
+    assert "must-not-run" not in result.output

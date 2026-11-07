@@ -26,6 +26,7 @@ from loom.core.sandbox import (
     SandboxPolicy,
     SandboxStartError,
 )
+from loom.core.sandbox_container import DockerExecutor
 from loom.core.utils import (
     clean_code_content,
     detect_code_language_and_tool,
@@ -78,12 +79,19 @@ class ExecutionContext:
         #: "poisoned" and reset before the next execution.
         self.poisoned: bool = False
         self.sandbox_policy = sandbox_policy or SandboxPolicy()
-        self._sandbox: SandboxedPython | None = None
+        self._sandbox: SandboxedPython | DockerExecutor | None = None
 
-    def sandbox(self) -> SandboxedPython:
-        """Lazily start the isolated worker for this context."""
+    def sandbox(self) -> SandboxedPython | DockerExecutor:
+        """Lazily start the isolated worker for this context.
+
+        The policy's backend picks the executor (Task 10): the process worker
+        or the docker container sandbox. Both speak the same run() contract.
+        """
         if self._sandbox is None:
-            self._sandbox = SandboxedPython(self.sandbox_policy)
+            if self.sandbox_policy.backend == "container":
+                self._sandbox = DockerExecutor(self.sandbox_policy)
+            else:
+                self._sandbox = SandboxedPython(self.sandbox_policy)
         return self._sandbox
 
     def set_sandbox_policy(self, policy: SandboxPolicy) -> None:
