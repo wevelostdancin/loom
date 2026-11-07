@@ -221,7 +221,14 @@ def _execute_analysis(
             actor=config.actor,
             pipeline_name=spec.pipeline,
             # The CLI declares the runtime the same way the API does.
-            runtime=session_runtime(config, agent_mode=config.agent_mode, chain=spec.chain),
+            # `loom run` always drives a manifest deterministically: the
+            # selector path is still the graph, not the interactive agent.
+            runtime=session_runtime(
+                config,
+                agent_mode=config.agent_mode,
+                chain=spec.chain,
+                explicit=True,
+            ),
         )
         store.enqueue(session_id, INTERACTIVE_PRIORITY)
         run_once(store, service, config)  # worker dispatch — same as the server

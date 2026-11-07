@@ -100,16 +100,17 @@ loom/server/runner_service.py, loom/server/store.py, tests
 2. Chains: компилировать `ChainSpec` в `ExecutionPlan` при старте сессии и вести
    его через `PlanService`; HITL-гейты становятся plan-level approvals
    (`approve_plan`), а не узлами LangGraph.
-3. Interactive: убрать `config.agent_loop` из `session_runtime` (агент — единственный
-   интерактивный рантайм), мигрировать старые строки `runtime="graph"` в `agent`
-   после дренажа.
+3. **Interactive — сделано:** агент стал рантаймом по умолчанию
+   (`agent_loop: bool = True`); `session_runtime` отдаёт `graph` только явному
+   манифесту (reproduce), chain или legacy-переключателю `LOOM_AGENT_LOOP=0`.
+   Осталось: мигрировать старые строки `runtime="graph"` в `agent` после дренажа.
 4. Удалить `loom/core/agent_graph.py`, `loom/app/session_graph.py`,
    `make_checkpointer`/SqliteSaver и маркер `graph`; переписать/удалить тесты
    графа на тесты PlanService.
 5. Полный прогон, визуальные проверки не затрагиваются, коммит.
 
+- [x] Тест: новая интерактивная сессия не возвращает graph; явный манифест и chain — возвращают.
 - [ ] Тест: reproduce и chain идут через PlanService без LangGraph.
-- [ ] Тест: `session_runtime` не возвращает graph для новых сессий.
 - [ ] Удаление файлов и тестов графа, зелёный прогон, коммит.
 
 ### Task 8: Reference-шаг плана

@@ -267,6 +267,9 @@ def graph_config(tmp_path: Path, **overrides: Any) -> Any:
         registry_path=overrides.pop("registry_path", "./pipelines"),
         references_path=overrides.pop("references_path", str(pinned_references(tmp_path))),
         artifact_root=overrides.pop("artifact_root", str(tmp_path / "runs")),
+        # These tests drive the deterministic graph path; the agent is the
+        # product default now, so the legacy runtime is opted into explicitly.
+        agent_loop=overrides.pop("agent_loop", False),
         data_roots=[str(data)],
         nextflow=nextflow,
         **overrides,

@@ -1431,6 +1431,7 @@ def create_app(
                 app.state.config,
                 agent_mode=request.agent_mode,
                 chain=chain,
+                explicit=pipeline_name is not None,
             ),
         )
         app.state.store.add_audit(
@@ -1522,6 +1523,7 @@ def create_app(
                 app.state.config,
                 agent_mode=request.agent_mode or session.get("agent_mode"),
                 chain=analysis.chain if analysis is not None else None,
+                explicit=analysis is not None and analysis.pipeline is not None,
             ),
         )
         # T11.6: text-only submissions (and analysis.yaml with ``pipeline:
@@ -2051,6 +2053,7 @@ def create_app(
                     app.state.config,
                     agent_mode=app.state.config.agent_mode,
                     chain=analysis.chain,
+                    explicit=analysis.pipeline is not None,
                 )
             )
         batch = create_batch(

@@ -188,8 +188,9 @@ class LoomConfig:
     #: researches first and gates run_plan behind an approval.
     agent_mode: str = "auto"
     #: Run the tool-calling loop instead of the legacy graph (docs/agent-auto.md
-    #: §4). Off by default: the legacy execution path stays the default.
-    agent_loop: bool = False
+    #: §4). On by default: the agent is the interactive runtime. Set
+    #: LOOM_AGENT_LOOP=0 only while draining legacy graph sessions.
+    agent_loop: bool = True
     #: Caps of the tool-calling loop; 0 = unlimited (cost is a report, not a
     #: gate). The anti-loop guards (repeats, no-progress) always stay on.
     agent_max_steps: int = 0

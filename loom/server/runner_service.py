@@ -347,17 +347,24 @@ def _agent_mode_of(session: Mapping[str, Any] | None, default: str = "auto") -> 
     return value if value in {"auto", "manual", "explore"} else default
 
 
-def session_runtime(config: LoomConfig, *, agent_mode: str | None, chain: str | None) -> str:
+def session_runtime(
+    config: LoomConfig,
+    *,
+    agent_mode: str | None,
+    chain: str | None,
+    explicit: bool = False,
+) -> str:
     """The runtime a new session is driven by, recorded at creation/enqueue.
 
-    The agent loop owns a session unless the deployment keeps it off
-    (LOOM_AGENT_LOOP) or the manifest names a chain (planned execution).
-    Explore is an agent mode too: it reads and queries first, and gates the
-    expensive run_plan behind an approval instead of routing to the legacy
-    graph. The decision is persisted with the row, so a resume routes on the
-    marker instead of inferring a path from a plan or a transcript (spec §4.2).
+    The agent loop owns every interactive session. An explicit analysis
+    manifest (a reproduce run), a chain, or the legacy LOOM_AGENT_LOOP=0 switch
+    routes to the deterministic graph instead. A pipeline-null manifest is
+    exploratory and stays on the agent. Explore is an agent mode too: it reads
+    and queries first, and gates the expensive run_plan behind an approval. The
+    decision is persisted with the row, so a resume routes on the marker instead
+    of inferring a path from a plan or a transcript (spec §4.2).
     """
-    if not config.agent_loop or chain:
+    if explicit or chain or not config.agent_loop:
         return "graph"
     return "agent"
 
