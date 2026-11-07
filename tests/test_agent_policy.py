@@ -135,6 +135,10 @@ def test_the_hardline_floor_denies_every_form_of_wiping_root(tmp_path: Path) -> 
         "rm -r --force /",
         "find / -delete",
         "find / -exec rm -rf {} +",
+        # Trailing arguments and compound commands must not hide the wipe.
+        "rm -rf /; echo x",
+        "rm -rf /* && true",
+        "rm -rf / --no-preserve-root",
     )
 
     for shell_mode in ("off", "ask", "on"):
@@ -148,10 +152,10 @@ def test_the_hardline_floor_denies_every_form_of_wiping_root(tmp_path: Path) -> 
 def test_a_local_recursive_rm_is_not_hardline(tmp_path: Path) -> None:
     policy = EffectPolicy(workspace=tmp_path, shell_mode="on")
 
-    decision = policy.check(_spec(ToolEffect.SHELL), {"command": "rm -rf ./build"})
-
-    assert decision.action is PolicyAction.ALLOW
-    assert "hardline" not in decision.provenance
+    for command in ("rm -rf ./build", "rm -rf /dev/shm/tmp", "rm -rf dir/ sub"):
+        decision = policy.check(_spec(ToolEffect.SHELL), {"command": command})
+        assert decision.action is PolicyAction.ALLOW, command
+        assert "hardline" not in decision.provenance, command
 
 
 def test_an_ordinary_shell_command_asks(tmp_path: Path) -> None:

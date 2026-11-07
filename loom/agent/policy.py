@@ -39,7 +39,9 @@ SHELL_MODES = ("off", "ask", "on")
 HARDLINE_SHELL = (
     # rm aimed at the filesystem root: any mix of r/f/recursive/force flags
     # (clustered or separate, any order), the target being / or /* at the end.
-    r"\brm\s+(?:-(?:[rRfF]{1,8}|-rec[a-z]*|-forc[a-z]*|-)\s+)+/\*?\s*$",
+    # The target is / or /* followed by end of line, a shell separator or
+    # more arguments: "rm -rf /; echo x" still wipes the root.
+    r"\brm\s+(?:-(?:[rRfF]{1,8}|-rec[a-z]*|-forc[a-z]*|-)\s+)+/\*?(?:\s|[;|&]|$)",
     r"\bfind\s+/\*?\s+-delete\b",
     r"\bfind\s+/\*?\s+-exec\s+rm\b",
     r"\bmkfs(?:\.|\s|$)",
