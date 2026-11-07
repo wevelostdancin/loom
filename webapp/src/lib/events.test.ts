@@ -328,3 +328,67 @@ describe("foldEvents — answer streaming (spec §1.1)", () => {
     expect(fold.answerDraft).toBe("второй");
   });
 });
+
+describe("foldEvents — background jobs (Task 6)", () => {
+  it("opens one row per background bash and closes it with job_done", () => {
+    // The real launch shapes (shell.py): the observation announces the id and
+    // the summary repeats it next to the command.
+    const launch = event(1, "agent_step", {
+      node: "bash",
+      tool: "bash",
+      action: "bash",
+      arguments: { command: "sleep 30", background: true },
+      observation: "job 7f3a9c21b4e0 started in the background; poll it with read_job",
+      summary: "bash: sleep 30 (background job 7f3a9c21b4e0)",
+    });
+    expect(foldEvents([launch]).jobs).toEqual([
+      { id: "7f3a9c21b4e0", command: "sleep 30", status: "running", exitCode: null },
+    ]);
+
+    const closed = foldEvents([
+      launch,
+      event(2, "agent_step", {
+        tool: "bash",
+        action: "job_done",
+        job_id: "7f3a9c21b4e0",
+        exit_code: 0,
+      }),
+    ]);
+    expect(closed.jobs).toEqual([
+      { id: "7f3a9c21b4e0", command: "sleep 30", status: "done", exitCode: 0 },
+    ]);
+  });
+
+  it("marks a nonzero exit as failed", () => {
+    const fold = foldEvents([
+      event(1, "agent_step", {
+        tool: "bash",
+        action: "bash",
+        arguments: { command: "false", background: true },
+        observation: "job_id=job-2 started",
+      }),
+      event(2, "agent_step", { tool: "bash", action: "job_done", job_id: "job-2", exit_code: 2 }),
+    ]);
+    expect(fold.jobs[0]).toMatchObject({ status: "failed", exitCode: 2 });
+  });
+
+  it("keeps ordinary tool calls out of the jobs list", () => {
+    const fold = foldEvents([
+      // A foreground bash is a step, not a job — even if its output says "job".
+      event(1, "agent_step", {
+        tool: "bash",
+        action: "bash",
+        arguments: { command: "echo done" },
+        observation: "job abc12345 started in the background",
+      }),
+      // A read_job result mentioning a job_id does not open a row either.
+      event(2, "agent_step", {
+        tool: "read_job",
+        action: "read_job",
+        arguments: { id: "job-9" },
+        observation: '{"status": "running", "output_tail": "job_id: job-9"}',
+      }),
+    ]);
+    expect(fold.jobs).toEqual([]);
+  });
+});

@@ -69,9 +69,43 @@ const SKILLS = [
   },
 ];
 
+/** Goal / todos / schedules (Task 6): small enough to inline like skills. */
+const GOAL = {
+  id: "goal-1",
+  objective: "Собрать rnaseq-отчёт по 12 образцам",
+  phase: "active",
+  rounds: 1,
+  max_rounds: 32,
+};
+const TODOS = {
+  items: [
+    { text: "Профилировать входные данные", status: "done" },
+    { text: "Утвердить план анализа", status: "done" },
+    { text: "Проверить отчёт перед отправкой", status: "pending" },
+  ],
+};
+const SCHEDULES = [
+  {
+    id: "sch-1",
+    kind: "every",
+    at: null,
+    every_minutes: 30,
+    task_text: "Проверять новые FASTQ во входящих",
+    next_run_at: "2026-11-07T18:00:00Z",
+  },
+  {
+    id: "sch-2",
+    kind: "at",
+    at: "2026-11-08T09:30:00Z",
+    every_minutes: null,
+    task_text: "Утренний обзор результатов",
+    next_run_at: "2026-11-08T09:30:00Z",
+  },
+];
+
 /** Paths the SPA owns; everything else is a static asset. */
 const API_PATH =
-  /^\/(auth|sessions|pipelines|batches|batch|settings|health|ready|metrics|skills)\b/;
+  /^\/(auth|sessions|pipelines|batches|batch|settings|health|ready|metrics|skills|schedules)\b/;
 
 const BATCH_ID = data.batches[0]?.batch_id ?? "batch-7f21";
 
@@ -203,6 +237,14 @@ export async function stubApi(
       return json(route, { batch_id: BATCH_ID, cancelled: 1 });
     }
 
+    if (pathname === "/schedules") {
+      if (method === "POST") return json(route, { ...SCHEDULES[0], id: "sch-new" });
+      return json(route, { items: SCHEDULES });
+    }
+    if (pathname.startsWith("/schedules/")) return json(route, { ok: true });
+    // Two-segment session route the leaf regex below cannot see.
+    if (pathname.endsWith("/goal/close")) return json(route, { phase: "complete" });
+
     if (sessionId && !summaryOf(sessionId)) {
       unhandled.push(`${method} ${pathname} (unknown session)`);
       return json(route, { detail: "session not found" }, 404);
@@ -269,6 +311,10 @@ export async function stubApi(
               },
             ],
           });
+        case "goal":
+          return json(route, method === "POST" ? GOAL : sessionId === DONE_ID ? GOAL : null);
+        case "todos":
+          return json(route, sessionId === DONE_ID ? TODOS : { items: [] });
         case "task":
           return json(route, { status: "accepted" });
         case "cancel":

@@ -15,15 +15,19 @@ import type {
   ArtifactItem,
   AuthMe,
   CostSummary,
+  Goal,
   InboxItem,
   Pending,
   PilotStatus,
   RunMode,
+  Schedule,
+  ScheduleInput,
   SessionDetail,
   SessionEvent,
   SessionStatus,
   SessionSummary,
   TabKey,
+  TodoItem,
 } from "../api/types";
 import { foldEvents, type FoldResult } from "../lib/events";
 import { plural } from "../lib/format";
@@ -115,6 +119,12 @@ export interface AppState {
   toasts: Toast[];
   /** Quiet counter of operator messages waiting for the next step (steer). */
   steerQueued: number;
+  /** Active goal of the open session; the bar above the composer shows only this. */
+  goal: Goal | null;
+  /** Agent-written checklist (`todo_write`); read-only checkboxes in the UI. */
+  todos: TodoItem[];
+  /** Scheduled runs; managed from the settings section. */
+  schedules: Schedule[];
 }
 
 const initial: AppState = {
@@ -149,6 +159,9 @@ const initial: AppState = {
   artifacts: [],
   toasts: [],
   steerQueued: 0,
+  goal: null,
+  todos: [],
+  schedules: [],
 };
 
 let state: AppState = initial;
@@ -504,6 +517,8 @@ export const actions = {
       tab: "transcript",
       sidebarOpen: false,
       steerQueued: 0,
+      goal: null,
+      todos: [],
     });
   },
 
@@ -534,6 +549,8 @@ export const actions = {
       artifacts: [],
       tab,
       connected: false,
+      goal: null,
+      todos: [],
     });
     try {
       const detail = await api.session(sessionId);
@@ -571,6 +588,9 @@ export const actions = {
         cost: detail.cost,
         steerQueued: 0,
       });
+      // Goal bar and checklist ride along with the session snapshot.
+      await Promise.all([actions.refreshGoal(), actions.refreshTodos()]);
+      if (stale()) return;
       // After a truncated replay the stream still has to run: it delivers the
       // skipped tail (and, for a terminal session, the final verdict/done).
       if (truncated || !isTerminal(detail.session.status)) actions.connect(sessionId);
@@ -852,6 +872,89 @@ export const actions = {
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) expireSession();
       return false;
+    }
+  },
+
+  // -- goal / todos / schedules (Task 6) ----------------------------------
+  // Mutations return an error message (or null) so the bar and the settings
+  // section can show it inline at the point of action — never as a toast.
+
+  async refreshGoal(): Promise<void> {
+    const sessionId = getState().currentId;
+    if (!sessionId) return;
+    const generation = openGeneration;
+    try {
+      const goal = await api.goal(sessionId);
+      if (generation !== openGeneration || getState().currentId !== sessionId) return;
+      set({ goal });
+    } catch {
+      // The goal bar is optional context; a missing endpoint must not nag.
+    }
+  },
+
+  async refreshTodos(): Promise<void> {
+    const sessionId = getState().currentId;
+    if (!sessionId) return;
+    const generation = openGeneration;
+    try {
+      const todos = await api.todos(sessionId);
+      if (generation !== openGeneration || getState().currentId !== sessionId) return;
+      set({ todos: todos.items });
+    } catch {
+      // Same as the goal bar: the checklist is context, not a load-bearing view.
+    }
+  },
+
+  async setGoal(objective: string): Promise<string | null> {
+    const sessionId = getState().currentId;
+    if (!sessionId) return "Нет открытой сессии";
+    try {
+      const goal = await api.setGoal(sessionId, objective);
+      set({ goal });
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  },
+
+  async closeGoal(): Promise<string | null> {
+    const sessionId = getState().currentId;
+    if (!sessionId) return "Нет открытой сессии";
+    try {
+      await api.closeGoal(sessionId);
+      set({ goal: null });
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  },
+
+  async refreshSchedules(): Promise<void> {
+    try {
+      set({ schedules: await api.schedules() });
+    } catch {
+      // The settings section keeps the last known list; a failed create/delete
+      // reports through its own inline error.
+    }
+  },
+
+  async createSchedule(input: ScheduleInput): Promise<string | null> {
+    try {
+      await api.createSchedule(input);
+      await actions.refreshSchedules();
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  },
+
+  async deleteSchedule(id: string): Promise<string | null> {
+    try {
+      await api.deleteSchedule(id);
+      set((previous) => ({ schedules: previous.schedules.filter((item) => item.id !== id) }));
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
     }
   },
 

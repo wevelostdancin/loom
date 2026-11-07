@@ -8,7 +8,7 @@
  * reconnect produce the same screen.
  */
 
-import type { Pending, SessionEvent, Verdict } from "../api/types";
+import type { JobStatus, Pending, SessionEvent, Verdict } from "../api/types";
 
 export type NodeStatus = "idle" | "running" | "done" | "waiting_hitl" | "error" | "skipped";
 
@@ -47,6 +47,16 @@ export interface ProcessProgress {
   elapsed?: number | null;
 }
 
+/** One background job (`bash(command, background=true)`), one row — the
+ *  "один job = одна строка" pattern. The journal carries the id/command and
+ *  the `job_done` record; `read_job` (JobInfo) only adds `output_tail`. */
+export interface JobRow {
+  id: string;
+  command: string;
+  status: JobStatus;
+  exitCode: number | null;
+}
+
 export interface LogEntry {
   seq: number;
   kind: string;
@@ -67,6 +77,8 @@ export interface FoldResult {
   verdict: Verdict | null;
   error: string | null;
   processes: ProcessProgress[];
+  /** Background jobs known to the journal, in first-seen order. */
+  jobs: JobRow[];
   finished: boolean;
   /**
    * Whether the session performed an analysis (a plan/run exists). `null`
@@ -148,6 +160,33 @@ function str(value: unknown): string | null {
 
 function num(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function argument(payload: Record<string, unknown>, key: string): string | null {
+  const args = payload.arguments;
+  if (!args || typeof args !== "object") return null;
+  return str((args as Record<string, unknown>)[key]);
+}
+
+function argumentFlag(payload: Record<string, unknown>, key: string): boolean {
+  const args = payload.arguments;
+  if (!args || typeof args !== "object") return false;
+  return (args as Record<string, unknown>)[key] === true;
+}
+
+/** The job a journal record talks about: an explicit id, or the one the tool
+ *  result announced («job <id> started in the background», «background job
+ *  <id>», or a `job_id` echo). */
+function jobIdOf(payload: Record<string, unknown>): string | null {
+  const direct = str(payload.job_id) ?? argument(payload, "job_id");
+  if (direct) return direct;
+  const text = `${str(payload.observation) ?? ""} ${str(payload.summary) ?? ""}`;
+  return (
+    /job_id["']?\s*[:=]\s*"?([A-Za-z0-9_-]+)/.exec(text)?.[1] ??
+    /\bjob ([A-Za-z0-9_-]{6,}) started/.exec(text)?.[1] ??
+    /\bbackground job ([A-Za-z0-9_-]+)/.exec(text)?.[1] ??
+    null
+  );
 }
 
 function logText(event: SessionEvent): string {
@@ -233,6 +272,7 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
   const graph = emptyGraph();
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
   const processes = new Map<string, ProcessProgress>();
+  const jobs = new Map<string, JobRow>();
   const log: LogEntry[] = [];
   let current: string | null = null;
   let eventPending: Pending | null = null;
@@ -266,6 +306,31 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
     }
     // Anything else means the answer settled (or died): the draft is done.
     answerDraft = null;
+    // Background jobs (Task 6): bash(background=true) is the one thing that
+    // opens a row; a `job_done` record closes it. A closed stream keeps the
+    // last known state until the next replay — the jobs are process-local.
+    const closing = str(payload.action) === "job_done" || event.kind === "job_done";
+    const jobId = jobIdOf(payload);
+    const launch = str(payload.tool) === "bash" && argumentFlag(payload, "background");
+    if (jobId && (launch || closing)) {
+      const row = jobs.get(jobId) ?? {
+        id: jobId,
+        command: str(payload.command) ?? argument(payload, "command") ?? "",
+        status: "running" as JobStatus,
+        exitCode: null,
+      };
+      if (closing) {
+        const code = num(payload.exit_code);
+        row.exitCode = code;
+        row.status =
+          code !== null && code !== 0
+            ? "failed"
+            : str(payload.outcome) === "error"
+              ? "failed"
+              : "done";
+      }
+      jobs.set(jobId, row);
+    }
     if (
       event.kind === "stage" ||
       event.kind === "pipeline_progress" ||
@@ -398,6 +463,7 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
     verdict,
     error,
     processes: [...processes.values()],
+    jobs: [...jobs.values()],
     finished,
     analysis: analysis ?? sawAnalysis,
     progress,

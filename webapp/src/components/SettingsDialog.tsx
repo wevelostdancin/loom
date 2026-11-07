@@ -5,6 +5,7 @@ import type { LlmSettingsView, RetentionManifest } from "../api/types";
 import type { AppState, Density } from "../store/appStore";
 import { actions } from "../store/appStore";
 import { Icon } from "./Icons";
+import { SchedulesSection } from "./SchedulesSection";
 
 export function SettingsDialog({
   state,
@@ -508,6 +509,8 @@ export function SettingsDialog({
               </div>
             ) : null}
           </section>
+
+          <SchedulesSection />
 
           <section className="settings-section settings-section-danger">
             <div className="settings-label">Сессия</div>

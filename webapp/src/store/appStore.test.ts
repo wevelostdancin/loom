@@ -502,3 +502,264 @@ describe("flow control (pause / steer / rewind)", () => {
     expect(getState().toasts).toEqual([]);
   });
 });
+
+describe("goal bar (появление / исчезновение)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  const goal = {
+    id: "goal-1",
+    objective: "Собрать rnaseq-отчёт",
+    phase: "active",
+    rounds: 1,
+    max_rounds: 32,
+  };
+
+  function error(body: unknown, status = 400): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  it("shows the bar when the session has an active goal and hides it after close", async () => {
+    const { actions, getState } = await import("./appStore");
+    let closeMethod: string | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal/close")) {
+          closeMethod = init?.method ?? null;
+          return json({ phase: "complete" });
+        }
+        if (url.endsWith("/goal")) return json(goal);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        return json(detail("A"));
+      }),
+    );
+
+    await actions.openSession("A");
+    // The bar exists only while the goal is active.
+    expect(getState().goal).toEqual(goal);
+
+    const failure = await actions.closeGoal();
+
+    expect(failure).toBeNull();
+    expect(closeMethod).toBe("POST");
+    // Закрыть цель removes the bar.
+    expect(getState().goal).toBeNull();
+  });
+
+  it("keeps the bar hidden when the session has no goal", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        return json(detail("A"));
+      }),
+    );
+
+    await actions.openSession("A");
+
+    expect(getState().goal).toBeNull();
+  });
+
+  it("sets a new goal from the bar and shows it", async () => {
+    const { actions, getState } = await import("./appStore");
+    let body: unknown = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal") && method === "POST") {
+          body = JSON.parse(String(init?.body ?? "{}"));
+          return json({ ...goal, objective: "новая цель" });
+        }
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        return json(detail("A"));
+      }),
+    );
+    await actions.openSession("A");
+
+    const failure = await actions.setGoal("новая цель");
+
+    expect(failure).toBeNull();
+    expect(body).toEqual({ objective: "новая цель" });
+    expect(getState().goal?.objective).toBe("новая цель");
+  });
+
+  it("reports a rejected goal mutation inline instead of a toast", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal") && method === "POST") {
+          return error({ detail: "цель уже закрыта" });
+        }
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        return json(detail("A"));
+      }),
+    );
+    await actions.openSession("A");
+    for (const item of getState().toasts) actions.dismissToast(item.id);
+
+    const message = await actions.setGoal("новая цель");
+
+    expect(message).toContain("цель уже закрыта");
+    expect(getState().toasts).toEqual([]);
+    expect(getState().goal).toBeNull();
+  });
+});
+
+describe("schedules CRUD (мок-клиент)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  const list = [
+    {
+      id: "sch-1",
+      kind: "every",
+      at: null,
+      every_minutes: 30,
+      task_text: "проверить входящие FASTQ",
+      next_run_at: "2026-11-07T18:00:00Z",
+    },
+    {
+      id: "sch-2",
+      kind: "at",
+      at: "2026-11-08T09:30:00Z",
+      every_minutes: null,
+      task_text: "утренний обзор результатов",
+      next_run_at: "2026-11-08T09:30:00Z",
+    },
+  ];
+
+  it("loads the list from either response shape", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => json({ items: list })),
+    );
+    await actions.refreshSchedules();
+    expect(getState().schedules.map((item) => item.id)).toEqual(["sch-1", "sch-2"]);
+
+    // "GET /schedules -> список": a bare list is the same contract.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => json(list)),
+    );
+    await actions.refreshSchedules();
+    expect(getState().schedules).toHaveLength(2);
+  });
+
+  it("creates a schedule and refreshes the list", async () => {
+    const { actions, getState } = await import("./appStore");
+    let body: unknown = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if ((init?.method ?? "GET") === "POST") {
+          body = JSON.parse(String(init?.body ?? "{}"));
+          return json(list[0]);
+        }
+        void input;
+        return json({ items: list });
+      }),
+    );
+
+    const failure = await actions.createSchedule({
+      kind: "every",
+      every_minutes: 15,
+      task_text: "проверить входящие FASTQ",
+    });
+
+    expect(failure).toBeNull();
+    expect(body).toEqual({
+      kind: "every",
+      every_minutes: 15,
+      task_text: "проверить входящие FASTQ",
+    });
+    expect(getState().schedules.map((item) => item.id)).toEqual(["sch-1", "sch-2"]);
+  });
+
+  it("deletes a schedule and drops it from the list", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        if ((init?.method ?? "GET") === "DELETE") {
+          expect(url).toBe("/schedules/sch-1");
+          return json({ ok: true });
+        }
+        return json({ items: list });
+      }),
+    );
+    await actions.refreshSchedules();
+
+    const failure = await actions.deleteSchedule("sch-1");
+
+    expect(failure).toBeNull();
+    expect(getState().schedules.map((item) => item.id)).toEqual(["sch-2"]);
+  });
+
+  it("reports a rejected create inline instead of a toast", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if ((init?.method ?? "GET") === "POST") {
+          void input;
+          return new Response(JSON.stringify({ detail: "интервал вне допуска" }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return json({ items: list });
+      }),
+    );
+    for (const item of getState().toasts) actions.dismissToast(item.id);
+
+    const message = await actions.createSchedule({
+      kind: "every",
+      every_minutes: 0,
+      task_text: "проверить",
+    });
+
+    expect(message).toContain("интервал вне допуска");
+    expect(getState().toasts).toEqual([]);
+  });
+});

@@ -9,6 +9,7 @@ import type {
   BatchItem,
   BatchSummary,
   CostSummary,
+  Goal,
   InboxResponse,
   JournalPage,
   LlmSettingsInput,
@@ -25,6 +26,8 @@ import type {
   RewindResult,
   SteerResult,
   RetentionManifest,
+  Schedule,
+  ScheduleInput,
   SessionDetail,
   DataListing,
   DataRoot,
@@ -38,6 +41,7 @@ import type {
   SkillListResponse,
   SkillUpdateInput,
   TaskAcceptance,
+  TodosResponse,
   Verdict,
 } from "./types";
 
@@ -344,6 +348,35 @@ export const api = {
     request<{ deleted: string; trash: string }>("/skills/" + encodeURIComponent(name), {
       method: "DELETE",
     }),
+
+  // -- goal / todos / schedules (Task 6) ----------------------------------
+
+  goal: (id: string) => request<Goal | null>(`/sessions/${encodeURIComponent(id)}/goal`),
+
+  setGoal: (id: string, objective: string) =>
+    request<Goal>(`/sessions/${encodeURIComponent(id)}/goal`, {
+      method: "POST",
+      body: JSON.stringify({ objective }),
+    }),
+
+  closeGoal: (id: string) =>
+    request<{ phase: "complete" }>(`/sessions/${encodeURIComponent(id)}/goal/close`, {
+      method: "POST",
+    }),
+
+  todos: (id: string) => request<TodosResponse>(`/sessions/${encodeURIComponent(id)}/todos`),
+
+  schedules: async () => {
+    // "GET /schedules -> список": a bare list or an {items} envelope both fit.
+    const body = await request<Schedule[] | { items: Schedule[] }>("/schedules");
+    return Array.isArray(body) ? body : body.items;
+  },
+
+  createSchedule: (body: ScheduleInput) =>
+    request<Schedule>("/schedules", { method: "POST", body: JSON.stringify(body) }),
+
+  deleteSchedule: (id: string) =>
+    request<{ ok: true }>("/schedules/" + encodeURIComponent(id), { method: "DELETE" }),
 };
 
 export type { SessionSummary };

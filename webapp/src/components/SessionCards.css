@@ -1,0 +1,115 @@
+/* The card stack above the composer: jobs rows, checklist, goal bar. */
+
+.context-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+}
+
+.context-card {
+  padding: 8px 12px;
+  border-radius: var(--loom-r-panel);
+  background: var(--loom-bg-l1);
+}
+
+.context-title {
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+}
+
+.context-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* ------------------------------------------------------------- goal bar */
+
+.goal-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.goal-objective {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-ui);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.goal-rounds {
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  white-space: nowrap;
+}
+
+.goal-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--loom-r-sm);
+  outline: none;
+  background: var(--loom-input-bg);
+  color: var(--loom-label-1);
+  font: inherit;
+  font-size: var(--loom-fs-ui);
+}
+
+.goal-error {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+/* -------------------------------------------------- jobs: one per row */
+
+.job-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.job-row .status-dot {
+  flex: none;
+  margin-top: 0;
+}
+
+.job-command {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--loom-fs-caption);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-exit {
+  flex: none;
+}
+
+/* ------------------------------------------- checklist: read-only rows */
+
+.todo-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-ui);
+}
+
+.todo-row input {
+  flex: none;
+}
+
+.todo-done {
+  color: var(--loom-label-caption);
+}

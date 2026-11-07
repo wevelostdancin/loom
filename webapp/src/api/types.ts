@@ -412,6 +412,63 @@ export interface RewindResult {
   status: string;
 }
 
+// -- goals / todos / jobs / schedules (plans/2026-11-07-agent-platform.md Task 6) --
+
+/** Goal lifecycle: one active goal per session (`POST /sessions/{id}/goal`). */
+export type GoalPhase = "active" | "complete";
+
+export interface Goal {
+  id: string;
+  objective: string;
+  phase: GoalPhase;
+  /** Goal rounds already driven (`rounds += 1` per auto-continued turn). */
+  rounds: number;
+  max_rounds: number;
+}
+
+export type TodoStatus = "pending" | "done";
+
+/** One checklist item written by the agent tool `todo_write`. */
+export interface TodoItem {
+  text: string;
+  status: TodoStatus;
+}
+
+export interface TodosResponse {
+  items: TodoItem[];
+}
+
+export type JobStatus = "running" | "done" | "failed";
+
+/** `read_job` tool result. Jobs are process-local (max 8 concurrent); the SPA
+ *  sees their lifecycle through the journal, not through this tool. */
+export interface JobInfo {
+  status: JobStatus;
+  exit_code: number | null;
+  output_tail: string;
+}
+
+export type ScheduleKind = "at" | "every";
+
+export interface Schedule {
+  id: string;
+  kind: ScheduleKind;
+  /** ISO datetime — kind "at". */
+  at?: string | null;
+  /** Minutes between runs — kind "every". */
+  every_minutes?: number | null;
+  task_text: string;
+  next_run_at: string;
+}
+
+/** POST /schedules body: `at` for kind "at", `every_minutes` for kind "every". */
+export interface ScheduleInput {
+  kind: ScheduleKind;
+  at?: string;
+  every_minutes?: number;
+  task_text: string;
+}
+
 /** One skill in the management list (the body is loaded on demand). */
 export interface SkillItem {
   name: string;

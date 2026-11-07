@@ -5,6 +5,7 @@ import { AGENT_MODES, AGENT_MODE_HINT, AGENT_MODE_LABEL } from "../lib/mode";
 import { actions, useAppState } from "../store/appStore";
 import { DataPicker } from "./DataPicker";
 import { Icon } from "./Icons";
+import { SessionCards } from "./SessionCards";
 
 export interface ComposerInput {
   taskText?: string;
@@ -91,6 +92,8 @@ export function Composer({
 
   return (
     <div className="composer-wrap">
+      {/* The card stack above the composer (jobs / checklist / goal bar). */}
+      <SessionCards />
       <form
         className="composer"
         onSubmit={(event) => {
