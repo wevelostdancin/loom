@@ -748,7 +748,13 @@ class SessionRunnerService:
             state.previous_hash = None
             state.repeats = 0
             state.idle = 0
-            state.absolute_deadline_epoch = time.time() + self.config.agent_max_minutes * 60
+            # A follow-up grants a fresh wall budget; unlimited (0) means no
+            # deadline, exactly like the start path.
+            state.absolute_deadline_epoch = (
+                time.time() + self.config.agent_max_minutes * 60
+                if self.config.agent_max_minutes > 0
+                else None
+            )
             payload: dict[str, Any] = {
                 "paused": False,
                 "state": dataclasses.asdict(state),
@@ -2020,7 +2026,9 @@ class SessionRunnerService:
                 plan=root["ref"],
             )
 
-        if state.absolute_deadline_epoch is None:
+        if state.absolute_deadline_epoch is None and self.config.agent_max_minutes > 0:
+            # Unlimited wall time (0) grants no deadline; a stored one stays
+            # in force — Budget.check honors the durable clock unconditionally.
             state.absolute_deadline_epoch = time.time() + self.config.agent_max_minutes * 60
         # The deadline is durable BEFORE the first model call: a restart keeps
         # the original wall clock instead of granting a fresh budget.

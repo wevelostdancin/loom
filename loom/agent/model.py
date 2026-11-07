@@ -9,13 +9,16 @@ persisted itself is never mirrored twice.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from loom.agent.compaction import compact, provider_view
-from loom.agent.loop import PROMPT_PREFIX, ModelDecision
+from loom.agent.loop import PROMPT_PREFIX, ModelDecision, ToolCallArgs
+from loom.agent.retry import retry_call
 from loom.agent.transcript import (
     ASSISTANT,
     SYSTEM,
@@ -34,8 +37,9 @@ PriceOf = Callable[[Mapping[str, Any] | None], float]
 #: usage metadata (or None) -> side effect (the session token accounting)
 UsageSink = Callable[[Mapping[str, Any] | None], None]
 
-#: The answer of a call the loop will not execute (one tool call per step).
-NOT_EXECUTED = "not executed: one tool call per step"
+#: A model name -> a chat model with that name (the fallback chain builder).
+ModelFactory = Callable[[str], Any]
+
 #: The answer of a call still open when the loop asks for a final answer.
 RECOVERY_ANSWER = "not executed: the loop asked for a final answer"
 
@@ -86,6 +90,13 @@ def _calls(raw: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             }
         )
     return calls
+
+
+def _default_model_factory(name: str) -> Any:
+    """Build a fallback model by name (the loom llm factory, imported lazily)."""
+    from loom.llm.factory import get_llm
+
+    return get_llm(model=name)
 
 
 def _to_message(entry: TranscriptEntry) -> Any:
@@ -142,8 +153,24 @@ class ChatModelDecider:
         compact_tail_tokens: int = 8_000,
         prune_tool_chars: int = 2_000,
         summarizer: Callable[[str], str] | None = None,
+        fallback_models: Sequence[str] = (),
+        model_factory: ModelFactory | None = None,
+        retry_attempts: int = 5,
+        retry_base_delay: float = 1.0,
+        retry_max_delay: float = 30.0,
+        retry_sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        self._tool_schemas = list(tools)
         self._model = model.bind_tools(list(tools)) if tools else model
+        # The fallback chain (spec §2.3): when a model fails -- after retries
+        # for transient errors, immediately for the rest -- the next model of
+        # the chain is asked the same question.
+        self._fallbacks = tuple(fallback_models)
+        self._model_factory = model_factory
+        self._retry_attempts = retry_attempts
+        self._retry_base_delay = retry_base_delay
+        self._retry_max_delay = retry_max_delay
+        self._retry_sleep = retry_sleep
         self._cost_of = cost_of or (lambda usage: 0.0)
         self._on_usage = on_usage or (lambda usage: None)
         # Compaction is a derived provider view: the transcript is never
@@ -177,7 +204,7 @@ class ChatModelDecider:
         # The invariant every provider enforces: exactly one answer per call.
         validate(self._history)
         view = provider_view(self._history, prune_chars=self._prune_tool_chars)
-        response = self._model.invoke([_to_message(entry) for entry in view])
+        response = self._invoke([_to_message(entry) for entry in view])
         usage = getattr(response, "usage_metadata", None)
         cost = self._cost_of(usage)
         # Token accounting lives with the caller: the loop only needs the price.
@@ -185,31 +212,63 @@ class ChatModelDecider:
         reasoning = _reasoning(response)
         calls = _calls(getattr(response, "tool_calls", None) or [])
         if calls:
-            # One tool call per step: every other id still needs an answer, or
-            # the next request is rejected by the provider (unanswered ids).
-            # They are written with the assistant turn, in one transaction.
+            # Every declared call travels to the loop; the loop answers each one
+            # (result or "not executed") before the next provider call, so the
+            # assistant turn is persisted alone here.
             self._persist(
-                [
-                    TranscriptEntry(
-                        role=ASSISTANT, content=_text(response), tool_calls=tuple(calls)
-                    ),
-                    *[
-                        TranscriptEntry(role=TOOL, content=NOT_EXECUTED, tool_call_id=call["id"])
-                        for call in calls[1:]
-                    ],
-                ]
+                [TranscriptEntry(role=ASSISTANT, content=_text(response), tool_calls=tuple(calls))]
             )
-            first = calls[0]
+            declared = tuple(
+                ToolCallArgs(
+                    tool=str(call["name"]),
+                    arguments=dict(call["args"]),
+                    tool_call_id=str(call["id"]),
+                )
+                for call in calls
+            )
+            first = declared[0]
             return ModelDecision(
                 thought="\n\n".join(part for part in (reasoning, _text(response)) if part),
-                tool=first["name"],
-                arguments=dict(first["args"]),
+                tool=first.tool,
+                arguments=dict(first.arguments),
                 cost_usd=cost,
-                tool_call_id=first["id"],
+                tool_call_id=first.tool_call_id,
+                tool_calls=declared,
             )
         text = _text(response)
         self._persist([TranscriptEntry(role=ASSISTANT, content=text)])
         return ModelDecision(thought=text, final=text, cost_usd=cost)
+
+    def _invoke(self, messages: list[Any]) -> Any:
+        """The model call itself: retries for transient failures, then fallback.
+
+        Retries cover only this call -- a tool side effect must never run twice.
+        When a model is done failing, the next model of the fallback chain
+        (spec §2.3) is asked the same messages.
+        """
+        last: Exception | None = None
+        for index in range(len(self._fallbacks) + 1):
+            try:
+                model = (
+                    self._model if index == 0 else self._build_fallback(self._fallbacks[index - 1])
+                )
+                return retry_call(
+                    partial(model.invoke, messages),
+                    attempts=self._retry_attempts,
+                    base_delay=self._retry_base_delay,
+                    max_delay=self._retry_max_delay,
+                    sleep=self._retry_sleep,
+                )
+            except Exception as exc:
+                last = exc
+        assert last is not None  # at least the primary model was tried
+        raise last
+
+    def _build_fallback(self, name: str) -> Any:
+        """One fallback model, bound to the same tool schemas."""
+        factory = self._model_factory or _default_model_factory
+        model = factory(name)
+        return model.bind_tools(list(self._tool_schemas)) if self._tool_schemas else model
 
     def _maybe_compact(self) -> None:
         """Append a compaction marker when the provider view exceeds the budget."""

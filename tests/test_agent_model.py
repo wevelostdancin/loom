@@ -84,7 +84,10 @@ def test_a_plain_answer_finishes_and_the_tool_result_is_sent_back(tmp_path) -> N
     assert last.tool_call_id == "call_9"
 
 
-def test_parallel_tool_calls_are_answered_with_stubs() -> None:
+def test_every_declared_call_reaches_the_loop_and_none_is_stubbed() -> None:
+    """The batch mechanism is gone from the adapter: the loop answers each call."""
+    from loom.agent.transcript import TranscriptEntry
+
     model = FakeModel(
         [
             response(
@@ -97,15 +100,26 @@ def test_parallel_tool_calls_are_answered_with_stubs() -> None:
             response("done"),
         ]
     )
+    written: list[list[TranscriptEntry]] = []
     decider = ChatModelDecider(
-        model, task="t", tools=[{"name": "list_dir", "description": "list"}], cost_of=price
+        model,
+        task="t",
+        tools=[{"name": "list_dir", "description": "list"}],
+        cost_of=price,
+        transcript=[TranscriptEntry(role="user", content="t")],
+        on_message=written.append,
     )
 
-    assert decider.decide([]).tool == "list_dir"
-    decider.decide(["list_dir: files"])
+    decision = decider.decide([])
 
+    assert [call.tool_call_id for call in decision.tool_calls] == ["call_a", "call_b"]
+    # The assistant turn is written alone: no synthetic "not executed" stubs.
+    assert [(entry.role, entry.tool_call_id) for entry in written[0]] == [("assistant", None)]
+
+    # The loop answers every call it executes; the history stays paired.
+    decider.decide(["list_dir: files a", "list_dir: files b"])
     answered = [m.tool_call_id for m in model.seen[-1] if isinstance(m, ToolMessage)]
-    assert answered == ["call_b", "call_a"]
+    assert answered == ["call_a", "call_b"]
 
 
 def test_a_recovery_prompt_is_sent_as_a_user_turn_not_a_tool_result() -> None:
@@ -210,7 +224,7 @@ def test_the_decider_seeds_the_system_prompt_and_the_task() -> None:
     ]
 
 
-def test_the_decider_writes_the_assistant_turn_and_its_stubs_in_one_group() -> None:
+def test_the_decider_writes_the_assistant_turn_declaring_every_call() -> None:
     from loom.agent.transcript import TranscriptEntry
 
     model = FakeModel(
@@ -235,11 +249,85 @@ def test_the_decider_writes_the_assistant_turn_and_its_stubs_in_one_group() -> N
     decision = decider.decide([])
 
     assert decision.tool_call_id == "call_a"
-    assert [(entry.role, entry.tool_call_id) for entry in written[0]] == [
-        ("assistant", None),
-        ("tool", "call_b"),
-    ]
+    assert [(entry.role, entry.tool_call_id) for entry in written[0]] == [("assistant", None)]
     assert written[0][0].tool_calls == (
         {"id": "call_a", "name": "list_dir", "args": {}},
         {"id": "call_b", "name": "list_dir", "args": {}},
     )
+
+
+class FlakyModel(FakeModel):
+    """A model whose invoke fails while failures remain."""
+
+    def __init__(self, responses: list[SimpleNamespace], error: Exception, failures: int) -> None:
+        super().__init__(responses)
+        self.error = error
+        self.failures = failures
+        self.calls = 0
+
+    def invoke(self, messages: list[object]) -> SimpleNamespace:
+        self.calls += 1
+        if self.failures > 0:
+            self.failures -= 1
+            raise self.error
+        return super().invoke(messages)
+
+
+def test_transient_model_errors_are_retried_within_one_model() -> None:
+    model = FlakyModel([response("готово")], TimeoutError("timed out"), failures=2)
+    decider = ChatModelDecider(model, task="t", cost_of=price, retry_sleep=lambda seconds: None)
+
+    decision = decider.decide([])
+
+    assert decision.final == "готово"
+    assert model.calls == 3
+
+
+def test_exhausted_retries_fall_back_to_the_next_model() -> None:
+    primary = FlakyModel([response("never")], TimeoutError("timed out"), failures=10**6)
+    backup = FakeModel([response("готово из запасной")])
+    factory = {"backup-model": backup}
+    decider = ChatModelDecider(
+        primary,
+        task="t",
+        cost_of=price,
+        fallback_models=("backup-model",),
+        model_factory=lambda name: factory[name],
+        retry_attempts=2,
+        retry_sleep=lambda seconds: None,
+    )
+
+    decision = decider.decide([])
+
+    assert decision.final == "готово из запасной"
+    assert primary.calls == 2  # retried, then the fallback chain moved on
+    assert backup.seen
+
+
+def test_a_non_transient_error_is_not_retried_but_still_falls_back() -> None:
+    primary = FlakyModel([response("never")], ValueError("bad request"), failures=10**6)
+    backup = FakeModel([response("готово из запасной")])
+    factory = {"backup-model": backup}
+    decider = ChatModelDecider(
+        primary,
+        task="t",
+        cost_of=price,
+        fallback_models=("backup-model",),
+        model_factory=lambda name: factory[name],
+        retry_sleep=lambda seconds: None,
+    )
+
+    decision = decider.decide([])
+
+    assert decision.final == "готово из запасной"
+    assert primary.calls == 1  # a client error is not worth retrying
+
+
+def test_a_failing_model_without_a_fallback_raises() -> None:
+    import pytest
+
+    model = FlakyModel([response("never")], ValueError("bad request"), failures=10**6)
+    decider = ChatModelDecider(model, task="t", cost_of=price, retry_sleep=lambda seconds: None)
+
+    with pytest.raises(ValueError):
+        decider.decide([])

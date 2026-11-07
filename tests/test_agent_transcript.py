@@ -255,7 +255,7 @@ def test_delete_session_removes_the_transcript(tmp_path: Path) -> None:
 # --- the drive writes what the provider will see ----------------------------
 
 
-def test_the_assistant_turn_and_its_stubs_are_written_before_the_tool_runs(
+def test_the_assistant_turn_is_written_before_the_tool_runs(
     tmp_path: Path,
 ) -> None:
     store = make_store(tmp_path)
@@ -294,22 +294,20 @@ def test_the_assistant_turn_and_its_stubs_are_written_before_the_tool_runs(
     )
 
     assert run.stop is AgentStop.FINAL
-    # At the moment the real tool ran, the assistant turn and the answer for the
-    # call that will never run were already durable.
+    # At the moment the first real tool ran, the assistant turn declaring every
+    # call was already durable (batched tool calls: no stubs, both calls run).
     assert [(entry.role, entry.tool_call_id) for entry in at_tool_time[0]] == [
         ("system", None),
         ("user", None),
         ("assistant", None),
-        ("tool", "call_b"),
     ]
     assert at_tool_time[0][2].tool_calls == (
         {"id": "call_a", "name": "look", "args": {}},
         {"id": "call_b", "name": "look", "args": {}},
     )
-    assert "not executed" in at_tool_time[0][3].content
 
 
-def test_the_assistant_turn_and_its_stubs_are_one_transaction(tmp_path: Path) -> None:
+def test_the_assistant_turn_is_one_transaction(tmp_path: Path) -> None:
     store = make_store(tmp_path)
     transcript = Transcript(store)
     registry = registry_with(echo_tool())
@@ -338,7 +336,6 @@ def test_the_assistant_turn_and_its_stubs_are_one_transaction(tmp_path: Path) ->
     group = next(group for group in transcript.written if group[0].role == "assistant")
     assert [(entry.role, entry.tool_call_id) for entry in group] == [
         ("assistant", None),
-        ("tool", "call_b"),
     ]
     assert [entry.role for entry in transcript.load()] == [
         "system",
@@ -766,9 +763,9 @@ def test_a_manual_resume_with_two_parallel_calls_passes_a_strict_provider(
 
     assert second.stop is AgentStop.FINAL
     assert second.final == "готово"
-    # The resumed provider saw the stubbed parallel call and the real answer
-    # exactly once each.
+    # The resumed provider saw each real answer exactly once, in the order
+    # the assistant declared the calls.
     answered = [m.tool_call_id for m in second_model.seen[0] if isinstance(m, ToolMessage)]
-    assert answered == ["call_b", "call_a"]
+    assert answered == ["call_a", "call_b"]
     # The resumed drive never re-added the task or the system prompt.
     assert [entry.role for entry in resumed.load()][:2] == ["system", "user"]

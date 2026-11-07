@@ -11,6 +11,7 @@ import hashlib
 import json
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -19,17 +20,23 @@ from loom.agent.budget import Budget, BudgetExceeded
 from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS, apply_output_budget
 from loom.agent.policy import ApprovalRequired, EffectPolicy, PolicyAction, PolicyDecision
 from loom.agent.tools.ask import QuestionRequired
-from loom.agent.tools.base import TOOL_ERROR, ToolDispatcher, ToolRegistry, ToolResult
+from loom.agent.tools.base import TOOL_ERROR, ToolDispatcher, ToolRegistry, ToolResult, ToolSpec
 from loom.agent.transcript import TOOL, TranscriptEntry
 
 __all__ = [
+    "MAX_PARALLEL_TOOL_CALLS",
     "PROMPT_PREFIX",
     "AgentRun",
     "AgentStop",
     "LoopState",
     "ModelDecision",
+    "ToolCallArgs",
     "run_loop",
 ]
+
+#: How many parallel_safe calls of one model turn may run at once (DSH-style
+#: hybrid batches: parallel group -> exclusive barrier).
+MAX_PARALLEL_TOOL_CALLS = 4
 
 #: Marks an observation that is a prompt for the model, not a tool result.
 #: The adapter sends it as a user turn: reusing the last tool-call id twice is
@@ -57,14 +64,28 @@ class AgentStop(StrEnum):
 
 
 @dataclass(frozen=True)
-class ModelDecision:
-    """One step: call a tool with arguments, or finish with an answer.
+class ToolCallArgs:
+    """One tool call the model declared in its turn."""
 
-    tool_call_id is the provider id of the call the loop is about to execute. A
-    decider that sets it has already persisted the assistant turn (with every
-    call it declared) in the durable transcript, so the loop can write the
-    answer under the same id and the session can reconcile an unanswered call
-    from the RunLedger instead of executing it twice.
+    tool: str
+    arguments: Mapping[str, Any] = field(default_factory=dict)
+    tool_call_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ModelDecision:
+    """One step: call a batch of tools with arguments, or finish with an answer.
+
+    tool_calls is what the model declared; the loop executes the batch in
+    parallel-safe groups with exclusive barriers between them. The single-call
+    fields tool/arguments/tool_call_id are the deprecated shorthand a scripted
+    decider may still use; when tool_calls is set they describe its first call.
+
+    tool_call_id is the provider id of a declared call. A decider that sets it
+    has already persisted the assistant turn (with every call it declared) in
+    the durable transcript, so the loop writes each answer under its id and the
+    session can reconcile an unanswered call from the RunLedger instead of
+    executing it twice.
     """
 
     thought: str
@@ -73,6 +94,7 @@ class ModelDecision:
     final: str | None = None
     cost_usd: float = 0.0
     tool_call_id: str | None = None
+    tool_calls: tuple[ToolCallArgs, ...] = ()
 
 
 @dataclass
@@ -116,6 +138,45 @@ class AgentRun:
     final: str | None = None
     observations: tuple[str, ...] = ()
     state: LoopState | None = None
+
+
+def _declared_calls(decision: ModelDecision) -> list[ToolCallArgs]:
+    """Every call of the turn: the batch, or the deprecated single call."""
+    if decision.tool_calls:
+        return list(decision.tool_calls)
+    if decision.tool:
+        return [
+            ToolCallArgs(
+                tool=decision.tool,
+                arguments=dict(decision.arguments),
+                tool_call_id=decision.tool_call_id,
+            )
+        ]
+    return []
+
+
+def _call_decision(decision: ModelDecision, call: ToolCallArgs) -> ModelDecision:
+    """The per-call view hooks (before_tool, on_approval) receive: one call."""
+    return ModelDecision(
+        thought=decision.thought,
+        tool=call.tool,
+        arguments=dict(call.arguments),
+        tool_call_id=call.tool_call_id,
+    )
+
+
+@dataclass
+class _Turn:
+    """Per-turn execution state: what is declared, answered, still pending."""
+
+    calls: list[ToolCallArgs]
+    thought: str = ""
+    cost_usd: float = 0.0
+    answered: set[str] = field(default_factory=set)
+    #: A paused call (question/approval) keeps its answer for the resume.
+    open_call: str | None = None
+    #: parallel_safe calls collected for the next concurrent group.
+    pending: list[tuple[ToolCallArgs, ToolSpec]] = field(default_factory=list)
 
 
 def _action_hash(tool: str, arguments: Mapping[str, Any]) -> str:
@@ -164,6 +225,11 @@ def run_loop(
     # call the loop is about to execute (run_plan records its tool_call_id).
     record = journal or (lambda row: None)
     dispatcher = dispatcher or ToolDispatcher()
+    # The one tool invocation point of the whole loop, shared by the exclusive
+    # path and the parallel pool. Kept as a lambda so the single dispatcher.run
+    # call site stays lexically inside run_loop: the AST guard in
+    # tests/test_agent_tool_contract.py counts those call sites.
+    invoke = lambda spec, arguments: dispatcher.run(spec, arguments)  # noqa: E731
     state = state or LoopState()
     budget.steps = state.steps
     budget.spent_usd = state.spent_usd
@@ -220,6 +286,108 @@ def run_loop(
             observations=tuple(observations),
             state=checkpoint(),
         )
+
+    def turn_answer(turn: _Turn, call: ToolCallArgs, text: str) -> None:
+        """Persist one tool answer before the next provider call."""
+        if call.tool_call_id:
+            turn.answered.add(call.tool_call_id)
+        answer(call.tool_call_id, text)
+
+    def turn_unexecuted(turn: _Turn, reason: str, keep: ToolCallArgs | None = None) -> None:
+        """Answer every declared call that did not run: the history stays paired."""
+        for call in turn.calls:
+            if call is keep or not call.tool_call_id or call.tool_call_id in turn.answered:
+                continue
+            if call.tool_call_id == turn.open_call:
+                continue
+            turn_answer(turn, call, f"{call.tool}: not executed: {reason}")
+
+    def turn_execute(call: ToolCallArgs, spec: ToolSpec) -> ToolResult | QuestionRequired:
+        """One handler invocation; a tool bug is a result, never a crash."""
+        try:
+            return invoke(spec, call.arguments)
+        except QuestionRequired as question:
+            return question
+        except Exception as exc:  # a tool bug is an observation, not a crash
+            return ToolResult(ok=False, error_code=TOOL_ERROR, error=f"{call.tool} failed: {exc}")
+
+    def turn_handle(turn: _Turn, call: ToolCallArgs, result: ToolResult) -> None:
+        nonlocal idle
+        if spill is not None:
+            # A bounded preview travels in the transcript; the full text is an
+            # artifact the model can read explicitly (Hermes tool budget).
+            result = apply_output_budget(
+                result, call.tool, spill=spill, default_chars=tool_result_chars
+            )
+        budget.charge_tool_call()
+        observation = result.observation
+        # Durable before the next provider call: a crash after the side effect
+        # leaves an answered call, and a crash before it leaves an unanswered
+        # one the session reconciles from the RunLedger.
+        turn_answer(turn, call, f"{call.tool}: {observation}")
+        record(
+            {
+                "kind": "tool_call",
+                "tool": call.tool,
+                "action": call.tool,
+                "inputs_hash": _action_hash(call.tool, call.arguments),
+                # The UI shows the chain the way DSH does: why the step ran, what
+                # it was given and what came back — not just the tool's name.
+                "rationale": turn.thought,
+                "arguments": dict(call.arguments),
+                # Provider-visible text: the summary plus a reference to the
+                # full output, never the full dump itself (spec §4.11).
+                "observation": observation,
+                "summary": result.summary,
+                "run_id": result.run_id,
+                "error_code": result.error_code,
+                "full_output": result.full_output,
+                # The turn's price is recorded once, on the first call of the batch.
+                "cost_usd": turn.cost_usd if call is turn.calls[0] else 0.0,
+                "outcome": "ok" if result.ok else "error",
+                "artifacts": list(result.artifacts),
+                "skill": skill,
+            }
+        )
+        observations.append(f"{call.tool}: {observation}")
+        checkpoint()
+
+        fresh_output = bool(result.ok and observation and observation not in seen_outputs)
+        if observation:
+            seen_outputs.add(observation)
+        idle = 0 if (result.artifacts or fresh_output) else idle + 1
+
+    def turn_flush(turn: _Turn) -> None:
+        """Run the collected parallel group together; handle it in call order."""
+        if not turn.pending:
+            return
+        group = list(turn.pending)
+        turn.pending.clear()
+        if len(group) == 1:
+            outcomes = [turn_execute(*group[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=MAX_PARALLEL_TOOL_CALLS) as pool:
+                futures = [pool.submit(turn_execute, call, spec) for call, spec in group]
+                outcomes = [future.result() for future in futures]
+        question: tuple[ToolCallArgs, QuestionRequired] | None = None
+        for (call, _spec), outcome in zip(group, outcomes, strict=True):
+            if isinstance(outcome, QuestionRequired):
+                if question is None:
+                    question = (call, outcome)
+                else:
+                    # Only one question is resumed; the others are answered.
+                    turn_answer(
+                        turn,
+                        call,
+                        f"{call.tool}: not executed: the loop paused for another question",
+                    )
+                continue
+            turn_handle(turn, call, outcome)
+        if question is not None:
+            call, required = question
+            turn.open_call = call.tool_call_id
+            turn_unexecuted(turn, "the loop is waiting for the operator's answer")
+            raise QuestionRequired(required.questions, call_id=call.tool_call_id) from required
 
     while True:
         if should_stop is not None and should_stop():
@@ -282,136 +450,120 @@ def run_loop(
                 state=checkpoint(),
             )
 
-        if not decision.tool:
+        calls = _declared_calls(decision)
+        if not calls:
             return stop(AgentStop.ERROR, "model asked for neither a tool nor a final answer")
 
-        tool = decision.tool
-        try:
-            spec = registry.get(tool)
-        except KeyError as exc:
-            # A hallucinated name is feedback, not a fatal error: the model can
-            # correct itself, and the repeat guard bounds the attempts.
-            record(
-                {
-                    "kind": "tool_call",
-                    "tool": tool,
-                    "action": tool,
-                    "outcome": "error",
-                    "rationale": str(exc),
-                }
-            )
-            answer(decision.tool_call_id, f"{tool}: error: {exc}")
-            observations.append(f"{tool}: error: {exc}")
-            idle = 0
-            continue
-
-        action_hash = _action_hash(tool, decision.arguments)
-        repeats = repeats + 1 if action_hash == previous_hash else 1
-        previous_hash = action_hash
-        recent_hashes.append(action_hash)
-        repeated = recent_hashes.count(action_hash)
-        if repeated > max_repeats:
-            # The call is declared but will never run: answer it, or the
-            # transcript ends with an unmatched tool_call and the next provider
-            # request is rejected.
-            answer(
-                decision.tool_call_id,
-                f"{tool}: not executed: the same action was repeated {repeated} times",
-            )
-            return stop(
-                AgentStop.LOOP,
-                f"the same action was repeated {repeated} times",
-                inputs_hash=action_hash,
-            )
-
-        if before_tool is not None:
-            before_tool(decision)
-        if policy is not None:
-            verdict = policy.check(spec, decision.arguments)
-            if verdict.action is PolicyAction.DENY:
-                # A floor is final: answer the call, tell the model why, and
-                # let it choose another action. The tool never runs.
-                text = f"{tool}: denied by policy: {'; '.join(verdict.findings)}"
-                answer(decision.tool_call_id, text)
+        # One model turn executes as consecutive parallel groups separated by
+        # exclusive barriers (spec §2.1). Every guard applies to every call, and
+        # every declared call is answered before the next provider call.
+        turn = _Turn(calls=calls, thought=decision.thought, cost_usd=decision.cost_usd)
+        for call in turn.calls:
+            if should_stop is not None and should_stop():
+                # A stop mid-batch: what did not run is still answered.
+                turn_unexecuted(turn, "cancelled by the operator")
+                return stop(AgentStop.CANCELLED, "cancelled by the operator")
+            try:
+                spec = registry.get(call.tool)
+            except KeyError as exc:
+                # A hallucinated name is feedback, not a fatal error: the model can
+                # correct itself, and the repeat guard bounds the attempts.
                 record(
                     {
                         "kind": "tool_call",
-                        "tool": tool,
-                        "action": tool,
-                        "inputs_hash": action_hash,
-                        "rationale": decision.thought,
-                        "arguments": dict(decision.arguments),
-                        "observation": text,
-                        "error_code": "effect_denied",
+                        "tool": call.tool,
+                        "action": call.tool,
                         "outcome": "error",
-                        "skill": skill,
+                        "rationale": str(exc),
                     }
                 )
-                observations.append(text)
+                turn_answer(turn, call, f"{call.tool}: error: {exc}")
+                observations.append(f"{call.tool}: error: {exc}")
                 idle = 0
                 continue
-            if verdict.action is PolicyAction.ASK:
-                if on_approval is None:
-                    text = (
-                        f"{tool}: requires operator approval, but no approval channel is configured"
+            if not spec.parallel_safe:
+                # An exclusive call is a barrier: the parallel group before it
+                # finishes first, then this call runs alone.
+                turn_flush(turn)
+            action_hash = _action_hash(call.tool, call.arguments)
+            repeats = repeats + 1 if action_hash == previous_hash else 1
+            previous_hash = action_hash
+            recent_hashes.append(action_hash)
+            repeated = recent_hashes.count(action_hash)
+            if repeated > max_repeats:
+                # The call is declared but will never run: answer it and the rest
+                # of the batch, or the transcript ends with unmatched tool_calls
+                # and the next provider request is rejected.
+                turn_unexecuted(turn, "the loop stopped after a repeated action", keep=call)
+                turn_answer(
+                    turn,
+                    call,
+                    f"{call.tool}: not executed: the same action was repeated {repeated} times",
+                )
+                return stop(
+                    AgentStop.LOOP,
+                    f"the same action was repeated {repeated} times",
+                    inputs_hash=action_hash,
+                )
+
+            if before_tool is not None:
+                before_tool(_call_decision(decision, call))
+            if policy is not None:
+                verdict = policy.check(spec, call.arguments)
+                if verdict.action is PolicyAction.DENY:
+                    # A floor is final: answer the call, tell the model why, and
+                    # let it choose another action. The tool never runs.
+                    text = f"{call.tool}: denied by policy: {'; '.join(verdict.findings)}"
+                    turn_answer(turn, call, text)
+                    record(
+                        {
+                            "kind": "tool_call",
+                            "tool": call.tool,
+                            "action": call.tool,
+                            "inputs_hash": action_hash,
+                            "rationale": turn.thought,
+                            "arguments": dict(call.arguments),
+                            "observation": text,
+                            "error_code": "effect_denied",
+                            "outcome": "error",
+                            "skill": skill,
+                        }
                     )
-                    answer(decision.tool_call_id, text)
                     observations.append(text)
                     idle = 0
                     continue
-                payload = on_approval(decision, verdict) or {}
-                # The runner persists the pending gate and catches this to end
-                # the drive without answering the call: the approval resume
-                # executes it once, with the operator's decision recorded.
-                raise ApprovalRequired(payload)
-        try:
-            result = dispatcher.run(spec, decision.arguments)
-        except QuestionRequired as question:
-            # A question is a pause, not a result: the drive persists the gate
-            # and answers this exact call on resume.
-            raise QuestionRequired(question.questions, call_id=decision.tool_call_id) from question
-        except Exception as exc:  # a tool bug is an observation, not a crash
-            result = ToolResult(ok=False, error_code=TOOL_ERROR, error=f"{tool} failed: {exc}")
-        if spill is not None:
-            # A bounded preview travels in the transcript; the full text is an
-            # artifact the model can read explicitly (Hermes tool budget).
-            result = apply_output_budget(result, tool, spill=spill, default_chars=tool_result_chars)
-        budget.charge_tool_call()
-        observation = result.observation
-        # Durable before the next provider call: a crash after the side effect
-        # leaves an answered call, and a crash before it leaves an unanswered
-        # one the session reconciles from the RunLedger.
-        answer(decision.tool_call_id, f"{tool}: {observation}")
-        record(
-            {
-                "kind": "tool_call",
-                "tool": tool,
-                "action": tool,
-                "inputs_hash": action_hash,
-                # The UI shows the chain the way DSH does: why the step ran, what
-                # it was given and what came back — not just the tool's name.
-                "rationale": decision.thought,
-                "arguments": dict(decision.arguments),
-                # Provider-visible text: the summary plus a reference to the
-                # full output, never the full dump itself (spec §4.11).
-                "observation": observation,
-                "summary": result.summary,
-                "run_id": result.run_id,
-                "error_code": result.error_code,
-                "full_output": result.full_output,
-                "cost_usd": decision.cost_usd,
-                "outcome": "ok" if result.ok else "error",
-                "artifacts": list(result.artifacts),
-                "skill": skill,
-            }
-        )
-        observations.append(f"{tool}: {observation}")
-        checkpoint()
+                if verdict.action is PolicyAction.ASK:
+                    if on_approval is None:
+                        text = (
+                            f"{call.tool}: requires operator approval, but no approval"
+                            " channel is configured"
+                        )
+                        turn_answer(turn, call, text)
+                        observations.append(text)
+                        idle = 0
+                        continue
+                    payload = on_approval(_call_decision(decision, call), verdict) or {}
+                    # The runner persists the pending gate and catches this to end
+                    # the drive without answering the call: the approval resume
+                    # executes it once, with the operator's decision recorded.
+                    turn.open_call = call.tool_call_id
+                    turn_unexecuted(turn, "the step is waiting for operator approval")
+                    raise ApprovalRequired(payload)
+            if spec.parallel_safe:
+                # Collected for the next concurrent group, dispatched at the
+                # barrier: a stop before it keeps the calls unexecuted.
+                turn.pending.append((call, spec))
+                continue
+            outcome = turn_execute(call, spec)
+            if isinstance(outcome, QuestionRequired):
+                # A question is a pause, not a result: the drive persists the
+                # gate and answers this exact call on resume.
+                turn.open_call = call.tool_call_id
+                turn_unexecuted(turn, "the loop is waiting for the operator's answer")
+                raise QuestionRequired(outcome.questions, call_id=call.tool_call_id) from outcome
+            turn_handle(turn, call, outcome)
+        turn_flush(turn)
 
-        fresh_output = bool(result.ok and observation and observation not in seen_outputs)
-        if observation:
-            seen_outputs.add(observation)
-        idle = 0 if (result.artifacts or fresh_output) else idle + 1
         if idle >= no_progress_window:
             if not nudged:
                 # Recovery first (docs/agent-auto.md §9): a stuck loop is told

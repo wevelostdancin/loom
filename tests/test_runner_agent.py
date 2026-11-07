@@ -685,7 +685,9 @@ def test_a_resumed_session_with_an_unanswered_write_fails_closed(
 def test_the_absolute_deadline_is_persisted_before_the_first_model_call(
     tmp_path: Path, monkeypatch
 ) -> None:
-    config, store, service = make_service(tmp_path)
+    # The scenario is a wall-limited session: the default config runs with an
+    # unlimited wall clock and persists no deadline at all.
+    config, store, service = make_service(tmp_path, agent_max_minutes=120)
     seed(config, store, tmp_path)
     seen: dict[str, object] = {}
 

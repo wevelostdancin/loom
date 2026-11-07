@@ -186,11 +186,16 @@ class LoomConfig:
     #: Run the tool-calling loop instead of the legacy graph (docs/agent-auto.md
     #: §4). Off by default: the legacy execution path stays the default.
     agent_loop: bool = False
-    agent_max_steps: int = 40
-    agent_max_usd: float = 2.0
-    agent_max_minutes: float = 120.0
-    #: USD per 1000 tokens used to price agent calls; 0 disables the $ budget
-    #: (step and wall-clock caps still apply).
+    #: Caps of the tool-calling loop; 0 = unlimited (cost is a report, not a
+    #: gate). The anti-loop guards (repeats, no-progress) always stay on.
+    agent_max_steps: int = 0
+    agent_max_usd: float = 0.0
+    agent_max_minutes: float = 0.0
+    #: Comma-separated models asked instead when the session model keeps
+    #: failing (spec §2.3); empty disables the fallback chain.
+    agent_model_fallback: str = ""
+    #: USD per 1000 tokens used to price agent calls; 0 prices calls for free
+    #: (the session cost stays a report in any case).
     agent_price_per_1k_tokens: float = 0.0
     #: Provider-view compaction (Hermes pattern): when the estimated prompt
     #: exceeds this many tokens, the middle of the history is summarized and a
@@ -408,6 +413,9 @@ class LoomConfig:
         env_max_minutes = os.getenv("LOOM_AGENT_MAX_MINUTES")
         if env_max_minutes:
             self.agent_max_minutes = float(env_max_minutes)
+        env_model_fallback = os.getenv("LOOM_AGENT_MODEL_FALLBACK")
+        if env_model_fallback is not None:
+            self.agent_model_fallback = env_model_fallback.strip()
         env_price = os.getenv("LOOM_AGENT_PRICE_PER_1K_TOKENS")
         if env_price:
             self.agent_price_per_1k_tokens = float(env_price)
@@ -564,6 +572,7 @@ class LoomConfig:
             "agent_max_steps": self.agent_max_steps,
             "agent_max_usd": self.agent_max_usd,
             "agent_max_minutes": self.agent_max_minutes,
+            "agent_model_fallback": self.agent_model_fallback,
             "agent_price_per_1k_tokens": self.agent_price_per_1k_tokens,
             "agent_compact_tokens": self.agent_compact_tokens,
             "agent_compact_tail_tokens": self.agent_compact_tail_tokens,

@@ -76,3 +76,85 @@ def test_the_loop_charges_the_actual_cost_once() -> None:
     assert budget.spent_usd == 0.3
     assert budget.reserved_usd == 0.0
     assert budget.steps == 1
+
+
+def test_an_unlimited_budget_never_refuses_but_keeps_counting() -> None:
+    budget = Budget(
+        max_usd=0.0,
+        max_steps=0,
+        max_tool_calls=0,
+        max_wall_minutes=0.0,
+        steps=10_000,
+        tool_calls=10_000,
+        spent_usd=1_000.0,
+    )
+
+    budget.check()
+
+    reserved = budget.reserve(500.0)
+    budget.settle(reserved, 250.0)
+    assert budget.reserved_usd == 0.0
+    assert budget.spent_usd == 1_250.0
+
+
+def test_the_loop_spends_past_the_old_cap_when_the_budget_is_unlimited(tmp_path) -> None:
+    """0 = unlimited: cost is a report, not a gate (spec §2.2)."""
+    from pathlib import Path
+
+    from loom.agent.tools.files import WorkspaceFiles
+
+    decisions = [
+        ModelDecision(
+            thought=f"шаг {step}",
+            tool="write_file",
+            arguments={"path": f"f{step}.txt", "content": "x"},
+            cost_usd=0.6,
+        )
+        for step in range(5)
+    ] + [ModelDecision(thought="done", final="готово", cost_usd=0.6)]
+    calls = {"n": 0}
+
+    def decide(observations):
+        index = calls["n"]
+        calls["n"] += 1
+        return decisions[min(index, len(decisions) - 1)]
+
+    registry = ToolRegistry()
+    WorkspaceFiles(Path(tmp_path)).register(registry)
+    budget = Budget(max_usd=0.0, max_steps=0, max_tool_calls=0, max_wall_minutes=0.0)
+
+    run = run_loop(
+        decide=decide,
+        registry=registry,
+        budget=budget,
+        estimate_cost=lambda: 0.5,
+    )
+
+    # Six paid calls and five tool calls: more than the old $2 cap and past the
+    # old step counts, and the session is not stopped by any budget.
+    assert run.stop.value == "final"
+    assert run.steps == 6
+    assert budget.spent_usd == 3.6
+    assert budget.reserved_usd == 0.0
+    assert budget.tool_calls == 5
+
+
+def test_the_anti_loop_guards_stay_on_when_the_budget_is_unlimited(tmp_path) -> None:
+    from pathlib import Path
+
+    from loom.agent.tools.files import WorkspaceFiles
+
+    registry = ToolRegistry()
+    WorkspaceFiles(Path(tmp_path)).register(registry)
+    budget = Budget(max_usd=0.0, max_steps=0, max_tool_calls=0, max_wall_minutes=0.0)
+
+    run = run_loop(
+        decide=lambda observations: ModelDecision(
+            thought="again", tool="list_dir", arguments={"path": "."}
+        ),
+        registry=registry,
+        budget=budget,
+        max_repeats=2,
+    )
+
+    assert run.stop.value == "loop"

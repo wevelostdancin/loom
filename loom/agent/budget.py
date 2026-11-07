@@ -18,12 +18,16 @@ class BudgetExceeded(RuntimeError):
 
 @dataclass
 class Budget:
-    """Limits for one session; ``check`` runs before every model call."""
+    """Limits for one session; ``check`` runs before every model call.
 
-    max_usd: float = 2.0
-    max_steps: int = 40
-    max_tool_calls: int = 200
-    max_wall_minutes: float = 120.0
+    A limit of 0 is unlimited: the check never stops on it. Money, steps and
+    tool calls are still counted (the cost stays a report, not a gate).
+    """
+
+    max_usd: float = 0.0
+    max_steps: int = 0
+    max_tool_calls: int = 0
+    max_wall_minutes: float = 0.0
     spent_usd: float = 0.0
     #: Cost held for the in-flight model call (reservation-before-call). A
     #: second call cannot spend money the first one may still consume.
@@ -42,23 +46,30 @@ class Budget:
         now is epoch seconds when the session has an absolute deadline (the
         durable clock) and monotonic seconds otherwise (the in-process one).
         """
-        if self.steps >= self.max_steps:
+        if self.max_steps > 0 and self.steps >= self.max_steps:
             raise BudgetExceeded(f"step budget exhausted ({self.steps}/{self.max_steps})")
-        if self.spent_usd >= self.max_usd:
+        if self.max_usd > 0 and self.spent_usd >= self.max_usd:
             raise BudgetExceeded(
                 f"cost budget exhausted (${self.spent_usd:.2f}/${self.max_usd:.2f})"
             )
-        if self.tool_calls >= self.max_tool_calls:
+        if self.max_tool_calls > 0 and self.tool_calls >= self.max_tool_calls:
             raise BudgetExceeded(
                 f"tool-call budget exhausted ({self.tool_calls}/{self.max_tool_calls})"
             )
         if self.absolute_deadline_epoch is not None:
+            # The durable clock: a stored deadline is always in force, even
+            # when the current config runs unlimited wall time — a restart
+            # continues the original budget instead of granting a fresh one.
             current_epoch = time.time() if now is None else now
             over = current_epoch - self.absolute_deadline_epoch
             if over >= 0:
                 raise BudgetExceeded(
                     f"wall-clock budget exhausted (the session deadline passed {over / 60:.0f} min ago)"
                 )
+            return
+        if self.max_wall_minutes <= 0:
+            # Unlimited wall time and no stored deadline: no wall clock stops
+            # this session.
             return
         current = time.monotonic() if now is None else now
         elapsed = (current - self.started_at) / 60
@@ -73,6 +84,10 @@ class Budget:
         """
         if usd <= 0:
             return 0.0
+        if self.max_usd <= 0:
+            # Unlimited: the hold is still tracked, but nothing is refused.
+            self.reserved_usd += usd
+            return usd
         if self.spent_usd + self.reserved_usd + usd > self.max_usd:
             raise BudgetExceeded(
                 f"cost budget exhausted (spent {self.spent_usd:.2f},"

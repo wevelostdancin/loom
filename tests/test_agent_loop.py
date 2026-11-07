@@ -384,3 +384,183 @@ def test_on_state_persists_the_counters_at_each_boundary(tmp_path: Path) -> None
     # One checkpoint after the tool boundary and one at the final answer.
     assert [state.steps for state in states] == [1, 2]
     assert states[-1].tool_calls == 1
+
+
+def test_parallel_calls_run_concurrently_and_the_exclusive_waits(tmp_path: Path) -> None:
+    """Parallel-safe calls share a group; an exclusive call is a barrier (§2.1)."""
+    import threading
+
+    from loom.agent.loop import MAX_PARALLEL_TOOL_CALLS, ToolCallArgs
+    from loom.agent.tools.base import ToolResult
+
+    assert MAX_PARALLEL_TOOL_CALLS == 4
+    barrier = threading.Barrier(2, timeout=5)
+    lock = threading.Lock()
+    finished: list[str] = []
+    seen_at_exclusive: list[int] = []
+
+    def slow_read(arguments):
+        # Releasing the barrier needs both calls inside at once: a sequential
+        # executor would time out here and fail the test.
+        barrier.wait()
+        with lock:
+            finished.append("parallel")
+        return ToolResult(ok=True, output="read")
+
+    def write(arguments):
+        seen_at_exclusive.append(len(finished))
+        return ToolResult(ok=True, output="wrote")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolSpec(
+            name="slow_read",
+            description="slow read",
+            effect=ToolEffect.READ,
+            args_model=ToolArgs,
+            run=slow_read,
+            parallel_safe=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="write",
+            description="write",
+            effect=ToolEffect.WRITE,
+            args_model=ToolArgs,
+            run=write,
+        )
+    )
+    decide = scripted(
+        [
+            ModelDecision(
+                thought="два чтения и запись",
+                tool_calls=(
+                    ToolCallArgs(tool="slow_read", tool_call_id="call_a"),
+                    ToolCallArgs(tool="slow_read", tool_call_id="call_b"),
+                    ToolCallArgs(tool="write", tool_call_id="call_c"),
+                ),
+            ),
+            ModelDecision(thought="done", final="готово"),
+        ]
+    )
+
+    run = run_loop(decide=decide, registry=registry, budget=Budget(max_steps=5))
+
+    assert run.stop is AgentStop.FINAL
+    assert sorted(finished) == ["parallel", "parallel"]
+    # The exclusive call ran alone, only after the whole parallel group ended.
+    assert seen_at_exclusive == [2]
+    assert run.observations.count("slow_read: read") == 2
+    assert "write: wrote" in run.observations
+
+
+def test_a_batch_of_calls_is_answered_and_history_stays_paired(tmp_path: Path) -> None:
+    from loom.agent.loop import ToolCallArgs
+    from loom.agent.transcript import TranscriptEntry
+
+    written: list[TranscriptEntry] = []
+    decide = scripted(
+        [
+            ModelDecision(
+                thought="два чтения",
+                tool_calls=(
+                    ToolCallArgs(tool="list_dir", arguments={"path": "."}, tool_call_id="call_a"),
+                    ToolCallArgs(tool="list_dir", arguments={"path": "."}, tool_call_id="call_b"),
+                ),
+            ),
+            ModelDecision(thought="done", final="готово"),
+        ]
+    )
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=5),
+        on_message=written.extend,
+    )
+
+    assert run.stop is AgentStop.FINAL
+    # Every declared call has exactly one answer, under its own id.
+    assert [entry.tool_call_id for entry in written] == ["call_a", "call_b"]
+    assert all(entry.content.startswith("list_dir: ") for entry in written)
+
+
+def test_a_stop_mid_batch_answers_the_unexecuted_calls(tmp_path: Path) -> None:
+    """A call that never ran is answered "not executed": the history stays paired."""
+    from loom.agent.loop import ToolCallArgs
+    from loom.agent.transcript import TranscriptEntry
+
+    written: list[TranscriptEntry] = []
+    checks = {"n": 0}
+
+    def should_stop() -> bool:
+        checks["n"] += 1
+        # The top-of-loop check and the first call pass; the stop lands mid-batch.
+        return checks["n"] > 2
+
+    decide = scripted(
+        [
+            ModelDecision(
+                thought="запись и чтение",
+                tool_calls=(
+                    ToolCallArgs(
+                        tool="write_file",
+                        arguments={"path": "a.txt", "content": "x"},
+                        tool_call_id="call_a",
+                    ),
+                    ToolCallArgs(
+                        tool="read_file", arguments={"path": "a.txt"}, tool_call_id="call_b"
+                    ),
+                ),
+            )
+        ]
+    )
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=5),
+        should_stop=should_stop,
+        on_message=written.extend,
+    )
+
+    assert run.stop is AgentStop.CANCELLED
+    answers = {entry.tool_call_id: entry.content for entry in written}
+    assert answers["call_a"].startswith("write_file: ")
+    assert answers["call_b"] == "read_file: not executed: cancelled by the operator"
+
+
+def test_a_repeated_batch_stops_and_answers_every_call(tmp_path: Path) -> None:
+    """The repeat guard applies to every call of a batch (guard logic unchanged)."""
+    from loom.agent.loop import ToolCallArgs
+    from loom.agent.transcript import TranscriptEntry
+
+    written: list[TranscriptEntry] = []
+    decide = scripted(
+        [
+            ModelDecision(
+                thought="три одинаковых чтения",
+                tool_calls=tuple(
+                    ToolCallArgs(tool="list_dir", arguments={"path": "."}, tool_call_id=f"call_{i}")
+                    for i in (1, 2, 3)
+                ),
+            )
+        ]
+    )
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=5),
+        max_repeats=2,
+        on_message=written.extend,
+    )
+
+    assert run.stop is AgentStop.LOOP
+    # The guard fired before the group was dispatched: nothing ran, yet every
+    # declared call has exactly one answer.
+    assert run.observations == ()
+    assert [entry.tool_call_id for entry in written] == ["call_1", "call_2", "call_3"]
+    assert all("not executed" in entry.content for entry in written)
+    assert "repeated 3 times" in written[-1].content
