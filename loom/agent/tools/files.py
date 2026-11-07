@@ -223,6 +223,7 @@ class WorkspaceFiles:
                 effect=ToolEffect.READ,
                 args_model=ReadFileArgs,
                 run=self.read_file,
+                parallel_safe=True,
             )
         )
         registry.register(
@@ -241,6 +242,7 @@ class WorkspaceFiles:
                 effect=ToolEffect.READ,
                 args_model=ListDirArgs,
                 run=self.list_dir,
+                parallel_safe=True,
             )
         )
         registry.register(
@@ -250,6 +252,7 @@ class WorkspaceFiles:
                 effect=ToolEffect.READ,
                 args_model=GlobArgs,
                 run=self.glob,
+                parallel_safe=True,
             )
         )
         registry.register(
@@ -259,5 +262,6 @@ class WorkspaceFiles:
                 effect=ToolEffect.READ,
                 args_model=GrepArgs,
                 run=self.grep,
+                parallel_safe=True,
             )
         )
