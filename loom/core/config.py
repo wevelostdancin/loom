@@ -23,6 +23,10 @@ class NextflowConfig:
 
     nextflow_path: str | None = None  # if not in PATH; otherwise autodetect
     profile: str = "docker"  # docker | singularity | conda (HPC-сервер лабы)
+    #: Extra nextflow.config with remote executor profiles (Slurm, cloud);
+    #: passed as `nextflow -c <file> run ...`. None keeps the pipeline's own
+    #: config (remote execution, Task 11).
+    config_file: str | None = None
     work_dir: str = "./loom_work"
     max_concurrent_runs: int = 2  # лимит параллельных прогонов (§9)
     #: Wall-clock cap for one Nextflow run (seconds). None waits forever;
@@ -333,6 +337,9 @@ class LoomConfig:
         env_nf_work = os.getenv("LOOM_NEXTFLOW_WORK_DIR")
         if env_nf_work:
             self.nextflow.work_dir = env_nf_work
+        env_nf_config = os.getenv("LOOM_NEXTFLOW_CONFIG")
+        if env_nf_config:
+            self.nextflow.config_file = env_nf_config
 
         env_insecure_bind = os.getenv("LOOM_ALLOW_INSECURE_BIND")
         if env_insecure_bind is not None:

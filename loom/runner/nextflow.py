@@ -142,7 +142,8 @@ def run_pipeline(
         ValueError: Parameter validation, reference policy, or input
             validation failed (all problems are reported before Nextflow is
             launched).
-        RuntimeError: Nextflow binary not found (fail-fast, §2.5).
+        RuntimeError: Nextflow binary or configured config file not found
+            (fail-fast, §2.5).
 
     """
     normalized = validate_params(request.pipeline, request.params)
@@ -150,6 +151,12 @@ def run_pipeline(
     check_no_reference_mixing(request.inputs, request.reference)
 
     binary = _resolve_nextflow_binary(config)
+    config_file = Path(config.config_file).resolve() if config.config_file else None
+    if config_file is not None and not config_file.is_file():
+        raise RuntimeError(
+            f"nextflow config file not found: {config.config_file} "
+            "(LOOM_NEXTFLOW_CONFIG, fail-fast before launch)"
+        )
 
     if run_id is None:
         timestamp = time.strftime("%Y%m%dT%H%M%S")
@@ -175,7 +182,10 @@ def run_pipeline(
     # Command as list[str]: parameters travel via the YAML params-file,
     # never via an interpolated bash string → no shell injections.
     pipeline_source, local_source = _resolve_pipeline_source(request.pipeline.nextflow.pipeline)
-    command = [binary, "run", pipeline_source]
+    # -c is a Nextflow launcher option: it must precede the run subcommand.
+    # The path is resolved here because the run's cwd is the work dir.
+    config_arg = ["-c", str(config_file)] if config_file is not None else []
+    command = [binary, *config_arg, "run", pipeline_source]
     if not local_source:
         # Nextflow only accepts -revision for remote projects; a local .nf is
         # versioned by the repository checkout itself.

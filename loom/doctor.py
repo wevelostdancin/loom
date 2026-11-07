@@ -82,7 +82,9 @@ def check_nextflow(config: LoomConfig) -> Check:
     worked, line = _probe([binary, "-version"])
     if not worked:
         return Check("nextflow", "fail", f"{binary}: {line}", "the launcher failed; check Java")
-    return Check("nextflow", "ok", line or binary)
+    profile = config.nextflow.profile or "default"
+    extra = f", config: {config.nextflow.config_file}" if config.nextflow.config_file else ""
+    return Check("nextflow", "ok", f"{line or binary} (profile: {profile}{extra})")
 
 
 def check_java() -> Check:
