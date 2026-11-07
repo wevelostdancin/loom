@@ -20,6 +20,7 @@ import typer
 import yaml
 
 from loom import __version__
+from loom.cli.references_cmd import references_app
 from loom.core.config import LoomConfig
 from loom.doctor import as_dict, run_checks
 from loom.registry.enums import AnalysisType
@@ -44,6 +45,8 @@ pipeline_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(pipeline_app, name="pipeline")
+
+app.add_typer(references_app, name="references")
 
 
 def _build_llm(config: LoomConfig) -> Any:
@@ -424,94 +427,6 @@ def pipeline_new(
         "the manifest is a draft: approve it in the UI or "
         f"POST /pipelines/{manifest.parent.name}/approve"
     )
-
-
-@app.command("references")
-def references(
-    registry: Path | None = typer.Option(
-        None,
-        "--registry",
-        help="Path to the reference registry YAML (default: config references_path).",
-    ),
-    hash_dir: Path | None = typer.Option(
-        None,
-        "--hash",
-        exists=True,
-        file_okay=False,
-        readable=True,
-        help="Print the pinned sha256 of a reference directory and exit.",
-    ),
-    verify: bool = typer.Option(
-        False,
-        "--verify",
-        help="Check every entry (pin, locator, params, duplicates) and exit 1 on problems.",
-    ),
-) -> None:
-    """List reference-registry entries; hash a directory; verify the registry.
-
-    Every entry is printed with its pin status: ``pinned`` (a real 64-hex
-    sha256) or ``UNPINNED`` (the literal ``PLACEHOLDER``). Exit 0 when all
-    entries are pinned, 1 when at least one is unpinned or the registry
-    cannot be loaded — CI gates on this.
-
-    ``--hash DIR`` is the command a domain expert runs to fill ``sha256`` for
-    a reference kept as a directory. ``--verify`` additionally checks that a
-    pinned entry has a locator and that ``params`` stay inside the root.
-    """
-    from loom.registry.references import (
-        PLACEHOLDER_SHA256,
-        ReferenceEntry,
-        hash_tree,
-        load_references,
-        verify_registry,
-    )
-
-    if hash_dir is not None:
-        typer.echo(hash_tree(hash_dir))
-        return
-
-    path = registry
-    if path is None:
-        config_path = Path(LoomConfig().references_path)
-        path = config_path / "registry.yaml" if config_path.is_dir() else config_path
-    try:
-        entries = load_references(path)
-    except (OSError, yaml.YAMLError, ValueError) as exc:
-        typer.echo(f"cannot load reference registry {path}: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-
-    if verify:
-        problems = verify_registry(entries)
-        for problem in problems:
-            typer.echo(f"PROBLEM  {problem}", err=True)
-        if problems:
-            raise typer.Exit(code=1)
-        typer.echo(
-            f"registry ok: {len(entries)} reference(s) pinned and located "
-            "(http(s) locators are not probed)"
-        )
-        return
-
-    unpinned: list[ReferenceEntry] = []
-    for entry in entries:
-        identity = f"{entry.organism}/{entry.assembly} ({entry.source} {entry.source_release})"
-        if entry.sha256 == PLACEHOLDER_SHA256:
-            unpinned.append(entry)
-            typer.echo(f"UNPINNED  {identity}")
-        else:
-            typer.echo(f"pinned    {identity}")
-
-    if unpinned:
-        typer.echo(
-            f"{len(unpinned)} of {len(entries)} reference(s) UNPINNED — "
-            "fill the real sha256 in references/registry.yaml "
-            "(domain-expert data task)",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-    typer.echo(f"all {len(entries)} reference(s) pinned")
-    if not entries:
-        typer.echo("warning: the reference registry is empty", err=True)
 
 
 @app.command()

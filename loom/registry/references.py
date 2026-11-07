@@ -18,6 +18,9 @@ Until the domain expert fills the checksum in, the literal string
 ``"PLACEHOLDER"`` is accepted with an explicit ``UserWarning`` at load time,
 so a stub registry is usable but never silently mistaken for a verified one.
 Resolution refuses such an entry outright.
+
+The optional ``pinned_from`` / ``pinned_at`` fields record where the checksum
+came from and when it was written (``loom references pin``, Task 9).
 """
 
 from __future__ import annotations
@@ -75,6 +78,10 @@ class ReferenceEntry(BaseModel):
     locator: str | None = None
     #: Nextflow parameter name -> path relative to the resolved root.
     params: dict[str, str] = Field(default_factory=dict)
+    #: What was hashed to produce ``sha256`` (a local path or the downloaded
+    #: URL) and the ISO date of the pin — both written by ``loom references pin``.
+    pinned_from: str | None = None
+    pinned_at: str | None = None
 
     @field_validator("sha256")
     @classmethod

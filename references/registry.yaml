@@ -12,6 +12,9 @@
 #   sha256  — для архива: хэш самого файла архива; для каталога: hash_tree()
 #             от дерева (см. ниже). "PLACEHOLDER" — заглушка: загрузчик
 #             выдаёт warning, а resolve_reference отказывается её использовать.
+#   pinned_from / pinned_at — необязательные: что именно хэшировалось
+#             (локальный путь или скачанный URL) и дата пина (ISO). Проставляет
+#             `loom references pin` (см. docs/references-pinning.md).
 #
 # Пример заполненной записи (закомментирован):
 # - organism: Oryza_sativa
@@ -21,6 +24,8 @@
 #   source_date: "2024-03"
 #   locator: https://example.org/irgsp-1.0.tar.gz   # или /data/irgsp-1.0/
 #   sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+#   pinned_from: /data/irgsp-1.0.tar.gz   # проставляет `loom references pin`
+#   pinned_at: "2026-11-07"
 #   annotation_quality: high
 #   params:
 #     fasta: genome.fa
