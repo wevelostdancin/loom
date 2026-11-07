@@ -104,6 +104,8 @@ export interface AgentStep {
   label: string;
   /** The model's own words before the call (§11: the "why" of a step). */
   thought: string;
+  /** The provider-side reasoning behind the call, when the model exposes it. */
+  thinking: string;
   args: string;
   observation: string;
   status: ToolStatus;
@@ -380,6 +382,7 @@ function newStep(event: SessionEvent, key: string): ToolStep {
 function newAgentStep(event: SessionEvent, key: string, tool: string): AgentStep {
   const payload = event.payload ?? {};
   const rationale = clipText(payload.rationale, 4_000).trim();
+  const thinking = clipText(payload.thinking, 8_000).trim();
   const observation = clipText(payload.observation, 4_000).trim();
   const args =
     payload.arguments && typeof payload.arguments === "object"
@@ -398,6 +401,7 @@ function newAgentStep(event: SessionEvent, key: string, tool: string): AgentStep
     tool,
     label: toolLabel(tool),
     thought: rationale,
+    thinking,
     args: formatArguments(args),
     observation,
     status,
@@ -615,6 +619,12 @@ export function buildTranscript(
           builder.blocks.push(openAgent);
         }
         const agentStep = newAgentStep(event, key, tool);
+        // One model turn declares a batch of calls with the same commentary
+        // ("Сначала посмотрю…"): the text belongs to the turn, not to each
+        // call, so it is shown once instead of repeated above every row.
+        const previous = openAgent.steps.at(-1);
+        if (previous && previous.thought === agentStep.thought) agentStep.thought = "";
+        if (previous && previous.thinking === agentStep.thinking) agentStep.thinking = "";
         openAgent.steps.push(agentStep);
         builder.points.push({ time, step: agentStep, block: openAgent });
         break;

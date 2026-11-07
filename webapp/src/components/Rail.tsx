@@ -2,12 +2,17 @@ import { Icon, type IconName } from "./Icons";
 
 export type ShellView = "sessions" | "inbox" | "batch" | "pipelines" | "skills";
 
-const NAV: { view: ShellView; icon: IconName; label: string }[] = [
-  { view: "sessions", icon: "sessions", label: "Анализы" },
-  { view: "inbox", icon: "inbox", label: "Ждут меня" },
-  { view: "batch", icon: "batch", label: "Партии" },
-  { view: "pipelines", icon: "pipelines", label: "Пайплайны" },
-  { view: "skills", icon: "list", label: "Скиллы" },
+const NAV: { view: ShellView; icon: IconName; label: string; hint: string }[] = [
+  { view: "sessions", icon: "sessions", label: "Анализы", hint: "Анализы" },
+  { view: "inbox", icon: "inbox", label: "Ждут меня", hint: "Ждут меня" },
+  {
+    view: "batch",
+    icon: "batch",
+    label: "Партии",
+    hint: "Партии — один запуск на несколько analysis.yaml",
+  },
+  { view: "pipelines", icon: "pipelines", label: "Пайплайны", hint: "Пайплайны" },
+  { view: "skills", icon: "list", label: "Скиллы", hint: "Скиллы" },
 ];
 
 export function Rail({
@@ -36,7 +41,7 @@ export function Rail({
           key={item.view}
           type="button"
           className="rail-btn"
-          title={item.label}
+          title={item.hint}
           aria-label={item.label}
           aria-current={view === item.view ? "page" : undefined}
           onClick={() => onView(item.view)}

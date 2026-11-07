@@ -1,12 +1,16 @@
 import { useState } from "react";
 
 import { actions, useAppState } from "../store/appStore";
+import { Icon } from "./Icons";
 
 /**
- * Goal context bar above the composer (the DSH goal pattern): the active goal
- * with its round counter and the two goal actions. The control does not exist
- * until there is something to show — a goal to steer, or a finished drive that
- * can be given one.
+ * Goal context above the composer (the DSH goal pattern): the active goal with
+ * its round counter and the two goal actions.
+ *
+ * The bar is one collapsed line by default — the objective, the round and a
+ * chevron. A card that only grows and never folds sits on top of the
+ * conversation and cannot be dismissed; folding it keeps the goal visible
+ * without owning the composer.
  */
 export function GoalBar() {
   const app = useAppState();
@@ -14,6 +18,7 @@ export function GoalBar() {
   const status = app.current?.session.status;
   const finished = ["done", "failed", "refused", "cancelled"].includes(status ?? "");
   const [drafting, setDrafting] = useState(false);
+  const [open, setOpen] = useState(false);
   const [objective, setObjective] = useState("");
   const [error, setError] = useState<string | null>(null);
 
@@ -30,34 +35,50 @@ export function GoalBar() {
 
   if (goal) {
     return (
-      <div className="context-card goal-bar">
-        <span className="goal-objective" title={goal.objective}>
-          {goal.objective}
-        </span>
-        <span className="goal-rounds">
-          раунды {goal.rounds}/{goal.max_rounds}
-        </span>
+      <div className="context-card goal-bar" data-collapsed={!open}>
         <button
           type="button"
-          className="btn btn-ghost btn-sm"
-          onClick={async () =>
-            setError(
-              await actions.continueSession(
-                app.currentId ?? "",
-                `Продолжь цель: ${goal.objective}`,
-              ),
-            )
-          }
+          className="context-head goal-head"
+          aria-expanded={open}
+          onClick={() => setOpen((value) => !value)}
+          title={open ? "Свернуть цель" : "Развернуть цель"}
         >
-          Продолжить
+          <span className="context-title">Цель</span>
+          <span className="goal-objective" title={goal.objective}>
+            {goal.objective}
+          </span>
+          <span className="context-meta">
+            раунд {goal.rounds}/{goal.max_rounds}
+          </span>
+          <span className="context-chevron" aria-hidden="true">
+            <Icon name="chevron" size={13} />
+          </span>
         </button>
-        <button
-          type="button"
-          className="btn btn-ghost btn-sm"
-          onClick={async () => setError(await actions.closeGoal())}
-        >
-          Закрыть цель
-        </button>
+        {open ? (
+          <div className="goal-actions">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={async () =>
+                setError(
+                  await actions.continueSession(
+                    app.currentId ?? "",
+                    `Продолжь цель: ${goal.objective}`,
+                  ),
+                )
+              }
+            >
+              Продолжить
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={async () => setError(await actions.closeGoal())}
+            >
+              Закрыть цель
+            </button>
+          </div>
+        ) : null}
         {error ? (
           <p className="form-error goal-error" role="alert">
             {error}
@@ -71,17 +92,15 @@ export function GoalBar() {
 
   if (!drafting) {
     return (
-      <div className="context-card goal-bar">
-        <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDrafting(true)}>
-          Поставить цель
-        </button>
-      </div>
+      <button type="button" className="goal-add" onClick={() => setDrafting(true)}>
+        <Icon name="plus" size={13} /> Поставить цель
+      </button>
     );
   }
 
   return (
     <form
-      className="context-card goal-bar"
+      className="context-card goal-bar goal-draft"
       onSubmit={(event) => {
         event.preventDefault();
         void submit();
@@ -95,16 +114,18 @@ export function GoalBar() {
         aria-label="Цель сессии"
         onChange={(event) => setObjective(event.target.value)}
       />
-      <button
-        type="submit"
-        className="btn btn-primary btn-sm"
-        disabled={objective.trim().length === 0}
-      >
-        Поставить
-      </button>
-      <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDrafting(false)}>
-        Отмена
-      </button>
+      <div className="goal-actions">
+        <button
+          type="submit"
+          className="btn btn-primary btn-sm"
+          disabled={objective.trim().length === 0}
+        >
+          Поставить
+        </button>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDrafting(false)}>
+          Отмена
+        </button>
+      </div>
       {error ? (
         <p className="form-error goal-error" role="alert">
           {error}

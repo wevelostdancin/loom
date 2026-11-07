@@ -11,6 +11,7 @@ import { Header } from "./components/Header";
 import { Icon } from "./components/Icons";
 import { MobileNav } from "./components/MobileNav";
 import { Rail, type ShellView } from "./components/Rail";
+import { ScheduleDialog } from "./components/ScheduleDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { Sidebar } from "./components/Sidebar";
@@ -134,6 +135,7 @@ export function App() {
   const [theme, setTheme] = useTheme();
   const [view, setView] = useState<ShellView>("sessions");
   const [settings, setSettings] = useState(false);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
   const [shortcuts, setShortcuts] = useState(false);
   const [sending, setSending] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
@@ -147,11 +149,26 @@ export function App() {
   const [seedKey, setSeedKey] = useState(0);
   const [announcement, setAnnouncement] = useState("");
   const [confirmStop, setConfirmStop] = useState(false);
+  // Welcome → session: the welcome fades out over the live chat instead of
+  // being yanked off screen in the same frame the session opens.
+  const [welcomeLeaving, setWelcomeLeaving] = useState(false);
   // Filled by Transcript while the log is mounted; the header chip calls it.
   const transcriptJump = useRef<(() => void) | null>(null);
 
   const overlay = useMediaQuery("(max-width: 1099.98px)");
   const mobile = useMediaQuery("(max-width: 719.98px)");
+
+  // One crossfade per welcome→chat transition: the outgoing welcome is kept as
+  // a fading layer while the transcript animates in underneath.
+  const previousSessionId = useRef<string | null>(state.currentId);
+  useEffect(() => {
+    const was = previousSessionId.current;
+    previousSessionId.current = state.currentId;
+    if (was !== null || state.currentId === null) return;
+    setWelcomeLeaving(true);
+    const timer = window.setTimeout(() => setWelcomeLeaving(false), 220);
+    return () => window.clearTimeout(timer);
+  }, [state.currentId]);
 
   useEffect(() => {
     void actions.boot();
@@ -437,6 +454,13 @@ export function App() {
         run: () => actions.setDensity(state.density === "comfortable" ? "compact" : "comfortable"),
       },
       {
+        id: "schedule",
+        group: "Действия",
+        label: "Запуск по расписанию",
+        icon: "clock",
+        run: () => setScheduleOpen(true),
+      },
+      {
         id: "assistant",
         group: "Действия",
         label: "Ассистент: дизайн эксперимента",
@@ -563,7 +587,12 @@ export function App() {
           </div>
         </div>
       ) : (
-        <Composer onSend={send} busy={sending} agentMode={agentMode} />
+        <Composer
+          onSend={send}
+          busy={sending}
+          agentMode={agentMode}
+          onSchedule={() => setScheduleOpen(true)}
+        />
       )
     ) : null;
 
@@ -750,7 +779,23 @@ export function App() {
             percent={fold.chain.percent}
           />
         ) : null}
-        <div className="main-body">{body()}</div>
+        <div className="main-body">
+          {welcomeLeaving && state.currentId ? (
+            <div className="welcome-leaving" aria-hidden="true">
+              <Welcome
+                onSend={send}
+                busy
+                seed={seed}
+                seedKey={seedKey}
+                ready={state.ready}
+                dataRoots={state.pilot?.data_roots.length ?? 0}
+                agentMode={agentMode}
+                onAgentMode={setAgentMode}
+              />
+            </div>
+          ) : null}
+          {body()}
+        </div>
         {composer}
       </main>
       {mobile ? <MobileNav view={view} onView={navigate} onMore={() => setSettings(true)} /> : null}
@@ -763,6 +808,7 @@ export function App() {
       {assistantOpen ? (
         <AssistantDialog taskText={seed || null} onClose={() => setAssistantOpen(false)} />
       ) : null}
+      {scheduleOpen ? <ScheduleDialog open onClose={() => setScheduleOpen(false)} /> : null}
       {settings ? (
         <SettingsDialog
           state={state}

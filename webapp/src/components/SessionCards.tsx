@@ -1,9 +1,10 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 import type { InboxItem, JobStatus, TodoItem } from "../api/types";
 import type { JobRow } from "../lib/events";
 import { actions, useAppState } from "../store/appStore";
 import { GoalBar } from "./GoalBar";
+import { Icon } from "./Icons";
 import "./SessionCards.css";
 
 const JOB_TONE: Record<JobStatus, string> = { running: "run", done: "ok", failed: "err" };
@@ -12,6 +13,23 @@ const JOB_LABEL: Record<JobStatus, string> = {
   done: "завершено",
   failed: "ошибка",
 };
+
+function storedOpen(key: string, fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage?.getItem(key);
+    return raw === null || raw === undefined ? fallback : raw === "1";
+  } catch {
+    return fallback;
+  }
+}
+
+function rememberOpen(key: string, open: boolean): void {
+  try {
+    window.localStorage?.setItem(key, open ? "1" : "0");
+  } catch {
+    // Storage is a convenience: the toggle still works for this tab.
+  }
+}
 
 /** One job = one row (the DSH jobs pattern): status dot, truncated command,
  *  exit-code capsule on the same line. Appears only when jobs exist. */
@@ -41,18 +59,46 @@ function JobsCard({ jobs }: { jobs: JobRow[] }) {
   );
 }
 
-/** Read-only checklist: only the agent changes it, through `todo_write`. */
+/** Read-only checklist: only the agent changes it, through `todo_write`.
+ *  The header collapses the list — a long checklist must not push the
+ *  conversation off screen. */
 function TodoCard({ items }: { items: TodoItem[] }) {
+  const [open, setOpen] = useState(() => storedOpen("loom-todos-open", true));
   if (items.length === 0) return null;
+  const done = items.filter((item) => item.status === "done").length;
+  const toggle = () => {
+    setOpen((value) => {
+      rememberOpen("loom-todos-open", !value);
+      return !value;
+    });
+  };
   return (
-    <div className="context-card context-list">
-      <div className="context-title">Чек-лист</div>
-      {items.map((item, index) => (
-        <label className="todo-row" key={`${index}-${item.text}`}>
-          <input type="checkbox" checked={item.status === "done"} disabled />
-          <span className={item.status === "done" ? "todo-done" : undefined}>{item.text}</span>
-        </label>
-      ))}
+    <div className="context-card context-list" data-collapsed={!open}>
+      <button
+        type="button"
+        className="context-head"
+        aria-expanded={open}
+        onClick={toggle}
+        title={open ? "Свернуть чек-лист" : "Развернуть чек-лист"}
+      >
+        <span className="context-title">Чек-лист</span>
+        <span className="context-meta">
+          {done}/{items.length}
+        </span>
+        <span className="context-chevron" aria-hidden="true">
+          <Icon name="chevron" size={13} />
+        </span>
+      </button>
+      {open ? (
+        <div className="todo-list">
+          {items.map((item, index) => (
+            <label className="todo-row" key={`${index}-${item.text}`}>
+              <input type="checkbox" checked={item.status === "done"} disabled />
+              <span className={item.status === "done" ? "todo-done" : undefined}>{item.text}</span>
+            </label>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }

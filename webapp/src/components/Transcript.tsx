@@ -11,6 +11,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+import { useDraft } from "../lib/draft";
 import type { FoldResult } from "../lib/events";
 import { formatVerdict, plural } from "../lib/format";
 import {
@@ -123,6 +124,9 @@ export function Transcript({
     () => buildTranscript(state.events, fold, session),
     [state.events, fold, session],
   );
+  // The answer being streamed: its own store, so a token re-renders this one
+  // block instead of the whole transcript.
+  const draft = useDraft();
 
   const [overrides, setOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const toggle = useCallback((id: string) => {
@@ -389,7 +393,11 @@ export function Transcript({
       ) : (
         <div ref={listRef} className="tx-list">
           {items.map((item) => (
-            <div key={item.id} data-tx-id={item.id} className="tx-row">
+            <div
+              key={item.id}
+              data-tx-id={item.id}
+              className={item.type === "hitl" ? "tx-row tx-row-hitl" : "tx-row"}
+            >
               {renderItem(item)}
             </div>
           ))}
@@ -398,7 +406,7 @@ export function Transcript({
 
       {/* The answer being said right now: ephemeral, the settled message
           replaces it (UI brief §5). Outside the virtual list — one block. */}
-      {fold.answerDraft != null ? <Speaking text={fold.answerDraft} /> : null}
+      {draft ? <Speaking text={draft} /> : null}
 
       <div className="tx-pill-wrap">
         <NewEventsPill count={newCount} onClick={scrollToBottom} />

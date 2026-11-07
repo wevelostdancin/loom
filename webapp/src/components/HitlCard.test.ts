@@ -3,7 +3,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import type { Pending } from "../api/types";
-import { approveContent, HitlCard } from "./HitlCard";
+import {
+  approveContent,
+  HitlCard,
+  questionAnswers,
+  questionsDone,
+  readQuestions,
+} from "./HitlCard";
 
 describe("HitlCard pipeline choice", () => {
   it("renders candidate readiness warnings from candidate_details", () => {
@@ -143,5 +149,70 @@ describe("HitlCard verified without exit code", () => {
   it("sends the explicit accept body and nothing else", () => {
     expect(approveContent(pending)).toEqual({ accept_unverified_exit: true });
     expect(approveContent({ type: "plan", content: {} })).toEqual({});
+  });
+});
+
+describe("HitlCard agent question wizard", () => {
+  const content = {
+    questions: [
+      { question: "Какой образец контрольный?", options: ["S1", "S2"], multi_select: false },
+      { question: "Сколько реплик?", options: [], multi_select: false },
+    ],
+  };
+  const pending: Pending = {
+    type: "agent_question",
+    interaction_type: "choice",
+    content,
+  };
+
+  it("shows one question at a time with a 1 / N pager", () => {
+    const html = render(pending);
+    expect(html).toContain("Какой образец контрольный?");
+    expect(html).not.toContain("Сколько реплик?");
+    expect(html).toContain("1 / 2");
+    expect(html).toContain('aria-label="Предыдущий вопрос"');
+    expect(html).toContain('aria-label="Следующий вопрос"');
+    // Only the question body scrolls; the card itself stays fixed.
+    expect(html).toContain('data-wizard="true"');
+    expect(html).toContain('class="tx-hitl-body"');
+    // The free-text answer is a textarea (Shift+Enter breaks a line).
+    expect(html).toContain("<textarea");
+  });
+
+  it("keeps submit disabled until every question is answered or skipped", () => {
+    const questions = readQuestions(content);
+    expect(questionsDone(questions, {}, {})).toBe(false);
+    expect(questionsDone(questions, { q0: "S1" }, {})).toBe(false);
+    expect(questionsDone(questions, { q1: "три" }, {})).toBe(false);
+    expect(questionsDone(questions, { q0: "S1" }, { q1: true })).toBe(true);
+    expect(questionsDone(questions, { q1: "три" }, { q0: true })).toBe(true);
+    // An empty set is not a finished wizard (the card keeps its old gate).
+    expect(questionsDone([], {}, {})).toBe(false);
+  });
+
+  it("submits exactly the answered drafts as {answers: {qid: value}}", () => {
+    const questions = readQuestions(content);
+    expect({ answers: questionAnswers(questions, { q0: "S1" }) }).toEqual({
+      answers: { q0: "S1" },
+    });
+    expect({ answers: questionAnswers(questions, { q0: ["S1", "S2"] }) }).toEqual({
+      answers: { q0: ["S1", "S2"] },
+    });
+    expect({
+      answers: questionAnswers(questions, { q0: "S1", q1: "три" }),
+    }).toEqual({ answers: { q0: "S1", q1: "три" } });
+  });
+
+  it("treats an explicit skip as done and omits the skipped question", () => {
+    const questions = readQuestions(content);
+    const skipped: Record<string, true> = { q1: true };
+    expect(questionsDone(questions, { q0: "S1" }, skipped)).toBe(true);
+    expect(questionAnswers(questions, { q0: "S1" })).toEqual({ q0: "S1" });
+  });
+
+  it("offers the skip control and a disabled submit on the first question", () => {
+    const html = render(pending);
+    expect(html).toContain("Пропустить");
+    expect(html).toMatch(/tx-btn tx-btn-primary" disabled=""/);
   });
 });

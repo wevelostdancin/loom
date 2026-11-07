@@ -769,11 +769,44 @@
   border-radius: var(--loom-r-lg);
   background: var(--loom-bg-l1);
   box-shadow: var(--loom-elev-prominent);
+  /* A gate arrives mid-run: it rises into place instead of snapping the log
+     by a whole card. The animation is one shot — the card then sits still. */
+  animation: hitl-in 280ms var(--loom-ease-out) both;
+  /* A question with many options must not take the whole screen: the card
+     scrolls inside itself, the decision row stays reachable. */
+  max-height: min(72vh, 660px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+@keyframes hitl-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.995);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tx-hitl {
+    animation: none;
+  }
 }
 
 /* Gate decisions are the operator's main act: full 44px targets. */
 .tx-hitl-actions .tx-btn {
   min-height: var(--loom-touch);
+}
+
+/* The gate row follows the viewport: reading the log never hides the decision
+   that is blocking the run. */
+.tx-row-hitl {
+  position: sticky;
+  bottom: 8px;
+  z-index: 3;
 }
 
 .tx-hitl-head {
@@ -831,10 +864,29 @@
   color: var(--loom-label-2);
 }
 
-.tx-questions {
-  display: grid;
-  gap: 12px;
+/* The question wizard: the card keeps its height, only the one-question body
+   scrolls; the pager and the gate actions never leave the screen. */
+.tx-hitl[data-wizard="true"] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tx-hitl[data-wizard="true"] > .tx-hitl-head,
+.tx-hitl[data-wizard="true"] > .tx-hitl-desc,
+.tx-hitl[data-wizard="true"] > .tx-wizard-foot,
+.tx-hitl[data-wizard="true"] > .tx-hitl-reject,
+.tx-hitl[data-wizard="true"] > .tx-hitl-actions {
+  flex: none;
+}
+
+/* The only scrollport of the card: one question at a time, never the actions. */
+.tx-hitl-body {
+  flex: 1 1 auto;
+  min-height: 0;
   margin-top: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .tx-question {
@@ -854,6 +906,11 @@
   font-size: var(--loom-fs-body);
   font-weight: 600;
   line-height: var(--loom-lh-body);
+}
+
+.tx-question-options {
+  display: grid;
+  gap: 6px;
 }
 
 .tx-question-option {
@@ -891,7 +948,8 @@
   font-size: var(--loom-fs-caption);
 }
 
-.tx-question-free input {
+.tx-question-free input,
+.tx-question-free textarea {
   min-height: 34px;
   padding: 6px 10px;
   border: 0.5px solid var(--loom-border-2);
@@ -901,9 +959,82 @@
   font: inherit;
 }
 
-.tx-question-free input:focus-visible {
+/* The free-text answer is a textarea: Shift+Enter breaks a line, Enter moves
+   on, so it needs a comfortable target and a resize grip. */
+.tx-question-free textarea {
+  min-height: var(--loom-touch);
+  resize: vertical;
+}
+
+.tx-question-free input:focus-visible,
+.tx-question-free textarea:focus-visible {
   outline: 2px solid var(--loom-focus);
   outline-offset: 1px;
+}
+
+.tx-wizard-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.tx-wizard-pager {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+/* 44px pager targets: the wizard is a touch surface, not a dense toolbar. */
+.tx-wizard-nav {
+  display: grid;
+  place-items: center;
+  width: var(--loom-touch);
+  height: var(--loom-touch);
+  padding: 0;
+  border: 0;
+  border-radius: var(--loom-r-sm);
+  background: none;
+  color: var(--loom-label-2);
+  cursor: pointer;
+}
+
+.tx-wizard-nav:hover:not(:disabled) {
+  background: var(--loom-hover);
+  color: var(--loom-label-1);
+}
+
+.tx-wizard-nav:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: 2px;
+}
+
+.tx-wizard-nav:disabled {
+  color: var(--loom-label-caption);
+  cursor: default;
+}
+
+.tx-wizard-nav[data-dir="prev"] .tx-chevron {
+  transform: rotate(90deg);
+}
+
+.tx-wizard-nav[data-dir="next"] .tx-chevron {
+  transform: rotate(-90deg);
+}
+
+.tx-wizard-progress {
+  min-width: 44px;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.tx-wizard-skip {
+  min-height: var(--loom-touch);
+  margin-left: auto;
 }
 
 .tx-hitl-cands {
@@ -1102,6 +1233,14 @@
   align-items: center;
   gap: 8px;
   margin-top: 14px;
+  /* The card scrolls (a question set can be long); the decision row must not
+     scroll away with it. DSH keeps header/actions fixed and scrolls the body;
+     a sticky row gets the same result without a wrapper element. */
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  padding-block: 10px 2px;
+  background: var(--loom-bg-l1);
 }
 
 .tx-hitl-keys {
@@ -1525,19 +1664,164 @@
   background: var(--loom-hover);
 }
 
-.tx-agent-thought {
-  margin: 0;
+/* What the agent said before the call. It stays on screen for every step:
+   scrolling back must show the reasoning, not only the tool names. */
+.tx-agent-said {
   padding-left: 10px;
   border-left: 2px solid var(--loom-border-2);
-  color: var(--loom-label-2);
-  font-size: var(--loom-fs-caption);
-  line-height: var(--loom-lh-caption);
 }
 
-/* The rationale of the current step: quiet, italic — evidence, not chrome. */
-.tx-agent-step[data-state="now"] .tx-agent-thought {
+.tx-agent-said-text {
+  margin: 0;
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tx-agent-said-text[data-clamped="true"] {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+}
+
+.tx-agent-more {
+  padding: 0;
+  border: 0;
+  background: none;
   color: var(--loom-label-3);
-  font-style: italic;
+  font-size: var(--loom-fs-micro);
+  cursor: pointer;
+}
+
+.tx-agent-more:hover {
+  color: var(--loom-label-1);
+  text-decoration: underline;
+}
+
+.tx-agent-more:focus-visible {
+  outline: 2px solid var(--loom-accent);
+  outline-offset: 2px;
+}
+
+/* Provider-side reasoning: a DSH-style disclosure row.
+   Collapsed it is exactly 24px (contain: size layout), so a streaming preview
+   cannot move the thread; expanded, the body scrolls under a sticky header. */
+.tx-reasoning {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin-left: 14px;
+}
+
+.tx-reasoning:not([data-expanded]) {
+  contain: size layout;
+  height: 24px;
+}
+
+.tx-reasoning-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--loom-label-3);
+  font-family: var(--loom-font-ui);
+  font-size: var(--loom-fs-micro);
+  line-height: 16px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tx-reasoning-head:hover {
+  color: var(--loom-label-1);
+}
+
+.tx-reasoning-head:focus-visible {
+  outline: 2px solid var(--loom-accent);
+  outline-offset: 2px;
+  border-radius: var(--loom-r-xs);
+}
+
+/* The toggle must stay reachable while the reasoning body scrolls. */
+.tx-reasoning[data-expanded] .tx-reasoning-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--loom-bg-base);
+}
+
+.tx-reasoning-label {
+  flex: none;
+}
+
+.tx-reasoning-dot {
+  flex: none;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--loom-label-caption);
+}
+
+.tx-reasoning[data-live] .tx-reasoning-dot {
+  background: var(--loom-now);
+}
+
+.tx-reasoning-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.tx-reasoning-preview-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* A live preview fades at the right edge instead of ellipsizing: the sentence
+   is still arriving, so the cut is deliberately soft. */
+.tx-reasoning[data-live] .tx-reasoning-preview {
+  mask-image: linear-gradient(90deg, currentColor calc(100% - 48px), transparent);
+}
+
+.tx-reasoning[data-live] .tx-reasoning-preview-text {
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.tx-reasoning-head .tx-chevron {
+  flex: none;
+  margin-left: auto;
+  transform: rotate(-90deg);
+}
+
+.tx-reasoning[data-expanded] .tx-reasoning-head .tx-chevron {
+  transform: rotate(0deg);
+}
+
+.tx-reasoning-body {
+  max-height: 320px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px 0 4px 22px;
+}
+
+.tx-reasoning-text {
+  margin: 0;
+  color: var(--loom-label-2);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-micro);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .tx-agent-call {
@@ -1568,6 +1852,8 @@
 }
 
 .tx-agent-args {
+  flex: 0 1 auto;
+  max-width: 44ch;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

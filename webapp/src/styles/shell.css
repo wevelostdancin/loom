@@ -977,6 +977,24 @@ body[data-resizing="true"] {
   }
 }
 
+/* Welcome → session: the outgoing page is a fading layer over the transcript
+   that animates in underneath it, so the switch reads as one move. */
+.welcome-leaving {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: hidden;
+  background: var(--loom-bg-base);
+  pointer-events: none;
+  animation: welcome-leave 200ms var(--loom-ease) both;
+}
+
+@keyframes welcome-leave {
+  to {
+    opacity: 0;
+  }
+}
+
 /* --------------------------------------------------------------- confirm */
 
 .dialog-confirm {

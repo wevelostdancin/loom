@@ -1,15 +1,16 @@
-import { memo, useState } from "react";
+import { memo, useId, useState } from "react";
 
 import { truncate } from "../../lib/format";
 import type { AgentItem, AgentStep } from "../../lib/transcript/group";
+import { reasoningPreview } from "../../lib/transcript/reasoningPreview";
+import { summarizeRun } from "../../lib/transcript/runSummary";
 import { Icon } from "../Icons";
 
 /**
  * Three states of a chain step (UI brief §3):
- * - done: one quiet line with the outcome under it; the full payload is one
- *   click away;
- * - now: the step the loop is on — rationale, args and the observation tail
- *   inline, with the one breathing "сейчас" dot on screen;
+ * - done: what the agent said, the call, and the outcome — the words stay,
+ *   because a tool row without its reason is a log, not a transcript;
+ * - now: the step the loop is on, with the one breathing "сейчас" dot;
  * - future: a muted line that says why the chain waits, never a blank row.
  */
 export interface AgentChainProps {
@@ -20,21 +21,89 @@ export interface AgentChainProps {
   waiting?: string | null;
 }
 
+const THOUGHT_CLAMP = 420;
+
+/**
+ * Provider reasoning as its own disclosure row (the DSH shape).
+ *
+ * Collapsed it is one fixed 24px line — a dot plus the first line of the last
+ * completed paragraph — so a streaming preview cannot jitter the thread. Open,
+ * the full text scrolls under a header that stays reachable. The row survives
+ * the run: a settled step keeps the first line of its reasoning on screen.
+ */
+function ReasoningRow({ text, live }: { text: string; live: boolean }) {
+  const [open, setOpen] = useState(false);
+  const bodyId = useId();
+  const preview = reasoningPreview(text, live);
+
+  return (
+    <div className="tx-reasoning" data-expanded={open || undefined} data-live={live || undefined}>
+      <button
+        type="button"
+        className="tx-reasoning-head"
+        data-disclosure-header
+        aria-expanded={open}
+        aria-controls={bodyId}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span className="tx-reasoning-label">Размышления</span>
+        {live ? <span className="tx-sr-only">идёт</span> : null}
+        {preview ? (
+          <>
+            <span className="tx-reasoning-dot" aria-hidden="true" />
+            <span className="tx-reasoning-preview">
+              <span className="tx-reasoning-preview-text">{preview}</span>
+            </span>
+          </>
+        ) : null}
+        <span className="tx-chevron" aria-hidden="true">
+          <Icon name="chevron" size={12} />
+        </span>
+      </button>
+      {open ? (
+        <div className="tx-reasoning-body" id={bodyId}>
+          <pre className="tx-reasoning-text">{text}</pre>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function AgentStepRow({ step, state }: { step: AgentStep; state: "done" | "now" }) {
   const [open, setOpen] = useState(false);
-  const summary = step.observation ? truncate(step.observation, 120) : "";
+  const [thoughtOpen, setThoughtOpen] = useState(false);
+  const summary = step.observation ? truncate(step.observation, 160) : "";
   // The tail is what a running step is about; the head is the settled outcome.
-  const tail = step.observation ? step.observation.split("\n").slice(-3).join("\n") : "";
-  const expandable = Boolean(step.thought || step.args || step.observation);
+  const tail = step.observation ? step.observation.split("\n").slice(-4).join("\n") : "";
+  const expandable = Boolean(step.args || step.observation);
+  const longThought = step.thought.length > THOUGHT_CLAMP;
 
   return (
     <li className="tx-agent-step" data-tone={step.status} data-state={state}>
-      {state === "now" && step.thought ? <p className="tx-agent-thought">{step.thought}</p> : null}
+      {/* The agent's own words before the call. They used to show only while
+          the step was live, so scrolling back left bare tool rows. */}
+      {step.thought ? (
+        <div className="tx-agent-said">
+          <p className="tx-agent-said-text" data-clamped={longThought && !thoughtOpen}>
+            {step.thought}
+          </p>
+          {longThought ? (
+            <button
+              type="button"
+              className="tx-agent-more"
+              aria-expanded={thoughtOpen}
+              onClick={() => setThoughtOpen((value) => !value)}
+            >
+              {thoughtOpen ? "Свернуть" : "Показать полностью"}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       <div className="tx-agent-call">
         <span className="tx-agent-mark" aria-hidden="true" />
         <span className="tx-agent-tool">{step.label}</span>
         <span className="tx-sr-only">{step.statusLabel}</span>
-        {state === "now" && step.args ? <span className="tx-agent-args">{step.args}</span> : null}
+        {step.args ? <span className="tx-agent-args">{step.args}</span> : null}
         {state === "done" && step.durationLabel ? (
           <span className="tx-agent-dur">{step.durationLabel}</span>
         ) : null}
@@ -52,6 +121,8 @@ function AgentStepRow({ step, state }: { step: AgentStep; state: "done" | "now" 
       </div>
       {state === "done" && summary ? <p className="tx-agent-summary">{summary}</p> : null}
       {state === "now" && tail ? <pre className="tx-agent-obs">{tail}</pre> : null}
+      {/* Provider-side reasoning: its own disclosure row, one click away. */}
+      {step.thinking ? <ReasoningRow text={step.thinking} live={state === "now"} /> : null}
       {expandable ? (
         <button
           type="button"
@@ -59,12 +130,11 @@ function AgentStepRow({ step, state }: { step: AgentStep; state: "done" | "now" 
           aria-expanded={open}
           onClick={() => setOpen((value) => !value)}
         >
-          {open ? "Свернуть" : state === "done" ? "Раскрыть шаг" : "Показать полностью"}
+          {open ? "Свернуть" : state === "done" ? "Подробности" : "Показать полностью"}
         </button>
       ) : null}
       {open ? (
         <div className="tx-agent-full">
-          {step.thought ? <p className="tx-agent-thought">{step.thought}</p> : null}
           {step.args ? <div className="tx-agent-args-block">{step.args}</div> : null}
           {step.observation ? <pre className="tx-agent-obs">{step.observation}</pre> : null}
         </div>
@@ -85,7 +155,11 @@ export const AgentChain = memo(function AgentChain({
   waiting,
 }: AgentChainProps) {
   const listId = `agent-${item.id}`;
-  const summary = [item.stepsLabel, item.durationLabel].filter(Boolean).join(" · ");
+  // "прочитал 3 файла, выполнил 2 команды" beats "5 шагов": the header says
+  // what the run did, and the phrase is stable for the same run.
+  const summary = [summarizeRun(item.steps) || item.stepsLabel, item.durationLabel]
+    .filter(Boolean)
+    .join(" · ");
   const lastIndex = item.steps.length - 1;
 
   return (

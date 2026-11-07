@@ -24,12 +24,107 @@
   gap: 4px;
 }
 
+/* Collapsible header: the whole line is the toggle, the chevron is the hint. */
+.context-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.context-head:focus-visible {
+  outline: 2px solid var(--loom-accent);
+  outline-offset: 2px;
+  border-radius: var(--loom-r-xs);
+}
+
+.context-meta {
+  margin-left: auto;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.context-chevron {
+  display: inline-flex;
+  flex: none;
+  color: var(--loom-label-caption);
+  transition: transform var(--loom-t-fast) var(--loom-ease);
+}
+
+.context-head[aria-expanded="false"] .context-chevron {
+  transform: rotate(-90deg);
+}
+
+.todo-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+}
+
 /* ------------------------------------------------------------- goal bar */
 
 .goal-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  gap: 8px;
+}
+
+/* One collapsed line: the goal stays visible, the composer stays free. */
+.goal-bar[data-collapsed="true"] {
+  padding-block: 6px;
+}
+
+.goal-head {
+  min-height: 24px;
+}
+
+.goal-head .goal-objective {
+  font-size: var(--loom-fs-caption);
+}
+
+.goal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* The entry point when there is no goal: a quiet inline action, not a card. */
+.goal-add {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  align-self: flex-start;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--loom-r-xs);
+  background: none;
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-micro);
+  cursor: pointer;
+}
+
+.goal-add:hover {
+  background: var(--loom-hover);
+  color: var(--loom-label-1);
+}
+
+.goal-add:focus-visible {
+  outline: 2px solid var(--loom-accent);
+  outline-offset: 2px;
+}
+
+.goal-draft {
+  display: grid;
   gap: 8px;
 }
 

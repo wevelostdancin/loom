@@ -29,6 +29,7 @@ import type {
   TabKey,
   TodoItem,
 } from "../api/types";
+import { appendDraft, resetDraft } from "../lib/draft";
 import { foldEvents, type FoldResult } from "../lib/events";
 import { streamSession } from "../lib/sse";
 
@@ -217,6 +218,9 @@ function doneStatus(payload: Record<string, unknown>, foldError: string | null):
 }
 
 let stopStream: (() => void) | null = null;
+
+/** Last streamed-delta seq applied to the draft (deltas never enter the fold). */
+let draftSeq = 0;
 
 function safeDecode(value: string): string {
   try {
@@ -502,6 +506,8 @@ export const actions = {
     openGeneration += 1;
     stopStream?.();
     stopStream = null;
+    resetDraft();
+    draftSeq = 0;
     writeHash(null, "transcript");
     set({
       currentId: null,
@@ -529,6 +535,8 @@ export const actions = {
       generation !== openGeneration || getState().currentId !== sessionId;
     stopStream?.();
     stopStream = null;
+    resetDraft();
+    draftSeq = 0;
     const tab = options.tab ?? getState().tab;
     writeHash(sessionId, tab);
     set({
@@ -587,6 +595,10 @@ export const actions = {
         cost: detail.cost,
         steerQueued: 0,
       });
+      // A journal that ends mid-answer keeps the draft the fold recovered, so a
+      // reload during streaming does not lose the text already sent.
+      draftSeq = events.at(-1)?.seq ?? 0;
+      if (fold.answerDraft) appendDraft(fold.answerDraft);
       // Goal bar and checklist ride along with the session snapshot.
       await Promise.all([actions.refreshGoal(), actions.refreshTodos()]);
       if (stale()) return;
@@ -623,6 +635,18 @@ export const actions = {
       },
       onEvent: (event) => {
         if (!isCurrent()) return;
+        // Streamed answer chunks never enter the journal fold: they go to the
+        // draft store, which repaints once per frame and re-renders only the
+        // streaming block. Re-folding per token was the lag.
+        if (event.kind === "answer_delta") {
+          const delta = (event.payload as { text_delta?: unknown }).text_delta;
+          if (typeof delta === "string" && delta && event.seq > draftSeq) {
+            draftSeq = event.seq;
+            appendDraft(delta);
+          }
+          return;
+        }
+        resetDraft();
         const previous = getState();
         if (event.seq <= previous.lastSeq) return;
         // The journal is unbounded on the server: keep the live window bounded

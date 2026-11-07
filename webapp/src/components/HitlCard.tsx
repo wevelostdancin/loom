@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import type { Pending } from "../api/types";
 import { INTERACTION_LABEL } from "../lib/format";
@@ -207,6 +215,41 @@ export function readQuestions(content: unknown): QuestionSpec[] {
   return out;
 }
 
+/** One draft answer: a selected option (or options) or the free-text value. */
+export type QuestionDraft = string | string[];
+
+/** A draft counts once it holds a non-blank value. */
+export function answerGiven(value: QuestionDraft | undefined): boolean {
+  return Array.isArray(value) ? value.length > 0 : Boolean(value?.trim());
+}
+
+/** Every question is answered or explicitly skipped; an empty set is not done. */
+export function questionsDone(
+  questions: readonly QuestionSpec[],
+  answers: Record<string, QuestionDraft>,
+  skipped: Record<string, true>,
+): boolean {
+  if (questions.length === 0) return false;
+  return questions.every((_, index) => {
+    const qid = `q${index}`;
+    return answerGiven(answers[qid]) || skipped[qid] === true;
+  });
+}
+
+/** The submit payload: answered drafts only, keyed by question id (`q0`…). */
+export function questionAnswers(
+  questions: readonly QuestionSpec[],
+  answers: Record<string, QuestionDraft>,
+): Record<string, QuestionDraft> {
+  const payload: Record<string, QuestionDraft> = {};
+  questions.forEach((_, index) => {
+    const qid = `q${index}`;
+    const value = answers[qid];
+    if (answerGiven(value)) payload[qid] = value as QuestionDraft;
+  });
+  return payload;
+}
+
 function displayValue(value: unknown): string {
   if (value == null) return "—";
   if (typeof value === "string") return value;
@@ -273,11 +316,10 @@ export function HitlCard({
   );
 
   const [choice, setChoice] = useState(() => options[0]?.name ?? "");
-  const [answers, setAnswers] = useState<Record<string, string | string[]>>({});
-  const questionAnswered = questions.some((_, index) => {
-    const value = answers[`q${index}`];
-    return Array.isArray(value) ? value.length > 0 : Boolean(value?.trim());
-  });
+  const [answers, setAnswers] = useState<Record<string, QuestionDraft>>({});
+  const [skipped, setSkipped] = useState<Record<string, true>>({});
+  const [questionIndex, setQuestionIndex] = useState(0);
+  const questionsComplete = questionsDone(questions, answers, skipped);
   // The gate heading is focused for screen readers on mount; the ring it would
   // paint makes the title look like a text field, so suppress it until the
   // operator actually reaches for the keyboard.
@@ -314,6 +356,8 @@ export function HitlCard({
     setLocked(false);
     setChoice(options[0]?.name ?? "");
     setAnswers({});
+    setSkipped({});
+    setQuestionIndex(0);
     setComment("");
     setRejecting(false);
     if (timerRef.current != null) window.clearTimeout(timerRef.current);
@@ -365,9 +409,9 @@ export function HitlCard({
   const approve = useCallback(() => {
     if (disabled || !canApprove) return;
     if (pending.type === "agent_question") {
-      if (!questionAnswered) return;
+      if (!questionsComplete) return;
       if (!guard()) return;
-      onApprove(undefined, { answers });
+      onApprove(undefined, { answers: questionAnswers(questions, answers) });
       return;
     }
     if (options.length > 0 && !choice) return;
@@ -382,7 +426,8 @@ export function HitlCard({
     onApprove,
     options.length,
     pending,
-    questionAnswered,
+    questions,
+    questionsComplete,
   ]);
 
   const reject = useCallback(() => {
@@ -420,9 +465,68 @@ export function HitlCard({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [approve, disabled, reject, rejecting]);
 
+  // The wizard shows one question at a time; every draft stays in `answers`,
+  // so moving back and forth never loses what was typed or selected.
+  const activeIndex = Math.min(questionIndex, Math.max(questions.length - 1, 0));
+  const activeQuestion = questions[activeIndex];
+  const activeQid = `q${activeIndex}`;
+  const activeValue = answers[activeQid];
+  const activeSelected = Array.isArray(activeValue) ? activeValue : [];
+  const lastQuestion = activeIndex >= questions.length - 1;
+
+  const goToQuestion = (next: number) => {
+    setQuestionIndex(Math.min(Math.max(next, 0), questions.length - 1));
+  };
+
+  const draftAnswer = (qid: string, value: QuestionDraft) => {
+    setAnswers((previous) => ({ ...previous, [qid]: value }));
+    // Answering a question retracts its explicit skip.
+    setSkipped((previous) => {
+      if (previous[qid] === undefined) return previous;
+      const next = { ...previous };
+      delete next[qid];
+      return next;
+    });
+  };
+
+  const skipQuestion = () => {
+    if (questions.length === 0) return;
+    setSkipped((previous) => ({ ...previous, [activeQid]: true }));
+    setAnswers((previous) => {
+      const next = { ...previous };
+      delete next[activeQid];
+      return next;
+    });
+    if (!lastQuestion) setQuestionIndex(activeIndex + 1);
+  };
+
+  const advanceOrSubmit = () => {
+    if (questions.length === 0) return;
+    if (!lastQuestion) {
+      setQuestionIndex(activeIndex + 1);
+      return;
+    }
+    approve();
+  };
+
+  // Enter in the option list moves on (or submits on the last question); the
+  // free-text answer does the same, Shift+Enter breaks a line, IME is guarded.
+  const onOptionEnter = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    advanceOrSubmit();
+  };
+
+  const onFreeTextKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    advanceOrSubmit();
+  };
+
   return (
     <section
       className="tx-hitl"
+      data-wizard={pending.type === "agent_question" ? "true" : undefined}
       aria-labelledby={headingId}
       aria-describedby={descriptionId}
       aria-busy={disabled}
@@ -450,62 +554,108 @@ export function HitlCard({
       </p>
 
       {pending.type === "agent_question" ? (
-        <div className="tx-questions">
-          {questions.length === 0 ? (
-            <p className="tx-hitl-hint">Вопрос не передан: ответьте комментарием.</p>
-          ) : null}
-          {questions.map((question, index) => {
-            const qid = `q${index}`;
-            const value = answers[qid];
-            const selected = Array.isArray(value) ? value : [];
-            return (
-              <fieldset className="tx-question" key={qid}>
-                <legend className="tx-question-text">{question.question}</legend>
-                {question.options.map((option) => (
-                  <label
-                    className="tx-question-option"
-                    key={option}
-                    data-selected={
-                      question.multi_select
-                        ? selected.includes(option)
-                          ? "true"
-                          : undefined
-                        : value === option
-                          ? "true"
-                          : undefined
-                    }
-                  >
-                    <input
-                      type={question.multi_select ? "checkbox" : "radio"}
-                      name={`question-${index}`}
-                      checked={question.multi_select ? selected.includes(option) : value === option}
-                      onChange={() => {
-                        if (question.multi_select) {
-                          const next = selected.includes(option)
-                            ? selected.filter((item) => item !== option)
-                            : [...selected, option];
-                          setAnswers((previous) => ({ ...previous, [qid]: next }));
-                        } else {
-                          setAnswers((previous) => ({ ...previous, [qid]: option }));
+        <>
+          <div className="tx-hitl-body">
+            {questions.length === 0 ? (
+              <p className="tx-hitl-hint">Вопрос не передан: ответьте комментарием.</p>
+            ) : null}
+            {activeQuestion ? (
+              <fieldset className="tx-question">
+                <legend className="tx-question-text">{activeQuestion.question}</legend>
+                {activeQuestion.options.length > 0 ? (
+                  <div className="tx-question-options" onKeyDown={onOptionEnter}>
+                    {activeQuestion.options.map((option) => (
+                      <label
+                        className="tx-question-option"
+                        key={option}
+                        data-selected={
+                          activeQuestion.multi_select
+                            ? activeSelected.includes(option)
+                              ? "true"
+                              : undefined
+                            : activeValue === option
+                              ? "true"
+                              : undefined
                         }
-                      }}
-                    />
-                    <span>{option}</span>
-                  </label>
-                ))}
+                      >
+                        <input
+                          type={activeQuestion.multi_select ? "checkbox" : "radio"}
+                          name={`question-${activeIndex}`}
+                          checked={
+                            activeQuestion.multi_select
+                              ? activeSelected.includes(option)
+                              : activeValue === option
+                          }
+                          onChange={() => {
+                            if (activeQuestion.multi_select) {
+                              const next = activeSelected.includes(option)
+                                ? activeSelected.filter((item) => item !== option)
+                                : [...activeSelected, option];
+                              draftAnswer(activeQid, next);
+                            } else {
+                              draftAnswer(activeQid, option);
+                            }
+                          }}
+                        />
+                        <span>{option}</span>
+                      </label>
+                    ))}
+                  </div>
+                ) : null}
                 <label className="tx-question-free">
-                  <span>{question.options.length > 0 ? "Свой ответ" : "Ответ"}</span>
-                  <input
-                    value={typeof value === "string" ? value : ""}
-                    onChange={(event) =>
-                      setAnswers((previous) => ({ ...previous, [qid]: event.target.value }))
-                    }
+                  <span>{activeQuestion.options.length > 0 ? "Свой ответ" : "Ответ"}</span>
+                  <textarea
+                    value={typeof activeValue === "string" ? activeValue : ""}
+                    rows={2}
+                    onChange={(event) => draftAnswer(activeQid, event.target.value)}
+                    onKeyDown={onFreeTextKeyDown}
                   />
                 </label>
               </fieldset>
-            );
-          })}
-        </div>
+            ) : null}
+          </div>
+          {questions.length > 0 ? (
+            <div className="tx-wizard-foot">
+              <div className="tx-wizard-pager">
+                <button
+                  type="button"
+                  className="tx-wizard-nav"
+                  data-dir="prev"
+                  aria-label="Предыдущий вопрос"
+                  disabled={disabled || activeIndex === 0}
+                  onClick={() => goToQuestion(activeIndex - 1)}
+                >
+                  <span className="tx-chevron" aria-hidden="true">
+                    <Icon name="chevron" size={14} />
+                  </span>
+                </button>
+                <span className="tx-wizard-progress" aria-live="polite">
+                  {activeIndex + 1} / {questions.length}
+                </span>
+                <button
+                  type="button"
+                  className="tx-wizard-nav"
+                  data-dir="next"
+                  aria-label="Следующий вопрос"
+                  disabled={disabled || lastQuestion}
+                  onClick={() => goToQuestion(activeIndex + 1)}
+                >
+                  <span className="tx-chevron" aria-hidden="true">
+                    <Icon name="chevron" size={14} />
+                  </span>
+                </button>
+              </div>
+              <button
+                type="button"
+                className="tx-btn tx-wizard-skip"
+                disabled={disabled}
+                onClick={skipQuestion}
+              >
+                Пропустить вопрос
+              </button>
+            </div>
+          ) : null}
+        </>
       ) : (
         <>
           {options.length > 0 ? (
@@ -610,13 +760,30 @@ export function HitlCard({
                 disabled={
                   disabled ||
                   (pending.type === "agent_question"
-                    ? !questionAnswered
+                    ? !questionsComplete
                     : options.length > 0 && !choice)
                 }
                 onClick={approve}
                 aria-keyshortcuts="Y"
               >
                 <Icon name="check" size={14} /> {approveLabel}
+              </button>
+            ) : null}
+            {pending.type === "effect_approval" ? (
+              <button
+                type="button"
+                className="tx-btn"
+                disabled={disabled}
+                onClick={() => {
+                  if (!guard()) return;
+                  onApprove(undefined, {
+                    ...(approveContent(pending) ?? {}),
+                    grant: "session",
+                  });
+                }}
+                title="Разрешить этот же вызов до конца сессии"
+              >
+                На сессию
               </button>
             ) : null}
             <button
