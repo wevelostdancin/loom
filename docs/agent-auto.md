@@ -373,10 +373,39 @@ replay не ломается.
 *внутри* одного Nextflow-пайплайна по-прежнему не считается: Nextflow не
 публикует план задач до конца запуска (бэклог п. 10).
 
-### 15.6. Не сделано
+### 15.6. Agent hardening (2026-11-07)
 
-P1 из спеки: hard USD budget и reservations до вызова модели, deterministic
-context compaction, effect-policy/approvals и network egress, per-node HITL,
-расширенное профилирование (coverage, Phred+64, per-sample метрики),
-task-level evaluation. Отдельный список открытых ограничений —
-`docs/agent-review-backlog.md`.
+Перенесены паттерны Hermes Agent (MIT) без новых зависимостей:
+
+- **Context compaction.** Транскрипт остаётся источником истины: при
+  превышении `LOOM_AGENT_COMPACT_TOKENS` дописывается одна marker-row, а
+  provider-view собирается детерминированно (head + summary + tail). Сначала
+  прунятся длинные tool-results, затем середина сжимается aux-моделью; при
+  сбое — детерминированный дайджест. Summary вливается в system-prompt, поэтому
+  чередование ролей остаётся валидным. Настройки: `LOOM_AGENT_COMPACT_TOKENS`,
+  `LOOM_AGENT_COMPACT_TAIL_TOKENS`, `LOOM_AGENT_COMPACT_MODEL`,
+  `LOOM_AGENT_PRUNE_TOOL_CHARS`.
+- **Effect policy / approvals.** Детерминированные floors: hardline-команды,
+  запрет записи вне workspace и по deny-glob. Эффекты из
+  `LOOM_AGENT_ASK_EFFECTS` (по умолчанию shell,network) останавливают сессию
+  HITL-карточкой `effect_approval`; approve выполняет вызов ровно один раз,
+  reject возвращает агенту отказ. Allow-globs снимают вопрос; опциональный
+  LLM-асессор (`LOOM_AGENT_APPROVAL_LLM`) только добавляет findings, floor
+  отменить не может.
+- **Tool-result budget.** Результат длиннее `LOOM_AGENT_TOOL_RESULT_CHARS`
+  заменяется preview + ссылкой на артефакт `.loom/observations/<tool>-<hash>.txt`.
+- **Cost guard.** `Budget.reserve` удерживает оценку стоимости до вызова
+  модели и отказывает при выходе за `agent_max_usd`; `settle` списывает
+  фактическую цену.
+- **Evaluation suite.** `evals/` — детерминированные сценарные пробы
+  (compaction provider-valid, policy floor, crash→ledger, cost reservation);
+  CI job `eval-agent`, локально `make eval`.
+
+### 15.7. Не сделано
+
+P1 из спеки: network egress-политика для будущих сетевых инструментов,
+per-node HITL, расширенное профилирование (coverage, Phred+64, per-sample
+метрики), task-level evaluation на реальных прогонах. LLM-асессор риска
+подключён как hook, но не включается по умолчанию. Продуктовый трек (cron,
+remote execution, multi-channel) — отдельно. Отдельный список открытых
+ограничений — `docs/agent-review-backlog.md`.

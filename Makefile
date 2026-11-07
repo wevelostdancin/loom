@@ -1,7 +1,7 @@
 # Loom pilot: one-time init, then up. No manual Nextflow/JVM setup.
 SHELL := /bin/bash
 
-.PHONY: init up down logs check open demo test lint
+.PHONY: init up down logs check open demo test lint eval
 
 init:
 	@if [ ! -f .env ]; then \
@@ -43,6 +43,9 @@ demo:
 
 test:
 	python3 -m pytest -q
+
+eval:
+	python3 -m pytest evals -q
 
 lint:
 	python3 -m ruff check loom web tests ci benchmarks examples

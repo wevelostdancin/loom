@@ -48,11 +48,33 @@ DEFAULT_MEMORY_GB = 1.0
 _DATA_DIR = "{data_dir}"
 
 
+def _resolve_local_script(source: str, registry_root: str | Path) -> Path:
+    """Resolve a registry-relative .nf script from the registry or an ancestor.
+
+    Most registries sit at the repository root (./pipelines), so the script
+    path is repo-relative and resolves from the registry's parent. A nested
+    registry (the synthetic demo lives at examples/<name>/registry) keeps the
+    same repo-relative manifest, so the same path must also resolve from a
+    higher ancestor. Candidate bases are tried nearest-first and the resolved
+    script must stay inside the base it was found under.
+    """
+    root = Path(registry_root).resolve()
+    for base in (root, *root.parents):
+        script = (base / source).resolve()
+        try:
+            script.relative_to(base)
+        except ValueError:
+            continue
+        if script.is_file():
+            return script
+    raise ValueError(f"local Nextflow script is missing: {source}")
+
+
 def pipeline_content_hash(pipeline: PipelineSpec, *, registry_root: str | Path) -> str:
     """sha256 of the canonical manifest plus the local .nf bytes it pins.
 
-    A repo-local script is resolved from the recorded registry root (its
-    parent directory is the repository root), never from the current working
+    A repo-local script is resolved from the recorded registry root (or a
+    repository ancestor for a nested registry), never from the current working
     directory, so the digest does not depend on where Loom is started.
     """
     source = pipeline.nextflow.pipeline
@@ -60,14 +82,7 @@ def pipeline_content_hash(pipeline: PipelineSpec, *, registry_root: str | Path) 
     if source.endswith(".nf"):
         if Path(source).is_absolute():
             raise ValueError("a local Nextflow script must be registry-relative")
-        base = Path(registry_root).resolve().parent
-        script = (base / source).resolve()
-        try:
-            script.relative_to(base)
-        except ValueError:
-            raise ValueError(f"local Nextflow script escapes the registry root: {source}") from None
-        if not script.is_file():
-            raise ValueError(f"local Nextflow script is missing: {script}")
+        script = _resolve_local_script(source, registry_root)
         try:
             digest = hashlib.sha256(script.read_bytes()).hexdigest()
         except OSError as exc:

@@ -107,6 +107,8 @@ FACT_KINDS = frozenset(
         "snapshot",
         "data_profile",
         "agent_state",
+        # The operator's approve/reject of a tool effect (agent hardening).
+        "effect_approval",
         "profile_report",
         "sequence_compatibility",
         "decision",

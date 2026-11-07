@@ -14,6 +14,9 @@ reference_required: true
 nextflow:
   pipeline: examples/synthetic-rnaseq/registry/synthetic-rnaseq/main.nf
   revision: synthetic-v1
+  # The fixture runs on the local executor (its nextflow.config defines this
+  # profile), so the demo works without a container engine or Docker socket.
+  profile: local
 parameters:
   - name: min_read_length
     type: int

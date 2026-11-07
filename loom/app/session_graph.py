@@ -1289,4 +1289,8 @@ def build_session_graph(
         # A manifest that names a chain needs no selector round trip: the
         # chain's steps are the plan, selected deterministically (S6a).
         selector_mode=analysis.pipeline is None and chain is None,
+        # Bound the free generate/execute loop: a model that keeps retrying an
+        # unfixable failure must not burn provider calls until the recursion
+        # limit. The same budget the agent loop uses.
+        max_steps=config.agent_max_steps,
     )

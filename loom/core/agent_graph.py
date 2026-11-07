@@ -84,6 +84,7 @@ class AgentState(_AgentStateCore, total=False):
     qc_approved: bool  # human forced the main run past a non-passing QC gate
     active_plan: dict | None  # {"plan_id", "revision"} fixed before the run
     qc_plan: dict | None  # the preflight plan revision fixed before the gate
+    execute_count: int  # generate/execute steps taken (bounded by max_steps)
 
 
 @dataclass
@@ -107,6 +108,7 @@ def make_generate_node(
     system_prompt: str,
     recent_turns: int = 3,
     max_observation_chars: int = 800,
+    max_steps: int | None = 40,
 ) -> Callable[[AgentState], AgentState]:
     """Create the generate node bound to an LLM and a system prompt.
 
@@ -125,6 +127,7 @@ def make_generate_node(
         system_prompt: System prompt prepended to the pruned history.
         recent_turns: Trailing messages kept verbatim (plan §1.1).
         max_observation_chars: Bound for digests of older messages.
+        max_steps: Hard cap on executed steps; None disables the cap.
 
     Returns:
         Node function ``state -> state`` compatible with LangGraph.
@@ -132,6 +135,21 @@ def make_generate_node(
     """
 
     def generate(state: AgentState) -> AgentState:
+        if max_steps is not None and state.get("execute_count", 0) >= max_steps:
+            # A model that keeps emitting <execute> (for example retrying an
+            # unfixable failure) must not burn provider calls until LangGraph's
+            # recursion limit. End with the same explicit terminal message the
+            # parsing limits use.
+            state["next_step"] = "end"
+            state["messages"].append(
+                AIMessage(
+                    content=(
+                        f"Execution step budget exhausted ({max_steps} steps). "
+                        "Review the run and start a new session with a narrower task."
+                    )
+                )
+            )
+            return state
         messages = build_llm_messages(
             system_prompt,
             state["messages"],
@@ -280,6 +298,7 @@ def make_execute_node(
     """
 
     def execute(state: AgentState) -> AgentState:
+        state["execute_count"] = state.get("execute_count", 0) + 1
         last_message = str(state["messages"][-1].content)
         if "<execute>" in last_message and "</execute>" not in last_message:
             last_message += "</execute>"
@@ -393,6 +412,7 @@ def build_graph(
     selector_mode: bool = False,
     context_recent_turns: int = 3,
     context_max_observation_chars: int = 800,
+    max_steps: int | None = 40,
 ) -> Any:
     """Build the Loom agent graph (tech-spec §3, §4).
 
@@ -426,6 +446,8 @@ def build_graph(
             (``LoomConfig.context_recent_turns``).
         context_max_observation_chars: Bound for digests of older messages
             (``LoomConfig.context_max_observation_chars``).
+        max_steps: Hard cap on generate/execute steps (agent_max_steps); None
+            disables the cap.
         selector_mode: WP1 selector path (analysis.yaml without an explicit
             pipeline): the select node sets ``hitl_pending`` itself on low
             confidence and the flow then passes through
@@ -494,6 +516,7 @@ def build_graph(
             system_prompt,
             recent_turns=context_recent_turns,
             max_observation_chars=context_max_observation_chars,
+            max_steps=max_steps,
         ),
     )
     workflow.add_node("execute", make_execute_node(execute_fn, timeout_s))
@@ -611,13 +634,24 @@ def build_graph(
         pending = state.get("hitl_pending")
         if pending and pending.get("type") == "manual_review":
             return "manual_review"
+        run_result = state.get("run_result") or {}
+        if run_result.get("exit_code") == 0:
+            # A verified pipeline run needs no further shell work: interpret
+            # renders the report from machine facts. Sending a successful
+            # reproduce run through the free generate/execute loop let the
+            # model retry commands and never reach the report.
+            return "interpret"
         return "generate"
 
     workflow.add_node("manual_review", _manual_review_node)
     workflow.add_conditional_edges(
         "run_pipeline",
         _run_route,
-        path_map={"manual_review": "manual_review", "generate": "generate"},
+        path_map={
+            "manual_review": "manual_review",
+            "generate": "generate",
+            "interpret": "interpret",
+        },
     )
     workflow.add_edge("manual_review", "generate")
     workflow.add_edge("execute", "generate")

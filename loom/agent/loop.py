@@ -16,6 +16,8 @@ from enum import StrEnum
 from typing import Any
 
 from loom.agent.budget import Budget, BudgetExceeded
+from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS, apply_output_budget
+from loom.agent.policy import ApprovalRequired, EffectPolicy, PolicyAction, PolicyDecision
 from loom.agent.tools.base import TOOL_ERROR, ToolDispatcher, ToolRegistry, ToolResult
 from loom.agent.transcript import TOOL, TranscriptEntry
 
@@ -141,6 +143,11 @@ def run_loop(
     on_message: Callable[[Sequence[TranscriptEntry]], None] | None = None,
     before_tool: Callable[[ModelDecision], None] | None = None,
     on_state: Callable[[LoopState], None] | None = None,
+    spill: Callable[[str, str], str] | None = None,
+    tool_result_chars: int = DEFAULT_TOOL_OUTPUT_CHARS,
+    policy: EffectPolicy | None = None,
+    on_approval: Callable[[ModelDecision, PolicyDecision], dict[str, Any] | None] | None = None,
+    estimate_cost: Callable[[], float] | None = None,
 ) -> AgentRun:
     """Run until the model finishes, the budget is spent, or progress stalls.
 
@@ -237,11 +244,21 @@ def run_loop(
         except BudgetExceeded as exc:
             return stop(AgentStop.BUDGET, exc.reason)
 
+        reserved = 0.0
+        if estimate_cost is not None:
+            # Reservation before the call: a second call cannot spend money the
+            # first one may still consume. The actual cost settles below.
+            try:
+                reserved = budget.reserve(estimate_cost())
+            except BudgetExceeded as exc:
+                return stop(AgentStop.BUDGET, exc.reason)
         try:
             decision = decide(list(observations))
         except Exception as exc:  # a provider error must not lose the stop reason
+            budget.settle(reserved, 0.0)
             return stop(AgentStop.ERROR, f"model call failed: {exc}")
-        budget.charge_step(decision.cost_usd)
+        budget.settle(reserved, decision.cost_usd)
+        budget.steps += 1
 
         if decision.final is not None:
             record(
@@ -307,10 +324,52 @@ def run_loop(
 
         if before_tool is not None:
             before_tool(decision)
+        if policy is not None:
+            verdict = policy.check(spec, decision.arguments)
+            if verdict.action is PolicyAction.DENY:
+                # A floor is final: answer the call, tell the model why, and
+                # let it choose another action. The tool never runs.
+                text = f"{tool}: denied by policy: {'; '.join(verdict.findings)}"
+                answer(decision.tool_call_id, text)
+                record(
+                    {
+                        "kind": "tool_call",
+                        "tool": tool,
+                        "action": tool,
+                        "inputs_hash": action_hash,
+                        "rationale": decision.thought,
+                        "arguments": dict(decision.arguments),
+                        "observation": text,
+                        "error_code": "effect_denied",
+                        "outcome": "error",
+                        "skill": skill,
+                    }
+                )
+                observations.append(text)
+                idle = 0
+                continue
+            if verdict.action is PolicyAction.ASK:
+                if on_approval is None:
+                    text = (
+                        f"{tool}: requires operator approval, but no approval channel is configured"
+                    )
+                    answer(decision.tool_call_id, text)
+                    observations.append(text)
+                    idle = 0
+                    continue
+                payload = on_approval(decision, verdict) or {}
+                # The runner persists the pending gate and catches this to end
+                # the drive without answering the call: the approval resume
+                # executes it once, with the operator's decision recorded.
+                raise ApprovalRequired(payload)
         try:
             result = dispatcher.run(spec, decision.arguments)
         except Exception as exc:  # a tool bug is an observation, not a crash
             result = ToolResult(ok=False, error_code=TOOL_ERROR, error=f"{tool} failed: {exc}")
+        if spill is not None:
+            # A bounded preview travels in the transcript; the full text is an
+            # artifact the model can read explicitly (Hermes tool budget).
+            result = apply_output_budget(result, tool, spill=spill, default_chars=tool_result_chars)
         budget.charge_tool_call()
         observation = result.observation
         # Durable before the next provider call: a crash after the side effect

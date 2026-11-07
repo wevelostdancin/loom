@@ -17,6 +17,7 @@ const TITLES: Record<string, string> = {
   agent_step: "Агент ждёт продолжения",
   interrupted_run: "Прогон прерван",
   verified_without_exit_code: "Выход процесса неизвестен",
+  effect_approval: "Подтвердить действие инструмента",
 };
 
 /** Actions a gate offers with its own wording (defaults: Утвердить / Отклонить). */
@@ -36,6 +37,7 @@ interface TypeActions {
 const TYPE_ACTIONS: Record<string, TypeActions> = {
   interrupted_run: { approve: "Продолжить", reject: "Отменить прогон" },
   verified_without_exit_code: { approve: "Принять без кода выхода", reject: "Отменить прогон" },
+  effect_approval: { approve: "Разрешить", reject: "Запретить" },
 };
 
 const HINTS: Record<string, string> = {
@@ -57,6 +59,8 @@ const HINTS: Record<string, string> = {
     "Процесс прогона мог пережить перезапуск сервера, поэтому отмена — безопасный путь: она останавливает прогон и закрывает сессию. Продолжить можно только когда процесс подтверждённо завершён (liveness = dead).",
   verified_without_exit_code:
     "Выходы прогона проверены, но код выхода процесса утерян. Принятие фиксируется с автором решения и предупреждением: это не проверенный успех. Отмена закрывает сессию без результата.",
+  effect_approval:
+    "Инструмент собирается выполнить действие с побочным эффектом. Проверьте инструмент, аргументы, риск и найденные причины: разрешение выполнит вызов один раз, запрет вернёт агенту отказ.",
 };
 
 /** Keys with their own UI (radio cards) — never repeated in the value grid. */

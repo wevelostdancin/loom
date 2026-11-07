@@ -22,7 +22,7 @@ import signal
 import subprocess
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -535,9 +535,17 @@ class NextflowStepRunner:
                     reference=self._reference if spec.reference_required else None,
                     session_id=self._session_id,
                 )
+                # A manifest may pin its own profile (e.g. "local" for a
+                # pipeline that needs no container engine); otherwise the
+                # deployment default applies.
+                run_config = (
+                    replace(self._config, profile=spec.nextflow.profile)
+                    if spec.nextflow.profile is not None
+                    else self._config
+                )
                 handle = run_pipeline(
                     request,
-                    self._config,
+                    run_config,
                     run_id=run_id,
                     work_dir=work_dir,
                     resume=resume,

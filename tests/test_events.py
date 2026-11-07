@@ -403,7 +403,8 @@ def test_sse_events_endpoint_full_run(client: TestClient, tmp_path) -> None:
     chunks = _parse_sse(response.text)
     kinds = [c["event"] for c in chunks]
     assert "stage" in kinds
-    assert "agent_step" in kinds
+    # A verified reproduce run goes straight to interpret; agent_step belongs
+    # to the agent loop / healing path and is covered by the agent tests.
     assert "pipeline_progress" in kinds  # from the background tail_trace
     assert "done" in kinds
     # Monotonic ids and §8 chunk format.
@@ -450,6 +451,9 @@ def test_sse_all_event_kinds_including_stubs(client: TestClient, tmp_path) -> No
     bus.publish(session_id, "hitl_pending", {"type": "plan", "content": {}})
     bus.publish(session_id, "error", {"error": "boom"})
     bus.publish(session_id, "verdict", {"verdict": "stub-until-WP5"})
+    # The SSE contract still carries agent steps (the agent loop publishes
+    # them); a successful graph run no longer produces one by itself.
+    bus.publish(session_id, "agent_step", {"node": "generate", "outcome": "ok"})
 
     kinds = {c["event"] for c in _parse_sse(client.get(f"/sessions/{session_id}/events").text)}
     assert kinds >= {

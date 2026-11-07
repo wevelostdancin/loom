@@ -14,6 +14,7 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
+from loom.agent.compaction import compact, provider_view
 from loom.agent.loop import PROMPT_PREFIX, ModelDecision
 from loom.agent.transcript import (
     ASSISTANT,
@@ -22,6 +23,7 @@ from loom.agent.transcript import (
     USER,
     MessageSink,
     TranscriptEntry,
+    pending_calls,
     validate,
 )
 
@@ -136,10 +138,20 @@ class ChatModelDecider:
         on_usage: UsageSink | None = None,
         transcript: Sequence[TranscriptEntry] = (),
         on_message: MessageSink | None = None,
+        compact_tokens: int = 0,
+        compact_tail_tokens: int = 8_000,
+        prune_tool_chars: int = 2_000,
+        summarizer: Callable[[str], str] | None = None,
     ) -> None:
         self._model = model.bind_tools(list(tools)) if tools else model
         self._cost_of = cost_of or (lambda usage: 0.0)
         self._on_usage = on_usage or (lambda usage: None)
+        # Compaction is a derived provider view: the transcript is never
+        # rewritten, only one marker row is appended when a safe window exists.
+        self._compact_tokens = compact_tokens
+        self._compact_tail_tokens = compact_tail_tokens
+        self._prune_tool_chars = prune_tool_chars
+        self._summarizer = summarizer
         self._history: list[TranscriptEntry] = (
             transcript if isinstance(transcript, list) else list(transcript)
         )
@@ -159,9 +171,13 @@ class ChatModelDecider:
         for text in observations[self._seen :]:
             self._seen += 1
             self._absorb(text)
+        # Compact before the call when the estimated prompt is over budget. The
+        # durable transcript is untouched; the marker row records the range.
+        self._maybe_compact()
         # The invariant every provider enforces: exactly one answer per call.
         validate(self._history)
-        response = self._model.invoke([_to_message(entry) for entry in self._history])
+        view = provider_view(self._history, prune_chars=self._prune_tool_chars)
+        response = self._model.invoke([_to_message(entry) for entry in view])
         usage = getattr(response, "usage_metadata", None)
         cost = self._cost_of(usage)
         # Token accounting lives with the caller: the loop only needs the price.
@@ -194,6 +210,24 @@ class ChatModelDecider:
         text = _text(response)
         self._persist([TranscriptEntry(role=ASSISTANT, content=text)])
         return ModelDecision(thought=text, final=text, cost_usd=cost)
+
+    def _maybe_compact(self) -> None:
+        """Append a compaction marker when the provider view exceeds the budget."""
+        if self._compact_tokens <= 0:
+            return
+        # A pending call has no answer yet: compacting could drop the turn that
+        # declares it, so wait until the loop has answered.
+        if pending_calls(self._history):
+            return
+        marker = compact(
+            self._history,
+            summarizer=self._summarizer,
+            max_tokens=self._compact_tokens,
+            tail_tokens=self._compact_tail_tokens,
+            prune_chars=self._prune_tool_chars,
+        )
+        if marker is not None:
+            self._persist([marker])
 
     # -- the transcript ------------------------------------------------------
 

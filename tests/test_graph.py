@@ -96,6 +96,45 @@ class TestBasicLoop:
         other = graph.get_state({"configurable": {"thread_id": "other-session"}})
         assert other.values is None or not other.values.get("messages")
 
+    def test_a_verified_run_goes_straight_to_interpret(self, make_fake_llm):
+        """A successful pipeline run must not enter the free generate loop."""
+        llm = make_fake_llm([AIMessage(content="<solution>unused</solution>")])
+
+        def run_ok(state):
+            state["run_result"] = {"exit_code": 0, "work_dir": "/tmp/work"}
+            return state
+
+        graph = build_graph(
+            llm=llm,
+            system_prompt=SYSTEM_PROMPT,
+            execute_fn=fake_execute,
+            run_pipeline_fn=run_ok,
+            select_pipeline_fn=_passthrough,
+            plan_fn=_passthrough,
+            prepare_params_fn=_passthrough,
+            interpret_fn=_passthrough,
+            checkpointer=MemorySaver(),
+        )
+
+        updates = collect(run(graph, "sess-success", "run the analysis"))
+        executed_nodes = [next(iter(u)) for u in updates]
+
+        assert "run_pipeline" in executed_nodes
+        assert "interpret" in executed_nodes
+        assert "generate" not in executed_nodes
+
+    def test_generate_stops_at_the_step_budget(self):
+        """The generate/execute loop is bounded even when the model never stops."""
+        node = make_generate_node(
+            FakeLLM([AIMessage(content="<solution>unused</solution>")]), "sys", max_steps=3
+        )
+        state = {"messages": [], "execute_count": 3}
+
+        result = node(state)
+
+        assert result["next_step"] == "end"
+        assert "step budget exhausted" in str(result["messages"][-1].content)
+
     def test_parsing_retry_then_end(self, make_fake_llm):
         llm = make_fake_llm([AIMessage(content="no tags at all")] * 3)
         graph = make_graph(llm)

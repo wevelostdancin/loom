@@ -11,10 +11,12 @@ import gzip
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from langchain_core.messages import AIMessage
 
 from loom.agent.loop import ModelDecision
+from loom.agent.model import ChatModelDecider
 from loom.agent.transcript import TranscriptEntry, TranscriptStore
 from loom.core.config import LoomConfig
 from loom.server.runner_service import SessionRunnerService, session_runtime
@@ -36,6 +38,7 @@ def make_service(
     step_runner=None,
     agent_max_steps: int = 5,
     registry_path: str | None = None,
+    **overrides,
 ):
     config = LoomConfig(
         db_path=str(tmp_path / "loom.db"),
@@ -45,6 +48,7 @@ def make_service(
         agent_mode=agent_mode,
         agent_max_steps=agent_max_steps,
         **({"registry_path": registry_path} if registry_path else {}),
+        **overrides,
     )
     store = SessionStore(config.db_path)
     return (
@@ -101,6 +105,77 @@ def test_auto_mode_runs_the_loop_and_finishes_the_session(tmp_path: Path, monkey
     kinds = [event["kind"] for event in store.get_events("s1")]
     assert "done" in kinds
     assert (Path(config.artifact_root) / "s1" / "workspace" / "report.md").exists()
+
+
+class _ScriptedModel:
+    """The bind_tools/invoke surface of a chat model with scripted replies."""
+
+    def __init__(self, replies: list[SimpleNamespace]) -> None:
+        self._replies = list(replies)
+
+    def bind_tools(self, tools):
+        return self
+
+    def invoke(self, messages):
+        return self._replies.pop(0)
+
+
+def _reply(content: str = "", tool_calls: list[dict] | None = None) -> SimpleNamespace:
+    return SimpleNamespace(content=content, tool_calls=tool_calls or [], usage_metadata=None)
+
+
+def test_a_write_effect_pauses_for_approval_and_runs_once(tmp_path: Path, monkeypatch) -> None:
+    """End-to-end: policy asks, the operator approves, the call runs once."""
+    config, store, service = make_service(tmp_path, agent_ask_effects="write")
+    seed(config, store, tmp_path)
+    model = _ScriptedModel(
+        [
+            _reply(
+                "",
+                [
+                    {
+                        "name": "write_file",
+                        "args": {"path": "gated.txt", "content": "approved"},
+                        "id": "call_1",
+                    }
+                ],
+            ),
+            _reply("готово"),
+        ]
+    )
+
+    def build_decider(session_id, task, registry):
+        transcript, sink = service._transcripts.get(session_id, ((), None))
+        return ChatModelDecider(
+            model,
+            task=task,
+            tools=registry.specs(),
+            transcript=transcript,
+            on_message=sink,
+        ).decide
+
+    monkeypatch.setattr(service, "_build_decider", build_decider)
+    workspace = Path(config.artifact_root) / "s1" / "workspace"
+    try:
+        service._execute_inner("s1", "start")
+
+        session = store.get_session("s1")
+        assert session is not None and session["status"] == "waiting_hitl"
+        pending = store.get_pending("s1")
+        assert pending is not None and pending["type"] == "effect_approval"
+        assert not (workspace / "gated.txt").exists()
+
+        service.approve("s1", "effect_approval")
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    assert (workspace / "gated.txt").read_text(encoding="utf-8") == "approved"
+    session = store.get_session("s1")
+    assert session is not None and session["status"] == "done"
+    assert store.get_fact("s1", "effect_approval")["resolved"] is True
+    actions = [row["action"] for row in store.decisions("s1")]
+    assert "write_file" in actions
 
 
 def test_a_budget_stop_ends_the_session_with_the_reason(tmp_path: Path, monkeypatch) -> None:

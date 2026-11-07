@@ -25,6 +25,9 @@ class Budget:
     max_tool_calls: int = 200
     max_wall_minutes: float = 120.0
     spent_usd: float = 0.0
+    #: Cost held for the in-flight model call (reservation-before-call). A
+    #: second call cannot spend money the first one may still consume.
+    reserved_usd: float = 0.0
     steps: int = 0
     tool_calls: int = 0
     started_at: float = field(default_factory=time.monotonic)
@@ -61,6 +64,28 @@ class Budget:
         elapsed = (current - self.started_at) / 60
         if elapsed >= self.max_wall_minutes:
             raise BudgetExceeded(f"wall-clock budget exhausted ({elapsed:.0f} min)")
+
+    def reserve(self, usd: float) -> float:
+        """Hold the estimated cost of the next call; return the reservation.
+
+        Raises:
+            BudgetExceeded: The reservation would exceed the USD cap.
+        """
+        if usd <= 0:
+            return 0.0
+        if self.spent_usd + self.reserved_usd + usd > self.max_usd:
+            raise BudgetExceeded(
+                f"cost budget exhausted (spent {self.spent_usd:.2f},"
+                f" reserved {self.reserved_usd:.2f}, needed {usd:.2f},"
+                f" cap {self.max_usd:.2f})"
+            )
+        self.reserved_usd += usd
+        return usd
+
+    def settle(self, reserved: float, actual: float) -> None:
+        """Release a reservation and charge the actual cost of the call."""
+        self.reserved_usd = max(0.0, self.reserved_usd - max(0.0, reserved))
+        self.spent_usd += max(0.0, actual)
 
     def charge_step(self, usd: float = 0.0) -> None:
         self.steps += 1

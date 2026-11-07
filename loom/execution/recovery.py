@@ -176,7 +176,9 @@ def recover_session(
     status = str(session.get("status") or "")
     if status in _TERMINAL_STATUSES:
         entries = transcript.load(session_id)
-        invalid = _reconcile_transcript(service, session_id, entries, ledger)
+        invalid = _reconcile_transcript(
+            service, session_id, entries, ledger, _deferred_calls(service.store, session_id)
+        )
         if invalid is not None:
             events.publish(session_id, "error", {"code": TranscriptInvalid.code, "error": invalid})
         return RecoveryResult(False, "terminal", tuple(ledger.open_runs(session_id)))
@@ -314,7 +316,9 @@ def recover_session(
     #    write-ahead record precedes the side effect, so a recorded call is
     #    reported and never executed again; an unknown write outcome fails
     #    closed instead of being guessed.
-    invalid = _reconcile_transcript(service, session_id, entries, ledger)
+    invalid = _reconcile_transcript(
+        service, session_id, entries, ledger, _deferred_calls(service.store, session_id)
+    )
     if invalid is not None:
         events.publish(session_id, "error", {"code": TranscriptInvalid.code, "error": invalid})
         store.update_status(session_id, "failed")
@@ -709,11 +713,36 @@ def _execute_plan(
 # --- transcript reconciliation -------------------------------------------------
 
 
+def _deferred_calls(store: Any, session_id: str) -> frozenset[str]:
+    """Calls whose answer waits for an operator effect approval.
+
+    Such a call is intentionally unanswered: recovery must not reconcile it
+    from the ledger (which would report "not executed") and must not fail the
+    session. The resumed drive executes the approved call exactly once.
+    """
+    payload = store.get_fact(session_id, "effect_approval")
+    if payload is None:
+        # Before the operator decides, the gate is the pending row; after the
+        # decision the row is cleared and the fact carries the call id.
+        pending = store.get_pending(session_id)
+        if not pending or str(pending.get("type")) != "effect_approval":
+            return frozenset()
+        try:
+            payload = json.loads(str(pending.get("content") or "{}"))
+        except json.JSONDecodeError:
+            return frozenset()
+    if not isinstance(payload, dict) or payload.get("resolved"):
+        return frozenset()
+    call_id = payload.get("call_id")
+    return frozenset({call_id}) if isinstance(call_id, str) and call_id else frozenset()
+
+
 def _reconcile_transcript(
     service: RecoveryHost,
     session_id: str,
     entries: Sequence[TranscriptEntry],
     ledger: RunLedger,
+    deferred: frozenset[str] = frozenset(),
 ) -> str | None:
     """Answer the transcript's unanswered calls from the ledger.
 
@@ -725,6 +754,9 @@ def _reconcile_transcript(
     except TranscriptInvalid as exc:
         return str(exc)
     if not pending:
+        return None
+    if any(call.call_id in deferred for call in pending):
+        # The operator has not decided yet: leave the call unanswered.
         return None
     try:
         answers = reconcile(
@@ -766,7 +798,9 @@ def _pause(
     an unanswered call. A corrupt history is reported too, but it does not replace
     the run decision the human has to make.
     """
-    invalid = _reconcile_transcript(service, session_id, entries, ledger)
+    invalid = _reconcile_transcript(
+        service, session_id, entries, ledger, _deferred_calls(service.store, session_id)
+    )
     if invalid is not None:
         events.publish(session_id, "error", {"code": TranscriptInvalid.code, "error": invalid})
     payload = dict(content)

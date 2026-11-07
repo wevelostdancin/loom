@@ -26,7 +26,18 @@ from loom.registry.loader import PipelineSpec
 from loom.runner.nextflow import RunHandle
 
 
-def pipeline_spec(name: str = "demo", *, reference_required: bool = False) -> PipelineSpec:
+def pipeline_spec(
+    name: str = "demo",
+    *,
+    reference_required: bool = False,
+    profile: str | None = None,
+) -> PipelineSpec:
+    nextflow: dict[str, object] = {
+        "pipeline": "pipelines/local/demo.nf",
+        "revision": "v1",
+    }
+    if profile is not None:
+        nextflow["profile"] = profile
     return PipelineSpec.model_validate(
         {
             "schema_version": 1,
@@ -38,7 +49,7 @@ def pipeline_spec(name: str = "demo", *, reference_required: bool = False) -> Pi
             "input_types": ["fastq"],
             "reference_required": reference_required,
             "tier": "core",
-            "nextflow": {"pipeline": "pipelines/local/demo.nf", "revision": "v1"},
+            "nextflow": nextflow,
             "parameters": [],
             "thresholds": {},
             "expected_outputs": [{"name": "out", "path": "results/out.txt", "format": "txt"}],
@@ -88,6 +99,7 @@ def fake_launch(
                     "run_id": run_id,
                     "work_dir": work_dir,
                     "resume": resume,
+                    "profile": cfg.profile,
                     "params": dict(request.params),
                     "inputs": dict(request.inputs),
                     "reference": request.reference,
@@ -185,6 +197,22 @@ def test_a_step_launches_in_its_attempt_work_dir(tmp_path: Path, monkeypatch) ->
     assert seen[0]["params"] == {"min_quality": 20}
     assert not (work_dir / "launch.lock").exists()
     assert not (work_dir / "launch.json").exists()
+
+
+def test_a_manifest_profile_overrides_the_deployment_default(tmp_path: Path, monkeypatch) -> None:
+    """The demo fixture pins profile=local: it must not inherit docker."""
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    runner = NextflowStepRunner(
+        FakeRegistry(pipeline_spec(profile="local")),
+        config(tmp_path),
+        session_id="s1",
+    )
+
+    result = run_step(runner, tmp_path / "work")
+
+    assert result.state is RunState.SUCCEEDED
+    assert seen[0]["profile"] == "local"
 
 
 def test_the_session_reference_is_passed_only_when_the_pipeline_requires_one(

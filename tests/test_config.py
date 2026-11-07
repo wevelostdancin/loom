@@ -173,6 +173,24 @@ class TestLoomConfigEnvOverrides:
             LoomConfig()
 
 
+class TestAgentHardeningConfig:
+    def test_effect_list_rejects_unknown_effect(self, monkeypatch):
+        import pytest
+
+        monkeypatch.setenv("LOOM_AGENT_ASK_EFFECTS", "write,teleport")
+
+        with pytest.raises(ValueError, match="LOOM_AGENT_ASK_EFFECTS"):
+            LoomConfig()
+
+    def test_compaction_budgets_must_be_non_negative(self, monkeypatch):
+        import pytest
+
+        monkeypatch.setenv("LOOM_AGENT_COMPACT_TOKENS", "-1")
+
+        with pytest.raises(ValueError, match="compaction budgets"):
+            LoomConfig()
+
+
 class TestNextflowConfig:
     def test_defaults(self):
         nf = NextflowConfig()

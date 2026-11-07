@@ -12,6 +12,8 @@ from typing import Any
 
 from loom.agent.budget import Budget
 from loom.agent.loop import AgentRun, LoopState, ModelDecision, run_loop
+from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS, output_reference, spill_dir
+from loom.agent.policy import EffectPolicy, PolicyDecision
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.transcript import MessageSink
@@ -60,6 +62,10 @@ def run_agent_session(
     on_message: MessageSink | None = None,
     on_state: Callable[[LoopState], None] | None = None,
     before_tool: Callable[[ModelDecision], None] | None = None,
+    tool_result_chars: int = DEFAULT_TOOL_OUTPUT_CHARS,
+    policy: EffectPolicy | None = None,
+    on_approval: Callable[[ModelDecision, PolicyDecision], dict[str, Any] | None] | None = None,
+    estimate_cost: Callable[[], float] | None = None,
 ) -> AgentRun:
     """Run the loop for one session, journaling every decision as it happens.
 
@@ -72,6 +78,16 @@ def run_agent_session(
     tools = registry or ToolRegistry()
     if registry is None:
         WorkspaceFiles(workspace).register(tools)
+
+    def spill(tool: str, text: str) -> str:
+        """Write a full tool output into the workspace and return its reference."""
+        directory = spill_dir(workspace)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / output_reference(tool, text)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(text, encoding="utf-8")
+        temporary.replace(path)
+        return path.relative_to(workspace).as_posix()
 
     def journal(row: dict[str, Any]) -> None:
         payload = {key: row[key] for key in _JOURNAL_FIELDS if key in row}
@@ -119,4 +135,9 @@ def run_agent_session(
         on_message=on_message,
         on_state=on_state,
         before_tool=before_tool,
+        spill=spill,
+        tool_result_chars=tool_result_chars,
+        policy=policy,
+        on_approval=on_approval,
+        estimate_cost=estimate_cost,
     )

@@ -191,6 +191,33 @@ class LoomConfig:
     #: USD per 1000 tokens used to price agent calls; 0 disables the $ budget
     #: (step and wall-clock caps still apply).
     agent_price_per_1k_tokens: float = 0.0
+    #: Provider-view compaction (Hermes pattern): when the estimated prompt
+    #: exceeds this many tokens, the middle of the history is summarized and a
+    #: durable marker is appended. The transcript itself is never rewritten.
+    #: 0 disables compaction.
+    agent_compact_tokens: int = 48000
+    #: Tail kept verbatim after compaction (tokens, estimated as chars / 4).
+    agent_compact_tail_tokens: int = 8000
+    #: Optional cheaper model for the summary call; empty reuses the session
+    #: model.
+    agent_compact_model: str = ""
+    #: Tool results longer than this are pruned in the provider view (the full
+    #: text stays in the transcript and in full_output artifacts).
+    agent_prune_tool_chars: int = 2000
+    #: A tool result longer than this is spilled to an artifact and replaced by
+    #: a preview plus a reference.
+    agent_tool_result_chars: int = 12000
+    #: Comma-separated tool effects that need an operator approval before they
+    #: run. Default asks only for shell and network (no such tool exists yet);
+    #: set "write,shell,network" to gate file writes too.
+    agent_ask_effects: str = "shell,network"
+    #: Comma-separated path globs always refused (e.g. "*.env,.git/*").
+    agent_deny_globs: str = ""
+    #: Comma-separated path globs that skip an otherwise-required approval.
+    agent_allow_globs: str = ""
+    #: Optional LLM risk assessment for an approval payload. The assessor only
+    #: adds findings; the deterministic floors stay final.
+    agent_approval_llm: bool = False
 
     #: Reference trust policy (docs/pilot.md D3): "curated" allows curated and
     #: user-provided references only; "tofu" additionally offers downloads that
@@ -369,6 +396,38 @@ class LoomConfig:
         env_price = os.getenv("LOOM_AGENT_PRICE_PER_1K_TOKENS")
         if env_price:
             self.agent_price_per_1k_tokens = float(env_price)
+        env_compact_tokens = os.getenv("LOOM_AGENT_COMPACT_TOKENS")
+        if env_compact_tokens:
+            self.agent_compact_tokens = int(env_compact_tokens)
+        env_compact_tail = os.getenv("LOOM_AGENT_COMPACT_TAIL_TOKENS")
+        if env_compact_tail:
+            self.agent_compact_tail_tokens = int(env_compact_tail)
+        env_compact_model = os.getenv("LOOM_AGENT_COMPACT_MODEL")
+        if env_compact_model is not None:
+            self.agent_compact_model = env_compact_model.strip()
+        env_prune_chars = os.getenv("LOOM_AGENT_PRUNE_TOOL_CHARS")
+        if env_prune_chars:
+            self.agent_prune_tool_chars = int(env_prune_chars)
+        env_tool_chars = os.getenv("LOOM_AGENT_TOOL_RESULT_CHARS")
+        if env_tool_chars:
+            self.agent_tool_result_chars = int(env_tool_chars)
+        env_ask_effects = os.getenv("LOOM_AGENT_ASK_EFFECTS")
+        if env_ask_effects is not None:
+            self.agent_ask_effects = env_ask_effects.strip()
+        env_deny_globs = os.getenv("LOOM_AGENT_DENY_GLOBS")
+        if env_deny_globs is not None:
+            self.agent_deny_globs = env_deny_globs.strip()
+        env_allow_globs = os.getenv("LOOM_AGENT_ALLOW_GLOBS")
+        if env_allow_globs is not None:
+            self.agent_allow_globs = env_allow_globs.strip()
+        env_approval_llm = os.getenv("LOOM_AGENT_APPROVAL_LLM")
+        if env_approval_llm is not None:
+            self.agent_approval_llm = env_approval_llm.strip().lower() not in {
+                "0",
+                "false",
+                "no",
+                "off",
+            }
         env_agent_profiling = os.getenv("LOOM_AGENT_PROFILING")
         if env_agent_profiling is not None:
             self.agent_profiling = env_agent_profiling.strip().lower() not in {
@@ -410,6 +469,21 @@ class LoomConfig:
                 "yes",
                 "on",
             }
+        # Fail at config load, not mid-session: a typo in the effect list would
+        # otherwise turn every agent session into a startup error.
+        effects = {"read", "write", "compute", "network", "shell"}
+        unknown = [
+            value.strip()
+            for value in self.agent_ask_effects.split(",")
+            if value.strip() and value.strip() not in effects
+        ]
+        if unknown:
+            raise ValueError(
+                "LOOM_AGENT_ASK_EFFECTS has unknown effects "
+                f"{unknown}; expected a subset of {sorted(effects)}"
+            )
+        if self.agent_compact_tokens < 0 or self.agent_compact_tail_tokens < 0:
+            raise ValueError("agent compaction budgets must be non-negative")
 
     def to_dict(self) -> dict:
         """Convert config to dictionary for easy access."""
@@ -455,6 +529,15 @@ class LoomConfig:
             "agent_max_usd": self.agent_max_usd,
             "agent_max_minutes": self.agent_max_minutes,
             "agent_price_per_1k_tokens": self.agent_price_per_1k_tokens,
+            "agent_compact_tokens": self.agent_compact_tokens,
+            "agent_compact_tail_tokens": self.agent_compact_tail_tokens,
+            "agent_compact_model": self.agent_compact_model,
+            "agent_prune_tool_chars": self.agent_prune_tool_chars,
+            "agent_tool_result_chars": self.agent_tool_result_chars,
+            "agent_ask_effects": self.agent_ask_effects,
+            "agent_deny_globs": self.agent_deny_globs,
+            "agent_allow_globs": self.agent_allow_globs,
+            "agent_approval_llm": self.agent_approval_llm,
             "agent_mode": self.agent_mode,
             "reference_policy": self.reference_policy,
             "sandbox_enabled": self.sandbox_enabled,

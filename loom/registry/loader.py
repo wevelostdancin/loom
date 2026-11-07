@@ -78,6 +78,10 @@ class NextflowSpec(BaseModel):
     #: would be parsed as a CLI option instead of a pipeline/revision name.
     pipeline: str = Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_./-]*$")
     revision: str = Field(min_length=1, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_./+-]*$")
+    #: Optional per-pipeline Nextflow profile (e.g. "local" for a pipeline
+    #: that runs without a container engine). None inherits the deployment
+    #: default (LOOM_NEXTFLOW_PROFILE); an empty profile means no -profile.
+    profile: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_,.-]*$")
 
 
 class ParamSpec(BaseModel):

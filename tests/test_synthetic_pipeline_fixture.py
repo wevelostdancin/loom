@@ -95,3 +95,18 @@ def test_paper_analysis_and_preflight_are_ready() -> None:
     assert analysis.pipeline == "synthetic-rnaseq"
     assert paper.analysis.expected_results is not None
     assert paper.analysis.reference is not None
+
+
+def test_pipeline_hash_resolves_the_repo_relative_script_from_a_nested_registry() -> None:
+    """The demo registry is nested under the repo root, not at it.
+
+    The manifest pins a repo-relative script; a registry at
+    examples/synthetic-rnaseq/registry must resolve it from the repository root
+    instead of doubling the fixture path.
+    """
+    from loom.execution.compiler import pipeline_content_hash
+
+    spec = load_pipeline(PIPELINE / "pipeline.yaml")
+    digest = pipeline_content_hash(spec, registry_root=EXAMPLE / "registry")
+
+    assert len(digest) == 64

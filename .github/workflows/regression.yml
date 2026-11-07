@@ -203,6 +203,28 @@ jobs:
       - name: Selector accuracy >= 0.8
         run: uv run --frozen python benchmarks/eval_selector/run_eval.py --threshold 0.8
 
+  eval-agent:
+    name: eval-agent (hardening scenarios)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+
+      - name: Install loom
+        run: uv sync --frozen --python 3.11 ${{ env.SYNC_EXTRAS }}
+
+      # Deterministic scenario probes (no provider key): compaction stays
+      # provider-valid, the policy floor holds, a crash reports from the ledger,
+      # and the cost reservation refuses before the call.
+      - name: Agent hardening scenarios
+        run: uv run --frozen pytest evals -q
+
   docker:
     name: docker build
     runs-on: ubuntu-latest

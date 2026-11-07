@@ -131,6 +131,24 @@ def test_run_pipeline_command_contains_required_flags(fake_nextflow, tmp_path):
     assert all(isinstance(arg, str) for arg in handle.command)
 
 
+def test_run_pipeline_omits_profile_when_none_is_configured(fake_nextflow, tmp_path):
+    """An empty profile lets the pipeline's nextflow.config choose the executor."""
+    config = NextflowConfig(
+        nextflow_path=str(fake_nextflow),
+        profile="",
+        work_dir=str(tmp_path / "work"),
+    )
+    handle = run_pipeline(make_request(make_pipeline()), config)
+    try:
+        wait(handle, timeout_s=10)
+        args = read_args(tmp_path)
+        assert "-profile" not in args
+    finally:
+        if handle.process and handle.process.poll() is None:
+            handle.process.kill()
+            handle.process.wait(timeout=5)
+
+
 def test_run_pipeline_local_script_resolves_path_and_omits_revision(
     fake_nextflow, tmp_path, monkeypatch
 ):

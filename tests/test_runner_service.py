@@ -72,6 +72,31 @@ class FakeRunner(FakeStepRunner):
         )
 
 
+def test_plan_service_treats_manifest_dir_as_a_read_root(tmp_path) -> None:
+    """A manifest's data/reference files are readable plan inputs.
+
+    The synthetic demo lives outside the session data dir, so its reference and
+    samplesheet are absolute paths under the manifest directory. Compiling such
+    a plan must not reject them as "outside the workspace and read roots".
+    """
+    from loom.registry.index import RegistryIndex
+
+    config, _store, service, *_ = make_service(tmp_path)
+    manifest = tmp_path / "fixture"
+    (manifest / "data").mkdir(parents=True)
+    session = {"data_dir": None, "manifest_dir": str(manifest)}
+
+    plan_service = service._plan_service(
+        "sess-manifest",
+        session,
+        RegistryIndex(config.registry_path),
+        None,
+        config,
+    )
+
+    assert manifest.resolve() in {root.resolve() for root in plan_service._read_roots}
+
+
 def test_relative_inputs_resolve_against_manifest_dir(tmp_path) -> None:
     """CLI/server runs must resolve analysis inputs from the manifest directory."""
     data = tmp_path / "data"
@@ -176,7 +201,8 @@ class TestEndToEnd:
         assert len(runner.calls) == 1
         assert runner.calls[0]["run_id"].startswith("run-")
 
-        # Full cycle of graph steps (plan §2 WP2 acceptance).
+        # Full cycle of graph steps (plan §2 WP2 acceptance). A verified run
+        # goes straight to interpret; generate is the failure/healing loop.
         steps = executed_nodes(service, session_id)
         for node in (
             "select_pipeline",
@@ -184,10 +210,10 @@ class TestEndToEnd:
             "prepare_params",
             "prepare_run",
             "run_pipeline",
-            "generate",
             "interpret",
         ):
             assert node in steps, f"{node} not in {steps}"
+        assert "generate" not in steps
 
     def test_failed_run_marks_session_failed(self, tmp_path) -> None:
         _config, store, service, runner, _llm, analysis = make_service(tmp_path, exit_code=1)

@@ -182,8 +182,9 @@ def run_pipeline(
         command.extend(["-revision", request.pipeline.nextflow.revision])
     command.extend(
         [
-            "-profile",
-            config.profile,
+            # An empty profile means the pipeline's own nextflow.config
+            # decides the executor (e.g. the local synthetic fixture).
+            *(["-profile", config.profile] if config.profile else []),
             "-params-file",
             str(params_file),
             "-work-dir",
