@@ -30,9 +30,9 @@ class Skill:
     body: str
     path: Path
     source: str = "bundled"
-    #: Pipelines this deployment does not have (a bundled skill may reference
-    #: an optional pipeline): the skill is shown in management but never
-    #: offered to the agent, so a partial registry cannot break a session.
+    #: Pipelines this deployment does not have: `pipelines` is only a hint,
+    #: so the skill stays in the catalog marked `pipeline: unknown` and a
+    #: partial registry cannot break a session.
     unknown_pipelines: tuple[str, ...] = ()
 
     @property
@@ -75,7 +75,6 @@ class SkillRegistry:
         pipelines: set[str] | frozenset[str],
         extra_roots: Sequence[str | Path] = (),
         disabled: set[str] | frozenset[str] = frozenset(),
-        strict: bool = True,
     ) -> None:
         self.root = Path(root)
         self.pipelines = frozenset(pipelines)
@@ -87,7 +86,7 @@ class SkillRegistry:
             if not base.is_dir():
                 continue
             for path in sorted(base.glob("*/SKILL.md")):
-                skill = self._load(path, source, strict=strict)
+                skill = self._load(path, source)
                 existing = self._skills.get(skill.name)
                 if existing is not None:
                     if existing.source == source:
@@ -97,18 +96,13 @@ class SkillRegistry:
                         continue
                 self._skills[skill.name] = skill
 
-    def _load(self, path: Path, source: str, *, strict: bool) -> Skill:
+    def _load(self, path: Path, source: str) -> Skill:
         fields, body = _split_frontmatter(path.read_text(encoding="utf-8"))
         name = fields.get("name", "").strip()
         if not name:
             raise ValueError(f"{path}: frontmatter has no name")
         pipelines = _parse_list(fields.get("pipelines", ""))
         unknown = sorted(item for item in pipelines if item not in self.pipelines)
-        if unknown and strict:
-            raise ValueError(
-                f"{path}: skill {name!r} references unknown pipeline(s) {unknown}; "
-                f"known: {sorted(self.pipelines)}"
-            )
         return Skill(
             name=name,
             description=fields.get("description", "").strip(),
@@ -128,11 +122,6 @@ class SkillRegistry:
             raise KeyError(f"unknown skill {name!r}: known {sorted(self._skills)}") from None
         if not include_disabled and name in self.disabled:
             raise KeyError(f"skill {name!r} is disabled by the operator")
-        if not include_disabled and skill.unknown_pipelines:
-            raise KeyError(
-                f"skill {name!r} references pipelines this deployment does not have: "
-                f"{', '.join(skill.unknown_pipelines)}"
-            )
         return skill
 
     def all(self) -> list[Skill]:
@@ -140,9 +129,17 @@ class SkillRegistry:
         return [self._skills[name] for name in sorted(self._skills)]
 
     def catalog(self) -> list[dict[str, str]]:
-        """Name/description/when for the prompt: no bodies, enabled only."""
-        return [
-            {"name": skill.name, "description": skill.description, "when": skill.when}
-            for skill in self.all()
-            if skill.name not in self.disabled and not skill.unknown_pipelines
-        ]
+        """Name/description/when for the prompt: no bodies, enabled only.
+
+        `pipelines` is only a hint: a skill without a pipeline this deployment
+        has stays in the catalog, marked `pipeline: unknown`.
+        """
+        entries: list[dict[str, str]] = []
+        for skill in self.all():
+            if skill.name in self.disabled:
+                continue
+            description = skill.description
+            if skill.unknown_pipelines or not skill.pipelines:
+                description = f"{description} (pipeline: unknown)".strip()
+            entries.append({"name": skill.name, "description": description, "when": skill.when})
+        return entries

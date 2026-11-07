@@ -1,10 +1,8 @@
-"""Skill loading with validated pipeline bindings (docs/agent-auto.md §7)."""
+"""Skill loading with optional pipeline bindings (docs/agent-auto.md §7)."""
 
 from __future__ import annotations
 
 from pathlib import Path
-
-import pytest
 
 from loom.agent.skills import SkillRegistry
 
@@ -43,11 +41,38 @@ def test_frontmatter_is_parsed(tmp_path: Path) -> None:
     assert skill.body.startswith("# Когда применять")
 
 
-def test_unknown_pipeline_fails_the_load(tmp_path: Path) -> None:
+def test_a_skill_without_pipelines_is_marked_unknown_in_the_catalog(tmp_path: Path) -> None:
+    write_skill(
+        tmp_path,
+        "amr-reading",
+        "---\nname: amr-reading\ndescription: Чтение AMR-хитов\nversion: 1\n---\n# Как читать\n",
+    )
+
+    catalog = SkillRegistry(tmp_path, pipelines={"bacass"}).catalog()
+
+    assert [item["name"] for item in catalog] == ["amr-reading"]
+    assert "pipeline: unknown" in catalog[0]["description"]
+
+
+def test_an_unknown_pipeline_is_a_hint_and_stays_in_the_catalog(tmp_path: Path) -> None:
     write_skill(tmp_path, "ghost", body(name="ghost", pipelines="[does-not-exist]"))
 
-    with pytest.raises(ValueError, match="does-not-exist"):
-        SkillRegistry(tmp_path, pipelines={"bacass"})
+    registry = SkillRegistry(tmp_path, pipelines={"bacass"})
+
+    catalog = registry.catalog()
+    assert [item["name"] for item in catalog] == ["ghost"]
+    assert "pipeline: unknown" in catalog[0]["description"]
+    skill = registry.get("ghost")
+    assert skill.unknown_pipelines == ("does-not-exist",)
+    assert skill.body.startswith("#")
+
+
+def test_a_skill_with_a_known_pipeline_carries_no_mark(tmp_path: Path) -> None:
+    write_skill(tmp_path, "bacass-assembly", body())
+
+    catalog = SkillRegistry(tmp_path, pipelines={"bacass"}).catalog()
+
+    assert "pipeline: unknown" not in catalog[0]["description"]
 
 
 def test_catalog_exposes_names_and_descriptions_only(tmp_path: Path) -> None:

@@ -11,12 +11,14 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from loom.agent.skills import Skill, SkillRegistry
+from loom.agent.skills import Skill, SkillRegistry, _split_frontmatter
+from loom.agent.tools.base import ToolArgs, ToolEffect, ToolResult, ToolSpec
 
-__all__ = ["SkillError", "SkillsService"]
+__all__ = ["SkillError", "SkillsService", "make_skill_write_tool"]
 
 _NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _MAX_FIELD = 300
@@ -92,9 +94,6 @@ class SkillsService:
             pipelines=self.pipelines,
             extra_roots=(self.user_root,),
             disabled=self._disabled(),
-            # A deployment may carry only a subset of pipelines: a bundled
-            # skill that names an absent one is hidden from the agent, not fatal.
-            strict=False,
         )
 
     def list_skills(self) -> list[dict[str, Any]]:
@@ -188,6 +187,35 @@ class SkillsService:
         )
         return self.detail(name)
 
+    def skill_write(self, *, name: str, description: str, body: str) -> dict[str, Any]:
+        """The agent's write: create or update one user skill (skill_write tool).
+
+        Every frontmatter field the tool does not name (when, pipelines,
+        version, ...) is preserved as-is: only name/description and the body
+        change, so an existing frontmatter round-trips unbroken.
+        """
+        name = self._validate_name(name)
+        description = _one_line(description, "description")
+        if not description:
+            raise SkillError("description is required")
+        body = body.strip()
+        if not body:
+            raise SkillError("body is required")
+        target = self.user_root / name / "SKILL.md"
+        fields: dict[str, str] = {}
+        if target.exists():
+            fields, _ = _split_frontmatter(target.read_text(encoding="utf-8"))
+        fields["name"] = name
+        fields["description"] = description
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            "---\n"
+            + "\n".join(f"{key}: {value}" for key, value in fields.items())
+            + f"\n---\n\n{body}\n",
+            encoding="utf-8",
+        )
+        return self.detail(name)
+
     def delete(self, name: str) -> dict[str, str]:
         skill = self._writable(name)
         trash = self.user_root / ".trash" / f"{skill.name}-{int(time.time())}"
@@ -256,3 +284,46 @@ class SkillsService:
             "enabled": enabled,
             "unknown_pipelines": list(skill.unknown_pipelines),
         }
+
+
+class SkillWriteArgs(ToolArgs):
+    """skill_write arguments: which skill and what to save."""
+
+    name: str
+    description: str
+    body: str
+
+
+def make_skill_write_tool(service: SkillsService) -> ToolSpec:
+    """The agent-facing skill_write tool (spec 3.4: the agent saves experience).
+
+    Register it where the runner registers the other tools:
+    `registry.register(make_skill_write_tool(service))`, next to SkillTools.
+    """
+
+    def run(args: Mapping[str, Any]) -> ToolResult:
+        try:
+            skill = service.skill_write(
+                name=str(args.get("name") or ""),
+                description=str(args.get("description") or ""),
+                body=str(args.get("body") or ""),
+            )
+        except ValueError as exc:
+            return ToolResult(ok=False, error=str(exc))
+        return ToolResult(
+            ok=True,
+            output=f"skill {skill['name']} saved",
+            summary=f"skill {skill['name']} written to {skill['path']}",
+            data={"skill": skill["name"], "path": skill["path"]},
+        )
+
+    return ToolSpec(
+        name="skill_write",
+        description=(
+            "Save a skill (name, description, body) as SKILL.md knowledge for later "
+            "sessions: create it, or update the existing skill keeping its frontmatter."
+        ),
+        effect=ToolEffect.WRITE,
+        args_model=SkillWriteArgs,
+        run=run,
+    )

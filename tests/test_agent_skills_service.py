@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from loom.agent.skills_service import SkillError, SkillsService
+from loom.agent.skills_service import SkillError, SkillsService, make_skill_write_tool
+from loom.agent.tools.base import ToolDispatcher, ToolEffect
 
 
 def service(tmp_path: Path, *, pipelines: set[str] | None = None) -> SkillsService:
@@ -77,6 +78,57 @@ def test_create_overrides_bundled_and_refuses_duplicates(tmp_path: Path) -> None
     assert duplicate.value.status == 409
     with pytest.raises(SkillError, match="lowercase"):
         skills.create(name="Bad Name", description="d", body="b")
+
+
+def test_skill_write_creates_a_user_skill_visible_in_the_catalog(tmp_path: Path) -> None:
+    skills = service(tmp_path)
+
+    created = skills.skill_write(
+        name="mlst-reading",
+        description="Как читать MLST-профили",
+        body="# MLST\nпрофили и аллели",
+    )
+
+    file = tmp_path / "user" / "mlst-reading" / "SKILL.md"
+    assert created["source"] == "user" and file.exists()
+    registry = skills.registry()
+    assert "mlst-reading" in [item["name"] for item in registry.catalog()]
+    assert registry.get("mlst-reading").body == "# MLST\nпрофили и аллели"
+
+
+def test_skill_write_updates_a_skill_without_breaking_the_frontmatter(tmp_path: Path) -> None:
+    skills = service(tmp_path)
+    skills.create(
+        name="mlst-reading",
+        description="first",
+        when="после MLST",
+        pipelines=["fastq-qc-local"],
+        version="2",
+        body="# v1",
+    )
+
+    skills.skill_write(name="mlst-reading", description="second", body="# v2")
+
+    detail = skills.detail("mlst-reading")
+    assert detail["description"] == "second"
+    assert detail["body"] == "# v2"
+    assert detail["when"] == "после MLST"
+    assert detail["pipelines"] == ["fastq-qc-local"]
+    assert detail["version"] == "2"
+
+
+def test_the_skill_write_tool_saves_and_reports_errors(tmp_path: Path) -> None:
+    skills = service(tmp_path)
+    spec = make_skill_write_tool(skills)
+    assert spec.name == "skill_write" and spec.effect == ToolEffect.WRITE
+
+    result = ToolDispatcher().run(spec, {"name": "tool-notes", "description": "d", "body": "# b"})
+
+    assert result.ok
+    assert (tmp_path / "user" / "tool-notes" / "SKILL.md").exists()
+    assert "tool-notes" in [item["name"] for item in skills.registry().catalog()]
+    bad = ToolDispatcher().run(spec, {"name": "Bad Name", "description": "d", "body": "# b"})
+    assert bad.ok is False and "lowercase" in (bad.error or "")
 
 
 def test_delete_moves_the_user_skill_to_trash(tmp_path: Path) -> None:
