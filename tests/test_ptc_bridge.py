@@ -112,13 +112,29 @@ def test_call_budget_bounds_one_run(tmp_path: Path) -> None:
     assert bridge.call("echo", {"text": "4"}) == "echo:4"
 
 
-def test_on_tool_call_observes_every_call(tmp_path: Path) -> None:
-    events: list[tuple[str, dict[str, Any], str]] = []
+def test_on_tool_call_reports_the_true_outcome(tmp_path: Path) -> None:
+    """I2: the callback must carry ok, not leave the journal to guess."""
+    events: list[tuple[str, bool]] = []
     bridge = _bridge(
         tmp_path,
         effect_policy=EffectPolicy(workspace=tmp_path),
-        on_tool_call=lambda tool, arguments, observation: events.append(
-            (tool, dict(arguments), observation)
+        on_tool_call=lambda tool, arguments, observation, ok: events.append((tool, ok)),
+    )
+
+    bridge.call("echo", {"text": "hi"})
+    with pytest.raises(PTCCallError):
+        bridge.call("write", {"path": "/etc/passwd"})
+
+    assert events == [("echo", True), ("write", False)]
+
+
+def test_on_tool_call_observes_every_call(tmp_path: Path) -> None:
+    events: list[tuple[str, dict[str, Any], str, bool]] = []
+    bridge = _bridge(
+        tmp_path,
+        effect_policy=EffectPolicy(workspace=tmp_path),
+        on_tool_call=lambda tool, arguments, observation, ok: events.append(
+            (tool, dict(arguments), observation, ok)
         ),
     )
 
@@ -127,10 +143,11 @@ def test_on_tool_call_observes_every_call(tmp_path: Path) -> None:
         bridge.call("write", {"path": "/etc/passwd"})
 
     assert events == [
-        ("echo", {"text": "hi"}, "echo:hi"),
+        ("echo", {"text": "hi"}, "echo:hi", True),
         (
             "write",
             {"path": "/etc/passwd"},
             "write: denied by policy: path escapes the workspace: /etc/passwd",
+            False,
         ),
     ]

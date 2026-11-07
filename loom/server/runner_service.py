@@ -40,7 +40,7 @@ import os
 import socket
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -604,10 +604,9 @@ class SessionRunnerService:
         self._driving: set[str] = set()
         self._driving_guard = threading.Lock()
         # Task 5 flow control (spec §1.2): the operator pause the loop honors at
-        # the next step boundary, and the steer queue mutex (the fact is a
-        # read-modify-write shared by the API thread and the drive thread).
+        # the next step boundary. The steer queue needs no process-local mutex:
+        # its read-modify-write is one serialized store transaction (C2).
         self._pause_requested: set[str] = set()
-        self._steer_lock = threading.Lock()
         # Task 6a (spec §2.5): process-local background jobs; a finished job
         # journals itself and pings the Inbox through the on_done hook.
         self._jobs = JobRegistry(on_done=self._on_job_done)
@@ -870,14 +869,14 @@ class SessionRunnerService:
 
         The loop keeps its LoopState and the durable transcript: a resume
         continues the same drive with the same counters. The request is a flag
-        the running loop honors before its next model call; with no live drive
-        (a crash window) the session is already at a boundary and flips at once.
+        the running loop honors before its next model call.
 
         Returns:
             "pausing" while the drive is still draining, "paused" otherwise.
 
         Raises:
-            ValueError: Unknown session, not an agent session, or not running.
+            ValueError: Unknown session, not an agent session, not running, or
+                driven by another process (there is no local future to stop).
 
         """
         with self._session_lock(session_id):
@@ -892,10 +891,26 @@ class SessionRunnerService:
             if status != "running":
                 raise ValueError(f"session {session_id} is {status!r}, expected 'running'")
             future = self._futures.get(session_id)
-            if future is not None and not future.done():
+            if future is None:
+                # A running row with no local drive belongs to another process
+                # (or died with one): flipping its status here would race the
+                # real drive. Refuse, exactly like the rewind control does.
+                raise ValueError(
+                    f"session {session_id} is driven by another process: stop it first"
+                )
+            if not future.done():
                 self._pause_requested.add(session_id)
+                # The drive may have crossed its boundary while the flag was
+                # set: re-read the durable status so the answer reflects it.
+                status = str((self.store.get_session(session_id) or {}).get("status") or "")
+                if status == "paused":
+                    return "paused"
+                if status != "running":
+                    self._pause_requested.discard(session_id)
+                    raise ValueError(f"session {session_id} is {status!r}, expected 'running'")
                 return "pausing"
-            # No live drive here: the session is already between two steps.
+            # The local drive already ended: the session is at a boundary and
+            # flips at once.
             if str((self.store.get_session(session_id) or {}).get("status")) == "running":
                 self.store.update_status(session_id, "paused")
             return "paused"
@@ -941,21 +956,34 @@ class SessionRunnerService:
         status = str(session.get("status") or "")
         if status not in STEERABLE_STATUSES:
             raise ValueError(f"session {session_id} is {status!r}: it cannot take messages")
-        with self._steer_lock:
-            stored = self.store.get_fact(session_id, "steer_queue") or {}
-            messages = [str(item) for item in (stored.get("messages") or [])]
-            messages.append(message)
-            self.store.set_fact(session_id, "steer_queue", {"messages": messages})
+        # One serialized store transaction (C2): the read-modify-write of the
+        # queue cannot lose a message to a concurrent append or drain — not
+        # even across processes (a split api/worker deploy).
+        self.store.append_steer_message(session_id, message)
 
-    def _drain_steer(self, session_id: str) -> list[str]:
-        """Take the queued operator messages for this step boundary (steer)."""
-        with self._steer_lock:
-            stored = self.store.get_fact(session_id, "steer_queue") or {}
-            messages = [str(item).strip() for item in (stored.get("messages") or [])]
-            messages = [item for item in messages if item]
-            if messages:
-                self.store.set_fact(session_id, "steer_queue", {"messages": []})
-            return messages
+    def _drain_steer(self, session_id: str) -> Sequence[str]:
+        """Take the queued operator messages for this step boundary (steer).
+
+        The drain is a claim (C2): the queue is cleared only after the consumer
+        has taken every message — the loop persists each one to the durable
+        transcript as it iterates — so a crash in between re-delivers the batch
+        instead of losing the operator's input.
+        """
+        store = self.store
+        claimed = store.claim_steer_messages(session_id)
+        queued = [text for text in (item.strip() for item in claimed) if text]
+
+        class _SteerBatch(list[str]):
+            """The claimed batch; the queue clears when the batch is drained."""
+
+            def __iter__(self) -> Iterator[str]:
+                for message in list.__iter__(self):
+                    yield message
+                # Every message was taken (persisted): drop exactly the
+                # claimed prefix — messages queued meanwhile stay in the queue.
+                store.confirm_steer_messages(session_id, len(claimed))
+
+        return _SteerBatch(queued)
 
     def rewind_session(self, session_id: str) -> str:
         """Rewind the conversation to the last user turn and re-drive (§1.2).
@@ -1427,8 +1455,9 @@ class SessionRunnerService:
             self._cancelled.add(session_id)
         self.store.remove(session_id)  # no-op when not queued
         self.store.clear_pending(session_id)
-        self.store.update_status(session_id, "cancelled")
-        return "cancelled"
+        # The conditional update (M3): a session that finished while this
+        # cancel ran keeps its terminal status instead of being regressed.
+        return self.store.cancel_if_active(session_id)
 
     # -- internals ---------------------------------------------------------------
 
@@ -2277,7 +2306,9 @@ class SessionRunnerService:
         # statistics, plots) without giving the agent the host. PTC: code inside
         # the sandbox may call other tools through the same registry, dispatcher
         # and effect policy; each call is journaled as a sub-step.
-        def journal_ptc(tool: str, arguments: Mapping[str, Any], observation: str) -> None:
+        def journal_ptc(
+            tool: str, arguments: Mapping[str, Any], observation: str, ok: bool
+        ) -> None:
             """One sandboxed tools.* call as a journal sub-step (spec §3.3)."""
             self.store.record_decision(
                 session_id,
@@ -2285,7 +2316,7 @@ class SessionRunnerService:
                 tool=tool,
                 action="ptc_call",
                 rationale=f"run_python → tools.{tool}({json.dumps(dict(arguments), ensure_ascii=False)[:300]})",
-                outcome="ok" if not observation.startswith("error") else "error",
+                outcome="ok" if ok else "error",
             )
 
         code_tools = CodeTools(
@@ -3107,12 +3138,13 @@ class SessionRunnerService:
                 keeper.stop()
         finally:
             if claimed:
+                # Task 6a (spec §2.4): the goal round-driver fires at the
+                # terminal point, inside the execution lease — a concurrent
+                # process cannot take the session between the lease release and
+                # the continuation the driver starts.
+                self._maybe_drive_goal(session_id)
                 self._release_execution(session_id)
             self._end_drive(session_id)
-            # Task 6a (spec §2.4): the goal round-driver fires at the terminal
-            # point — after the lease and the in-process guard are released, so
-            # the automatic continuation can claim the session cleanly.
-            self._maybe_drive_goal(session_id)
 
     def _recover(self, session_id: str) -> RecoveryResult | None:
         """Reconcile the session before the drive; None when it cannot run.

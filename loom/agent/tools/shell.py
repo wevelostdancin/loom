@@ -18,12 +18,14 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import tempfile
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from loom.agent.jobs import JobLimitError, JobRegistry
+from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.core.sandbox import SandboxPolicy, SandboxStartError
 from loom.core.sandbox_container import DockerExecutor
@@ -32,6 +34,14 @@ __all__ = ["BashArgs", "ShellTools"]
 
 DEFAULT_TIMEOUT_S = 120
 MAX_TIMEOUT_S = 600
+
+
+def _tail(handle: IO[bytes], limit: int = DEFAULT_TOOL_OUTPUT_CHARS) -> str:
+    """Last bytes of one captured stream (the jobs._tail pattern)."""
+    handle.seek(0, os.SEEK_END)
+    size = handle.tell()
+    handle.seek(max(0, size - limit))
+    return handle.read().decode("utf-8", "replace").strip()
 
 
 class BashArgs(ToolArgs):
@@ -99,24 +109,31 @@ class ShellTools:
         if policy.backend == "container":
             return self._run_container(command, timeout_s, cwd, policy)
         started = time.monotonic()
-        try:
-            process = subprocess.Popen(
-                ["bash", "-c", command],
-                cwd=str(cwd),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            return ToolResult(ok=False, error=f"bash: cannot start the command: {exc}")
         timed_out = False
-        try:
-            stdout, stderr = process.communicate(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            self._kill(process)
-            stdout, stderr = process.communicate()
+        # The streams land in files, never in pipes the parent buffers whole:
+        # one huge dump must not be able to exhaust memory (the jobs pattern).
+        with (
+            tempfile.TemporaryFile() as stdout_file,
+            tempfile.TemporaryFile() as stderr_file,
+        ):
+            try:
+                process = subprocess.Popen(
+                    ["bash", "-c", command],
+                    cwd=str(cwd),
+                    stdout=stdout_file,
+                    stderr=stderr_file,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                return ToolResult(ok=False, error=f"bash: cannot start the command: {exc}")
+            try:
+                process.communicate(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                self._kill(process)
+                process.communicate()
+            stdout = _tail(stdout_file)
+            stderr = _tail(stderr_file)
         elapsed = time.monotonic() - started
         code = process.returncode
         text = (stdout or "").strip()
@@ -238,7 +255,7 @@ class ShellTools:
         return target
 
     @staticmethod
-    def _kill(process: subprocess.Popen[str]) -> None:
+    def _kill(process: subprocess.Popen[bytes]) -> None:
         """SIGKILL the command's process group (falls back to the process)."""
         try:
             os.killpg(os.getpgid(process.pid), signal.SIGKILL)

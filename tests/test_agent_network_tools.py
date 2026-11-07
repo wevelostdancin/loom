@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
+
 from loom.agent.tools.base import ToolRegistry
-from loom.agent.tools.network import NetworkTools
+from loom.agent.tools.network import NetworkTools, UrllibTransport, _Cache
 
 
 class FakeTransport:
@@ -166,3 +170,63 @@ def test_papers_is_registered_as_a_read_only_parallel_safe_tool(tmp_path: Path) 
     assert spec.parallel_safe is True
     assert registry.get("ncbi").parallel_safe is True
     assert registry.get("download").parallel_safe is False
+
+
+# -- SSRF floor and cache races (M1/M5) ----------------------------------------
+
+
+def test_urllib_transport_refuses_a_redirect_to_an_unvalidated_target() -> None:
+    """M1: urlopen must not follow redirects — the target was never validated."""
+    hit_secret = False
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            nonlocal hit_secret
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/secret")
+                self.end_headers()
+                return
+            hit_secret = True
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"internal secret")
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        assert UrllibTransport().request(f"{base}/ok") == b"internal secret"
+        with pytest.raises(RuntimeError, match="redirect"):
+            UrllibTransport().request(f"{base}/redirect")
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+
+    assert hit_secret is True  # only the direct /ok request, never the redirect
+
+
+def test_cache_puts_on_one_key_never_share_a_temporary_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M5: parallel puts on one key must not collide on <key>.tmp."""
+    cache = _Cache(tmp_path / "cache")
+    key = _Cache.key("https://example.org/a", "GET", None)
+    temporary_names: list[str] = []
+    real_replace = Path.replace
+
+    def spy(self: Path, target: str) -> Path:
+        temporary_names.append(self.name)
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", spy)
+    cache.put(key, b"one")
+    cache.put(key, b"two")
+
+    assert len(temporary_names) == 2
+    assert len(set(temporary_names)) == 2, temporary_names
+    assert cache.get(key) == b"two"

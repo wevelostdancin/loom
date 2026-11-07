@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +42,20 @@ MAX_TEXT_CHARS = 20_000
 MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 NCBI_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 NCBI_MIN_INTERVAL_S = 0.34
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: their target is never re-validated (SSRF floor)."""
+
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> Any:
+        raise RuntimeError(f"redirects are refused: {newurl} was never validated")
+
+
+def _no_redirect_opener() -> urllib.request.OpenerDirector:
+    """An opener whose redirect handler only refuses (see _NoRedirectHandler)."""
+    return urllib.request.build_opener(_NoRedirectHandler())
 
 
 class HttpTransport(Protocol):
@@ -79,7 +94,7 @@ class UrllibTransport:
             headers["Content-Type"] = content_type
         request = urllib.request.Request(url, data=body, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
+            with _no_redirect_opener().open(request, timeout=self.timeout_s) as response:
                 payload = response.read(self.max_bytes + 1)
         except urllib.error.HTTPError as exc:
             detail = exc.read(2_000).decode("utf-8", errors="replace").strip()
@@ -137,7 +152,9 @@ class _Cache:
         path = self._directory / key[:2] / key
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_suffix(path.suffix + ".tmp")
+            # A unique temp name per put: parallel puts on one key must not
+            # share <key>.tmp and corrupt each other's half-written bytes.
+            temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
             temporary.write_bytes(payload)
             temporary.replace(path)
         except OSError:

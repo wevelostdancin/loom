@@ -130,8 +130,9 @@ class ToolBridge:
         dispatcher: Invocation seam (argument validation + handler call); a
             permissive default for callers without an effect allow-list.
         effect_policy: The same effect policy the loop applies to direct calls.
-        on_tool_call: Sub-step callback `(tool, arguments, observation)`,
-            invoked for every call attempt with the text the sandbox receives.
+        on_tool_call: Sub-step callback `(tool, arguments, observation, ok)`,
+            invoked for every call attempt with the text the sandbox receives
+            and whether the call succeeded (a refusal is ok=False).
         max_calls: Per-run call budget (:data:`MAX_TOOL_CALLS_PER_RUN`).
         exclude: Tools that must not be reachable from inside run_python.
     """
@@ -143,7 +144,7 @@ class ToolBridge:
         registry: ToolRegistry,
         dispatcher: ToolDispatcher | None = None,
         effect_policy: EffectPolicy | None = None,
-        on_tool_call: Callable[[str, Mapping[str, Any], str], None] | None = None,
+        on_tool_call: Callable[[str, Mapping[str, Any], str, bool], None] | None = None,
         max_calls: int = MAX_TOOL_CALLS_PER_RUN,
         exclude: frozenset[str] = frozenset(),
     ) -> None:
@@ -182,9 +183,9 @@ class ToolBridge:
         try:
             observation = self._invoke(tool, arguments)
         except PTCCallError as exc:
-            self._notify(tool, arguments, str(exc))
+            self._notify(tool, arguments, str(exc), ok=False)
             raise
-        self._notify(tool, arguments, observation)
+        self._notify(tool, arguments, observation, ok=True)
         return observation
 
     def _invoke(self, tool: str, arguments: Mapping[str, Any]) -> str:
@@ -216,12 +217,14 @@ class ToolBridge:
             raise PTCCallError(f"{tool}: {result.error or result.observation or 'tool failed'}")
         return result.observation
 
-    def _notify(self, tool: str, arguments: Mapping[str, Any], observation: str) -> None:
+    def _notify(
+        self, tool: str, arguments: Mapping[str, Any], observation: str, *, ok: bool
+    ) -> None:
         if self._on_tool_call is None:
             return
         # The journal never breaks the call it observes.
         with suppress(Exception):
-            self._on_tool_call(tool, arguments, observation)
+            self._on_tool_call(tool, arguments, observation, ok)
 
     # -- transport ------------------------------------------------------------
 

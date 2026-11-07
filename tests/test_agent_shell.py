@@ -6,13 +6,16 @@ reach the run journal with its full command line (RO-Crate env/log).
 
 from __future__ import annotations
 
+import subprocess
 import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
 
 from loom.agent.budget import Budget
 from loom.agent.loop import ModelDecision, run_loop
+from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS
 from loom.agent.policy import EffectPolicy, PolicyAction
 from loom.agent.tools.base import ToolRegistry, ToolSpec
 from loom.agent.tools.files import WorkspaceFiles
@@ -206,3 +209,49 @@ def test_bash_container_backend_fails_closed_without_docker(
     assert not result.ok
     assert "SANDBOX_UNAVAILABLE" in (result.error or "")
     assert not marker.exists()
+
+
+# -- bounded output capture (I4) ----------------------------------------------
+
+
+_HUGE_OUTPUT = "yes x | head -c 100000000"
+
+
+def test_a_huge_output_is_capped_and_never_buffered_in_memory(tmp_path: Path) -> None:
+    """I4: communicate() must not buffer a 100 MB dump in RAM."""
+    tools = ShellTools(workspace=tmp_path)
+    tracemalloc.start()
+    try:
+        result = tools.run({"command": _HUGE_OUTPUT, "cwd": None, "timeout": 60})
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result.ok
+    assert len(result.output) <= DEFAULT_TOOL_OUTPUT_CHARS
+    assert peak < 8 * 1024 * 1024, f"{peak} bytes buffered in memory"
+
+
+def test_the_container_backend_caps_a_huge_output_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I4: the docker executor's streams get the same file + tail treatment."""
+    real_popen = subprocess.Popen
+
+    def bash_popen(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        return real_popen(["bash", "-c", _HUGE_OUTPUT], **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setenv("LOOM_SANDBOX_BACKEND", "container")
+    monkeypatch.setattr("loom.core.sandbox_container.shutil.which", lambda *_: "/usr/bin/docker")
+    monkeypatch.setattr("loom.core.sandbox_container.subprocess.Popen", bash_popen)
+    tools = ShellTools(workspace=tmp_path)
+    tracemalloc.start()
+    try:
+        result = tools.run({"command": "echo ignored", "cwd": None, "timeout": 60})
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result.ok
+    assert len(result.output) <= 2 * DEFAULT_TOOL_OUTPUT_CHARS
+    assert peak < 8 * 1024 * 1024, f"{peak} bytes buffered in memory"

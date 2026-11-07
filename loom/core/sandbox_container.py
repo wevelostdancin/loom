@@ -66,6 +66,18 @@ def _combined(stdout: str | None, stderr: str | None) -> str:
     return text
 
 
+#: Bounded tail of one captured stream; matches the bash tool's output budget.
+_OUTPUT_TAIL_CHARS = 12_000
+
+
+def _tail(handle: IO[bytes], limit: int = _OUTPUT_TAIL_CHARS) -> str:
+    """Last bytes of one captured stream (the jobs._tail pattern)."""
+    handle.seek(0, os.SEEK_END)
+    size = handle.tell()
+    handle.seek(max(0, size - limit))
+    return handle.read().decode("utf-8", "replace").strip()
+
+
 class DockerExecutor:
     """Run agent code/commands in a locked-down docker container."""
 
@@ -345,22 +357,33 @@ class DockerExecutor:
             name=name,
             workdir=str(cwd) if cwd is not None else "/workspace",
         )
-        try:
-            process = subprocess.Popen(
-                argv,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            raise _unavailable(f"cannot start docker: {exc}") from exc
-        try:
-            stdout, stderr = process.communicate(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            self._kill(name)
-            stdout, stderr = process.communicate()
-            return SandboxResponse(output=_combined(stdout, stderr), exit_code=1, timed_out=True)
+        # The streams land in files, never in pipes the parent buffers whole:
+        # one huge dump must not be able to exhaust memory (the jobs pattern).
+        with (
+            tempfile.TemporaryFile() as stdout_file,
+            tempfile.TemporaryFile() as stderr_file,
+        ):
+            try:
+                process = subprocess.Popen(
+                    argv,
+                    stdout=stdout_file,
+                    stderr=stderr_file,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise _unavailable(f"cannot start docker: {exc}") from exc
+            try:
+                process.communicate(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                self._kill(name)
+                process.communicate()
+                return SandboxResponse(
+                    output=_combined(_tail(stdout_file), _tail(stderr_file)),
+                    exit_code=1,
+                    timed_out=True,
+                )
+            stdout = _tail(stdout_file)
+            stderr = _tail(stderr_file)
         if process.returncode == 125:
             # docker itself failed (daemon down, image unavailable): fail closed.
             raise _unavailable(f"docker run failed (exit 125): {(stderr or '').strip()[:500]}")

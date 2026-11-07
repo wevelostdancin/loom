@@ -26,6 +26,10 @@ __all__ = [
 #: Usage section placeholder until WP6 lands (plan §2 WP5: «стоимость (WP6)»).
 _USAGE_PLACEHOLDER = "_Usage accounting is not implemented yet (WP6)._"
 
+#: Structured command line a mutating/shell call folds into its journal
+#: rationale (loom.agent.session._JOURNAL_COMMAND_PREFIX — keep in sync).
+_JOURNAL_COMMAND_PREFIX = "command: "
+
 #: Verdict → human-readable summary line (§12 table).
 _VERDICT_SUMMARY: dict[str, str] = {
     "reproduced": "Thresholds met; interventions did not lower the verdict.",
@@ -472,10 +476,17 @@ def render_agent_report(
         lines.extend(["## Journal", ""])
         for row in decisions:
             # Structured decision facts only: the free-form rationale is
-            # model-authored text and stays in the journal API, never here.
+            # model-authored text and stays in the journal API, never here —
+            # except its structured command line, which is the audited command
+            # of a mutating/shell call and belongs to the report.
             action = str(row.get("action") or row.get("kind") or "step")
             outcome = str(row.get("outcome") or "ok")
             lines.append(f"- `{action}` — {outcome}")
+            rationale = row.get("rationale")
+            if isinstance(rationale, str):
+                for entry in rationale.splitlines():
+                    if entry.startswith(_JOURNAL_COMMAND_PREFIX):
+                        lines.append(f"  - command: `{entry[len(_JOURNAL_COMMAND_PREFIX) :]}`")
         lines.append("")
     lines.extend(["## Usage", "", cost or _USAGE_PLACEHOLDER, ""])
     lines.extend(

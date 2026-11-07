@@ -6,6 +6,7 @@ session (journal, SSE): the loop itself knows nothing about sqlite.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from loom.agent.budget import Budget
 from loom.agent.loop import AgentRun, LoopState, ModelDecision, run_loop
 from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS, output_reference, spill_dir
 from loom.agent.policy import EffectPolicy, PolicyDecision
-from loom.agent.tools.base import ToolRegistry
+from loom.agent.tools.base import ToolEffect, ToolRegistry
 from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.transcript import MessageSink
 from loom.server.events import EventBus
@@ -40,6 +41,16 @@ _JOURNAL_FIELDS = (
 #: A tool output can be megabytes (a log tail); the transcript shows a excerpt,
 #: the agent itself still receives the whole observation.
 _OBSERVATION_CHARS = 4_000
+
+#: Effects whose calls are audited by their exact command: mutating or shell.
+_AUDITED_EFFECTS = frozenset({ToolEffect.WRITE, ToolEffect.SHELL})
+
+#: A mutating/shell call must leave its command in the durable journal: the
+#: journal drops ``arguments``/``summary`` (see _JOURNAL_FIELDS), so the command
+#: rides in the rationale as this structured line (journal_ptc precedent).
+#: Keep the prefix in sync with loom.provenance.report, which renders these
+#: lines in the Journal section.
+_JOURNAL_COMMAND_PREFIX = "command: "
 
 
 def _clip(text: str) -> str:
@@ -92,6 +103,18 @@ def run_agent_session(
 
     def journal(row: dict[str, Any]) -> None:
         payload = {key: row[key] for key in _JOURNAL_FIELDS if key in row}
+        tool = row.get("tool")
+        effect = tools.effects().get(tool) if isinstance(tool, str) else None
+        if effect in _AUDITED_EFFECTS:
+            # The audit trail needs the exact command, not just the outcome.
+            arguments = row.get("arguments") or {}
+            command = (
+                json.dumps(arguments, ensure_ascii=False)
+                if arguments
+                else str(row.get("summary") or "")
+            )
+            rationale = str(payload.get("rationale") or "").strip()
+            payload["rationale"] = f"{rationale}\n{_JOURNAL_COMMAND_PREFIX}{command}".strip()
         store.record_decision(session_id, **payload)
         if row.get("kind") == "stop":
             # A stop is a gate or a terminal state, not a tool step: the

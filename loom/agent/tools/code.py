@@ -59,12 +59,14 @@ class CodeTools:
         registry: ToolRegistry | None = None,
         dispatcher: ToolDispatcher | None = None,
         effect_policy: EffectPolicy | None = None,
-        on_tool_call: Callable[[str, Mapping[str, Any], str], None] | None = None,
+        on_tool_call: Callable[[str, Mapping[str, Any], str, bool], None] | None = None,
     ) -> None:
         self._policy = policy
         self._workspace = Path(workspace).resolve()
         self._context: ExecutionContext | None = None
         self._bridge: ToolBridge | None = None
+        # Monotonic across run_python calls: a saved plot is a frozen artifact.
+        self._plot_index = 0
         if registry is not None:
             # PTC: tools.<name>(...) inside the code goes through the same
             # registry, dispatcher and effect policy as a direct tool call.
@@ -141,7 +143,7 @@ class CodeTools:
         """Write captured base64 PNGs into the workspace and clear the buffer."""
         saved: list[str] = []
         directory = self._workspace / "plots"
-        for index, data in enumerate(context.plots, start=1):
+        for data in context.plots:
             prefix = "data:image/png;base64,"
             if not data.startswith(prefix):
                 continue
@@ -150,7 +152,13 @@ class CodeTools:
             except (binascii.Error, ValueError):
                 continue
             directory.mkdir(parents=True, exist_ok=True)
-            path = directory / f"plot-{index}.png"
+            # The index never resets and never reuses a name: an earlier
+            # ToolResult's reference must keep pointing at its own file.
+            self._plot_index += 1
+            path = directory / f"plot-{self._plot_index}.png"
+            while path.exists():
+                self._plot_index += 1
+                path = directory / f"plot-{self._plot_index}.png"
             path.write_bytes(payload)
             saved.append(path.relative_to(self._workspace).as_posix())
         context.plots.clear()

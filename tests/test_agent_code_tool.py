@@ -6,6 +6,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from loom.agent.policy import EffectPolicy
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.agent.tools.code import CodeTools
@@ -56,6 +58,27 @@ def test_writes_are_confined_to_the_workspace(tmp_path: Path) -> None:
     assert (tmp_path / "workspace" / "note.txt").read_text() == "ok"
     assert not outside.ok
     assert not (tmp_path / "escape.txt").exists()
+
+
+def test_two_calls_never_overwrite_each_others_plots(tmp_path: Path) -> None:
+    """I5: plot-{index} must not reset per call — a ToolResult reference is frozen."""
+    pytest.importorskip("matplotlib")
+    tools = make_tools(tmp_path)
+    code = (
+        "import matplotlib\nmatplotlib.use('Agg')\n"
+        "import matplotlib.pyplot as plt\n"
+        "plt.figure()\nplt.plot({data})\nplt.show()\n"
+    )
+    try:
+        first = tools.run({"code": code.format(data="[1, 2], [1, 4]")})
+        second = tools.run({"code": code.format(data="[1, 2, 3], [1, 4, 9]")})
+    finally:
+        tools.close()
+    assert first.ok and second.ok
+    assert first.artifacts and second.artifacts
+    assert set(first.artifacts).isdisjoint(second.artifacts)
+    for name in first.artifacts + second.artifacts:
+        assert (tmp_path / "workspace" / name).exists(), name
 
 
 def test_empty_code_is_rejected(tmp_path: Path) -> None:
@@ -170,7 +193,7 @@ def test_sandbox_tool_calls_reach_the_journal_callback(tmp_path: Path) -> None:
     finally:
         tools.close()
     assert result.ok
-    assert events == [("echo", {"text": "hi"}, "echo:hi")]
+    assert events == [("echo", {"text": "hi"}, "echo:hi", True)]
 
 
 def test_sandbox_timeout_still_kills_the_worker(tmp_path: Path) -> None:
