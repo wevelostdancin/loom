@@ -81,9 +81,13 @@ export function Header({
   // An open gate makes the human the blocker: the chip says so, plainly.
   const chipText = pending ? "ждёт вас" : status ? STATUS_LABEL[status] : "";
   const phaseText = canStop && phase ? phase : null;
-  // A conversation has no report, no cost view and no observations: only the
-  // chat itself. Pipeline sessions keep the full inspector.
-  const tabs = analysis === false ? TABS.filter((item) => item.key === "transcript") : TABS;
+  // A conversation has no report and no observations. Tokens are real for any
+  // session (the strip above shows the live count), so the cost view stays
+  // reachable from the header instead of being a palette dead end.
+  const tabs =
+    analysis === false
+      ? TABS.filter((item) => item.key === "transcript" || item.key === "cost")
+      : TABS;
   return (
     <header className="main-head">
       <button

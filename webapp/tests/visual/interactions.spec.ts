@@ -1,13 +1,12 @@
 /**
  * Keyboard and pointer interactions that screenshots cannot prove: the
- * command palette, the shortcuts sheet, and the density preference surviving
- * a reload.
+ * command palette, the shortcuts sheet, and the tabs a conversation may open.
  */
 
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 
-import { DONE_ID, WAIT_ID, stubApi } from "./support/api";
+import { CHAT_ID, DONE_ID, WAIT_ID, stubApi } from "./support/api";
 
 const HASH = `/#/s/${DONE_ID}/transcript`;
 
@@ -39,14 +38,21 @@ test("? opens the shortcut sheet and Escape closes it", async ({ page }) => {
   await expect(dialog).toHaveCount(0);
 });
 
-test("compact density applies and survives a reload", async ({ page }) => {
-  await page.goto(HASH);
-  await page.getByRole("button", { name: "Настройки" }).click();
-  await page.getByRole("button", { name: "Компакт" }).click();
-  await expect(page.locator("html")).toHaveAttribute("data-density", "compact");
+test("a conversation keeps the tokens view and drops the report command", async ({ page }) => {
+  await stubApi(page, { conversation: true });
+  await page.goto(`/#/s/${CHAT_ID}/transcript`);
 
-  await page.reload();
-  await expect(page.locator("html")).toHaveAttribute("data-density", "compact");
+  // Tokens are real for a chat (the strip shows them), the report is not.
+  await expect(page.getByRole("tab", { name: "Токены" })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "Отчёт" })).toHaveCount(0);
+
+  // The palette must not offer a dead end, but must keep the tokens page.
+  await page.getByRole("button", { name: "Команды" }).click();
+  await expect(page.getByRole("option", { name: /Токены/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /Отчёт/ })).toHaveCount(0);
+
+  await page.getByRole("option", { name: /Токены/ }).click();
+  await expect(page.getByRole("heading", { name: "Расход токенов" })).toBeVisible();
 });
 
 test("g b sequence navigates to batches", async ({ page }) => {

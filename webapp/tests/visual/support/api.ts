@@ -27,6 +27,26 @@ import type {
 
 export const DONE_ID = "demo-done-0001";
 export const WAIT_ID = "demo-wait-0002";
+/** A conversation (no plan, no report) — only scenes that opt in get it. */
+export const CHAT_ID = "demo-chat-0005";
+
+const CONVERSATION: SessionSummary = {
+  session_id: CHAT_ID,
+  status: "done",
+  source: "interactive",
+  batch_id: null,
+  task_text: "привет",
+  created_at: "2026-10-20T09:00:00Z",
+  updated_at: "2026-10-20T09:05:00Z",
+  pending_type: null,
+  has_report: false,
+  mode: "explore",
+  agent_mode: "auto",
+  actor: "pilot",
+  pipeline_name: null,
+  data_dir: null,
+  legal_hold: false,
+};
 
 const read = (name: string): string =>
   readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
@@ -113,6 +133,15 @@ const BATCH_ID = data.batches[0]?.batch_id ?? "batch-7f21";
 
 /** Journal events carry a fixed timestamp so the log column is deterministic. */
 function events(sessionId: string): SessionEvent[] {
+  if (sessionId === CHAT_ID) {
+    return [
+      { seq: 1, kind: "assistant", payload: { text: "Привет!" } },
+      { seq: 2, kind: "done", payload: { status: "done", analysis: false } },
+    ].map((event) => ({
+      ...event,
+      created_at: `2026-10-20T09:${String(10 + event.seq).padStart(2, "0")}:00Z`,
+    })) as SessionEvent[];
+  }
   return (data.events[sessionId] ?? []).map((event) => ({
     ...event,
     created_at: `2026-10-20T09:${String(10 + event.seq).padStart(2, "0")}:00Z`,
@@ -120,6 +149,8 @@ function events(sessionId: string): SessionEvent[] {
 }
 
 function artifacts(sessionId: string): ArtifactItem[] {
+  // A conversation produces no run artifacts, so it has no report to download.
+  if (sessionId === CHAT_ID) return [];
   return [
     { kind: "report", key: `runs/${sessionId}/report.md`, exists: true, size: 2_048 },
     { kind: "verdict", key: `runs/${sessionId}/verdict.json`, exists: true, size: 512 },
@@ -128,14 +159,18 @@ function artifacts(sessionId: string): ArtifactItem[] {
   ];
 }
 
-function summaryOf(sessionId: string): SessionSummary | undefined {
-  return data.sessions.find((item) => item.session_id === sessionId);
+function summaryOf(sessionId: string, extra: SessionSummary[] = []): SessionSummary | undefined {
+  return [...data.sessions, ...extra].find((item) => item.session_id === sessionId);
 }
 
-function detail(sessionId: string, status?: SessionDetail["session"]["status"]): SessionDetail {
+function detail(
+  sessionId: string,
+  status?: SessionDetail["session"]["status"],
+  extra: SessionSummary[] = [],
+): SessionDetail {
   const journal = events(sessionId);
   const waiting = sessionId === WAIT_ID;
-  const summary = summaryOf(sessionId)!;
+  const summary = summaryOf(sessionId, extra)!;
   return {
     session: status ? { ...summary, status } : summary,
     analysis_yaml: "analysis_yaml: rnaseq-de\nsamples: 12\n",
@@ -155,9 +190,15 @@ export interface Stub {
 
 export async function stubApi(
   page: Page,
-  options: { authenticated?: boolean; status?: SessionDetail["session"]["status"] } = {},
+  options: {
+    authenticated?: boolean;
+    status?: SessionDetail["session"]["status"];
+    /** Adds a finished conversation (no plan, no report) to the fixtures. */
+    conversation?: boolean;
+  } = {},
 ): Promise<Stub> {
   const unhandled: string[] = [];
+  const extra = options.conversation ? [CONVERSATION] : [];
   const json = (route: Route, body: unknown, status = 200): Promise<void> =>
     route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
 
@@ -185,8 +226,8 @@ export async function stubApi(
     if (pathname === "/sessions") {
       if (method === "POST") return json(route, { session_id: DONE_ID });
       return json(route, {
-        items: data.sessions,
-        total: data.sessions.length,
+        items: [...data.sessions, ...extra],
+        total: data.sessions.length + extra.length,
         limit: 60,
         offset: 0,
       });
@@ -247,7 +288,7 @@ export async function stubApi(
     // Two-segment session route the leaf regex below cannot see.
     if (pathname.endsWith("/goal/close")) return json(route, { phase: "complete" });
 
-    if (sessionId && !summaryOf(sessionId)) {
+    if (sessionId && !summaryOf(sessionId, extra)) {
       unhandled.push(`${method} ${pathname} (unknown session)`);
       return json(route, { detail: "session not found" }, 404);
     }
@@ -264,8 +305,8 @@ export async function stubApi(
         case "state":
           return json(route, {
             session_id: sessionId,
-            status: summaryOf(sessionId)?.status ?? "done",
-            updated_at: summaryOf(sessionId)?.updated_at ?? null,
+            status: summaryOf(sessionId, extra)?.status ?? "done",
+            updated_at: summaryOf(sessionId, extra)?.updated_at ?? null,
             last_seq: journal.at(-1)?.seq ?? 0,
             event_count: journal.length,
             pending: sessionId === WAIT_ID ? data.pending : null,
@@ -335,7 +376,7 @@ export async function stubApi(
         case "reject":
           return json(route, { status: "ok" });
         case undefined:
-          return json(route, detail(sessionId, options.status));
+          return json(route, detail(sessionId, options.status, extra));
         default:
           // The stub contract ("every API call must be stubbed"): an unknown
           // leaf is a fixture gap, so it is recorded and refused with a 404 —

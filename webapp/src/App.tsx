@@ -183,10 +183,6 @@ export function App() {
   }, [state.auth?.authenticated]);
 
   useEffect(() => {
-    document.documentElement.dataset.density = state.density;
-  }, [state.density]);
-
-  useEffect(() => {
     return () => {
       document.body.style.overflow = "";
       document.querySelector<HTMLElement>(".main")?.removeAttribute("inert");
@@ -447,13 +443,6 @@ export function App() {
         run: () => setTheme(theme === "dark" ? "light" : "dark"),
       },
       {
-        id: "density",
-        group: "Настройки",
-        label: state.density === "comfortable" ? "Компактная плотность" : "Комфортная плотность",
-        icon: "settings",
-        run: () => actions.setDensity(state.density === "comfortable" ? "compact" : "comfortable"),
-      },
-      {
         id: "schedule",
         group: "Действия",
         label: "Запуск по расписанию",
@@ -492,8 +481,10 @@ export function App() {
         run: () => setConfirmStop(true),
       });
     }
-    return list;
-  }, [status, theme, state.density, navigate, stop, openSettings, openShortcuts]);
+    // A conversation has no report: the command would open an empty inspector
+    // (and ask the server for a 404). Tokens stay — they exist for a chat too.
+    return fold.analysis === false ? list.filter((command) => command.id !== "report") : list;
+  }, [status, theme, fold.analysis, navigate, stop, openSettings, openShortcuts]);
 
   useHotkeys(
     {
@@ -544,9 +535,9 @@ export function App() {
     setAnnouncement(parts.join(". "));
   }, [title, status, state.tab, view]);
 
-  // A conversation has only the transcript. If a deep link or a previous tab
-  // points at the report of a chat, move back to the chat instead of showing
-  // an empty inspector.
+  // A conversation has the transcript and its token usage. A deep link or a
+  // previous tab that points at a report/observations of a chat moves back to
+  // the chat instead of showing an empty inspector.
   useEffect(() => {
     // Wait for the journal: an empty fold is "unknown", not "chat". A chat
     // with a deep-linked report tab is moved back once its events arrive.
@@ -554,7 +545,7 @@ export function App() {
       view === "sessions" &&
       fold.analysis === false &&
       state.events.length > 0 &&
-      state.tab !== "transcript"
+      (state.tab === "report" || state.tab === "observations")
     ) {
       void actions.setTab("transcript");
     }
@@ -814,8 +805,6 @@ export function App() {
           state={state}
           theme={theme}
           onTheme={setTheme}
-          density={state.density}
-          onDensity={(density) => actions.setDensity(density)}
           onShortcuts={() => {
             setSettings(false);
             setShortcuts(true);

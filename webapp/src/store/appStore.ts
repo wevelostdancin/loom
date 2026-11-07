@@ -39,8 +39,6 @@ export interface Toast {
   tone: "info" | "success" | "error";
 }
 
-export type Density = "comfortable" | "compact";
-
 /** Live events kept in memory (the journal replay is capped at 5 000 too). */
 const MAX_LIVE_EVENTS = 5000;
 
@@ -76,15 +74,6 @@ function storedNumber(key: string, fallback: number, min: number, max: number): 
   }
 }
 
-function storedDensity(): Density {
-  if (typeof window === "undefined") return "comfortable";
-  try {
-    return window.localStorage?.getItem("loom-density") === "compact" ? "compact" : "comfortable";
-  } catch {
-    return "comfortable";
-  }
-}
-
 export interface AppState {
   booted: boolean;
   auth: AuthMe | null;
@@ -110,7 +99,6 @@ export interface AppState {
   tab: TabKey;
   sidebarOpen: boolean;
   sidebarWidth: number;
-  density: Density;
   paletteOpen: boolean;
   report: string | null;
   reportLoading: boolean;
@@ -151,7 +139,6 @@ const initial: AppState = {
   tab: "transcript",
   sidebarOpen: false,
   sidebarWidth: storedNumber("loom-sidebar-w", 280, 264, 420),
-  density: storedDensity(),
   paletteOpen: false,
   report: null,
   reportLoading: false,
@@ -385,7 +372,6 @@ export const actions = {
       ...initial,
       booted: true,
       sidebarWidth: getState().sidebarWidth,
-      density: getState().density,
     });
     writeHash(null, "transcript");
   },
@@ -469,15 +455,6 @@ export const actions = {
     set({ sidebarWidth: next });
     try {
       window.localStorage?.setItem("loom-sidebar-w", String(next));
-    } catch {
-      // Persistence is a convenience; the in-memory value still applies.
-    }
-  },
-
-  setDensity(density: Density): void {
-    set({ density });
-    try {
-      window.localStorage?.setItem("loom-density", density);
     } catch {
       // Persistence is a convenience; the in-memory value still applies.
     }
@@ -732,7 +709,12 @@ export const actions = {
     const generation = openGeneration;
     set({ tab });
     writeHash(sessionId, tab);
-    if (tab === "report" && !getState().report) await actions.loadReport();
+    if (tab === "report" && !getState().report) {
+      // Only ask the server when a report can exist: a conversation has none,
+      // and a 404 per click surfaces as a console error for no reason.
+      const current = getState().current;
+      if (current?.session.has_report) await actions.loadReport();
+    }
     if (tab === "cost" && !getState().cost && sessionId) {
       try {
         const cost = await api.cost(sessionId);

@@ -143,9 +143,9 @@
   --loom-control-sm: 28px;
   --loom-control-md: 32px;
   --loom-control-lg: 36px;
-  /* Contract: every interactive target is ≥ 44×44 (--loom-touch) in compact
-     and touch contexts; --loom-control-* stays the visual size, the hit zone
-     grows around it. */
+  /* Contract: every interactive target is ≥ 44×44 (--loom-touch) in touch
+     contexts; --loom-control-* stays the visual size, the hit zone grows
+     around it. */
   --loom-touch: 44px;
   --loom-list-row: 60px;
   --loom-row-y: 8px;
@@ -154,15 +154,6 @@
   --loom-t-glide: 220ms;
   --loom-t-flash: 600ms;
   --loom-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-/* Compact density scales vertical rhythm only, never type. */
-:root[data-density="compact"] {
-  --loom-row-y: 4px;
-  --loom-list-row: 52px;
-  --loom-sp-4: 12px;
-  --loom-sp-5: 18px;
-  --loom-sp-6: 24px;
 }
 
 /* ===================== DARK (default) ================================= */

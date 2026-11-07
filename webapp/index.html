@@ -12,8 +12,6 @@
         try {
           const theme = localStorage.getItem("loom-theme");
           if (theme === "light" || theme === "dark") root.dataset.theme = theme;
-          const density = localStorage.getItem("loom-density");
-          if (density === "compact" || density === "comfortable") root.dataset.density = density;
         } catch {
           /* storage blocked: stay on the dark default */
         }

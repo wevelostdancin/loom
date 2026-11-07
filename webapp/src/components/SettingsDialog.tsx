@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { api } from "../api/client";
 import type { LlmSettingsView, RetentionManifest } from "../api/types";
-import type { AppState, Density } from "../store/appStore";
+import type { AppState } from "../store/appStore";
 import { actions } from "../store/appStore";
 import { Icon } from "./Icons";
 
@@ -10,16 +10,12 @@ export function SettingsDialog({
   state,
   theme,
   onTheme,
-  density,
-  onDensity,
   onShortcuts,
   onClose,
 }: {
   state: AppState;
   theme: "dark" | "light";
   onTheme: (theme: "dark" | "light") => void;
-  density: Density;
-  onDensity: (density: Density) => void;
   onShortcuts: () => void;
   onClose: () => void;
 }) {
@@ -173,7 +169,7 @@ export function SettingsDialog({
         <div className="dialog-body">
           <section className="settings-section">
             <div className="settings-label">Внешний вид</div>
-            <p className="settings-help">Тема и плотность интерфейса.</p>
+            <p className="settings-help">Тема интерфейса.</p>
             <div className="settings-row">
               <div className="segmented" role="group" aria-label="Тема">
                 <button
@@ -191,26 +187,6 @@ export function SettingsDialog({
                   onClick={() => onTheme("light")}
                 >
                   Светлая
-                </button>
-              </div>
-            </div>
-            <div className="settings-row">
-              <div className="segmented" role="group" aria-label="Плотность">
-                <button
-                  type="button"
-                  data-active={density === "comfortable"}
-                  aria-pressed={density === "comfortable"}
-                  onClick={() => onDensity("comfortable")}
-                >
-                  Комфорт
-                </button>
-                <button
-                  type="button"
-                  data-active={density === "compact"}
-                  aria-pressed={density === "compact"}
-                  onClick={() => onDensity("compact")}
-                >
-                  Компакт
                 </button>
               </div>
             </div>
