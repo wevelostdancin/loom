@@ -2915,11 +2915,18 @@ class SessionRunnerService:
             on_usage=on_usage,
             transcript=transcript,
             on_message=sink,
+            # Streaming answer chunks to the UI (spec §1.1); the transcript
+            # settles one final message, deltas stay ephemeral in the client.
+            on_delta=lambda d: self._publish_delta(session_id, d),
             compact_tokens=self.config.agent_compact_tokens,
             compact_tail_tokens=self.config.agent_compact_tail_tokens,
             prune_tool_chars=self.config.agent_prune_tool_chars,
             summarizer=summarize,
         ).decide
+
+    def _publish_delta(self, session_id: str, text_delta: str) -> None:
+        """One streaming answer chunk to the UI (spec §1.1); sink returns None."""
+        self.events.publish(session_id, "answer_delta", {"text_delta": text_delta})
 
     def _pause_for_profile(self, session_id: str, report: ProfileReport) -> None:
         """Manual mode: show the profile report and wait for the human (§3.3)."""
