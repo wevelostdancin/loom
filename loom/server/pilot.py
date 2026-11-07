@@ -254,8 +254,9 @@ def build_pilot_router(
             mode="reproduce",
             actor=_actor(config),
             pipeline_name=paper.analysis.pipeline,
-            # A demo reproduction is a planned graph run, never the agent loop.
-            runtime="graph",
+            # A demo reproduction is an explicit manifest: the deterministic
+            # driver runs it, never the agent loop.
+            runtime="agent",
         )
         if not store.claim_task_and_enqueue(
             session_id, task_text=None, analysis_yaml=None, priority=0

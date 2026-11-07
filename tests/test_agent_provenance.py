@@ -12,7 +12,6 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -720,7 +719,7 @@ def test_finish_without_an_exit_code_does_not_publish_done(env: Env, monkeypatch
     try:
         service._finish(
             env.session_id,
-            SimpleNamespace(values={"run_result": {"run_id": "r1"}}),
+            {"run_result": {"run_id": "r1"}},
             _context(env),
         )
     finally:
@@ -741,7 +740,7 @@ def test_finish_with_a_failed_plan_status_does_not_publish_done(env: Env, monkey
     try:
         service._finish(
             env.session_id,
-            SimpleNamespace(values={"run_result": {"exit_code": None, "plan_status": "failed"}}),
+            {"run_result": {"exit_code": None, "plan_status": "failed"}},
             _context(env),
         )
     finally:
@@ -770,16 +769,14 @@ def test_a_graph_session_without_a_trace_does_not_reach_done(env: Env) -> None:
     try:
         service._finish(
             env.session_id,
-            SimpleNamespace(
-                values={
-                    "run_result": {
-                        "run_id": "r1",
-                        "work_dir": record.work_dir,
-                        "exit_code": 0,
-                        "plan_status": "succeeded",
-                    }
+            {
+                "run_result": {
+                    "run_id": "r1",
+                    "work_dir": record.work_dir,
+                    "exit_code": 0,
+                    "plan_status": "succeeded",
                 }
-            ),
+            },
             _context(env),
         )
     finally:
@@ -808,16 +805,14 @@ def test_a_graph_session_without_a_trace_does_not_reach_done(env: Env) -> None:
     try:
         control_service._finish(
             control,
-            SimpleNamespace(
-                values={
-                    "run_result": {
-                        "run_id": "r2",
-                        "work_dir": control_record.work_dir,
-                        "exit_code": 0,
-                        "plan_status": "succeeded",
-                    }
+            {
+                "run_result": {
+                    "run_id": "r2",
+                    "work_dir": control_record.work_dir,
+                    "exit_code": 0,
+                    "plan_status": "succeeded",
                 }
-            ),
+            },
             _context(env, control),
         )
     finally:
@@ -841,16 +836,14 @@ def test_a_graph_session_without_a_plan_body_does_not_reach_done(env: Env) -> No
     try:
         service._finish(
             env.session_id,
-            SimpleNamespace(
-                values={
-                    "run_result": {
-                        "run_id": "r1",
-                        "work_dir": record.work_dir,
-                        "exit_code": 0,
-                        "plan_status": "succeeded",
-                    }
+            {
+                "run_result": {
+                    "run_id": "r1",
+                    "work_dir": record.work_dir,
+                    "exit_code": 0,
+                    "plan_status": "succeeded",
                 }
-            ),
+            },
             _context(env),
         )
     finally:
@@ -872,7 +865,7 @@ def test_finish_without_a_crate_key_does_not_publish_done(env: Env, monkeypatch)
     try:
         service._finish(
             env.session_id,
-            SimpleNamespace(values={"run_result": {"exit_code": 0}}),
+            {"run_result": {"exit_code": 0}},
             _context(env),
         )
     finally:
@@ -891,7 +884,7 @@ def test_finish_with_a_failed_finalizer_does_not_publish_done(env: Env, monkeypa
     try:
         service._finish(
             env.session_id,
-            SimpleNamespace(values={"run_result": {"exit_code": 0}}),
+            {"run_result": {"exit_code": 0}},
             _context(env),
         )
     finally:
@@ -920,12 +913,10 @@ def test_an_accepted_run_without_an_exit_code_is_done_with_a_warning(env: Env) -
     try:
         service._finish(
             env.session_id,
-            SimpleNamespace(
-                values={
-                    "run_result": {"run_id": "r1", "work_dir": record.work_dir},
-                    "report": "# Session report\n\ninterpreted\n",
-                }
-            ),
+            {
+                "run_result": {"run_id": "r1", "work_dir": record.work_dir},
+                "report": "# Session report\n\ninterpreted\n",
+            },
             _context(env),
         )
     finally:

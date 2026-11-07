@@ -17,9 +17,7 @@ classifiers = [
 # versions used for reproducible builds live in `uv.lock` (committed, and used by
 # the Dockerfile via `uv sync --frozen`).
 dependencies = [
-    "langgraph>=0.2,<2",
     "langchain-core>=0.3,<2",
-    "langgraph-checkpoint-sqlite>=2,<4",
     "pydantic>=2,<3",
     "fastapi>=0.115,<1",
     "httpx>=0.27,<1",
@@ -75,9 +73,6 @@ ignore = ["E501", "RUF001", "RUF002", "RUF003"]
 [tool.ruff.lint.per-file-ignores]
 # typer idiom: function calls in argument defaults (official typer pattern)
 "loom/cli/*" = ["B008"]
-# P2-10: back-compat shims re-export the renamed graph modules.
-"loom/core/graph.py" = ["F401", "F403", "F405"]
-"loom/app/graph.py" = ["F401", "F403", "F405"]
 # Tests spawn processes and assert on purpose.
 "tests/*" = ["S101", "S603", "S607"]
 "ci/*" = ["S101"]
@@ -90,7 +85,7 @@ known-first-party = ["loom", "web", "tests"]
 # stubs that mypy refuses to parse below 3.12. Runtime support stays 3.11+
 # (requires-python) and ruff's target-version enforces 3.11-compatible syntax.
 python_version = "3.12"
-# The dependency surface (langchain/langgraph/gradio/rocrate) ships partial or no
+# The dependency surface (langchain/gradio/rocrate) ships partial or no
 # annotations; their calls are checked loosely, our own modules are not.
 ignore_missing_imports = true
 disallow_untyped_defs = true

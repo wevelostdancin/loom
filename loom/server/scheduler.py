@@ -105,7 +105,6 @@ def run_due(
     store: SessionStore,
     *,
     now: datetime | None = None,
-    runtime: str = "agent",
 ) -> list[dict]:
     """Fire every due schedule once: session + enqueue + Inbox notice.
 
@@ -149,7 +148,6 @@ def run_due(
                     task_text=str(row["task_text"]),
                     mode="explore",
                     agent_mode="auto",
-                    runtime=runtime,
                 )
                 store.enqueue(session_id, _SCHEDULE_PRIORITY)
                 store.add_notification(

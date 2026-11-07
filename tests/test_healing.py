@@ -318,15 +318,16 @@ def healing_registry(tmp_path: Path):
     return RegistryIndex(root)
 
 
-def healing_nodes(
+def healing_driver(
     tmp_path: Path,
     runner: FakeHealingStepRunner,
     *,
     session: str,
     on_intervention=None,
+    state: dict | None = None,
 ):
-    """The real single-pipeline nodes on a PlanService over the tmp registry."""
-    from loom.app.session_graph import make_stage_nodes
+    """The deterministic driver on a PlanService over the tmp registry."""
+    from loom.app.plan_driver import PlanDriver
     from loom.execution.models import PlanLimits
     from loom.execution.service import PlanService
     from loom.server.store import SessionStore
@@ -349,18 +350,19 @@ def healing_nodes(
         boot_id="boot-heal",
     )
     analysis = AnalysisSpec.model_validate(yaml.safe_load(HEAL_ANALYSIS))
-    nodes = make_stage_nodes(
-        analysis,
-        registry.require_runnable("rnaseq-de-rice"),
-        None,
-        NextflowConfig(work_dir=str(tmp_path / "work")),
-        session,
+    driver = PlanDriver(
+        session_id=session,
+        analysis=analysis,
+        pipeline=registry.require_runnable("rnaseq-de-rice"),
+        reference=None,
         registry=registry,
+        chain=None,
+        nextflow_config=NextflowConfig(work_dir=str(tmp_path / "work")),
         plan_service=service,
+        state=state,
         on_intervention=on_intervention,
     )
-    state = nodes.prepare_run_fn({"messages": [], "params": {}, "error_count": 0})
-    return nodes, state, service
+    return driver, service
 
 
 # --- structured failure observation (plan §1.2) ---------------------------------------
@@ -403,109 +405,97 @@ class TestFailureObservation:
         assert payload["error_class"] == "unknown"
         assert payload["interventions"] == []
 
-    def test_run_node_failure_message_is_json_without_log_tail(self, tmp_path: Path) -> None:
-        """Integration: the message history carries the JSON observation only."""
+    def test_the_review_carries_the_json_failure_without_log_text(self, tmp_path: Path) -> None:
+        """Integration: the manual-review content carries the JSON observation only."""
         runner = FakeHealingStepRunner()  # always fails with OOM
-        nodes, state, _service = healing_nodes(tmp_path, runner, session="sess-fail-obs")
+        driver, _service = healing_driver(tmp_path, runner, session="sess-fail-obs")
 
-        result = nodes.run_pipeline_fn(state)
+        outcome = driver.run()
 
-        failure_messages = [
-            str(m.content)
-            for m in result["messages"]
-            if '"type": "pipeline_failure"' in str(m.content)
-        ]
-        assert failure_messages, "the JSON failure observation must reach the messages"
-        for message in failure_messages:
-            # Plan §2.1: the failure observation is a <observation>-wrapped
-            # JSON StageResult with the §1.2 payload inside `summary`.
-            assert message.startswith("<observation>")
-            body = json.loads(message.removeprefix("<observation>").removesuffix("</observation>"))
-            assert body["stage"] == "run"
-            assert body["status"] == "failed"
-            assert body["summary"]["error_class"] == "oom"
-        # The raw log tail text is absent from ALL messages.
-        all_contents = [str(m.content) for m in result["messages"]]
-        assert not any("Cannot allocate memory" in c for c in all_contents)
-        assert not any("Killed" in c for c in all_contents)
+        assert outcome.pending is not None
+        failure = outcome.pending["content"]["failure"]
+        assert failure["type"] == "pipeline_failure"
+        assert failure["error_class"] == "oom"
+        assert failure["exit_code"] == 137
+        assert failure["suggested_next"] == "manual_review"
+        # The raw log tail text is absent from the structured observation; the
+        # human's review card may still quote the tail under its own key.
+        rendered = json.dumps(failure)
+        assert "Cannot allocate memory" not in rendered
+        assert "Killed" not in rendered
 
 
-# --- integration: the run node accumulates interventions in the state -----------------
+# --- integration: the driver accumulates interventions in its state -------------------
 
 
-class TestRunNodeState:
-    def test_run_node_accumulates_interventions_in_state(self, tmp_path: Path) -> None:
+class TestRunState:
+    def test_the_driver_accumulates_interventions_in_state(self, tmp_path: Path) -> None:
         runner = FakeHealingStepRunner()  # always fails with OOM
-        nodes, state, service = healing_nodes(tmp_path, runner, session="sess-heal-unit")
+        driver, service = healing_driver(tmp_path, runner, session="sess-heal-unit")
 
-        result = nodes.run_pipeline_fn(state)
+        outcome = driver.run()
 
         # Two repair revisions, each one a new immutable plan revision.
         assert [call["kind"] for call in runner.calls] == ["pipeline", "repair", "repair"]
-        assert len(result["interventions"]) == 2
-        assert result["interventions"][0]["strategy"] == "oom"
-        assert result["hitl_pending"]["type"] == "manual_review"
-        assert result["hitl_pending"]["content"]["interventions"] == result["interventions"]
-        assert result["run_result"]["exit_code"] == 137
+        values = outcome.values
+        assert len(values["interventions"]) == 2
+        assert values["interventions"][0]["strategy"] == "oom"
+        assert outcome.pending is not None
+        assert outcome.pending["type"] == "manual_review"
+        assert outcome.pending["content"]["interventions"] == values["interventions"]
+        assert values["run_result"]["exit_code"] == 137
         assert service.active() is not None and service.active().created_by == "repair"
 
-    def test_run_node_success_observation_is_json_stage_result(self, tmp_path: Path) -> None:
-        """Plan §2.1: the run node emits a <observation>-wrapped JSON StageResult."""
+    def test_a_successful_run_projects_its_run_result(self, tmp_path: Path) -> None:
         runner = FakeHealingStepRunner(fail_times=0)  # succeeds on the first launch
-        nodes, state, _service = healing_nodes(tmp_path, runner, session="sess-run-obs")
+        driver, _service = healing_driver(tmp_path, runner, session="sess-run-obs")
 
-        result = nodes.run_pipeline_fn(state)
+        outcome = driver.run()
 
-        last = str(result["messages"][-1].content)
-        assert last.startswith("<observation>")
-        body = json.loads(last.removeprefix("<observation>").removesuffix("</observation>"))
-        assert body["stage"] == "run"
-        assert body["status"] == "ok"
-        assert body["summary"]["exit_code"] == 0
-        assert body["summary"]["run_id"] == state["run_id"]
+        assert outcome.finished
+        assert outcome.values["run_result"]["exit_code"] == 0
+        assert outcome.values["run_result"]["run_id"] == outcome.values["run_id"]
 
-    def test_agent_retry_appends_failure_message_once(self, tmp_path: Path) -> None:
+    def test_the_failure_observation_lands_once(self, tmp_path: Path) -> None:
         """T11.3: the failure text lands once, however many attempts failed.
 
-        Intent change (Task 6b): the legacy healing loop + agent retries became
-        one repair-revision loop, so a still-failing run launches the step three
-        times (the first attempt plus two repairs), not five. The contract this
-        test pins - one failure observation, never a duplicate - is unchanged.
+        The repair-revision loop launches the step three times (the first
+        attempt plus two repairs); the contract this test pins — one failure
+        observation, never a duplicate — is unchanged.
         """
         runner = FakeHealingStepRunner()  # always fails with OOM → identical log tail
-        nodes, state, _service = healing_nodes(tmp_path, runner, session="sess-retry-dedup")
+        driver, _service = healing_driver(tmp_path, runner, session="sess-retry-dedup")
 
-        result = nodes.run_pipeline_fn(state)
+        outcome = driver.run()
 
-        failure_messages = [
-            str(m.content)
-            for m in result["messages"]
-            if '"type": "pipeline_failure"' in str(m.content)
-        ]
-        assert len(failure_messages) == 1
+        assert outcome.pending is not None
+        assert len(outcome.values["interventions"]) == 2
+        assert "failure" in outcome.pending["content"]
         assert len(runner.calls) == 3
 
     def test_successful_heal_resets_error_count(self, tmp_path: Path) -> None:
         """Audit №5: a healed run (exit_code=0) resets the error counter."""
         runner = FakeHealingStepRunner(fail_times=1)
-        nodes, state, _service = healing_nodes(tmp_path, runner, session="sess-heal-reset")
-        state["error_count"] = 2
+        driver, _service = healing_driver(
+            tmp_path, runner, session="sess-heal-reset", state={"error_count": 2}
+        )
 
-        result = nodes.run_pipeline_fn(state)
+        outcome = driver.run()
 
-        assert result["run_result"]["exit_code"] == 0
-        assert result["error_count"] == 0
+        assert outcome.values["run_result"]["exit_code"] == 0
+        assert outcome.values["error_count"] == 0
 
     def test_failed_run_keeps_error_count(self, tmp_path: Path) -> None:
         """A still-failing run must not reset the error counter."""
         runner = FakeHealingStepRunner()  # always fails with OOM
-        nodes, state, _service = healing_nodes(tmp_path, runner, session="sess-heal-nofail")
-        state["error_count"] = 2
+        driver, _service = healing_driver(
+            tmp_path, runner, session="sess-heal-nofail", state={"error_count": 2}
+        )
 
-        result = nodes.run_pipeline_fn(state)
+        outcome = driver.run()
 
-        assert result["run_result"]["exit_code"] == 137
-        assert result["error_count"] == 2
+        assert outcome.values["run_result"]["exit_code"] == 137
+        assert outcome.values["error_count"] == 2
 
 
 # --- integration: session lifecycle --------------------------------------------------

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from typing import ClassVar
 
 import pytest
 from fastapi.testclient import TestClient
@@ -69,13 +68,7 @@ def test_the_sse_event_carries_the_interaction_kind(tmp_path) -> None:
     service = SessionRunnerService(store, config)
     store.create_session("s1", source="interactive")
 
-    class _Snapshot:
-        values: ClassVar[dict] = {
-            "hitl_pending": {"type": "manual_review", "content": {"reason": "x"}}
-        }
-        next: ClassVar[tuple[str, ...]] = ("approve_manual_review",)
-
-    service._record_hitl("s1", _Snapshot())
+    service._record_pending("s1", {"type": "manual_review", "content": {"reason": "x"}})
 
     events = [event for event in service.events.replay("s1") if event.kind == "hitl_pending"]
     assert len(events) == 1

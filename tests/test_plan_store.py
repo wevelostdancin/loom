@@ -236,10 +236,10 @@ def test_active_for_session_returns_the_activated_revision_not_the_latest_row(
 
 
 def test_create_session_persists_the_runtime_marker_atomically(store: SessionStore) -> None:
-    store.create_session("graph", source="interactive")
+    store.create_session("default", source="interactive")
     store.create_session("agent", source="interactive", runtime="agent")
 
-    assert store.get_session("graph")["runtime"] == "graph"
+    assert store.get_session("default")["runtime"] == "agent"
     assert store.get_session("agent")["runtime"] == "agent"
     with pytest.raises(ValueError, match="runtime"):
         store.create_session("bogus", source="interactive", runtime="worker")
@@ -416,7 +416,9 @@ def test_concurrent_initialization_on_an_old_database_does_not_race_migrations(
         assert {"manifest_dir", "agent_mode", "runtime", "active_plan_id"} <= columns
         assert {"active_plan_revision"} <= columns
         legacy = check.execute("SELECT runtime FROM sessions WHERE session_id='legacy'").fetchone()
-        assert legacy["runtime"] == "graph"
+        # The removed graph runtime's stored marker is migrated to the one
+        # runtime there is (v3 migration), so no row points at a dead module.
+        assert legacy["runtime"] == "agent"
         version = check.execute("SELECT version FROM schema_version WHERE id = 1").fetchone()
         assert version["version"] >= 1
     finally:

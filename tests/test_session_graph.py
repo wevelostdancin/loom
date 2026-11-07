@@ -1,26 +1,30 @@
-"""Session graph hard-configuration failures (WP1 selector path).
+"""Hard-configuration failures of the planned path.
 
 An empty pipeline registry is a configuration error (typo'd
 ``--registry-path``, a container without ``pipelines/``), not a "no pipeline
-fits" verdict: the session must end ``failed`` with an actionable message
-instead of silently answering via the code-executing agent path.
+fits" verdict: an explicit manifest naming a pipeline that is not there fails
+the session with an actionable message, before any launch.
 """
 
 from __future__ import annotations
 
 import time
 
+import pytest
 from langchain_core.messages import AIMessage
 
 from loom.core.config import LoomConfig
+from loom.queue.worker import run_once
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
 from tests.support.fake_step_runner import FakeStepRunner
-from tests.test_runner_service import executed_nodes
 
-#: Exact actionable message required for the empty-registry configuration error.
-EMPTY_REGISTRY_MESSAGE = "pipeline registry is empty — check LOOM_REGISTRY_PATH"
+#: A manifest naming a pipeline that the empty registry cannot resolve.
+MANIFEST = (
+    "schema_version: 1\npipeline: rnaseq-de-rice\nsession: s\n"
+    "inputs: {}\nparameters: {}\nfollow_up: null\n"
+)
 
 
 def wait_for_status(
@@ -37,30 +41,40 @@ def wait_for_status(
     raise AssertionError(f"status did not reach {statuses}: last={status!r}")
 
 
-def test_empty_registry_fails_session_with_actionable_message(tmp_path) -> None:
-    """Empty registry → ``failed`` + actionable error, never an agent answer."""
+def make_service(tmp_path):
     registry_dir = tmp_path / "pipelines"
     registry_dir.mkdir()
     config = LoomConfig(db_path=str(tmp_path / "loom.db"), registry_path=str(registry_dir))
     store = SessionStore(config.db_path)
-    # The classifier must never be reached: a hard configuration error is
-    # detected before any LLM call.
-    llm = FakeLLM([AIMessage(content='{"pipeline": null, "rationale": "unused"}')])
     runner = FakeStepRunner(trace=True)
-    service = SessionRunnerService(store, config, llm=llm, step_runner=runner)
-    session_id = "sess-empty-registry"
-    # Text-only session → the selector path (analysis.pipeline is None).
-    store.create_session(session_id, source="interactive", task_text="compute mean and std")
+    service = SessionRunnerService(
+        store,
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>unused</solution>")]),
+        step_runner=runner,
+    )
+    return config, store, service, runner
 
-    service.start_session(session_id)
 
-    assert wait_for_status(store, session_id, {"failed"}) == "failed"
-    errors = [event for event in service.events.replay(session_id) if event.kind == "error"]
-    assert errors, "the configuration error must be published as an error event"
-    assert EMPTY_REGISTRY_MESSAGE in errors[-1].payload["error"]
-    assert store.get_pending(session_id) is None  # no HITL pause either
-    steps = executed_nodes(service, session_id)
-    assert "generate" not in steps  # no agent-only answer
-    assert "run_pipeline" not in steps
-    assert llm.calls == []  # hard configuration error → no classification call
+def test_an_unknown_pipeline_is_an_actionable_error(tmp_path) -> None:
+    """The registry miss names the pipeline and the registry root to check."""
+    _config, store, service, _runner = make_service(tmp_path)
+    store.create_session("sess-empty-registry", source="interactive", analysis_yaml=MANIFEST)
+
+    with pytest.raises(ValueError, match="check LOOM_REGISTRY_PATH") as excinfo:
+        service.start_session("sess-empty-registry")
+
+    assert "rnaseq-de-rice" in str(excinfo.value)
+
+
+def test_the_worker_marks_the_session_failed_without_a_launch(tmp_path) -> None:
+    """The queue path turns the configuration error into a failed session."""
+    config, store, service, runner = make_service(tmp_path)
+    store.create_session("sess-empty-registry", source="interactive", analysis_yaml=MANIFEST)
+    store.enqueue("sess-empty-registry", 0)
+
+    assert run_once(store, service, config) is True
+
+    assert wait_for_status(store, "sess-empty-registry", {"failed"}) == "failed"
+    assert store.get_pending("sess-empty-registry") is None  # no HITL pause either
     assert runner.calls == []

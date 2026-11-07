@@ -278,11 +278,12 @@ def test_worker_startup_redrives_session_left_running(
     """A crash after the atomic claim must not consume a slot forever.
 
     The queue row is gone and the session is ``running``; worker startup runs
-    the same recovery the API lifespan uses, and a session with no checkpoint
-    is marked ``failed`` (which frees the slot).
+    the same recovery the API lifespan uses, and the drive re-enters the
+    deterministic plan (nothing had been written yet), so the slot frees with a
+    finished session.
     """
     config.nextflow.max_concurrent_runs = 1
-    runner = BlockingRunner()
+    runner = FakeStepRunner(trace=True)
     service = make_service(store, config, runner)
     session_id = uuid.uuid4().hex
     store.create_session(session_id, source="interactive", analysis_yaml=analysis_yaml("crash"))
@@ -304,8 +305,8 @@ def test_worker_startup_redrives_session_left_running(
     worker_loop(store, service, config, stop_event=stop_event, interval_s=FAST_INTERVAL_S)
 
     assert resumed == [session_id]
-    assert wait_for_status(store, session_id, {"failed"}) == "failed"
-    assert runner.started == []
+    assert wait_for_status(store, session_id, {"done", "failed"}, timeout=30.0) == "done"
+    assert [call["pipeline"] for call in runner.calls] == ["rnaseq-de-rice"]
 
 
 def test_worker_startup_recovery_is_best_effort(
@@ -431,7 +432,7 @@ def test_cancel_batch_running_cancels_nextflow(
     runner = BlockingRunner()
     service = make_service(store, config, runner)
     # The creator declares the runtime, like the API batch route does.
-    batch = create_batch(store, [analysis_yaml("r1")], runtimes=["graph"])
+    batch = create_batch(store, [analysis_yaml("r1")])
     session_id = batch.session_ids[0]
     run_once(store, service, config)
     assert store.get_session(session_id)["status"] == "running"

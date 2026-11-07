@@ -546,7 +546,6 @@ class TestAgentOnlyRocrate:
 
     def _snapshot(self) -> Any:
         """Final graph state of an answer-only session (code + answer in history)."""
-        from types import SimpleNamespace
 
         from langchain_core.messages import AIMessage, HumanMessage
 
@@ -561,12 +560,10 @@ class TestAgentOnlyRocrate:
             AIMessage(content="<observation>rows=3</observation>"),
             AIMessage(content="<solution>There are 3 rows.</solution>"),
         ]
-        return SimpleNamespace(
-            values={
-                "messages": messages,
-                "report": "# Session report\n\nThere are 3 rows.\n",
-            }
-        )
+        return {
+            "messages": messages,
+            "report": "# Session report\n\nThere are 3 rows.\n",
+        }
 
     def test_agent_only_session_writes_a_facts_first_crate(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -654,7 +651,6 @@ class TestPipelineRunWithoutGroundTruth:
     def test_trace_and_params_are_kept_but_no_verdict_is_written(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pipeline_name: str
     ) -> None:
-        from types import SimpleNamespace
 
         from loom.provenance.finalize import finalize_provenance
         from loom.registry.index import RegistryIndex
@@ -683,18 +679,16 @@ class TestPipelineRunWithoutGroundTruth:
                 "1\tFASTQC\tS1\tCOMPLETED\t100\t128\t1m\n",
                 encoding="utf-8",
             )
-            snapshot = SimpleNamespace(
-                values={
-                    "messages": [],
-                    "report": f"# {pipeline_name} report\n",
-                    "run_result": {
-                        "run_id": "run-1",
-                        "work_dir": str(work_dir),
-                        "exit_code": 0,
-                    },
-                    "params": {"input": "/data/input"},
-                }
-            )
+            snapshot = {
+                "messages": [],
+                "report": f"# {pipeline_name} report\n",
+                "run_result": {
+                    "run_id": "run-1",
+                    "work_dir": str(work_dir),
+                    "exit_code": 0,
+                },
+                "params": {"input": "/data/input"},
+            }
 
             finalize_provenance(
                 store,
@@ -725,7 +719,6 @@ class TestPipelineRunWithoutGroundTruth:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """QC is not execution-only: no outputs still yields qc_unverifiable."""
-        from types import SimpleNamespace
 
         from loom.provenance.finalize import finalize_provenance
         from loom.registry.index import RegistryIndex
@@ -744,14 +737,12 @@ class TestPipelineRunWithoutGroundTruth:
             analysis = AnalysisSpec(
                 schema_version=1, pipeline="qc-fastq", session=session_id, inputs={}
             )
-            snapshot = SimpleNamespace(
-                values={
-                    "messages": [],
-                    "report": "# QC report\n",
-                    "run_result": {"run_id": "run-qc", "work_dir": str(tmp_path), "exit_code": 0},
-                    "outputs": {},
-                }
-            )
+            snapshot = {
+                "messages": [],
+                "report": "# QC report\n",
+                "run_result": {"run_id": "run-qc", "work_dir": str(tmp_path), "exit_code": 0},
+                "outputs": {},
+            }
 
             finalize_provenance(
                 store,

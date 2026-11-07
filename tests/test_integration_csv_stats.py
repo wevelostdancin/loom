@@ -1,21 +1,18 @@
 """Integration test: "compute CSV statistics" end-to-end without Biomed (T0.6).
 
-Proves the loom core (tech-spec §2.3 step 8) works as a whole, with no
-Biomed layer and no real LLM API:
+Proves the loom core (tech-spec §2.3 step 8) works as a whole, with no Biomed
+layer and no real LLM API:
 
-- a scripted FakeLLM emits an ``<execute>`` block with pure-stdlib Python
-  (csv + statistics) that reads a CSV and prints mean/std, then a
-  ``<solution>``;
-- the real ``execute`` from [loom/core/execution.py](loom/core/execution.py)
+- a scripted decider emits one ``run_python`` call with pure-stdlib Python
+  (csv + statistics) that reads a CSV and prints mean/std, then a final answer;
+- the real sandboxed Python tool from [loom/agent/tools/code.py](loom/agent/tools/code.py)
   runs the code in the persistent REPL;
-- the graph runs through ``run()`` with a MemorySaver checkpointer and all
-  HITL flags off;
-- the final state contains the observation with the printed statistics and
-  a ``<solution>`` whose numbers match the expected mean/std (computed in
-  the test with the same stdlib functions);
-- thread_id == session_id (verified via ``graph.get_state``);
-- importing loom.core.agent_graph / loom.core.execution / loom.mcp.client in a
-  clean subprocess never loads any ``biomni.*`` module.
+- the agent loop drives the session through the service (the one runtime);
+- the durable transcript contains the tool observation with the printed
+  statistics and the final answer whose numbers match the expected mean/std
+  (computed in the test with the same stdlib functions);
+- importing the loom core in a clean subprocess never loads any ``biomni.*``
+  module.
 """
 
 import csv
@@ -25,12 +22,12 @@ import sys
 from pathlib import Path
 
 from langchain_core.messages import AIMessage
-from langgraph.checkpoint.memory import MemorySaver
 
-from loom.core.agent_graph import HitlConfig, build_graph, run
-from loom.core.execution import ExecutionContext, execute
-from loom.core.prompts.system import SYSTEM_PROMPT
-from loom.core.sandbox import SandboxPolicy
+from loom.agent.loop import ModelDecision
+from loom.agent.transcript import TOOL, TranscriptStore
+from loom.core.config import LoomConfig
+from loom.server.runner_service import SessionRunnerService
+from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -61,31 +58,10 @@ def _expected_stats() -> tuple[float, float]:
     return statistics.mean(values), statistics.stdev(values)
 
 
-def _passthrough(state):
-    """Stage no-op (T14: build_graph stage fns are required now)."""
-    return state
-
-
-def _make_graph(llm: FakeLLM, execute_fn=execute):
-    return build_graph(
-        llm=llm,
-        system_prompt=SYSTEM_PROMPT,
-        execute_fn=execute_fn,  # real sandboxed code execution
-        run_pipeline_fn=_passthrough,  # no pipeline in this scenario
-        select_pipeline_fn=_passthrough,
-        plan_fn=_passthrough,
-        prepare_params_fn=_passthrough,
-        interpret_fn=_passthrough,
-        checkpointer=MemorySaver(),  # sqlite arrives in T0.11
-        hitl_config=HitlConfig(),  # all approval flags off
-    )
-
-
-def test_csv_stats_end_to_end(tmp_path):
-    """Full loop: prompt → execute (real REPL) → solution, no Biomed, no API."""
+def test_csv_stats_end_to_end(tmp_path, monkeypatch):
+    """Full loop: task → run_python (real sandbox) → final answer, no Biomed."""
     csv_path = _make_csv(tmp_path)
     expected_mean, expected_std = _expected_stats()
-
     execute_code = (
         "import csv, statistics\n"
         f'with open("{csv_path}") as f:\n'
@@ -97,60 +73,72 @@ def test_csv_stats_end_to_end(tmp_path):
         'print(f"STD={std:.6f}")\n'
     )
     solution_text = (
-        f"Descriptive statistics of the 'value' column: "
+        "Descriptive statistics of the 'value' column: "
         f"mean={expected_mean:.6f}, std={expected_std:.6f}."
     )
-    llm = FakeLLM(
+    config = LoomConfig(
+        db_path=str(tmp_path / "loom.db"),
+        artifact_root=str(tmp_path / "runs"),
+        data_roots=[str(tmp_path)],
+        agent_max_steps=5,
+    )
+    store = SessionStore(config.db_path)
+    store.create_session(
+        SESSION_ID,
+        source="test",
+        task_text="Посчитай описательную статистику по CSV",
+        data_dir=str(tmp_path),
+        mode="explore",
+    )
+    service = SessionRunnerService(
+        store,
+        config,
+        llm=FakeLLM([AIMessage(content="unused: the decider is scripted")]),
+    )
+    decisions = iter(
         [
-            AIMessage(content=f"Thinking...\n<execute>\n{execute_code}\n</execute>"),
-            AIMessage(content=f"Done.\n<solution>{solution_text}</solution>"),
+            ModelDecision(
+                thought="посчитаю статистику",
+                tool="run_python",
+                arguments={"code": execute_code},
+                tool_call_id="call-1",
+            ),
+            ModelDecision(thought="готово", final=solution_text),
         ]
     )
-    # The CSV is outside the default sandbox workspace; explicitly allow the
-    # test directory as a read-only root, mirroring a mounted data volume.
-    context = ExecutionContext(
-        SandboxPolicy(read_roots=(tmp_path,), workspace=tmp_path / "sandbox")
+    monkeypatch.setattr(
+        service,
+        "_build_decider",
+        lambda session_id, task, registry: lambda observations: next(decisions),
     )
-    graph = _make_graph(
-        llm, lambda code, timeout_s: execute(code, timeout_s=timeout_s, context=context)
+    try:
+        service._execute_inner(SESSION_ID, "start")
+        assert store.get_session(SESSION_ID)["status"] == "done"
+        entries = TranscriptStore(store).load(SESSION_ID)
+        events = service.events.replay(SESSION_ID)
+    finally:
+        service.shutdown()
+        store.close()
+
+    # The run_python step really ran: the observation carries the printed stats.
+    observation = next(
+        entry for entry in entries if entry.role == TOOL and "MEAN=" in entry.content
     )
+    assert f"MEAN={expected_mean:.6f}" in observation.content
+    assert f"STD={expected_std:.6f}" in observation.content
 
-    updates = list(run(graph, SESSION_ID, "Посчитай описательную статистику по CSV"))
-
-    # The generate → execute → generate → interpret chain really ran
-    executed_nodes = [next(iter(u)) for u in updates]
-    assert "generate" in executed_nodes
-    assert "execute" in executed_nodes
-    assert "interpret" in executed_nodes
-
-    # Final state via the checkpointer, thread_id == session_id
-    state = graph.get_state({"configurable": {"thread_id": SESSION_ID}})
-    contents = [str(m.content) for m in state.values["messages"]]
-
-    # The execute step really ran: observation contains the printed stats
-    observation = next(c for c in contents if "<observation>" in c)
-    assert f"MEAN={expected_mean:.6f}" in observation
-    assert f"STD={expected_std:.6f}" in observation
-
-    # The final state contains a <solution> with the expected numbers
-    solution = next(c for c in contents if "<solution>" in c)
-    assert f"{expected_mean:.6f}" in solution
-    assert f"{expected_std:.6f}" in solution
-
-    # The FakeLLM consumed exactly the two scripted responses
-    assert len(llm.calls) == 2
-
-    # Session isolation: another thread_id sees no state
-    other = graph.get_state({"configurable": {"thread_id": "other-session"}})
-    assert other.values is None or not other.values.get("messages")
+    # The terminal event carries the final answer with the expected numbers.
+    done = next(event for event in events if event.kind == "done")
+    assert f"{expected_mean:.6f}" in done.payload["final"]
+    assert f"{expected_std:.6f}" in done.payload["final"]
 
 
 def test_loom_imports_do_not_pull_biomni():
     """Importing the loom core in a clean interpreter loads no biomni.* modules."""
     probe = (
         "import sys\n"
-        "import loom.core.agent_graph, loom.core.execution, loom.mcp.client\n"
-        "assert 'loom.core.agent_graph' in sys.modules\n"
+        "import loom.agent.loop, loom.core.execution, loom.mcp.client\n"
+        "assert 'loom.agent.loop' in sys.modules\n"
         "biomni_loaded = [m for m in sys.modules if m.startswith('biomni')]\n"
         "assert not biomni_loaded, f'biomni modules loaded: {biomni_loaded}'\n"
         "print('ok')\n"

@@ -122,16 +122,8 @@ def test_qc_verdicts_are_separate_from_reproducibility() -> None:
     assert missing.verdict is Verdict.QC_UNVERIFIABLE
 
 
-def _qc_state(tmp_path: Path, *, approved: bool = False) -> dict:
-    """A fresh session state: prepare_run fixes the run context and the plan."""
-    return {
-        "messages": [],
-        **({"qc_approved": True} if approved else {}),
-    }
-
-
-def _preflight_nodes(tmp_path: Path, metrics: dict, *, calls: list | None = None):
-    from loom.app.session_graph import make_stage_nodes
+def _preflight_driver(tmp_path: Path, metrics: dict, *, calls: list | None = None):
+    from loom.app.plan_driver import PlanDriver
     from loom.core.config import NextflowConfig
     from loom.execution.executor import StepExecution
     from loom.execution.models import PlanLimits, RunState
@@ -187,17 +179,29 @@ def _preflight_nodes(tmp_path: Path, metrics: dict, *, calls: list | None = None
         owner_instance_id="owner-qc",
         boot_id="boot-qc",
     )
-    nodes = make_stage_nodes(
-        analysis,
-        pipeline,
-        None,
-        config,
+    from loom.registry.references import ReferenceEntry
+
+    driver = PlanDriver(
         session_id="qc-gate",
+        analysis=analysis,
+        pipeline=pipeline,
+        # The main pipeline requires a reference; a pinned one keeps the policy
+        # check out of the way (the fake runner never reads the reference).
+        reference=ReferenceEntry(
+            organism="Oryza_sativa",
+            assembly="IRGSP-1.0",
+            source="Ensembl Plants",
+            source_release="release 59",
+            sha256="a" * 64,
+            annotation_quality="high",
+        ),
         registry=registry,
-        preflight_qc=True,
+        chain=None,
+        nextflow_config=config,
         plan_service=service,
+        preflight_qc=True,
     )
-    return nodes, calls
+    return driver, calls
 
 
 def test_preflight_qc_passes_without_a_gate(tmp_path: Path) -> None:
@@ -208,13 +212,12 @@ def test_preflight_qc_passes_without_a_gate(tmp_path: Path) -> None:
         "duplication_rate": 0.2,
         "adapter_contamination": 0.01,
     }
-    nodes, calls = _preflight_nodes(tmp_path, metrics)
-    state = nodes.prepare_run_fn(_qc_state(tmp_path))
+    driver, calls = _preflight_driver(tmp_path, metrics)
 
-    result = nodes.qc_preflight_fn(state)
+    outcome = driver.run()
 
-    assert result.get("hitl_pending") is None
-    assert result["qc_preflight"]["verdict"] == "qc_pass"
+    assert outcome.pending is None
+    assert outcome.values["qc_preflight"]["verdict"] == "qc_pass"
     assert calls and calls[0][0] == "qc-fastq"
 
 
@@ -226,17 +229,21 @@ def test_preflight_qc_pauses_for_bad_data_and_human_override_skips(tmp_path: Pat
         "duplication_rate": 0.9,
         "adapter_contamination": 0.2,
     }
-    nodes, calls = _preflight_nodes(tmp_path, metrics)
-    state = nodes.prepare_run_fn(_qc_state(tmp_path))
+    driver, calls = _preflight_driver(tmp_path, metrics)
 
-    result = nodes.qc_preflight_fn(state)
+    outcome = driver.run()
 
-    assert result["hitl_pending"]["type"] == "qc_gate"
-    assert result["hitl_pending"]["content"]["verdict"] == "qc_fail"
+    assert outcome.pending is not None
+    assert outcome.pending["type"] == "qc_gate"
+    assert outcome.pending["content"]["verdict"] == "qc_fail"
+    # The main pipeline never started while the gate was open.
+    assert [pipeline for pipeline, _ in calls] == ["qc-fastq"]
 
-    approved = nodes.qc_preflight_fn({**result, "qc_approved": True})
-    assert approved.get("hitl_pending") is None
-    assert len(calls) == 1
+    approved = driver.run(approved_type="qc_gate", qc_approved=True)
+
+    assert approved.pending is None
+    # The preflight ran once; the approved gate lets the main pipeline run.
+    assert [pipeline for pipeline, _ in calls] == ["qc-fastq", "rnaseq-de-rice"]
 
 
 def test_duplication_threshold_is_an_upper_bound() -> None:

@@ -15,6 +15,7 @@ from langchain_core.messages import AIMessage
 import loom
 import loom.server.api as api_module
 import loom.server.events as events_module
+from loom.agent.loop import ModelDecision
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.queue.worker import run_once, start_worker_thread
 from loom.server.api import create_app
@@ -369,14 +370,12 @@ def test_submit_task_file_expected_results_without_manifest_422(
     assert "manifest" in response.json()["detail"].lower()
 
 
-def test_submit_task_text_only_runs_selector_path(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    """T11.6: text-only submission is accepted and runs the selector (WP1).
+def test_submit_task_text_only_runs_the_agent(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """T11.6: text-only submission is accepted and runs the agent loop.
 
-    create_session already stores task_text-only sessions; submit_task now
-    accepts them too (the old 422 "selector not implemented" is obsolete) —
-    the worker dispatches them through the selector path end-to-end.
+    create_session already stores task_text-only sessions; submit_task accepts
+    them too (the old 422 "selector not implemented" is obsolete) — the worker
+    dispatches them to the one interactive runtime end-to-end.
     """
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
@@ -413,11 +412,14 @@ expected_outputs:
         explore_requires_pipeline_approval=False,
     )
     app = create_app(config)
-    selector_json = '{"pipeline": "rnaseq-de-rice", "rationale": "rna-seq DE"}'
-    responses = [AIMessage(content=selector_json) for _ in range(3)]
-    responses.append(AIMessage(content="<solution>done</solution>"))
     app.state.service = SessionRunnerService(
-        app.state.store, config, llm=FakeLLM(responses), step_runner=FakeStepRunner(trace=True)
+        app.state.store,
+        config,
+        llm=FakeLLM([AIMessage(content="ok")]),
+        step_runner=FakeStepRunner(trace=True),
+    )
+    app.state.service._build_decider = lambda *args: (  # type: ignore[method-assign]
+        lambda observations: ModelDecision(thought="готово", final="ok")
     )
     client = TestClient(app)
 

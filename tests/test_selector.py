@@ -10,7 +10,6 @@ returns to the select stage.
 
 from __future__ import annotations
 
-import json
 import time
 from pathlib import Path
 
@@ -32,7 +31,6 @@ from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
 from tests.support.fake_step_runner import FakeStepRunner, graph_config
-from tests.test_runner_service import executed_nodes
 
 # --- fixtures -----------------------------------------------------------------
 
@@ -479,154 +477,3 @@ class TestFallback:
 
 
 # --- integration: graph + HITL ---------------------------------------------------
-
-
-class TestSelectorIntegration:
-    def test_high_confidence_runs_to_done_without_hitl(self, tmp_path) -> None:
-        _config, store, service, runner, _llm, analysis = make_selector_service(
-            tmp_path, [JSON_RNASEQ] * 3
-        )
-        session_id = "sess-sel-high"
-        store.create_session(
-            session_id,
-            source="interactive",
-            task_text="differential expression of rice RNA-seq fastq data",
-            analysis_yaml=ANALYSIS_SELECTOR_YAML,
-        )
-
-        service.start_session(session_id, analysis)
-
-        assert wait_for_status(store, session_id, {"done"}) == "done"
-        assert store.get_pending(session_id) is None
-        assert len(runner.calls) == 1
-        steps = executed_nodes(service, session_id)
-        assert "select_pipeline" in steps
-        assert "approve_pipeline_choice" not in steps  # confident choice → no gate
-
-    def test_low_confidence_waits_hitl_then_approve_fixes_choice(self, tmp_path) -> None:
-        # Plan §1.3: the explicit null first pass escalates (one call);
-        # the split vote falls back to HITL.
-        _config, store, service, runner, _llm, analysis = make_selector_service(
-            tmp_path, [JSON_NULL, JSON_RNASEQ, JSON_METAG]
-        )
-        session_id = "sess-sel-low"
-        task_text = "16S amplicon profiling of fastq reads"
-        store.create_session(
-            session_id,
-            source="interactive",
-            task_text=task_text,
-            analysis_yaml=ANALYSIS_SELECTOR_YAML,
-        )
-
-        service.start_session(session_id, analysis)
-
-        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
-        pending = store.get_pending(session_id)
-        assert pending["type"] == "pipeline_choice"
-        content = json.loads(pending["content"])
-        assert content["task"] == task_text
-        assert 1 <= len(content["candidates"]) <= 3
-        assert "metagenomics-16s" in content["candidates"]
-
-        # Approving a fallback without a choice is rejected; the session stays paused.
-        with pytest.raises(ValueError, match="requires content"):
-            service.approve(session_id, "pipeline_choice")
-        assert store.get_session(session_id)["status"] == "waiting_hitl"
-
-        # Approve with the human's choice → the graph continues to done.
-        service.approve(session_id, "pipeline_choice", content={"pipeline": "metagenomics-16s"})
-        assert wait_for_status(store, session_id, {"done"}) == "done"
-        assert len(runner.calls) == 1
-        assert "approve_pipeline_choice" in executed_nodes(service, session_id)
-
-    def test_reject_returns_to_select_then_approve_completes(self, tmp_path) -> None:
-        # Plan §1.3: first select is a split vote → fallback; after the reject
-        # the re-select runs another split vote (explicit null + names) and
-        # pauses once more.
-        _config, store, service, _runner, llm, analysis = make_selector_service(
-            tmp_path,
-            [JSON_NULL, JSON_RNASEQ, JSON_METAG, JSON_NULL, JSON_RNASEQ, JSON_METAG],
-        )
-        session_id = "sess-sel-reject"
-        store.create_session(
-            session_id,
-            source="interactive",
-            task_text="some bioinformatics task",
-            analysis_yaml=ANALYSIS_SELECTOR_YAML,
-        )
-        service.start_session(session_id, analysis)
-        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
-        calls_after_first_select = len(llm.calls)
-
-        service.reject(session_id, "pipeline_choice", comment="try the other pipeline")
-
-        # The select stage re-runs (selector called again) and pauses again.
-        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
-        assert len(llm.calls) > calls_after_first_select
-        # The reject comment reached the selector prompt as user feedback.
-        assert any("try the other pipeline" in str(call) for call in llm.calls)
-
-        service.approve(session_id, "pipeline_choice", content={"pipeline": "rnaseq-de-rice"})
-        assert wait_for_status(store, session_id, {"done"}) == "done"
-
-    def test_no_pipeline_fits_answers_via_agent_without_hitl(self, tmp_path) -> None:
-        """All-null selector vote → agent-only answer path, no HITL, ``done``.
-
-        The session is outside the pipeline contour: the graph skips the
-        pipeline stages, the generate/execute loop answers directly and
-        ``interpret`` renders the report (``LoomConfig.agent_fallback_enabled``).
-        """
-        # NUM_SAMPLES explicit nulls feed the selector (one call each); the
-        # appended ``<solution>`` terminates the agent loop.
-        _config, store, service, runner, _llm, analysis = make_selector_service(
-            tmp_path, [JSON_NULL] * NUM_SAMPLES
-        )
-        session_id = "sess-sel-nopipe"
-        store.create_session(
-            session_id,
-            source="interactive",
-            task_text="compute mean and std of 2,4,4,4,5,5,7,9",
-            analysis_yaml=ANALYSIS_SELECTOR_YAML,
-        )
-
-        service.start_session(session_id, analysis)
-
-        assert wait_for_status(store, session_id, {"done"}) == "done"
-        assert store.get_pending(session_id) is None  # no HITL pause
-        steps = executed_nodes(service, session_id)
-        assert "select_pipeline" in steps
-        assert "generate" in steps
-        assert "run_pipeline" not in steps  # pipeline stages skipped
-        assert "interpret" in steps
-        assert runner.calls == []  # no pipeline was launched
-
-    def test_agent_fallback_disabled_pauses_for_hitl(self, tmp_path) -> None:
-        """Safety flag off → the same all-null vote pauses at ``pipeline_choice``."""
-        config, store, service, _runner, _llm, analysis = make_selector_service(
-            tmp_path, [JSON_NULL] * NUM_SAMPLES
-        )
-        config.agent_fallback_enabled = False
-        session_id = "sess-sel-nopipe-off"
-        store.create_session(
-            session_id,
-            source="interactive",
-            task_text="compute mean and std",
-            analysis_yaml=ANALYSIS_SELECTOR_YAML,
-        )
-
-        service.start_session(session_id, analysis)
-
-        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
-        pending = store.get_pending(session_id)
-        assert pending["type"] == "pipeline_choice"
-
-    def test_selector_requires_task_text(self, tmp_path) -> None:
-        _config, store, service, _runner, _llm, analysis = make_selector_service(
-            tmp_path, [JSON_RNASEQ] * 3
-        )
-        session_id = "sess-sel-no-task"
-        store.create_session(session_id, source="interactive", analysis_yaml=ANALYSIS_SELECTOR_YAML)
-
-        with pytest.raises(ValueError, match="task_text"):
-            service.start_session(session_id, analysis)
-        assert store.get_session(session_id)["status"] == "pending"

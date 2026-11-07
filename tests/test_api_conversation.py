@@ -21,7 +21,7 @@ from loom.server.api import create_app
 @pytest.fixture()
 def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0")
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"), agent_loop=True)
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
     return TestClient(create_app(config))
 
 
@@ -40,21 +40,24 @@ def test_an_unknown_session_is_404(client: TestClient) -> None:
     assert client.post("/sessions/nope/messages", json={"task_text": "ещё"}).status_code == 404
 
 
-def test_a_graph_session_is_not_a_conversation(client: TestClient) -> None:
+def test_a_planned_session_is_not_a_conversation(client: TestClient) -> None:
     store = client.app.state.store
     store.create_session(
         "s1",
         source="test",
         task_text="manifest",
-        mode="explore",
-        runtime="graph",
+        analysis_yaml=(
+            "schema_version: 1\npipeline: rnaseq-de-rice\nsession: s1\n"
+            "inputs: {}\nparameters: {}\nfollow_up: null\n"
+        ),
+        mode="reproduce",
     )
     store.update_status("s1", "done")
 
     response = client.post("/sessions/s1/messages", json={"task_text": "ещё"})
 
     assert response.status_code == 409
-    assert "only agent sessions" in response.json()["detail"]
+    assert "planned session" in response.json()["detail"]
 
 
 def test_a_message_during_the_drive_is_queued_and_delivered_at_the_next_step(

@@ -114,7 +114,7 @@ def test_an_at_schedule_fires_once(tmp_path: Path) -> None:
 def test_the_queue_worker_tick_fires_due_schedules(tmp_path: Path) -> None:
     """The tick lives in the durable worker: one run_once pass fires what is due."""
     store = make_store(tmp_path)
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"), agent_loop=True)
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
     create(store, kind="at", at="2020-01-01T00:00:00+00:00", task_text="прогони qc")
     started: list[str] = []
     service = SimpleNamespace(

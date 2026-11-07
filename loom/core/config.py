@@ -180,17 +180,12 @@ class LoomConfig:
     pilot_admission: bool = False
 
     #: Agent profiling (docs/agent-auto.md §3.1): measure the input folder and
-    #: publish a report before the graph. Off by default so the legacy path is
-    #: untouched until the auto-mode surface lands.
+    #: publish a report before the drive. Off by default.
     agent_profiling: bool = False
     #: How the agent reports: "auto" runs to the end and reports once,
     #: "manual" pauses after the profile and after every step, "explore"
     #: researches first and gates run_plan behind an approval.
     agent_mode: str = "auto"
-    #: Run the tool-calling loop instead of the legacy graph (docs/agent-auto.md
-    #: §4). On by default: the agent is the interactive runtime. Set
-    #: LOOM_AGENT_LOOP=0 only while draining legacy graph sessions.
-    agent_loop: bool = True
     #: Caps of the tool-calling loop; 0 = unlimited (cost is a report, not a
     #: gate). The anti-loop guards (repeats, no-progress) always stay on.
     agent_max_steps: int = 0
@@ -408,14 +403,6 @@ class LoomConfig:
                 "no",
                 "off",
             }
-        env_agent_loop = os.getenv("LOOM_AGENT_LOOP")
-        if env_agent_loop is not None:
-            self.agent_loop = env_agent_loop.strip().lower() not in {
-                "0",
-                "false",
-                "no",
-                "off",
-            }
         env_max_steps = os.getenv("LOOM_AGENT_MAX_STEPS")
         if env_max_steps:
             self.agent_max_steps = int(env_max_steps)
@@ -583,7 +570,6 @@ class LoomConfig:
             "explore_requires_pipeline_approval": self.explore_requires_pipeline_approval,
             "pilot_admission": self.pilot_admission,
             "agent_profiling": self.agent_profiling,
-            "agent_loop": self.agent_loop,
             "agent_max_steps": self.agent_max_steps,
             "agent_max_usd": self.agent_max_usd,
             "agent_max_minutes": self.agent_max_minutes,

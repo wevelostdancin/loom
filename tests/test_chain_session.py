@@ -3,8 +3,8 @@
 The manifest names the chain explicitly (``chain: <id>``): with two chains of
 the same data kind there is no honest automatic choice, so the id is the
 operator's decision (docs/superpowers/specs/2026-11-04-planned-execution-design.md).
-These tests pin the execution contract, the progress percent, the per-step
-provenance and the failure semantics.
+These tests pin the deterministic driver's execution contract, the progress
+percent, the per-step provenance and the failure semantics.
 """
 
 from __future__ import annotations
@@ -12,14 +12,13 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
-from loom.app.session_graph import make_stage_nodes
+from loom.app.plan_driver import Gates, PlanDriver
 from loom.chains.registry import load_chain_by_id
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.execution.executor import StepExecution
@@ -137,13 +136,8 @@ class ChainRunner:
 RUN_ID = "sess-chain-1-20260101T000000-deadbeef"
 
 
-def chain_state(tmp_path: Path) -> dict:
-    """A fresh session state: prepare_run fixes run_id/work_dir and the plan."""
-    return {"messages": [], "params": {}, "error_count": 0}
-
-
 def make_plan_service(registry: RegistryIndex, runner: ChainRunner, tmp_path: Path) -> PlanService:
-    """The session PlanService the chain node executes through."""
+    """The session PlanService the driver executes through."""
     config = NextflowConfig(work_dir=str(tmp_path / "work"), max_concurrent_runs=2)
     store = SessionStore(str(tmp_path / "loom.db"))
     store.create_session("sess-chain-1", source="interactive")
@@ -163,39 +157,52 @@ def make_plan_service(registry: RegistryIndex, runner: ChainRunner, tmp_path: Pa
     )
 
 
-def make_nodes(
+def make_driver(
     registry: RegistryIndex,
     runner: ChainRunner,
     tmp_path: Path,
     *,
     progress: list[dict] | None = None,
+    gates: Gates | None = None,
     analysis: AnalysisSpec = ANALYSIS,
-):
+    state: dict | None = None,
+    plan_service: PlanService | None = None,
+) -> PlanDriver:
     chain = load_chain_by_id(registry.path, "demo")
-    return make_stage_nodes(
-        analysis,
-        registry.require_runnable(chain.steps[0].pipeline),
-        None,
-        NextflowConfig(work_dir=str(tmp_path / "work"), max_concurrent_runs=2),
-        "sess-chain-1",
+    return PlanDriver(
+        session_id="sess-chain-1",
+        analysis=analysis,
+        pipeline=registry.require_runnable(chain.steps[0].pipeline),
+        reference=None,
         registry=registry,
         chain=chain,
+        nextflow_config=NextflowConfig(work_dir=str(tmp_path / "work"), max_concurrent_runs=2),
+        plan_service=plan_service or make_plan_service(registry, runner, tmp_path),
+        gates=gates,
         data_dir=str(tmp_path / "data"),
+        state=state,
         on_progress=(progress.append if progress is not None else None),
-        plan_service=make_plan_service(registry, runner, tmp_path),
     )
+
+
+def drive(driver: PlanDriver, **kwargs) -> dict:
+    """Run to completion, approving every gate the manifest asks for."""
+    outcome = driver.run(**kwargs)
+    while outcome.pending is not None:
+        outcome = driver.run(approved_type=str(outcome.pending["type"]))
+    assert outcome.finished
+    return outcome.values
 
 
 def test_a_two_step_chain_reports_fifty_then_hundred_percent(tmp_path: Path) -> None:
     registry = write_registry(tmp_path / "pipelines")
     runner = ChainRunner()
     progress: list[dict] = []
-    nodes = make_nodes(registry, runner, tmp_path, progress=progress)
-    state = nodes.prepare_run_fn(chain_state(tmp_path))
+    driver = make_driver(registry, runner, tmp_path, progress=progress)
 
-    result = nodes.run_pipeline_fn(state)
+    values = drive(driver)
 
-    run_result = result["run_result"]
+    run_result = values["run_result"]
     assert run_result["exit_code"] == 0
     assert run_result["chain"] == "demo"
     assert [step["id"] for step in run_result["steps"]] == ["a", "b"]
@@ -223,17 +230,20 @@ def test_a_two_step_chain_reports_fifty_then_hundred_percent(tmp_path: Path) -> 
         "percent": 50,
     }
     assert progress[1]["step"] == "b"
+    # The report names the chain steps the driver ran.
+    assert "## Chain steps" in values["report"]
+    assert "`a`" in values["report"] and "`b`" in values["report"]
 
 
 def test_a_required_step_failure_skips_dependents_and_fails_the_run(tmp_path: Path) -> None:
     registry = write_registry(tmp_path / "pipelines")
     runner = ChainRunner(fail=frozenset({"step-a"}))
     progress: list[dict] = []
-    nodes = make_nodes(registry, runner, tmp_path, progress=progress)
+    driver = make_driver(registry, runner, tmp_path, progress=progress)
 
-    result = nodes.run_pipeline_fn(nodes.prepare_run_fn(chain_state(tmp_path)))
+    values = drive(driver)
 
-    run_result = result["run_result"]
+    run_result = values["run_result"]
     assert run_result["exit_code"] == 1
     assert [(step["id"], step["status"]) for step in run_result["steps"]] == [
         ("a", "failed"),
@@ -254,13 +264,12 @@ def test_an_optional_step_failure_keeps_the_chain_going(tmp_path: Path) -> None:
         ],
     )
     runner = ChainRunner(fail=frozenset({"step-a"}))
-    nodes = make_nodes(registry, runner, tmp_path)
+    driver = make_driver(registry, runner, tmp_path)
 
-    state = nodes.prepare_run_fn(chain_state(tmp_path))
-    run_result = nodes.run_pipeline_fn(state)["run_result"]
+    values = drive(driver)
 
-    assert run_result["exit_code"] == 0
-    assert [(step["id"], step["status"]) for step in run_result["steps"]] == [
+    assert values["run_result"]["exit_code"] == 0
+    assert [(step["id"], step["status"]) for step in values["run_result"]["steps"]] == [
         ("a", "failed"),
         ("b", "ok"),
     ]
@@ -272,16 +281,26 @@ def test_an_optional_step_failure_keeps_the_chain_going(tmp_path: Path) -> None:
 def test_re_entry_reuses_the_finished_steps_instead_of_relaunching(tmp_path: Path) -> None:
     registry = write_registry(tmp_path / "pipelines")
     runner = ChainRunner()
-    nodes = make_nodes(registry, runner, tmp_path)
-    state = nodes.prepare_run_fn(chain_state(tmp_path))
+    driver = make_driver(registry, runner, tmp_path)
 
-    first = nodes.run_pipeline_fn(state)
-    second = nodes.run_pipeline_fn(state)
+    values = drive(driver)
+    # A restart resumes from the run phase: the stored revision is loaded and
+    # its succeeded RunRecords are reused (frozen output hashes match), so no
+    # second launch happens and no second plan is compiled.
+    resumed = dict(values)
+    resumed["phase"] = "run"
+    second = drive(
+        make_driver(
+            registry,
+            runner,
+            tmp_path,
+            state=resumed,
+            plan_service=driver._service,
+        )
+    )
 
-    # A resumed node executes the same stored plan: the succeeded RunRecords
-    # are reused (frozen output hashes match), so no second launch happens.
     assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
-    assert second["run_result"]["steps"] == first["run_result"]["steps"]
+    assert second["run_result"]["steps"] == values["run_result"]["steps"]
 
 
 def test_finalize_aggregates_every_step_trace_into_one_crate(tmp_path: Path) -> None:
@@ -335,7 +354,7 @@ def test_finalize_aggregates_every_step_trace_into_one_crate(tmp_path: Path) -> 
         events,
         config,
         session_id,
-        SimpleNamespace(values=values),
+        values,
         (ANALYSIS, pipeline, registry),
     )
 

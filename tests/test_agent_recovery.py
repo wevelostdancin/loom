@@ -37,7 +37,7 @@ from loom.execution.service import PlanService
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
-from tests.support.fake_step_runner import FakeStepRunner, materialize_outputs
+from tests.support.fake_step_runner import FakeStepRunner, analysis_yaml, materialize_outputs
 from tests.test_nextflow_cancel import (
     SLEEP,
     alive,
@@ -100,7 +100,7 @@ def stored_plan(service: SessionRunnerService, session_id: str = SESSION_ID, pro
 
 def work_dir_for(service: SessionRunnerService, plan, step_id: str = "step-a", attempt: int = 1):
     """The attempt work dir the executor would use for this plan."""
-    base = Path(service._graph_config().nextflow.work_dir).resolve()
+    base = Path(service._run_config().nextflow.work_dir).resolve()
     return (
         base
         / "agent"
@@ -211,11 +211,11 @@ def test_a_resumed_agent_session_routes_on_the_runtime_marker(
     assert session is not None and session["status"] == "done"
 
 
-def test_a_resumed_graph_session_routes_on_the_marker_despite_a_plan(
+def test_a_stored_plan_does_not_change_the_route_of_a_conversation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A stored agent plan must not drag a graph session into the loop."""
-    _config, store, service, _registry = recovery_session(tmp_path, runtime="graph")
+    """The durable manifest decides the path; a stored plan never reroutes it."""
+    _config, _store, service, _registry = recovery_session(tmp_path)
     stored_plan(service)
     calls: list[str] = []
     monkeypatch.setattr(service, "_run_agent", lambda session_id: calls.append(session_id))
@@ -224,10 +224,31 @@ def test_a_resumed_graph_session_routes_on_the_marker_despite_a_plan(
     finally:
         service.shutdown()
 
+    assert calls == [SESSION_ID]
+
+
+def test_an_explicit_manifest_routes_to_the_deterministic_driver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pipeline manifest is a plan, not a conversation — even with a transcript."""
+    _config, _store, service, _registry = recovery_session(tmp_path)
+    manifest = analysis_yaml(None, session=SESSION_ID, pipeline="step-a")
+    service.store.update_task(SESSION_ID, analysis_yaml=manifest)
+    calls: list[str] = []
+    monkeypatch.setattr(service, "_run_agent", lambda session_id: calls.append(session_id))
+    planned: list[str] = []
+    monkeypatch.setattr(
+        service,
+        "_run_planned",
+        lambda session_id, *args, **kwargs: planned.append(session_id),
+    )
+    try:
+        service._execute_inner(SESSION_ID, "resume")
+    finally:
+        service.shutdown()
+
+    assert planned == [SESSION_ID]
     assert calls == []
-    # No checkpoint to resume: the graph fails closed instead of guessing.
-    session = store.get_session(SESSION_ID)
-    assert session is not None and session["status"] == "failed"
 
 
 def test_a_session_without_a_runtime_marker_stops_for_a_human(tmp_path: Path) -> None:

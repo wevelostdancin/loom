@@ -193,12 +193,11 @@ def _execute_analysis(
     the report is read from the artifact store at the end.
     """
     from loom.queue.worker import INTERACTIVE_PRIORITY, run_once
-    from loom.server.runner_service import SessionRunnerService, session_runtime
+    from loom.server.runner_service import SessionRunnerService
     from loom.server.store import SessionStore
 
-    # spec.session is a human-readable label; the session_id (checkpointer
-    # thread_id) must be unique per run so re-running the same analysis never
-    # resumes an old checkpointed thread (T7.3).
+    # spec.session is a human-readable label; the session_id must be unique per
+    # run so re-running the same analysis never resumes an old session (T7.3).
     session_id = f"{spec.session}-{uuid.uuid4().hex[:8]}"
     store = SessionStore(config.db_path)
     service = None
@@ -220,15 +219,6 @@ def _execute_analysis(
             mode="reproduce" if spec.pipeline else "explore",
             actor=config.actor,
             pipeline_name=spec.pipeline,
-            # The CLI declares the runtime the same way the API does.
-            # `loom run` is never interactive: every manifest (including the
-            # selector path) drives deterministically on the graph.
-            runtime=session_runtime(
-                config,
-                agent_mode=config.agent_mode,
-                chain=spec.chain,
-                explicit=True,
-            ),
         )
         store.enqueue(session_id, INTERACTIVE_PRIORITY)
         run_once(store, service, config)  # worker dispatch — same as the server

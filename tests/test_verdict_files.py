@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from loom.app.session_graph import _extract_metric_outputs
 from loom.core.config import LoomConfig
 from loom.provenance.expected import load_expected_results
 from loom.provenance.finalize import finalize_provenance
+from loom.provenance.outputs import extract_metric_outputs
 from loom.provenance.verdict import Verdict, compute_verdict
 from loom.registry.enums import AnalysisType
 from loom.registry.index import RegistryIndex
@@ -187,7 +186,7 @@ class TestFinalizeFailedRun:
             EventBus(store),
             config,
             "sess-no-metrics",
-            SimpleNamespace(values={"outputs": {}}),
+            {"outputs": {}},
             (analysis, pipeline, RegistryIndex(ROOT / "pipelines")),
             manifest_dir=tmp_path,
         )
@@ -223,13 +222,13 @@ def _finalize(
     store = SessionStore(str(tmp_path / "loom.db"))
     store.create_session(session_id, source="interactive")
     events = EventBus(store)
-    snapshot = SimpleNamespace(values={"outputs": outputs, **(values_extra or {})})
+    values = {"outputs": outputs, **(values_extra or {})}
     finalize_provenance(
         store,
         events,
         config,
         session_id,
-        snapshot,
+        values,
         (analysis, pipeline, RegistryIndex(ROOT / "pipelines")),
         manifest_dir=tmp_path,
     )
@@ -281,7 +280,7 @@ class TestAmpliseqPipelineMetric:
             tmp_path / "results" / "taxonomy" / "taxonomy.tsv",
             "feature_id\tgenus\nF1\tBacillus\nF2\tPseudomonas\nF3\tRhizobium\n",
         )
-        outputs = _extract_metric_outputs(spec, tmp_path)
+        outputs = extract_metric_outputs(spec, tmp_path)
         assert outputs["taxa_genus"] == ["Bacillus", "Pseudomonas", "Rhizobium"]
         _write(tmp_path / "genera.txt", "Bacillus\nPseudomonas\nRhizobium\n")
         ground_truth = load_expected_results(ExpectedResults(taxa_genus="genera.txt"), tmp_path)

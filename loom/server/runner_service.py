@@ -1,33 +1,25 @@
-"""Session execution service: runs the agent graph for a session (WP2, §2).
+"""Session execution service: runs one session on its one runtime (WP2, §2).
 
-Bridges the HTTP API / CLI to [loom/core/agent_graph.py](loom/core/agent_graph.py):
+Two execution paths, one execution core:
 
-- builds the graph per session: LLM (factory or injected), system prompt,
-  code executor, real Nextflow runner node, ``SqliteSaver`` checkpointer,
-  HITL gates from ``analysis.yaml`` (``hitl.approve_*``) or
-  ``LoomConfig.hitl_defaults``;
-- runs the graph in a background thread pool (the graph streams
-  synchronously — a thread executor is the consistent choice, plan §2 WP2);
-- maintains the session lifecycle in the durable
-  [loom/server/store.py](loom/server/store.py):
-  ``pending → running → waiting_hitl | done | failed``;
-- on ``interrupt_before`` records the pending HITL point (type + content
-  JSON) in the ``hitl_pending`` table and pauses (``waiting_hitl``);
-- approve/reject resume the graph from the checkpoint
-  (``thread_id = session_id``); reject writes ``reject_comment`` into the
-  state first — the approve node turns it into a HumanMessage (§4);
-- graceful shutdown of Nextflow (§13.1): the ``prepare_run`` node fixes
-  ``run_id``/``work_dir`` and the active plan revision in the checkpointed
-  state BEFORE the run node blocks on the process; on restart
-  :meth:`SessionRunnerService.resume_running_sessions` re-drives sessions that
-  were ``running``, and an open RunRecord owned by the dead boot pauses the
-  session for a human instead of launching a second run (adoption is Task 8).
+- an interactive session runs the agent loop ([loom/agent/loop.py](loom/agent/loop.py));
+- a session whose durable manifest names an explicit pipeline or a chain runs
+  the deterministic driver ([loom/app/plan_driver.py](loom/app/plan_driver.py)),
+  which compiles a plan and executes it through this session's PlanService.
+
+This service owns the session lifecycle in the durable
+[loom/server/store.py](loom/server/store.py)
+(``pending → running → waiting_hitl | done | failed``), the per-session
+PlanService (compile -> save -> execute), the execution lease and crash
+recovery, HITL pauses (``hitl_pending`` + ``waiting_hitl``), and the
+provenance finalizer that writes the report and the RO-Crate before a terminal
+status.
 
 Step events are accumulated in an in-memory per-session log and published
 through the WP3 event bus ([loom/server/events.py](loom/server/events.py)):
-``stage``/``agent_step`` per graph node update, ``pipeline_progress`` from a
-background ``tail_trace`` poller during the Nextflow run (§8),
-``hitl_pending`` on HITL pauses, ``error``/``done`` on terminal states.
+``stage``/``agent_step`` per stage or tool step, ``pipeline_progress`` from
+the trace poller during a Nextflow run (§8), ``hitl_pending`` on HITL pauses,
+``error``/``done`` on terminal states.
 """
 
 from __future__ import annotations
@@ -47,7 +39,6 @@ from typing import Any
 
 import yaml
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_core.runnables import RunnableConfig
 
 from loom.agent.budget import Budget
 from loom.agent.goals import drive_message, take_round
@@ -91,18 +82,17 @@ from loom.agent.transcript import (
     reconcile,
     rewind_keep_seq,
 )
-from loom.app.checkpointer import make_checkpointer
-from loom.app.references import resolve_reference, resolve_reference_inputs
-from loom.app.session_graph import (
-    RunResult,
-    build_session_graph,
-    make_stage_nodes,
+from loom.app.plan_driver import (
+    STATE_FACT,
+    DriverOutcome,
+    Gates,
+    PlanDriver,
     progress_payload,
 )
+from loom.app.references import resolve_reference, resolve_reference_inputs
 from loom.chains.registry import load_chain_by_id
-from loom.core.agent_graph import AgentState, HitlConfig
 from loom.core.config import LoomConfig
-from loom.core.execution import ExecutionContext, make_execute_fn
+from loom.core.execution import ExecutionContext
 from loom.core.hitl import pending_payload
 from loom.core.sandbox import sandbox_policy_for
 from loom.decision.preflight import admission_decision
@@ -133,7 +123,7 @@ from loom.execution.recovery import (
     recover_session,
 )
 from loom.execution.service import PlanService
-from loom.explore.models import POLICY_VERSION, ChainSpec, Decision, DecisionAction
+from loom.explore.models import POLICY_VERSION, Decision, DecisionAction
 from loom.intake.profile import build_profile
 from loom.intake.profiling import profile_dataset
 from loom.intake.report import ProfileReport
@@ -159,14 +149,10 @@ from loom.server.store import COMPUTE_PROVIDER, SESSION_RUNTIMES, SessionStore
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "RunResult",
     "SessionRunnerService",
-    "build_session_graph",
-    "make_stage_nodes",
-    "session_runtime",
 ]
 
-#: Modes of driving the graph (see :meth:`SessionRunnerService._execute`).
+#: Modes of a drive (see :meth:`SessionRunnerService._execute`).
 _MODE_START = "start"
 _MODE_RESUME = "resume"
 _MODE_REJECT = "reject"
@@ -177,13 +163,6 @@ STEERABLE_STATUSES = frozenset({"running", "paused", "waiting_hitl"})
 
 #: How long rewind waits for the current drive to stop at a boundary.
 _REWIND_STOP_S = 30.0
-
-#: Hard cap on graph super-steps: LangGraph's own default (10007 in current
-#: releases) would let a misbehaving loop pay for thousands of LLM calls.
-_GRAPH_RECURSION_LIMIT = 200
-
-#: Graph nodes that are agent steps rather than pipeline stages (§8 kinds).
-_AGENT_STEP_NODES = frozenset({"generate", "execute", "self_critic"})
 
 #: Interaction kind of an admission ask, by its blocker (docs/pilot.md D10).
 _ADMISSION_KINDS = {
@@ -347,29 +326,6 @@ def _agent_mode_of(session: Mapping[str, Any] | None, default: str = "auto") -> 
     return value if value in {"auto", "manual", "explore"} else default
 
 
-def session_runtime(
-    config: LoomConfig,
-    *,
-    agent_mode: str | None,
-    chain: str | None,
-    explicit: bool = False,
-) -> str:
-    """The runtime a new session is driven by, recorded at creation/enqueue.
-
-    The agent loop owns every interactive session. An explicit deterministic
-    manifest run (reproduce, or `loom run` — the CLI is never interactive), a
-    chain, or the legacy LOOM_AGENT_LOOP=0 switch routes to the deterministic
-    graph instead. A pipeline-null manifest submitted interactively is
-    exploratory and stays on the agent. Explore is an agent mode too: it reads
-    and queries first, and gates the expensive run_plan behind an approval. The
-    decision is persisted with the row, so a resume routes on the marker instead
-    of inferring a path from a plan or a transcript (spec §4.2).
-    """
-    if explicit or chain or not config.agent_loop:
-        return "graph"
-    return "agent"
-
-
 def _runtime_of(session: Mapping[str, Any] | None) -> str | None:
     """The recorded runtime of a session, or None when it was never declared."""
     value = str((session or {}).get("runtime") or "").strip().lower()
@@ -415,7 +371,7 @@ _MAX_INTERVENTIONS_PER_RUN = 2
 
 
 class _TracedStepRunner:
-    """Run one plan step inside the session concerns the graph always had.
+    """Run one plan step inside the session concerns every drive always had.
 
     The launch itself belongs to the injected StepRunner (the real
     ``NextflowStepRunner`` in production): this wrapper only keeps the
@@ -546,30 +502,24 @@ class _ExecutionLeaseKeeper:
 
 
 class SessionRunnerService:
-    """Executes session graphs in a background thread pool (WP2).
+    """Executes one session per worker thread (WP2).
 
-    The graph streams synchronously, so execution happens on worker threads
-    (plan §2 WP2: "thread executor — консистентно с тем, как граф стримит").
-    Graph execution is serialized per session (T5.9): concurrent operations
-    on the same session run one at a time, while distinct sessions run
-    concurrently (bounded by ``max_workers``). The shared ``SqliteSaver``
-    serializes its own sqlite access internally.
+    A drive is synchronous, so execution happens on worker threads. Drives are
+    serialized per session (T5.9): concurrent operations on the same session
+    run one at a time, while distinct sessions run concurrently (bounded by
+    ``max_workers``).
 
     Args:
         store: Durable session store.
         config: Loom configuration.
-        checkpointer: LangGraph checkpointer; None → ``SqliteSaver`` on
-            ``config.db_path`` (created lazily).
         llm: Chat model; None → built lazily via
             [loom/llm/factory.py](loom/llm/factory.py) on first run.
         execute_fn: Code executor; None →
             [loom/core/execution.py](loom/core/execution.py) ``execute``.
-        step_runner: Inner StepRunner of the session plans (graph and agent);
+        step_runner: Inner StepRunner of the session plans (driver and agent);
             None → the real ``NextflowStepRunner``. Tests inject a fake here;
             the session concerns (trace polling, cancel registration, snapshot
             verification) are always applied around it.
-        self_critic: Insert the self-critic node after generate.
-
     """
 
     def __init__(
@@ -577,11 +527,9 @@ class SessionRunnerService:
         store: SessionStore,
         config: LoomConfig,
         *,
-        checkpointer: Any = None,
         llm: Any = None,
         execute_fn: Callable[[str, int], Any] | None = None,
         step_runner: StepRunner | None = None,
-        self_critic: bool = False,
         max_workers: int = 2,
         events: EventBus | None = None,
         trace_interval_s: float = _TRACE_INTERVAL_S,
@@ -590,16 +538,9 @@ class SessionRunnerService:
         self.config = config
         self.events = events or EventBus(store)
         self._trace_interval_s = trace_interval_s
-        self._injected_checkpointer = checkpointer
-        # T5.4: one owned SqliteSaver per service, created lazily on first
-        # graph build and reused; closed in shutdown(). An injected
-        # checkpointer belongs to the caller and is never closed here.
-        # ``None`` or a live SqliteSaver created lazily on first use.
-        self._checkpointer: Any = None
         self._injected_llm = llm
         self._injected_execute_fn = execute_fn
         self._injected_step_runner = step_runner
-        self._self_critic = self_critic
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="loom-session"
         )
@@ -610,7 +551,7 @@ class SessionRunnerService:
         self._exec_contexts: dict[str, ExecutionContext] = {}
         # WP7 (§9.1 batch cancel): session_id → run_id of the live Nextflow
         # process (set by the traced runner wrapper, popped when it returns);
-        # sessions cancelled while their graph is still draining.
+        # sessions cancelled while their drive is still draining.
         self._active_run_ids: dict[str, str] = {}
         self._cancelled: set[str] = set()
         # T5.2: per-session lock making approve/reject/start atomic
@@ -644,10 +585,10 @@ class SessionRunnerService:
     # -- public API ------------------------------------------------------------
 
     def start_session(self, session_id: str, analysis: AnalysisSpec | None = None) -> None:
-        """Launch the graph for a freshly submitted task (status → running).
+        """Launch the session's drive for a freshly submitted task.
 
         ``analysis=None`` resolves the spec from the store (T11.6: a
-        text-only session runs the selector path, WP1).
+        text-only session runs the agent loop, WP1).
 
         The queue worker already flipped the status to ``running`` in
         :meth:`SessionStore.dequeue` (atomic claim), so the status write here
@@ -680,7 +621,7 @@ class SessionRunnerService:
             self._submit(session_id, _MODE_START)
 
     def approve(self, session_id: str, type: str, content: dict | None = None) -> None:
-        """Resume a paused graph (approve semantics, §4).
+        """Resume a paused session (approve semantics, §4).
 
         For ``pipeline_choice`` after a selector fallback (WP1) the content
         must fix the human's choice — ``{"pipeline": "<registry name>"}`` —
@@ -757,21 +698,24 @@ class SessionRunnerService:
             self.store.clear_pending(session_id)
             self.store.update_status(session_id, "running")
             payload = dict(content or {})
+            # The deterministic driver records which gate the operator approved
+            # in its own durable state; the agent loop ignores the marker.
+            payload["_approved_type"] = type
             if type == "qc_gate":
                 # Human override: the QC gate is acknowledged, the main run
                 # proceeds even when the QC verdict was warn/fail.
                 payload["qc_approved"] = True
-            # Pauses that happen before the graph exists (admission, the
-            # profile report, an agent step) re-enter the start path, which is
+            # Pauses that happen before a drive starts (admission, the profile
+            # report, an agent step) re-enter the start path, which is
             # idempotent: facts already recorded are not recomputed.
-            pre_graph = {
+            pre_drive = {
                 "admission",
                 "profile_report",
                 "agent_step",
                 "effect_approval",
                 "agent_question",
             }
-            mode = _MODE_START if type in pre_graph else _MODE_RESUME
+            mode = _MODE_START if type in pre_drive else _MODE_RESUME
             self._submit(session_id, mode, approve_content=payload)
 
     def continue_session(self, session_id: str, text: str) -> None:
@@ -781,14 +725,14 @@ class SessionRunnerService:
         not a new session. The per-turn counters restart, so a new turn gets a
         fresh step/USD budget and wall clock; the costs table still accumulates
         the session total and the plan root stays with the session. Only an agent
-        session can continue; the graph is driven by manifests, not chat.
+        session can continue; a planned session is driven by its manifest, not chat.
         """
         with self._session_lock(session_id):
             session = self.store.get_session(session_id)
             if session is None:
                 raise ValueError(f"unknown session: {session_id}")
-            if _runtime_of(session) != "agent":
-                raise ValueError("only agent sessions can continue a conversation")
+            if self._planned_session(session):
+                raise ValueError("a planned session is driven by its manifest, not a conversation")
             status = str(session.get("status") or "")
             if status not in {"done", "failed", "refused", "cancelled"}:
                 raise ValueError(
@@ -884,8 +828,8 @@ class SessionRunnerService:
                 self._refuse_admission(session_id, comment)
                 return
             if type in {"profile_report", "agent_step"}:
-                # A pre-graph pause has no checkpoint to resume: rejecting it is
-                # a refusal, not a trip through the legacy graph.
+                # A pre-drive pause has no plan to resume: rejecting it is a
+                # refusal, not a trip through a removed runtime.
                 self._refuse(
                     session_id,
                     Decision(
@@ -922,8 +866,8 @@ class SessionRunnerService:
             session = self.store.get_session(session_id)
             if session is None:
                 raise ValueError(f"unknown session: {session_id}")
-            if _runtime_of(session) != "agent":
-                raise ValueError("only agent sessions support pause/resume")
+            if self._planned_session(session):
+                raise ValueError("a planned session cannot be paused mid-plan")
             status = str(session.get("status") or "")
             if status == "paused":
                 return "paused"
@@ -1043,8 +987,8 @@ class SessionRunnerService:
         session = self.store.get_session(session_id)
         if session is None:
             raise ValueError(f"unknown session: {session_id}")
-        if _runtime_of(session) != "agent":
-            raise ValueError("only agent sessions can rewind the conversation")
+        if self._planned_session(session):
+            raise ValueError("a planned session has no conversation to rewind")
         status = str(session.get("status") or "")
         if status in {"pending", "cancelled", "refused"}:
             raise ValueError(f"session {session_id} is {status!r}: there is nothing to rewind")
@@ -1273,7 +1217,7 @@ class SessionRunnerService:
             future.result(timeout=timeout)
 
     def steps(self, session_id: str) -> list[str]:
-        """Graph nodes executed so far for the session (in-memory step log)."""
+        """Stages executed so far for the session (in-memory step log)."""
         return list(self._step_log.get(session_id, []))
 
     def _is_cancelled(self, session_id: str) -> bool:
@@ -1284,7 +1228,7 @@ class SessionRunnerService:
         return session.get("status") == "cancelled"
 
     def shutdown(self, wait: bool = True) -> None:
-        """Stop the worker pool, cancel owned runs and close the checkpointer.
+        """Stop the worker pool and cancel owned runs.
 
         Shutdown acts on the durable ledger, not on the in-memory run-id map: a
         restart has no live handle, and a run a previous boot started is found by
@@ -1315,9 +1259,6 @@ class SessionRunnerService:
         for run_id in list(self._active_run_ids.values()):
             cancel_live_run(run_id)
         self._executor.shutdown(wait=wait)
-        if self._checkpointer is not None:
-            self._checkpointer.conn.close()
-            self._checkpointer = None
 
     def _sessions_with_open_runs(self) -> list[str]:
         """Sessions whose open runs shutdown must consider (durable, not in-memory).
@@ -1440,7 +1381,7 @@ class SessionRunnerService:
 
         Pending → ``cancelled`` (and dequeued); running → every open RunRecord of
         the session is stopped through its durable launch record and then the
-        session is ``cancelled``. The graph thread, if still draining, will not
+        session is ``cancelled``. The drive thread, if still draining, will not
         override the terminal status (see :meth:`_finish`).
 
         Args:
@@ -1463,7 +1404,7 @@ class SessionRunnerService:
         run_id = self._active_run_ids.get(session_id)
         if run_id is not None:
             # The traced step runner registered the plan step's live run id, so
-            # the agent path and the graph path are cancelled the same way.
+            # the agent and planned paths are cancelled the same way.
             cancel_live_run(run_id)
         # Every open RunRecord of the session is attributed to it, so an
         # operator cancel may address any of them: the durable launch record
@@ -1485,7 +1426,7 @@ class SessionRunnerService:
                     record.run_id,
                     exc_info=True,
                 )
-        # T5.8: only a graph still in flight drains through _finish (which
+        # T5.8: only a drive still in flight drains through _finish (which
         # discards the entry); pending/waiting_hitl sessions never do, so
         # recording them would grow this set without bound.
         future = self._futures.get(session_id)
@@ -1575,7 +1516,7 @@ class SessionRunnerService:
                     raise ValueError(f"session {session_id} has no analysis_yaml to run")
                 # T11.6: text-only session — the selector (WP1) picks the
                 # pipeline from task_text; a minimal spec is enough to drive
-                # the graph (same shape the queue worker relies on).
+                # the drive (same shape the queue worker relies on).
                 analysis = AnalysisSpec(
                     schema_version=SCHEMA_VERSION, session=session_id, inputs={}
                 )
@@ -1599,24 +1540,33 @@ class SessionRunnerService:
             # the plan/params/interpret nodes working unchanged.
             chain = load_chain_by_id(registry.path, analysis.chain)
             self.store.set_fact(session_id, "chain", chain.model_dump(mode="json"))
-            pipeline = registry.require_runnable(chain.steps[0].pipeline)
+            pipeline = self._require_pipeline(registry, chain.steps[0].pipeline)
             reference = self._resolve_reference(analysis, session.get("manifest_dir"))
             return analysis, pipeline, reference, registry
         if analysis.pipeline is None:
-            # Selector path (WP1, §7): the select node classifies task_text.
-            if not session.get("task_text"):
-                raise ValueError(
-                    "no explicit pipeline in analysis.yaml: the selector (WP1) "
-                    "requires task_text on the session"
-                )
-            # The manifest may still declare a reference: keep it, so a
-            # reference-requiring pipeline the selector picks can run (the
-            # graph node applies the reference policy before any launch).
+            # A manifest without a pipeline is a conversation: the agent loop
+            # answers it (there is no deterministic selector path any more).
             reference = self._resolve_reference(analysis, session.get("manifest_dir"))
             return analysis, None, reference, registry
-        pipeline = registry.require_runnable(analysis.pipeline)
+        pipeline = self._require_pipeline(registry, analysis.pipeline)
         reference = self._resolve_reference(analysis, session.get("manifest_dir"))
         return analysis, pipeline, reference, registry
+
+    @staticmethod
+    def _require_pipeline(registry: RegistryIndex, name: str) -> PipelineSpec:
+        """Resolve a runnable pipeline, or raise an actionable configuration error.
+
+        A registry miss is a deployment error (typo'd ``--registry-path``, a
+        container without ``pipelines/``), not a KeyError a caller has to
+        translate: the message names the registry root to check.
+        """
+        try:
+            return registry.require_runnable(name)
+        except KeyError:
+            raise ValueError(
+                f"pipeline {name!r} is not in the registry at {registry.path} — "
+                "check LOOM_REGISTRY_PATH"
+            ) from None
 
     def _resolve_reference(
         self, analysis: AnalysisSpec, manifest_dir: str | None = None
@@ -1651,126 +1601,20 @@ class SessionRunnerService:
             return None
         return self._resolve_reference(analysis, session.get("manifest_dir"))
 
-    def _hitl_config(self, analysis: AnalysisSpec) -> HitlConfig:
-        defaults = self.config.hitl_defaults
-        return HitlConfig(
-            approve_pipeline_choice=bool(defaults.get("approve_pipeline_choice", False)),
+    def _gates(self, analysis: AnalysisSpec) -> Gates:
+        """The manifest's HITL pauses for the deterministic driver."""
+        return Gates(
             approve_plan=analysis.hitl.approve_plan,
             approve_params=analysis.hitl.approve_params,
             approve_conclusion=analysis.hitl.approve_conclusion,
         )
 
-    def _get_checkpointer(self) -> Any:
-        """Return the graph checkpointer, reusing one SqliteSaver per service (T5.4).
-
-        An injected checkpointer is returned as-is and never closed by this
-        service; otherwise a single owned ``SqliteSaver`` is created on first
-        use and reused across every graph build (start/resume/reject).
-        """
-        if self._injected_checkpointer is not None:
-            return self._injected_checkpointer
-        if self._checkpointer is None:
-            self._checkpointer = make_checkpointer(self.config.db_path)
-        return self._checkpointer
-
-    def _build_graph(
-        self,
-        session_id: str,
-        analysis: AnalysisSpec,
-        pipeline: PipelineSpec | None,
-        reference: ReferenceEntry | None,
-        registry: RegistryIndex,
-    ) -> Any:
-        # Reference data plane (6.5): when the registry entry declares Nextflow
-        # params, resolve the verified files and feed their absolute paths into
-        # the run inputs. Without this the pipeline receives reference metadata
-        # only and silently falls back to its own default reference.
-        reference_inputs = resolve_reference_inputs(self.config, reference)
-        if reference_inputs:
-            conflicts = sorted(
-                key
-                for key, value in reference_inputs.items()
-                if key in analysis.inputs and analysis.inputs[key] != value
-            )
-            if conflicts:
-                raise ValueError(
-                    "analysis.inputs collides with the resolved reference data for "
-                    f"nextflow parameter(s): {', '.join(conflicts)}"
-                )
-            analysis = analysis.model_copy(
-                update={"inputs": {**reference_inputs, **analysis.inputs}}
-            )
-
-        llm = self._injected_llm
-        if llm is None:
-            from loom.llm.factory import get_llm
-
-            llm = get_llm(config=self.config)
-        # WP6: every LLM call of this session lands in the costs table (§11).
-        llm = self._wrap_llm_with_cost(session_id, llm)
-        # Audit №2: per-session execution context (isolated REPL namespace +
-        # plots); the graph signature stays ``(code, timeout_s)``.
-        execute_fn = self._injected_execute_fn or make_execute_fn(
-            session_id,
-            self._exec_contexts,
-            sandbox_policy=self._sandbox_policy(session_id),
-        )
-        checkpointer = self._get_checkpointer()
-
-        def _publish_intervention(record: dict) -> None:
-            """WP4: one intervention record → SSE event kind ``intervention``."""
-            self.events.publish(session_id, "intervention", record)
-
-        def _publish_progress(payload: dict[str, Any]) -> None:
-            """S6a: one finished chain step → SSE event ``pipeline_progress``."""
-            self._publish_pipeline_progress(session_id, payload)
-
-        graph_config = self._graph_config()
-        session = self.store.get_session(session_id) or {}
-        require_pipeline_approval = (
-            (session.get("mode") or "explore") == "explore"
-            and self.config.explore_requires_pipeline_approval
-            and analysis.pipeline is None
-            and pipeline is None
-        )
-        chain: ChainSpec | None = (
-            load_chain_by_id(registry.path, analysis.chain) if analysis.chain else None
-        )
-        plan_service = self._plan_service(
-            session_id,
-            session,
-            registry,
-            reference,
-            graph_config,
-        )
-
-        return build_session_graph(
-            analysis=analysis,
-            pipeline=pipeline,
-            reference=reference,
-            llm=llm,
-            execute_fn=execute_fn,
-            checkpointer=checkpointer,
-            hitl_config=self._hitl_config(analysis),
-            config=graph_config,
-            session_id=session_id,
-            self_critic=self._self_critic,
-            registry=registry,
-            on_intervention=_publish_intervention,
-            require_pipeline_approval=require_pipeline_approval,
-            preflight_qc=self.config.preflight_qc,
-            chain=chain,
-            data_dir=session.get("data_dir"),
-            on_progress=_publish_progress,
-            plan_service=plan_service,
-        )
-
-    def _graph_config(self) -> LoomConfig:
+    def _run_config(self) -> LoomConfig:
         """The config a plan run sees: the wall-clock cap on the Nextflow config.
 
         LOOM_RUN_TIMEOUT_SECONDS bounds one launch. Unset keeps the historical
         unbounded wait, but a configured cap stops a hung Nextflow from owning
-        its session slot forever. Graph and agent runs share this one value.
+        its session slot forever. Every drive shares this one value.
         """
         return dataclasses.replace(
             self.config,
@@ -1786,14 +1630,14 @@ class SessionRunnerService:
         session: Mapping[str, Any],
         registry: RegistryIndex,
         reference: ReferenceEntry | None,
-        graph_config: LoomConfig,
+        run_config: LoomConfig,
     ) -> PlanService:
         """Build the session PlanService (the only compile -> save -> execute path).
 
         The service owns the plan revisions and the RunRecords of this session.
         Its step runner is the real ``NextflowStepRunner`` (every step
         gets a child pid plus launch.json) wrapped in the session concerns the
-        graph always had: trace polling, cancel registration and snapshot
+        drive always had: trace polling, cancel registration and snapshot
         verification. The executor keeps the scheduling, the write-ahead
         records and output verification.
         """
@@ -1832,13 +1676,13 @@ class SessionRunnerService:
                 self._injected_step_runner
                 or NextflowStepRunner(
                     registry,
-                    graph_config.nextflow,
+                    run_config.nextflow,
                     session_id=session_id,
                     reference=reference,
                 ),
                 session_id,
             ),
-            base_work_dir=graph_config.nextflow.work_dir,
+            base_work_dir=run_config.nextflow.work_dir,
             owner_instance_id=self._owner_instance_id,
             boot_id=self._boot_id,
             # A plan pins the reference digest its steps consume (spec 4.1).
@@ -1859,7 +1703,7 @@ class SessionRunnerService:
             session,
             registry,
             self._session_reference(session),
-            self._graph_config(),
+            self._run_config(),
         )
 
     def recovery_effects(self, session_id: str) -> Mapping[str, ToolEffect]:
@@ -1872,7 +1716,7 @@ class SessionRunnerService:
         """
         session = self.store.get_session(session_id) or {}
         workspace = Path(self.config.artifact_root) / session_id / "workspace"
-        read_roots: tuple[Path, ...] = (Path(self._graph_config().nextflow.work_dir),)
+        read_roots: tuple[Path, ...] = (Path(self._run_config().nextflow.work_dir),)
         data_dir = session.get("data_dir")
         if data_dir:
             read_roots = (Path(str(data_dir)), *read_roots)
@@ -2179,11 +2023,11 @@ class SessionRunnerService:
         # The plan attempts live under the Nextflow work dir, so a chained step
         # can consume the previous run's published output (read-only: writes
         # stay in the session workspace).
-        graph_config = self._graph_config()
+        run_config = self._run_config()
         # Read roots: the picked folder (when there is one), the mounted data
         # roots the agent may discover, and the Nextflow work dir whose outputs
         # a chained step consumes. Writes stay in the session workspace.
-        read_roots: tuple[Path, ...] = (Path(graph_config.nextflow.work_dir),)
+        read_roots: tuple[Path, ...] = (Path(run_config.nextflow.work_dir),)
         if data_dir is not None:
             read_roots = (data_dir, *read_roots)
         configured_roots = tuple(
@@ -2196,7 +2040,7 @@ class SessionRunnerService:
             session,
             registry_index,
             self._session_reference(session),
-            graph_config,
+            run_config,
         )
 
         def publish_step(completed: int, total: int, step: Any, execution: Any) -> None:
@@ -3149,13 +2993,13 @@ class SessionRunnerService:
         """Fail closed when a session has no recorded runtime (spec 4.2).
 
         A row without the marker was not created by a creator that declared
-        one, and guessing between the loop and the graph would resume a
-        session down a path nobody chose. The session stops for a human, who
-        cancels and resubmits (Task 8 owns recovering such a row).
+        one, and guessing a path would resume a session nobody routed. The
+        session stops for a human, who cancels and resubmits (Task 8 owns
+        recovering such a row).
         """
         content = {
             "reason": "runtime_unknown",
-            "message": ("сессия не записала runtime (agent|graph): отмените её и создайте заново"),
+            "message": ("сессия не записала runtime: отмените её и создайте заново"),
         }
         self.store.set_pending(session_id, "manual_review", json.dumps(content, ensure_ascii=False))
         self.store.update_status(session_id, "waiting_hitl")
@@ -3403,20 +3247,14 @@ class SessionRunnerService:
         reject_comment: str | None = None,
         approve_content: dict | None = None,
     ) -> None:
-        """Drive the recorded runtime (see :meth:`_execute` for the WP6 hook)."""
-        run_config: RunnableConfig = {
-            "configurable": {"thread_id": session_id},
-            "recursion_limit": _GRAPH_RECURSION_LIMIT,
-        }
+        """Drive the session on its one execution path (:meth:`_execute` hook)."""
         if self._is_cancelled(session_id):
             return
         session = self.store.get_session(session_id) or {}
-        # The runtime is recorded, never inferred (spec section 4.2): a row that
-        # never declared one stops for a human instead of guessing between the
-        # loop and the graph. Recovery already refused such a row; this check
-        # keeps a direct call to the drive honest too.
-        runtime = _runtime_of(session)
-        if runtime is None:
+        # A row that never declared a runtime stops for a human instead of
+        # guessing a path (spec section 4.2). Recovery already refused such a
+        # row; this check keeps a direct call to the drive honest too.
+        if _runtime_of(session) is None:
             self._pause_for_runtime(session_id)
             return
         # Pilot admission (docs/pilot.md D1): snapshot the input and refuse a
@@ -3442,87 +3280,149 @@ class SessionRunnerService:
         if report is not None and mode == _MODE_START and agent_mode == "manual":
             self._pause_for_profile(session_id, report)
             return
-        # The persisted marker decides the path, on start and on resume alike
-        # (spec section 4.2): a restart re-enters the runtime that owns the
-        # session, not whichever path a plan or a transcript suggests.
-        if runtime == "agent":
-            try:
-                self._run_agent(session_id)
-            except SessionAbort as abort:
-                # A session-level abort (a cancel, a changed input) escapes the
-                # plan executor on purpose: the drive owns the outcome.
-                self._fail_session(session_id, abort.cause)
-            except Exception as exc:
-                self._fail_session(session_id, exc)
+        # The durable manifest decides the path, on start and on resume alike
+        # (spec section 4.2): an explicit pipeline or chain is a plan, anything
+        # else is a conversation. Nothing is inferred from a transcript.
+        if self._planned_session(session):
+            self._run_planned(session_id, session, mode, reject_comment, approve_content)
             return
-        # Context loading and graph construction are part of the run: a failure
-        # here (missing provider package, unreadable DB, stale registry entry)
-        # must end in a terminal status, not in a Future nobody reads.
         try:
-            analysis, pipeline, reference, registry = self._load_context(session_id)
-            graph = self._build_graph(session_id, analysis, pipeline, reference, registry)
+            self._run_agent(session_id)
+        except SessionAbort as abort:
+            # A session-level abort (a cancel, a changed input) escapes the
+            # plan executor on purpose: the drive owns the outcome.
+            self._fail_session(session_id, abort.cause)
         except Exception as exc:
             self._fail_session(session_id, exc)
-            return
+
+    @staticmethod
+    def _planned_session(session: Mapping[str, Any] | None) -> bool:
+        """Whether the durable manifest names an explicit pipeline or a chain.
+
+        This is the one non-agent path: an explicit manifest has nothing to
+        decide, so it runs the deterministic driver. A text-only or
+        pipeline-null manifest is a conversation and runs the agent loop.
+        """
+        stored = (session or {}).get("analysis_yaml")
+        if not stored:
+            return False
         try:
+            analysis = AnalysisSpec.model_validate(yaml.safe_load(stored))
+        except (yaml.YAMLError, ValueError):
+            return False
+        return analysis.pipeline is not None or analysis.chain is not None
+
+    def _with_reference_inputs(
+        self, analysis: AnalysisSpec, reference: ReferenceEntry | None
+    ) -> AnalysisSpec:
+        """Merge the resolved reference files into the run inputs.
+
+        Reference data plane (6.5): when the registry entry declares Nextflow
+        params, resolve the verified files and feed their absolute paths into
+        the run inputs. Without this the pipeline receives reference metadata
+        only and silently falls back to its own default reference.
+        """
+        reference_inputs = resolve_reference_inputs(self.config, reference)
+        if not reference_inputs:
+            return analysis
+        conflicts = sorted(
+            key
+            for key, value in reference_inputs.items()
+            if key in analysis.inputs and analysis.inputs[key] != value
+        )
+        if conflicts:
+            raise ValueError(
+                "analysis.inputs collides with the resolved reference data for "
+                f"nextflow parameter(s): {', '.join(conflicts)}"
+            )
+        return analysis.model_copy(update={"inputs": {**reference_inputs, **analysis.inputs}})
+
+    def _run_planned(
+        self,
+        session_id: str,
+        session: Mapping[str, Any],
+        mode: str,
+        reject_comment: str | None,
+        approve_content: dict | None,
+    ) -> None:
+        """Drive an explicit manifest deterministically (see loom/app/plan_driver.py).
+
+        The driver owns select -> plan -> params -> prepare -> execute ->
+        interpret on this session's PlanService; its HITL gates are pauses in
+        the durable ``planned_state`` fact, so an approve/reject resumes the
+        same revision instead of a checkpoint.
+        """
+        try:
+            analysis, pipeline, reference, registry = self._load_context(session_id)
+            analysis = self._with_reference_inputs(analysis, reference)
+            chain = load_chain_by_id(registry.path, analysis.chain) if analysis.chain else None
+            run_config = self._run_config()
+            plan_service = self._plan_service(session_id, session, registry, reference, run_config)
+            stored = self.store.get_fact(session_id, STATE_FACT)
+            state = stored if isinstance(stored, Mapping) else None
+            approved_type: str | None = None
+            qc_approved = False
+            if mode == _MODE_RESUME and approve_content:
+                raw = approve_content.get("_approved_type")
+                approved_type = str(raw) if raw else None
+                qc_approved = bool(approve_content.get("qc_approved"))
+
+            def on_state(values: dict[str, Any]) -> None:
+                """Persist the driver state after every durable transition."""
+                self.store.set_fact(session_id, STATE_FACT, values)
+
+            def on_progress(payload: dict[str, Any]) -> None:
+                """One finished plan step -> SSE event ``pipeline_progress``."""
+                self._publish_pipeline_progress(session_id, payload)
+
+            def on_intervention(record: dict) -> None:
+                """One repair revision -> SSE event ``intervention`` (WP4)."""
+                self.events.publish(session_id, "intervention", record)
+
+            driver = PlanDriver(
+                session_id=session_id,
+                analysis=analysis,
+                pipeline=pipeline,
+                reference=reference,
+                registry=registry,
+                chain=chain,
+                nextflow_config=run_config.nextflow,
+                plan_service=plan_service,
+                gates=self._gates(analysis),
+                preflight_qc=self.config.preflight_qc,
+                data_dir=session.get("data_dir"),
+                state=state,
+                on_progress=on_progress,
+                on_intervention=on_intervention,
+                on_state=on_state,
+            )
+            # The per-session lock makes a concurrent approve/reject wait for
+            # the drive instead of racing it on the same durable state (T5.2,
+            # T5.9) — the same serialization the graph stream had.
             with self._session_lock(session_id):
-                if mode == _MODE_START:
-                    inputs: AgentState = {
-                        "messages": [HumanMessage(content=self._prompt_for(session_id, analysis))],
-                        "next_step": None,
-                        "hitl_pending": None,
-                        "critic_count": 0,
-                        "reject_comment": None,
-                    }
-                    iterator = graph.stream(inputs, run_config, stream_mode="updates")
-                else:
-                    snapshot = graph.get_state(run_config)
-                    if not snapshot.next:
-                        if snapshot.values:
-                            # T11.5: reuse the context resolved above instead
-                            # of re-loading it in the provenance finalizer.
-                            self._finish(session_id, snapshot, (analysis, pipeline, registry))
-                        else:
-                            # No checkpoint to resume from (crashed before the
-                            # first checkpoint) — nothing to recover.
-                            self.store.update_status(session_id, "failed")
-                        return
-                    if mode == _MODE_REJECT:
-                        graph.update_state(run_config, {"reject_comment": reject_comment})
-                    elif mode == _MODE_RESUME and approve_content:
-                        chosen = approve_content.get("pipeline")
-                        update: dict[str, Any] = {}
-                        if chosen:
-                            # HITL pipeline_choice (WP1): fix the human's
-                            # choice in the checkpointed state before resume.
-                            update["pipeline"] = str(chosen)
-                        if approve_content.get("qc_approved"):
-                            update["qc_approved"] = True
-                        if update:
-                            graph.update_state(run_config, update)
-                    iterator = graph.stream(None, run_config, stream_mode="updates")
-
-                steps = self._step_log.setdefault(session_id, [])
-                for update in iterator:
-                    for node in update:
-                        if node != "__interrupt__":
-                            steps.append(node)
-                            # WP3 (§8): every graph node update is an event —
-                            # agent-loop nodes as agent_step, stages as stage.
-                            kind = "agent_step" if node in _AGENT_STEP_NODES else "stage"
-                            self.events.publish(session_id, kind, {"node": node, "mode": mode})
-                snapshot = graph.get_state(run_config)
-
-            if snapshot.next:
-                self._record_hitl(session_id, snapshot)
-            else:
-                self._finish(session_id, snapshot, (analysis, pipeline, registry))
+                outcome: DriverOutcome = driver.run(
+                    reject_comment=reject_comment if mode == _MODE_REJECT else None,
+                    approved_type=approved_type,
+                    qc_approved=qc_approved,
+                )
         except SessionAbort as abort:
             # A session-level abort escaped the plan executor on purpose (it
             # derives from BaseException): the drive, not the step, decides.
             self._fail_session(session_id, abort.cause)
+            return
         except Exception as exc:
             self._fail_session(session_id, exc)
+            return
+        steps = self._step_log.setdefault(session_id, [])
+        for node in outcome.stages:
+            steps.append(node)
+            # WP3 (§8): every stage is an event, with the same node names the
+            # UI already maps (select_pipeline, plan, run_pipeline, interpret).
+            self.events.publish(session_id, "stage", {"node": node, "mode": mode})
+        if outcome.pending is not None:
+            self._record_pending(session_id, outcome.pending)
+            return
+        self._finish(session_id, outcome.values, (analysis, pipeline, registry))
 
     def _fail_session(self, session_id: str, exc: Exception) -> None:
         """Terminal status for a failed drive, honouring a concurrent cancel.
@@ -3541,7 +3441,7 @@ class SessionRunnerService:
             # invalidated, so this is a refusal, not a technical failure.
             self._refuse(session_id, exc.decision)
             return
-        logger.exception("session %s: graph execution failed", session_id)
+        logger.exception("session %s: session drive failed", session_id)
         # Publish BEFORE the terminal status: the SSE stream stops on the
         # status, so the terminal event must already be in the store (§8).
         self.events.publish(session_id, "error", {"error": str(exc)})
@@ -3584,24 +3484,11 @@ class SessionRunnerService:
         self._step_log.pop(session_id, None)
         self._cancelled.discard(session_id)
 
-    def _record_hitl(self, session_id: str, snapshot: Any) -> None:
+    def _record_pending(self, session_id: str, pending: Mapping[str, Any]) -> None:
         """Persist the pending HITL point and pause the session (§4, §11)."""
-        values = snapshot.values or {}
-        pending = values.get("hitl_pending") or {}
-        hitl_type = pending.get("type")
-        if not hitl_type:
-            next_node = next(iter(snapshot.next), "")
-            hitl_type = next_node.removeprefix("approve_") or "unknown"
-        content = {
-            "pipeline_choice": {"pipeline": values.get("pipeline")},
-            "plan": {"plan": values.get("plan")},
-            "params": {"params": values.get("params")},
-            "conclusion": {"report": values.get("report")},
-        }.get(hitl_type, {})
-        if pending.get("content"):
-            # WP1 selector fallback: the select node supplies the full
-            # content (top-3 candidates + task) for the human choice.
-            content = dict(pending["content"])
+        hitl_type = str(pending.get("type") or "unknown")
+        raw_content = pending.get("content")
+        content = dict(raw_content) if isinstance(raw_content, Mapping) else {}
         self.store.set_pending(session_id, hitl_type, json.dumps(content, ensure_ascii=False))
         self.store.update_status(session_id, "waiting_hitl")
         self.events.publish(session_id, "hitl_pending", pending_payload(hitl_type, content))
@@ -3721,40 +3608,40 @@ class SessionRunnerService:
     def _finish(
         self,
         session_id: str,
-        snapshot: Any,
+        values: Mapping[str, Any],
         context: tuple[AnalysisSpec, PipelineSpec | None, RegistryIndex],
     ) -> None:
-        """Set the terminal status from the final graph state (§8: error/done).
+        """Set the terminal status from the drive's final state (§8: error/done).
 
         context is the (analysis, pipeline, registry) tuple already resolved by
-        ``_execute_inner`` (T11.5) — the provenance finalizer reuses it
-        instead of re-reading the store. Done is a claim about the ledger and
-        the artifacts: every analysis run must be terminal and verified, a
-        missing exit code must be explicitly accepted, and both the crate and
-        the report must exist.
+        the drive (T11.5) — the provenance finalizer reuses it instead of
+        re-reading the store. Done is a claim about the ledger and the
+        artifacts: every analysis run must be terminal and verified, a missing
+        exit code must be explicitly accepted, and both the crate and the
+        report must exist.
         """
         cancelled = session_id in self._cancelled
         self._cleanup_session(session_id)
         if cancelled:
-            # WP7 (§9.1): the session was cancelled while the graph was still
+            # WP7 (§9.1): the session was cancelled while the drive was still
             # draining — the terminal status stays cancelled (§11).
             self.events.publish(session_id, "done", {"status": "cancelled"})
             self.store.update_status(session_id, "cancelled")
             return
-        selected_pipeline = (snapshot.values or {}).get("pipeline")
+        selected_pipeline = values.get("pipeline")
         if selected_pipeline:
             # Keep the session row useful for estimates and the UI header when
-            # the selector chose the pipeline (explicit manifests already set it).
+            # the driver chose the pipeline (explicit manifests already set it).
             with contextlib.suppress(ValueError):
                 self.store.set_pipeline_name(session_id, str(selected_pipeline))
-        run_result = (snapshot.values or {}).get("run_result") or {}
+        run_result = values.get("run_result") or {}
         # No default: a missing exit code is unknown, never 0.
         exit_code = run_result.get("exit_code")
         failed_run = exit_code not in (None, 0)
         # WP5 (§12): every terminal run leaves provenance, including a failed
         # pipeline. Finalize BEFORE the status so SSE clients never observe a
         # terminal state whose report is not yet written.
-        provenance = self._finalize_provenance(session_id, snapshot, context)
+        provenance = self._finalize_provenance(session_id, values, context)
         if failed_run:
             # Publish BEFORE the terminal status (see _execute error path, §8).
             self.events.publish(session_id, "error", {"exit_code": exit_code})
@@ -3784,9 +3671,9 @@ class SessionRunnerService:
             )
             self.store.update_status(session_id, "failed")
             return
-        # The ruled evidence contract applies to the graph path exactly like the
-        # agent path: a verified success without its trace, or a plan without
-        # its body, is not an auditable analysis. The finalizer returns the
+        # The ruled evidence contract applies to the planned path exactly like
+        # the agent path: a verified success without its trace, or a plan
+        # without its body, is not an auditable analysis. The finalizer returns the
         # facts it used; a stand-in or failed finalizer cannot bypass the gate,
         # so the facts are rebuilt from the durable state.
         facts = getattr(provenance, "facts", None)
@@ -3867,7 +3754,7 @@ class SessionRunnerService:
     def _finalize_provenance(
         self,
         session_id: str,
-        snapshot: Any,
+        values: Mapping[str, Any],
         context: tuple[AnalysisSpec, PipelineSpec | None, RegistryIndex],
     ) -> ProvenanceResult | None:
         """WP5 hook: verdict → verdicts, artifacts → LocalStore, report (§12, §14).
@@ -3880,7 +3767,7 @@ class SessionRunnerService:
         facts-first report and crate.
         """
         try:
-            return self._finalize_provenance_inner(session_id, snapshot, context)
+            return self._finalize_provenance_inner(session_id, values, context)
         except Exception:
             logger.exception("session %s: provenance finalization failed", session_id)
             return None
@@ -3888,13 +3775,13 @@ class SessionRunnerService:
     def _finalize_provenance_inner(
         self,
         session_id: str,
-        snapshot: Any,
+        values: Mapping[str, Any],
         context: tuple[AnalysisSpec, PipelineSpec | None, RegistryIndex],
     ) -> ProvenanceResult:
         """Synchronous provenance finalization (see :meth:`_finalize_provenance`).
 
         ``context`` is the ``(analysis, pipeline, registry)`` tuple resolved
-        by :meth:`_execute_inner` (T11.5) — no second ``_load_context``.
+        by the drive (T11.5) — no second ``_load_context``.
         The implementation lives in
         [loom/provenance/finalize.py](loom/provenance/finalize.py) (T14).
         """
@@ -3904,7 +3791,7 @@ class SessionRunnerService:
             self.events,
             self.config,
             session_id,
-            snapshot,
+            values,
             context,
             manifest_dir=session.get("manifest_dir"),
         )

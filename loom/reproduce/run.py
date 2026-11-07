@@ -263,7 +263,7 @@ def reproduce(
             session,
             source="reproduce",
             mode="reproduce",
-            runtime="graph",
+            runtime="agent",
             data_dir=str(plan.paper_dir),
         )
         resolved_entry = plan.reference_entry if not plan.paper.smoke else None

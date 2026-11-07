@@ -250,51 +250,6 @@ def test_run_session_id_unique_per_run(tmp_path: Path, monkeypatch: pytest.Monke
     assert all(sid.startswith("sess_test_001-") for sid in session_ids)
 
 
-def test_run_selector_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`loom run` supports `pipeline: null` — the selector (WP1) picks the pipeline.
-
-    The old bespoke branch ("selector is not implemented yet") is deleted:
-    the CLI goes through SessionRunnerService exactly like the server.
-    """
-    path = tmp_path / "analysis.yaml"
-    path.write_text(SELECTOR_ANALYSIS_YAML, encoding="utf-8")
-
-    selector_json = '{"pipeline": "rnaseq-de-rice", "rationale": "rna-seq differential expression"}'
-    # P1-8: a confident selection is agreement over the 3-sample budget, so it
-    # takes TWO agreeing samples before the graph moves on.
-    llm = FakeLLM(
-        [
-            AIMessage(content=selector_json),
-            AIMessage(content=selector_json),
-            AIMessage(content="<solution>done</solution>"),
-        ]
-    )
-
-    import loom.cli.main as cli_main
-
-    # The explore-mode confirmation gate is tested in test_pilot.py; keep this
-    # test on the selector dispatch path.
-    monkeypatch.setenv("LOOM_EXPLORE_REQUIRE_APPROVAL", "0")
-    monkeypatch.setattr(cli_main, "_build_llm", lambda config: llm)
-    monkeypatch.setattr(cli_main, "_build_step_runner", lambda config: FakeStepRunner(trace=True))
-
-    result = runner.invoke(
-        app,
-        [
-            "run",
-            str(path),
-            "--db",
-            str(tmp_path / "loom.db"),
-            "--task",
-            "Run a differential expression analysis on rice RNA-seq data",
-        ],
-    )
-    assert result.exit_code == 0
-    assert "selector is not implemented" not in result.output
-    assert "[step] select_pipeline" in result.output
-    assert "[step] run_pipeline" in result.output
-
-
 def test_run_selector_path_requires_task(tmp_path: Path) -> None:
     """`pipeline: null` without --task fails fast with a readable error."""
     path = tmp_path / "analysis.yaml"

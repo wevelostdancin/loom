@@ -38,7 +38,7 @@ from pydantic import ValidationError
 from loom.core.config import LoomConfig
 from loom.pilot.hitl import enforce_hitl_timeouts
 from loom.registry.loader import AnalysisSpec
-from loom.server.runner_service import SessionRunnerService, session_runtime
+from loom.server.runner_service import SessionRunnerService
 from loom.server.scheduler import run_due
 from loom.server.store import SessionStore
 
@@ -98,10 +98,7 @@ def run_once(store: SessionStore, service: SessionRunnerService, config: LoomCon
     # Task 6a (spec §2.4): the schedule tick — fire what came due. Best-effort
     # like the sweep above: a broken schedule must not stop dispatch.
     try:
-        run_due(
-            store,
-            runtime=session_runtime(config, agent_mode=config.agent_mode, chain=None),
-        )
+        run_due(store)
     except Exception:
         logger.exception("queue: schedule sweep failed")
     if len(store.list_sessions(status="running")) >= _max_concurrent_runs(config):

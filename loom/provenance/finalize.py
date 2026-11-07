@@ -240,7 +240,7 @@ def _graph_facts(
     values: Mapping[str, Any],
     config: LoomConfig,
 ) -> AgentFacts:
-    """Facts of a graph session: the plan root the graph executed, plus the ledger."""
+    """Facts of a planned session: the plan root the driver executed, plus the ledger."""
     plan: ExecutionPlan | None = None
     reference = values.get("active_plan")
     if isinstance(reference, Mapping):
@@ -296,23 +296,24 @@ def finalize_provenance(
     events: EventBus,
     config: LoomConfig,
     session_id: str,
-    snapshot: Any,
+    values: Mapping[str, Any],
     context: tuple[AnalysisSpec, PipelineSpec | None, RegistryIndex],
     *,
     manifest_dir: str | Path | None = None,
 ) -> ProvenanceResult:
     """Synchronous provenance finalization (WP5 hook, §12, §14).
 
-    context is the (analysis, pipeline, registry) tuple resolved by the graph
-    drive (T11.5) — no second context load. The crate and the report are built
-    from AgentFacts (plans, runs, frozen hashes, traces, environment,
-    approvals); the graph text is never evidence.
+    values is the drive's projected state (the deterministic driver's durable
+    mapping); context is the (analysis, pipeline, registry) tuple resolved by
+    the drive (T11.5) — no second context load. The crate and the report are
+    built from AgentFacts (plans, runs, frozen hashes, traces, environment,
+    approvals); the projected text is never evidence.
 
     Returns:
         The written crate and report keys (a done session must carry both).
 
     """
-    values = snapshot.values or {}
+    values = dict(values or {})
     analysis, pipeline, registry = context
     session = store.get_session(session_id) or {}
     mode = str(session.get("mode") or "explore")

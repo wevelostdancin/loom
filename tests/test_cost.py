@@ -262,18 +262,15 @@ class TestRunnerWritesCosts:
         wait_for_status(app.state.store, session_id, {"done"})
 
         summary = app.state.store.get_cost_summary(session_id)
-        # FakeLLM responses carry no usage block → estimated tokens recorded
-        # under the detected provider (claude-* → Anthropic).
-        llm_row = summary["by_provider"]["Anthropic"]
-        assert llm_row["calls"] >= 1
-        assert llm_row["input_tokens"] > 0
-        assert llm_row["output_tokens"] > 0
+        # A deterministic plan run consults no model: no provider row at all.
+        # (An interactive agent session records its LLM calls; the driver is
+        # the one path that must not.)
+        assert summary["by_provider"] == {}
         assert "total_cost_usd" not in summary
-        # One compute_seconds row per drive (graph start → done); T11.2: it is
-        # not LLM usage, so it never shows up in by_provider.
+        # One compute_seconds row per drive (start → done); T11.2: it is not
+        # LLM usage, so it never shows up in by_provider.
         assert "compute" not in summary["by_provider"]
         assert summary["total_compute_seconds"] > 0.0
-        assert summary["total_compute_seconds"] >= 0.0
 
         # The endpoint serves the same aggregate.
         body = client.get(f"/sessions/{session_id}/cost").json()

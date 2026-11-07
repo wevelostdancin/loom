@@ -19,7 +19,7 @@ from loom.agent.loop import ModelDecision
 from loom.agent.model import ChatModelDecider
 from loom.agent.transcript import TranscriptEntry, TranscriptStore
 from loom.core.config import LoomConfig
-from loom.server.runner_service import SessionRunnerService, session_runtime
+from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from tests.support.fake_step_runner import FakeStepRunner
 
@@ -33,7 +33,6 @@ def write_pair(root: Path, sample: str = "S1", reads: int = 600) -> None:
 def make_service(
     tmp_path: Path,
     *,
-    agent_loop: bool = True,
     agent_mode: str = "auto",
     step_runner=None,
     agent_max_steps: int = 5,
@@ -44,7 +43,6 @@ def make_service(
         db_path=str(tmp_path / "loom.db"),
         artifact_root=str(tmp_path / "runs"),
         agent_profiling=True,
-        agent_loop=agent_loop,
         agent_mode=agent_mode,
         agent_max_steps=agent_max_steps,
         **({"registry_path": registry_path} if registry_path else {}),
@@ -70,7 +68,6 @@ def seed(config: LoomConfig, store: SessionStore, tmp_path: Path, agent_mode: st
         data_dir=str(data),
         mode="explore",
         agent_mode=agent_mode,
-        runtime=session_runtime(config, agent_mode=agent_mode, chain=None),
     )
     return str(data)
 
@@ -253,24 +250,6 @@ def test_the_agent_can_run_a_plan(tmp_path: Path, monkeypatch) -> None:
     assert [call["pipeline"] for call in runner.calls] == ["step-a"]
     session = store.get_session("s1")
     assert session is not None and session["status"] == "done"
-
-
-def test_the_old_graph_path_stays_default(tmp_path: Path, monkeypatch) -> None:
-    config, store, service = make_service(tmp_path, agent_loop=False)
-    seed(config, store, tmp_path)
-
-    def boom(*args, **kwargs):
-        raise ValueError("graph path")
-
-    monkeypatch.setattr(service, "_load_context", boom)
-    try:
-        service._execute_inner("s1", "start")
-    finally:
-        service.shutdown()
-
-    session = store.get_session("s1")
-    assert session is not None and session["status"] == "failed"
-    assert store.decisions("s1")[0]["action"] == "profile"
 
 
 def test_manual_mode_pauses_after_each_agent_step(tmp_path: Path, monkeypatch) -> None:
@@ -463,7 +442,6 @@ def test_the_pipeline_guide_lists_every_manifest_with_its_state(tmp_path: Path) 
     config = LoomConfig(
         db_path=str(tmp_path / "loom.db"),
         artifact_root=str(tmp_path / "runs"),
-        agent_loop=True,
     )
     store = SessionStore(config.db_path)
     service = SessionRunnerService(store, config)
@@ -784,7 +762,7 @@ def test_a_resumed_attempt_with_a_stored_plan_but_no_record_is_not_done(
         store.get_session("s1") or {},
         RegistryIndex(str(registry.path)),
         None,
-        service._graph_config(),
+        service._run_config(),
     )
     proposal = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
     plan_service.save(plan_service.compile_proposal(PlanProposal.model_validate(proposal)))

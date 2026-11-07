@@ -66,7 +66,6 @@ def create_batch(
     priority: int = BATCH_PRIORITY,
     modes: Sequence[str] | None = None,
     pipelines: Sequence[str | None] | None = None,
-    runtimes: Sequence[str] | None = None,
     actor: str | None = None,
 ) -> Batch:
     """Create one session per analysis.yaml and enqueue it (§9.1).
@@ -91,7 +90,6 @@ def create_batch(
         priority=priority,
         modes=list(modes) if modes is not None else None,
         pipelines=list(pipelines) if pipelines is not None else None,
-        runtimes=list(runtimes) if runtimes is not None else None,
         actor=actor,
     )
     return Batch(batch_id=batch_id, session_ids=[session_id for session_id, _ in entries])

@@ -18,6 +18,8 @@ import yaml
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
+from loom.agent.loop import ModelDecision
+from loom.app.plan_driver import STATE_FACT
 from loom.core.config import LoomConfig
 from loom.execution.ledger import RunLedger
 from loom.provenance.artifacts import LocalStore
@@ -302,12 +304,11 @@ class TestEndToEnd:
         assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
         assert captured["manifest_dir"] == str(tmp_path)
 
-    def test_task_text_only_accepted_selector_path(self, tmp_path) -> None:
-        """T11.6: text-only submission is accepted and runs the selector (WP1).
+    def test_task_text_only_accepted_agent_path(self, tmp_path) -> None:
+        """T11.6: a text-only submission is accepted and runs the agent loop.
 
-        The old behaviour (422 "selector not implemented") is obsolete: the
-        selector path is implemented, so create_session and submit_task are
-        consistent end-to-end.
+        There is no deterministic selector path any more: a conversation is the
+        agent's job, and the worker dispatches it like any other session.
         """
         registry = tmp_path / "pipelines" / "rnaseq-de-rice"
         registry.mkdir(parents=True)
@@ -319,12 +320,7 @@ class TestEndToEnd:
             explore_requires_pipeline_approval=False,
         )
         store = SessionStore(config.db_path)
-        selector_json = '{"pipeline": "rnaseq-de-rice", "rationale": "rna-seq DE"}'
-        responses = [AIMessage(content=selector_json) for _ in range(3)]
-        responses.append(AIMessage(content="<solution>done</solution>"))
-        service = SessionRunnerService(
-            store, config, llm=FakeLLM(responses), step_runner=FakeRunner()
-        )
+        service = SessionRunnerService(store, config, llm=FakeLLM([AIMessage(content="ok")]))
         app = create_app(config, service=service)
         client = TestClient(app)
 
@@ -335,10 +331,15 @@ class TestEndToEnd:
         assert response.status_code == 200
         assert response.json() == {"status": "accepted"}
 
-        # The worker dispatches the text-only session through the selector.
+        calls: list[str] = []
+        service._build_decider = lambda *args: (  # type: ignore[method-assign]
+            lambda observations: ModelDecision(thought="готово", final="ok")
+        )
+        original_agent = service._run_agent
+        service._run_agent = lambda target: (calls.append(target), original_agent(target))[1]  # type: ignore[method-assign]
         dispatch(store, service, config)
         assert wait_for_status(store, session_id, {"done"}) == "done"
-        assert "select_pipeline" in executed_nodes(service, session_id)
+        assert calls == [session_id]
 
     def test_task_twice_conflict(self, tmp_path) -> None:
         config, _store, service, _runner, _llm, _analysis = make_service(tmp_path)
@@ -506,57 +507,6 @@ class TestVerdictFromOutputs:
         report = client.get(f"/sessions/{session_id}/report")
         assert report.status_code == 200
 
-    def test_selector_path_verdict_resolves_state_pipeline_thresholds(self, tmp_path) -> None:
-        """T10.10: selector path — thresholds come from the state-selected pipeline.
-
-        ``analysis.yaml`` has no explicit pipeline; the select node writes the
-        chosen pipeline name into the graph state. The provenance finalization
-        must resolve it via the registry instead of falling back to empty
-        thresholds (which forced the verdict to ``not_reproduced``).
-        """
-        registry = tmp_path / "pipelines" / "rnaseq-de-rice"
-        registry.mkdir(parents=True)
-        (registry / "pipeline.yaml").write_text(PIPELINE_YAML, encoding="utf-8")
-
-        config = graph_config(
-            tmp_path,
-            registry_path=str(tmp_path / "pipelines"),
-            explore_requires_pipeline_approval=False,
-        )
-        store = SessionStore(config.db_path)
-        selector_json = '{"pipeline": "rnaseq-de-rice", "rationale": "rna-seq DE"}'
-        responses = [AIMessage(content=selector_json) for _ in range(3)]
-        responses.append(AIMessage(content="<solution>done</solution>"))
-        service = SessionRunnerService(
-            store, config, llm=FakeLLM(responses), step_runner=ProducingRunner()
-        )
-        analysis_yaml = """\
-schema_version: 1
-pipeline: null
-session: sess_sel_verdict
-inputs: {}
-parameters: {}
-ground_truth:
-  de_genes: "GENE1,GENE2,GENE3,GENE4,GENE5"
-follow_up: null
-"""
-        analysis = AnalysisSpec.model_validate(yaml.safe_load(analysis_yaml))
-        session_id = "sess-sel-verdict"
-        store.create_session(
-            session_id,
-            source="interactive",
-            task_text="differential expression of rice RNA-seq fastq data",
-            analysis_yaml=analysis_yaml,
-        )
-
-        service.start_session(session_id, analysis)
-
-        assert wait_for_status(store, session_id, {"done"}) == "done"
-        verdict = store.get_latest_verdict(session_id)
-        assert verdict is not None, "no verdict saved for a run with ground_truth"
-        thresholds = json.loads(verdict["thresholds"])
-        assert thresholds == {"overlap_de_genes": 0.8}
-
 
 class TestHitlApproveReject:
     def test_approve_resumes_to_done(self, tmp_path) -> None:
@@ -586,7 +536,9 @@ class TestHitlApproveReject:
         assert len(runner.calls) == 1
 
     def test_reject_reroutes_back_with_comment(self, tmp_path) -> None:
-        config, store, service, _runner, llm, _analysis = make_service(tmp_path, ANALYSIS_HITL_YAML)
+        config, store, service, _runner, _llm, _analysis = make_service(
+            tmp_path, ANALYSIS_HITL_YAML
+        )
         app = create_app(config, service=service)
         client = TestClient(app)
 
@@ -611,9 +563,12 @@ class TestHitlApproveReject:
         client.post(f"/sessions/{session_id}/approve", json={"type": "plan"})
         assert wait_for_status(store, session_id, {"done"}) == "done"
 
-        # The comment reached the LLM as a HumanMessage (the generate stage,
-        # the only LLM caller, runs after the final approve and sees history).
-        assert any("use drought contrast" in str(m.content) for call in llm.calls for m in call)
+        # The driver re-rendered the plan with the operator's feedback: the
+        # comment is part of the plan the human approves next.
+        pending = client.get(f"/sessions/{session_id}/pending").json()["pending"]
+        assert pending is None  # approved, so the plan is not pending any more
+        plan_fact = store.get_fact(session_id, "planned_state")
+        assert "use drought contrast" in str(plan_fact["plan"])
 
     def test_approve_type_mismatch_409(self, tmp_path) -> None:
         config, store, service, _runner, _llm, _analysis = make_service(
@@ -911,18 +866,15 @@ class TestGracefulShutdown:
         service1.start_session(session_id, analysis)
         # The launch happened and the "old server" is blocked mid-run.
         wait_until(lambda: len(runner.calls) == 1, message="fresh launch never started")
-        # The write-ahead RunRecord exists before the runner is called, but the
-        # prepare_run checkpoint must be visible to a second connection too.
-        saver = service1._get_checkpointer()
 
-        def _checkpoint_ready() -> bool:
-            snapshot = saver.get_tuple({"configurable": {"thread_id": session_id}})
-            values = (snapshot.checkpoint or {}).get("channel_values", {}) if snapshot else {}
-            return bool(
-                values.get("work_dir") and values.get("run_id") and values.get("active_plan")
-            )
+        # The write-ahead RunRecord exists before the runner is called, and the
+        # driver's durable state (run id, work dir, plan revision) is already
+        # persisted, so a restarted service resumes the same revision.
+        def _state_ready() -> bool:
+            state = store.get_fact(session_id, STATE_FACT) or {}
+            return bool(state.get("work_dir") and state.get("run_id") and state.get("active_plan"))
 
-        wait_until(_checkpoint_ready, message="prepare_run checkpoint is not visible")
+        wait_until(_state_ready, message="prepare_run state is not visible")
         ledger = RunLedger(store, owner_instance_id="probe", boot_id="probe")
         wait_until(lambda: len(ledger.open_runs(session_id)) == 1, message="no open RunRecord")
         record = ledger.open_runs(session_id)[0]
@@ -954,20 +906,21 @@ class TestGracefulShutdown:
         service1.shutdown()
         service2.shutdown()
 
-    def test_resume_without_checkpoint_marks_failed(self, tmp_path) -> None:
+    def test_resume_without_stored_state_re_drives_the_session(self, tmp_path) -> None:
+        """A crash before anything was written leaves nothing to reconcile."""
         _config, store, service, runner, _llm, _analysis = make_service(tmp_path)
-        session_id = "sess-no-checkpoint"
+        session_id = "sess-no-state"
         store.create_session(
             session_id,
             source="interactive",
             analysis_yaml=ANALYSIS_YAML,
             data_dir=str(tmp_path / "data"),
         )
-        store.update_status(session_id, "running")  # crashed before any checkpoint
+        store.update_status(session_id, "running")  # crashed before any state
 
         assert service.resume_running_sessions() == [session_id]
-        assert wait_for_status(store, session_id, {"failed"}) == "failed"
-        assert runner.calls == []
+        assert wait_for_status(store, session_id, {"done"}) == "done"
+        assert len(runner.calls) == 1
 
 
 class TestStatusTransitions:
@@ -1049,12 +1002,12 @@ class TestResourceCleanup:
         # be recorded in _cancelled.
         assert session_id not in service._cancelled
 
-    def test_graph_build_failure_ends_the_session(self, tmp_path, monkeypatch) -> None:
-        """A failure before streaming starts must not leave the session running.
+    def test_a_context_failure_ends_the_session(self, tmp_path, monkeypatch) -> None:
+        """A failure before the plan starts must not leave the session running.
 
-        Graph construction happens on the worker thread (provider package
-        missing, unreadable DB): without handling it the session would stay
-        in `running` forever and burn a concurrency slot.
+        Context loading happens on the worker thread (unreadable DB, a stale
+        registry entry): without handling it the session would stay in
+        `running` forever and burn a concurrency slot.
         """
         _config, store, service, _runner, _llm, analysis = make_service(tmp_path)
         session_id = "sess-build-failure"
@@ -1068,7 +1021,7 @@ class TestResourceCleanup:
         def boom(*_args, **_kwargs):
             raise RuntimeError("provider package is not installed")
 
-        monkeypatch.setattr(service, "_build_graph", boom)
+        monkeypatch.setattr(service, "_with_reference_inputs", boom)
         service.start_session(session_id, analysis)
         assert wait_for_status(store, session_id, {"failed"}) == "failed"
         assert session_id not in service._futures
@@ -1098,58 +1051,3 @@ class TestResourceCleanup:
         assert session_id not in service._futures
         assert session_id not in service._step_log
         service.shutdown()
-
-
-class _FakeConn:
-    """Minimal sqlite connection stand-in recording ``close()`` (T5.4)."""
-
-    def __init__(self) -> None:
-        self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class _FakeSaver:
-    """Minimal SqliteSaver stand-in exposing ``conn`` (T5.4)."""
-
-    def __init__(self) -> None:
-        self.conn = _FakeConn()
-
-
-class TestCheckpointerReuse:
-    """T5.4: one owned SqliteSaver per service; injected checkpointers untouched."""
-
-    def test_owned_checkpointer_reused_and_closed_on_shutdown(self, tmp_path, monkeypatch) -> None:
-        created: list[_FakeSaver] = []
-
-        def _factory(db_path: str) -> _FakeSaver:
-            saver = _FakeSaver()
-            created.append(saver)
-            return saver
-
-        monkeypatch.setattr("loom.server.runner_service.make_checkpointer", _factory)
-        config = LoomConfig(db_path=str(tmp_path / "loom.db"))
-        store = SessionStore(config.db_path)
-        service = SessionRunnerService(store, config, llm=FakeLLM([AIMessage(content="x")]))
-
-        first = service._get_checkpointer()
-        second = service._get_checkpointer()
-        assert first is second
-        assert len(created) == 1  # one SqliteSaver for the whole service
-
-        service.shutdown()
-        assert created[0].conn.closed is True
-
-    def test_injected_checkpointer_not_closed_on_shutdown(self, tmp_path) -> None:
-        injected = _FakeSaver()
-        config = LoomConfig(db_path=str(tmp_path / "loom.db"))
-        store = SessionStore(config.db_path)
-        service = SessionRunnerService(
-            store, config, checkpointer=injected, llm=FakeLLM([AIMessage(content="x")])
-        )
-
-        assert service._get_checkpointer() is injected
-
-        service.shutdown()
-        assert injected.conn.closed is False

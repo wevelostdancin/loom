@@ -134,13 +134,13 @@ def test_parallel_serializes_tools_that_are_not_parallel_safe(tmp_path: Path) ->
     assert peak == 1
 
 
-def test_a_fired_schedule_records_the_requested_runtime(tmp_path: Path) -> None:
+def test_a_fired_schedule_records_the_runtime(tmp_path: Path) -> None:
     store = SessionStore(str(tmp_path / "loom.db"))
     try:
         create(store, kind="at", at="2026-11-08T10:00:00+00:00", task_text="x")
-        fired = run_due(store, now=datetime(2026, 11, 8, 10, 0, 1, tzinfo=UTC), runtime="graph")
+        fired = run_due(store, now=datetime(2026, 11, 8, 10, 0, 1, tzinfo=UTC))
         session = store.get_session(fired[0]["session_id"])
         assert session is not None
-        assert session["runtime"] == "graph"
+        assert session["runtime"] == "agent"
     finally:
         store.close()

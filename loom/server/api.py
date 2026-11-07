@@ -84,11 +84,7 @@ from loom.server.assistant import build_assistant_router
 from loom.server.events import format_sse
 from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
 from loom.server.pilot import build_pilot_public_router, build_pilot_router
-from loom.server.runner_service import (
-    STEERABLE_STATUSES,
-    SessionRunnerService,
-    session_runtime,
-)
+from loom.server.runner_service import STEERABLE_STATUSES, SessionRunnerService
 from loom.server.store import SessionStore
 from loom.server.web_ui import (
     MAX_SEQ,
@@ -953,7 +949,7 @@ def create_app(
     )
     app.state.store = SessionStore(app.state.config.db_path)
     app.state.artifacts = LocalStore(app.state.config.artifact_root)
-    # The service owns both runtimes: the graph and the agent loop drive the
+    # The service owns the one runtime: the agent loop drives interactive
     # same plan executor, so there is no launcher to inject (spec §4).
     app.state.service = service or SessionRunnerService(app.state.store, app.state.config)
 
@@ -1398,7 +1394,6 @@ def create_app(
             )
         data_dir = _validated_data_dir(app.state.config, request.data_dir)
         pipeline_name: str | None = None
-        chain: str | None = None
         if request.analysis_yaml:
             if request.mode == "reproduce":
                 analysis = _validated_reproduce_manifest(app.state.config, request.analysis_yaml)
@@ -1409,7 +1404,6 @@ def create_app(
                 except ValueError as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from exc
             pipeline_name = analysis.pipeline
-            chain = analysis.chain
             if request.mode == "reproduce" and data_dir:
                 _validate_expected_files(analysis, data_dir)
             _validated_chain(app.state.config, analysis)
@@ -1425,14 +1419,6 @@ def create_app(
             actor=app.state.config.actor,
             pipeline_name=pipeline_name,
             agent_mode=request.agent_mode or app.state.config.agent_mode,
-            # The creator declares the runtime: recovery routes on this marker
-            # and never infers a path from a plan or a transcript (spec §4.2).
-            runtime=session_runtime(
-                app.state.config,
-                agent_mode=request.agent_mode,
-                chain=chain,
-                explicit=pipeline_name is not None,
-            ),
         )
         app.state.store.add_audit(
             app.state.config.actor,
@@ -1443,7 +1429,6 @@ def create_app(
         # T9.4: do NOT enqueue here. A session created without `analysis_yaml`
         # must stay `pending` until POST /task — enqueueing it now lets the
         # worker dequeue a task-less session and mark it `failed` (compat: T5.1).
-        # TODO(Этап 1): launch the LangGraph run (core/agent_graph.py).
         return SessionCreated(session_id=session_id)
 
     @app.post("/sessions/{session_id}/task", response_model=TaskAccepted, dependencies=secure)
@@ -1511,21 +1496,6 @@ def create_app(
                         "(WP1) requires task_text on the session"
                     ),
                 )
-        # The enqueue is where a late manifest fixes the runtime: a chain
-        # manifest is planned execution, and an operator who switched to
-        # explore at submit time keeps the gated graph (spec §4.2). A submit
-        # without a new manifest keeps the stored one decision.
-        if analysis is None and session.get("analysis_yaml"):
-            analysis = _parse_analysis_yaml(str(session["analysis_yaml"]))
-        app.state.store.set_runtime(
-            session_id,
-            session_runtime(
-                app.state.config,
-                agent_mode=request.agent_mode or session.get("agent_mode"),
-                chain=analysis.chain if analysis is not None else None,
-                explicit=analysis is not None and analysis.pipeline is not None,
-            ),
-        )
         # T11.6: text-only submissions (and analysis.yaml with ``pipeline:
         # null``) are accepted — the worker dispatches them through the
         # selector path (WP1), consistent with ``create_session``, which
@@ -2036,7 +2006,6 @@ def create_app(
         """
         modes: list[str] = []
         pipelines: list[str | None] = []
-        runtimes: list[str] = []
         for analysis_yaml in request.analysis_yamls:
             analysis = _parse_analysis_yaml(analysis_yaml)  # 422 on invalid input
             try:
@@ -2047,21 +2016,11 @@ def create_app(
             # pipeline: null entry stays exploratory (the selector runs).
             modes.append("reproduce" if analysis.pipeline else "explore")
             pipelines.append(analysis.pipeline)
-            # Each element declares its runtime at enqueue, like /sessions.
-            runtimes.append(
-                session_runtime(
-                    app.state.config,
-                    agent_mode=app.state.config.agent_mode,
-                    chain=analysis.chain,
-                    explicit=analysis.pipeline is not None,
-                )
-            )
         batch = create_batch(
             app.state.store,
             request.analysis_yamls,
             modes=modes,
             pipelines=pipelines,
-            runtimes=runtimes,
             actor=app.state.config.actor,
         )
         app.state.store.add_audit(

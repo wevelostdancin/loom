@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import io
 import json
+import time
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage
 
 import loom.server.api as api_module
-from loom.app.session_graph import make_stage_nodes
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.pilot import (
     browse,
@@ -23,8 +23,7 @@ from loom.pilot import (
 )
 from loom.pilot.retention import build_manifest, sweep
 from loom.provenance.report import mode_notice
-from loom.registry.index import RegistryIndex
-from loom.registry.loader import AnalysisSpec
+from loom.queue.worker import run_once
 from loom.server.api import create_app
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
@@ -337,54 +336,6 @@ def test_pipeline_estimate_is_honest(pilot_app) -> None:
     assert estimate["seconds_median"] == 120.0
 
 
-def test_explore_selector_waits_for_pipeline_confirmation(tmp_path: Path) -> None:
-    registry_dir = tmp_path / "pipelines" / "rnaseq-de-rice"
-    registry_dir.mkdir(parents=True)
-    (registry_dir / "pipeline.yaml").write_text(
-        """\
-schema_version: 1
-name: rnaseq-de-rice
-version: 1.0.0
-description: selector fixture
-analysis_type: rnaseq_de
-organism_scope: [Oryza_sativa]
-input_types: [fastq]
-reference_required: false
-nextflow:
-  pipeline: nf-core/rnaseq
-  revision: "3.14.0"
-thresholds:
-  overlap_de_genes: 0.8
-expected_outputs:
-  - name: de_table
-    path: results/de.tsv
-    format: tsv
-""",
-        encoding="utf-8",
-    )
-    registry = RegistryIndex(str(tmp_path / "pipelines"))
-    analysis = AnalysisSpec(schema_version=1, session="pilot-selector", inputs={})
-    llm = FakeLLM([AIMessage(content='{"pipeline": "rnaseq-de-rice", "rationale": "RNA-seq DE"}')])
-    nodes = make_stage_nodes(
-        analysis,
-        None,
-        None,
-        NextflowConfig(work_dir=str(tmp_path)),
-        session_id="pilot-selector",
-        registry=registry,
-        selector_llm=llm,
-        require_pipeline_approval=True,
-    )
-    state = {"messages": [HumanMessage(content="DE analysis of rice")]}
-    out = nodes.select_pipeline_fn(state)
-
-    assert out["pipeline"] == "rnaseq-de-rice"
-    pending = out["hitl_pending"]
-    assert pending["type"] == "pipeline_choice"
-    assert pending["content"]["pipeline"] == "rnaseq-de-rice"
-    assert pending["content"]["candidates"] == ["rnaseq-de-rice"]
-
-
 def test_demo_creates_reproduce_session(pilot_app) -> None:
     app, _ = pilot_app
     client = TestClient(app)
@@ -406,6 +357,39 @@ def test_demo_creates_reproduce_session(pilot_app) -> None:
     assert pipeline is not None and pipeline.name == "synthetic-rnaseq"
     assert reference is not None and reference.organism == "Synthetic_yeast"
     assert "synthetic-rnaseq" in {entry.name for entry in registry.entries()}
+
+
+def test_the_demo_runs_to_done_with_its_report_and_crate(pilot_app) -> None:
+    """The one-click demo is a deterministic plan: report + crate, no graph."""
+    app, _ = pilot_app
+    client = TestClient(app)
+    created = client.post("/demo")
+    assert created.status_code == 201
+    session_id = created.json()["session_id"]
+    store = app.state.store
+    # A tracing runner: a verified success without its trace is not done.
+    service = SessionRunnerService(
+        store,
+        app.state.config,
+        llm=FakeLLM([AIMessage(content="<solution>unused</solution>")]),
+        step_runner=FakeStepRunner(trace=True),
+    )
+    try:
+        assert run_once(store, service, app.state.config) is True
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            status = store.get_session(session_id)["status"]
+            if status in {"done", "failed"}:
+                break
+            time.sleep(0.05)
+        assert store.get_session(session_id)["status"] == "done"
+        kinds = {row["kind"] for row in store.get_artifacts(session_id)}
+        assert {"report", "ro_crate"} <= kinds
+        report = client.get(f"/sessions/{session_id}/report")
+        assert report.status_code == 200
+        assert "synthetic-rnaseq" in report.text
+    finally:
+        service.shutdown()
 
 
 def test_retention_sweep_records_a_session_the_store_refuses_to_delete(

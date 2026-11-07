@@ -26,7 +26,7 @@ from loom.server.api import create_app
 @pytest.fixture()
 def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0")
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"), agent_loop=True)
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
     return TestClient(create_app(config))
 
 
