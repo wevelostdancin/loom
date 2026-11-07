@@ -35,7 +35,8 @@ def test_write_read_glob_grep_roundtrip(tmp_path: Path) -> None:
 
     assert written.ok
     assert written.artifacts == ("notes/a.txt",)
-    assert call("read_file", {"path": "notes/a.txt"}).output.startswith("L1: hello world")
+    # Legacy contract: no offset/limit means the raw file, not a numbered page.
+    assert call("read_file", {"path": "notes/a.txt"}).output == "hello world\nsecond"
     assert "notes/a.txt" in call("glob", {"pattern": "**/*.txt"}).output
     assert "hello world" in call("grep", {"pattern": "hello"}).output
 

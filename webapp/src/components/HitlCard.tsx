@@ -83,6 +83,17 @@ const HIDDEN_KEYS = new Set([
   "work_dir",
   // A machine directive for the API, not a fact to read back at the operator.
   "options",
+  // GatePreview renders these with their own shape (command, path, risk, plan):
+  // the key-value grid must not repeat the dump the preview replaced.
+  "tool",
+  "arguments",
+  "risk",
+  "findings",
+  "provenance",
+  "choices",
+  "call_id",
+  "plan",
+  "summary",
 ]);
 
 /** A gate's own preview: a shell command, a path, a plan — not a key-value dump. */
@@ -128,8 +139,8 @@ function GatePreview({ pending }: { pending: Pending }) {
         {!command && path ? <div className="tx-gate-path mono">{path}</div> : null}
         {findings.length > 0 ? (
           <ul className="tx-gate-findings">
-            {findings.map((finding) => (
-              <li key={finding}>{finding}</li>
+            {findings.map((finding, index) => (
+              <li key={`${index}-${finding}`}>{finding}</li>
             ))}
           </ul>
         ) : null}

@@ -356,9 +356,10 @@ def session_runtime(
 ) -> str:
     """The runtime a new session is driven by, recorded at creation/enqueue.
 
-    The agent loop owns every interactive session. An explicit analysis
-    manifest (a reproduce run), a chain, or the legacy LOOM_AGENT_LOOP=0 switch
-    routes to the deterministic graph instead. A pipeline-null manifest is
+    The agent loop owns every interactive session. An explicit deterministic
+    manifest run (reproduce, or `loom run` — the CLI is never interactive), a
+    chain, or the legacy LOOM_AGENT_LOOP=0 switch routes to the deterministic
+    graph instead. A pipeline-null manifest submitted interactively is
     exploratory and stays on the agent. Explore is an agent mode too: it reads
     and queries first, and gates the expensive run_plan behind an approval. The
     decision is persisted with the row, so a resume routes on the marker instead
@@ -2613,7 +2614,9 @@ class SessionRunnerService:
                 if entry.content
             )
             _records = plan_service.records()
-            _run_id = _records[-1].run_id if _records else None
+            # One run is unambiguous evidence; a multi-plan session keeps only
+            # the session id rather than attributing every lesson to its last run.
+            _run_id = _records[0].run_id if len(_records) == 1 else None
             extract_memories(
                 self.store,
                 _memory_llm,

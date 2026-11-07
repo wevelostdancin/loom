@@ -326,34 +326,6 @@ export async function stubApi(
           return json(route, { items: artifacts(sessionId) });
         case "verdict":
           return json(route, data.verdict);
-        case "observations":
-          return json(route, {
-            session_id: sessionId,
-            aggregates: {
-              steps: 3,
-              tool_calls: 4,
-              cache_hits: 1,
-              errors: 0,
-              cost_usd: 0.42,
-              by_tool: { run_pipeline: 2, read_file: 2 },
-              by_skill: {},
-            },
-            decisions: [
-              {
-                seq: 1,
-                created_at: null,
-                kind: "step",
-                tool: "profiling",
-                action: "profile",
-                inputs_hash: null,
-                rationale: "measure the input before any compute",
-                cost_usd: 0,
-                outcome: "ok",
-                artifacts: [],
-                skill: null,
-              },
-            ],
-          });
         case "goal":
           return json(route, method === "POST" ? GOAL : sessionId === DONE_ID ? GOAL : null);
         case "todos":

@@ -106,7 +106,7 @@ _SEQUENCE_TABLES: dict[SequenceTable, str] = {
 }
 
 #: Current shape of the durable store. Bump it when adding a migration below.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 #: Run modes the operator can pick for a session (docs/agent-auto.md §4, §10):
 #: auto walks the whole task, manual stops after every step, explore is the
@@ -605,7 +605,9 @@ _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (1, _migrate_session_facts_append_only),
     (1, _migrate_verdicts_add_category),
     (1, _migrate_costs_drop_cost_usd),
-    (1, _migrate_memories_add_run_id),
+    # v2: evidence-backed memories. Existing v1 databases must run it too,
+    # so it cannot share the v1 version number (migrations are version-gated).
+    (2, _migrate_memories_add_run_id),
 )
 
 
@@ -1446,8 +1448,9 @@ class SessionStore:
                 FROM agent_messages_fts
                 WHERE agent_messages_fts MATCH ?
                 ORDER BY bm25(agent_messages_fts), CAST(seq AS INTEGER)
+                LIMIT ?
                 """,
-                (fts_q,),
+                (fts_q, max(1, int(limit)) * 5),
             ).fetchall()
             best_by_session: dict[str, tuple[float, str]] = {}
             for hit in fts_hits:
@@ -1460,8 +1463,8 @@ class SessionStore:
             rows = self._conn.execute(
                 f"SELECT s.session_id, s.task_text, s.status, s.created_at"
                 f" FROM sessions s WHERE ({match})"
-                f" ORDER BY s.created_at DESC",
-                (*words,),
+                f" ORDER BY s.created_at DESC LIMIT ?",
+                (*words, max(1, int(limit)) * 5),
             ).fetchall()
             by_id: dict[str, dict[str, Any]] = {}
             for row in rows:
@@ -1480,17 +1483,21 @@ class SessionStore:
                         item = dict(srow)
                         item["snippet"] = snip
                         by_id[sid] = item
-        ordered = sorted(
-            by_id.values(),
-            key=lambda item: (
-                best_by_session.get(str(item["session_id"]), (0.0, ""))[0],
-                -float(
-                    datetime.fromisoformat(str(item["created_at"])).timestamp()
-                    if item.get("created_at")
-                    else 0.0
-                ),
+
+        def _age(item: dict[str, Any]) -> float:
+            try:
+                return float(datetime.fromisoformat(str(item["created_at"])).timestamp())
+            except (TypeError, ValueError):
+                return 0.0
+
+        ranked = sorted(
+            by_id.items(),
+            key=lambda pair: (
+                best_by_session.get(str(pair[1]["session_id"]), (0.0, ""))[0],
+                -_age(pair[1]),
             ),
         )
+        ordered = [item for _sid, item in ranked]
         return ordered[: max(1, int(limit))]
 
     def record_decision(

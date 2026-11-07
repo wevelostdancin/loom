@@ -239,24 +239,34 @@ class ToolBridge:
         Raises :class:`PTCCallError` for a refusal (unknown tool, invalid
         arguments, policy deny/ask, budget exceeded) or a failed tool.
         """
-        self._take_call()
+        count = self._take_call()
         try:
-            result = self._invoke(tool, arguments, justification=justification)
+            result = self._invoke(tool, arguments, justification=justification, count=count)
         except PTCCallError as exc:
             self._notify(tool, arguments, str(exc), ok=False)
             raise
         self._notify(tool, arguments, result.observation, ok=True)
         return result
 
-    def _take_call(self) -> None:
-        """Count one call against the per-run budget (parallel-safe)."""
+    def _take_call(self) -> int:
+        """Count one call against the per-run budget; return the count.
+
+        The returned value is the budget decision: comparing it (instead of
+        re-reading the shared counter) keeps a parallel batch deterministic.
+        """
         with self._calls_lock:
             self._calls += 1
+            return self._calls
 
     def _invoke(
-        self, tool: str, arguments: Mapping[str, Any], justification: str | None = None
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        justification: str | None = None,
+        *,
+        count: int,
     ) -> ToolResult:
-        if self._calls > self._max_calls:
+        if count > self._max_calls:
             raise PTCCallError(
                 f"tool call budget exceeded: at most {self._max_calls} tools.* calls per run_python"
             )
@@ -271,9 +281,10 @@ class ToolBridge:
             if verdict.action is PolicyAction.DENY:
                 raise PTCCallError(f"{tool}: denied by policy: {'; '.join(verdict.findings)}")
             if verdict.action is PolicyAction.ASK:
+                hint = f" (justification: {justification})" if justification else ""
                 raise PTCCallError(
                     f"{tool}: requires approval: "
-                    f"{'; '.join(verdict.findings) or verdict.provenance}; "
+                    f"{'; '.join(verdict.findings) or verdict.provenance}{hint}; "
                     f"call {tool} directly in the transcript (choose «На сессию» to grant "
                     "this exact call), then retry run_python"
                 )
@@ -430,6 +441,36 @@ class ToolBridge:
                 "data": dict(result.data),
             }
 
-        with ThreadPoolExecutor(max_workers=MAX_PARALLEL_CALLS) as pool:
-            results = list(pool.map(run_one, calls))
+        def is_safe(item: Any) -> bool:
+            if not isinstance(item, dict):
+                return False
+            tool = item.get("tool")
+            if not isinstance(tool, str):
+                return False
+            try:
+                return bool(self._registry.get(tool).parallel_safe)
+            except KeyError:
+                return False
+
+        # The registry declares the exclusive-barrier contract: only
+        # parallel_safe calls share a batch; the rest run alone, in order.
+        results: list[dict[str, Any] | None] = [None] * len(calls)
+        batch: list[int] = []
+
+        def flush() -> None:
+            if not batch:
+                return
+            with ThreadPoolExecutor(max_workers=MAX_PARALLEL_CALLS) as pool:
+                outcome = list(pool.map(run_one, [calls[index] for index in batch]))
+            for index, item in zip(batch, outcome, strict=True):
+                results[index] = item
+            batch.clear()
+
+        for index, item in enumerate(calls):
+            if is_safe(item):
+                batch.append(index)
+            else:
+                flush()
+                results[index] = run_one(item)
+        flush()
         return {"id": request_id, "ok": True, "results": results}

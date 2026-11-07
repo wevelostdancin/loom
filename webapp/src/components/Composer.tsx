@@ -76,6 +76,9 @@ export function Composer({
   const [suggestion, setSuggestion] = useState<ComposerSuggestion | null>(null);
   const [active, setActive] = useState(0);
   const [skills, setSkills] = useState<SkillItem[]>([]);
+  // One catalog request per mount, even when the catalog is empty: the old
+  // effect depended on the suggestion object and refired on every keystroke.
+  const skillsRequested = useRef(false);
   const app = useAppState();
 
   // The flow controls exist only while a drive is going (the DSH pattern):
@@ -104,18 +107,22 @@ export function Composer({
   );
 
   useEffect(() => {
-    if (suggestion?.kind !== "skill" || skills.length > 0) return;
+    if (suggestion?.kind !== "skill" || skillsRequested.current) return;
+    skillsRequested.current = true;
     let cancelled = false;
     void api
       .skills()
       .then((response) => {
         if (!cancelled) setSkills(response.skills.filter((skill) => skill.enabled));
       })
-      .catch(() => {});
+      .catch(() => {
+        // A failed catalog load may be retried on the next suggestion.
+        skillsRequested.current = false;
+      });
     return () => {
       cancelled = true;
     };
-  }, [suggestion, skills.length]);
+  }, [suggestion?.kind]);
 
   const options = useMemo(() => {
     if (!suggestion) return [];
@@ -178,7 +185,7 @@ export function Composer({
         (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing)
       ) {
         event.preventDefault();
-        const option = options[active];
+        const option = options[Math.min(active, options.length - 1)];
         if (option) applySuggestion(option);
         return;
       }
@@ -232,12 +239,15 @@ export function Composer({
         <div
           className="composer-suggest"
           role="listbox"
+          id="composer-suggest"
           aria-label={suggestion.kind === "path" ? "Каталоги данных" : "Скиллы"}
         >
           {options.slice(0, 8).map((option, index) => (
             <button
               type="button"
               role="option"
+              id={`composer-option-${index}`}
+              tabIndex={-1}
               aria-selected={index === active}
               key={option.value}
               className="composer-suggest-item"
@@ -271,6 +281,13 @@ export function Composer({
           }
           aria-label={driveActive ? "Сообщение агенту" : "Текст задачи"}
           aria-describedby="composer-hint"
+          aria-autocomplete="list"
+          aria-controls={suggestion !== null && options.length > 0 ? "composer-suggest" : undefined}
+          aria-activedescendant={
+            suggestion !== null && options.length > 0
+              ? `composer-option-${Math.min(active, options.length - 1)}`
+              : undefined
+          }
           onChange={(event) => {
             const text = event.target.value;
             setValue(text);

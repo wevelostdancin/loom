@@ -133,15 +133,44 @@ export function InspectorPanel({
   // drops the same tab for the same reason).
   const tabs = fold.analysis === false ? TABS.filter((item) => item.key !== "report") : TABS;
   const activeTab = tabs.some((item) => item.key === tab) ? tab : "plan";
+  const focusTab = (index: number) => {
+    const next = tabs[(index + tabs.length) % tabs.length];
+    if (!next) return;
+    setTab(next.key);
+    window.requestAnimationFrame(() =>
+      document.getElementById(`inspector-tab-${next.key}`)?.focus(),
+    );
+  };
   return (
     <aside className="inspector" aria-label="Инспектор сессии">
-      <div className="inspector-tabs" role="tablist" aria-label="Инспектор">
+      <div
+        className="inspector-tabs"
+        role="tablist"
+        aria-label="Инспектор"
+        onKeyDown={(event) => {
+          const index = tabs.findIndex((item) => item.key === activeTab);
+          if (event.key === "ArrowRight") {
+            event.preventDefault();
+            focusTab(index + 1);
+          } else if (event.key === "ArrowLeft") {
+            event.preventDefault();
+            focusTab(index - 1);
+          } else if (event.key === "Home") {
+            event.preventDefault();
+            focusTab(0);
+          } else if (event.key === "End") {
+            event.preventDefault();
+            focusTab(tabs.length - 1);
+          }
+        }}
+      >
         {tabs.map((item) => (
           <button
             key={item.key}
             type="button"
             role="tab"
             id={`inspector-tab-${item.key}`}
+            tabIndex={activeTab === item.key ? 0 : -1}
             aria-selected={activeTab === item.key}
             aria-controls="inspector-panel"
             className="inspector-tab"

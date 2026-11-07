@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -29,12 +30,33 @@ _MAX_SCAN_BYTES = 32_000_000
 _SCAN_SECONDS = 5.0
 #: Above this size read_file stops counting total lines and streams the page.
 _READ_COUNT_MAX_BYTES = 2_000_000
+#: One logical line is never materialised beyond this many characters.
+_MAX_LINE_CHARS = 20_000
+
+
+def _iter_capped_lines(handle: Any) -> Iterator[str]:
+    """Yield logical lines, each capped: a huge single line cannot OOM a read."""
+    while True:
+        line = handle.readline(_MAX_LINE_CHARS + 1)
+        if not line:
+            return
+        if len(line) > _MAX_LINE_CHARS and not line.endswith("\n"):
+            # Consume the rest of this logical line without keeping it.
+            while True:
+                rest = handle.readline(_MAX_LINE_CHARS + 1)
+                if not rest or rest.endswith("\n"):
+                    break
+            line = line[:_MAX_LINE_CHARS] + "…"
+        yield line
 
 
 class ReadFileArgs(ToolArgs):
     path: str
-    offset: int = 1
-    limit: int = 200
+    # None distinguishes "not requested" from a page starting at line 1: the
+    # dispatcher validates defaults into the arguments, so a plain int default
+    # would make the legacy whole-file read unreachable.
+    offset: int | None = None
+    limit: int | None = None
 
 
 class WriteFileArgs(ToolArgs):
@@ -110,8 +132,13 @@ class WorkspaceFiles:
 
     def read_file(self, args: Mapping[str, Any]) -> ToolResult:
         raw = args.get("path")
-        offset = max(1, int(args.get("offset", 1)))
-        limit = max(1, int(args.get("limit", 200)))
+        # Backwards compatibility: no offset/limit means the legacy whole-file
+        # read (raw text, one character budget), not a 200-line page.
+        requested_offset = args.get("offset")
+        requested_limit = args.get("limit")
+        paged = requested_offset is not None or requested_limit is not None
+        offset = max(1, int(requested_offset or 1))
+        limit = max(1, int(requested_limit or 200))
         try:
             path = self._read_path(raw)
             size = path.stat().st_size
@@ -120,16 +147,27 @@ class WorkspaceFiles:
         except OSError as exc:
             return self._read_error(raw, exc)
 
+        if not paged:
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as handle:
+                    text = handle.read(_MAX_READ_CHARS + 1)
+            except OSError as exc:
+                return self._read_error(raw, exc)
+            if len(text) > _MAX_READ_CHARS:
+                text = text[:_MAX_READ_CHARS] + f"\n… truncated at {_MAX_READ_CHARS} characters"
+            return ToolResult(ok=True, output=text)
+
         start = offset - 1
         end = start + limit
         # Counting the total is what makes "of N lines" honest. A huge file is
-        # streamed page by page instead of being loaded into memory whole.
+        # streamed page by page instead of being loaded into memory whole, and
+        # every line is capped so one giant line cannot materialise the file.
         count_total = size <= _READ_COUNT_MAX_BYTES
         selected: list[str] = []
         total = 0
         try:
             with path.open("r", encoding="utf-8", errors="replace") as handle:
-                for index, line in enumerate(handle):
+                for index, line in enumerate(_iter_capped_lines(handle)):
                     total = index + 1
                     if index < start:
                         continue
@@ -147,6 +185,9 @@ class WorkspaceFiles:
             output += f"\n… truncated (showing {len(selected)} of {total} lines from L{offset})"
         elif not count_total and total >= end:
             output += f"\n… truncated (showing {len(selected)} lines from L{offset})"
+        elif not selected:
+            suffix = f"the file has {total} lines" if count_total else "no line here"
+            output = f"(no lines at L{offset}: {suffix})"
         return ToolResult(ok=True, output=output)
 
     def write_file(self, args: Mapping[str, Any]) -> ToolResult:
@@ -178,10 +219,18 @@ class WorkspaceFiles:
 
         if not isinstance(old, str) or not isinstance(new, str):
             return ToolResult(ok=False, error="old_string and new_string must be strings")
+        if not old:
+            return ToolResult(ok=False, error="old_string must not be empty")
 
         try:
             path = self._path(path_raw)
-            content = path.read_text(encoding="utf-8", errors="replace")
+            raw_bytes = path.read_bytes()
+            try:
+                content = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                # Preserve bytes the UTF-8 decoder cannot represent:
+                # surrogateescape round-trips them unchanged outside the span.
+                content = raw_bytes.decode("utf-8", errors="surrogateescape")
 
             if old not in content:
                 return ToolResult(ok=False, error=f"string not found: {old!r}")
@@ -190,7 +239,10 @@ class WorkspaceFiles:
                 return ToolResult(ok=False, error="multiple matches found; set replace_all=True")
 
             updated = content.replace(old, new) if replace_all else content.replace(old, new, 1)
-            path.write_text(updated, encoding="utf-8")
+            payload = updated.encode("utf-8", errors="surrogateescape")
+            temporary = path.with_name(path.name + ".loom-edit.tmp")
+            temporary.write_bytes(payload)
+            os.replace(temporary, path)
             relative = self._relative(path)
             return ToolResult(ok=True, output=f"updated {relative}", artifacts=(relative,))
         except ValueError as exc:

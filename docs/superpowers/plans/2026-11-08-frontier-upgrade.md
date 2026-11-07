@@ -3,6 +3,14 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: superpower-executing-plans (native execution
 > chosen by the user: «реализовать все заметки до конца»). Steps use checkbox syntax.
 
+> **Status (2026-11-08, после независимого ревью):** задачи 1–6 и 8–16 реализованы и
+> покрыты тестами; задача 7 частична — агент стал рантаймом по умолчанию, но legacy-граф
+> остаётся для явных манифестов, chains и `LOOM_AGENT_LOOP=0`. Два осознанных отступления
+> от исходных набросков: Task 3 бросает actionable-ошибку ASK из песочницы вместо
+> блокирующего аппрува (эскалация — сессионный grant), Task 8 пинит референс инструментом
+> `pin_reference` до планирования, а не шагом плана (пиннинг обязан предшествовать
+> запечатыванию плана). Legacy-контракт Task 1 сохранён.
+
 **Goal:** закрыть все находки двух аудитов (архитектура/код и UI/UX) и довести Loom до
 уровня фронтирных агентных платформ, не потеряв доказательное ядро.
 
@@ -42,7 +50,8 @@ docs/superpowers/specs/2026-11-07-ui-brief.md (аудиты 2026-11-07/08 в и�
 **Files:** loom/agent/tools/files.py, tests/test_agent_files.py
 **Interfaces:** `read_file(path, offset: int | None = None, limit: int | None = None)`;
 `edit_file(path, old_string, new_string, replace_all=False)` (effect WRITE).
-- [ ] Тест: paged read возвращает нумерованный срез; без offset/limit — прежнее поведение.
+- [x] Тест: paged read возвращает нумерованный срез; без offset/limit — прежнее поведение
+  (raw-файл, один character-бюджет; достигается через `offset/limit: None` в args-модели).
 - [ ] Тест: edit заменяет ровно одно вхождение, падает на 0/2 без replace_all.
 - [ ] Реализация, зелёный прогон, коммит.
 
@@ -56,7 +65,8 @@ docs/superpowers/specs/2026-11-07-ui-brief.md (аудиты 2026-11-07/08 в и�
 ### Task 3: Per-call grants и HITL в PTC
 **Files:** loom/agent/policy.py, loom/execution/ptc_bridge.py, loom/agent/tools/code.py, tests
 **Interfaces:** `EffectPolicy.grant(scope)`; `ToolBridge(approval=Callable[[str, Mapping], bool])`.
-- [ ] Тест: ASK из песочницы вызывает approval; DENY всегда бросает; grant живёт до конца сессии.
+- [x] Тест: ASK из песочницы бросает actionable-ошибку; сессионный grant делает вызов
+  разрешённым; DENY всегда бросает; grant живёт до конца сессии.
 - [ ] Реализация, зелёный прогон, коммит.
 
 ### Task 4: Структурированный PTC и parallel
@@ -122,7 +132,8 @@ loom/references/pin.py, tests
 
 ### Task 9: Живой прогресс Nextflow внутри шага
 **Files:** loom/runner/stream.py, loom/server/runner_service.py, tests
-**Interfaces:** `progress_from_log(lines) -> {process, completed, total}`.
+**Interfaces:** `summarize_progress(events, expected=None) -> StepProgress`
+(`completed/failed/current/by_process`); payload шага получает агрегат.
 - [ ] Тест: submitted/completed из .nextflow.log дают проценты.
 - [ ] Реализация, зелёный прогон, коммит.
 

@@ -46,7 +46,7 @@ export function Header({
   sessionId: string | null;
   mode?: RunMode | null;
   agentMode?: AgentMode | null;
-  /** False for a conversation: report/cost/observations tabs are hidden. */
+  /** False for a conversation: the report tab is hidden. */
   analysis?: boolean | null;
   updatedAt: string | null;
   connected: boolean;
@@ -80,7 +80,7 @@ export function Header({
   // An open gate makes the human the blocker: the chip says so, plainly.
   const chipText = pending ? "ждёт вас" : status ? STATUS_LABEL[status] : "";
   const phaseText = canStop && phase ? phase : null;
-  // A conversation has no report and no observations. Tokens are real for any
+  // A conversation has no report. Tokens are real for any
   // session (the strip above shows the live count), so the cost view stays
   // reachable from the header instead of being a palette dead end.
   const tabs =

@@ -221,8 +221,8 @@ def _execute_analysis(
             actor=config.actor,
             pipeline_name=spec.pipeline,
             # The CLI declares the runtime the same way the API does.
-            # `loom run` always drives a manifest deterministically: the
-            # selector path is still the graph, not the interactive agent.
+            # `loom run` is never interactive: every manifest (including the
+            # selector path) drives deterministically on the graph.
             runtime=session_runtime(
                 config,
                 agent_mode=config.agent_mode,

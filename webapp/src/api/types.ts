@@ -150,22 +150,6 @@ export interface DecisionRow {
   skill: string | null;
 }
 
-export interface ObservationAggregates {
-  steps: number;
-  tool_calls: number;
-  cache_hits: number;
-  errors: number;
-  cost_usd: number;
-  by_tool: Record<string, number>;
-  by_skill: Record<string, number>;
-}
-
-export interface ObservationsResponse {
-  session_id: string;
-  aggregates: ObservationAggregates;
-  decisions: DecisionRow[];
-}
-
 export interface JournalPage {
   events: SessionEvent[];
   last_seq: number;

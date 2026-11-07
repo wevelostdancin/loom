@@ -86,6 +86,15 @@ class ReferenceTools:
                 ok=False,
                 error=f"unknown reference {organism}/{assembly}; known: {known}",
             )
+        if len(matches) > 1:
+            releases = ", ".join(sorted({entry.source_release for entry in matches}))
+            return ToolResult(
+                ok=False,
+                error=(
+                    f"ambiguous reference {organism}/{assembly}: pass source_release "
+                    f"(one of: {releases})"
+                ),
+            )
         entry = matches[0]
         if entry.sha256 != PLACEHOLDER_SHA256:
             return ToolResult(
