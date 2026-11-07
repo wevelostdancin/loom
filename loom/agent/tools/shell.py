@@ -1,0 +1,141 @@
+"""The bash tool: one command in the session workspace, journaled and bounded.
+
+The contract is deliberately narrow (spec §3.2): the command runs as
+`bash -c <command>` with no other shell wrapping, cwd stays inside the session
+workspace, a timeout kills the whole process group (the SandboxedPython
+approach), and every executed command returns its full command line in the
+summary so the run journal and the RO-Crate env/log record it.
+
+Whether the tool may run at all is the policy's call (LOOM_AGENT_SHELL).
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+
+__all__ = ["BashArgs", "ShellTools"]
+
+DEFAULT_TIMEOUT_S = 120
+MAX_TIMEOUT_S = 600
+
+
+class BashArgs(ToolArgs):
+    command: str
+    cwd: str | None = None
+    timeout: int = 120
+
+
+class ShellTools:
+    """The bash tool bound to one session workspace."""
+
+    def __init__(self, *, workspace: str | Path) -> None:
+        self._workspace = Path(workspace).resolve()
+
+    def register(self, registry: ToolRegistry) -> None:
+        registry.register(
+            ToolSpec(
+                name="bash",
+                description=(
+                    "Run one bash command inside the session workspace (bash -c). Output is "
+                    "bounded by the tool budget and a timeout kills the command's process "
+                    "group. Every command is recorded in the run journal."
+                ),
+                effect=ToolEffect.SHELL,
+                args_model=BashArgs,
+                run=self.run,
+                parallel_safe=False,
+            )
+        )
+
+    def run(self, args: Mapping[str, Any]) -> ToolResult:
+        command = str(args.get("command") or "").strip()
+        if not command:
+            return ToolResult(ok=False, error="bash: command is required")
+        timeout_s = max(1, min(int(args.get("timeout") or DEFAULT_TIMEOUT_S), MAX_TIMEOUT_S))
+        try:
+            cwd = self._cwd(args.get("cwd"))
+        except ValueError as exc:
+            return ToolResult(ok=False, error=f"bash: {exc}")
+        started = time.monotonic()
+        try:
+            process = subprocess.Popen(
+                ["bash", "-c", command],
+                cwd=str(cwd),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return ToolResult(ok=False, error=f"bash: cannot start the command: {exc}")
+        timed_out = False
+        try:
+            stdout, stderr = process.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            self._kill(process)
+            stdout, stderr = process.communicate()
+        elapsed = time.monotonic() - started
+        code = process.returncode
+        text = (stdout or "").strip()
+        if (stderr or "").strip():
+            text = f"{text}\n[stderr]\n{stderr.strip()}".strip()
+        data = {
+            "command": command,
+            "cwd": str(cwd),
+            "exit_code": code,
+            "timed_out": timed_out,
+        }
+        if timed_out:
+            return ToolResult(
+                ok=False,
+                summary=f"bash: {command} (timed out after {timeout_s}s)",
+                error=f"bash: timed out after {timeout_s}s; the process group was killed\n{text}".rstrip(),
+                data=data,
+            )
+        if code != 0:
+            return ToolResult(
+                ok=False,
+                output=text,
+                summary=f"bash: {command} (exit {code}, {elapsed:.1f}s)",
+                error=f"bash: exit code {code}\n{text}".rstrip(),
+                data=data,
+            )
+        return ToolResult(
+            ok=True,
+            output=text,
+            summary=f"bash: {command} (exit 0, {elapsed:.1f}s)",
+            data=data,
+        )
+
+    def _cwd(self, raw: Any) -> Path:
+        """Resolve a requested cwd, refusing anything outside the workspace."""
+        if raw is None or not str(raw).strip():
+            return self._workspace
+        candidate = Path(str(raw))
+        target = (
+            (self._workspace / candidate).resolve()
+            if not candidate.is_absolute()
+            else candidate.resolve()
+        )
+        if target != self._workspace and self._workspace not in target.parents:
+            raise ValueError(f"cwd must stay inside the session workspace: {raw}")
+        if not target.is_dir():
+            raise ValueError(f"cwd does not exist: {raw}")
+        return target
+
+    @staticmethod
+    def _kill(process: subprocess.Popen[str]) -> None:
+        """SIGKILL the command's process group (falls back to the process)."""
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            process.kill()

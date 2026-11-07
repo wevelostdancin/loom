@@ -1,0 +1,162 @@
+"""The bash tool: the LOOM_AGENT_SHELL gate, workspace bounds, timeout kill.
+
+Policy floors are checked before anything runs; every executed command must
+reach the run journal with its full command line (RO-Crate env/log).
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from loom.agent.budget import Budget
+from loom.agent.loop import ModelDecision, run_loop
+from loom.agent.policy import EffectPolicy, PolicyAction
+from loom.agent.tools.base import ToolRegistry, ToolSpec
+from loom.agent.tools.files import WorkspaceFiles
+from loom.agent.tools.network import NetworkTools
+from loom.agent.tools.shell import ShellTools
+
+
+def bash_spec(tmp_path: Path) -> ToolSpec:
+    registry = ToolRegistry()
+    ShellTools(workspace=tmp_path).register(registry)
+    return registry.get("bash")
+
+
+def test_shell_asks_by_default(tmp_path: Path, monkeypatch) -> None:
+    # spec §3.2: LOOM_AGENT_SHELL defaults to ask — approval before execution.
+    monkeypatch.delenv("LOOM_AGENT_SHELL", raising=False)
+
+    decision = EffectPolicy(workspace=tmp_path).check(bash_spec(tmp_path), {"command": "echo hi"})
+
+    assert decision.action is PolicyAction.ASK
+
+
+def test_shell_off_denies_every_command(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("LOOM_AGENT_SHELL", "off")
+
+    decision = EffectPolicy(workspace=tmp_path).check(bash_spec(tmp_path), {"command": "echo hi"})
+
+    assert decision.action is PolicyAction.DENY
+
+
+def test_shell_ask_mode_asks_for_approval(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("LOOM_AGENT_SHELL", "ask")
+
+    decision = EffectPolicy(workspace=tmp_path).check(bash_spec(tmp_path), {"command": "echo hi"})
+
+    assert decision.action is PolicyAction.ASK
+
+
+def test_a_hardline_command_is_denied_even_when_shell_is_on(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("LOOM_AGENT_SHELL", "on")
+
+    decision = EffectPolicy(workspace=tmp_path).check(bash_spec(tmp_path), {"command": "rm -rf /"})
+
+    assert decision.action is PolicyAction.DENY
+    assert "hardline" in decision.provenance
+
+
+def test_bash_runs_a_command_with_bash_c(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("LOOM_AGENT_SHELL", "on")
+
+    result = ShellTools(workspace=tmp_path).run(
+        {"command": "echo hello-$((6*7))", "cwd": None, "timeout": 10}
+    )
+
+    assert result.ok
+    assert result.output == "hello-42"
+    assert "echo hello-$((6*7))" in result.summary
+    assert result.data["command"] == "echo hello-$((6*7))"
+
+
+def test_bash_a_failing_command_reports_exit_code_and_output(tmp_path: Path) -> None:
+    result = ShellTools(workspace=tmp_path).run(
+        {"command": "echo out; echo err 1>&2; exit 3", "cwd": None, "timeout": 10}
+    )
+
+    assert not result.ok
+    error = result.error or ""
+    assert "exit code 3" in error
+    assert "out" in error and "err" in error
+
+
+def test_bash_timeout_kills_the_process_group(tmp_path: Path) -> None:
+    started = time.monotonic()
+
+    result = ShellTools(workspace=tmp_path).run({"command": "sleep 30", "cwd": None, "timeout": 1})
+
+    assert not result.ok
+    assert "timed out" in (result.error or "")
+    assert result.data["timed_out"] is True
+    assert time.monotonic() - started < 10
+
+
+def test_bash_cwd_stays_inside_the_workspace(tmp_path: Path) -> None:
+    tools = ShellTools(workspace=tmp_path)
+    (tmp_path / "sub").mkdir()
+
+    escaped = tools.run({"command": "pwd", "cwd": "../escape", "timeout": 10})
+    inside = tools.run({"command": "pwd", "cwd": "sub", "timeout": 10})
+
+    assert not escaped.ok
+    assert "workspace" in (escaped.error or "")
+    assert inside.ok
+    assert inside.output.strip().endswith("/sub")
+
+
+def test_every_command_reaches_the_run_journal(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("LOOM_AGENT_SHELL", "on")
+    registry = ToolRegistry()
+    ShellTools(workspace=tmp_path).register(registry)
+    journal: list[dict] = []
+    decisions = iter(
+        [
+            ModelDecision(
+                thought="probe",
+                tool="bash",
+                arguments={"command": "echo journal-me", "cwd": None, "timeout": 10},
+                tool_call_id="call_1",
+            ),
+            ModelDecision(thought="done", final="finished"),
+        ]
+    )
+
+    run = run_loop(
+        decide=lambda observations: next(decisions),
+        registry=registry,
+        budget=Budget(max_steps=5),
+        journal=journal.append,
+        policy=EffectPolicy(workspace=tmp_path),
+        on_message=lambda group: None,
+    )
+
+    assert run.stop.value == "final"
+    row = next(item for item in journal if item.get("kind") == "tool_call")
+    assert row["arguments"]["command"] == "echo journal-me"
+    assert "echo journal-me" in row["summary"]
+    assert "journal-me" in row["observation"]
+
+
+def test_read_only_tools_are_parallel_safe_but_mutating_ones_are_not(
+    tmp_path: Path,
+) -> None:
+    registry = ToolRegistry()
+    NetworkTools(workspace=tmp_path).register(registry)
+    ShellTools(workspace=tmp_path).register(registry)
+    WorkspaceFiles(tmp_path).register(registry)
+
+    for name in (
+        "papers",
+        "ncbi",
+        "uniprot",
+        "ensembl",
+        "pdb",
+        "literature",
+        "kegg",
+        "web_fetch",
+    ):
+        assert registry.get(name).parallel_safe is True, name
+    for name in ("bash", "write_file", "download"):
+        assert registry.get(name).parallel_safe is False, name

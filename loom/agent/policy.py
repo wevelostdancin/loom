@@ -12,6 +12,7 @@ the caller) only adds findings; it can never turn a DENY into an ALLOW.
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -27,6 +28,12 @@ __all__ = [
     "PolicyAction",
     "PolicyDecision",
 ]
+
+#: The shell gate the operator turns with one environment variable (spec §3.2):
+#: off denies every command, ask (the default) routes it to an operator
+#: approval, on allows commands outside the hardline floor.
+SHELL_MODE_ENV = "LOOM_AGENT_SHELL"
+SHELL_MODES = ("off", "ask", "on")
 
 #: Commands no approval can authorize (the operator cannot override a floor).
 HARDLINE_SHELL = (
@@ -89,6 +96,13 @@ class EffectPolicy:
             network; write and compute are allowed inside their own guards).
         deny_globs: Path globs that are always refused.
         allow_globs: Path globs that skip an otherwise-required approval.
+        ask_tools: Tool names that always ask, regardless of their effect
+            (Explore mode gates run_plan without gating a read-only REPL).
+        shell_mode: The LOOM_AGENT_SHELL gate for shell commands: "off" denies
+            every command, "ask" (the default) requests operator approval,
+            "on" allows commands outside the hardline floor. None reads the
+            environment at construction time; an unset variable counts as
+            "ask" (spec §3.2).
         risk_assessor: Optional untrusted-input-aware risk hook. It only adds
             findings and risk; a DENY from the floors is final.
     """
@@ -97,15 +111,30 @@ class EffectPolicy:
     ask_effects: frozenset[ToolEffect] = frozenset({ToolEffect.SHELL, ToolEffect.NETWORK})
     deny_globs: tuple[str, ...] = ()
     allow_globs: tuple[str, ...] = ()
+    ask_tools: frozenset[str] = frozenset()
     risk_assessor: Callable[[str, Mapping[str, Any]], str] | None = field(default=None)
+    shell_mode: str | None = None
 
     def __post_init__(self) -> None:
         self.workspace = Path(self.workspace).resolve()
         self.deny_globs = _globs(self.deny_globs)
         self.allow_globs = _globs(self.allow_globs)
+        if self.shell_mode is None:
+            self.shell_mode = (os.environ.get(SHELL_MODE_ENV, "") or "ask").strip().lower()
+        if self.shell_mode not in SHELL_MODES:
+            raise ValueError(
+                f"{SHELL_MODE_ENV} must be one of {'/'.join(SHELL_MODES)}, got {self.shell_mode!r}"
+            )
 
     def check(self, spec: ToolSpec, arguments: Mapping[str, Any]) -> PolicyDecision:
         """Classify one call; never executes anything."""
+        if spec.name in self.ask_tools:
+            return self._ask(
+                spec.name,
+                arguments,
+                risk="medium",
+                findings=(f"{spec.name} requires operator approval in this mode",),
+            )
         if spec.effect == ToolEffect.WRITE:
             return self._check_write(arguments)
         if spec.effect == ToolEffect.SHELL:
@@ -171,10 +200,19 @@ class EffectPolicy:
                     findings=(f"command matches a hardline rule: {pattern}",),
                     provenance="hardline floor",
                 )
-        if ToolEffect.SHELL in self.ask_effects:
+        if self.shell_mode == "off":
+            return PolicyDecision(
+                action=PolicyAction.DENY,
+                risk="high",
+                findings=(f"shell is disabled ({SHELL_MODE_ENV}=off)",),
+                provenance=f"{SHELL_MODE_ENV}=off",
+            )
+        if self.shell_mode == "ask":
             return self._ask("shell", arguments, risk="high", findings=("shell requires approval",))
         return PolicyDecision(
-            action=PolicyAction.ALLOW, risk="medium", provenance="shell is allowlisted"
+            action=PolicyAction.ALLOW,
+            risk="medium",
+            provenance=f"shell is allowlisted ({SHELL_MODE_ENV}=on)",
         )
 
     def _check_askable(

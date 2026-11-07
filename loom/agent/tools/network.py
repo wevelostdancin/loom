@@ -1,0 +1,733 @@
+"""Read-only public database tools: NCBI, UniProt, Ensembl, PDB, literature, KEGG.
+
+The agent's network surface follows docs/agent-auto.md §6: a search is a
+read-only query and needs no approval, while downloading a file is a NETWORK
+effect the operator approves. Responses are cached by URL+body so a repeated
+question costs nothing and a flaky upstream does not turn into a loop.
+
+The transport is injected: production uses urllib (stdlib, no new dependency),
+tests use a fake that maps URLs to fixtures and never touches the network.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, Protocol
+
+from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.agent.tools.sources import MethodSource, register_source_tools
+from loom.agent.tools.sources.biorxiv import BioRxivSource
+from loom.agent.tools.sources.registry import SourceRegistry
+
+__all__ = [
+    "HttpTransport",
+    "NetworkTools",
+    "UrllibTransport",
+]
+
+DEFAULT_TIMEOUT_S = 20.0
+DEFAULT_MAX_BYTES = 2_000_000
+MAX_TEXT_CHARS = 20_000
+MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+NCBI_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+NCBI_MIN_INTERVAL_S = 0.34
+
+
+class HttpTransport(Protocol):
+    """The one network seam: fetch bytes for a URL, optionally with a POST body."""
+
+    def request(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        body: bytes | None = None,
+        content_type: str = "",
+    ) -> bytes:
+        """Return the response body or raise RuntimeError with a readable reason."""
+        ...
+
+
+@dataclass(frozen=True)
+class UrllibTransport:
+    """Stdlib HTTP transport with a hard response cap."""
+
+    timeout_s: float = DEFAULT_TIMEOUT_S
+    max_bytes: int = DEFAULT_MAX_BYTES
+    user_agent: str = "loom/0.1 (bioinformatics agent)"
+
+    def request(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        body: bytes | None = None,
+        content_type: str = "",
+    ) -> bytes:
+        headers = {"User-Agent": self.user_agent, "Accept": "*/*"}
+        if content_type:
+            headers["Content-Type"] = content_type
+        request = urllib.request.Request(url, data=body, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
+                payload = response.read(self.max_bytes + 1)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(2_000).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(
+                f"HTTP {exc.code} from {urllib.parse.urlsplit(url).hostname}: {detail}"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RuntimeError(
+                f"network error for {urllib.parse.urlsplit(url).hostname}: {exc}"
+            ) from exc
+        if len(payload) > self.max_bytes:
+            raise RuntimeError(
+                f"response is larger than {self.max_bytes} bytes; use download for files"
+            )
+        return payload
+
+
+class _Cache:
+    """Content cache: memory for the process, one file per key for restarts."""
+
+    def __init__(self, directory: Path | None) -> None:
+        self._directory = directory
+        self._memory: dict[str, bytes] = {}
+        if directory is not None:
+            directory.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def key(url: str, method: str, body: bytes | None) -> str:
+        digest = hashlib.sha256()
+        digest.update(method.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(url.encode("utf-8"))
+        digest.update(b"\0")
+        if body:
+            digest.update(body)
+        return digest.hexdigest()
+
+    def get(self, key: str) -> bytes | None:
+        if key in self._memory:
+            return self._memory[key]
+        if self._directory is None:
+            return None
+        path = self._directory / key[:2] / key
+        try:
+            payload = path.read_bytes()
+        except OSError:
+            return None
+        self._memory[key] = payload
+        return payload
+
+    def put(self, key: str, payload: bytes) -> None:
+        self._memory[key] = payload
+        if self._directory is None:
+            return
+        path = self._directory / key[:2] / key
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(path.suffix + ".tmp")
+            temporary.write_bytes(payload)
+            temporary.replace(path)
+        except OSError:
+            # A cache that cannot write is still a working cache in memory.
+            return
+
+
+class _Args(ToolArgs):
+    """Base for the strict argument models of this module."""
+
+
+class NcbiArgs(_Args):
+    action: Literal["search", "fetch", "summary", "link"]
+    db: str = "pubmed"
+    term: str = ""
+    ids: str = ""
+    retmax: int = 10
+    rettype: str = ""
+    retmode: str = "text"
+    dbfrom: str = ""
+
+
+class UniprotArgs(_Args):
+    action: Literal["search", "entry"]
+    query: str = ""
+    accession: str = ""
+    size: int = 5
+
+
+class EnsemblArgs(_Args):
+    action: Literal["lookup", "sequence"]
+    species: str = "homo_sapiens"
+    symbol: str = ""
+    identifier: str = ""
+
+
+class PdbArgs(_Args):
+    action: Literal["search", "entry"]
+    query: str = ""
+    pdb_id: str = ""
+    rows: int = 10
+
+
+class LiteratureArgs(_Args):
+    action: Literal["europepmc", "pubmed"]
+    query: str
+    limit: int = 5
+
+
+class KeggArgs(_Args):
+    action: Literal["find", "get", "link"]
+    database: str = "genes"
+    query: str = ""
+    entries: str = ""
+    target: str = "pathway"
+
+
+class WebFetchArgs(_Args):
+    url: str
+    max_chars: int = 20_000
+
+
+class DownloadArgs(_Args):
+    path: str
+    url: str = ""
+    #: A direct URL, or a record of a known database.
+    source: Literal["url", "ncbi", "uniprot", "ensembl", "pdb", "kegg"] = "url"
+    identifier: str = ""
+    fmt: str = ""
+    db: str = "nuccore"
+    rettype: str = "fasta"
+    max_mb: int = 100
+
+
+def _clip(text: str) -> str:
+    return text if len(text) <= MAX_TEXT_CHARS else text[:MAX_TEXT_CHARS] + "\n… (truncated)"
+
+
+def _require(value: str, name: str) -> str:
+    text = value.strip()
+    if not text:
+        raise ValueError(f"{name} is required for this action")
+    return text
+
+
+def _validate_public_url(url: str) -> str:
+    """Refuse non-HTTP schemes and obvious local/private targets (SSRF floor)."""
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"only http(s) URLs are allowed, got {parsed.scheme or 'none'!r}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("URL has no host")
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+        raise ValueError(f"local hosts are not reachable from the agent: {host}")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return url
+    if address.is_private or address.is_loopback or address.is_link_local:
+        raise ValueError(f"private/loopback addresses are not reachable: {host}")
+    return url
+
+
+class NetworkTools:
+    """The public-database tool set bound to one session's cache and limits."""
+
+    def __init__(
+        self,
+        *,
+        transport: HttpTransport | None = None,
+        cache_dir: str | Path | None = None,
+        ncbi_api_key: str = "",
+        ncbi_email: str = "",
+        workspace: str | Path | None = None,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        min_interval_s: float = NCBI_MIN_INTERVAL_S,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._transport = transport or UrllibTransport(timeout_s=timeout_s)
+        # Downloads may be far larger than a search response; the same injected
+        # transport is reused in tests, and production gets a bigger cap.
+        self._download_transport = transport or UrllibTransport(
+            timeout_s=timeout_s, max_bytes=MAX_DOWNLOAD_BYTES
+        )
+        self._cache = _Cache(Path(cache_dir) if cache_dir is not None else None)
+        self._workspace = Path(workspace).resolve() if workspace is not None else None
+        self._ncbi_api_key = ncbi_api_key.strip()
+        self._ncbi_email = ncbi_email.strip()
+        self._min_interval_s = max(0.0, min_interval_s)
+        self._sleep = sleep
+        self._ncbi_lock = threading.Lock()
+        self._last_ncbi = 0.0
+        self.sources = SourceRegistry()
+        self._install_sources()
+
+    # -- registration ---------------------------------------------------------
+
+    def register(self, registry: ToolRegistry) -> None:
+        """Add every database tool to the session registry."""
+        for spec in (
+            ToolSpec(
+                name="ncbi",
+                description=(
+                    "NCBI E-utilities: search/fetch/summary/link across pubmed, nuccore, "
+                    "protein, gene, taxon, assembly, sra, biosample, clinvar, gds."
+                ),
+                effect=ToolEffect.READ,
+                args_model=NcbiArgs,
+                run=self.ncbi,
+                parallel_safe=True,
+            ),
+            ToolSpec(
+                name="uniprot",
+                description="UniProtKB search and entry lookup (protein names, functions, sequences).",
+                effect=ToolEffect.READ,
+                args_model=UniprotArgs,
+                run=self.uniprot,
+                parallel_safe=True,
+            ),
+            ToolSpec(
+                name="ensembl",
+                description="Ensembl REST: gene lookup by symbol/id and genomic sequence.",
+                effect=ToolEffect.READ,
+                args_model=EnsemblArgs,
+                run=self.ensembl,
+                parallel_safe=True,
+            ),
+            ToolSpec(
+                name="pdb",
+                description="RCSB PDB full-text search and entry metadata.",
+                effect=ToolEffect.READ,
+                args_model=PdbArgs,
+                run=self.pdb,
+                parallel_safe=True,
+            ),
+            ToolSpec(
+                name="literature",
+                description="Literature search: Europe PMC or PubMed (titles, authors, abstracts).",
+                effect=ToolEffect.READ,
+                args_model=LiteratureArgs,
+                run=self.literature,
+                parallel_safe=True,
+            ),
+            ToolSpec(
+                name="kegg",
+                description="KEGG REST: find/get/link pathways, genes, compounds and modules.",
+                effect=ToolEffect.READ,
+                args_model=KeggArgs,
+                run=self.kegg,
+                parallel_safe=True,
+            ),
+            ToolSpec(
+                name="web_fetch",
+                description="Fetch a public http(s) page or API response as text.",
+                effect=ToolEffect.READ,
+                args_model=WebFetchArgs,
+                run=self.web_fetch,
+                parallel_safe=True,
+            ),
+            ToolSpec(
+                name="download",
+                description=(
+                    "Download a public file or a database record into the session workspace "
+                    "(source=ncbi/uniprot/ensembl/pdb/kegg, or a direct url). Requires operator "
+                    "approval: say what and why before calling it."
+                ),
+                effect=ToolEffect.NETWORK,
+                args_model=DownloadArgs,
+                run=self.download,
+            ),
+        ):
+            registry.register(spec)
+        register_source_tools(registry, self)
+
+    def _install_sources(self) -> None:
+        """The BioSource view of this tool set: bioRxiv plus thin adapters.
+
+        Each adapter is one source module's worth of glue over the existing
+        tool methods; the papers tool reads them all through the registry.
+        """
+        self.sources.register(BioRxivSource(self))
+        self.sources.register(
+            MethodSource(
+                "ncbi",
+                lambda query, limit: self.ncbi(
+                    {"action": "search", "db": "pubmed", "term": query, "retmax": limit}
+                ),
+                lambda identifier: self.ncbi({"action": "summary", "ids": identifier}),
+            )
+        )
+        self.sources.register(
+            MethodSource(
+                "uniprot",
+                lambda query, limit: self.uniprot(
+                    {"action": "search", "query": query, "size": limit}
+                ),
+                lambda identifier: self.uniprot({"action": "entry", "accession": identifier}),
+            )
+        )
+        self.sources.register(
+            MethodSource(
+                "ensembl",
+                lambda query, limit: self.ensembl({"action": "lookup", "symbol": query}),
+                lambda identifier: self.ensembl({"action": "sequence", "identifier": identifier}),
+            )
+        )
+        self.sources.register(
+            MethodSource(
+                "pdb",
+                lambda query, limit: self.pdb({"action": "search", "query": query, "rows": limit}),
+                lambda identifier: self.pdb({"action": "entry", "pdb_id": identifier}),
+            )
+        )
+        self.sources.register(
+            MethodSource(
+                "kegg",
+                lambda query, limit: self.kegg({"action": "find", "query": query}),
+                lambda identifier: self.kegg({"action": "get", "entries": identifier}),
+            )
+        )
+        self.sources.register(
+            MethodSource(
+                "literature",
+                lambda query, limit: self.literature(
+                    {"action": "europepmc", "query": query, "limit": limit}
+                ),
+                lambda identifier: self.ncbi(
+                    {"action": "summary", "db": "pubmed", "ids": identifier}
+                ),
+            )
+        )
+
+    # -- HTTP ----------------------------------------------------------------
+
+    def _fetch(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        body: bytes | None = None,
+        content_type: str = "",
+        transport: HttpTransport | None = None,
+    ) -> bytes:
+        key = _Cache.key(url, method, body)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        payload = (transport or self._transport).request(
+            url, method=method, body=body, content_type=content_type
+        )
+        # A 100 MB genome in the cache is a second copy nobody asked for.
+        if len(payload) <= 10 * 1024 * 1024:
+            self._cache.put(key, payload)
+        return payload
+
+    def _text(self, url: str, **kwargs: Any) -> str:
+        return self._fetch(url, **kwargs).decode("utf-8", errors="replace")
+
+    def _ncbi(self, endpoint: str, params: Mapping[str, str]) -> str:
+        query = {**params, "tool": "loom"}
+        if self._ncbi_email:
+            query["email"] = self._ncbi_email
+        if self._ncbi_api_key:
+            query["api_key"] = self._ncbi_api_key
+        url = f"{NCBI_BASE}/{endpoint}?{urllib.parse.urlencode(query)}"
+        with self._ncbi_lock:
+            wait = self._min_interval_s - (time.monotonic() - self._last_ncbi)
+            if wait > 0:
+                self._sleep(wait)
+            self._last_ncbi = time.monotonic()
+        return self._text(url)
+
+    # -- tools ---------------------------------------------------------------
+
+    def ncbi(self, args: Mapping[str, Any]) -> ToolResult:
+        action = str(args.get("action"))
+        db = str(args.get("db") or "pubmed")
+        try:
+            if action == "search":
+                term = _require(str(args.get("term") or ""), "term")
+                payload = self._ncbi(
+                    "esearch.fcgi",
+                    {
+                        "db": db,
+                        "term": term,
+                        "retmax": str(int(args.get("retmax") or 10)),
+                        "retmode": "json",
+                    },
+                )
+            elif action == "fetch":
+                ids = _require(str(args.get("ids") or ""), "ids")
+                payload = self._ncbi(
+                    "efetch.fcgi",
+                    {
+                        "db": db,
+                        "id": ids,
+                        "rettype": str(args.get("rettype") or "fasta"),
+                        "retmode": str(args.get("retmode") or "text"),
+                    },
+                )
+            elif action == "summary":
+                ids = _require(str(args.get("ids") or ""), "ids")
+                payload = self._ncbi("esummary.fcgi", {"db": db, "id": ids, "retmode": "json"})
+            else:
+                ids = _require(str(args.get("ids") or ""), "ids")
+                payload = self._ncbi(
+                    "elink.fcgi",
+                    {
+                        "dbfrom": str(args.get("dbfrom") or db),
+                        "db": db,
+                        "id": ids,
+                        "retmode": "json",
+                    },
+                )
+        except (RuntimeError, ValueError) as exc:
+            return ToolResult(ok=False, error=f"ncbi {action}: {exc}")
+        return ToolResult(
+            ok=True,
+            output=_clip(payload),
+            summary=f"ncbi {action} db={db}: {len(payload)} characters",
+            data={"source": "ncbi", "action": action, "db": db},
+        )
+
+    def uniprot(self, args: Mapping[str, Any]) -> ToolResult:
+        action = str(args.get("action"))
+        try:
+            if action == "search":
+                query = _require(str(args.get("query") or ""), "query")
+                size = max(1, min(int(args.get("size") or 5), 25))
+                url = "https://rest.uniprot.org/uniprotkb/search?" + urllib.parse.urlencode(
+                    {"query": query, "format": "json", "size": size}
+                )
+            else:
+                accession = _require(str(args.get("accession") or ""), "accession")
+                url = f"https://rest.uniprot.org/uniprotkb/{urllib.parse.quote(accession)}.json"
+            payload = self._text(url)
+        except (RuntimeError, ValueError) as exc:
+            return ToolResult(ok=False, error=f"uniprot {action}: {exc}")
+        return ToolResult(
+            ok=True,
+            output=_clip(payload),
+            summary=f"uniprot {action}: {len(payload)} characters",
+            data={"source": "uniprot", "action": action},
+        )
+
+    def ensembl(self, args: Mapping[str, Any]) -> ToolResult:
+        action = str(args.get("action"))
+        species = str(args.get("species") or "homo_sapiens")
+        try:
+            if action == "lookup":
+                symbol = _require(str(args.get("symbol") or ""), "symbol")
+                url = (
+                    f"https://rest.ensembl.org/lookup/symbol/{urllib.parse.quote(species)}/"
+                    f"{urllib.parse.quote(symbol)}?content-type=application/json"
+                )
+            else:
+                identifier = _require(str(args.get("identifier") or ""), "identifier")
+                url = (
+                    f"https://rest.ensembl.org/sequence/id/{urllib.parse.quote(identifier)}"
+                    "?content-type=text/plain"
+                )
+            payload = self._text(url)
+        except (RuntimeError, ValueError) as exc:
+            return ToolResult(ok=False, error=f"ensembl {action}: {exc}")
+        return ToolResult(
+            ok=True,
+            output=_clip(payload),
+            summary=f"ensembl {action} {species}: {len(payload)} characters",
+            data={"source": "ensembl", "action": action, "species": species},
+        )
+
+    def pdb(self, args: Mapping[str, Any]) -> ToolResult:
+        action = str(args.get("action"))
+        try:
+            if action == "search":
+                query = _require(str(args.get("query") or ""), "query")
+                rows = max(1, min(int(args.get("rows") or 10), 50))
+                body = json.dumps(
+                    {
+                        "query": {
+                            "type": "terminal",
+                            "service": "full_text",
+                            "parameters": {"value": query},
+                        },
+                        "return_type": "entry",
+                        "request_options": {"paginate": {"start": 0, "rows": rows}},
+                    }
+                ).encode("utf-8")
+                payload = self._text(
+                    "https://search.rcsb.org/rcsbsearch/v2/query",
+                    method="POST",
+                    body=body,
+                    content_type="application/json",
+                )
+            else:
+                pdb_id = _require(str(args.get("pdb_id") or ""), "pdb_id").upper()
+                payload = self._text(
+                    f"https://data.rcsb.org/rest/v1/core/entry/{urllib.parse.quote(pdb_id)}"
+                )
+        except (RuntimeError, ValueError) as exc:
+            return ToolResult(ok=False, error=f"pdb {action}: {exc}")
+        return ToolResult(
+            ok=True,
+            output=_clip(payload),
+            summary=f"pdb {action}: {len(payload)} characters",
+            data={"source": "pdb", "action": action},
+        )
+
+    def literature(self, args: Mapping[str, Any]) -> ToolResult:
+        action = str(args.get("action"))
+        query = str(args.get("query") or "").strip()
+        limit = max(1, min(int(args.get("limit") or 5), 25))
+        try:
+            query = _require(query, "query")
+            if action == "europepmc":
+                url = (
+                    "https://www.ebi.ac.uk/europepmc/webservices/rest/search?"
+                    + urllib.parse.urlencode({"query": query, "format": "json", "pageSize": limit})
+                )
+                payload = self._text(url)
+            else:
+                ids = self._ncbi(
+                    "esearch.fcgi",
+                    {"db": "pubmed", "term": query, "retmax": str(limit), "retmode": "json"},
+                )
+                parsed = json.loads(ids)
+                found = ",".join(
+                    str(item) for item in parsed.get("esearchresult", {}).get("idlist", [])
+                )
+                payload = (
+                    self._ncbi("esummary.fcgi", {"db": "pubmed", "id": found, "retmode": "json"})
+                    if found
+                    else json.dumps({"query": query, "count": 0, "ids": []})
+                )
+        except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
+            return ToolResult(ok=False, error=f"literature {action}: {exc}")
+        return ToolResult(
+            ok=True,
+            output=_clip(payload),
+            summary=f"literature {action}: {len(payload)} characters",
+            data={"source": "literature", "action": action},
+        )
+
+    def kegg(self, args: Mapping[str, Any]) -> ToolResult:
+        action = str(args.get("action"))
+        database = str(args.get("database") or "genes").strip("/")
+        try:
+            if action == "find":
+                query = _require(str(args.get("query") or ""), "query")
+                url = f"https://rest.kegg.jp/find/{urllib.parse.quote(database)}/{urllib.parse.quote(query)}"
+            elif action == "get":
+                entries = _require(str(args.get("entries") or ""), "entries")
+                url = f"https://rest.kegg.jp/get/{urllib.parse.quote(entries)}"
+            else:
+                target = str(args.get("target") or "pathway").strip("/")
+                url = f"https://rest.kegg.jp/link/{urllib.parse.quote(target)}/{urllib.parse.quote(database)}"
+            payload = self._text(url)
+        except (RuntimeError, ValueError) as exc:
+            return ToolResult(ok=False, error=f"kegg {action}: {exc}")
+        return ToolResult(
+            ok=True,
+            output=_clip(payload),
+            summary=f"kegg {action}: {len(payload)} characters",
+            data={"source": "kegg", "action": action},
+        )
+
+    def web_fetch(self, args: Mapping[str, Any]) -> ToolResult:
+        try:
+            url = _validate_public_url(str(args.get("url") or ""))
+            payload = self._text(url)
+        except (RuntimeError, ValueError) as exc:
+            return ToolResult(ok=False, error=f"web_fetch: {exc}")
+        limit = max(500, min(int(args.get("max_chars") or MAX_TEXT_CHARS), MAX_TEXT_CHARS))
+        text = payload[:limit]
+        return ToolResult(
+            ok=True,
+            output=text,
+            summary=f"web_fetch {urllib.parse.urlsplit(url).hostname}: {len(text)} characters",
+            data={"source": "web", "url": url},
+        )
+
+    def _download_url(self, source: str, args: Mapping[str, Any]) -> str:
+        """Build a download URL for a database record (the operator approves it)."""
+        identifier = _require(str(args.get("identifier") or ""), "identifier")
+        fmt = str(args.get("fmt") or "").strip()
+        quoted = urllib.parse.quote(identifier, safe=",")
+        if source == "ncbi":
+            params = {
+                "db": str(args.get("db") or "nuccore"),
+                "id": identifier,
+                "rettype": str(args.get("rettype") or "fasta"),
+                "retmode": "text",
+                "tool": "loom",
+            }
+            if self._ncbi_email:
+                params["email"] = self._ncbi_email
+            if self._ncbi_api_key:
+                params["api_key"] = self._ncbi_api_key
+            return f"{NCBI_BASE}/efetch.fcgi?{urllib.parse.urlencode(params)}"
+        if source == "uniprot":
+            return (
+                f"https://rest.uniprot.org/uniprotkb/{quoted}.{urllib.parse.quote(fmt or 'fasta')}"
+            )
+        if source == "ensembl":
+            content_type = "text/x-fasta" if (fmt or "fasta") == "fasta" else "text/plain"
+            return f"https://rest.ensembl.org/sequence/id/{quoted}?content-type={content_type}"
+        if source == "pdb":
+            return (
+                "https://files.rcsb.org/download/"
+                f"{quoted.upper()}.{urllib.parse.quote(fmt or 'pdb')}"
+            )
+        if source == "kegg":
+            return f"https://rest.kegg.jp/get/{quoted}"
+        raise ValueError(f"unknown download source {source!r}")
+
+    def download(self, args: Mapping[str, Any]) -> ToolResult:
+        try:
+            source = str(args.get("source") or "url")
+            if source == "url":
+                url = _validate_public_url(_require(str(args.get("url") or ""), "url"))
+            else:
+                url = _validate_public_url(self._download_url(source, args))
+            raw_path = str(args.get("path") or "").strip()
+            path = Path(raw_path)
+            if not raw_path or path.is_absolute() or ".." in path.parts:
+                raise ValueError("path must be relative and stay inside the workspace")
+            limit_mb = max(1, min(int(args.get("max_mb") or 100), 500))
+            payload = self._fetch(url, transport=self._download_transport)
+        except (RuntimeError, ValueError) as exc:
+            return ToolResult(ok=False, error=f"download: {exc}")
+        if len(payload) > limit_mb * 1024 * 1024:
+            return ToolResult(ok=False, error=f"download: file is larger than {limit_mb} MB")
+        if self._workspace is None:
+            return ToolResult(ok=False, error="download: the session workspace is not configured")
+        target = (self._workspace / path).resolve()
+        if target != self._workspace and self._workspace not in target.parents:
+            return ToolResult(ok=False, error="download: path escapes the workspace")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_suffix(target.suffix + ".tmp")
+            temporary.write_bytes(payload)
+            temporary.replace(target)
+        except OSError as exc:
+            return ToolResult(ok=False, error=f"download: cannot write {raw_path}: {exc}")
+        digest = hashlib.sha256(payload).hexdigest()
+        return ToolResult(
+            ok=True,
+            output=f"downloaded {url} -> {raw_path} ({len(payload)} bytes, sha256 {digest})",
+            summary=f"download {raw_path}: {len(payload)} bytes",
+            data={"source": "download", "url": url, "path": raw_path, "sha256": digest},
+            artifacts=(raw_path,),
+        )
