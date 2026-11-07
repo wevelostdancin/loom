@@ -218,10 +218,9 @@ function safeDecode(value: string): string {
 }
 
 function parseHash(): { sessionId: string | null; tab: TabKey } {
-  const match =
-    /^#\/s\/([^/?#]+)(?:\/(transcript|report|cost|observations))?(?:\?node=[^&]+)?/.exec(
-      window.location.hash,
-    );
+  const match = /^#\/s\/([^/?#]+)(?:\/(transcript|report|cost))?(?:\?node=[^&]+)?/.exec(
+    window.location.hash,
+  );
   if (!match) return { sessionId: null, tab: "transcript" };
   return {
     sessionId: safeDecode(match[1] ?? ""),

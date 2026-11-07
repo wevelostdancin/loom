@@ -8,6 +8,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { Composer, type ComposerInput } from "./components/Composer";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { Header } from "./components/Header";
+import { InspectorPanel } from "./components/InspectorPanel";
 import { Icon } from "./components/Icons";
 import { MobileNav } from "./components/MobileNav";
 import { Rail, type ShellView } from "./components/Rail";
@@ -30,7 +31,6 @@ import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
 import { InboxView } from "./views/InboxView";
 import { LoginView } from "./views/LoginView";
-import { ObservationsView } from "./views/ObservationsView";
 import { PipelinesView } from "./views/PipelinesView";
 import { ReportView } from "./views/ReportView";
 import { SkillsView } from "./views/SkillsView";
@@ -516,14 +516,14 @@ export function App() {
     const parts = [title ?? "Loom"];
     if (status) parts.push(STATUS_LABEL[status]);
     if (state.tab !== "transcript") {
-      parts.push(state.tab === "report" ? "Отчёт" : state.tab === "cost" ? "Токены" : "Наблюдения");
+      parts.push(state.tab === "report" ? "Отчёт" : "Токены");
     }
     setAnnouncement(parts.join(". "));
   }, [title, status, state.tab, view]);
 
   // A conversation has the transcript and its token usage. A deep link or a
-  // previous tab that points at a report/observations of a chat moves back to
-  // the chat instead of showing an empty inspector.
+  // previous tab that points at a report of a chat moves back to the chat
+  // instead of showing an empty report.
   useEffect(() => {
     // Wait for the journal: an empty fold is "unknown", not "chat". A chat
     // with a deep-linked report tab is moved back once its events arrive.
@@ -531,7 +531,7 @@ export function App() {
       view === "sessions" &&
       fold.analysis === false &&
       state.events.length > 0 &&
-      (state.tab === "report" || state.tab === "observations")
+      state.tab === "report"
     ) {
       void actions.setTab("transcript");
     }
@@ -627,12 +627,6 @@ export function App() {
           <div className="content-wide split">
             <CostView cost={state.cost} />
             <ArtifactsPanel sessionId={state.currentId} artifacts={state.artifacts} />
-          </div>
-        );
-      case "observations":
-        return (
-          <div className="content-wide">
-            <ObservationsView sessionId={state.currentId} refreshKey={state.events.length} />
           </div>
         );
       default:
@@ -759,8 +753,24 @@ export function App() {
         {state.tab === "transcript" && state.currentId ? (
           <SessionTimeline events={state.events} />
         ) : null}
-        <div className="main-body">{body()}</div>
-        {composer}
+        {state.tab === "transcript" && state.currentId ? (
+          <div className="workbench">
+            <div className="workbench-main">
+              <div className="main-body">{body()}</div>
+              {composer}
+            </div>
+            <InspectorPanel
+              state={state}
+              fold={fold}
+              onOpenReport={() => void actions.setTab("report")}
+            />
+          </div>
+        ) : (
+          <>
+            <div className="main-body">{body()}</div>
+            {composer}
+          </>
+        )}
       </main>
       {mobile ? <MobileNav view={view} onView={navigate} onMore={() => setSettings(true)} /> : null}
       <CommandPalette

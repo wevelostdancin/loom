@@ -1,0 +1,172 @@
+/* The right-hand inspector: context next to the transcript, never over it. */
+.workbench {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  flex: 1;
+  min-height: 0;
+}
+
+.workbench-main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.workbench-main > .main-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.inspector {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-left: var(--loom-hairline) solid var(--loom-border-1);
+  background: var(--loom-sidebar-fill);
+}
+
+.inspector-tabs {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  padding: 8px;
+  border-bottom: var(--loom-hairline) solid var(--loom-border-1);
+}
+
+.inspector-tab {
+  flex: 1;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--loom-r-sm);
+  background: transparent;
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-caption);
+  cursor: pointer;
+}
+
+.inspector-tab:hover {
+  color: var(--loom-label-1);
+}
+
+.inspector-tab[aria-selected="true"] {
+  background: var(--loom-active);
+  color: var(--loom-label-1);
+}
+
+.inspector-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+}
+
+.inspector-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.inspector-plan-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.inspector-plan-label {
+  font-size: var(--loom-fs-caption);
+  color: var(--loom-label-2);
+}
+
+.inspector-plan-meta {
+  font-size: var(--loom-fs-micro);
+  color: var(--loom-label-caption);
+}
+
+.inspector-plan-bar {
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--loom-r-pill);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-stroke);
+}
+
+.inspector-plan-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--loom-accent);
+}
+
+.inspector-plan-step {
+  margin: 0;
+  font-size: var(--loom-fs-caption);
+  color: var(--loom-label-2);
+}
+
+.inspector-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.inspector-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  font-size: var(--loom-fs-caption);
+  color: var(--loom-label-2);
+}
+
+.inspector-step[data-tone="ok"] .status-dot {
+  background: var(--loom-success-text);
+}
+
+.inspector-step[data-tone="err"] .status-dot {
+  background: var(--loom-error-text);
+}
+
+.inspector-step[data-tone="run"] .status-dot {
+  background: var(--loom-accent);
+}
+
+.inspector-step-label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.inspector-kv {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0;
+  font-size: var(--loom-fs-caption);
+  color: var(--loom-label-caption);
+}
+
+.inspector-kv b {
+  color: var(--loom-label-1);
+  font-weight: 500;
+}
+
+.inspector-empty {
+  margin: 0;
+  font-size: var(--loom-fs-caption);
+  color: var(--loom-label-caption);
+}
+
+@media (max-width: 1099.98px) {
+  .workbench {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .inspector {
+    display: none;
+  }
+}
