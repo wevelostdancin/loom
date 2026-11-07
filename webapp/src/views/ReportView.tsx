@@ -3,6 +3,7 @@ import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown"
 import remarkGfm from "remark-gfm";
 
 import { api, artifactPath } from "../api/client";
+import type { ArtifactItem, SessionSummary, Verdict } from "../api/types";
 import { AssistantDialog } from "../components/AssistantDialog";
 import { Icon } from "../components/Icons";
 import { ShareDialog } from "../components/ShareDialog";
@@ -209,6 +210,15 @@ export function ReportView({ state, onReload }: { state: AppState; onReload: () 
         }
       />
 
+      {sessionId ? (
+        <ProvenancePassport
+          session={state.current?.session ?? null}
+          verdict={state.current?.verdict ?? null}
+          artifacts={state.artifacts}
+          sessionId={sessionId}
+        />
+      ) : null}
+
       <div className="report-body" aria-busy={state.reportLoading}>
         {state.reportLoading && !report ? (
           <ReportSkeleton />
@@ -291,6 +301,72 @@ export function ReportView({ state, onReload }: { state: AppState; onReload: () 
           dataDir={state.current?.session.data_dir ?? null}
           onClose={() => setAssistantKind(null)}
         />
+      ) : null}
+    </section>
+  );
+}
+
+/** The evidence passport: what makes this result trustworthy at a glance. */
+function ProvenancePassport({
+  session,
+  verdict,
+  artifacts,
+  sessionId,
+}: {
+  session: SessionSummary | null;
+  verdict: Verdict | null;
+  artifacts: ArtifactItem[];
+  sessionId: string | null;
+}) {
+  const authoritative = session?.mode === "reproduce";
+  const crate = artifacts.find((artifact) => artifact.kind === "ro_crate" && artifact.exists);
+  const trace = artifacts.find(
+    (artifact) =>
+      (artifact.kind === "trace" || artifact.kind === "nextflow_trace") && artifact.exists,
+  );
+  const present = artifacts.filter((artifact) => artifact.exists).length;
+  return (
+    <section className="passport" aria-labelledby="passport-title">
+      <div className="passport-head">
+        <span className="passport-badge" data-tone={authoritative ? "ok" : "info"}>
+          <Icon name={authoritative ? "check" : "search"} size={13} />
+          <span id="passport-title">
+            {authoritative ? "Машинно подтверждённый прогон" : "Исследовательский прогон"}
+          </span>
+        </span>
+        {verdict?.verdict ? <span className="passport-verdict">{verdict.verdict}</span> : null}
+      </div>
+      <dl className="passport-facts">
+        <div>
+          <dt>Пайплайн</dt>
+          <dd className="mono">{session?.pipeline_name ?? "—"}</dd>
+        </div>
+        <div>
+          <dt>Режим</dt>
+          <dd>{authoritative ? "Reproduce" : "Explore"}</dd>
+        </div>
+        <div>
+          <dt>Доказательства</dt>
+          <dd>
+            {crate ? "RO-Crate 1.1" : "RO-Crate ещё нет"}
+            {trace ? " · Nextflow trace" : ""}
+          </dd>
+        </div>
+        <div>
+          <dt>Артефакты</dt>
+          <dd>{present}</dd>
+        </div>
+      </dl>
+      {sessionId && crate ? (
+        <a
+          className={buttonClassName({ variant: "ghost", size: "sm" })}
+          href={api.exportUrl(sessionId)}
+          download={`loom-${sessionId.slice(0, 8)}.zip`}
+          title="Скачать пакет: отчёт, verdict, RO-Crate, аудит и manifest"
+        >
+          <Icon name="download" size={14} />
+          Пакет доказательств
+        </a>
       ) : null}
     </section>
   );

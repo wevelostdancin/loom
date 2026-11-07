@@ -1824,6 +1824,32 @@
   overflow-wrap: anywhere;
 }
 
+.tx-agent-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--loom-label-3);
+}
+
+.tx-tool-cmd,
+.tx-tool-code {
+  margin: 4px 0 6px 18px;
+  padding: 6px 10px;
+  overflow: auto;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-code-bg);
+  color: var(--loom-label-1);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-code);
+  line-height: var(--loom-lh-code);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+}
+
+.tx-tool-prompt {
+  color: var(--loom-accent-text);
+}
+
 .tx-agent-call {
   display: flex;
   flex-wrap: wrap;

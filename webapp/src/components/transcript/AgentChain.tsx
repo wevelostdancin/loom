@@ -4,7 +4,7 @@ import { truncate } from "../../lib/format";
 import type { AgentItem, AgentStep } from "../../lib/transcript/group";
 import { reasoningPreview } from "../../lib/transcript/reasoningPreview";
 import { summarizeRun } from "../../lib/transcript/runSummary";
-import { Icon } from "../Icons";
+import { Icon, type IconName } from "../Icons";
 
 /**
  * Three states of a chain step (UI brief §3):
@@ -22,6 +22,62 @@ export interface AgentChainProps {
 }
 
 const THOUGHT_CLAMP = 420;
+
+/** Each tool keeps its own face: a plan is not a shell, a file is not a query. */
+const TOOL_ICON: Record<string, IconName> = {
+  run_plan: "pipelines",
+  read_run: "pipelines",
+  run_pipeline: "pipelines",
+  wait_run: "pipelines",
+  bash: "terminal",
+  run_python: "terminal",
+  read_file: "report",
+  write_file: "report",
+  edit_file: "report",
+  read_logs: "report",
+  list_dir: "folder",
+  glob: "search",
+  grep: "search",
+  ncbi: "search",
+  papers: "search",
+  biorxiv: "search",
+  uniprot: "search",
+  ensembl: "search",
+  pdb: "search",
+  kegg: "search",
+  delegate_research: "search",
+  skill: "list",
+  memory_search: "archive",
+  memory_add: "archive",
+  todo_write: "list",
+  ask_user: "clock",
+};
+
+/** The two tools whose arguments are worth a code block, not a one-line summary. */
+function ToolDetail({ step }: { step: AgentStep }) {
+  const args = step.arguments ?? {};
+  if (step.tool === "bash" && typeof args.command === "string") {
+    return (
+      <pre className="tx-tool-cmd" aria-label="Команда">
+        <span className="tx-tool-prompt" aria-hidden="true">
+          $
+        </span>{" "}
+        {args.command}
+      </pre>
+    );
+  }
+  if (step.tool === "run_python" && typeof args.code === "string") {
+    const lines = args.code.split("\n");
+    const shown = lines.slice(0, 12).join("\n");
+    return (
+      <pre className="tx-tool-code" aria-label="Код">
+        {shown}
+        {lines.length > 12 ? "\n…" : ""}
+      </pre>
+    );
+  }
+  return null;
+}
 
 /**
  * Provider reasoning as its own disclosure row (the DSH shape).
@@ -101,6 +157,9 @@ function AgentStepRow({ step, state }: { step: AgentStep; state: "done" | "now" 
       ) : null}
       <div className="tx-agent-call">
         <span className="tx-agent-mark" aria-hidden="true" />
+        <span className="tx-agent-icon" aria-hidden="true">
+          <Icon name={TOOL_ICON[step.tool] ?? "terminal"} size={12} />
+        </span>
         <span className="tx-agent-tool">{step.label}</span>
         <span className="tx-sr-only">{step.statusLabel}</span>
         {step.args ? <span className="tx-agent-args">{step.args}</span> : null}
@@ -119,6 +178,7 @@ function AgentStepRow({ step, state }: { step: AgentStep; state: "done" | "now" 
           </span>
         ) : null}
       </div>
+      <ToolDetail step={step} />
       {state === "done" && summary ? <p className="tx-agent-summary">{summary}</p> : null}
       {state === "now" && tail ? <pre className="tx-agent-obs">{tail}</pre> : null}
       {/* Provider-side reasoning: its own disclosure row, one click away. */}

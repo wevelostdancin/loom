@@ -83,11 +83,13 @@
   --loom-t-base: 0.2s;
   --loom-t-slow: 0.3s;
 
-  --loom-font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
-    "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Helvetica, Arial, sans-serif;
-  --loom-font-code: "SF Mono", "JetBrains Mono", "Fira Code", Consolas,
+  --loom-font-ui: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont,
+    "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
+    "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --loom-font-code: "JetBrains Mono", "SF Mono", "Fira Code", Consolas,
     "Liberation Mono", Menlo, Courier, monospace;
-  --loom-font-serif: Georgia, "Iowan Old Style", "Times New Roman", serif;
+  --loom-font-serif: "Newsreader", "Source Serif 4", "Iowan Old Style", Georgia,
+    "Times New Roman", serif;
 
   /* Content scaling: every type size below is calc()'d from these two numbers,
      mirroring DSH's "one slider scales the whole transcript". */
@@ -163,23 +165,24 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --loom-bg-base: var(--loom-bluish-950);
-  --loom-bg-l1: var(--loom-bluish-875);
-  --loom-bg-l2: var(--loom-bluish-850);
-  --loom-bg-l3: var(--loom-bluish-800);
-  --loom-bg-module: var(--loom-bluish-800);
-  --loom-bg-overlay: var(--loom-bluish-700);
+  /* Precision Bio: graphite, not bluish steel. */
+  --loom-bg-base: #0b0d10;
+  --loom-bg-l1: #111418;
+  --loom-bg-l2: #171b21;
+  --loom-bg-l3: #1e242c;
+  --loom-bg-module: #1e242c;
+  --loom-bg-overlay: #2a3138;
   --loom-bg-mask: #00000080;
-  --loom-sidebar-fill: var(--loom-bluish-900);
+  --loom-sidebar-fill: #0e1114;
 
-  --loom-label-1: var(--loom-bluish-50);
-  --loom-label-2: var(--loom-bluish-300);
-  --loom-label-3: var(--loom-bluish-400);
-  --loom-label-caption: var(--loom-bluish-625);
+  --loom-label-1: #eef1f4;
+  --loom-label-2: #b6c0c9;
+  --loom-label-3: #9aa5af;
+  --loom-label-caption: #8b96a1;
   /* Placeholder text sits on --loom-input-bg, not on the page: label-3 keeps it ≥ AA. */
   --loom-placeholder: var(--loom-label-3);
-  --loom-label-dimmed: var(--loom-bluish-750);
-  --loom-label-on-primary: var(--loom-bluish-1000);
+  --loom-label-dimmed: #5a636c;
+  --loom-label-on-primary: #0b0d10;
   --loom-label-on-active: #c9cdd4;
 
   --loom-border-1: #ffffff0f;
@@ -187,52 +190,51 @@
   --loom-border-3: #ffffff29;
   --loom-border-4: #ffffff33;
 
-  --loom-accent: #8cb6e2;
-  --loom-accent-text: #b7d3ee;
-  --loom-accent-weak: #1c3247;
-  --loom-link: var(--loom-deepseek-400);
-  --loom-focus: var(--loom-deepseek-400);
-  --loom-brand-fill: var(--loom-bluish-50);
-  --loom-brand-fill-hover: var(--loom-bluish-100);
+  /* Bio-teal is the one accent: focus, links, the running state. */
+  --loom-accent: #4fd1c5;
+  --loom-accent-text: #7ee0d6;
+  --loom-accent-weak: #123b38;
+  --loom-link: #7ee0d6;
+  --loom-focus: #4fd1c5;
+  --loom-brand-fill: #eef1f4;
+  --loom-brand-fill-hover: #ffffff;
 
-  --loom-success: var(--loom-green-500);
-  --loom-success-weak: var(--loom-green-900);
-  /* Jade/vermilion are the status text colours (tokens v2). */
-  --loom-success-text: var(--loom-jade-400);
-  --loom-error: var(--loom-red-400);
+  --loom-success: #22c55e;
+  --loom-success-weak: #12351f;
+  --loom-success-text: #4ade80;
+  --loom-error: #ef4444;
   --loom-error-weak: #3c1f1b;
-  --loom-error-text: var(--loom-vermilion-400);
-  /* "Now / you": the current step, the breathing dot, an open HITL gate.
-     The only accent besides --loom-accent (focus/links); never decorative. */
-  --loom-now: var(--loom-sodium-400);
-  --loom-now-text: var(--loom-sodium-400);
-  --loom-warn: var(--loom-amber-500);
-  --loom-warn-text: var(--loom-amber-400);
-  --loom-warn-weak: var(--loom-amber-900);
-  --loom-idle: #545557;
+  --loom-error-text: #f87171;
+  /* "Now / you": the current step, the breathing dot, an open HITL gate. */
+  --loom-now: #f0b429;
+  --loom-now-text: #f0b429;
+  --loom-warn: #f59e0b;
+  --loom-warn-text: #fbbf24;
+  --loom-warn-weak: #2a2114;
+  --loom-idle: #545b63;
 
   --loom-hover: #ffffff14;
   --loom-active: #ffffff1a;
   --loom-hover-accent: #ffffff3d;
   --loom-hover-danger: #f25a5a26;
 
-  --loom-bubble: var(--loom-bluish-850);
-  --loom-bubble-hl: var(--loom-bluish-750);
-  --loom-input-bg: var(--loom-bluish-850);
+  --loom-bubble: #171b21;
+  --loom-bubble-hl: #1e242c;
+  --loom-input-bg: #171b21;
 
-  --loom-code-bg: var(--loom-bluish-900);
-  --loom-code-banner: var(--loom-bluish-850);
-  --loom-code-inline: #292929;
-  --loom-tag-bg: var(--loom-bluish-850);
+  --loom-code-bg: #0e1114;
+  --loom-code-banner: #171b21;
+  --loom-code-inline: #1e242c;
+  --loom-tag-bg: #1e242c;
   --loom-diff-add: #22c55e1f;
   --loom-diff-del: #f25a5a1f;
 
-  --loom-toast-bg: var(--loom-bluish-750);
+  --loom-toast-bg: #1e242c;
   --loom-toast-fg: #fff;
-  --loom-tooltip-bg: var(--loom-bluish-750);
+  --loom-tooltip-bg: #1e242c;
 
-  --loom-scrollbar: #3c3c3d;
-  --loom-scrollbar-hover: #545557;
+  --loom-scrollbar: #2a3138;
+  --loom-scrollbar-hover: #3a424b;
   --loom-menu-fill: #43454a73;
   --loom-menu-blur: blur(40px) saturate(150%);
 }
@@ -241,76 +243,75 @@
 :root[data-theme="light"] {
   color-scheme: light;
 
-/* 60% — бумага, 30% — приглушённое небо, 10% — глубокий синий акцент. */
-  --loom-bg-base: #f5f7f8;
+/* Precision Bio: warm paper, graphite ink, bio-teal accent. */
+  --loom-bg-base: #faf9f5;
   --loom-bg-l1: #ffffff;
-  --loom-bg-l2: #fbfcfd;
-  --loom-bg-l3: #f2f6f9;
-  --loom-bg-module: #e8eff5;
-  --loom-bg-overlay: #dde8f1;
-  --loom-bg-mask: #0b16203d;
-  --loom-sidebar-fill: #eff4f8;
+  --loom-bg-l2: #f6f4ee;
+  --loom-bg-l3: #f0ede4;
+  --loom-bg-module: #ece8dd;
+  --loom-bg-overlay: #e4dfd2;
+  --loom-bg-mask: #1c1b183d;
+  --loom-sidebar-fill: #f3f1ea;
 
-  --loom-label-1: #14202b;
-  --loom-label-2: #46586b;
-  --loom-label-3: #54657a;
-  --loom-label-caption: #586879;
+  --loom-label-1: #1c1b18;
+  --loom-label-2: #4a4740;
+  --loom-label-3: #5a564d;
+  --loom-label-caption: #6b665b;
   --loom-placeholder: var(--loom-label-3);
-  --loom-label-dimmed: #9fb0bf;
+  --loom-label-dimmed: #a8a294;
   --loom-label-on-primary: #ffffff;
-  --loom-label-on-active: #2a5a88;
+  --loom-label-on-active: #0f5f58;
 
-  --loom-border-1: #14202b12;
-  --loom-border-2: #14202b1c;
-  --loom-border-3: #14202b26;
-  --loom-border-4: #14202b36;
+  --loom-border-1: #1c1b1812;
+  --loom-border-2: #1c1b181c;
+  --loom-border-3: #1c1b1826;
+  --loom-border-4: #1c1b1836;
   --loom-elev-stroke-color: var(--loom-border-2);
 
-  --loom-accent: #33689b;
-  --loom-accent-text: #2a5a88;
-  --loom-accent-weak: #dfeaf5;
-  --loom-link: #2a5a88;
-  --loom-focus: #33689b;
-  --loom-brand-fill: #14202b;
-  --loom-brand-fill-hover: #233242;
+  --loom-accent: #0f766e;
+  --loom-accent-text: #0f766e;
+  --loom-accent-weak: #dff3f0;
+  --loom-link: #0f766e;
+  --loom-focus: #0f766e;
+  --loom-brand-fill: #1c1b18;
+  --loom-brand-fill-hover: #2f2d28;
 
-  --loom-success: #2e7d5b;
-  --loom-success-weak: #e3f2ea;
-  --loom-success-text: #256a4c;
-  --loom-error: #b33a2c;
+  --loom-success: #15803d;
+  --loom-success-weak: #e4f5e8;
+  --loom-success-text: #166534;
+  --loom-error: #b91c1c;
   --loom-error-weak: #fbe9e6;
-  --loom-error-text: #9c3226;
+  --loom-error-text: #b91c1c;
   /* Sodium amber; the text role is darker to clear AA on paper. */
-  --loom-now: var(--loom-sodium-600);
-  --loom-now-text: var(--loom-sodium-700);
-  /* Darkened just enough for white badge text to clear AA (4.7:1). */
-  --loom-warn: #a36512;
-  --loom-warn-text: #7a4c0f;
+  --loom-now: #b45309;
+  --loom-now-text: #92400e;
+  --loom-warn: #b45309;
+  --loom-warn-text: #92400e;
   --loom-warn-weak: #f8eedd;
-  --loom-idle: #c3ccd5;
+  --loom-idle: #c9c3b6;
 
-  --loom-hover: #14202b0a;
-  --loom-active: #33689b14;
-  --loom-hover-accent: #33689b1f;
-  --loom-hover-danger: #b33a2c0d;
+  --loom-hover: #1c1b180a;
+  --loom-active: #0f766e14;
+  --loom-hover-accent: #0f766e1f;
+  --loom-hover-danger: #b91c1c0d;
 
-  --loom-bubble: #e8eff5;
-  --loom-bubble-hl: #dbe8f4;
+  --loom-bubble: #f0ede4;
+  --loom-bubble-hl: #e6e1d5;
   --loom-input-bg: #ffffff;
 
-  --loom-code-bg: #f0f4f7;
-  --loom-code-banner: #f0f4f7;
-  --loom-code-inline: #f3f6f9;
-  --loom-tag-bg: #e8eff5;
-  --loom-diff-add: #2e7d5b14;
-  --loom-diff-del: #b33a2c14;
+  --loom-code-bg: #f4f1ea;
+  --loom-code-banner: #f4f1ea;
+  --loom-code-inline: #f4f1ea;
+  --loom-tag-bg: #ece8dd;
+  --loom-diff-add: #15803d14;
+  --loom-diff-del: #b91c1c14;
 
-  --loom-toast-bg: #14202b;
+  --loom-toast-bg: #1c1b18;
   --loom-toast-fg: #ffffff;
-  --loom-tooltip-bg: #1b2a38;
+  --loom-tooltip-bg: #2f2d28;
 
-  --loom-scrollbar: #d5dee6;
-  --loom-scrollbar-hover: #c2ccd6;
+  --loom-scrollbar: #d8d2c4;
+  --loom-scrollbar-hover: #c6bfae;
   --loom-menu-fill: #ffffffe6;
   --loom-menu-blur: blur(30px) saturate(160%);
 

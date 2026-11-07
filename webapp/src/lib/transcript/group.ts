@@ -107,6 +107,8 @@ export interface AgentStep {
   /** The provider-side reasoning behind the call, when the model exposes it. */
   thinking: string;
   args: string;
+  /** The raw call arguments, for the per-tool renderers (bash, code, paths). */
+  arguments: Record<string, unknown> | null;
   observation: string;
   status: ToolStatus;
   statusLabel: string;
@@ -403,6 +405,7 @@ function newAgentStep(event: SessionEvent, key: string, tool: string): AgentStep
     thought: rationale,
     thinking,
     args: formatArguments(args),
+    arguments: args,
     observation,
     status,
     statusLabel: TOOL_STATUS_LABEL[status],

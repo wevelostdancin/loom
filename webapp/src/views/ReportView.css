@@ -17,6 +17,75 @@
   gap: 6px;
 }
 
+/* Evidence passport: the trust contract of the result, above the prose. */
+.passport {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--loom-sp-4);
+  margin: 0 16px 16px;
+  padding: var(--loom-sp-3) var(--loom-sp-4);
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-stroke);
+}
+
+.passport-head {
+  display: flex;
+  align-items: center;
+  gap: var(--loom-sp-2);
+}
+
+.passport-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: var(--loom-r-pill);
+  background: var(--loom-accent-weak);
+  color: var(--loom-accent-text);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.passport-badge[data-tone="ok"] {
+  background: var(--loom-success-weak);
+  color: var(--loom-success-text);
+}
+
+.passport-verdict {
+  font-size: var(--loom-fs-caption);
+  color: var(--loom-label-2);
+}
+
+.passport-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--loom-sp-4);
+  margin: 0;
+}
+
+.passport-facts div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.passport-facts dt {
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+  color: var(--loom-label-caption);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.passport-facts dd {
+  margin: 0;
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+  color: var(--loom-label-1);
+}
+
 .report-body {
   min-width: 0;
   padding: 16px 18px 24px;
