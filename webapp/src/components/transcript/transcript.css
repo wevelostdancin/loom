@@ -1830,6 +1830,68 @@
   color: var(--loom-label-3);
 }
 
+/* A gate's own preview: the command it will run, not a generic grid. */
+.tx-gate-preview {
+  margin: 8px 0 4px;
+  padding: 8px 10px;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-stroke);
+}
+
+.tx-gate-preview-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tx-gate-tool {
+  font-size: var(--loom-fs-caption);
+  color: var(--loom-label-1);
+}
+
+.tx-gate-risk {
+  padding: 1px 8px;
+  border-radius: var(--loom-r-pill);
+  background: var(--loom-warn-weak);
+  color: var(--loom-warn-text);
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+}
+
+.tx-gate-risk[data-risk="high"] {
+  background: var(--loom-error-weak);
+  color: var(--loom-error-text);
+}
+
+.tx-gate-cmd,
+.tx-gate-plan {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: var(--loom-r-xs);
+  background: var(--loom-code-bg);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-code);
+  line-height: var(--loom-lh-code);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.tx-gate-path {
+  margin-top: 6px;
+  font-size: var(--loom-fs-caption);
+  color: var(--loom-label-2);
+}
+
+.tx-gate-findings {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: var(--loom-fs-caption);
+  color: var(--loom-label-2);
+}
+
 .tx-tool-cmd,
 .tx-tool-code {
   margin: 4px 0 6px 18px;

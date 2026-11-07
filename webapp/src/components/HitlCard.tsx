@@ -85,6 +85,70 @@ const HIDDEN_KEYS = new Set([
   "options",
 ]);
 
+/** A gate's own preview: a shell command, a path, a plan — not a key-value dump. */
+function GatePreview({ pending }: { pending: Pending }) {
+  const content = pending.content;
+  if (!content || typeof content !== "object" || Array.isArray(content)) return null;
+  const data = content as Record<string, unknown>;
+  if (pending.type === "effect_approval") {
+    const tool = typeof data.tool === "string" ? data.tool : "";
+    const rawArgs = data.arguments;
+    const args =
+      rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+        ? (rawArgs as Record<string, unknown>)
+        : {};
+    const risk = typeof data.risk === "string" ? data.risk : "";
+    const findings = Array.isArray(data.findings)
+      ? data.findings.filter((item): item is string => typeof item === "string")
+      : [];
+    const command = typeof args.command === "string" ? args.command : null;
+    const path = typeof args.path === "string" ? args.path : null;
+    return (
+      <div className="tx-gate-preview">
+        <div className="tx-gate-preview-head">
+          <span className="tx-gate-tool mono">{tool || "tool"}</span>
+          {risk ? (
+            <span className="tx-gate-risk" data-risk={risk}>
+              {risk === "high"
+                ? "высокий риск"
+                : risk === "medium"
+                  ? "средний риск"
+                  : "низкий риск"}
+            </span>
+          ) : null}
+        </div>
+        {command ? (
+          <pre className="tx-gate-cmd">
+            <span className="tx-tool-prompt" aria-hidden="true">
+              $
+            </span>{" "}
+            {command}
+          </pre>
+        ) : null}
+        {!command && path ? <div className="tx-gate-path mono">{path}</div> : null}
+        {findings.length > 0 ? (
+          <ul className="tx-gate-findings">
+            {findings.map((finding) => (
+              <li key={finding}>{finding}</li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
+    );
+  }
+  if (pending.type === "plan") {
+    const plan =
+      typeof data.plan === "string"
+        ? data.plan
+        : typeof data.summary === "string"
+          ? data.summary
+          : null;
+    if (!plan) return null;
+    return <pre className="tx-gate-plan">{plan}</pre>;
+  }
+  return null;
+}
+
 export interface HitlCardProps {
   pending: Pending;
   busy: boolean;
@@ -690,6 +754,8 @@ export function HitlCard({
               ))}
             </div>
           ) : null}
+
+          <GatePreview pending={pending} />
 
           {entries.length > 0 ? (
             <dl className="tx-hitl-kv">
