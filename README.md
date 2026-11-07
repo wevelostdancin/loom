@@ -513,6 +513,11 @@ list is in [`loom/core/config.py`](loom/core/config.py).
 | `LOOM_REFERENCE_CACHE` | extracted reference cache | `./.loom-references` |
 | `LOOM_NEXTFLOW_PATH` | explicit Nextflow binary (otherwise `PATH`) | autodetect |
 | `LOOM_NEXTFLOW_PROFILE` | Nextflow profile (`docker`, `singularity`, `test,docker`, …) | `docker` |
+| `LOOM_NEXTFLOW_CONFIG` | extra `nextflow.config` with remote executor profiles (Slurm/cloud), see [nf-core runbook](docs/nf-core-runbook.md) | — |
+| `LOOM_SANDBOX_BACKEND` | code sandbox backend: `process` or `container` (Docker, `--network none`, fail-closed) | `process` |
+| `LOOM_SANDBOX_IMAGE` | image for the `container` sandbox backend | `python:3.12-slim` |
+| `LOOM_AGENT_SHELL` | the agent's `bash` tool gate: `off`, `ask` (HITL approval), `on` | `ask` |
+| `LOOM_AGENT_MODEL_FALLBACK` | comma-separated fallback models when the primary is unavailable | — |
 | `LOOM_WEBAPP_DIST` | override the served SPA directory | `webapp/dist` |
 | `LOOM_TIMEOUT_SECONDS` | code-execution timeout | `600` |
 | `LOOM_RUN_TIMEOUT_SECONDS` | wall-clock cap for one Nextflow run | no limit |
@@ -1122,27 +1127,31 @@ Makefile                    # init / up / down / logs / check / open / demo / te
 
 ## Known limitations
 
-- **References are unpinned** — every `sha256` in `references/registry.yaml` is `PLACEHOLDER`, so real
-  runs of pipelines that require a reference are blocked until a domain expert pins them.
+- **References need pinning** — `loom references pin/verify` records real `sha256` checksums
+  ([docs/references-pinning.md](docs/references-pinning.md)); until an operator pins them, runs that
+  require a reference are blocked.
 - **No object storage** — only the local artifact store; MinIO/S3 is not implemented.
 - **SQLite, one shared connection** — [`loom/server/store.py`](loom/server/store.py) holds one
   `sqlite3.connect` handle guarded by a process-local lock. WAL lets the compose `api` + `worker` pair
   share the file, but this does not scale to many processes; a production deployment needs a real
   DBMS.
-- **Process sandbox, not a hypervisor** — generated code is isolated in a separate process with
-  resource limits and an audit hook, but it shares the kernel. A container-per-run executor is future
-  work.
+- **Process sandbox by default** — generated code runs in an isolated process with resource limits
+  and an audit hook. `LOOM_SANDBOX_BACKEND=container` runs it in a Docker container (`--network none`,
+  fail-closed when Docker is absent); images without the data stack need `LOOM_SANDBOX_IMAGE`.
 - **Pilot is single-user** — no roles or RBAC; `LOOM_ACTOR` is attribution, not authentication.
 - **No outbound notifications** — the in-app inbox and badge are the contract; email/Slack/webhooks are
   not implemented. Auto-cancel on timeout is opt-in and off by default.
 - **No browser upload for run data** — the browser takes small text and a directory selection inside a
   mounted root; FASTQ/BAM/reference files go in via `rsync`/`scp`/`docker compose cp`.
-- **Shell/R off by default** — intentionally: analysis work belongs in Nextflow pipelines. A trusted
-  host can opt in, but the platform sandbox must be available or execution fails closed.
+- **Shell off by default** — the agent's `bash` tool is gated by `LOOM_AGENT_SHELL` (`ask` requires an
+  operator approval per command, `on` allows non-hardline commands); every executed command is
+  journaled into the run record and the RO-Crate. R execution is not implemented.
 - **Not implemented** — pipeline chaining (`follow_up` must be `null`), a real-paper tool-defaults
   registry, an embedding-retrieval selector, OAuth, DOI minting, diagnostic reports, threshold
-  calibration, an R SDK, Postgres-backed workflows, MCP wired into the graph, and a
-  container-per-run sandbox. The Gradio provider/model/API-key fields are display-only.
+  calibration, an R SDK, Postgres-backed workflows, MCP wired into the graph, and cloud executors
+  with a cloud work dir (AWS Batch/S3 — Slurm on a shared FS works, see the
+  [nf-core runbook](docs/nf-core-runbook.md)). The Gradio provider/model/API-key fields are
+  display-only.
 
 ---
 

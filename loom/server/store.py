@@ -52,7 +52,18 @@ __all__ = [
 
 # Allowed session lifecycle statuses (§11 sessions.status)
 SESSION_STATUSES = frozenset(
-    {"pending", "running", "waiting_hitl", "done", "failed", "cancelled", "refused"}
+    {
+        "pending",
+        "running",
+        "waiting_hitl",
+        # Operator pause (spec §1.2): the drive stopped at a step boundary and
+        # resumes from the same LoopState.
+        "paused",
+        "done",
+        "failed",
+        "cancelled",
+        "refused",
+    }
 )
 
 #: Runtime marker of a session (spec §4.2). It is written once, before a drive:
@@ -114,6 +125,8 @@ FACT_KINDS = frozenset(
         "effect_approval",
         # The operator's answer to an ask_user question (agent conversation).
         "agent_answer",
+        # Queued operator messages delivered at the next step boundary (steer).
+        "steer_queue",
         "profile_report",
         "sequence_compatibility",
         "decision",
