@@ -1671,8 +1671,13 @@ def create_app(
         response_model=RewindResponse,
         dependencies=secure,
     )
-    async def rewind(session_id: str) -> RewindResponse:
-        """Cut the transcript to the last user turn and restart the drive."""
+    def rewind(session_id: str) -> RewindResponse:
+        """Cut the transcript to the last user turn and restart the drive.
+
+        Deliberately a ``def`` handler: the drive stop blocks up to 30 s in
+        ``future.result`` and must not run on the event loop, where it would
+        freeze every other request (and every SSE stream) of every session.
+        """
         _get_session(app, session_id)
         try:
             status = app.state.service.rewind_session(session_id)
@@ -1790,8 +1795,8 @@ def create_app(
         replay). Then live events from the hybrid bus
         ([loom/server/events.py](loom/server/events.py)); keep-alive comments
         every ~15 s when nothing arrives. The stream ends once the session
-        reaches a terminal status (``done``/``failed``/``cancelled``) and all
-        events are delivered.
+        reaches a terminal status (``done``/``failed``/``cancelled``/``refused``)
+        and all events are delivered.
         """
         _get_session(app, session_id)  # 404 for unknown sessions
         # ``?after=`` is the explicit cursor (the SPA reconnects by seq);
@@ -1811,7 +1816,14 @@ def create_app(
 
             def is_terminal() -> bool:
                 session = app.state.store.get_session(session_id)
-                return (session or {}).get("status") in {"done", "failed", "cancelled"}
+                return (session or {}).get("status") in {
+                    "done",
+                    "failed",
+                    "cancelled",
+                    # A refusal is terminal too (M1): its stream must close
+                    # instead of idling until the client gives up.
+                    "refused",
+                }
 
             for event in app.state.service.events.stream(
                 session_id, after_seq=after_seq, stop=is_terminal

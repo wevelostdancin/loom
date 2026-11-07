@@ -445,9 +445,9 @@ describe("flow control (pause / steer / rewind)", () => {
     await actions.openSession("A");
     for (const item of getState().toasts) actions.dismissToast(item.id);
 
-    const sent = await actions.continueSession("A", "ещё уточнение");
+    const error = await actions.continueSession("A", "ещё уточнение");
 
-    expect(sent).toBe(true);
+    expect(error).toBeNull();
     expect(getState().steerQueued).toBe(1);
     expect(getState().toasts).toEqual([]);
   });
@@ -755,5 +755,283 @@ describe("schedules CRUD (мок-клиент)", () => {
 
     expect(message).toContain("интервал вне допуска");
     expect(getState().toasts).toEqual([]);
+  });
+});
+
+describe("inline feedback instead of toasts (ui-brief §5)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function sse(): Response {
+    return new Response(new ReadableStream({ start: (c) => c.close() }), {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+
+  function httpError(detail: string, status = 400): Response {
+    return new Response(JSON.stringify({ detail }), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  it("sendTask opens the created session without a toast", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url === "/sessions" && method === "POST") return json({ session_id: "A" });
+        if (url.endsWith("/sessions/A/task")) return json({ status: "accepted" });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/sessions/A")) return json(detail("A"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    for (const item of getState().toasts) actions.dismissToast(item.id);
+
+    const error = await actions.sendTask({ taskText: "проанализируй" });
+
+    expect(error).toBeNull();
+    expect(getState().toasts).toEqual([]); // the opened session is the feedback
+    expect(getState().currentId).toBe("A");
+  });
+
+  it("sendTask reports inline and compensates the orphaned pending session", async () => {
+    const { actions, getState } = await import("./appStore");
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        calls.push(`${method} ${url}`);
+        if (url === "/sessions" && method === "POST") return json({ session_id: "A" });
+        if (url.endsWith("/sessions/A/task")) return httpError("нет входных данных");
+        if (url.endsWith("/sessions/A/cancel"))
+          return json({ session_id: "A", status: "cancelled" });
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    for (const item of getState().toasts) actions.dismissToast(item.id);
+    actions.resetSession();
+
+    const error = await actions.sendTask({ taskText: "проанализируй" });
+
+    expect(error).toContain("нет входных данных");
+    expect(getState().toasts).toEqual([]);
+    // M6: the created-but-never-started session is compensated, not left pending.
+    expect(calls).toContain("POST /sessions/A/cancel");
+    expect(getState().currentId).toBeNull();
+  });
+
+  it("a follow-up on a finished session lands in the transcript without a toast", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events")) return sse();
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.includes("/messages")) return json({ status: "accepted" });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/sessions/A")) return json(detail("A"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    await actions.openSession("A");
+    for (const item of getState().toasts) actions.dismissToast(item.id);
+
+    const error = await actions.continueSession("A", "продолжим отчёт");
+
+    expect(error).toBeNull();
+    expect(getState().toasts).toEqual([]);
+  });
+
+  it("a rejected follow-up reports inline instead of a toast", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/messages")) return httpError("сессия не готова");
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    for (const item of getState().toasts) actions.dismissToast(item.id);
+
+    const error = await actions.continueSession("A", "продолжим");
+
+    expect(error).toContain("сессия не готова");
+    expect(getState().toasts).toEqual([]);
+  });
+
+  it("stopSession refreshes the status without a toast", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events")) return sse();
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.includes("/cancel")) return json({ session_id: "A", status: "cancelled" });
+        if (url.endsWith("/inbox")) return json({ items: [] });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/sessions/A")) return json(detail("A", "running"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    await actions.openSession("A");
+    for (const item of getState().toasts) actions.dismissToast(item.id);
+
+    const error = await actions.stopSession();
+
+    expect(error).toBeNull();
+    expect(getState().toasts).toEqual([]); // the status chip is the feedback
+  });
+
+  it("startDemo opens the demo session without a toast", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url === "/demo" && method === "POST") return json({ session_id: "A" });
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/sessions/A")) return json(detail("A"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    for (const item of getState().toasts) actions.dismissToast(item.id);
+
+    const error = await actions.startDemo();
+
+    expect(error).toBeNull();
+    expect(getState().toasts).toEqual([]);
+    expect(getState().currentId).toBe("A");
+  });
+
+  it("batchCreate returns the created batch inline instead of a toast", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/batch" && (init?.method ?? "GET") === "POST") {
+          return json({ batch_id: "b1", session_ids: ["s1", "s2"] });
+        }
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    for (const item of getState().toasts) actions.dismissToast(item.id);
+
+    const result = await actions.batchCreate("analysis_yaml: a\n---\nanalysis_yaml: b");
+
+    expect(result).toEqual({ batchId: "b1", error: null });
+    expect(getState().toasts).toEqual([]);
+  });
+
+  it("batchCreate reports a rejected create inline instead of a toast", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/batch" && (init?.method ?? "GET") === "POST") {
+          return httpError("пайплайн не найден");
+        }
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    for (const item of getState().toasts) actions.dismissToast(item.id);
+
+    const result = await actions.batchCreate("analysis_yaml: a");
+
+    expect(result.batchId).toBeNull();
+    expect(result.error).toContain("пайплайн не найден");
+    expect(getState().toasts).toEqual([]);
+  });
+});
+
+describe("steer queue counter resets (M5)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("a finished background job is not a step boundary", async () => {
+    const { actions, getState } = await import("./appStore");
+    const encoder = new TextEncoder();
+    const held: { controller?: ReadableStreamDefaultController<Uint8Array> } = {};
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        held.controller = c;
+      },
+    });
+    const frame = (id: number, data: Record<string, unknown>) =>
+      `id: ${id}\nevent: agent_step\ndata: ${JSON.stringify(data)}\n\n`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events")) {
+          return new Response(body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.includes("/steer")) return json({ queued: true });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/sessions/A")) return json(detail("A", "running"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    await actions.openSession("A");
+    await actions.steerSession("считай только S1");
+    expect(getState().steerQueued).toBe(1);
+
+    held.controller?.enqueue(encoder.encode(frame(5, { action: "job_done", tool: "bash" })));
+    await sleep(30);
+
+    // A job closing is not a step boundary: the queue still counts.
+    expect(getState().steerQueued).toBe(1);
+
+    held.controller?.enqueue(
+      encoder.encode(frame(6, { action: "write_file", tool: "write_file" })),
+    );
+    await sleep(30);
+
+    // A real step passed its boundary: the queue drained before that call.
+    expect(getState().steerQueued).toBe(0);
+    held.controller?.close();
   });
 });

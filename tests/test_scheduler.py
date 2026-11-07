@@ -7,6 +7,7 @@ fires creates a session (source="schedule"), enqueues it and pings the Inbox.
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -141,3 +142,87 @@ def test_an_every_schedule_advances_its_next_run(tmp_path: Path) -> None:
     advanced = store.get_schedule(row["id"])
     assert advanced is not None
     assert datetime.fromisoformat(advanced["next_run_at"]) > moment
+
+
+# -- atomic fire (I3) and per-row isolation (M4) -------------------------------
+
+
+def test_two_concurrent_ticks_fire_a_due_schedule_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I3: the fire is claimed atomically — a crash or a second worker between
+    the fire and the reschedule/delete must not create a duplicate session."""
+    store = make_store(tmp_path)
+    row = create(store, kind="at", at="2026-11-08T10:00:00+00:00", task_text="один раз")
+    moment = datetime(2026, 11, 8, 10, 0, 1, tzinfo=UTC)
+    # Both ticks read the due row before either one fires it.
+    barrier = threading.Barrier(2)
+    original = store.list_schedules
+
+    def synced():
+        rows = original()
+        barrier.wait(timeout=5)
+        return rows
+
+    monkeypatch.setattr(store, "list_schedules", synced)
+    results: list[list[dict]] = []
+
+    def tick() -> None:
+        results.append(run_due(store, now=moment))
+
+    threads = [threading.Thread(target=tick) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    fired = [entry for batch in results for entry in batch]
+    assert [entry["schedule_id"] for entry in fired] == [row["id"]]
+    sessions = [s for s in store.list_sessions() if s["source"] == "schedule"]
+    assert len(sessions) == 1  # one session, not one per tick
+
+
+def test_a_schedule_deleted_before_the_fire_does_not_fire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I3: a parallel DELETE lands between the tick's read and its fire."""
+    store = make_store(tmp_path)
+    row = create(store, kind="at", at="2026-11-08T10:00:00+00:00", task_text="исчез")
+    original = store.list_schedules
+
+    def listed_then_deleted():
+        rows = original()
+        for item in rows:
+            store.delete_schedule(str(item["id"]))
+        return rows
+
+    monkeypatch.setattr(store, "list_schedules", listed_then_deleted)
+
+    fired = run_due(store, now=datetime(2026, 11, 8, 10, 0, 1, tzinfo=UTC))
+
+    assert fired == []  # the claim fails for a deleted row: nothing fires
+    assert store.list_sessions() == []
+    assert store.get_schedule(row["id"]) is None
+
+
+def test_one_broken_row_does_not_stop_the_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M4: one row whose fire raises is logged and skipped, the next still runs."""
+    store = make_store(tmp_path)
+    create(store, kind="at", at="2026-11-08T10:00:00+00:00", task_text="сломан")
+    create(store, kind="at", at="2026-11-08T10:00:00+00:00", task_text="жив")
+    original = store.create_session
+
+    def broken(session_id, **kwargs):
+        if kwargs.get("task_text") == "сломан":
+            raise RuntimeError("boom")
+        return original(session_id, **kwargs)
+
+    monkeypatch.setattr(store, "create_session", broken)
+
+    fired = run_due(store, now=datetime(2026, 11, 8, 10, 0, 1, tzinfo=UTC))
+
+    sessions = [s for s in store.list_sessions() if s["source"] == "schedule"]
+    assert [s["task_text"] for s in sessions] == ["жив"]
+    assert len(fired) == 1

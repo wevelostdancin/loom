@@ -6,9 +6,12 @@ threads (the service executor) with a scripted model and hit the HTTP routes.
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import threading
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -366,3 +369,173 @@ def test_schedule_endpoints_create_list_and_delete(client: TestClient) -> None:
         ).status_code
         == 201
     )
+
+
+# -- regressions from the server/web code review (2026-11-07) ------------------
+
+
+def test_pause_refuses_a_session_driven_by_another_process(client: TestClient) -> None:
+    """I1: a running session with no local drive is driven elsewhere (or dead);
+    pausing it here would flip the status under the real drive's feet."""
+    _seed(client)  # status=running, but this process has no future for it
+
+    response = client.post("/sessions/s1/pause")
+
+    assert response.status_code == 409
+    assert "another process" in response.json()["detail"]
+    assert client.app.state.store.get_session("s1")["status"] == "running"
+
+
+def test_pause_re_reads_the_status_after_the_flag(client: TestClient, monkeypatch) -> None:
+    """M2: a drive that finished while the pause flag was set is reported
+    honestly — the answer reflects the durable status, not the stale read."""
+    service = client.app.state.service
+    store = client.app.state.store
+    _seed(client)
+    service._futures["s1"] = concurrent.futures.Future()  # a drive in flight
+    original = store.get_session
+    reads = {"n": 0}
+
+    def staged(session_id: str):
+        reads["n"] += 1
+        row = original(session_id)
+        # First read: running (the drive is going). Second: it finished while
+        # the pause flag was being set.
+        return row if reads["n"] == 1 else {**row, "status": "done"}
+
+    monkeypatch.setattr(store, "get_session", staged)
+
+    with pytest.raises(ValueError, match="'done'"):
+        service.pause_session("s1")
+
+    assert service._pause_requested == set()  # the stale flag is dropped
+
+
+def test_rewind_does_not_block_the_event_loop(client: TestClient, monkeypatch) -> None:
+    """C1: the blocking drive stop must not freeze every other request (SSE)."""
+    service = client.app.state.service
+    _seed(client)
+    release = threading.Event()
+    order: list[str] = []
+
+    def blocking_rewind(session_id: str) -> str:
+        release.wait(timeout=5)  # the real one blocks in future.result(timeout=30)
+        order.append("rewind")
+        return "running"
+
+    monkeypatch.setattr(service, "rewind_session", blocking_rewind)
+
+    async def scenario() -> None:
+        transport = httpx.ASGITransport(app=client.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+
+            async def probe() -> None:
+                await asyncio.sleep(0.1)
+                order.append("probe")  # another session's request got through
+                release.set()
+
+            task = asyncio.create_task(probe())
+            response = await ac.post("/sessions/s1/rewind")
+            assert response.status_code == 200
+            await task
+
+    asyncio.run(scenario())
+
+    assert order == ["probe", "rewind"]
+
+
+def test_steer_queue_clears_only_after_the_batch_reached_the_transcript(
+    client: TestClient,
+) -> None:
+    """C2: a drain is a claim; the clear happens after the messages are
+    persisted, so a crash in between re-delivers instead of losing input."""
+    service = client.app.state.service
+    store = client.app.state.store
+    _seed(client)
+    service.queue_message("s1", "первое")
+    service.queue_message("s1", "второе")
+
+    batch = service._drain_steer("s1")
+
+    # The claim removed nothing: the loop persists each message as it goes.
+    assert store.get_fact("s1", "steer_queue")["messages"] == ["первое", "второе"]
+    assert list(batch) == ["первое", "второе"]
+    # Consumed (persisted) -> and only now is the queue cleared.
+    assert store.get_fact("s1", "steer_queue")["messages"] == []
+
+
+def test_concurrent_queue_and_drain_deliver_every_message_exactly_once(
+    client: TestClient, monkeypatch
+) -> None:
+    """C2 split deploy: the api process queues while the worker drains (two
+    processes on one database) — no loss, no duplicates."""
+    from loom.server.api import create_app
+
+    _seed(client)
+    config = client.app.state.config
+    other = TestClient(create_app(config))  # the "other process" on the same DB
+    writer = client.app.state.service
+    drainer = other.app.state.service
+    total = 60
+    expected = [f"m{index:03d}" for index in range(total)]
+    collected: list[str] = []
+    stop = threading.Event()
+
+    def drain() -> None:
+        while not stop.is_set() and len(collected) < total:
+            batch = drainer._drain_steer("s1")
+            for text in batch:
+                collected.append(text)  # "persist" before the batch confirms
+            if not batch:
+                threading.Event().wait(0.001)
+
+    thread = threading.Thread(target=drain)
+    thread.start()
+    for text in expected:
+        writer.queue_message("s1", text)
+    thread.join(timeout=20)
+    stop.set()
+
+    assert sorted(collected) == expected
+
+
+def test_goal_driver_fires_inside_the_execution_lease(client: TestClient, monkeypatch) -> None:
+    """I2: the round-driver runs at the terminal point, before the lease is
+    released (and only for a drive that held it)."""
+    service = client.app.state.service
+    _seed(client)
+    order: list[str] = []
+    monkeypatch.setattr(service, "_claim_execution", lambda sid: order.append("claim") or True)
+    monkeypatch.setattr(service, "_recover", lambda sid: SimpleNamespace(resumed=True))
+    monkeypatch.setattr(
+        service,
+        "_drive",
+        lambda sid, mode, reject_comment=None, approve_content=None: order.append("drive"),
+    )
+    monkeypatch.setattr(service, "_release_execution", lambda sid: order.append("release"))
+    monkeypatch.setattr(service, "_maybe_drive_goal", lambda sid: order.append("goal"))
+
+    service._execute_inner("s1", "start")
+
+    assert order.index("goal") < order.index("release")
+
+
+def test_sse_stream_ends_on_a_refused_session(client: TestClient, monkeypatch) -> None:
+    """M1: refused is terminal — the stream must close instead of idling."""
+    _seed(client)
+    store = client.app.state.store
+    captured: dict = {}
+
+    def fake_stream(session_id, *, after_seq=0, stop=None):
+        captured["stop"] = stop
+        return iter(())
+
+    monkeypatch.setattr(client.app.state.service.events, "stream", fake_stream)
+    store.update_status("s1", "refused")
+
+    response = client.get("/sessions/s1/events")
+
+    assert response.status_code == 200
+    assert captured["stop"]() is True
+    store.update_status("s1", "done")
+    assert captured["stop"]() is True

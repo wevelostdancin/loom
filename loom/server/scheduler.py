@@ -4,20 +4,24 @@ Two kinds (spec §2.4): one-shot ``at`` and fixed-rate ``every``. The tick runs
 in the durable queue worker; each fired row creates a session
 (source="schedule"), enqueues it and pings the Inbox.
 
-ponytail: the mini version has one tick and no fire claim — two workers on
-the same database could double-fire a row; a lease-based claim comes with
-real multi-process execution. Missed occurrences do not storm back: a row
-fires at most once per tick and an ``every`` row advances from the fire time.
+One tick is still the unit of work, but each fire is claimed atomically (a
+CAS on the row): two workers on the same database cannot double-fire a row,
+and a crash between the fire and the reschedule cannot replay it. Missed
+occurrences do not storm back: a row fires at most once per tick and an
+``every`` row advances from the fire time.
 """
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
 from loom.server.store import SessionStore
 
 __all__ = ["SCHEDULE_KINDS", "create", "run_due"]
+
+logger = logging.getLogger(__name__)
 
 #: Schedule kinds the API accepts (Task 6a).
 SCHEDULE_KINDS = frozenset({"at", "every"})
@@ -110,33 +114,46 @@ def run_due(store: SessionStore, *, now: datetime | None = None) -> list[dict]:
     A one-shot ``at`` row is consumed after firing; an ``every`` row advances
     to now + every_minutes (fixed rate from the fire, so a long outage skips
     the missed occurrences instead of replaying them).
+
+    The fire is atomic (I3): the claim (a CAS on the row's ``next_run_at``),
+    the session and its queue row commit in one transaction — a crash between
+    the fire and the reschedule/delete cannot double-fire the row, and a row
+    deleted in parallel is never fired by a stale tick read. One row whose fire
+    fails is logged and skipped (M4): it must not stop the rest of the tick.
     """
     moment = now or datetime.now(UTC)
     fired: list[dict] = []
     for row in store.list_schedules():
         if _parse_moment(str(row["next_run_at"])) > moment:
             continue
+        schedule_id = str(row["id"])
+        claimed_next = str(row["next_run_at"])
+        advance_to = (
+            _iso(moment + timedelta(minutes=int(row["every_minutes"] or 0)))
+            if row["kind"] == "every"
+            else None
+        )
         session_id = uuid.uuid4().hex
-        store.create_session(
-            session_id,
-            source="schedule",
-            task_text=str(row["task_text"]),
-            mode="explore",
-            agent_mode="auto",
-            runtime="agent",
-        )
-        store.enqueue(session_id, _SCHEDULE_PRIORITY)
-        store.add_notification(
-            session_id,
-            "schedule_fired",
-            {"schedule_id": row["id"], "kind": row["kind"], "created_at": _iso(moment)},
-        )
-        if row["kind"] == "every":
-            store.reschedule(
-                str(row["id"]),
-                _iso(moment + timedelta(minutes=int(row["every_minutes"] or 0))),
-            )
-        else:
-            store.delete_schedule(str(row["id"]))
+        try:
+            with store.write_transaction():
+                if not store.claim_schedule_fire(schedule_id, claimed_next, advance_to):
+                    continue  # a parallel tick won the fire, or the row is gone
+                store.create_session(
+                    session_id,
+                    source="schedule",
+                    task_text=str(row["task_text"]),
+                    mode="explore",
+                    agent_mode="auto",
+                    runtime="agent",
+                )
+                store.enqueue(session_id, _SCHEDULE_PRIORITY)
+                store.add_notification(
+                    session_id,
+                    "schedule_fired",
+                    {"schedule_id": row["id"], "kind": row["kind"], "created_at": _iso(moment)},
+                )
+        except Exception:
+            logger.warning("schedule %s did not fire", schedule_id, exc_info=True)
+            continue
         fired.append({"schedule_id": row["id"], "session_id": session_id})
     return fired

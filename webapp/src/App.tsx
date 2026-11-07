@@ -72,7 +72,8 @@ function Welcome({
   agentMode,
   onAgentMode,
 }: {
-  onSend: (input: ComposerInput) => Promise<boolean>;
+  /** Sends the input; resolves to an inline error message (or null on success). */
+  onSend: (input: ComposerInput) => Promise<string | null>;
   busy: boolean;
   seed: string;
   seedKey: number;
@@ -138,6 +139,7 @@ export function App() {
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [answering, setAnswering] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   // How the next task runs (auto/manual/explore); the session keeps it fixed.
   const [agentMode, setAgentMode] = useState<AgentMode>("auto");
@@ -271,7 +273,7 @@ export function App() {
     actions.toggleSidebar(false);
   };
 
-  const send = async (input: ComposerInput): Promise<boolean> => {
+  const send = async (input: ComposerInput): Promise<string | null> => {
     setSending(true);
     try {
       // A finished agent session is a conversation: a new message is the next
@@ -281,15 +283,15 @@ export function App() {
       const canContinue = Boolean(
         state.currentId && terminal && input.taskText?.trim() && !input.dataDir,
       );
-      const accepted =
+      const error =
         canContinue && state.currentId
           ? await actions.continueSession(state.currentId, input.taskText?.trim() ?? "")
           : await actions.sendTask(input);
-      if (accepted) {
+      if (!error) {
         setSeed("");
         setView("sessions");
       }
-      return accepted;
+      return error;
     } finally {
       setSending(false);
     }
@@ -310,7 +312,8 @@ export function App() {
   const stop = async () => {
     setStopping(true);
     try {
-      await actions.stopSession();
+      // The failure is shown next to the stop button, at the point of action.
+      setStopError(await actions.stopSession());
     } finally {
       setStopping(false);
     }
@@ -722,6 +725,7 @@ export function App() {
           refreshing={refreshing}
           onStop={() => setConfirmStop(true)}
           stopping={stopping}
+          stopError={stopError}
           busy={state.loadingSession}
           onJumpToNow={
             state.tab === "transcript" && state.currentId

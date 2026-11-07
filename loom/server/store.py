@@ -1064,6 +1064,37 @@ class SessionStore:
         if cursor.rowcount == 0:
             raise ValueError(f"unknown session: {session_id}")
 
+    @_rollback_on_error
+    def cancel_if_active(self, session_id: str) -> str:
+        """Move a session to ``cancelled`` unless it is already terminal.
+
+        The conditional UPDATE is the claim: a session that reached
+        ``done``/``failed``/``cancelled`` between the caller's status read and
+        this write keeps its terminal status instead of being regressed to
+        ``cancelled`` by a cancel that raced the finish.
+
+        Returns:
+            The resulting status: ``cancelled`` when applied, or the terminal
+            status the row already had.
+
+        Raises:
+            ValueError: Unknown session.
+
+        """
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sessions SET status = 'cancelled', updated_at = ?"
+                " WHERE session_id = ? AND status NOT IN ('done', 'failed', 'cancelled')",
+                (_now(), session_id),
+            )
+            self._commit()
+            row = self._conn.execute(
+                "SELECT status FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        if row is None:
+            raise ValueError(f"unknown session: {session_id}")
+        return str(row["status"])
+
     def list_sessions(self, status: str | None = None) -> list[dict]:
         """List sessions, optionally filtered by status (newest first)."""
         query = "SELECT * FROM sessions"
@@ -1130,6 +1161,38 @@ class SessionStore:
                 "UPDATE scheduled_tasks SET next_run_at = ? WHERE id = ?",
                 (next_run_at, schedule_id),
             )
+            self._commit()
+        return cursor.rowcount > 0
+
+    @_rollback_on_error
+    def claim_schedule_fire(
+        self, schedule_id: str, expected_next_run_at: str, advance_to: str | None
+    ) -> bool:
+        """Atomically claim one due fire of a scheduled task (CAS on its row).
+
+        The conditional UPDATE/DELETE applies only while the row still carries
+        the ``next_run_at`` the tick read, so a second tick (or a parallel
+        DELETE) either wins the fire or observes the winner's result — never
+        both. ``advance_to=None`` consumes a one-shot ``at`` row.
+
+        Composable: called inside :meth:`write_transaction` the claim commits
+        together with the session the fire creates.
+
+        Returns:
+            True when the claim applied; False when the row moved or is gone.
+
+        """
+        with self._lock:
+            if advance_to is None:
+                cursor = self._conn.execute(
+                    "DELETE FROM scheduled_tasks WHERE id = ? AND next_run_at = ?",
+                    (schedule_id, expected_next_run_at),
+                )
+            else:
+                cursor = self._conn.execute(
+                    "UPDATE scheduled_tasks SET next_run_at = ? WHERE id = ? AND next_run_at = ?",
+                    (advance_to, schedule_id, expected_next_run_at),
+                )
             self._commit()
         return cursor.rowcount > 0
 
@@ -1209,6 +1272,44 @@ class SessionStore:
             }
             for row in rows
         ]
+
+    def append_steer_message(self, session_id: str, message: str) -> None:
+        """Append one queued operator message (steer) in one transaction.
+
+        The read-modify-write of the ``steer_queue`` fact is one serialized
+        unit, so concurrent producers cannot lose a message to a stale write —
+        not even across processes (a split api/worker deploy, C2).
+        """
+        with self.write_transaction():
+            stored = self.get_fact(session_id, "steer_queue") or {}
+            messages = [str(item) for item in (stored.get("messages") or [])]
+            messages.append(message)
+            self.set_fact(session_id, "steer_queue", {"messages": messages})
+
+    def claim_steer_messages(self, session_id: str) -> list[str]:
+        """The queued operator messages: the batch a drain commits to deliver.
+
+        The claim is a snapshot, not a mutation: the queue is emptied by
+        :meth:`confirm_steer_messages`, after the batch was persisted.
+        """
+        with self.write_transaction():
+            stored = self.get_fact(session_id, "steer_queue") or {}
+            return [str(item) for item in (stored.get("messages") or [])]
+
+    def confirm_steer_messages(self, session_id: str, count: int) -> None:
+        """Drop the first ``count`` queued messages once they were persisted.
+
+        Prefix semantics (the queue only grows at its end): a message queued
+        while the batch was in flight stays in the queue. Clearing after the
+        persist means a crash in between re-delivers the batch instead of
+        losing the operator's input (C2).
+        """
+        if count <= 0:
+            return
+        with self.write_transaction():
+            stored = self.get_fact(session_id, "steer_queue") or {}
+            messages = [str(item) for item in (stored.get("messages") or [])]
+            self.set_fact(session_id, "steer_queue", {"messages": messages[count:]})
 
     def add_memory(self, text: str, kind: str, session_id: str | None = None) -> int:
         """Store one durable memory fact; return its id."""

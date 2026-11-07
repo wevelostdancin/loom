@@ -32,6 +32,7 @@ export function Header({
   refreshing = false,
   onStop,
   stopping,
+  stopError = null,
   busy,
   onJumpToNow,
   mode,
@@ -60,6 +61,8 @@ export function Header({
   refreshing?: boolean;
   onStop?: () => void;
   stopping?: boolean;
+  /** A failed stop, shown inline at the button (never a toast, ui-brief §5). */
+  stopError?: string | null;
   busy: boolean;
   /** Present only while the transcript is on screen and a stage is active. */
   onJumpToNow?: () => void;
@@ -225,6 +228,11 @@ export function Header({
             <Icon name="stop" size={14} />
             <span className="btn-label">{stopping ? "Останавливаю…" : "Остановить"}</span>
           </button>
+        ) : null}
+        {stopError ? (
+          <span className="form-error header-stop-error" role="alert">
+            {stopError}
+          </span>
         ) : null}
         <button
           type="button"

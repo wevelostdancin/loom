@@ -40,8 +40,13 @@ export function GoalBar() {
         <button
           type="button"
           className="btn btn-ghost btn-sm"
-          onClick={() =>
-            void actions.continueSession(app.currentId ?? "", `Продолжь цель: ${goal.objective}`)
+          onClick={async () =>
+            setError(
+              await actions.continueSession(
+                app.currentId ?? "",
+                `Продолжь цель: ${goal.objective}`,
+              ),
+            )
           }
         >
           Продолжить

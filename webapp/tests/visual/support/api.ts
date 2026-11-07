@@ -321,11 +321,27 @@ export async function stubApi(
           return json(route, { status: "accepted" });
         case "cancel":
           return json(route, { session_id: sessionId, status: "cancelled" });
+        case "messages":
+          return json(route, { status: "accepted" });
+        case "pause":
+          return json(route, { status: "pausing" });
+        case "resume":
+          return json(route, { status: "resumed" });
+        case "steer":
+          return json(route, { queued: true });
+        case "rewind":
+          return json(route, { status: "running" });
         case "approve":
         case "reject":
           return json(route, { status: "ok" });
-        default:
+        case undefined:
           return json(route, detail(sessionId, options.status));
+        default:
+          // The stub contract ("every API call must be stubbed"): an unknown
+          // leaf is a fixture gap, so it is recorded and refused with a 404 —
+          // never answered with a silent 200.
+          unhandled.push(`${route.request().method()} ${pathname}`);
+          return json(route, { detail: "not stubbed" }, 404);
       }
     }
 

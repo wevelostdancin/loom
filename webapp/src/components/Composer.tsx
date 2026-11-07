@@ -23,7 +23,8 @@ export function Composer({
   agentMode = "auto",
   onAgentMode,
 }: {
-  onSend: (input: ComposerInput) => Promise<boolean>;
+  /** Sends the input; resolves to an inline error message (or null on success). */
+  onSend: (input: ComposerInput) => Promise<string | null>;
   busy: boolean;
   disabled?: boolean;
   initialValue?: string;
@@ -34,6 +35,9 @@ export function Composer({
   const [value, setValue] = useState(initialValue);
   const [dataDir, setDataDir] = useState<string | null>(null);
   const [picker, setPicker] = useState(false);
+  // The send failure is shown here, at the point of action (ui-brief §5:
+  // inline states, never a toast).
+  const [error, setError] = useState<string | null>(null);
   // Rewind asks once, inline: the second click is the confirmation (no dialog).
   const [confirmRewind, setConfirmRewind] = useState(false);
   const confirmTimer = useRef<number | null>(null);
@@ -72,11 +76,21 @@ export function Composer({
     if (!text || !canSubmit) return;
     // While the drive runs the composer is the steer channel: the message is
     // queued and becomes a user turn at the next step boundary.
-    const accepted = driveActive
-      ? await actions.steerSession(text)
-      : await onSend({ dataDir: dataDir ?? undefined, taskText: text, agentMode });
+    if (driveActive) {
+      if (await actions.steerSession(text)) {
+        setError(null);
+        setValue("");
+      }
+      return;
+    }
+    const failure = await onSend({
+      dataDir: dataDir ?? undefined,
+      taskText: text,
+      agentMode,
+    });
+    setError(failure);
     // Keep the draft on failure: an expired session must not destroy it.
-    if (accepted) setValue("");
+    if (!failure) setValue("");
   };
 
   const toggleRewind = () => {
@@ -213,6 +227,11 @@ export function Composer({
             </span>
           </button>
         </div>
+        {error ? (
+          <p className="form-error composer-error" role="alert">
+            {error}
+          </p>
+        ) : null}
       </form>
       {picker ? <DataPicker onSelect={setDataDir} onClose={() => setPicker(false)} /> : null}
     </div>

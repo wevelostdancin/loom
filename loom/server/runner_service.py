@@ -977,8 +977,7 @@ class SessionRunnerService:
             """The claimed batch; the queue clears when the batch is drained."""
 
             def __iter__(self) -> Iterator[str]:
-                for message in list.__iter__(self):
-                    yield message
+                yield from list.__iter__(self)
                 # Every message was taken (persisted): drop exactly the
                 # claimed prefix — messages queued meanwhile stay in the queue.
                 store.confirm_steer_messages(session_id, len(claimed))
@@ -3137,14 +3136,22 @@ class SessionRunnerService:
             finally:
                 keeper.stop()
         finally:
+            # The in-process guard is released first: the goal round-driver
+            # below starts the automatic continuation, and that drive must be
+            # able to claim this session.
+            self._end_drive(session_id)
             if claimed:
                 # Task 6a (spec §2.4): the goal round-driver fires at the
                 # terminal point, inside the execution lease — a concurrent
-                # process cannot take the session between the lease release and
-                # the continuation the driver starts.
+                # process cannot take the session between the lease release
+                # and the continuation the driver starts.
+                submitted = self._futures.get(session_id)
                 self._maybe_drive_goal(session_id)
-                self._release_execution(session_id)
-            self._end_drive(session_id)
+                if self._futures.get(session_id) is submitted:
+                    self._release_execution(session_id)
+                # else the continuation inherits the lease: it renews it as the
+                # same owner and releases it at its own terminal point (a
+                # release here would drop the lease its drive just renewed).
 
     def _recover(self, session_id: str) -> RecoveryResult | None:
         """Reconcile the session before the drive; None when it cannot run.

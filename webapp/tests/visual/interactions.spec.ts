@@ -317,3 +317,59 @@ test("welcome explains the outcome without pipeline jargon", async ({ page }) =>
   await expect(sub).not.toContainText("Nextflow");
   await expect(sub).not.toContainText("пайплайн");
 });
+
+test("an unstubbed session leaf is recorded and answered with 404", async ({ page }) => {
+  // The stub contract ("every API call must be stubbed"): an unknown leaf is
+  // a fixture gap — it must fail loudly, not answer 200 with silent junk.
+  const { unhandled } = await stubApi(page);
+  await page.goto(HASH);
+
+  const status = await page.evaluate(
+    (id) => fetch(`/sessions/${id}/nonleaf`).then((response) => response.status),
+    DONE_ID,
+  );
+
+  expect(status).toBe(404);
+  expect(unhandled).toEqual([`GET /sessions/${DONE_ID}/nonleaf`]);
+});
+
+test("flow controls of a running drive queue a steer inline", async ({ page }) => {
+  const { unhandled } = await stubApi(page, { status: "running" });
+  await page.goto(`/#/s/${DONE_ID}/transcript`);
+
+  // The controls exist only while the drive runs (spec §1.2).
+  const composer = page.locator(".composer textarea");
+  await composer.waitFor();
+  await expect(page.getByRole("button", { name: "Пауза" })).toBeVisible();
+  const rewind = page.getByRole("button", { name: "Вернуться к сообщению" });
+  await expect(rewind).toBeVisible();
+
+  await composer.fill("считай только образец S1");
+  await page.getByRole("button", { name: "Отправить в очередь" }).click();
+
+  // Inline feedback at the point of action: the quiet counter, never a toast.
+  await expect(page.locator(".composer-hint", { hasText: "1 в очереди" })).toBeVisible();
+  await expect(page.locator(".toasts")).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Пауза" }).click();
+  await expect(page.locator(".toasts")).toHaveCount(0);
+
+  // Rewind confirms inline with a second click (no modal).
+  await rewind.click();
+  await page.getByRole("button", { name: "Подтвердите возврат" }).click();
+  await expect(page.locator(".toasts")).toHaveCount(0);
+
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("a paused drive resumes from the composer", async ({ page }) => {
+  const { unhandled } = await stubApi(page, { status: "paused" });
+  await page.goto(`/#/s/${DONE_ID}/transcript`);
+
+  await page.locator(".composer").getByRole("button", { name: "Продолжить" }).click();
+
+  // The local status flips at once; the next step reopens the steer channel.
+  await expect(page.getByRole("button", { name: "Отправить в очередь" })).toBeVisible();
+  await expect(page.locator(".toasts")).toHaveCount(0);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});

@@ -70,6 +70,8 @@ function SkeletonRows() {
 export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
   const [yamlText, setYamlText] = useState("");
   const [sending, setSending] = useState(false);
+  // A rejected create is shown under the form (ui-brief §5: inline, no toast).
+  const [createError, setCreateError] = useState<string | null>(null);
   const yamlRef = useRef<HTMLTextAreaElement | null>(null);
 
   const [batches, setBatches] = useState<BatchSummary[]>([]);
@@ -145,11 +147,12 @@ export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
     if (sending || documents.length === 0) return;
     setSending(true);
     try {
-      const created = await actions.batchCreate(yamlText);
-      if (!created) return; // toast already explains the failure; keep the text
+      const result = await actions.batchCreate(yamlText);
+      setCreateError(result.error);
+      if (!result.batchId) return; // the inline error explains; keep the text
       setYamlText("");
       setBatchesReloadKey((key) => key + 1);
-      setSelectedId(created);
+      setSelectedId(result.batchId);
     } finally {
       setSending(false);
     }
@@ -253,6 +256,11 @@ export function BatchView({ onOpen }: { onOpen: (id: string) => void }) {
               {sending ? "Создаю…" : "Создать партию"}
             </Button>
           </div>
+          {createError ? (
+            <p className="form-error" role="alert">
+              {createError}
+            </p>
+          ) : null}
         </div>
       </section>
 

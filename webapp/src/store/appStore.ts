@@ -30,7 +30,6 @@ import type {
   TodoItem,
 } from "../api/types";
 import { foldEvents, type FoldResult } from "../lib/events";
-import { plural } from "../lib/format";
 import { streamSession } from "../lib/sse";
 
 export interface Toast {
@@ -638,8 +637,13 @@ export const actions = {
         // frame is proof that it was resolved elsewhere (another tab, CLI).
         const fold = foldEvents(events, nextPendingSeed(previous.fold?.pending, event.kind));
         // A new step means the drive passed a boundary: the steer queue drained
-        // before that model call, so nothing is waiting anymore.
-        const steerQueued = event.kind === "agent_step" ? 0 : previous.steerQueued;
+        // before that model call, so nothing is waiting anymore. A finished
+        // background job (`action: "job_done"`) is not a step boundary (M5) —
+        // no model call happened, so the queue keeps counting.
+        const stepBoundary =
+          event.kind === "agent_step" &&
+          (event.payload as { action?: unknown }).action !== "job_done";
+        const steerQueued = stepBoundary ? 0 : previous.steerQueued;
         const status: SessionStatus =
           event.kind === "done"
             ? doneStatus(event.payload, fold.error)
@@ -748,9 +752,10 @@ export const actions = {
     mode?: RunMode;
     agentMode?: AgentMode;
     dataDir?: string;
-  }): Promise<boolean> {
+  }): Promise<string | null> {
+    let created: { session_id: string } | null = null;
     try {
-      const created = await api.createSession({
+      created = await api.createSession({
         task_text: input.taskText,
         analysis_yaml: input.analysisYaml,
         mode: input.mode,
@@ -764,38 +769,36 @@ export const actions = {
         agent_mode: input.agentMode,
         data_dir: input.dataDir,
       });
-      await actions.refreshSessions();
-      void actions.refreshInbox();
-      await actions.openSession(created.session_id);
-      toast(
-        input.mode === "reproduce"
-          ? "Reproduce-запуск поставлен в очередь"
-          : "Explore-запуск поставлен в очередь",
-        "success",
-      );
-      return true;
     } catch (error) {
-      toast(error instanceof Error ? error.message : String(error), "error");
-      return false;
+      // M6: the session was created but never started — compensate the
+      // orphan instead of leaving a pending row the operator never queued.
+      if (created) {
+        await api.cancelSession(created.session_id).catch(() => undefined);
+      }
+      return error instanceof Error ? error.message : String(error);
     }
+    await actions.refreshSessions();
+    void actions.refreshInbox();
+    await actions.openSession(created.session_id);
+    return null;
   },
 
-  async continueSession(sessionId: string, taskText: string): Promise<boolean> {
+  async continueSession(sessionId: string, taskText: string): Promise<string | null> {
     try {
       const accepted = await api.continueSession(sessionId, taskText);
       if (accepted.status === "queued") {
         // A live session takes the message at its next step: quiet, no toast.
         set((previous) => ({ steerQueued: previous.steerQueued + 1 }));
-        return true;
+        return null;
       }
       await actions.refreshDetail();
       await actions.refreshSessions();
       if (!getState().connected) actions.connect(sessionId);
-      toast("Сообщение отправлено", "success");
-      return true;
+      // The turn landing in the transcript is the feedback (ui-brief §5):
+      // never a toast, the failure is returned for the point of action.
+      return null;
     } catch (error) {
-      toast(error instanceof Error ? error.message : String(error), "error");
-      return false;
+      return error instanceof Error ? error.message : String(error);
     }
   },
 
@@ -1000,16 +1003,14 @@ export const actions = {
     }
   },
 
-  async startDemo(): Promise<boolean> {
+  async startDemo(): Promise<string | null> {
     try {
       const result = await api.demo();
-      toast("Синтетический демо-запуск создан", "success");
       await actions.refreshSessions();
       await actions.openSession(result.session_id);
-      return true;
+      return null; // the opened demo session is the feedback, not a toast
     } catch (error) {
-      toast(error instanceof Error ? error.message : String(error), "error");
-      return false;
+      return error instanceof Error ? error.message : String(error);
     }
   },
 
@@ -1047,17 +1048,19 @@ export const actions = {
     }
   },
 
-  async stopSession(): Promise<void> {
+  async stopSession(): Promise<string | null> {
     const { currentId } = getState();
-    if (!currentId) return;
+    if (!currentId) return null;
     try {
-      const result = await api.cancelSession(currentId);
-      toast(result.status === "cancelled" ? "Запуск остановлен" : "Сессия уже завершена", "info");
+      await api.cancelSession(currentId);
       await actions.refreshDetail();
       await actions.refreshSessions();
       void actions.refreshInbox();
+      // The status chip is the feedback (ui-brief §5): a stop is a state
+      // change, not a notification.
+      return null;
     } catch (error) {
-      toast(error instanceof Error ? error.message : String(error), "error");
+      return error instanceof Error ? error.message : String(error);
     }
   },
 
@@ -1070,40 +1073,36 @@ export const actions = {
       toast("Нет задачи или манифеста для повтора", "error");
       return;
     }
-    await actions.sendTask({
+    const error = await actions.sendTask({
       taskText: text || undefined,
       analysisYaml,
       mode: session?.mode ?? "explore",
       agentMode: session?.agent_mode ?? undefined,
       dataDir: session?.data_dir ?? undefined,
     });
+    // The retry button has no inline slot of its own; it keeps its error
+    // surface while the successful rerun opens the new session inline.
+    if (error) toast(error, "error");
   },
 
-  async batchCreate(yamlText: string): Promise<string | null> {
+  async batchCreate(yamlText: string): Promise<{ batchId: string | null; error: string | null }> {
     const documents = yamlText
       .split(/^---$/m)
       .map((chunk) => chunk.trim())
       .filter(Boolean);
     if (documents.length === 0) {
-      toast("Вставьте хотя бы один analysis.yaml", "error");
-      return null;
+      return { batchId: null, error: "Вставьте хотя бы один analysis.yaml" };
     }
     try {
       const result = await api.createBatch(documents);
-      toast(
-        `Партия создана: ${result.session_ids.length} ${plural(
-          result.session_ids.length,
-          "сессия",
-          "сессии",
-          "сессий",
-        )}`,
-        "success",
-      );
       await actions.refreshSessions();
-      return result.batch_id;
+      // The refreshed batch list (with the new row selected) is the feedback.
+      return { batchId: result.batch_id, error: null };
     } catch (error) {
-      toast(error instanceof Error ? error.message : String(error), "error");
-      return null;
+      return {
+        batchId: null,
+        error: error instanceof Error ? error.message : String(error),
+      };
     }
   },
 };

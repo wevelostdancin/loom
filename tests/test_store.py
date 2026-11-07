@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from collections.abc import Generator
 
 import pytest
@@ -509,3 +510,97 @@ def test_invalid_validation_status_is_rejected(store: SessionStore) -> None:
                 status="trust-me",
             )
         )
+
+
+# -- steer queue (spec §1.2): atomic append / claim / confirm -------------------
+
+
+def test_steer_queue_append_claim_confirm_round_trip(store: SessionStore) -> None:
+    store.append_steer_message("s1", "первое")
+    store.append_steer_message("s1", "второе")
+
+    assert store.claim_steer_messages("s1") == ["первое", "второе"]
+    store.confirm_steer_messages("s1", 2)
+
+    assert store.claim_steer_messages("s1") == []
+    # The fact keeps the queue shape the pilot reads (empty after the drain).
+    assert store.get_fact("s1", "steer_queue")["messages"] == []
+
+
+def test_steer_confirm_keeps_messages_appended_after_the_claim(store: SessionStore) -> None:
+    """The confirm drops exactly the delivered prefix, not the live queue."""
+    store.append_steer_message("s1", "доставлено")
+    claimed = store.claim_steer_messages("s1")
+    store.append_steer_message("s1", "пришло пока шла доставка")
+
+    store.confirm_steer_messages("s1", len(claimed))
+
+    assert store.claim_steer_messages("s1") == ["пришло пока шла доставка"]
+
+
+def test_steer_queue_survives_concurrent_append_and_drain_across_connections(
+    tmp_path,
+) -> None:
+    """Split deploy (C2): the api process queues while the worker drains.
+
+    Two connections to the same database, two threads: every queued message
+    must be claimed exactly once — no loss, no duplicates.
+    """
+    db_path = str(tmp_path / "loom.db")
+    writer = SessionStore(db_path)
+    drainer = SessionStore(db_path)
+    total = 120
+    expected = [f"m{index:03d}" for index in range(total)]
+    collected: list[str] = []
+    done = threading.Event()
+
+    def drain() -> None:
+        deadline = time.monotonic() + 10
+        while len(collected) < total and time.monotonic() < deadline:
+            batch = drainer.claim_steer_messages("s1")
+            if not batch:
+                continue
+            collected.extend(batch)  # "persist" before the confirm
+            drainer.confirm_steer_messages("s1", len(batch))
+        done.set()
+
+    thread = threading.Thread(target=drain)
+    thread.start()
+    for text in expected:
+        writer.append_steer_message("s1", text)
+    done.wait(timeout=15)
+    thread.join(timeout=5)
+
+    assert sorted(collected) == expected  # every message exactly once
+    assert drainer.claim_steer_messages("s1") == []
+    writer.close()
+    drainer.close()
+
+
+# -- conditional cancel (M3): a terminal status is never regressed --------------
+
+
+def test_cancel_if_active_cancels_a_live_session(store: SessionStore) -> None:
+    store.create_session("s1", source="interactive")
+
+    assert store.cancel_if_active("s1") == "cancelled"
+    assert store.get_session("s1")["status"] == "cancelled"
+
+
+def test_cancel_if_active_does_not_regress_a_terminal_status(store: SessionStore) -> None:
+    """The UPDATE is conditional: done/failed/cancelled survive a late cancel."""
+    store.create_session("s1", source="interactive")
+    store.update_status("s1", "done")
+
+    assert store.cancel_if_active("s1") == "done"
+    assert store.get_session("s1")["status"] == "done"
+
+    store.create_session("s2", source="interactive")
+    store.update_status("s2", "failed")
+    assert store.cancel_if_active("s2") == "failed"
+    assert store.get_session("s2")["status"] == "failed"
+
+
+def test_cancel_if_active_rejects_an_unknown_session(store: SessionStore) -> None:
+    with pytest.raises(ValueError, match="unknown session"):
+        store.cancel_if_active("nope")
