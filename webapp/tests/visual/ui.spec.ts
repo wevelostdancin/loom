@@ -27,7 +27,7 @@ interface Scene {
   hash?: string; // session route, when the screen is driven by the URL hash
   nav?: string; // rail destination, clicked after the shell renders
   click?: string; // rail button (by aria-label) opened on top of the shell
-  theme?: "light";
+  theme?: "dark" | "light";
   authenticated?: boolean;
 }
 
@@ -61,6 +61,8 @@ const SCENES: Scene[] = [
     click: "Настройки",
   }),
   scene("transcript-light", ".tx", TASK, { hash: hash("transcript"), theme: "light" }),
+  // The default theme is light; this scene is the only dark-palette baseline.
+  scene("transcript-dark", ".tx", TASK, { hash: hash("transcript"), theme: "dark" }),
 ];
 
 async function audit(page: Page, name: string): Promise<string> {
@@ -88,7 +90,10 @@ for (const item of SCENES) {
     await page.clock.setFixedTime(FROZEN_NOW);
     const { unhandled } = await stubApi(page, { authenticated: item.authenticated ?? true });
     if (item.theme) {
-      await page.addInitScript(() => window.localStorage.setItem("loom-theme", "light"));
+      await page.addInitScript(
+        (theme) => window.localStorage.setItem("loom-theme", theme),
+        item.theme,
+      );
     }
     await page.goto(`/${item.hash ?? ""}`);
 
