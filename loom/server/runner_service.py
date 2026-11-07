@@ -75,6 +75,7 @@ from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.knowledge import SkillTools
 from loom.agent.tools.network import NetworkTools
 from loom.agent.tools.pipeline import PipelineTools
+from loom.agent.tools.references import ReferenceTools
 from loom.agent.tools.research import ResearchTools
 from loom.agent.tools.shell import ShellTools
 from loom.agent.tools.tasks import TaskTools
@@ -2233,6 +2234,17 @@ class SessionRunnerService:
             workspace=workspace,
             timeout_s=self.config.network_timeout_s,
         ).register(registry)
+        # The reference a plan needs may still be a PLACEHOLDER; the agent can
+        # pin it (from a local file or the registry locator) as one approved
+        # step instead of failing at plan compilation (audit A8).
+        references_dir = Path(self.config.references_path)
+        ReferenceTools(
+            registry_path=(
+                references_dir / "registry.yaml" if references_dir.is_dir() else references_dir
+            ),
+            read_roots=read_roots,
+        ).register(registry)
+
         # A read-only research subagent (audit A7): raw literature/database
         # traffic stays out of the main context, only the synthesis returns.
         def research_usage(usage: Mapping[str, Any] | None) -> None:
