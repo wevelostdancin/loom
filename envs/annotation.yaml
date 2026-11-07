@@ -1,0 +1,14 @@
+# envs/annotation.yaml — pinned bioconda environment for the annotation and
+# pan-genome instruments (spec §14: bio tools live in pinned envs).
+# Create:  mamba env create -f envs/annotation.yaml
+# Versions here mirror instruments/registry.yaml; keep the two in sync.
+name: loom-annotation
+channels:
+  - conda-forge
+  - bioconda
+  - defaults
+dependencies:
+  - prokka=1.15.6
+  - bakta=1.12.2
+  - roary=3.13.0
+  - funannotate=1.8.17

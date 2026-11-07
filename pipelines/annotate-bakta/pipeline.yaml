@@ -1,0 +1,46 @@
+# pipelines/annotate-bakta/pipeline.yaml — fast bacterial genome annotation (bakta).
+# Instrument wrapper: thin Nextflow shell around the pinned bakta container
+# from instruments/registry.yaml. Runnable by explicit name (tier: optional)
+# until one real run validates the wrapper — see docs/instruments.md.
+schema_version: 1
+name: annotate-bakta
+version: 1.0.0
+description: >
+  Fast bacterial genome annotation with bakta 1.12.2: GFF3, protein FASTA
+  and annotation TSV for one assembled genome. Needs a downloaded bakta
+  database (bakta_db download) passed as the db parameter; no reference
+  genome otherwise.
+analysis_type: genome_annotation
+organism_scope: []
+input_types: [assembly]
+reference_required: false
+tier: optional
+status: approved
+nextflow:
+  pipeline: pipelines/annotate-bakta/main.nf
+  revision: "bakta-v1"
+parameters:
+  - name: prefix
+    type: str
+    default: sample
+    description: Output file prefix for the bakta results
+  - name: db
+    type: str
+    required: false
+    description: >
+      Path to a downloaded bakta database (bakta_db download); the run cannot
+      start without it — downloading the DB is a separate operator task
+thresholds: {}
+expected_outputs:
+  - name: annotation_gff
+    path: results/bakta/*.gff
+    format: gff3
+  - name: proteins
+    path: results/bakta/*.faa
+    format: fasta
+  - name: annotations_tsv
+    path: results/bakta/*.tsv
+    format: tsv
+resources:
+  cpus: 8
+  memory_gb: 16

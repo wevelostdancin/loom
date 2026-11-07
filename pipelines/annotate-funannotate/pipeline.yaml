@@ -1,0 +1,45 @@
+# pipelines/annotate-funannotate/pipeline.yaml — eukaryotic genome annotation.
+# Instrument wrapper: thin Nextflow shell around the pinned funannotate
+# container from instruments/registry.yaml (predict + annotate). Runnable by
+# explicit name (tier: optional) until one real run validates the wrapper.
+schema_version: 1
+name: annotate-funannotate
+version: 1.0.0
+description: >
+  Eukaryotic genome annotation with funannotate 1.8.17 (predict + annotate):
+  GenBank and protein FASTA for one assembled genome. Needs the funannotate
+  data directory (funannotate setup) passed as the data parameter; the full
+  predict+annotate path is heavy — raise resources for a large genome.
+analysis_type: genome_annotation
+organism_scope: []
+input_types: [assembly]
+reference_required: false
+tier: optional
+status: approved
+nextflow:
+  pipeline: pipelines/annotate-funannotate/main.nf
+  revision: "funannotate-v1"
+parameters:
+  - name: species
+    type: str
+    description: Species name for gene prediction (funannotate predict --species)
+  - name: isolate
+    type: str
+    description: Optional isolate/strain label (funannotate predict --isolate)
+  - name: data
+    type: str
+    description: >
+      Path to the funannotate data directory (funannotate setup / --data,
+      exported as FUNANNOTATE_DATA inside the task); the run cannot start
+      without it
+thresholds: {}
+expected_outputs:
+  - name: annotation_gbk
+    path: results/funannotate/*.gbk
+    format: genbank
+  - name: proteins
+    path: results/funannotate/*.proteins.fa
+    format: fasta
+resources:
+  cpus: 8
+  memory_gb: 32

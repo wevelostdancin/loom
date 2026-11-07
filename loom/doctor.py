@@ -15,6 +15,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
+import yaml
+
 from loom.core.config import LoomConfig
 from loom.registry.references import load_references, verify_registry
 from loom.reproduce.plan import build_plan
@@ -155,6 +157,48 @@ def check_registry(config: LoomConfig) -> Check:
     return Check("references", "ok", f"{len(entries)} reference(s) pinned and located")
 
 
+def check_instruments(registry_path: str | Path = "instruments/registry.yaml") -> Check:
+    """The pinned instrument containers from ``instruments/registry.yaml``.
+
+    Doctor does not pull images, but it can say which of the pinned containers
+    a real run would need and how to get them (``docker pull``). A missing
+    docker client is not a blocker — Nextflow pulls on demand — so everything
+    below ``ok`` here is a warning.
+    """
+    path = Path(registry_path)
+    if not path.is_file():
+        return Check(
+            "instruments",
+            "warn",
+            f"no instrument registry at {path}",
+            "add instruments/registry.yaml (see docs/instruments.md)",
+        )
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+        entries = payload.get("instruments", []) if isinstance(payload, dict) else []
+        containers = [(str(item["name"]), str(item["container"])) for item in entries]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return Check("instruments", "fail", f"{path}: {exc}", "fix instruments/registry.yaml")
+    if not containers:
+        return Check("instruments", "warn", f"{path} lists no instruments", "add the pinned tools")
+    if shutil.which("docker") is None:
+        return Check(
+            "instruments",
+            "warn",
+            f"docker unavailable: {len(containers)} image(s) not verified",
+            "install Docker to pre-pull the instrument images",
+        )
+    states: list[str] = []
+    missing: list[str] = []
+    for name, image in containers:
+        worked, _line = _probe(["docker", "image", "inspect", image])
+        states.append(f"{name}: {'present' if worked else 'missing'}")
+        if not worked:
+            missing.append(image)
+    hint = "; ".join(f"docker pull {image}" for image in missing)
+    return Check("instruments", "warn" if missing else "ok", "; ".join(states), hint)
+
+
 def check_reference_cache(config: LoomConfig) -> Check:
     """The cache is written on first use; an unwritable path fails mid-run."""
     cache = Path(config.reference_cache_dir)
@@ -206,6 +250,7 @@ def run_checks(config: LoomConfig, papers_dir: Path | None = None) -> list[Check
         check_java(),
         check_docker(config),
         check_registry(config),
+        check_instruments(),
         check_reference_cache(config),
         check_papers(config, papers_dir),
     ]
@@ -224,6 +269,7 @@ __all__ = [
     "Status",
     "as_dict",
     "check_docker",
+    "check_instruments",
     "check_java",
     "check_nextflow",
     "check_papers",

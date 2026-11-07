@@ -29,4 +29,8 @@ class AnalysisType(StrEnum):
     #: Raw-read preprocessing (trimming/filtering): a chain step, not an
     #: assessment — it declares no thresholds and produces no verdict.
     PREPROCESSING = "preprocessing"
+    #: Аннотация/пан-геном — инструментальные обёртки (prokka, bakta,
+    #: funannotate, roary): метрик и порогов не заводим.
+    GENOME_ANNOTATION = "genome_annotation"
+    PAN_GENOME = "pan_genome"
     # расширяется по карте разнообразия; пайплайн ссылается только на enum

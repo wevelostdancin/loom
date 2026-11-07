@@ -1,0 +1,47 @@
+# pipelines/pan-genome-roary/pipeline.yaml — bacterial pan-genome (roary).
+# Instrument wrapper: thin Nextflow shell around the pinned roary container
+# from instruments/registry.yaml. Consumes a directory of annotation GFFs
+# (e.g. from annotate-prokka). Runnable by explicit name (tier: optional)
+# until one real run validates the wrapper — see docs/instruments.md.
+schema_version: 1
+name: pan-genome-roary
+version: 1.0.0
+description: >
+  Bacterial pan-genome analysis with roary 3.13.0 over a directory of
+  annotation GFFs (prokka/bakta output): gene presence/absence matrix,
+  summary statistics and the core gene alignment. Not for reference-based
+  assemblies — inputs must be annotated GFFs.
+analysis_type: pan_genome
+organism_scope: []
+input_types: [gff]
+reference_required: false
+tier: optional
+status: approved
+nextflow:
+  pipeline: pipelines/pan-genome-roary/main.nf
+  revision: "roary-v1"
+parameters:
+  - name: identity
+    type: float
+    default: 95
+    range: [50, 100]
+    description: Blastp percentage identity for gene clustering (roary -i)
+  - name: core_definition
+    type: int
+    default: 99
+    range: [1, 100]
+    description: Percentage of isolates a gene must be in to count as core (roary -cd)
+thresholds: {}
+expected_outputs:
+  - name: gene_presence_absence
+    path: results/roary/*.csv
+    format: csv
+  - name: summary_statistics
+    path: results/roary/*.txt
+    format: txt
+  - name: core_gene_alignment
+    path: results/roary/*.aln
+    format: fasta
+resources:
+  cpus: 4
+  memory_gb: 16

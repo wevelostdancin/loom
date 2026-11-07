@@ -1,0 +1,30 @@
+# instruments/registry.yaml — bioinformatics instruments at the agent's disposal.
+# Adding an instrument = ONE entry here (+ an optional pipeline wrapper in
+# pipelines/ and a line in envs/annotation.yaml). No core changes needed.
+# Versions and containers are pinned; the tag is part of the contract.
+schema_version: 1
+instruments:
+  - name: prokka
+    version: "1.15.6"
+    purpose: bacterial genome annotation (GFF/GBK/FAA/TBL)
+    container: quay.io/biocontainers/prokka:1.15.6--pl5321hcbfc158_1
+    invocation: prokka --outdir prokka --prefix sample assembly.fasta
+    pipeline: annotate-prokka
+  - name: bakta
+    version: "1.12.2"
+    purpose: fast bacterial genome annotation (GFF/FAA/TSV)
+    container: quay.io/biocontainers/bakta:1.12.2--pyhdfd78af_0
+    invocation: bakta --db <bakta-db> --output bakta --prefix sample assembly.fasta
+    pipeline: annotate-bakta
+  - name: roary
+    version: "3.13.0"
+    purpose: bacterial pan-genome analysis (core/pan gene sets from GFFs)
+    container: quay.io/biocontainers/roary:3.13.0--pl5321hcbfc158_2
+    invocation: roary -f roary -e -n *.gff
+    pipeline: pan-genome-roary
+  - name: funannotate
+    version: "1.8.17"
+    purpose: eukaryotic genome annotation (predict + annotate)
+    container: quay.io/biocontainers/funannotate:1.8.17--pyhdfd78af_5
+    invocation: funannotate predict -i assembly.fasta -o predict --species "..."
+    pipeline: annotate-funannotate

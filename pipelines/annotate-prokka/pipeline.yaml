@@ -1,0 +1,45 @@
+# pipelines/annotate-prokka/pipeline.yaml — bacterial genome annotation (prokka).
+# Instrument wrapper: thin Nextflow shell around the pinned prokka container
+# from instruments/registry.yaml. Runnable by explicit name (tier: optional)
+# until one real run validates the wrapper — see docs/instruments.md.
+schema_version: 1
+name: annotate-prokka
+version: 1.0.0
+description: >
+  Bacterial genome annotation with prokka 1.15.6: GFF3, GenBank and protein
+  FASTA for one assembled genome. No reference genome; the annotation
+  databases ship with the pinned container.
+analysis_type: genome_annotation
+organism_scope: []
+input_types: [assembly]
+reference_required: false
+tier: optional
+status: approved
+nextflow:
+  pipeline: pipelines/annotate-prokka/main.nf
+  revision: "prokka-v1"
+parameters:
+  - name: prefix
+    type: str
+    default: sample
+    description: Output file prefix for the prokka results
+  - name: genus
+    type: str
+    description: Genus label for the annotation (prokka --genus); omitted when unset
+  - name: species
+    type: str
+    description: Species label for the annotation (prokka --species); omitted when unset
+thresholds: {}
+expected_outputs:
+  - name: annotation_gff
+    path: results/prokka/*.gff
+    format: gff3
+  - name: annotation_gbk
+    path: results/prokka/*.gbk
+    format: genbank
+  - name: proteins
+    path: results/prokka/*.faa
+    format: fasta
+resources:
+  cpus: 4
+  memory_gb: 8
