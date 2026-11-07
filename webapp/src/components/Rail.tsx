@@ -31,9 +31,6 @@ export function Rail({
 }) {
   return (
     <nav className="rail" aria-label="Основная навигация">
-      <div className="rail-logo" title="Loom">
-        <Icon name="logo" size={28} />
-      </div>
       {NAV.map((item) => (
         <button
           key={item.view}

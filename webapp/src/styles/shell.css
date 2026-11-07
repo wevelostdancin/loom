@@ -614,6 +614,23 @@ body[data-resizing="true"] {
   padding-top: 48px;
 }
 
+/* The platform name: the logo wordmark, big and centered. */
+.welcome-brand {
+  margin: 0;
+  text-align: center;
+  font-family: var(--loom-font-serif);
+  font-size: clamp(48px, 12vw, 88px);
+  font-weight: 700;
+  line-height: 1.02;
+  letter-spacing: -0.015em;
+  color: var(--loom-label-1);
+}
+
+.welcome-head {
+  margin-top: 18px;
+  text-align: center;
+}
+
 .welcome-title {
   margin: 0;
   font-size: var(--loom-fs-display);
@@ -624,7 +641,7 @@ body[data-resizing="true"] {
 
 .welcome-sub {
   max-width: 64ch;
-  margin: 8px 0 0;
+  margin: 8px auto 0;
   color: var(--loom-label-3);
   font-size: var(--loom-fs-body);
   line-height: var(--loom-lh-body);

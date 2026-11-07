@@ -83,6 +83,7 @@ function Welcome({
 }) {
   return (
     <div className="content welcome">
+      <div className="welcome-brand">loom</div>
       <div className="welcome-head">
         <h1 className="welcome-title">Что проанализируем?</h1>
         <p className="welcome-sub">

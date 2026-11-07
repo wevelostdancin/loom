@@ -93,17 +93,6 @@ pre,
   border-right: var(--loom-hairline) solid var(--loom-border-1);
 }
 
-.rail-logo {
-  width: 34px;
-  height: 34px;
-  display: grid;
-  place-items: center;
-  margin-bottom: 10px;
-  border-radius: var(--loom-r-md);
-  background: var(--loom-bg-l3);
-  box-shadow: var(--loom-elev-stroke);
-}
-
 .rail-spacer {
   flex: 1;
 }
