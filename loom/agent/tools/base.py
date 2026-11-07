@@ -78,16 +78,21 @@ class ToolResult:
 
     @property
     def observation(self) -> str:
-        """The provider-visible text: summary (or the error) plus the reference.
+        """The provider-visible text: the output (or the error) plus a reference.
 
-        When a full-output reference exists the body is never the output: the
-        reference exists precisely to keep a large body out of the prompt.
+        A tool's summary is a short machine fact for the journal, not a
+        replacement for what the model asked for: a database response or a
+        Python stdout must reach the model even when the summary is set. When a
+        full-output reference exists the body is the summary plus the reference
+        (the full text is one read_file away), never the full dump itself.
         """
         if self.full_output:
             body = self.summary if self.ok else (self.error or self.summary or "")
             reference = f"[full output: {self.full_output}]"
             return f"{body}\n{reference}" if body else reference
-        return (self.summary or self.output) if self.ok else (self.error or self.summary or "")
+        if self.ok:
+            return self.output or self.summary
+        return self.error or self.summary or ""
 
 
 @dataclass(frozen=True)
@@ -99,6 +104,9 @@ class ToolSpec:
     effect: ToolEffect
     args_model: type[BaseModel] = field(repr=False)
     run: Callable[[Mapping[str, Any]], ToolResult] = field(repr=False)
+    #: May run concurrently with other parallel_safe calls in one model turn;
+    #: mutating tools default to False and act as exclusive barriers (DSH-style).
+    parallel_safe: bool = False
 
     def __post_init__(self) -> None:
         if not callable(self.run):
