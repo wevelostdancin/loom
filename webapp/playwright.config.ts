@@ -24,6 +24,9 @@ export default defineConfig({
     viewport: { width: 1440, height: 900 },
     deviceScaleFactor: 1,
     colorScheme: "dark",
+    // The token sheet zeroes every transition under reduced motion. Axe scans
+    // and screenshots then see the settled state, never a mid-transition one.
+    reducedMotion: "reduce",
     // Pinning the zone keeps `formatClock` stable for the committed baselines.
     timezoneId: "Europe/Moscow",
     trace: "retain-on-failure",
