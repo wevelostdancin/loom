@@ -104,6 +104,17 @@ def test_directory_outputs_are_declared_explicitly():
     for spec in specs.values():
         for output in spec.expected_outputs:
             assert output.kind in {"file", "dir"}
+            if output.kind == "dir":
+                assert not any(char in output.path for char in "*?["), (
+                    f"{spec.name}/{output.name}: a directory output is not a glob"
+                )
+            elif "*" not in output.path and not Path(output.path).suffix:
+                # The trim defect: results/trim defaulted to kind=file and the
+                # verifier rejected the directory the run had just written.
+                raise AssertionError(
+                    f"{spec.name}/{output.name}: path {output.path!r} looks like a "
+                    "directory; declare kind: dir"
+                )
 
 
 @pytest.mark.parametrize("manifest", MANIFESTS, ids=lambda path: path.parent.name)

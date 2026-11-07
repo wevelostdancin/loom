@@ -211,6 +211,19 @@ class PlanService:
         """Every RunRecord of this session, oldest first."""
         return self._ledger.runs_for_session(self._session_id)
 
+    def plan_revisions(self, plan_id: str) -> list[ExecutionPlan]:
+        """Every stored revision of one plan id, oldest revision first.
+
+        A read-only lookup: the plan body is re-verified against its stored
+        hash, so a caller can tell "this plan exists but never ran" from an
+        unknown id without guessing a revision.
+        """
+        return [
+            plan
+            for plan in self._plans.revisions_for_session(self._session_id)
+            if plan.plan_id == plan_id
+        ]
+
     # -- compile -------------------------------------------------------------
 
     def compile_chain(

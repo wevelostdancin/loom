@@ -23,6 +23,7 @@ __all__ = [
     "COMPACTION_PREFIX",
     "CompactionMarker",
     "compact",
+    "compaction_trigger",
     "deterministic_summary",
     "estimate_tokens",
     "parse_marker",
@@ -34,8 +35,13 @@ __all__ = [
 COMPACTION_PREFIX = "[[compaction]] "
 #: Characters per token, the same rough estimate the budget uses.
 CHARS_PER_TOKEN = 4
-#: Messages kept verbatim at the start of the view (system prompt + task).
-HEAD_MESSAGES = 2
+#: Messages kept verbatim at the start of the view (system prompt + task + the
+#: first assistant turn).
+HEAD_MESSAGES = 3
+#: Recent messages never summarised by compaction (Hermes protected tail).
+PROTECT_LAST_N = 20
+#: The trigger never exceeds this share of the effective context window.
+TRIGGER_CAP = 0.85
 #: A marker summary is clipped to this many characters before it is persisted.
 SUMMARY_CHARS = 6_000
 
@@ -159,12 +165,36 @@ def deterministic_summary(entries: Sequence[TranscriptEntry]) -> str:
     )
 
 
+def compaction_trigger(
+    context_tokens: int | None,
+    max_output_tokens: int,
+    threshold_percent: float = 0.5,
+    minimum: int = 8_000,
+) -> int | None:
+    """The prompt estimate that should trigger compaction (Hermes rule).
+
+    effective_window = context_tokens - max_output_tokens; the trigger is
+    max(window * threshold_percent, minimum) but never more than 85% of the
+    window, so the answer always leaves room for the model's own output. An
+    unknown context (None or non-positive) returns None: the caller keeps its
+    configured compact_tokens unchanged.
+    """
+    if context_tokens is None or context_tokens <= 0:
+        return None
+    window = context_tokens - max(0, max_output_tokens)
+    if window <= 0:
+        return None
+    cap = int(window * TRIGGER_CAP)
+    return min(max(int(window * threshold_percent), minimum), cap)
+
+
 def _window(
     entries: Sequence[TranscriptEntry],
     *,
     max_tokens: int,
     tail_tokens: int,
     head_messages: int,
+    protect_last_n: int,
     prune_chars: int,
 ) -> tuple[list[TranscriptEntry], int, int] | None:
     """Choose the middle range to replace, or None when compaction is unsafe."""
@@ -179,6 +209,11 @@ def _window(
     if start <= 0 or start >= len(view):
         return None
     end = len(view)
+    # Hermes protected tail: the last N messages are never summarised. It
+    # applies only when a middle remains; a transcript too short for that
+    # keeps the token-budget tail, so a small session can still compact.
+    if protect_last_n > 0 and len(view) - protect_last_n > start:
+        end = len(view) - protect_last_n
     budget = tail_tokens
     if end > start and budget > 0:
         # Always protect the most recent message; then add earlier ones while
@@ -207,6 +242,7 @@ def compact(
     max_tokens: int = 48_000,
     tail_tokens: int = 8_000,
     head_messages: int = HEAD_MESSAGES,
+    protect_last_n: int = PROTECT_LAST_N,
     prune_chars: int = 2_000,
 ) -> TranscriptEntry | None:
     """Return a marker row to append, or None when no safe window exists.
@@ -219,6 +255,7 @@ def compact(
         max_tokens=max_tokens,
         tail_tokens=tail_tokens,
         head_messages=head_messages,
+        protect_last_n=protect_last_n,
         prune_chars=prune_chars,
     )
     if selected is None:
@@ -227,7 +264,9 @@ def compact(
     if any(entry.seq <= 0 for entry in view):
         # A transcript without durable seqs cannot record a covered range.
         return None
-    text = render_entries(view[:end])
+    # Only the replaced middle is summarised: the protected head and tail
+    # never enter the summary text either.
+    text = render_entries(view[start:end])
     summary = ""
     if summarizer is not None:
         try:
@@ -235,7 +274,7 @@ def compact(
         except Exception:  # a failed summary must never fail the session
             summary = ""
     if not summary.strip():
-        summary = deterministic_summary(view[:end])
+        summary = deterministic_summary(view[start:end])
     summary = summary.strip()[:SUMMARY_CHARS]
     markers = _markers(entries)
     from_seq = min([marker.from_seq for marker in markers] + [view[start].seq])

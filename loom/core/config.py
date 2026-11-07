@@ -217,6 +217,10 @@ class LoomConfig:
     #: A tool result longer than this is spilled to an artifact and replaced by
     #: a preview plus a reference.
     agent_tool_result_chars: int = 12000
+    #: Provider context window in tokens; 0 means unknown. When set, the
+    #: tool-result budget scales with the window (loom/agent/output.py), capped
+    #: by agent_tool_result_chars.
+    agent_context_tokens: int = 0
     #: Comma-separated tool effects that need an operator approval before they
     #: run. Default asks for shell and network: a database search is read-only,
     #: while download (a network effect) always waits for the operator. Set
@@ -441,6 +445,9 @@ class LoomConfig:
         env_tool_chars = os.getenv("LOOM_AGENT_TOOL_RESULT_CHARS")
         if env_tool_chars:
             self.agent_tool_result_chars = int(env_tool_chars)
+        env_context_tokens = os.getenv("LOOM_AGENT_CONTEXT_TOKENS")
+        if env_context_tokens:
+            self.agent_context_tokens = int(env_context_tokens)
         env_ask_effects = os.getenv("LOOM_AGENT_ASK_EFFECTS")
         if env_ask_effects is not None:
             self.agent_ask_effects = env_ask_effects.strip()
@@ -586,6 +593,7 @@ class LoomConfig:
             "agent_compact_model": self.agent_compact_model,
             "agent_prune_tool_chars": self.agent_prune_tool_chars,
             "agent_tool_result_chars": self.agent_tool_result_chars,
+            "agent_context_tokens": self.agent_context_tokens,
             "agent_ask_effects": self.agent_ask_effects,
             "agent_deny_globs": self.agent_deny_globs,
             "agent_allow_globs": self.agent_allow_globs,

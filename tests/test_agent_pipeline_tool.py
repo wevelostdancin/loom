@@ -206,6 +206,54 @@ def test_read_run_of_an_unknown_run_id_is_an_error(tmp_path: Path) -> None:
     assert result.data == {}
 
 
+def test_read_run_accepts_the_plan_id_from_run_plan(tmp_path: Path) -> None:
+    """run_plan returns plan-<hex>; echoing it back must read the plan's runs."""
+    tools, _service, _runner = tools_for(tmp_path)
+    launched = call(tools, "run_plan", {"proposal": PROPOSAL})
+    plan_id = launched.data["plan_id"]
+    assert plan_id.startswith("plan-")
+
+    result = call(tools, "read_run", {"run_id": plan_id})
+
+    assert result.ok, result.error
+    assert result.data["plan_id"] == plan_id
+    assert result.data["revision"] == launched.data["revision"]
+    assert result.data["state"] == "succeeded"
+    assert result.run_id == launched.run_id
+    assert [step["step_id"] for step in result.data["steps"]] == ["a", "b"]
+    assert all(step["exit_code"] == 0 for step in result.data["steps"])
+    work_dirs = {step["step_id"]: step["work_dir"] for step in result.data["steps"]}
+    assert [item["path"] for item in result.data["outputs"]] == [
+        str(Path(work_dirs["a"]) / "results" / "step-a.txt"),
+        str(Path(work_dirs["b"]) / "results" / "step-b.txt"),
+    ]
+    assert "succeeded" in (result.summary or "")
+
+
+def test_read_run_of_a_plan_with_no_runs_is_explicit(tmp_path: Path) -> None:
+    tools, service, _runner = tools_for(tmp_path)
+    plan = service.compile_single("step-a")
+    service.save(plan)
+
+    result = call(tools, "read_run", {"run_id": plan.plan_id})
+
+    assert result.ok is False
+    assert result.error_code == "plan_has_no_runs"
+    assert plan.plan_id in (result.error or "")
+    assert "no runs yet" in (result.error or "")
+
+
+def test_read_run_of_an_unknown_plan_id_is_an_error(tmp_path: Path) -> None:
+    tools, _service, _runner = tools_for(tmp_path)
+    plan_id = "plan-" + "a" * 64
+
+    result = call(tools, "read_run", {"run_id": plan_id})
+
+    assert result.ok is False
+    assert result.error_code == "unknown_run"
+    assert plan_id in (result.error or "")
+
+
 def test_read_run_never_reads_another_sessions_run(tmp_path: Path) -> None:
     tools, _service, _runner = tools_for(tmp_path)
     foreign = make_service(

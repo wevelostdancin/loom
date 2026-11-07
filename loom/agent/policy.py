@@ -14,6 +14,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -23,10 +24,12 @@ from typing import Any
 from loom.agent.tools.base import ToolEffect, ToolSpec
 
 __all__ = [
+    "READ_ONLY_SHELL_COMMANDS",
     "ApprovalRequired",
     "EffectPolicy",
     "PolicyAction",
     "PolicyDecision",
+    "is_read_only_shell",
 ]
 
 #: The shell gate the operator turns with one environment variable (spec §3.2):
@@ -51,6 +54,252 @@ HARDLINE_SHELL = (
     r"\bchmod\s+-R\s+777\s+/",
     r">\s*/dev/(?:sd|nvme|disk)",
 )
+
+#: Commands whose plain form only reads. The set is deliberately small and
+#: explicit: anything not listed (python, bash, xargs, sudo, ...) keeps asking,
+#: because its arguments can run code or write files.
+READ_ONLY_SHELL_COMMANDS = frozenset(
+    {
+        "awk",
+        "cat",
+        "cut",
+        "date",
+        "df",
+        "du",
+        "env",
+        "file",
+        "find",
+        "git",
+        "grep",
+        "head",
+        "ls",
+        "pwd",
+        "rg",
+        "sed",
+        "sort",
+        "stat",
+        "tail",
+        "tree",
+        "uname",
+        "uniq",
+        "wc",
+        "which",
+    }
+)
+
+#: Outside single quotes none of these is provably read-only: redirection
+#: (`>`, `>>`, `2>`, `<`, `<<`, `<(cmd)`), command substitution
+#: (`$(...)`), variable expansion (`find $X` can become `find -delete`),
+#: escapes (a backslash-escaped quote hides the expansion from a quote scanner)
+#: and line breaks (a second command).
+_UNSAFE_SHELL = ("$", "`", ">", "<", "\\", "\n", "\r")
+
+#: Separators a list or pipeline may use; every stage must still be read-only.
+_SHELL_SEPARATORS = frozenset({"|", ";", "&&", "||", "&"})
+
+#: Tokens shlex emits for shell punctuation; one that is not a separator above
+#: (a subshell, `|&`, a stray bracket) makes the command unprovable.
+_SHELL_PUNCTUATION = frozenset("();<>|&")
+
+#: awk runs `system()` and pipes commands, while -f/-i/-l load a program or
+#: library file this classifier cannot read.
+_AWK_UNSAFE_SHORT = "filE"
+_AWK_UNSAFE_LONG = ("--file", "--include", "--load", "--exec")
+_AWK_UNSAFE_TEXT = ("system", "getline", "|", ">", "<")
+
+#: sed's e command and the s///e|w flags execute or write, and -i/-f hide the
+#: script or edit in place. A script that merely mentions e/E/w/W asks too:
+#: proving which of those letters are commands is not worth the risk.
+_SED_UNSAFE_SHORT = "efi"
+_SED_UNSAFE_LONG = ("--in-place", "--file", "--expression")
+_SED_UNSAFE_TEXT = re.compile(r"[eEwW]")
+
+_GIT_READ_SUBCOMMANDS = frozenset({"status", "log", "diff", "show"})
+_GIT_UNSAFE = ("--output", "-o", "--ext-diff", "--textconv")
+
+_SORT_UNSAFE = ("-o", "--output", "--compress-program", "-T", "--temporary-directory")
+_ENV_READ_ARGS = frozenset({"-0", "--null", "-i", "--ignore-environment"})
+
+
+def _short_cluster_has(arg: str, letters: str) -> bool:
+    """True when a short-option cluster (`-sf`, `-i.bak`) carries one letter."""
+    return arg.startswith("-") and not arg.startswith("--") and bool(set(arg[1:]) & set(letters))
+
+
+def _plain_args(_: Sequence[str]) -> bool:
+    """Commands whose every argument is inert."""
+    return True
+
+
+def _find_args(args: Sequence[str]) -> bool:
+    """find asks once a primary deletes, runs a command or writes a file."""
+    unsafe = ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls")
+    return not any(arg.startswith(flag) for arg in args for flag in unsafe)
+
+
+def _awk_args(args: Sequence[str]) -> bool:
+    """awk is read-only only without `system`, `getline`, a pipe or a program file."""
+    if any(arg.startswith(_AWK_UNSAFE_LONG) for arg in args):
+        return False
+    if any(_short_cluster_has(arg, _AWK_UNSAFE_SHORT) for arg in args):
+        return False
+    return not any(marker in arg for arg in args for marker in _AWK_UNSAFE_TEXT)
+
+
+def _sed_args(args: Sequence[str]) -> bool:
+    """sed is read-only only with -n, no -i/-e/-f and no e/w in the script."""
+    if not any(_short_cluster_has(arg, "n") or arg in ("--quiet", "--silent") for arg in args):
+        return False
+    if any(arg.startswith(_SED_UNSAFE_LONG) for arg in args):
+        return False
+    if any(_short_cluster_has(arg, _SED_UNSAFE_SHORT) for arg in args):
+        return False
+    script = next((arg for arg in args if not arg.startswith("-")), "")
+    return _SED_UNSAFE_TEXT.search(script) is None
+
+
+def _git_args(args: Sequence[str]) -> bool:
+    """Only the read-only subcommands, and none of their output/exec options."""
+    if not args or args[0] not in _GIT_READ_SUBCOMMANDS:
+        return False
+    return not any(arg.startswith(_GIT_UNSAFE) for arg in args[1:])
+
+
+def _grep_args(args: Sequence[str]) -> bool:
+    """grep reads; rg can run a preprocessor with --pre."""
+    return not any(arg.startswith("--pre") for arg in args)
+
+
+def _sort_args(args: Sequence[str]) -> bool:
+    """sort writes with -o and executes with --compress-program."""
+    return not any(arg.startswith(_SORT_UNSAFE) for arg in args)
+
+
+def _uniq_args(args: Sequence[str]) -> bool:
+    """A second positional argument is uniq's output file."""
+    return sum(1 for arg in args if not arg.startswith("-")) <= 1
+
+
+def _tree_args(args: Sequence[str]) -> bool:
+    return not any(arg.startswith(("-o", "--output")) for arg in args)
+
+
+def _file_args(args: Sequence[str]) -> bool:
+    return not any(arg == "--compile" or _short_cluster_has(arg, "C") for arg in args)
+
+
+def _date_args(args: Sequence[str]) -> bool:
+    return not any(_short_cluster_has(arg, "s") or arg.startswith("--set") for arg in args)
+
+
+def _env_args(args: Sequence[str]) -> bool:
+    """env executes the command that follows its options."""
+    return all(arg in _ENV_READ_ARGS for arg in args)
+
+
+_READ_ONLY_ARGS: dict[str, Callable[[Sequence[str]], bool]] = {
+    "awk": _awk_args,
+    "date": _date_args,
+    "env": _env_args,
+    "file": _file_args,
+    "find": _find_args,
+    "git": _git_args,
+    "grep": _grep_args,
+    "rg": _grep_args,
+    "sed": _sed_args,
+    "sort": _sort_args,
+    "tree": _tree_args,
+    "uniq": _uniq_args,
+}
+
+
+def _strip_single_quoted(text: str) -> str | None:
+    """The text outside single quotes, or None when a quote is never closed.
+
+    Bash expands and parses nothing inside single quotes, so
+    `awk '{print $1}'` stays literal while the same `$` outside quotes is an
+    expansion. Double quotes are tracked as well: a single quote inside them is
+    literal, so `grep "a ' $(curl evil) '"` must not lose its substitution.
+    """
+    out: list[str] = []
+    index = 0
+    quote = ""
+    while index < len(text):
+        char = text[index]
+        if quote == "'":
+            if char == "'":
+                quote = ""
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(text):
+            out.append(char)
+            out.append(text[index + 1])
+            index += 2
+            continue
+        if char == "'" and not quote:
+            quote = "'"
+            index += 1
+            continue
+        if char == '"':
+            quote = "" if quote else '"'
+            out.append(char)
+            index += 1
+            continue
+        out.append(char)
+        index += 1
+    if quote:
+        return None
+    return "".join(out)
+
+
+def _shell_stages(text: str) -> list[list[str]] | None:
+    """Split a command into pipeline/list stages; None when it is unparsable."""
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars="();<>|&")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    stages: list[list[str]] = [[]]
+    for token in tokens:
+        if token in _SHELL_SEPARATORS:
+            stages.append([])
+        elif token and all(char in _SHELL_PUNCTUATION for char in token):
+            return None
+        else:
+            stages[-1].append(token)
+    return stages
+
+
+def _read_only_stage(tokens: Sequence[str]) -> bool:
+    if not tokens:
+        return False
+    name = tokens[0]
+    if name not in READ_ONLY_SHELL_COMMANDS:
+        return False
+    return _READ_ONLY_ARGS.get(name, _plain_args)(tokens[1:])
+
+
+def is_read_only_shell(command: str) -> bool:
+    """True only when every stage of `command` is provably read-only.
+
+    Conservative by construction: redirection, command substitution, variable
+    expansion, escapes, subshells, an unknown command or a stage that can write
+    or execute returns False, so the caller keeps asking. A pipeline or a
+    `;`/`&&`/`||` list is read-only only when every stage is.
+    """
+    text = command.strip()
+    if not text:
+        return False
+    unquoted = _strip_single_quoted(text)
+    if unquoted is None or any(char in unquoted for char in _UNSAFE_SHELL):
+        return False
+    stages = _shell_stages(text)
+    if stages is None:
+        return False
+    live = [stage for stage in stages if stage]
+    return bool(live) and all(_read_only_stage(stage) for stage in live)
 
 
 class PolicyAction(StrEnum):
@@ -105,10 +354,11 @@ class EffectPolicy:
         ask_tools: Tool names that always ask, regardless of their effect
             (Explore mode gates run_plan without gating a read-only REPL).
         shell_mode: The LOOM_AGENT_SHELL gate for shell commands: "off" denies
-            every command, "ask" (the default) requests operator approval,
-            "on" allows commands outside the hardline floor. None reads the
-            environment at construction time; an unset variable counts as
-            "ask" (spec §3.2).
+            every command, "ask" (the default) requests operator approval for
+            every command that is not provably read-only (see
+            is_read_only_shell), "on" allows commands outside the hardline
+            floor. None reads the environment at construction time; an unset
+            variable counts as "ask" (spec §3.2).
         risk_assessor: Optional untrusted-input-aware risk hook. It only adds
             findings and risk; a DENY from the floors is final.
     """
@@ -118,6 +368,10 @@ class EffectPolicy:
     deny_globs: tuple[str, ...] = ()
     allow_globs: tuple[str, ...] = ()
     ask_tools: frozenset[str] = frozenset()
+    #: A grant the operator already gave for this exact call (the "session"
+    #: choice of an approval). Only ever skips an ASK: floors and deny-globs are
+    #: evaluated before it, so a grant cannot widen the hardline policy.
+    grants: Callable[[str, Mapping[str, Any]], bool] | None = field(default=None)
     risk_assessor: Callable[[str, Mapping[str, Any]], str] | None = field(default=None)
     shell_mode: str | None = None
 
@@ -227,6 +481,12 @@ class EffectPolicy:
                 provenance=f"{SHELL_MODE_ENV}=off",
             )
         if self.shell_mode == "ask":
+            if is_read_only_shell(text):
+                return PolicyDecision(
+                    action=PolicyAction.ALLOW,
+                    risk="low",
+                    provenance="read-only shell command",
+                )
             return self._ask("shell", arguments, risk="high", findings=("shell requires approval",))
         return PolicyDecision(
             action=PolicyAction.ALLOW,
@@ -255,6 +515,13 @@ class EffectPolicy:
         risk: str,
         findings: tuple[str, ...],
     ) -> PolicyDecision:
+        if self.grants is not None and self.grants(tool, arguments):
+            return PolicyDecision(
+                action=PolicyAction.ALLOW,
+                risk=risk,
+                findings=findings,
+                provenance="granted for this session",
+            )
         extra: tuple[str, ...] = ()
         if self.risk_assessor is not None:
             try:

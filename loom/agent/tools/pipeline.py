@@ -37,6 +37,7 @@ __all__ = [
     "MAX_LOG_CHARS",
     "PLAN_CONFLICT",
     "PLAN_FAILED",
+    "PLAN_HAS_NO_RUNS",
     "UNKNOWN_RUN",
     "PipelineTools",
     "ReadRunArgs",
@@ -51,6 +52,8 @@ PLAN_CONFLICT = "plan_conflict"
 PLAN_FAILED = "plan_failed"
 #: No RunRecord with this id belongs to this session.
 UNKNOWN_RUN = "unknown_run"
+#: The plan id belongs to this session, but the plan has not produced a run.
+PLAN_HAS_NO_RUNS = "plan_has_no_runs"
 
 #: How much of a run log the model sees (the file itself stays on disk).
 MAX_LOG_CHARS = 4_000
@@ -76,11 +79,11 @@ class RunPlanArgs(ToolArgs):
 
 
 class ReadRunArgs(ToolArgs):
-    """A run id the session owns (from run_plan)."""
+    """A run id or plan id the session owns (both come from run_plan)."""
 
     run_id: str = Field(
         min_length=1,
-        description="Run id from run_plan (or one of its steps).",
+        description="Run id from run_plan, one of its steps, or the plan id.",
     )
 
 
@@ -118,6 +121,24 @@ def _log_tail(work_dir: str | None) -> str:
     except OSError:
         return ""
     return raw.decode("utf-8", errors="replace")[-MAX_LOG_CHARS:]
+
+
+def _plan_state(records: Sequence[RunRecord]) -> str:
+    """Aggregate state of a plan's latest per-step RunRecords.
+
+    Failure dominates (a plan is not a success while one step failed); an open
+    or interrupted step is reported as itself; otherwise the plan succeeded.
+    """
+    states = {record.state.value for record in records}
+    for state in ("cancelled", "failed", "interrupted", "verified_without_exit_code"):
+        if state in states:
+            return state
+    for state in ("running", "prelaunch"):
+        if state in states:
+            return state
+    if states <= {"succeeded", "accepted_without_exit_code"}:
+        return "succeeded"
+    return "unknown"
 
 
 class PipelineTools:
@@ -237,8 +258,10 @@ class PipelineTools:
     # -- read_run -------------------------------------------------------------
 
     def read_run(self, args: Mapping[str, Any]) -> ToolResult:
-        """Status, exit codes, outputs and a bounded log tail of one run."""
+        """Status, exit codes, outputs and a bounded log tail of one run or plan."""
         run_id = str(args.get("run_id") or "")
+        if run_id.startswith("plan-"):
+            return self._read_plan(run_id)
         try:
             record = self._service.record(run_id)
         except RunNotFound:
@@ -272,6 +295,55 @@ class PipelineTools:
         if error:
             summary += f"; error: {error}"
         return ToolResult(ok=True, output=summary, summary=summary, data=data, run_id=run_id)
+
+    def _read_plan(self, plan_id: str) -> ToolResult:
+        """Project a plan id onto the run records of its latest revision.
+
+        run_plan returns plan-<hex> next to the per-step run ids; a model that
+        echoes the plan id back must get the plan's runs, not "unknown run".
+        """
+        records = [record for record in self._service.records() if record.plan_id == plan_id]
+        if not records:
+            if not self._service.plan_revisions(plan_id):
+                return ToolResult(
+                    ok=False,
+                    error_code=UNKNOWN_RUN,
+                    error=f"unknown run or plan id {plan_id!r}",
+                )
+            return ToolResult(
+                ok=False,
+                error_code=PLAN_HAS_NO_RUNS,
+                error=f"plan {plan_id!r} has no runs yet: execute it with run_plan first",
+            )
+        revision = max(record.revision for record in records)
+        latest: dict[str, RunRecord] = {}
+        for record in records:
+            if record.revision != revision:
+                continue
+            current = latest.get(record.step_id)
+            if current is None or record.attempt >= current.attempt:
+                latest[record.step_id] = record
+        ordered = sorted(latest.values(), key=lambda item: item.step_id)
+        steps = [self._record_entry(record) for record in ordered]
+        outputs = [output for step in steps for output in step["outputs"]]
+        state = _plan_state(ordered)
+        first = ordered[0]
+        data: dict[str, Any] = {
+            "run_id": first.run_id,
+            "session_id": first.session_id,
+            "plan_id": plan_id,
+            "revision": revision,
+            "state": state,
+            "steps": steps,
+            "outputs": outputs,
+            "log_tail": _log_tail(first.work_dir),
+        }
+        summary = f"plan {plan_id} rev {revision}: {state}"
+        if steps:
+            summary += "; steps: " + ", ".join(
+                f"{step['step_id']}={step['state']}" for step in steps
+            )
+        return ToolResult(ok=True, output=summary, summary=summary, data=data, run_id=first.run_id)
 
     def _revision_records(self, record: RunRecord) -> list[RunRecord]:
         """Latest record per step of the run's plan revision (the plan lineage)."""
@@ -327,8 +399,10 @@ class PipelineTools:
             ToolSpec(
                 name="read_run",
                 description=(
-                    "Read a run: status, per-step exit codes and output paths, "
-                    "plus the log tail. Use the output paths to chain the next step."
+                    "Read a run or a whole plan: status, per-step exit codes and "
+                    "output paths, plus the log tail. Accepts a run id or the "
+                    "plan id from run_plan. Use the output paths to chain the "
+                    "next step."
                 ),
                 effect=ToolEffect.READ,
                 args_model=ReadRunArgs,

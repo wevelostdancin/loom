@@ -97,7 +97,7 @@ def test_policy_ask_raises_requires_approval(tmp_path: Path) -> None:
     bridge = _bridge(tmp_path, effect_policy=EffectPolicy(workspace=tmp_path))
 
     with pytest.raises(PTCCallError, match="requires approval"):
-        bridge.call("shell", {"command": "ls"})
+        bridge.call("shell", {"command": "mkdir build"})
 
 
 def test_call_budget_bounds_one_run(tmp_path: Path) -> None:

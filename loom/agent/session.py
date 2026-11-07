@@ -134,6 +134,9 @@ def run_agent_session(
                 # The live chain (docs/agent-auto.md §11): the operator reads
                 # the reasoning, the arguments and the observation of each step.
                 "rationale": reasoning if isinstance(reasoning, str) else "",
+                # Provider-side reasoning: the UI folds it into a collapsed
+                # block, separate from what the model said before the call.
+                "thinking": row.get("thinking") or "",
                 "arguments": row.get("arguments") or {},
                 "observation": _clip(row.get("observation") or ""),
                 # Structured tool result (spec §4.11): the live chain shows the

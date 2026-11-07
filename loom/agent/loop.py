@@ -17,6 +17,7 @@ from enum import StrEnum
 from typing import Any
 
 from loom.agent.budget import Budget, BudgetExceeded
+from loom.agent.guardrails import GuardrailAction, Guardrails, GuardrailVerdict
 from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS, apply_output_budget
 from loom.agent.policy import ApprovalRequired, EffectPolicy, PolicyAction, PolicyDecision
 from loom.agent.tools.ask import QuestionRequired
@@ -89,6 +90,9 @@ class ModelDecision:
     """
 
     thought: str
+    #: Provider-side reasoning behind this step, when the model exposes it. The
+    #: UI folds it into a collapsed block, separate from what the model said.
+    reasoning: str = ""
     tool: str | None = None
     arguments: Mapping[str, Any] = field(default_factory=dict)
     final: str | None = None
@@ -171,6 +175,7 @@ class _Turn:
 
     calls: list[ToolCallArgs]
     thought: str = ""
+    thinking: str = ""
     cost_usd: float = 0.0
     answered: set[str] = field(default_factory=set)
     #: A paused call (question/approval) keeps its answer for the resume.
@@ -248,6 +253,18 @@ def run_loop(
     nudged = False
     seen_outputs: set[str] = set()
     recent_hashes: deque[str] = deque(maxlen=max(2, 2 * max_repeats + 2))
+    # The failure ladder of this run: warn once per class, halt at the
+    # configured threshold, and re-arm the counters on a new artifact.
+    guard = Guardrails.for_run(max_repeats=max_repeats, no_progress_window=no_progress_window)
+    # Set by a repeated-result halt inside a step; the loop stops at the next
+    # boundary after answering every call of the batch.
+    halted: GuardrailVerdict | None = None
+    # Warnings are appended at the end of the turn: a batch that halts in the
+    # same turn must not leave a steering observation behind.
+    pending_warnings: list[GuardrailVerdict] = []
+    # The last non-empty observation of the current step: the repeated-result
+    # ladder counts steps, not calls, so one batch is observed once.
+    step_observation = ""
 
     def answer(call_id: str | None, text: str) -> None:
         """Persist one tool answer before the next provider call."""
@@ -316,7 +333,7 @@ def run_loop(
             return ToolResult(ok=False, error_code=TOOL_ERROR, error=f"{call.tool} failed: {exc}")
 
     def turn_handle(turn: _Turn, call: ToolCallArgs, result: ToolResult) -> None:
-        nonlocal idle
+        nonlocal halted, idle, step_observation
         if spill is not None:
             # A bounded preview travels in the transcript; the full text is an
             # artifact the model can read explicitly (Hermes tool budget).
@@ -338,6 +355,7 @@ def run_loop(
                 # The UI shows the chain the way DSH does: why the step ran, what
                 # it was given and what came back — not just the tool's name.
                 "rationale": turn.thought,
+                "thinking": turn.thinking,
                 "arguments": dict(call.arguments),
                 # Provider-visible text: the summary plus a reference to the
                 # full output, never the full dump itself (spec §4.11).
@@ -359,7 +377,14 @@ def run_loop(
         fresh_output = bool(result.ok and observation and observation not in seen_outputs)
         if observation:
             seen_outputs.add(observation)
-        idle = 0 if (result.artifacts or fresh_output) else idle + 1
+        fresh = bool(result.artifacts or fresh_output)
+        if fresh:
+            # A new artifact is progress: the ladder re-arms its counters (the
+            # once-per-run warning stays spent).
+            guard.reset(keep_action=_action_hash(call.tool, call.arguments))
+        idle = 0 if fresh else idle + 1
+        if observation:
+            step_observation = observation
 
     def turn_flush(turn: _Turn) -> None:
         """Run the collected parallel group together; handle it in call order."""
@@ -471,7 +496,13 @@ def run_loop(
         # One model turn executes as consecutive parallel groups separated by
         # exclusive barriers (spec §2.1). Every guard applies to every call, and
         # every declared call is answered before the next provider call.
-        turn = _Turn(calls=calls, thought=decision.thought, cost_usd=decision.cost_usd)
+        turn = _Turn(
+            calls=calls,
+            thought=decision.thought,
+            thinking=decision.reasoning,
+            cost_usd=decision.cost_usd,
+        )
+        step_observation = ""
         for call in turn.calls:
             if should_stop is not None and should_stop():
                 # A stop mid-batch: what did not run is still answered.
@@ -500,6 +531,26 @@ def run_loop(
                     f"the same action was repeated {repeated} times",
                     inputs_hash=action_hash,
                 )
+            # Warn once before the ladder's own halt. The ladder counts steps,
+            # not calls: a batch of identical calls is one step, while the
+            # legacy stop above still sees every call and stays the earliest
+            # one under the default thresholds.
+            action_verdict = guard.observe_action(action_hash) if call is turn.calls[0] else None
+            if action_verdict is not None:
+                if action_verdict.action is GuardrailAction.WARN:
+                    pending_warnings.append(action_verdict)
+                else:
+                    turn_unexecuted(turn, "the loop stopped after a repeated action", keep=call)
+                    turn_answer(
+                        turn,
+                        call,
+                        f"{call.tool}: not executed: {action_verdict.reason}",
+                    )
+                    return stop(
+                        AgentStop.LOOP,
+                        action_verdict.reason,
+                        inputs_hash=action_hash,
+                    )
             try:
                 spec = registry.get(call.tool)
             except KeyError as exc:
@@ -539,6 +590,7 @@ def run_loop(
                             "action": call.tool,
                             "inputs_hash": action_hash,
                             "rationale": turn.thought,
+                            "thinking": turn.thinking,
                             "arguments": dict(call.arguments),
                             "observation": text,
                             "error_code": "effect_denied",
@@ -559,6 +611,12 @@ def run_loop(
                         observations.append(text)
                         idle += 1  # a refused action is no new artifact
                         continue
+                    # The calls declared before this one were collected for the
+                    # next parallel group. They need no approval and are ordered
+                    # before the pause, so run them now: a gate on one call must
+                    # not throw away the work of its siblings (a live run lost
+                    # literature/ncbi/glob calls exactly this way).
+                    turn_flush(turn)
                     payload = on_approval(_call_decision(decision, call), verdict) or {}
                     # The runner persists the pending gate and catches this to end
                     # the drive without answering the call: the approval resume
@@ -573,6 +631,9 @@ def run_loop(
                 continue
             outcome = turn_execute(call, spec)
             if isinstance(outcome, QuestionRequired):
+                # Same rule as an approval pause: the parallel calls declared
+                # before this one already have their order, so let them run.
+                turn_flush(turn)
                 # A question is a pause, not a result: the drive persists the
                 # gate and answers this exact call on resume.
                 turn.open_call = call.tool_call_id
@@ -580,7 +641,28 @@ def run_loop(
                 raise QuestionRequired(outcome.questions, call_id=call.tool_call_id) from outcome
             turn_handle(turn, call, outcome)
         turn_flush(turn)
+        result_verdict = guard.observe_result(step_observation)
+        if result_verdict is not None:
+            if result_verdict.action is GuardrailAction.WARN:
+                pending_warnings.append(result_verdict)
+            else:
+                halted = result_verdict
+        if halted is None:
+            for warning in pending_warnings:
+                observations.append(PROMPT_PREFIX + warning.reason)
+        pending_warnings.clear()
+        if halted is not None:
+            return stop(AgentStop.LOOP, halted.reason)
 
+        # The no-progress ladder: warn once before the recovery nudge, then
+        # halt at its threshold (the legacy nudge/stop below stays the fallback
+        # for a window shorter than the ladder's halt).
+        progress_verdict = guard.observe_idle(idle)
+        if progress_verdict is not None:
+            if progress_verdict.action is GuardrailAction.WARN:
+                observations.append(PROMPT_PREFIX + progress_verdict.reason)
+            else:
+                return stop(AgentStop.NO_PROGRESS, progress_verdict.reason)
         if idle >= no_progress_window:
             if not nudged:
                 # Recovery first (docs/agent-auto.md §9): a stuck loop is told

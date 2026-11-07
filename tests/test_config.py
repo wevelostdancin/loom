@@ -74,6 +74,14 @@ class TestLoomConfigEnvOverrides:
 
         assert config.path == "/custom/data"
 
+    def test_agent_context_tokens_defaults_to_unknown(self):
+        assert LoomConfig().agent_context_tokens == 0
+
+    def test_agent_context_tokens_env_override(self, monkeypatch):
+        monkeypatch.setenv("LOOM_AGENT_CONTEXT_TOKENS", "128000")
+
+        assert LoomConfig().agent_context_tokens == 128_000
+
     def test_data_path_fallback(self, monkeypatch):
         monkeypatch.setenv("LOOM_DATA_PATH", "/fallback/data")
         config = LoomConfig()

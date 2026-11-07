@@ -6,7 +6,15 @@ from pathlib import Path
 
 from loom.agent.budget import Budget
 from loom.agent.loop import ModelDecision, run_loop
-from loom.agent.output import apply_output_budget
+from loom.agent.output import (
+    CHARS_PER_TOKEN,
+    DEFAULT_TURN_CHARS,
+    MIN_RESULT_CHARS,
+    MIN_TURN_CHARS,
+    PINNED_TOOLS,
+    apply_output_budget,
+    budget_for_context_window,
+)
 from loom.agent.session import run_agent_session
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.server.events import EventBus
@@ -52,6 +60,61 @@ def test_the_per_tool_limit_wins_over_the_global_default() -> None:
     )
 
     assert result.full_output == "ref"
+
+
+def test_a_small_window_shrinks_the_budget_to_the_floor() -> None:
+    result_chars, turn_chars = budget_for_context_window(4_000, result_chars=12_000)
+
+    assert result_chars == MIN_RESULT_CHARS == 8_000
+    assert turn_chars == MIN_TURN_CHARS == 16_000
+
+
+def test_a_medium_window_scales_between_the_floor_and_the_cap() -> None:
+    result_chars, turn_chars = budget_for_context_window(16_000, result_chars=12_000)
+    window_chars = 16_000 * CHARS_PER_TOKEN
+
+    assert result_chars == int(window_chars * 0.15) == 9_600
+    assert turn_chars == int(window_chars * 0.30) == 19_200
+
+
+def test_a_large_window_is_capped_by_the_defaults() -> None:
+    result_chars, turn_chars = budget_for_context_window(1_000_000, result_chars=12_000)
+
+    assert result_chars == 12_000
+    assert turn_chars == DEFAULT_TURN_CHARS
+
+
+def test_an_unknown_window_keeps_todays_behaviour() -> None:
+    assert budget_for_context_window(None, result_chars=12_000) == (12_000, DEFAULT_TURN_CHARS)
+    assert budget_for_context_window(0, result_chars=12_000) == (12_000, DEFAULT_TURN_CHARS)
+
+
+def test_read_file_is_never_truncated() -> None:
+    text = "r" * 100_000
+    spilled: list[str] = []
+
+    def spill(tool: str, body: str) -> str:
+        spilled.append(body)
+        return "unused"
+
+    result = ToolResult(ok=True, output=text)
+
+    assert "read_file" in PINNED_TOOLS
+    assert apply_output_budget(result, "read_file", spill=spill, default_chars=1_000) is result
+    assert spilled == []
+
+
+def test_the_passed_budget_caps_a_larger_per_tool_limit() -> None:
+    # grep's own limit is 12_000; a window budget of 8_000 must win.
+    result = apply_output_budget(
+        ToolResult(ok=True, output="g" * 9_000),
+        "grep",
+        spill=lambda tool, text: "ref",
+        default_chars=MIN_RESULT_CHARS,
+    )
+
+    assert result.full_output == "ref"
+    assert "chars truncated" in result.summary
 
 
 def test_run_loop_replaces_the_observation_with_the_preview() -> None:

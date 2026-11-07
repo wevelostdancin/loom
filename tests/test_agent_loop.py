@@ -700,3 +700,133 @@ def test_a_repeated_unknown_tool_is_stopped_by_the_repeat_guard(tmp_path: Path) 
     assert run.stop is AgentStop.LOOP
     assert run.steps == 3
     assert any("unknown tool" in observation for observation in run.observations)
+
+
+# -- guardrail ladder (Hermes tool_guardrails pattern) -----------------------
+
+
+def test_the_ladder_warns_once_before_the_legacy_repeat_stop(tmp_path: Path) -> None:
+    """A repeated action warns at 2 and the legacy stop still fires at 3."""
+    from loom.agent.tools.base import ToolResult
+
+    counter = {"n": 0}
+
+    def tick(arguments):
+        counter["n"] += 1
+        # A different observation each time: only the repeated *action* ladder
+        # may fire, not the repeated-result one.
+        return ToolResult(ok=True, output=f"tick {counter['n']}")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolSpec(
+            name="tick",
+            description="counts",
+            effect=ToolEffect.READ,
+            args_model=ToolArgs,
+            run=tick,
+        )
+    )
+    run = run_loop(
+        decide=scripted([ModelDecision(thought="again", tool="tick", arguments={})]),
+        registry=registry,
+        budget=Budget(max_steps=20),
+        max_repeats=2,
+    )
+
+    assert run.stop is AgentStop.LOOP
+    assert run.steps == 3
+    warnings = [item for item in run.observations if item.startswith(PROMPT_PREFIX)]
+    assert len(warnings) == 1
+    assert "change the approach" in warnings[0]
+
+
+def test_repeated_results_warn_then_halt_with_the_ladder(tmp_path: Path) -> None:
+    from loom.agent.tools.base import ToolResult
+
+    class StepArgs(ToolArgs):
+        step: int = 0
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolSpec(
+            name="echo",
+            description="same result",
+            effect=ToolEffect.READ,
+            args_model=StepArgs,
+            run=lambda arguments: ToolResult(ok=True, output="same"),
+        )
+    )
+    decide = evolving(
+        lambda step: ModelDecision(thought="again", tool="echo", arguments={"step": step})
+    )
+
+    run = run_loop(decide=decide, registry=registry, budget=Budget(max_steps=10))
+
+    assert run.stop is AgentStop.LOOP
+    assert run.steps == 3
+    assert run.reason == "the same result was repeated 3 times"
+    warnings = [item for item in run.observations if item.startswith(PROMPT_PREFIX)]
+    assert len(warnings) == 1
+    assert "change the approach" in warnings[0]
+
+
+def test_a_new_artifact_resets_the_repeated_result_counter(tmp_path: Path) -> None:
+    (tmp_path / "f1.txt").write_text("same", encoding="utf-8")
+    (tmp_path / "f2.txt").write_text("same", encoding="utf-8")
+    decide = evolving(
+        lambda step: {
+            1: ModelDecision(thought="read", tool="read_file", arguments={"path": "f1.txt"}),
+            2: ModelDecision(thought="read", tool="read_file", arguments={"path": "f2.txt"}),
+            3: ModelDecision(
+                thought="write",
+                tool="write_file",
+                arguments={"path": "new.txt", "content": "new"},
+            ),
+            4: ModelDecision(thought="read", tool="read_file", arguments={"path": "f1.txt"}),
+        }.get(step, ModelDecision(thought="done", final="ok"))
+    )
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=10),
+    )
+
+    assert run.stop is AgentStop.FINAL
+    assert run.steps == 5
+    # The warning was spent once; the artifact re-armed the counter, so the
+    # identical observations after it never reach the halt.
+    warnings = [item for item in run.observations if item.startswith(PROMPT_PREFIX)]
+    assert len(warnings) == 1
+
+
+def test_the_legacy_repeat_stop_fires_at_the_configured_threshold(tmp_path: Path) -> None:
+    from loom.agent.tools.base import ToolResult
+
+    counter = {"n": 0}
+
+    def tick(arguments):
+        counter["n"] += 1
+        return ToolResult(ok=True, output=f"tick {counter['n']}")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolSpec(
+            name="tick",
+            description="counts",
+            effect=ToolEffect.READ,
+            args_model=ToolArgs,
+            run=tick,
+        )
+    )
+    run = run_loop(
+        decide=scripted([ModelDecision(thought="again", tool="tick", arguments={})]),
+        registry=registry,
+        budget=Budget(max_steps=20),
+        max_repeats=4,
+    )
+
+    assert run.stop is AgentStop.LOOP
+    assert run.steps == 5
+    assert run.reason == "the same action was repeated 5 times"

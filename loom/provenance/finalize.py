@@ -19,15 +19,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from loom.core.config import LoomConfig
-from loom.execution.models import ExecutionPlan
+from loom.execution.models import ExecutionPlan, RunState, VerificationState
 from loom.execution.plan_store import PlanNotFound, PlanStore
 from loom.llm.cost import render_usage_summary
 from loom.provenance.agent_facts import AgentFacts, ProvenanceError, build_agent_facts
 from loom.provenance.artifacts import LocalStore
 from loom.provenance.etl import build_crate, save_crate, validate_crate
 from loom.provenance.expected import load_expected_results
+from loom.provenance.outputs import extract_metric_outputs
 from loom.provenance.report import generate_report, render_agent_report
-from loom.provenance.verdict import compute_verdict
+from loom.provenance.verdict import VerdictResult, compute_qc_verdict, compute_verdict
 from loom.registry.enums import AnalysisType
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec, PipelineSpec
@@ -536,6 +537,97 @@ def finalize_provenance(
     return ProvenanceResult(crate_key=crate_key, report_key=report_key, facts=facts)
 
 
+def _run_pipelines(facts: AgentFacts) -> dict[tuple[str, int, str], str]:
+    """(plan_id, revision, step_id) -> pipeline name from the stored plan bodies."""
+    pipelines: dict[tuple[str, int, str], str] = {}
+    for plan in facts.plans:
+        for step in plan.steps:
+            if step.pipeline:
+                pipelines[(plan.plan_id, plan.revision, step.id)] = step.pipeline
+    return pipelines
+
+
+def _qc_verdict_for_agent(
+    facts: AgentFacts, registry: RegistryIndex
+) -> tuple[VerdictResult, PipelineSpec] | None:
+    """The QC verdict of the latest verified QC run, or None.
+
+    The graph path computes the same verdict in its QC preflight node; this is
+    the agent drive's finish hook. Only a run whose outputs were verified is
+    read, and a QC pipeline without a single computable metric yields no
+    verdict (empty thresholds are a configuration mistake, not a fail).
+    """
+    pipelines = _run_pipelines(facts)
+    for run in reversed(facts.runs):
+        if not run.work_dir:
+            continue
+        if run.state not in (RunState.SUCCEEDED, RunState.ACCEPTED_WITHOUT_EXIT_CODE):
+            continue
+        if run.verification_state is not VerificationState.VERIFIED:
+            continue
+        name = pipelines.get((run.plan_id, run.revision, run.step_id))
+        if name is None:
+            continue
+        try:
+            spec = registry.get(name)
+        except KeyError:
+            continue
+        if spec.analysis_type is not AnalysisType.QC_ASSESSMENT:
+            continue
+        outputs = extract_metric_outputs(spec, run.work_dir)
+        if not outputs:
+            continue
+        result = compute_qc_verdict(outputs, spec.thresholds)
+        if not any(metric.value is not None for metric in result.metrics):
+            continue
+        return result, spec
+    return None
+
+
+def _record_agent_verdict(
+    store: SessionStore,
+    events: EventBus | None,
+    session_id: str,
+    facts: AgentFacts,
+    registry: RegistryIndex,
+) -> None:
+    """Persist and publish the agent run's QC verdict, when it has metrics.
+
+    The row and the event use the same shape as the graph path so the UI and
+    the audit trail see one verdict, not two dialects. A quality verdict is
+    never a reproducibility claim, so authoritative stays False.
+    """
+    found = _qc_verdict_for_agent(facts, registry)
+    if found is None:
+        return
+    result, spec = found
+    thresholds = dict(spec.thresholds)
+    store.save_verdict(
+        session_id,
+        result.verdict.value,
+        json.dumps(thresholds, ensure_ascii=False),
+        result.interventions_count,
+        category=result.category.value,
+    )
+    if events is not None:
+        events.publish(
+            session_id,
+            "verdict",
+            {
+                "verdict": result.verdict.value,
+                "category": result.category.value,
+                "interventions_count": result.interventions_count,
+                "authoritative": False,
+            },
+        )
+    logger.info(
+        "session %s: QC verdict %s from pipeline '%s'",
+        session_id,
+        result.verdict.value,
+        spec.name,
+    )
+
+
 def finalize_agent_run(
     store: SessionStore,
     config: LoomConfig,
@@ -544,6 +636,8 @@ def finalize_agent_run(
     facts: AgentFacts,
     interpretation: str,
     steps: int = 0,
+    events: EventBus | None = None,
+    registry: RegistryIndex | None = None,
 ) -> ProvenanceResult:
     """Write the loop session's provenance from facts only (§3.2, §14).
 
@@ -559,6 +653,9 @@ def finalize_agent_run(
         facts: The deterministic evidence document of this session.
         interpretation: The model's final answer (report Interpretation).
         steps: Model steps the loop took.
+        events: Event bus for the verdict event; None persists the row only.
+        registry: Registry used to resolve a QC pipeline's thresholds. When
+            omitted, no verdict is computed (the caller has no thresholds).
 
     Returns:
         The written crate and report keys.
@@ -597,5 +694,12 @@ def finalize_agent_run(
     )
     report_key = artifacts.put_bytes(session_id, "report.md", report_md.encode("utf-8"))
     store.add_artifact(session_id, "report", report_key)
+    if registry is not None:
+        try:
+            _record_agent_verdict(store, events, session_id, facts, registry)
+        except Exception:  # a verdict must never cost the session its report
+            logger.warning(
+                "session %s: QC verdict could not be recorded", session_id, exc_info=True
+            )
     logger.info("session %s: agent-loop provenance written", session_id)
     return ProvenanceResult(crate_key=crate_key, report_key=report_key, facts=facts)

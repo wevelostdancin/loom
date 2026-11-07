@@ -23,7 +23,7 @@ from langchain_core.messages import (
     message_chunk_to_message,
 )
 
-from loom.agent.compaction import compact, provider_view
+from loom.agent.compaction import compact, compaction_trigger, provider_view
 from loom.agent.loop import PROMPT_PREFIX, ModelDecision, ToolCallArgs
 from loom.agent.retry import retry_call
 from loom.agent.transcript import (
@@ -51,6 +51,43 @@ ModelFactory = Callable[[str], Any]
 
 #: The answer of a call still open when the loop asks for a final answer.
 RECOVERY_ANSWER = "not executed: the loop asked for a final answer"
+
+
+def _positive_int(value: Any) -> int:
+    """A token count from config/model metadata, or 0 when it is unknown."""
+    try:
+        tokens = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return tokens if tokens > 0 else 0
+
+
+def _context_tokens(config: Any | None, model: Any) -> int:
+    """The model's context window, when the deployment exposes one.
+
+    The config value (agent_context_tokens) wins; a model that advertises its
+    own window is the fallback. 0 means unknown: the configured compact_tokens
+    stays the trigger, exactly as before this change.
+    """
+    for source, attribute in (
+        (config, "agent_context_tokens"),
+        (model, "context_length"),
+        (model, "max_input_tokens"),
+    ):
+        if source is not None and (tokens := _positive_int(getattr(source, attribute, 0))):
+            return tokens
+    return 0
+
+
+def _max_output_tokens(config: Any | None, model: Any) -> int:
+    """The output budget reserved from the window (0 when it is unknown)."""
+    for source, attribute in (
+        (config, "agent_max_output_tokens"),
+        (model, "max_output_tokens"),
+    ):
+        if source is not None and (tokens := _positive_int(getattr(source, attribute, 0))):
+            return tokens
+    return 0
 
 
 def _reasoning(response: Any) -> str:
@@ -189,6 +226,7 @@ class ChatModelDecider:
         retry_base_delay: float = 1.0,
         retry_max_delay: float = 30.0,
         retry_sleep: Callable[[float], None] = time.sleep,
+        config: Any | None = None,
     ) -> None:
         self._tool_schemas = list(tools)
         self._model = model.bind_tools(list(tools)) if tools else model
@@ -211,6 +249,10 @@ class ChatModelDecider:
         # rewritten, only one marker row is appended when a safe window exists.
         self._compact_tokens = compact_tokens
         self._compact_tail_tokens = compact_tail_tokens
+        # When the deployment exposes a context window, the trigger is derived
+        # from it (Hermes rule) instead of the fixed compact_tokens.
+        self._context_tokens = _context_tokens(config, model)
+        self._max_output_tokens = _max_output_tokens(config, model)
         self._prune_tool_chars = prune_tool_chars
         self._summarizer = summarizer
         self._history: list[TranscriptEntry] = (
@@ -263,7 +305,11 @@ class ChatModelDecider:
             )
             first = declared[0]
             return ModelDecision(
-                thought="\n\n".join(part for part in (reasoning, _text(response)) if part),
+                # What the model said before the call is the step's commentary;
+                # its private reasoning travels separately, so the UI can fold it
+                # into a collapsed block instead of mixing the two.
+                thought=_text(response),
+                reasoning=reasoning,
                 tool=first.tool,
                 arguments=dict(first.arguments),
                 cost_usd=cost,
@@ -324,7 +370,25 @@ class ChatModelDecider:
         merged = chunks[0]
         for chunk in chunks[1:]:
             merged = merged + chunk
-        return message_chunk_to_message(merged)
+        message = message_chunk_to_message(merged)
+        # Some providers stream the reasoning on every chunk and drop it when
+        # the chunks are merged; without this the UI has nothing to put in the
+        # "Размышления" block even though the model did think.
+        if not _reasoning(message):
+            streamed = "".join(
+                str(
+                    (getattr(chunk, "additional_kwargs", None) or {}).get("reasoning_content") or ""
+                )
+                for chunk in chunks
+            ).strip()
+            if streamed:
+                try:
+                    extra = dict(getattr(message, "additional_kwargs", None) or {})
+                    extra["reasoning_content"] = streamed
+                    message.additional_kwargs = extra
+                except (AttributeError, TypeError):  # a provider object may be frozen
+                    pass
+        return message
 
     def _build_fallback(self, name: str) -> Any:
         """One fallback model, bound to the same tool schemas."""
@@ -340,10 +404,15 @@ class ChatModelDecider:
         # declares it, so wait until the loop has answered.
         if pending_calls(self._history):
             return
+        trigger = self._compact_tokens
+        if self._context_tokens:
+            computed = compaction_trigger(self._context_tokens, self._max_output_tokens)
+            if computed is not None:
+                trigger = computed
         marker = compact(
             self._history,
             summarizer=self._summarizer,
-            max_tokens=self._compact_tokens,
+            max_tokens=trigger,
             tail_tokens=self._compact_tail_tokens,
             prune_chars=self._prune_tool_chars,
         )

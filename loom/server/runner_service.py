@@ -56,6 +56,7 @@ from loom.agent.loop import AgentRun, LoopState, ModelDecision
 from loom.agent.memory import MemoryTools, collect_prompt_memories, extract_memories
 from loom.agent.output import (
     apply_output_budget,
+    budget_for_context_window,
     output_reference,
     spill_dir,
 )
@@ -317,6 +318,20 @@ def _resolve_manifest_inputs(
     if resolved == analysis.inputs:
         return analysis
     return analysis.model_copy(update={"inputs": resolved})
+
+
+def _grant_signature(tool: str, arguments: Mapping[str, Any]) -> str:
+    """The identity of one approved call: the same tool with the same arguments.
+
+    A session grant is keyed by this, not by the tool name: "allow bash" must
+    not silently allow every command of the session.
+    """
+    return json.dumps(
+        {"tool": tool, "arguments": dict(arguments)},
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
 
 
 def _agent_mode_of(session: Mapping[str, Any] | None, default: str = "auto") -> str:
@@ -698,6 +713,15 @@ class SessionRunnerService:
                     stored = {}
                 stored["decision"] = "approve"
                 self.store.set_fact(session_id, "effect_approval", stored)
+                if (content or {}).get("grant") == "session":
+                    grants = dict(self.store.get_fact(session_id, "approval_grants") or {})
+                    grants[
+                        _grant_signature(
+                            str(stored.get("tool") or ""),
+                            stored.get("arguments") or {},
+                        )
+                    ] = {"tool": stored.get("tool")}
+                    self.store.set_fact(session_id, "approval_grants", grants)
             if type == "agent_question" and pending is not None:
                 # The answer is a durable fact; the resumed drive appends it as
                 # the tool answer of the still-open ask_user call.
@@ -2028,6 +2052,18 @@ class SessionRunnerService:
         )
         return result.report
 
+    def _tool_result_chars(self) -> int:
+        """Per-result character budget: the configured cap, window-scaled when known.
+
+        An unknown context window (agent_context_tokens == 0) returns the
+        configured cap unchanged; a known window may only tighten it.
+        """
+        result_chars, _ = budget_for_context_window(
+            self.config.agent_context_tokens or None,
+            result_chars=self.config.agent_tool_result_chars,
+        )
+        return result_chars
+
     def _run_agent(self, session_id: str) -> None:
         """Drive the session with the tool-calling loop (docs/agent-auto.md §4).
 
@@ -2297,6 +2333,12 @@ class SessionRunnerService:
             allow_globs=tuple(
                 item.strip() for item in self.config.agent_allow_globs.split(",") if item.strip()
             ),
+            # A "session" grant skips the next identical call: the operator
+            # approved this exact tool+arguments once, not every write.
+            grants=lambda tool, arguments: (
+                _grant_signature(tool, arguments)
+                in (self.store.get_fact(session_id, "approval_grants") or {})
+            ),
             risk_assessor=risk_assessor,
         )
 
@@ -2343,6 +2385,9 @@ class SessionRunnerService:
                 "risk": verdict.risk,
                 "findings": list(verdict.findings),
                 "provenance": verdict.provenance,
+                # The contract: the client may only send a choice the server
+                # offered. "session" is a grant for this exact call.
+                "choices": ["once", "session", "deny"],
             }
             self.store.set_pending(
                 session_id, "effect_approval", json.dumps(payload, ensure_ascii=False)
@@ -2389,7 +2434,7 @@ class SessionRunnerService:
                 on_message=persist,
                 on_state=persist_state,
                 before_tool=before_tool,
-                tool_result_chars=self.config.agent_tool_result_chars,
+                tool_result_chars=self._tool_result_chars(),
                 policy=policy,
                 on_approval=request_approval,
                 estimate_cost=estimate_cost,
@@ -2533,7 +2578,7 @@ class SessionRunnerService:
         # whose report 404s is not a finished session (§3.2, §14). A missing
         # piece of evidence (plan body, input manifest, trace) fails the
         # session: an un-auditable analysis is not done.
-        provenance = self._finalize_agent(session_id, result, facts)
+        provenance = self._finalize_agent(session_id, result, facts, registry_index)
         if not self._provenance_artifacts(provenance):
             self.events.publish(
                 session_id,
@@ -2719,27 +2764,62 @@ class SessionRunnerService:
         return "\n".join(lines)
 
     def _pipeline_guide(self) -> str:
-        """Container-free pipelines of this repository with inputs and params.
+        """Every registry manifest with its state, inputs and params.
 
-        Only the local .nf scripts (pipelines/local) are advertised: they run
-        on this host with python3, no images and no network, so the agent can
-        chain them. A remote nf-core pipeline or a samplesheet-based script
-        would fail (or pull gigabytes) and is deliberately not suggested here.
+        The state is this host's view: executable means a container-free
+        repo-local Nextflow script exists (run_plan can launch it), draft means
+        the manifest is not approved, unavailable means the pipeline needs
+        containers/network or its script is missing. Every manifest is listed
+        with the state spelled out: dropping the non-runnable ones silently made
+        the agent guess a name it never saw.
         """
         try:
-            specs = RegistryIndex(self.config.registry_path).all_specs()
+            index = RegistryIndex(self.config.registry_path)
         except (FileNotFoundError, ValueError):
             return ""
+        registry_root = Path(self.config.registry_path).parent
         lines: list[str] = []
-        for spec in sorted(specs, key=lambda item: item.name):
-            if not spec.nextflow.pipeline.startswith("pipelines/local/"):
-                continue
-            inputs = f", inputs: {spec.input_types[0]}" if spec.input_types else ""
-            params = (
-                ", ".join(f"{param.name}={param.default}" for param in spec.parameters) or "нет"
-            )
-            lines.append(f"- {spec.name} [{spec.analysis_type.value}]{inputs}; params: {params}")
+        for spec in sorted(index.all_specs(), key=lambda item: item.name):
+            state, reason = self._pipeline_state(spec, registry_root)
+            label = f"- {spec.name} [{spec.analysis_type.value}]"
+            if state == "executable":
+                inputs = f", inputs: {spec.input_types[0]}" if spec.input_types else ""
+                params = (
+                    ", ".join(f"{param.name}={param.default}" for param in spec.parameters) or "нет"
+                )
+                lines.append(f"{label}{inputs}; params: {params}; state: executable")
+            else:
+                lines.append(f"{label}; state: {state} ({reason})")
         return "\n".join(lines)
+
+    @staticmethod
+    def _pipeline_state(spec: PipelineSpec, registry_root: Path) -> tuple[str, str]:
+        """The agent-facing state of one manifest and the reason it is not runnable.
+
+        A draft is refused at launch; an nf-core project or a script with a
+        container directive needs images/network the demo host does not have; a
+        missing or unreadable script cannot start at all. Only a container-free
+        repo-local script is advertised as executable.
+        """
+        if spec.status != "approved":
+            return "draft", "not approved"
+        source = spec.nextflow.pipeline
+        if source.startswith("nf-core/"):
+            return "unavailable", "nf-core pipeline: needs Nextflow images/network"
+        if not source.endswith(".nf"):
+            return "unavailable", "not a repo-local Nextflow script"
+        script = Path(source)
+        if not script.is_absolute():
+            script = registry_root / script
+        if not script.is_file():
+            return "unavailable", f"local script {source} is missing"
+        try:
+            body = script.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "unavailable", f"local script {source} is unreadable"
+        if any(line.strip().startswith("container ") for line in body.splitlines()):
+            return "unavailable", "needs a pinned container image"
+        return "executable", ""
 
     def _resolve_effect_approval(
         self,
@@ -2793,7 +2873,7 @@ class SessionRunnerService:
                     result,
                     tool,
                     spill=spill,
-                    default_chars=self.config.agent_tool_result_chars,
+                    default_chars=self._tool_result_chars(),
                 )
                 text = f"{tool}: {result.observation}"
                 outcome = "ok" if result.ok else "error"
@@ -3677,12 +3757,14 @@ class SessionRunnerService:
         session_id: str,
         result: AgentRun,
         facts: AgentFacts,
+        registry: RegistryIndex,
     ) -> ProvenanceResult | None:
-        """Write the loop session's provenance: report + crate, no verdict (§3.2, §14).
+        """Write the loop session's provenance: report, crate and QC verdict (§3.2, §12, §14).
 
-        Same policy as :meth:`_finalize_provenance`: the worker thread logs
-        the failure and the caller decides the terminal status — a session
-        without its audit trail is not reported as done.
+        Same policy as the graph finalizer: the worker thread logs the failure
+        and the caller decides the terminal status — a session without its
+        audit trail is not reported as done. A QC run's metrics produce the
+        same verdict row and event as the graph path.
         """
         try:
             return finalize_agent_run(
@@ -3692,6 +3774,8 @@ class SessionRunnerService:
                 facts=facts,
                 interpretation=str(result.final or ""),
                 steps=result.steps,
+                events=self.events,
+                registry=registry,
             )
         except Exception:
             logger.exception("session %s: agent provenance finalization failed", session_id)

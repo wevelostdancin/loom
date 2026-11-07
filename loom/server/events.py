@@ -18,14 +18,15 @@ import json
 import queue
 import threading
 import time
-from collections.abc import Callable, Iterator
+import uuid
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 from loom.server.store import SessionStore
 
-__all__ = ["EventBus", "format_sse"]
+__all__ = ["EventBus", "Replay", "format_sse"]
 
 #: Event kinds published on the bus (§8). ``verdict``/``report`` payloads are
 #: stubs until WP5/WP6 land; the kinds are reserved now.
@@ -54,6 +55,11 @@ EVENT_KINDS = (
 #: Seconds between store polls for subscribers without a live queue.
 _POLL_INTERVAL_S = 0.5
 
+#: Synthetic event kind (never stored): the client's cursor fell behind the
+#: store, so the SSE stream announces the gap instead of silently replaying
+#: from a later seq. Payload: {from_seq, earliest_seq, epoch}.
+REPLAY_GAP_KIND = "replay_gap"
+
 #: Seconds between SSE keep-alive comments (§8: ~15).
 HEARTBEAT_INTERVAL_S = 15.0
 
@@ -78,16 +84,57 @@ class Event:
     created_at: str
 
 
-def format_sse(event: Event) -> str:
-    """Render one event as an SSE chunk: ``id``/``event``/``ts``/``data`` (§8).
+class Replay(list[Event]):
+    """One replay page plus its cursor-contiguity metadata (§8).
+
+    A plain list for every existing caller (iteration, indexing, equality),
+    carrying three extra facts:
+
+    Attributes:
+        truncated: True when the store no longer holds the events right after
+            the requested cursor — the client must refetch a snapshot.
+        snapshot_required: Alias of :attr:`truncated` for callers that think in
+            snapshot terms.
+        earliest_seq: Earliest seq still stored for the session (None if the
+            session has no events).
+        epoch: Token of the bus that served the page; a changed epoch means
+            the process (and its in-memory state) restarted.
+
+    """
+
+    def __init__(
+        self,
+        events: Iterable[Event],
+        *,
+        truncated: bool,
+        earliest_seq: int | None,
+        epoch: str,
+    ) -> None:
+        super().__init__(events)
+        self.truncated = truncated
+        self.earliest_seq = earliest_seq
+        self.epoch = epoch
+
+    @property
+    def snapshot_required(self) -> bool:
+        """True when the cursor is behind the store: refetch a snapshot."""
+        return self.truncated
+
+
+def format_sse(event: Event, epoch: str | None = None) -> str:
+    """Render one event as an SSE chunk: ``id``/``event``/``epoch``/``ts``/``data`` (§8).
 
     ``ts`` carries the store timestamp so a live stream and a journal replay
-    render the same transcript (timestamps and step durations).
+    render the same transcript (timestamps and step durations). ``epoch`` is
+    the bus token: a reconnecting client compares it with the one it saw and
+    refetches when the process restarted.
     """
     timestamp = f"ts: {event.created_at}\n" if event.created_at else ""
+    epoch_field = f"epoch: {epoch}\n" if epoch else ""
     return (
         f"id: {event.seq}\n"
         f"event: {event.kind}\n"
+        f"{epoch_field}"
         f"{timestamp}"
         f"data: {json.dumps(event.payload, ensure_ascii=False)}\n\n"
     )
@@ -109,6 +156,10 @@ class EventBus:
         self._store = store
         self._lock = threading.Lock()
         self._subscribers: dict[str, list[queue.Queue[Event]]] = {}
+        # Per-process epoch: every frame carries it, so a reconnecting client
+        # can tell a restart (new epoch → refetch the snapshot) from a quiet
+        # stream (same epoch → the cursor is still meaningful).
+        self.epoch: str = uuid.uuid4().hex
 
     def publish(self, session_id: str, kind: str, payload: dict[str, Any]) -> Event:
         """Append an event to the store and fan it out to live subscribers.
@@ -153,10 +204,17 @@ class EventBus:
             if queues is not None and not queues:
                 self._subscribers.pop(session_id, None)
 
-    def replay(self, session_id: str, after_seq: int = 0) -> list[Event]:
-        """Return stored events with ``seq > after_seq`` in ascending order (§8)."""
+    def replay(self, session_id: str, after_seq: int = 0) -> Replay:
+        """Return stored events with ``seq > after_seq`` plus continuity metadata (§8).
+
+        ``truncated`` (alias ``snapshot_required``) is true only when the
+        cursor is real but the store no longer holds the events right after it
+        — ``earliest_seq > after_seq + 1``. An empty tail behind a contiguous
+        cursor stays ``truncated=False``, so a client can tell a gap from
+        silence. A full replay (``after_seq=0``) is never truncated.
+        """
         rows = self._store.get_events(session_id, after_seq=after_seq)
-        return [
+        events = [
             Event(
                 session_id=row["session_id"],
                 seq=row["seq"],
@@ -166,6 +224,15 @@ class EventBus:
             )
             for row in rows
         ]
+        if after_seq <= 0:
+            # Full replay: the first event is the earliest stored seq, so no
+            # extra query is needed and the cursor cannot be behind the store.
+            earliest = events[0].seq if events else None
+            truncated = False
+        else:
+            earliest = self._store.earliest_event_seq(session_id)
+            truncated = earliest is not None and earliest > after_seq + 1
+        return Replay(events, truncated=truncated, earliest_seq=earliest, epoch=self.epoch)
 
     def stream(
         self,
@@ -202,7 +269,24 @@ class EventBus:
             # and the next live event would silently skip their seq.
             if live:
                 q = self.subscribe(session_id)
-            for event in self.replay(session_id, after_seq):
+            page = self.replay(session_id, after_seq)
+            if page.truncated:
+                # The cursor fell behind the store: say so once, explicitly,
+                # then follow the live stream. The synthetic event carries the
+                # client's own cursor as its id, so it never claims to be an
+                # event the client has not seen.
+                yield Event(
+                    session_id=session_id,
+                    seq=after_seq,
+                    kind=REPLAY_GAP_KIND,
+                    payload={
+                        "from_seq": after_seq,
+                        "earliest_seq": page.earliest_seq,
+                        "epoch": page.epoch,
+                    },
+                    created_at=datetime.now(UTC).isoformat(),
+                )
+            for event in page:
                 last_seq = event.seq
                 yield event
             while not should_stop():

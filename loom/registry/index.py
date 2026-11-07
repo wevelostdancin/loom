@@ -27,7 +27,13 @@ from pydantic import BaseModel, ConfigDict
 
 from loom.core.config import LoomConfig
 from loom.registry.enums import AnalysisType
-from loom.registry.loader import PipelineSpec, PipelineStatus, PipelineTier, load_pipeline
+from loom.registry.loader import (
+    PipelineSpec,
+    PipelineState,
+    PipelineStatus,
+    PipelineTier,
+    load_pipeline,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,13 +55,21 @@ class PipelineSummary(BaseModel):
     reference_required: bool
     tier: PipelineTier
     status: PipelineStatus
+    #: Explicit listing state (never inferred by the UI): a draft is not
+    #: approved, an unavailable pipeline is approved but its local script is
+    #: missing, everything else is executable.
+    state: PipelineState
     selector_visible: bool
     parameter_count: int
     passthrough_params: bool
     verdict_capable: bool
 
     @classmethod
-    def from_spec(cls, spec: PipelineSpec) -> PipelineSummary:
+    def from_spec(
+        cls, spec: PipelineSpec, *, state: PipelineState | None = None
+    ) -> PipelineSummary:
+        if state is None:
+            state = "draft" if not spec.runnable else "executable"
         return cls(
             name=spec.name,
             version=spec.version,
@@ -66,6 +80,7 @@ class PipelineSummary(BaseModel):
             reference_required=spec.reference_required,
             tier=spec.tier,
             status=spec.status,
+            state=state,
             selector_visible=spec.selector_visible,
             parameter_count=len(spec.parameters),
             passthrough_params=spec.passthrough_params,
@@ -120,9 +135,31 @@ class RegistryIndex:
         """Collected ``(path, error message)`` for invalid pipeline.yaml files."""
         return list(self._errors)
 
+    def _state(self, spec: PipelineSpec) -> PipelineState:
+        """The listing state of one manifest, checked against this checkout.
+
+        A draft is never executable. An approved pipeline whose Nextflow entry
+        is a repo-local .nf script is executable only while that script exists:
+        a manifest that points at a missing file would otherwise look runnable
+        until the run fails at launch.
+        """
+        if not spec.runnable:
+            return "draft"
+        source = spec.nextflow.pipeline
+        if source.endswith(".nf") and not source.startswith("nf-core/"):
+            script = Path(source)
+            if not script.is_absolute():
+                script = self._path.parent / script
+            if not script.is_file():
+                return "unavailable"
+        return "executable"
+
     def all_entries(self) -> list[PipelineSummary]:
         """Summaries of every valid pipeline, including optional and draft ones."""
-        return [PipelineSummary.from_spec(spec) for spec in self._specs.values()]
+        return [
+            PipelineSummary.from_spec(spec, state=self._state(spec))
+            for spec in self._specs.values()
+        ]
 
     def all_specs(self) -> list[PipelineSpec]:
         """Full specs of every valid pipeline, including optional and draft ones."""
@@ -131,7 +168,7 @@ class RegistryIndex:
     def entries(self) -> list[PipelineSummary]:
         """Selector-visible summaries: curated core pipelines that are approved."""
         return [
-            PipelineSummary.from_spec(spec)
+            PipelineSummary.from_spec(spec, state=self._state(spec))
             for spec in self._specs.values()
             if spec.selector_visible
         ]

@@ -1796,7 +1796,9 @@ def create_app(
         ([loom/server/events.py](loom/server/events.py)); keep-alive comments
         every ~15 s when nothing arrives. The stream ends once the session
         reaches a terminal status (``done``/``failed``/``cancelled``/``refused``)
-        and all events are delivered.
+        and all events are delivered. Every frame carries the bus epoch; a
+        cursor whose next seq is gone opens the stream with a synthetic
+        ``replay_gap`` event so the client refetches a snapshot.
         """
         _get_session(app, session_id)  # 404 for unknown sessions
         # ``?after=`` is the explicit cursor (the SPA reconnects by seq);
@@ -1810,6 +1812,8 @@ def create_app(
                 after_seq = min(max(0, int(last_event_id or 0)), MAX_SEQ)
             except ValueError:
                 after_seq = 0
+
+        bus = app.state.service.events
 
         def sse() -> Iterator[str]:
             yield "retry: 3000\n\n"
@@ -1825,13 +1829,11 @@ def create_app(
                     "refused",
                 }
 
-            for event in app.state.service.events.stream(
-                session_id, after_seq=after_seq, stop=is_terminal
-            ):
+            for event in bus.stream(session_id, after_seq=after_seq, stop=is_terminal):
                 if event is None:
                     yield ": keep-alive\n\n"
                 else:
-                    yield format_sse(event)
+                    yield format_sse(event, epoch=bus.epoch)
 
         return StreamingResponse(
             sse(),
@@ -1839,6 +1841,9 @@ def create_app(
             headers={
                 "Cache-Control": "no-store",
                 "X-Accel-Buffering": "no",
+                # The epoch a client compares its last stream against: a new
+                # value means the process restarted and the cursor is stale.
+                "X-Event-Epoch": bus.epoch,
             },
         )
 

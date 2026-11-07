@@ -39,9 +39,11 @@ from loom.provenance.finalize import ProvenanceResult, finalize_agent_run
 from loom.provenance.report import render_agent_report
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec
+from loom.server.events import EventBus
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTENT_HASH = "a" * 64
 FACTS_SHA = "f" * 64
 
@@ -55,6 +57,7 @@ def contract(
 def step(
     step_id: str,
     *,
+    pipeline: str = "demo",
     needs: tuple[str, ...] = (),
     inputs: dict[str, str] | None = None,
     params: dict | None = None,
@@ -63,7 +66,7 @@ def step(
 ) -> PlanStep:
     return PlanStep(
         id=step_id,
-        pipeline="demo",
+        pipeline=pipeline,
         needs=needs,
         inputs=inputs or {},
         params=params or {},
@@ -592,6 +595,73 @@ def test_an_answer_only_session_is_allowed_without_a_plan(env: Env) -> None:
         ).read_text(encoding="utf-8")
     )
     assert not any(entity.get("@type") == "SoftwareSourceCode" for entity in crate["@graph"])
+
+
+def test_agent_finish_records_the_qc_verdict(env: Env) -> None:
+    """A QC run's metrics must produce the same verdict row/event as the graph path."""
+    plan = plan_for(step("qc", pipeline="qc-fastq"))
+    env.plan_store.save(plan)
+    summary = json.dumps(
+        {
+            "reads_total": 5000,
+            "q30_fraction": 0.9,
+            "per_base_quality": 32.0,
+            "duplication_rate": 0.2,
+            "adapter_contamination": 0.0575,
+        }
+    ).encode("utf-8")
+    record_run(env, plan, plan.steps[0], outputs={"results/qc_summary.json": summary})
+    facts = facts_for(env, plan)
+
+    finalize_agent_run(
+        env.store,
+        env.config,
+        env.session_id,
+        facts=facts,
+        interpretation="QC done",
+        events=EventBus(env.store),
+        registry=RegistryIndex(REPO_ROOT / "pipelines"),
+    )
+
+    verdict = env.store.get_latest_verdict(env.session_id)
+    assert verdict is not None
+    assert verdict["verdict"] == "qc_fail"
+    assert verdict["category"] == "quality"
+    assert verdict["interventions_count"] == 0
+    thresholds = json.loads(verdict["thresholds"])
+    assert thresholds["adapter_contamination_max"] == 0.05
+    published = [
+        event for event in env.store.get_events(env.session_id) if event["kind"] == "verdict"
+    ]
+    assert len(published) == 1
+    payload = json.loads(published[0]["payload"])
+    assert payload == {
+        "verdict": "qc_fail",
+        "category": "quality",
+        "interventions_count": 0,
+        "authoritative": False,
+    }
+
+
+def test_agent_finish_without_qc_metrics_writes_no_verdict(env: Env) -> None:
+    """A QC run whose summary has no metric must not claim a quality verdict."""
+    plan = plan_for(step("qc", pipeline="qc-fastq"))
+    env.plan_store.save(plan)
+    record_run(env, plan, plan.steps[0], outputs={"results/qc_summary.json": b"{}"})
+    facts = facts_for(env, plan)
+
+    finalize_agent_run(
+        env.store,
+        env.config,
+        env.session_id,
+        facts=facts,
+        interpretation="nothing to judge",
+        events=EventBus(env.store),
+        registry=RegistryIndex(REPO_ROOT / "pipelines"),
+    )
+
+    assert env.store.get_latest_verdict(env.session_id) is None
+    assert all(event["kind"] != "verdict" for event in env.store.get_events(env.session_id))
 
 
 def test_a_failed_optional_step_is_visible_with_a_warning_status(env: Env) -> None:

@@ -58,6 +58,18 @@ class TestRegistryIndexOnRealPipelines:
     def test_no_errors_on_valid_registry(self, index: RegistryIndex) -> None:
         assert index.errors() == []
 
+    def test_every_listed_pipeline_has_an_explicit_state(self, index: RegistryIndex) -> None:
+        """The listing never drops a manifest: it names the state instead."""
+        states = {entry.name: entry.state for entry in index.all_entries()}
+
+        assert len(states) == 14
+        assert states["sarek"] == "executable"
+        assert states["qc-fastq"] == "executable"
+        assert states["bacass"] == "draft"
+        assert states["funcscan"] == "draft"
+        assert states["mlst"] == "draft"
+        assert set(states.values()) <= {"executable", "draft", "unavailable"}
+
     def test_get_returns_full_spec(self, index: RegistryIndex) -> None:
         spec = index.get("rnaseq-de-rice")
         assert spec.nextflow.pipeline == "nf-core/rnaseq"
@@ -117,6 +129,40 @@ class TestRegistryIndexErrorPolicy:
 
         assert index.entries() == []
         assert len(index.errors()) == 1
+
+    def test_an_approved_pipeline_with_a_missing_local_script_is_unavailable(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "pipelines"
+        directory = root / "missing-script"
+        directory.mkdir(parents=True)
+        (directory / "pipeline.yaml").write_text(
+            """\
+schema_version: 1
+name: missing-script
+version: 1.0.0
+description: approved manifest whose script was not shipped
+analysis_type: preprocessing
+organism_scope: []
+input_types: [fastq]
+reference_required: false
+tier: optional
+nextflow:
+  pipeline: pipelines/local/missing.nf
+  revision: "missing-v1"
+parameters: []
+thresholds: {}
+expected_outputs:
+  - name: out
+    path: results/out.txt
+    format: txt
+""",
+            encoding="utf-8",
+        )
+
+        entry = RegistryIndex(root).all_entries()[0]
+
+        assert entry.state == "unavailable"
 
     def test_valid_pipeline_survives_broken_sibling(self, tmp_path: Path) -> None:
         good = tmp_path / "good"

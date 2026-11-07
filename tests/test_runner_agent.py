@@ -75,6 +75,20 @@ def seed(config: LoomConfig, store: SessionStore, tmp_path: Path, agent_mode: st
     return str(data)
 
 
+def test_tool_result_budget_scales_with_the_context_window(tmp_path: Path) -> None:
+    """A known window tightens the configured cap; an unknown one keeps it."""
+    config, store, service = make_service(
+        tmp_path, agent_context_tokens=16_000, agent_tool_result_chars=12_000
+    )
+    try:
+        assert service._tool_result_chars() == 9_600
+        config.agent_context_tokens = 0
+        assert service._tool_result_chars() == 12_000
+    finally:
+        service.shutdown()
+        store.close()
+
+
 def test_auto_mode_runs_the_loop_and_finishes_the_session(tmp_path: Path, monkeypatch) -> None:
     config, store, service = make_service(tmp_path)
     seed(config, store, tmp_path)
@@ -444,8 +458,8 @@ def test_a_failed_analysis_finalization_is_not_done(tmp_path: Path, monkeypatch)
 # --- the agent prompt and its pipeline guide ---------------------------------
 
 
-def test_the_pipeline_guide_names_local_pipelines_and_their_input_keys(tmp_path: Path) -> None:
-    """The loop has to know which names and input keys actually run on this host."""
+def test_the_pipeline_guide_lists_every_manifest_with_its_state(tmp_path: Path) -> None:
+    """The loop sees every manifest and its state, never a silently dropped name."""
     config = LoomConfig(
         db_path=str(tmp_path / "loom.db"),
         artifact_root=str(tmp_path / "runs"),
@@ -459,13 +473,19 @@ def test_the_pipeline_guide_names_local_pipelines_and_their_input_keys(tmp_path:
         service.shutdown()
         store.close()
 
-    assert "fastq-trim-local" in guide
+    lines = {line.split()[1]: line for line in guide.splitlines() if line.startswith("- ")}
+    assert len(lines) == 14
     assert "inputs: fastq" in guide
     assert "params: min_quality=20, min_length=50" in guide
-    # A remote nf-core pipeline needs images; qc-fastq takes a samplesheet, not
-    # a FASTQ folder. Neither may be advertised for the demo.
-    assert "bacass" not in guide
-    assert "qc-fastq" not in guide
+    # Container-free local scripts are executable; a draft cannot run; an
+    # nf-core project or a container-pinned script needs images this host lacks.
+    assert "state: executable" in lines["fastq-trim-local"]
+    assert "state: executable" in lines["qc-fastq"]
+    assert "state: draft" in lines["bacass"]
+    assert "state: draft" in lines["mlst"]
+    assert "state: unavailable" in lines["sarek"]
+    assert "state: unavailable" in lines["fetchngs"]
+    assert "state: unavailable" in lines["annotate-prokka"]
 
 
 def test_the_agent_prompt_carries_the_profile_card(tmp_path: Path) -> None:

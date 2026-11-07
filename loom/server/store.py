@@ -119,6 +119,9 @@ MEMORY_KINDS = frozenset({"fact", "preference", "skill_hint"})
 NOTIFICATION_KINDS = frozenset({"job_done", "schedule_fired"})
 
 #: Fact kinds of the pilot's append-only session log (docs/pilot.md §6.3).
+#: Approval grants the operator gave for this session ("На сессию" on a gate):
+#: tool + arguments -> the decision. Not a fact about the data, but it is a
+#: durable operator decision, and the resumed drive reads it like one.
 FACT_KINDS = frozenset(
     {
         "snapshot",
@@ -126,6 +129,9 @@ FACT_KINDS = frozenset(
         "agent_state",
         # The operator's approve/reject of a tool effect (agent hardening).
         "effect_approval",
+        # The "session" choice of that approval: exact call signatures that no
+        # longer ask until the session ends (policy.grants reads it).
+        "approval_grants",
         # The operator's answer to an ask_user question (agent conversation).
         "agent_answer",
         # Queued operator messages delivered at the next step boundary (steer).
@@ -2384,6 +2390,22 @@ class SessionStore:
                 (session_id, after_seq),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def earliest_event_seq(self, session_id: str) -> int | None:
+        """Lowest seq still stored for a session (None when there are none).
+
+        The SSE stream compares it with the client's cursor: an earliest seq
+        greater than cursor + 1 means the events right after the cursor are
+        gone (retention/eviction), so the client must refetch a snapshot
+        instead of silently continuing from a later event.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MIN(seq) AS first_seq FROM events WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        first = row["first_seq"] if row is not None else None
+        return None if first is None else int(first)
 
     def get_events_page(
         self, session_id: str, *, after_seq: int = 0, limit: int = 500

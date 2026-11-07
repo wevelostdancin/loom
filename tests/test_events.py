@@ -17,7 +17,7 @@ import loom.server.api as api_module
 from loom.queue.worker import run_once
 from loom.runner.stream import TraceEvent, read_trace, tail_trace
 from loom.server.api import create_app
-from loom.server.events import EventBus, format_sse
+from loom.server.events import Event, EventBus, format_sse
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
@@ -203,6 +203,46 @@ def test_eventbus_publish_and_replay(store: SessionStore) -> None:
     assert [e.seq for e in bus.replay("s1", after_seq=1)] == [2]
 
 
+def test_eventbus_contiguous_tail_is_not_truncated(store: SessionStore) -> None:
+    """An empty (or short) tail behind a contiguous cursor is silence, not a gap."""
+    bus = EventBus(store)
+    for kind in ("stage", "agent_step", "done"):
+        bus.publish("s1", kind, {})
+
+    tail = bus.replay("s1", after_seq=2)
+    assert [e.seq for e in tail] == [3]
+    assert tail.truncated is False
+    assert tail.snapshot_required is False
+    assert tail.earliest_seq == 1
+    assert tail.epoch == bus.epoch
+
+    silent = bus.replay("s1", after_seq=3)
+    assert list(silent) == []
+    assert silent.truncated is False
+    assert silent.snapshot_required is False
+
+
+def test_eventbus_cursor_before_earliest_is_truncated(store: SessionStore) -> None:
+    """A cursor whose next seq is gone reports a gap the client can act on."""
+    bus = EventBus(store)
+    for kind in ("stage", "agent_step", "done"):
+        bus.publish("s1", kind, {})
+    # Evict the first two events (retention / ring pressure).
+    store._conn.execute("DELETE FROM events WHERE session_id = 's1' AND seq < 3")
+    store._conn.commit()
+
+    page = bus.replay("s1", after_seq=1)
+    assert page.truncated is True
+    assert page.snapshot_required is True
+    assert page.earliest_seq == 3
+    assert [e.seq for e in page] == [3]
+
+    # A full replay (after=0) keeps the existing behaviour: no gap reported.
+    full = bus.replay("s1")
+    assert full.truncated is False
+    assert full.earliest_seq == 3
+
+
 def test_eventbus_live_subscription(store: SessionStore) -> None:
     bus = EventBus(store)
     q = bus.subscribe("s1")
@@ -294,12 +334,66 @@ def test_eventbus_stream_skips_already_delivered_live_event(store: SessionStore)
     assert kinds == ["stage", "done"]
 
 
+def test_eventbus_stream_announces_a_replay_gap_once(store: SessionStore) -> None:
+    """A cursor behind the store gets one synthetic replay_gap, then live events."""
+    bus = EventBus(store)
+    for kind in ("stage", "agent_step", "done"):
+        bus.publish("s1", kind, {})
+    store._conn.execute("DELETE FROM events WHERE session_id = 's1' AND seq < 3")
+    store._conn.commit()
+
+    collected: list[Event] = []
+    done = threading.Event()
+
+    def consume() -> None:
+        for event in bus.stream("s1", after_seq=1, stop=done.is_set):
+            if event is not None:
+                collected.append(event)
+                if event.kind == "done":
+                    done.set()
+
+    thread = threading.Thread(target=consume, daemon=True)
+    thread.start()
+    thread.join(timeout=5.0)
+
+    assert [e.kind for e in collected] == ["replay_gap", "done"]
+    assert collected[0].payload == {"from_seq": 1, "earliest_seq": 3, "epoch": bus.epoch}
+    # The synthetic marker carries the client's own cursor: it never claims a
+    # stored seq the client has not seen.
+    assert collected[0].seq == 1
+    assert collected[1].seq == 3
+
+
+def test_eventbus_fresh_subscriber_gets_every_event_in_order(store: SessionStore) -> None:
+    """A fresh subscriber replays the whole journal in ascending seq order."""
+    bus = EventBus(store)
+    for index in range(5):
+        bus.publish("s1", "stage", {"index": index})
+
+    seen: list[Event] = []
+
+    def stop() -> bool:
+        return len(seen) >= 5
+
+    for event in bus.stream("s1", stop=stop, live=False):
+        if event is not None:
+            seen.append(event)
+
+    assert [e.seq for e in seen] == [1, 2, 3, 4, 5]
+    assert [e.payload["index"] for e in seen] == [0, 1, 2, 3, 4]
+    assert all(e.kind == "stage" for e in seen)
+
+
 def test_format_sse_chunk() -> None:
-    event = EventBus(SessionStore(":memory:")).publish("s1", "stage", {"node": "plan"})
-    chunk = format_sse(event)
+    bus = EventBus(SessionStore(":memory:"))
+    event = bus.publish("s1", "stage", {"node": "plan"})
+    chunk = format_sse(event, epoch="epoch-1")
     assert chunk.startswith(f"id: {event.seq}\n")
     assert "event: stage\n" in chunk
+    assert "epoch: epoch-1\n" in chunk
     assert f"data: {json.dumps({'node': 'plan'})}\n\n" in chunk
+    # Without an epoch the frame keeps the historical shape (no field).
+    assert "epoch:" not in format_sse(event)
 
 
 # --- SSE endpoint integration (api.py + runner_service, WP3 §8) ------------------
@@ -379,7 +473,12 @@ def _parse_sse(text: str) -> list[dict]:
         if not {"id", "event", "data"} <= fields.keys():
             continue
         chunks.append(
-            {"id": int(fields["id"]), "event": fields["event"], "data": json.loads(fields["data"])}
+            {
+                "id": int(fields["id"]),
+                "event": fields["event"],
+                "epoch": fields.get("epoch"),
+                "data": json.loads(fields["data"]),
+            }
         )
     return chunks
 
@@ -434,6 +533,56 @@ def test_sse_replay_after_last_event_id(client: TestClient, tmp_path) -> None:
     )
     assert [c["id"] for c in replayed] == [c["id"] for c in full[1:]]
     assert all(c["id"] > first_id for c in replayed)
+
+
+def test_sse_frames_carry_the_bus_epoch(client: TestClient, tmp_path) -> None:
+    """Every frame and the response header carry the bus epoch; a full replay has no gap."""
+    created = client.post("/sessions", json={"task_text": "DE analysis of rice RNA-seq"})
+    session_id = created.json()["session_id"]
+    client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": _ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+    )
+    _dispatch(client)
+    _wait_status(client.app.state.store, session_id, "done")
+
+    bus = client.app.state.service.events
+    response = client.get(f"/sessions/{session_id}/events")
+    assert response.headers["x-event-epoch"] == bus.epoch
+    chunks = _parse_sse(response.text)
+    assert chunks
+    assert {c["epoch"] for c in chunks} == {bus.epoch}
+    # after=0 is a full replay: the existing behaviour (no gap) is preserved.
+    assert all(c["event"] != "replay_gap" for c in chunks)
+
+
+def test_sse_replay_gap_event(client: TestClient, tmp_path) -> None:
+    """A cursor behind the retained events opens the stream with replay_gap."""
+    created = client.post("/sessions", json={"task_text": "DE analysis of rice RNA-seq"})
+    session_id = created.json()["session_id"]
+    client.post(
+        f"/sessions/{session_id}/task",
+        json={"analysis_yaml": _ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+    )
+    _dispatch(client)
+    store = client.app.state.store
+    _wait_status(store, session_id, "done")
+    # Evict everything before seq 3 (retention / eviction): a cursor at 1 now
+    # has a real hole between itself and the earliest stored event.
+    store._conn.execute("DELETE FROM events WHERE session_id = ? AND seq < 3", (session_id,))
+    store._conn.commit()
+
+    bus = client.app.state.service.events
+    chunks = _parse_sse(client.get(f"/sessions/{session_id}/events", params={"after": 1}).text)
+
+    assert chunks[0]["event"] == "replay_gap"
+    assert chunks[0]["data"] == {"from_seq": 1, "earliest_seq": 3, "epoch": bus.epoch}
+    assert chunks[0]["epoch"] == bus.epoch
+    rest = chunks[1:]
+    assert rest
+    assert all(c["event"] != "replay_gap" for c in rest)
+    assert [c["id"] for c in rest] == sorted(c["id"] for c in rest)
+    assert all(c["id"] >= 3 for c in rest)
 
 
 def test_sse_all_event_kinds_including_stubs(client: TestClient, tmp_path) -> None:

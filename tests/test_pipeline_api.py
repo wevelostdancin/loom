@@ -55,6 +55,7 @@ def test_request_creates_a_draft_that_is_not_selector_visible(client: TestClient
     assert body["entry"]["name"] == "chipseq"
     assert body["entry"]["tier"] == "optional"
     assert body["entry"]["status"] == "draft"
+    assert body["entry"]["state"] == "draft"
     assert body["entry"]["selector_visible"] is False
     assert body["entry"]["organism_scope"] == ["Triticum_aestivum"]
     assert body["entry"]["parameter_count"] == 0
@@ -69,6 +70,15 @@ def test_request_creates_a_draft_that_is_not_selector_visible(client: TestClient
 
     listed = client.get("/pipelines").json()["entries"]
     assert {entry["name"]: entry for entry in listed}["chipseq"]["status"] == "draft"
+
+
+def test_listing_reports_an_explicit_state_for_every_manifest(client: TestClient) -> None:
+    """Every manifest is listed with its state; none is silently dropped."""
+    listed = client.get("/pipelines").json()["entries"]
+
+    by_name = {entry["name"]: entry for entry in listed}
+    assert by_name["qc-fastq"]["state"] == "unavailable"  # the fixture ships no main.nf
+    assert all(entry["state"] in {"executable", "draft", "unavailable"} for entry in listed)
 
 
 def test_catalog_marks_a_requested_pipeline_as_installed(client: TestClient) -> None:
@@ -114,6 +124,7 @@ def test_approve_then_promote_is_the_selector_gate(client: TestClient) -> None:
     approved = client.post("/pipelines/chipseq/approve")
     assert approved.status_code == 200, approved.text
     assert approved.json()["entry"]["status"] == "approved"
+    assert approved.json()["entry"]["state"] == "executable"
     assert approved.json()["entry"]["selector_visible"] is False
 
     promoted = client.post("/pipelines/chipseq/promote")

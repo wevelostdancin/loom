@@ -145,9 +145,13 @@ def test_a_recovery_prompt_is_sent_as_a_user_turn_not_a_tool_result() -> None:
     assert "заверши отчётом" in str(last.content)
 
 
-def test_provider_reasoning_becomes_the_step_rationale() -> None:
-    """DeepSeek-style endpoints return reasoning separately; the operator sees
-    it as the step's "why", never as part of the final report."""
+def test_provider_reasoning_travels_beside_the_step_commentary() -> None:
+    """DeepSeek-style endpoints return reasoning separately.
+
+    The operator sees it as its own collapsed block ("Размышления"), while the
+    step's commentary is what the model actually said before the call — the two
+    are not glued together, and neither leaks into the final report.
+    """
     reply = response("", [{"name": "list_dir", "args": {"path": "."}, "id": "call_2"}])
     reply.additional_kwargs = {"reasoning_content": "Сначала проверю папку"}
     model = FakeModel([reply])
@@ -155,7 +159,21 @@ def test_provider_reasoning_becomes_the_step_rationale() -> None:
 
     decision = decider.decide([])
 
-    assert decision.thought == "Сначала проверю папку"
+    assert decision.reasoning == "Сначала проверю папку"
+    assert decision.thought == ""
+
+
+def test_a_spoken_commentary_before_a_call_stays_the_rationale() -> None:
+    """A model that writes a sentence before its tool call keeps that sentence
+    as the step rationale; the reasoning block stays separate."""
+    reply = response("Проверю папку.", [{"name": "list_dir", "args": {"path": "."}, "id": "c"}])
+    reply.additional_kwargs = {"reasoning_content": "думаю"}
+    decider = ChatModelDecider(FakeModel([reply]), task="t", cost_of=price)
+
+    decision = decider.decide([])
+
+    assert decision.thought == "Проверю папку."
+    assert decision.reasoning == "думаю"
 
 
 def test_usage_reaches_the_accounting_sink() -> None:

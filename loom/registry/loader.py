@@ -36,6 +36,11 @@ PipelineTier = Literal["core", "optional"]
 #: Lifecycle of an on-demand pipeline: drafts are refused at execution time.
 PipelineStatus = Literal["approved", "draft"]
 
+#: Execution state a registry listing reports for one manifest: approved and
+#: launchable, still a draft, or approved but not executable by this checkout
+#: (a repo-local Nextflow script the manifest names is missing).
+PipelineState = Literal["executable", "draft", "unavailable"]
+
 # Registry of migrations: {from_version: callable(dict) -> dict}.
 # Populated when schema v2 appears (registry/migrations/); empty for now.
 MIGRATIONS: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] = {}
@@ -401,6 +406,7 @@ __all__ = [
     "NextflowSpec",
     "ParamSpec",
     "PipelineSpec",
+    "PipelineState",
     "PipelineStatus",
     "PipelineTier",
     "ReferenceKey",
