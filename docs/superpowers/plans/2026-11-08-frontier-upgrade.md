@@ -82,12 +82,35 @@ docs/superpowers/specs/2026-11-07-ui-brief.md (аудиты 2026-11-07/08 в и�
 
 ## Волна 3 — рантайм и домен
 
-### Task 7: Один execution path (удаление legacy graph)
+### Task 7: Один execution path (удаление legacy graph) — отдельная волна
 **Files:** loom/core/agent_graph.py (delete), loom/app/session_graph.py (delete),
 loom/server/runner_service.py, loom/server/store.py, tests
-- [ ] Тест: `session_runtime` больше не возвращает graph; старая строка мигрирует в agent.
-- [ ] Тест: reproduce/explore идут через PlanService.
-- [ ] Удаление, обновление тестов, зелёный прогон, коммит.
+
+**Почему отдельная волна.** Граф — не мёртвый код: он обслуживает `LOOM_AGENT_LOOP=0`,
+явные chain-манифесты и детерминированный `reproduce`, и его тесты
+(`test_graph`, `test_checkpointer`, `test_chain_session`, `test_plan_wiring`,
+`test_reference_hitl`, `test_qc`, `test_healing`, `test_pilot`,
+`test_import_shims`) проверяют реальные HITL/resume-сценарии. Удаление требует
+портирования этих путей на PlanService, а не удаления файлов.
+
+**Порядок миграции:**
+1. `reproduce`: `loom/reproduce/run.py` уже оркестрирует validate → run → judge;
+   заменить graph-драйвер на `PlanService` + существующий finalize, оставить
+   `runtime="graph"` только для уже сохранённых строк.
+2. Chains: компилировать `ChainSpec` в `ExecutionPlan` при старте сессии и вести
+   его через `PlanService`; HITL-гейты становятся plan-level approvals
+   (`approve_plan`), а не узлами LangGraph.
+3. Interactive: убрать `config.agent_loop` из `session_runtime` (агент — единственный
+   интерактивный рантайм), мигрировать старые строки `runtime="graph"` в `agent`
+   после дренажа.
+4. Удалить `loom/core/agent_graph.py`, `loom/app/session_graph.py`,
+   `make_checkpointer`/SqliteSaver и маркер `graph`; переписать/удалить тесты
+   графа на тесты PlanService.
+5. Полный прогон, визуальные проверки не затрагиваются, коммит.
+
+- [ ] Тест: reproduce и chain идут через PlanService без LangGraph.
+- [ ] Тест: `session_runtime` не возвращает graph для новых сессий.
+- [ ] Удаление файлов и тестов графа, зелёный прогон, коммит.
 
 ### Task 8: Reference-шаг плана
 **Files:** loom/execution/models.py, loom/execution/compiler.py, loom/execution/service.py,

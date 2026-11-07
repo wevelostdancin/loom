@@ -163,6 +163,14 @@ was started.
 - Durable SQLite store (WAL), queue worker and batch API.
 - SSE progress streaming with replay (`Last-Event-ID` / `?after=`) and keep-alive.
 - Self-healing v0: memory doubling up to 64 GB, missing index and version-mismatch strategies.
+- Paged file tools (`read_file` offset/limit, `edit_file`) and a read-only research subagent
+  (`delegate_research`) that keeps raw literature and database traffic out of the main context.
+- Cross-session memory with FTS5 search; `domain_insight` / `dataset_lesson` memories keep the
+  session and run that produced them.
+- `pin_reference` pins a PLACEHOLDER reference from a local file or the registry locator as one
+  approved step.
+- Structured programmatic tool calling: `tools.<name>()` returns `.data` / `.ok`, and
+  `tools.parallel()` runs up to four calls with per-call error isolation.
 
 **Trust and evidence**
 
@@ -174,8 +182,10 @@ was started.
 
 **User interface and operations**
 
-- React SPA served by `loom serve` at `/`, with transcript, live graph, HITL cards, report, cost,
-  batches, pipelines, history, inbox and data picker.
+- React SPA served by `loom serve` at `/`, with a three-panel workbench (transcript, session
+  inspector, composer), HITL cards, report, cost, batches, pipelines, history, inbox and data picker.
+- The report opens with a provenance passport (mode, pipeline, RO-Crate, trace) and the session has
+  an overview timeline.
 - Optional on-demand assistant for experiment design and biological interpretation.
 - Projection of historical runtime ranges per pipeline.
 - JSON logging, request ids and a Prometheus `/metrics` endpoint.
@@ -1129,7 +1139,7 @@ Makefile                    # init / up / down / logs / check / open / demo / te
 
 - **References need pinning** — `loom references pin/verify` records real `sha256` checksums
   ([docs/references-pinning.md](docs/references-pinning.md)); until an operator pins them, runs that
-  require a reference are blocked.
+  require a reference are blocked. The agent can pin one from a session with `pin_reference`.
 - **No object storage** — only the local artifact store; MinIO/S3 is not implemented.
 - **SQLite, one shared connection** — [`loom/server/store.py`](loom/server/store.py) holds one
   `sqlite3.connect` handle guarded by a process-local lock. WAL lets the compose `api` + `worker` pair
@@ -1146,6 +1156,9 @@ Makefile                    # init / up / down / logs / check / open / demo / te
 - **Shell off by default** — the agent's `bash` tool is gated by `LOOM_AGENT_SHELL` (`ask` requires an
   operator approval per command, `on` allows non-hardline commands); every executed command is
   journaled into the run record and the RO-Crate. R execution is not implemented.
+- **Legacy graph runtime** — interactive sessions run on the agent loop; `LOOM_AGENT_LOOP=0` still
+  selects the LangGraph path while the deterministic chain/reproduce driver is ported to
+  `PlanService` (tracked in the roadmap).
 - **Not implemented** — pipeline chaining (`follow_up` must be `null`), a real-paper tool-defaults
   registry, an embedding-retrieval selector, OAuth, DOI minting, diagnostic reports, threshold
   calibration, an R SDK, Postgres-backed workflows, MCP wired into the graph, and cloud executors
@@ -1159,6 +1172,7 @@ Makefile                    # init / up / down / logs / check / open / demo / te
 
 **Near term**
 
+- Remove the legacy LangGraph runtime once chains and reproduce run on `PlanService`.
 - Pin real `sha256` values and `source_release` entries in the reference registry.
 - Validate the remaining core pipelines against their pinned nf-core revisions.
 - Finish the first real-provider end-to-end run and publish its evidence.
