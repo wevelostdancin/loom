@@ -548,7 +548,9 @@ export function App() {
 
   const composer =
     view === "sessions" && state.currentId && state.tab === "transcript" ? (
-      fold.pending || status === "running" || status === "pending" ? (
+      // A live drive (running/paused) mounts the Composer with its flow
+      // controls (spec §1.2: pause/steer/rewind while the drive is going).
+      fold.pending || status === "pending" ? (
         <div className="composer-wrap">
           <div className="composer-lock">
             {fold.pending

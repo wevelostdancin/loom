@@ -564,3 +564,87 @@ def test_a_repeated_batch_stops_and_answers_every_call(tmp_path: Path) -> None:
     assert [entry.tool_call_id for entry in written] == ["call_1", "call_2", "call_3"]
     assert all("not executed" in entry.content for entry in written)
     assert "repeated 3 times" in written[-1].content
+
+
+def test_steer_messages_become_user_turns_at_the_step_boundary(tmp_path: Path) -> None:
+    """Spec §1.2: a queued operator message is a user turn before the next call."""
+    from loom.agent.transcript import USER, TranscriptEntry
+
+    written: list[TranscriptEntry] = []
+    seen: list[list[str]] = []
+    queue: list[str] = []
+
+    def decide(observations: list[str]) -> ModelDecision:
+        seen.append([entry.content for entry in written])
+        if len(seen) == 1:
+            queue.append("считай только образец S1")  # the operator steers mid-step
+            return ModelDecision(
+                thought="запишу",
+                tool="write_file",
+                arguments={"path": "a.txt", "content": "x"},
+                tool_call_id="call_1",
+            )
+        return ModelDecision(thought="готово", final="ответ")
+
+    def steer() -> list[str]:
+        items, queue[:] = list(queue), []
+        return items
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=10),
+        steer=steer,
+        on_message=written.extend,
+    )
+
+    assert run.stop is AgentStop.FINAL
+    # The tool answer of the first step comes first, then the steer user turn,
+    # and only then the model is asked again: the order the operator wrote it.
+    assert [entry.role for entry in written] == ["tool", USER]
+    assert written[0].tool_call_id == "call_1"
+    assert written[1].content == "считай только образец S1"
+    assert seen[0] == []
+    assert seen[1] == [written[0].content, "считай только образец S1"]
+
+
+def test_pause_before_stops_at_the_boundary_and_a_resume_continues_the_counters(
+    tmp_path: Path,
+) -> None:
+    """Spec §1.2: pause keeps the LoopState; the resumed run continues it."""
+    pause = {"on": False}
+    counter = {"n": 0}
+
+    def decide(observations: list[str]) -> ModelDecision:
+        counter["n"] += 1
+        if counter["n"] == 1:
+            pause["on"] = True  # the operator pauses during the first step
+            return ModelDecision(
+                thought="шаг",
+                tool="write_file",
+                arguments={"path": "one.txt", "content": "1"},
+            )
+        return ModelDecision(thought="готово", final="ответ")
+
+    first = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=10),
+        pause_before=lambda current: pause["on"],
+    )
+
+    assert first.stop is AgentStop.PAUSED
+    assert first.state is not None and first.state.steps == 1
+
+    pause["on"] = False
+    second = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=10),
+        state=first.state,
+        pause_before=lambda current: pause["on"],
+    )
+
+    assert second.stop is AgentStop.FINAL
+    assert second.final == "ответ"
+    assert second.steps == 2  # continued from 1, not restarted

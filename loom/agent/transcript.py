@@ -157,6 +157,21 @@ class TranscriptStore:
                 seqs.append(seq)
         return seqs
 
+    def truncate(self, session_id: str, keep_through_seq: int) -> int:
+        """Drop every entry after ``keep_through_seq``; return how many went.
+
+        Rewind (spec §1.2) only cuts at a user-turn boundary the caller picked,
+        so a kept tool call keeps its answers and the remaining history stays
+        provider-valid. Side effects are not rolled back -- the durable
+        transcript is the conversation, the run ledger is the execution truth.
+        """
+        with self._store.write_transaction() as conn:
+            cursor = conn.execute(
+                "DELETE FROM agent_messages WHERE session_id = ? AND seq > ?",
+                (session_id, keep_through_seq),
+            )
+        return int(cursor.rowcount or 0)
+
     def load(self, session_id: str) -> list[TranscriptEntry]:
         """Every stored entry of the session, oldest first (empty when none)."""
         with self._store.locked() as conn:

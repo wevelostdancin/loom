@@ -1124,19 +1124,18 @@ class SessionStore:
             for row in rows
         ]
 
-    def add_memory(
-        self, text: str, kind: str, session_id: str | None = None
-    ) -> int:
+    def add_memory(self, text: str, kind: str, session_id: str | None = None) -> int:
         """Store one durable memory fact; return its id."""
         if kind not in MEMORY_KINDS:
-            raise ValueError(f"unknown memory kind {kind!r}: expected one of {sorted(MEMORY_KINDS)}")
+            raise ValueError(
+                f"unknown memory kind {kind!r}: expected one of {sorted(MEMORY_KINDS)}"
+            )
         text = text.strip()
         if not text:
             raise ValueError("memory text is empty")
         with self.write_transaction() as conn:
             cursor = conn.execute(
-                "INSERT INTO memories (session_id, kind, text, created_at)"
-                " VALUES (?, ?, ?, ?)",
+                "INSERT INTO memories (session_id, kind, text, created_at) VALUES (?, ?, ?, ?)",
                 (session_id, kind, text, _now()),
             )
         return int(cursor.lastrowid or 0)

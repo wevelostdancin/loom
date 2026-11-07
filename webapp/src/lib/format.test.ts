@@ -17,8 +17,9 @@ import {
 describe("format helpers", () => {
   it("labels every lifecycle status", () => {
     expect(STATUS_LABEL.waiting_hitl).toBe("ждёт подтверждения");
+    expect(STATUS_LABEL.paused).toBe("на паузе");
     expect(STATUS_LABEL.refused).toBe("отказ");
-    expect(Object.keys(STATUS_LABEL)).toHaveLength(7);
+    expect(Object.keys(STATUS_LABEL)).toHaveLength(8);
     expect(STATUS_TONE.refused).toBe("idle");
   });
 

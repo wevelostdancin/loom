@@ -6,7 +6,7 @@ session (journal, SSE): the loop itself knows nothing about sqlite.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +59,7 @@ def run_agent_session(
     state: LoopState | None = None,
     pause_before: Callable[[LoopState], bool] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    steer: Callable[[], Sequence[str]] | None = None,
     on_message: MessageSink | None = None,
     on_state: Callable[[LoopState], None] | None = None,
     before_tool: Callable[[ModelDecision], None] | None = None,
@@ -135,6 +136,7 @@ def run_agent_session(
         state=state,
         pause_before=pause_before,
         should_stop=should_stop,
+        steer=steer,
         on_message=on_message,
         on_state=on_state,
         before_tool=before_tool,

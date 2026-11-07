@@ -9,6 +9,8 @@ export type SessionStatus =
   | "pending"
   | "running"
   | "waiting_hitl"
+  // Operator pause (spec §1.2): stopped at a step boundary, resumable.
+  | "paused"
   | "done"
   | "failed"
   | "refused"
@@ -392,6 +394,21 @@ export interface RetentionManifest {
 }
 
 export interface TaskAcceptance {
+  status: string;
+}
+
+/** POST /sessions/{id}/pause: "pausing" until the drive reaches a boundary. */
+export interface PauseResult {
+  status: "pausing" | "paused";
+}
+
+/** POST /sessions/{id}/steer: the message is queued for the next step. */
+export interface SteerResult {
+  queued: boolean;
+}
+
+/** POST /sessions/{id}/rewind: the transcript was cut and the drive re-runs. */
+export interface RewindResult {
   status: string;
 }
 

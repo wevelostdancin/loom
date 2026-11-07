@@ -82,7 +82,11 @@ from loom.server.assistant import build_assistant_router
 from loom.server.events import format_sse
 from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
 from loom.server.pilot import build_pilot_public_router, build_pilot_router
-from loom.server.runner_service import SessionRunnerService, session_runtime
+from loom.server.runner_service import (
+    STEERABLE_STATUSES,
+    SessionRunnerService,
+    session_runtime,
+)
 from loom.server.store import SessionStore
 from loom.server.web_ui import (
     MAX_SEQ,
@@ -426,6 +430,32 @@ class ContinueRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     task_text: str
+
+
+class PauseResponse(BaseModel):
+    """The drive stops at the next step boundary (spec §1.2)."""
+
+    status: str = "pausing"
+
+
+class SteerRequest(BaseModel):
+    """One operator message queued for the next step boundary (spec §1.2)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+
+
+class SteerResponse(BaseModel):
+    """The message is queued: it becomes a user turn at the next step."""
+
+    queued: bool = True
+
+
+class RewindResponse(BaseModel):
+    """The conversation rewound to the last user turn; the drive re-runs."""
+
+    status: str = "running"
 
 
 class LlmSettingsRequest(BaseModel):
@@ -1481,8 +1511,25 @@ def create_app(
         dependencies=secure,
     )
     async def continue_session(session_id: str, request: ContinueRequest) -> TaskAccepted:
-        """Append a follow-up turn to a finished agent session (one dialogue)."""
-        _get_session(app, session_id)
+        """Append a follow-up turn to a finished agent session (one dialogue).
+
+        A live session takes the same message as a queued steer (spec §1.2): it
+        is delivered as a user turn at the next step boundary instead of being
+        rejected with 409.
+        """
+        session = _get_session(app, session_id)
+        if session["status"] in STEERABLE_STATUSES:
+            try:
+                app.state.service.queue_message(session_id, request.task_text)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            app.state.store.add_audit(
+                app.state.config.actor,
+                "session.steer",
+                session_id,
+                "queued via /messages",
+            )
+            return TaskAccepted(status="queued")
         try:
             app.state.service.continue_session(session_id, request.task_text)
         except ValueError as exc:
@@ -1494,6 +1541,88 @@ def create_app(
             "follow-up",
         )
         return TaskAccepted()
+
+    # -- flow control (spec section 1.2: pause / steer / rewind) ------------------
+
+    @app.post(
+        "/sessions/{session_id}/pause",
+        response_model=PauseResponse,
+        dependencies=secure,
+    )
+    async def pause_session(session_id: str) -> PauseResponse:
+        """Pause the drive at the next step boundary (the state is kept)."""
+        _get_session(app, session_id)
+        try:
+            status = app.state.service.pause_session(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "session.pause",
+            session_id,
+            f"status={status}",
+        )
+        return PauseResponse(status=status)
+
+    @app.post(
+        "/sessions/{session_id}/resume",
+        response_model=ResumeResponse,
+        dependencies=secure,
+    )
+    async def resume_session(session_id: str) -> ResumeResponse:
+        """Continue a paused drive from its kept LoopState."""
+        _get_session(app, session_id)
+        try:
+            app.state.service.resume_session(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "session.resume",
+            session_id,
+            "resumed",
+        )
+        return ResumeResponse()
+
+    @app.post(
+        "/sessions/{session_id}/steer",
+        response_model=SteerResponse,
+        dependencies=secure,
+    )
+    async def steer(session_id: str, request: SteerRequest) -> SteerResponse:
+        """Queue an operator message: a user turn at the next step boundary."""
+        _get_session(app, session_id)
+        try:
+            app.state.service.queue_message(session_id, request.text)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "session.steer",
+            session_id,
+            "queued",
+        )
+        return SteerResponse()
+
+    @app.post(
+        "/sessions/{session_id}/rewind",
+        response_model=RewindResponse,
+        dependencies=secure,
+    )
+    async def rewind(session_id: str) -> RewindResponse:
+        """Cut the transcript to the last user turn and restart the drive."""
+        _get_session(app, session_id)
+        try:
+            status = app.state.service.rewind_session(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "session.rewind",
+            session_id,
+            "rewound to the last user turn",
+        )
+        return RewindResponse(status=status)
 
     @app.get("/sessions/{session_id}/events", dependencies=secure)
     async def session_events(

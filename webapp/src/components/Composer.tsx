@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import type { AgentMode } from "../api/types";
 import { AGENT_MODES, AGENT_MODE_HINT, AGENT_MODE_LABEL } from "../lib/mode";
+import { actions, useAppState } from "../store/appStore";
 import { DataPicker } from "./DataPicker";
 import { Icon } from "./Icons";
 
@@ -32,7 +33,16 @@ export function Composer({
   const [value, setValue] = useState(initialValue);
   const [dataDir, setDataDir] = useState<string | null>(null);
   const [picker, setPicker] = useState(false);
+  // Rewind asks once, inline: the second click is the confirmation (no dialog).
+  const [confirmRewind, setConfirmRewind] = useState(false);
+  const confirmTimer = useRef<number | null>(null);
   const ref = useRef<HTMLTextAreaElement | null>(null);
+  const app = useAppState();
+
+  // The flow controls exist only while a drive is going (the DSH pattern):
+  // pause/resume/steer/rewind have nothing to act on otherwise.
+  const status = app.current?.session.status;
+  const driveActive = app.currentId != null && (status === "running" || status === "paused");
 
   useEffect(() => {
     const textarea = ref.current;
@@ -47,14 +57,36 @@ export function Composer({
     return () => window.clearTimeout(timer);
   }, [autoFocus]);
 
+  useEffect(
+    () => () => {
+      if (confirmTimer.current !== null) window.clearTimeout(confirmTimer.current);
+    },
+    [],
+  );
+
   const canSubmit = value.trim().length > 0 && !busy && !disabled;
 
   const submit = async () => {
     const text = value.trim();
     if (!text || !canSubmit) return;
-    const accepted = await onSend({ dataDir: dataDir ?? undefined, taskText: text, agentMode });
+    // While the drive runs the composer is the steer channel: the message is
+    // queued and becomes a user turn at the next step boundary.
+    const accepted = driveActive
+      ? await actions.steerSession(text)
+      : await onSend({ dataDir: dataDir ?? undefined, taskText: text, agentMode });
     // Keep the draft on failure: an expired session must not destroy it.
     if (accepted) setValue("");
+  };
+
+  const toggleRewind = () => {
+    if (confirmRewind) {
+      setConfirmRewind(false);
+      void actions.rewindSession();
+      return;
+    }
+    setConfirmRewind(true);
+    if (confirmTimer.current !== null) window.clearTimeout(confirmTimer.current);
+    confirmTimer.current = window.setTimeout(() => setConfirmRewind(false), 4000);
   };
 
   return (
@@ -71,8 +103,12 @@ export function Composer({
           value={value}
           rows={1}
           disabled={disabled}
-          placeholder="Опишите задачу или укажите папку с данными…"
-          aria-label="Текст задачи"
+          placeholder={
+            driveActive
+              ? "Уточнение для агента — приму на следующем шаге…"
+              : "Опишите задачу или укажите папку с данными…"
+          }
+          aria-label={driveActive ? "Сообщение агенту" : "Текст задачи"}
           aria-describedby="composer-hint"
           onChange={(event) => setValue(event.target.value)}
           onKeyDown={(event) => {
@@ -82,7 +118,7 @@ export function Composer({
             }
           }}
         />
-        {dataDir ? (
+        {dataDir && !driveActive ? (
           <div className="composer-data">
             <Icon name="folder" size={14} />
             <span className="mono">{dataDir}</span>
@@ -98,42 +134,80 @@ export function Composer({
         ) : null}
         <div className="composer-tools">
           <div className="composer-tools-left">
-            {onAgentMode ? (
-              <div className="segmented composer-mode" role="group" aria-label="Режим агента">
-                {AGENT_MODES.map((mode) => (
+            {driveActive ? (
+              <>
+                {status === "running" ? (
                   <button
-                    key={mode}
                     type="button"
-                    data-active={agentMode === mode}
-                    aria-pressed={agentMode === mode}
-                    title={AGENT_MODE_HINT[mode]}
-                    onClick={() => onAgentMode(mode)}
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => void actions.pauseSession()}
                   >
-                    {AGENT_MODE_LABEL[mode]}
+                    Пауза
                   </button>
-                ))}
-              </div>
-            ) : null}
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => setPicker(true)}
-              title="Выбрать смонтированный каталог с данными"
-            >
-              <Icon name="folder" size={14} /> Данные
-            </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => void actions.resumeSession()}
+                  >
+                    Продолжить
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  aria-pressed={confirmRewind}
+                  onClick={toggleRewind}
+                >
+                  <Icon name="retry" size={14} />
+                  {confirmRewind ? "Подтвердите возврат" : "Вернуться к сообщению"}
+                </button>
+                {app.steerQueued > 0 ? (
+                  <span className="composer-hint">{app.steerQueued} в очереди</span>
+                ) : null}
+              </>
+            ) : (
+              <>
+                {onAgentMode ? (
+                  <div className="segmented composer-mode" role="group" aria-label="Режим агента">
+                    {AGENT_MODES.map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        data-active={agentMode === mode}
+                        aria-pressed={agentMode === mode}
+                        title={AGENT_MODE_HINT[mode]}
+                        onClick={() => onAgentMode(mode)}
+                      >
+                        {AGENT_MODE_LABEL[mode]}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setPicker(true)}
+                  title="Выбрать смонтированный каталог с данными"
+                >
+                  <Icon name="folder" size={14} /> Данные
+                </button>
+              </>
+            )}
           </div>
           <span className="composer-hint" id="composer-hint">
-            ↵ отправить · ⇧↵ строка
+            {driveActive ? "приму на следующем шаге · ↵ отправить" : "↵ отправить · ⇧↵ строка"}
           </span>
           <button
             type="submit"
             className="btn btn-primary btn-sm composer-send"
             disabled={!canSubmit}
-            aria-label="Запустить"
+            aria-label={driveActive ? "Отправить в очередь" : "Запустить"}
           >
             <Icon name="send" size={14} />
-            <span className="btn-label">{busy ? "Запускаю…" : "Запустить"}</span>
+            <span className="btn-label">
+              {driveActive ? "В очередь" : busy ? "Запускаю…" : "Запустить"}
+            </span>
           </button>
         </div>
       </form>

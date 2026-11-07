@@ -1,11 +1,19 @@
-"""Follow-up conversation route: only a finished agent session accepts a turn."""
+"""Follow-up conversation route: only a finished agent session accepts a turn.
+
+A live session takes the same message as a queued steer (spec §1.2): it is
+delivered as a user turn at the next step boundary of the drive.
+"""
 
 from __future__ import annotations
+
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
 
 import loom.server.api as api_module
+from loom.agent.loop import ModelDecision
+from loom.agent.transcript import TranscriptStore
 from loom.core.config import LoomConfig
 from loom.server.api import create_app
 
@@ -47,3 +55,55 @@ def test_a_graph_session_is_not_a_conversation(client: TestClient) -> None:
 
     assert response.status_code == 409
     assert "only agent sessions" in response.json()["detail"]
+
+
+def test_a_message_during_the_drive_is_queued_and_delivered_at_the_next_step(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec §1.2: a running session queues the message; the next step reads it."""
+    service = client.app.state.service
+    store = client.app.state.store
+    store.create_session(
+        "s2",
+        source="test",
+        task_text="привет",
+        mode="explore",
+        agent_mode="auto",
+        runtime="agent",
+    )
+    store.update_status("s2", "running")
+    entered, release = threading.Event(), threading.Event()
+    counter = {"n": 0}
+
+    def decide(observations: list[str]) -> ModelDecision:
+        index = counter["n"]
+        counter["n"] += 1
+        if index == 0:
+            entered.set()
+            assert release.wait(timeout=10)
+            return ModelDecision(
+                thought="шаг",
+                tool="write_file",
+                arguments={"path": "one.txt", "content": "1"},
+            )
+        return ModelDecision(thought="готово", final="ответ")
+
+    monkeypatch.setattr(service, "_build_decider", lambda session_id, task, registry: decide)
+    service._submit("s2", "start")
+    assert entered.wait(timeout=10)
+
+    response = client.post("/sessions/s2/messages", json={"task_text": "считай только R1"})
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "queued"
+    assert store.get_fact("s2", "steer_queue")["messages"] == ["считай только R1"]
+    release.set()
+    service.wait("s2", timeout=10)
+    assert store.get_session("s2")["status"] == "done"
+
+    entries = TranscriptStore(store).load("s2")
+    assert [(entry.role, entry.content) for entry in entries] == [
+        ("user", "считай только R1"),
+    ]
+    # The queue drained at the step boundary: nothing waits for the next one.
+    assert store.get_fact("s2", "steer_queue")["messages"] == []

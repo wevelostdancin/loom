@@ -21,7 +21,7 @@ from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS, apply_output_budget
 from loom.agent.policy import ApprovalRequired, EffectPolicy, PolicyAction, PolicyDecision
 from loom.agent.tools.ask import QuestionRequired
 from loom.agent.tools.base import TOOL_ERROR, ToolDispatcher, ToolRegistry, ToolResult, ToolSpec
-from loom.agent.transcript import TOOL, TranscriptEntry
+from loom.agent.transcript import TOOL, USER, TranscriptEntry
 
 __all__ = [
     "MAX_PARALLEL_TOOL_CALLS",
@@ -201,6 +201,7 @@ def run_loop(
     state: LoopState | None = None,
     pause_before: Callable[[LoopState], bool] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    steer: Callable[[], Sequence[str]] | None = None,
     dispatcher: ToolDispatcher | None = None,
     on_message: Callable[[Sequence[TranscriptEntry]], None] | None = None,
     before_tool: Callable[[ModelDecision], None] | None = None,
@@ -215,6 +216,9 @@ def run_loop(
 
     ``state`` resumes a paused run; ``pause_before`` asks whether to stop before
     the next model call (manual mode pauses after every executed step).
+    ``steer`` drains operator messages queued while the drive ran: each one is
+    persisted as a user turn at the step boundary, before the next model call
+    (spec §1.2), so the correction is durable history the model reads next.
     ``dispatcher`` is the single tool invocation point (validated arguments in,
     structured ToolResult out); the loop never touches ``spec.run``.
     """
@@ -398,12 +402,12 @@ def run_loop(
                     "kind": "stop",
                     "action": "paused",
                     "outcome": "paused",
-                    "rationale": "manual mode: waiting for the human",
+                    "rationale": "paused at the step boundary: waiting for the operator",
                 }
             )
             return AgentRun(
                 stop=AgentStop.PAUSED,
-                reason="manual mode paused after the last step",
+                reason="paused at the last step boundary",
                 steps=budget.steps,
                 observations=tuple(observations),
                 state=checkpoint(),
@@ -412,6 +416,16 @@ def run_loop(
             budget.check()
         except BudgetExceeded as exc:
             return stop(AgentStop.BUDGET, exc.reason)
+
+        if steer is not None:
+            # Steer (spec §1.2): messages the operator queued while the drive
+            # ran become user turns here -- at the step boundary, before the
+            # next model call -- so the history stays paired and the model
+            # reads the correction in the order the operator wrote it.
+            for text in steer():
+                message = str(text).strip()
+                if message and on_message is not None:
+                    on_message([TranscriptEntry(role=USER, content=message)])
 
         reserved = 0.0
         if estimate_cost is not None:

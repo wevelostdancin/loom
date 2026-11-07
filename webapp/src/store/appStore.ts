@@ -113,6 +113,8 @@ export interface AppState {
   cost: CostSummary | null;
   artifacts: ArtifactItem[];
   toasts: Toast[];
+  /** Quiet counter of operator messages waiting for the next step (steer). */
+  steerQueued: number;
 }
 
 const initial: AppState = {
@@ -146,6 +148,7 @@ const initial: AppState = {
   cost: null,
   artifacts: [],
   toasts: [],
+  steerQueued: 0,
 };
 
 let state: AppState = initial;
@@ -500,6 +503,7 @@ export const actions = {
       artifacts: [],
       tab: "transcript",
       sidebarOpen: false,
+      steerQueued: 0,
     });
   },
 
@@ -565,6 +569,7 @@ export const actions = {
         loadingSession: false,
         artifacts: detail.artifacts,
         cost: detail.cost,
+        steerQueued: 0,
       });
       // After a truncated replay the stream still has to run: it delivers the
       // skipped tail (and, for a terminal session, the final verdict/done).
@@ -612,6 +617,9 @@ export const actions = {
         // is still open produces no further graph frames, so any progress
         // frame is proof that it was resolved elsewhere (another tab, CLI).
         const fold = foldEvents(events, nextPendingSeed(previous.fold?.pending, event.kind));
+        // A new step means the drive passed a boundary: the steer queue drained
+        // before that model call, so nothing is waiting anymore.
+        const steerQueued = event.kind === "agent_step" ? 0 : previous.steerQueued;
         const status: SessionStatus =
           event.kind === "done"
             ? doneStatus(event.payload, fold.error)
@@ -629,6 +637,7 @@ export const actions = {
           lastSeq: event.seq,
           current,
           connected: true,
+          steerQueued,
         });
       },
       onClose: (reason) => {
@@ -753,7 +762,12 @@ export const actions = {
 
   async continueSession(sessionId: string, taskText: string): Promise<boolean> {
     try {
-      await api.continueSession(sessionId, taskText);
+      const accepted = await api.continueSession(sessionId, taskText);
+      if (accepted.status === "queued") {
+        // A live session takes the message at its next step: quiet, no toast.
+        set((previous) => ({ steerQueued: previous.steerQueued + 1 }));
+        return true;
+      }
       await actions.refreshDetail();
       await actions.refreshSessions();
       if (!getState().connected) actions.connect(sessionId);
@@ -761,6 +775,82 @@ export const actions = {
       return true;
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), "error");
+      return false;
+    }
+  },
+
+  // -- flow control (spec §1.2): silent, the transcript is the feedback ------
+
+  async pauseSession(): Promise<void> {
+    const sessionId = getState().currentId;
+    if (!sessionId) return;
+    try {
+      await api.pauseSession(sessionId);
+      // The drive stops at the next step boundary: poll quietly until the
+      // durable status catches up (there is no event for a stop boundary).
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        await actions.refreshDetail();
+        if (getState().current?.session.status === "paused") return;
+        await new Promise((resolve) => setTimeout(resolve, 700));
+      }
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) expireSession();
+    }
+  },
+
+  async resumeSession(): Promise<boolean> {
+    const sessionId = getState().currentId;
+    if (!sessionId) return false;
+    try {
+      await api.resumeSession(sessionId);
+      set((previous) => ({
+        current: previous.current
+          ? {
+              ...previous.current,
+              session: { ...previous.current.session, status: "running" },
+            }
+          : previous.current,
+      }));
+      if (!getState().connected) actions.connect(sessionId);
+      return true;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) expireSession();
+      return false;
+    }
+  },
+
+  async steerSession(text: string): Promise<boolean> {
+    const sessionId = getState().currentId;
+    if (!sessionId) return false;
+    try {
+      await api.steerSession(sessionId, text);
+      set((previous) => ({ steerQueued: previous.steerQueued + 1 }));
+      return true;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) expireSession();
+      return false;
+    }
+  },
+
+  async rewindSession(): Promise<boolean> {
+    const sessionId = getState().currentId;
+    if (!sessionId) return false;
+    try {
+      await api.rewindSession(sessionId);
+      set((previous) => ({
+        steerQueued: 0,
+        current: previous.current
+          ? {
+              ...previous.current,
+              session: { ...previous.current.session, status: "running" },
+            }
+          : previous.current,
+      }));
+      await actions.refreshDetail();
+      await actions.refreshSessions();
+      return true;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) expireSession();
       return false;
     }
   },

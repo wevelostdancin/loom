@@ -57,7 +57,19 @@ def test_update_status_rejects_invalid(store: SessionStore) -> None:
     with pytest.raises(ValueError, match="unknown session"):
         store.update_status("nope", "running")
     assert (
-        frozenset({"pending", "running", "waiting_hitl", "done", "failed", "cancelled", "refused"})
+        frozenset(
+            {
+                "pending",
+                "running",
+                "waiting_hitl",
+                # Operator pause (spec §1.2): stopped at a step boundary.
+                "paused",
+                "done",
+                "failed",
+                "cancelled",
+                "refused",
+            }
+        )
         == SESSION_STATUSES
     )
 

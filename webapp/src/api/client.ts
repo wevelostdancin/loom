@@ -21,6 +21,9 @@ import type {
   PipelineRequestInput,
   PipelineRequestResult,
   PilotStatus,
+  PauseResult,
+  RewindResult,
+  SteerResult,
   RetentionManifest,
   SessionDetail,
   DataListing,
@@ -155,6 +158,21 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ task_text: taskText }),
     }),
+
+  pauseSession: (id: string) =>
+    request<PauseResult>(`/sessions/${encodeURIComponent(id)}/pause`, { method: "POST" }),
+
+  resumeSession: (id: string) =>
+    request<{ status: string }>(`/sessions/${encodeURIComponent(id)}/resume`, { method: "POST" }),
+
+  steerSession: (id: string, text: string) =>
+    request<SteerResult>(`/sessions/${encodeURIComponent(id)}/steer`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+
+  rewindSession: (id: string) =>
+    request<RewindResult>(`/sessions/${encodeURIComponent(id)}/rewind`, { method: "POST" }),
 
   llmSettings: () => request<LlmSettingsView>("/settings/llm"),
 

@@ -377,3 +377,128 @@ describe("HITL approve body", () => {
     });
   });
 });
+
+describe("flow control (pause / steer / rewind)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  /** A closed empty SSE stream: the session has no live frames to deliver. */
+  function sse(): Response {
+    return new Response(new ReadableStream({ start: (c) => c.close() }), {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+
+  it("queues a steer message quietly and counts it", async () => {
+    const { actions, getState } = await import("./appStore");
+    let body: unknown = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/events")) return sse();
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.includes("/steer")) {
+          body = JSON.parse(String(init?.body ?? "{}"));
+          return json({ queued: true });
+        }
+        if (url.endsWith("/sessions/A")) return json(detail("A", "running"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    await actions.openSession("A");
+    // This check is about the action: drop stray toasts from earlier tests.
+    for (const item of getState().toasts) actions.dismissToast(item.id);
+
+    const sent = await actions.steerSession("считай только S1");
+
+    expect(sent).toBe(true);
+    expect(body).toEqual({ text: "считай только S1" });
+    expect(getState().steerQueued).toBe(1);
+    expect(getState().toasts).toEqual([]); // silent: the counter is the feedback
+  });
+
+  it("treats a queued follow-up as a steer, not a toast", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events")) return sse();
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.includes("/messages")) return json({ status: "queued" });
+        if (url.endsWith("/sessions/A")) return json(detail("A", "running"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    await actions.openSession("A");
+    for (const item of getState().toasts) actions.dismissToast(item.id);
+
+    const sent = await actions.continueSession("A", "ещё уточнение");
+
+    expect(sent).toBe(true);
+    expect(getState().steerQueued).toBe(1);
+    expect(getState().toasts).toEqual([]);
+  });
+
+  it("resumes a paused drive and flips the local status", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events")) return sse();
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.includes("/resume")) return json({ status: "resumed" });
+        if (url.endsWith("/sessions/A")) return json(detail("A", "paused"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    await actions.openSession("A");
+    expect(getState().current?.session.status).toBe("paused");
+    for (const item of getState().toasts) actions.dismissToast(item.id);
+
+    const resumed = await actions.resumeSession();
+
+    expect(resumed).toBe(true);
+    expect(getState().current?.session.status).toBe("running");
+    expect(getState().toasts).toEqual([]);
+  });
+
+  it("pauses until the durable status says the drive stopped", async () => {
+    const { actions, getState } = await import("./appStore");
+    let pauseCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events")) return sse();
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.includes("/pause")) {
+          pauseCalls += 1;
+          return json({ status: pauseCalls === 1 ? "pausing" : "paused" });
+        }
+        if (url.endsWith("/sessions/A")) return json(detail("A", "paused"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    await actions.openSession("A");
+    for (const item of getState().toasts) actions.dismissToast(item.id);
+
+    await actions.pauseSession();
+
+    expect(getState().current?.session.status).toBe("paused");
+    expect(getState().toasts).toEqual([]);
+  });
+});

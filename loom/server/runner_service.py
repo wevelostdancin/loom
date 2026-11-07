@@ -159,6 +159,13 @@ _MODE_START = "start"
 _MODE_RESUME = "resume"
 _MODE_REJECT = "reject"
 
+#: Live session states that take a queued operator message (spec §1.2 steer):
+#: delivered as a user turn at the next step boundary of the drive.
+STEERABLE_STATUSES = frozenset({"running", "paused", "waiting_hitl"})
+
+#: How long rewind waits for the current drive to stop at a boundary.
+_REWIND_STOP_S = 30.0
+
 #: Hard cap on graph super-steps: LangGraph's own default (10007 in current
 #: releases) would let a misbehaving loop pay for thousands of LLM calls.
 _GRAPH_RECURSION_LIMIT = 200
@@ -592,6 +599,11 @@ class SessionRunnerService:
         # (two threads share the same owner and boot identity).
         self._driving: set[str] = set()
         self._driving_guard = threading.Lock()
+        # Task 5 flow control (spec §1.2): the operator pause the loop honors at
+        # the next step boundary, and the steer queue mutex (the fact is a
+        # read-modify-write shared by the API thread and the drive thread).
+        self._pause_requested: set[str] = set()
+        self._steer_lock = threading.Lock()
 
     # -- public API ------------------------------------------------------------
 
@@ -843,6 +855,173 @@ class SessionRunnerService:
                 return
             self.store.update_status(session_id, "running")
             self._submit(session_id, _MODE_REJECT, reject_comment=comment)
+
+    # -- flow control (spec section 1.2: pause / steer / rewind) ------------------
+
+    def pause_session(self, session_id: str) -> str:
+        """Pause the drive at the next step boundary (spec §1.2).
+
+        The loop keeps its LoopState and the durable transcript: a resume
+        continues the same drive with the same counters. The request is a flag
+        the running loop honors before its next model call; with no live drive
+        (a crash window) the session is already at a boundary and flips at once.
+
+        Returns:
+            "pausing" while the drive is still draining, "paused" otherwise.
+
+        Raises:
+            ValueError: Unknown session, not an agent session, or not running.
+
+        """
+        with self._session_lock(session_id):
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise ValueError(f"unknown session: {session_id}")
+            if _runtime_of(session) != "agent":
+                raise ValueError("only agent sessions support pause/resume")
+            status = str(session.get("status") or "")
+            if status == "paused":
+                return "paused"
+            if status != "running":
+                raise ValueError(f"session {session_id} is {status!r}, expected 'running'")
+            future = self._futures.get(session_id)
+            if future is not None and not future.done():
+                self._pause_requested.add(session_id)
+                return "pausing"
+            # No live drive here: the session is already between two steps.
+            if str((self.store.get_session(session_id) or {}).get("status")) == "running":
+                self.store.update_status(session_id, "paused")
+            return "paused"
+
+    def resume_session(self, session_id: str) -> None:
+        """Continue a paused drive from its kept LoopState (spec §1.2).
+
+        The same mechanics as a manual-mode resume: the stored state restores
+        the counters and the transcript cursor, and the drive runs on.
+
+        Raises:
+            ValueError: Unknown session, or not paused.
+
+        """
+        with self._session_lock(session_id):
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise ValueError(f"unknown session: {session_id}")
+            status = str(session.get("status") or "")
+            if status != "paused":
+                raise ValueError(f"session {session_id} is {status!r}, expected 'paused'")
+            self._pause_requested.discard(session_id)
+            self.store.update_status(session_id, "running")
+            self._submit(session_id, _MODE_RESUME)
+
+    def queue_message(self, session_id: str, text: str) -> None:
+        """Queue an operator message for the next step boundary (spec §1.2).
+
+        The loop drains the queue before its next model call and appends each
+        message as a user turn in the durable transcript, so the correction is
+        part of the provider history and the turns stay paired.
+
+        Raises:
+            ValueError: Unknown/empty message, or the session cannot take one.
+
+        """
+        message = text.strip()
+        if not message:
+            raise ValueError("the message is empty")
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise ValueError(f"unknown session: {session_id}")
+        status = str(session.get("status") or "")
+        if status not in STEERABLE_STATUSES:
+            raise ValueError(f"session {session_id} is {status!r}: it cannot take messages")
+        with self._steer_lock:
+            stored = self.store.get_fact(session_id, "steer_queue") or {}
+            messages = [str(item) for item in (stored.get("messages") or [])]
+            messages.append(message)
+            self.store.set_fact(session_id, "steer_queue", {"messages": messages})
+
+    def _drain_steer(self, session_id: str) -> list[str]:
+        """Take the queued operator messages for this step boundary (steer)."""
+        with self._steer_lock:
+            stored = self.store.get_fact(session_id, "steer_queue") or {}
+            messages = [str(item).strip() for item in (stored.get("messages") or [])]
+            messages = [item for item in messages if item]
+            if messages:
+                self.store.set_fact(session_id, "steer_queue", {"messages": []})
+            return messages
+
+    def rewind_session(self, session_id: str) -> str:
+        """Rewind the conversation to the last user turn and re-drive (§1.2).
+
+        The durable transcript is the source of truth: everything after the
+        last user message (its whole turn) is dropped, so a tool call keeps its
+        answers and the remaining history is provider-valid. Side effects are
+        NOT rolled back -- runs stay in the ledger -- and the rewound turn gets
+        fresh per-turn counters, exactly like a follow-up turn.
+
+        Returns:
+            The resulting status: "running" (the drive restarted).
+
+        Raises:
+            ValueError: Unknown session, not an agent session, nothing to
+                rewind yet, or the current drive will not stop in time.
+
+        """
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise ValueError(f"unknown session: {session_id}")
+        if _runtime_of(session) != "agent":
+            raise ValueError("only agent sessions can rewind the conversation")
+        status = str(session.get("status") or "")
+        if status in {"pending", "cancelled", "refused"}:
+            raise ValueError(f"session {session_id} is {status!r}: there is nothing to rewind")
+        if status == "running":
+            future = self._futures.get(session_id)
+            if future is None:
+                raise ValueError(
+                    f"session {session_id} is driven by another process: stop it first"
+                )
+            self._pause_requested.add(session_id)
+            try:
+                future.result(timeout=_REWIND_STOP_S)
+            except TimeoutError as exc:
+                raise ValueError(
+                    "the drive is still stopping at its step boundary; try again"
+                ) from exc
+            except Exception:
+                pass  # the drive ended with an error: the rewind still applies
+        transcript = TranscriptStore(self.store)
+        entries = transcript.load(session_id)
+        keep = max((entry.seq for entry in entries if entry.role == USER), default=0)
+        transcript.truncate(session_id, keep)
+        # The rewound turn re-runs from its user message: fresh per-turn
+        # counters and wall clock (continue_session semantics), same plan root.
+        stored = self.store.get_fact(session_id, "agent_state") or {}
+        state = LoopState.from_payload(stored.get("state"))
+        state.steps = 0
+        state.spent_usd = 0.0
+        state.tool_calls = 0
+        state.previous_hash = None
+        state.repeats = 0
+        state.idle = 0
+        state.absolute_deadline_epoch = (
+            time.time() + self.config.agent_max_minutes * 60
+            if self.config.agent_max_minutes > 0
+            else None
+        )
+        payload: dict[str, Any] = {
+            "paused": False,
+            "state": dataclasses.asdict(state),
+            "transcript_seq": keep,
+        }
+        if stored.get("plan") is not None:
+            payload["plan"] = stored["plan"]
+        self.store.set_fact(session_id, "agent_state", payload)
+        self.store.clear_pending(session_id)
+        self._cancelled.discard(session_id)
+        self.store.update_status(session_id, "running")
+        self._submit(session_id, _MODE_RESUME)
+        return "running"
 
     # -- open-run HITL routes (spec section 4.10) --------------------------------
 
@@ -1253,6 +1432,9 @@ class SessionRunnerService:
         reject_comment: str | None = None,
         approve_content: dict | None = None,
     ) -> None:
+        # A fresh drive must not stop at its first boundary for a pause that
+        # belonged to the previous one (a rewind restarts on purpose).
+        self._pause_requested.discard(session_id)
         self._futures[session_id] = self._executor.submit(
             self._execute, session_id, mode, reject_comment, approve_content
         )
@@ -1885,9 +2067,13 @@ class SessionRunnerService:
         # plan of the session sits at a later session revision (no revision-1
         # row exists for it), and a repair revision is a different plan_id.
         root = {"ref": _plan_reference(stored.get("plan"))}
-        pause_before = (
-            (lambda current: current.steps > resume_steps) if agent_mode == "manual" else None
-        )
+
+        def pause_before(current: LoopState) -> bool:
+            """Stop at the boundary: the operator asked to (§1.2) or manual mode."""
+            return session_id in self._pause_requested or (
+                agent_mode == "manual" and current.steps > resume_steps
+            )
+
         # The plan attempts live under the Nextflow work dir, so a chained step
         # can consume the previous run's published output (read-only: writes
         # stay in the session workspace).
@@ -2158,6 +2344,7 @@ class SessionRunnerService:
                 state=state,
                 pause_before=pause_before,
                 should_stop=lambda: self._is_cancelled(session_id),
+                steer=lambda: self._drain_steer(session_id),
                 on_message=persist,
                 on_state=persist_state,
                 before_tool=before_tool,
@@ -2205,6 +2392,12 @@ class SessionRunnerService:
                 transcript_seq=cursor["seq"],
                 plan=root["ref"],
             )
+            if session_id in self._pause_requested:
+                # Operator pause (spec §1.2): stopped at a step boundary with
+                # the LoopState kept; POST /resume continues the same drive.
+                self._pause_requested.discard(session_id)
+                self.store.update_status(session_id, "paused")
+                return
             content = {
                 "steps": result.steps,
                 "observations": list(result.observations[-5:]),

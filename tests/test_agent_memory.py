@@ -57,9 +57,7 @@ def test_memory_add_rejects_an_unknown_kind(tmp_path: Path) -> None:
     store = make_store(tmp_path)
     registry = ToolRegistry()
     MemoryTools(store).register(registry)
-    result = ToolDispatcher().run(
-        registry.get("memory_add"), {"text": "x", "kind": "nonsense"}
-    )
+    result = ToolDispatcher().run(registry.get("memory_add"), {"text": "x", "kind": "nonsense"})
     assert not result.ok
     assert "unknown memory kind" in (result.error or "")
 
