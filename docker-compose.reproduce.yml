@@ -32,3 +32,7 @@ services:
       - ${PWD}:${PWD}
       # Docker client → host daemon. The CLI is baked into the image.
       - /var/run/docker.sock:/var/run/docker.sock
+    # The socket is root:root 0660 inside the container (Docker Desktop), so the
+    # unprivileged loom user needs the root group to reach it — same fix as the
+    # pilot compose. Grants the socket, not capabilities.
+    group_add: [ "0" ]

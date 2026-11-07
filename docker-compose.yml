@@ -69,6 +69,12 @@ services:
       # Nextflow needs the host daemon to run them. Never mount this on a
       # shared host — it hands the containers the daemon's root access.
       - /var/run/docker.sock:/var/run/docker.sock
+    # The socket arrives inside the container as root:root 0660, so the
+    # unprivileged loom user (uid 10001) cannot open it without the root group
+    # — this is the documented Docker Desktop workaround (the host GID cannot
+    # be mapped through the VM mount). It grants the socket, not capabilities:
+    # the process stays uid 10001 and still cannot write root-owned files.
+    group_add: [ "0" ]
     # Liveness probe: /health is always 200 (process + event loop up). The
     # deeper readiness probe (/ready: nextflow version + LLM key present) is
     # intentionally NOT used here so a missing LLM key cannot flap the
@@ -108,6 +114,7 @@ services:
       - ./examples/synthetic-fastq:/data/synthetic-fastq:ro
       - loom-pipelines:/app/pipelines
       - /var/run/docker.sock:/var/run/docker.sock  # dev host only, see api
+    group_add: [ "0" ]  # the socket is root:root 0660 inside the container, see api
     depends_on:
       api:
         condition: service_healthy
