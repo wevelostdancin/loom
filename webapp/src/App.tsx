@@ -14,10 +14,10 @@ import { Rail, type ShellView } from "./components/Rail";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { Sidebar } from "./components/Sidebar";
-import { StatusBar } from "./components/StatusBar";
 import { Toasts } from "./components/Toasts";
 import { Transcript } from "./components/Transcript";
-import { foldEvents } from "./lib/events";
+import { ChainBar } from "./components/transcript/ChainBar";
+import { activeNode, foldEvents } from "./lib/events";
 import { STATUS_LABEL, taskTitle } from "./lib/format";
 import { useHotkeys } from "./lib/useHotkeys";
 import { useMediaQuery } from "./lib/useMediaQuery";
@@ -242,6 +242,18 @@ export function App() {
     () => state.fold ?? foldEvents(state.events, state.current?.pending),
     [state.fold, state.events, state.current?.pending],
   );
+
+  // The mission strip's live phase phrase: stage + plan step count.
+  const phase = useMemo(() => {
+    const node = activeNode(fold.graph);
+    if (!node) return null;
+    const chain = fold.chain;
+    const count =
+      chain && chain.completed != null && chain.total
+        ? ` · шаг ${chain.completed}/${chain.total}`
+        : "";
+    return `${node.label}${count}`;
+  }, [fold]);
 
   const current = state.current;
   const status = current?.session.status ?? null;
@@ -716,10 +728,23 @@ export function App() {
           mode={current?.session.mode ?? null}
           agentMode={current?.session.agent_mode ?? null}
           analysis={fold.analysis}
+          cost={state.cost}
+          phase={phase}
+          pending={Boolean(fold.pending)}
         />
+        {fold.chain ? (
+          <ChainBar
+            label="План"
+            meta={
+              fold.chain.completed != null && fold.chain.total
+                ? `${fold.chain.completed}/${fold.chain.total}`
+                : ""
+            }
+            percent={fold.chain.percent}
+          />
+        ) : null}
         <div className="main-body">{body()}</div>
         {composer}
-        <StatusBar status={status} connected={state.connected} cost={state.cost} />
       </main>
       {mobile ? <MobileNav view={view} onView={navigate} onMore={() => setSettings(true)} /> : null}
       <CommandPalette

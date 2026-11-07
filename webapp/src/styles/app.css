@@ -505,29 +505,6 @@ textarea::placeholder {
 
 /* ------------------------------------------------------------- status */
 
-.statusbar {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  height: 28px;
-  padding: 0 14px;
-  border-top: var(--loom-hairline) solid var(--loom-border-1);
-  font-size: var(--loom-fs-micro);
-  color: var(--loom-label-caption);
-  background: var(--loom-bg-base);
-  overflow: hidden;
-  white-space: nowrap;
-}
-
-.statusbar .grow {
-  flex: 1;
-}
-
-.statusbar .mono {
-  font-size: var(--loom-fs-micro);
-  color: var(--loom-label-3);
-}
-
 .conn {
   display: inline-flex;
   align-items: center;
@@ -602,19 +579,25 @@ textarea::placeholder {
 }
 
 .icon-btn {
-  width: 30px;
-  height: 30px;
+  /* 30×30 visual box, 44×44 hit zone: padding + negative margin keep the grid
+     in place while the target size meets WCAG 2.2. The hover fill is clipped
+     to the content box, so the button does not grow visually. */
+  width: var(--loom-touch);
+  height: var(--loom-touch);
+  margin: calc((30px - var(--loom-touch)) / 2);
+  padding: calc((var(--loom-touch) - 30px) / 2);
   display: grid;
   place-items: center;
   border: 0;
-  border-radius: var(--loom-r-sm);
+  border-radius: calc(var(--loom-r-sm) + (var(--loom-touch) - 30px) / 2);
   background: transparent;
+  background-clip: content-box;
   color: var(--loom-label-3);
   cursor: pointer;
 }
 
 .icon-btn:hover {
-  background: var(--loom-hover);
+  background-color: var(--loom-hover);
   color: var(--loom-label-1);
 }
 
@@ -662,6 +645,12 @@ textarea::placeholder {
 
 .chip-jump svg {
   opacity: 0.7;
+}
+
+/* The live phase phrase inside the status chip: «Запуск пайплайна · шаг 2/4». */
+.chip-phase::before {
+  content: "·";
+  margin: 0 5px 0 2px;
 }
 
 .chip[data-tone="wait"],
@@ -863,8 +852,8 @@ textarea::placeholder {
   padding: 0 4px;
   border-radius: var(--loom-r-pill);
   background: var(--loom-warn);
-  color: var(--loom-white);
-  font-size: 10px;
+  color: var(--loom-label-on-primary);
+  font-size: var(--loom-fs-micro);
   font-weight: 650;
   line-height: 16px;
   text-align: center;

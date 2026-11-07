@@ -108,7 +108,6 @@ export interface AppState {
   sidebarWidth: number;
   density: Density;
   paletteOpen: boolean;
-  graphNode: string | null;
   report: string | null;
   reportLoading: boolean;
   cost: CostSummary | null;
@@ -142,7 +141,6 @@ const initial: AppState = {
   sidebarWidth: storedNumber("loom-sidebar-w", 280, 264, 420),
   density: storedDensity(),
   paletteOpen: false,
-  graphNode: null,
   report: null,
   reportLoading: false,
   cost: null,
@@ -213,24 +211,21 @@ function safeDecode(value: string): string {
   }
 }
 
-function parseHash(): { sessionId: string | null; tab: TabKey; node: string | null } {
+function parseHash(): { sessionId: string | null; tab: TabKey } {
   const match =
-    /^#\/s\/([^/?#]+)(?:\/(transcript|graph|report|cost|observations))?(?:\?node=([^&]+))?/.exec(
+    /^#\/s\/([^/?#]+)(?:\/(transcript|report|cost|observations))?(?:\?node=[^&]+)?/.exec(
       window.location.hash,
     );
-  if (!match) return { sessionId: null, tab: "transcript", node: null };
-  const rawTab = match[2] as TabKey | undefined;
+  if (!match) return { sessionId: null, tab: "transcript" };
   return {
     sessionId: safeDecode(match[1] ?? ""),
-    // The graph tab was removed: an old deep link opens the transcript.
-    tab: rawTab === "graph" ? "transcript" : (rawTab ?? "transcript"),
-    node: match[3] ? safeDecode(match[3]) : null,
+    // A legacy `graph` deep link (and any `?node=` tail) opens the transcript.
+    tab: (match[2] as TabKey | undefined) ?? "transcript",
   };
 }
 
-function writeHash(sessionId: string | null, tab: TabKey, node: string | null = null): void {
-  const suffix = tab === "graph" && node ? `?node=${encodeURIComponent(node)}` : "";
-  const next = sessionId ? `#/s/${encodeURIComponent(sessionId)}/${tab}${suffix}` : "";
+function writeHash(sessionId: string | null, tab: TabKey): void {
+  const next = sessionId ? `#/s/${encodeURIComponent(sessionId)}/${tab}` : "";
   if (window.location.hash !== next) {
     window.history.replaceState(null, "", next || window.location.pathname);
   }
@@ -276,16 +271,11 @@ export const actions = {
         void actions.login(bootstrap);
         return;
       }
-      const { sessionId, tab, node } = parseHash();
+      const { sessionId, tab } = parseHash();
       if (sessionId && sessionId !== getState().currentId) {
-        void actions.openSession(sessionId, { tab, node });
+        void actions.openSession(sessionId, { tab });
       } else if (tab !== getState().tab) {
-        // Select before setTab: setTab writes the hash and would otherwise
-        // snapshot the previous node and strip `?node=` from the URL.
-        set({ graphNode: node });
         void actions.setTab(tab);
-      } else if (node !== getState().graphNode) {
-        set({ graphNode: node });
       }
     });
 
@@ -306,8 +296,8 @@ export const actions = {
       void actions.refreshInbox();
       void actions.refreshPilot();
       void actions.refreshReady();
-      const { sessionId, tab, node } = parseHash();
-      if (sessionId) await actions.openSession(sessionId, { tab, node });
+      const { sessionId, tab } = parseHash();
+      if (sessionId) await actions.openSession(sessionId, { tab });
       else set({ tab });
     } catch (error) {
       set({
@@ -478,13 +468,6 @@ export const actions = {
     set((previous) => ({ paletteOpen: open ?? !previous.paletteOpen }));
   },
 
-  setGraphNode(node: string | null): void {
-    const { currentId, tab, graphNode } = getState();
-    if (node === graphNode) return;
-    set({ graphNode: node });
-    if (currentId) writeHash(currentId, tab, tab === "graph" ? node : null);
-  },
-
   setQuery(q: string): void {
     set((previous) => ({ filter: { ...previous.filter, q } }));
     void actions.refreshSessions();
@@ -517,14 +500,10 @@ export const actions = {
       artifacts: [],
       tab: "transcript",
       sidebarOpen: false,
-      graphNode: null,
     });
   },
 
-  async openSession(
-    sessionId: string,
-    options: { tab?: TabKey; node?: string | null } = {},
-  ): Promise<void> {
+  async openSession(sessionId: string, options: { tab?: TabKey } = {}): Promise<void> {
     const generation = ++openGeneration;
     // Any await below may outlive the click that started it; every commit
     // checks that this session is still the one on screen.
@@ -533,8 +512,7 @@ export const actions = {
     stopStream?.();
     stopStream = null;
     const tab = options.tab ?? getState().tab;
-    const graphNode = options.node ?? null;
-    writeHash(sessionId, tab, graphNode);
+    writeHash(sessionId, tab);
     set({
       sidebarOpen: false,
       currentId: sessionId,
@@ -551,7 +529,6 @@ export const actions = {
       cost: null,
       artifacts: [],
       tab,
-      graphNode,
       connected: false,
     });
     try {
@@ -696,9 +673,8 @@ export const actions = {
   async setTab(tab: TabKey): Promise<void> {
     const sessionId = getState().currentId;
     const generation = openGeneration;
-    const node = tab === "graph" ? getState().graphNode : null;
-    set({ tab, graphNode: node });
-    writeHash(sessionId, tab, node);
+    set({ tab });
+    writeHash(sessionId, tab);
     if (tab === "report" && !getState().report) await actions.loadReport();
     if (tab === "cost" && !getState().cost && sessionId) {
       try {

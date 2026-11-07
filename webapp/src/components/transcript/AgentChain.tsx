@@ -1,54 +1,76 @@
 import { memo, useState } from "react";
 
+import { truncate } from "../../lib/format";
 import type { AgentItem, AgentStep } from "../../lib/transcript/group";
 import { Icon } from "../Icons";
 
-/** Long outputs start collapsed: the chain stays scannable, the evidence is one click away. */
-const INLINE_OBSERVATION = 320;
-
-function AgentStepRow({ step }: { step: AgentStep }) {
-  const [open, setOpen] = useState(false);
-  const long =
-    step.observation.length > INLINE_OBSERVATION || step.observation.split("\n").length > 4;
-  const meta = [step.clock, step.durationLabel].filter(Boolean).join(" · ");
-
-  return (
-    <li className="tx-agent-step" data-tone={step.status}>
-      {step.thought ? <p className="tx-agent-thought">{step.thought}</p> : null}
-      <div className="tx-agent-call">
-        <span className="tx-agent-mark" aria-hidden="true" />
-        <span className="tx-agent-tool">{step.label}</span>
-        {step.args ? <span className="tx-agent-args">{step.args}</span> : null}
-        <span className="tx-agent-status">{step.statusLabel}</span>
-        {meta ? <span className="tx-agent-meta">{meta}</span> : null}
-      </div>
-      {step.observation ? (
-        long ? (
-          <>
-            <button
-              type="button"
-              className="tx-agent-obs-toggle"
-              aria-expanded={open}
-              onClick={() => setOpen((value) => !value)}
-            >
-              {open ? "Свернуть результат" : "Показать результат"}
-            </button>
-            <pre className="tx-agent-obs" hidden={!open}>
-              {step.observation}
-            </pre>
-          </>
-        ) : (
-          <pre className="tx-agent-obs">{step.observation}</pre>
-        )
-      ) : null}
-    </li>
-  );
-}
-
+/**
+ * Three states of a chain step (UI brief §3):
+ * - done: one quiet line with the outcome under it; the full payload is one
+ *   click away;
+ * - now: the step the loop is on — rationale, args and the observation tail
+ *   inline, with the one breathing "сейчас" dot on screen;
+ * - future: a muted line that says why the chain waits, never a blank row.
+ */
 export interface AgentChainProps {
   item: AgentItem;
   expanded: boolean;
   onToggle: (id: string) => void;
+  /** Why the live chain is waiting («ждёт прогон FASTQC»); falls back to the next step. */
+  waiting?: string | null;
+}
+
+function AgentStepRow({ step, state }: { step: AgentStep; state: "done" | "now" }) {
+  const [open, setOpen] = useState(false);
+  const summary = step.observation ? truncate(step.observation, 120) : "";
+  // The tail is what a running step is about; the head is the settled outcome.
+  const tail = step.observation ? step.observation.split("\n").slice(-3).join("\n") : "";
+  const expandable = Boolean(step.thought || step.args || step.observation);
+
+  return (
+    <li className="tx-agent-step" data-tone={step.status} data-state={state}>
+      {state === "now" && step.thought ? <p className="tx-agent-thought">{step.thought}</p> : null}
+      <div className="tx-agent-call">
+        <span className="tx-agent-mark" aria-hidden="true" />
+        <span className="tx-agent-tool">{step.label}</span>
+        <span className="tx-sr-only">{step.statusLabel}</span>
+        {state === "now" && step.args ? <span className="tx-agent-args">{step.args}</span> : null}
+        {state === "done" && step.durationLabel ? (
+          <span className="tx-agent-dur">{step.durationLabel}</span>
+        ) : null}
+        {state === "now" ? (
+          <span className="tx-agent-now">
+            <span className="tx-agent-now-dot" aria-hidden="true" />
+            сейчас
+          </span>
+        ) : null}
+        {step.clock ? (
+          <span className="tx-agent-meta">
+            <time dateTime={step.at ?? undefined}>{step.clock}</time>
+          </span>
+        ) : null}
+      </div>
+      {state === "done" && summary ? <p className="tx-agent-summary">{summary}</p> : null}
+      {state === "now" && tail ? <pre className="tx-agent-obs">{tail}</pre> : null}
+      {expandable ? (
+        <button
+          type="button"
+          className="tx-agent-obs-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((value) => !value)}
+        >
+          {open ? "Свернуть" : state === "done" ? "Раскрыть шаг" : "Показать полностью"}
+        </button>
+      ) : null}
+      {open ? (
+        <div className="tx-agent-full">
+          {step.thought ? <p className="tx-agent-thought">{step.thought}</p> : null}
+          {step.args ? <div className="tx-agent-args-block">{step.args}</div> : null}
+          {step.observation ? <pre className="tx-agent-obs">{step.observation}</pre> : null}
+        </div>
+      ) : null}
+    </li>
+  );
 }
 
 /**
@@ -56,9 +78,15 @@ export interface AgentChainProps {
  * arguments and what came back — the working transcript of the loop rather
  * than one line per stage.
  */
-export const AgentChain = memo(function AgentChain({ item, expanded, onToggle }: AgentChainProps) {
+export const AgentChain = memo(function AgentChain({
+  item,
+  expanded,
+  onToggle,
+  waiting,
+}: AgentChainProps) {
   const listId = `agent-${item.id}`;
   const summary = [item.stepsLabel, item.durationLabel].filter(Boolean).join(" · ");
+  const lastIndex = item.steps.length - 1;
 
   return (
     <section
@@ -91,15 +119,19 @@ export const AgentChain = memo(function AgentChain({ item, expanded, onToggle }:
         </button>
       </div>
       <ul id={listId} className="tx-agent-steps" hidden={!expanded}>
-        {expanded ? item.steps.map((step) => <AgentStepRow key={step.id} step={step} />) : null}
+        {expanded
+          ? item.steps.map((step, index) => (
+              <AgentStepRow
+                key={step.id}
+                step={step}
+                state={item.active && index === lastIndex ? "now" : "done"}
+              />
+            ))
+          : null}
         {expanded && item.active ? (
-          <li className="tx-agent-thinking" role="status" aria-live="polite">
-            <span className="tx-thinking-dots" aria-hidden="true">
-              <i />
-              <i />
-              <i />
-            </span>
-            <span>Агент работает…</span>
+          <li className="tx-agent-wait" role="status" aria-live="polite">
+            <span className="tx-agent-wait-mark" aria-hidden="true" />
+            {waiting ?? "ждёт следующего шага"}
           </li>
         ) : null}
       </ul>

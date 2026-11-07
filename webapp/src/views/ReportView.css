@@ -151,8 +151,10 @@
 /* ---- markdown ------------------------------------------------------- */
 
 .md {
+  /* The report reader: serif at reading size, 68ch measure (tokens v2). */
   min-width: 0;
   color: var(--loom-label-2);
+  font-family: var(--loom-font-serif);
   font-size: var(--loom-fs-reading);
   line-height: var(--loom-lh-reading);
   overflow-wrap: anywhere;

@@ -1,5 +1,12 @@
-import type { AgentMode, RunMode, SessionStatus, TabKey } from "../api/types";
-import { STATUS_LABEL, STATUS_TONE, formatRelative, taskTitle } from "../lib/format";
+import type { AgentMode, CostSummary, RunMode, SessionStatus, TabKey } from "../api/types";
+import {
+  STATUS_LABEL,
+  STATUS_TONE,
+  formatDuration,
+  formatRelative,
+  formatTokens,
+  taskTitle,
+} from "../lib/format";
 import { AGENT_MODE_HINT, AGENT_MODE_LABEL, MODE_LABEL, agentModeOf, modeOf } from "../lib/mode";
 import { Icon } from "./Icons";
 
@@ -30,6 +37,9 @@ export function Header({
   mode,
   agentMode,
   analysis,
+  cost = null,
+  phase = null,
+  pending = false,
 }: {
   title: string | null;
   status: SessionStatus | null;
@@ -53,9 +63,21 @@ export function Header({
   busy: boolean;
   /** Present only while the transcript is on screen and a stage is active. */
   onJumpToNow?: () => void;
+  /** Live run facts (tokens, compute) — the mission strip is the only status surface. */
+  cost?: CostSummary | null;
+  /** Live phase phrase: «Запуск пайплайна · шаг 2/4» (stage + plan progress). */
+  phase?: string | null;
+  /** An open gate: the chip reads «ждёт вас» while the human is the blocker. */
+  pending?: boolean;
 }) {
   const canStop = status === "running" || status === "waiting_hitl" || status === "pending";
   const canJump = canStop;
+  const tokens =
+    cost?.by_provider.reduce((sum, item) => sum + item.input_tokens + item.output_tokens, 0) ?? 0;
+  const computeSeconds = cost?.total_compute_seconds ?? 0;
+  // An open gate makes the human the blocker: the chip says so, plainly.
+  const chipText = pending ? "ждёт вас" : status ? STATUS_LABEL[status] : "";
+  const phaseText = canStop && phase ? phase : null;
   // A conversation has no report, no cost view and no observations: only the
   // chat itself. Pipeline sessions keep the full inspector.
   const tabs = analysis === false ? TABS.filter((item) => item.key === "transcript") : TABS;
@@ -94,7 +116,6 @@ export function Header({
                     className="chip chip-jump"
                     data-tone={STATUS_TONE[status]}
                     onClick={onJumpToNow}
-                    aria-label={`${STATUS_LABEL[status]}. Перейти к текущему этапу`}
                     title="Перейти к текущему этапу"
                   >
                     <span
@@ -102,17 +123,21 @@ export function Header({
                       data-tone={STATUS_TONE[status]}
                       aria-hidden="true"
                     />
-                    {STATUS_LABEL[status]}
+                    {chipText}
+                    {phaseText ? <span className="chip-phase">{phaseText}</span> : null}
+                    {/* Visible label first, action hint hidden: WCAG 2.5.3. */}
+                    <span className="sr-only">. Перейти к текущему этапу</span>
                     <Icon name="chevron" size={12} />
                   </button>
                 ) : (
-                  <span className="chip" data-tone={STATUS_TONE[status]}>
+                  <span className="chip" data-tone={pending ? "wait" : STATUS_TONE[status]}>
                     <span
                       className="status-dot"
-                      data-tone={STATUS_TONE[status]}
+                      data-tone={pending ? "wait" : STATUS_TONE[status]}
                       aria-hidden="true"
                     />
-                    {STATUS_LABEL[status]}
+                    {chipText}
+                    {phaseText ? <span className="chip-phase">{phaseText}</span> : null}
                   </span>
                 )
               ) : null}
@@ -135,6 +160,16 @@ export function Header({
                 </span>
               ) : null}
               {updatedAt ? <span className="hide-sm">{formatRelative(updatedAt)}</span> : null}
+              {tokens > 0 ? (
+                <span className="hide-sm" title="Токены за сессию">
+                  {formatTokens(tokens)} ток.
+                </span>
+              ) : null}
+              {computeSeconds > 0 ? (
+                <span className="hide-sm" title="Время вычислений">
+                  {formatDuration(computeSeconds)}
+                </span>
+              ) : null}
               <span
                 className="conn"
                 title={connected ? "Поток событий подключён" : "Поток событий отключён"}

@@ -261,10 +261,6 @@ body[data-resizing="true"] {
   margin-top: 8px;
 }
 
-.statusbar .status-dot {
-  margin-top: 0;
-}
-
 .session-group {
   padding: 10px 8px 4px;
   font-size: var(--loom-fs-micro);
@@ -611,17 +607,6 @@ body[data-resizing="true"] {
   width: 45%;
 }
 
-.main-body.is-graph {
-  overflow: hidden;
-}
-
-.graph-page {
-  height: 100%;
-  max-width: none;
-  padding-top: 12px;
-  padding-bottom: 12px;
-}
-
 /* --------------------------------------------------------------- welcome */
 
 .welcome {
@@ -808,11 +793,16 @@ body[data-resizing="true"] {
     gap: 0;
   }
 
+  /* Touch context: the target is the visual box — no padding compensation. */
   .header-actions .icon-btn,
   .sidebar-toggle,
   .sidebar-close {
-    width: 36px;
-    height: 36px;
+    width: var(--loom-touch);
+    height: var(--loom-touch);
+    margin: 0;
+    padding: 0;
+    border-radius: var(--loom-r-sm);
+    background-clip: border-box;
   }
 
   .header-actions .btn-label {
@@ -854,10 +844,6 @@ body[data-resizing="true"] {
 
   .mobile-nav-btn[aria-current="page"] {
     color: var(--loom-accent-text);
-  }
-
-  .statusbar {
-    display: none;
   }
 
   .content,
@@ -1099,12 +1085,6 @@ body[data-resizing="true"] {
   background: transparent;
   box-shadow: none;
   color: var(--loom-label-1);
-}
-
-/* The graph is the one screen that wants every vertical pixel. */
-.graph-page {
-  padding-top: 6px;
-  padding-bottom: 6px;
 }
 
 @media (max-width: 900px) {

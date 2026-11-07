@@ -248,11 +248,12 @@ test("chrome speaks operator language", async ({ page }) => {
   await page.goto(HASH);
   await page.locator(".tx").waitFor();
   await expect(page.getByRole("tab", { name: "Токены" })).toBeVisible();
-  const bar = page.locator(".statusbar");
-  await expect(bar).toContainText("готово");
-  await expect(bar).not.toContainText("loom");
-  await expect(bar).not.toContainText("dark");
-  await expect(bar).not.toContainText("seq ");
+  // The mission strip is the single status surface (the footer duplicated it).
+  const strip = page.locator(".main-head .main-sub");
+  await expect(strip).toContainText("готово");
+  await expect(strip).not.toContainText("loom");
+  await expect(strip).not.toContainText("dark");
+  await expect(strip).not.toContainText("seq ");
 });
 
 test("pipeline type identifier stays on one line", async ({ page }) => {

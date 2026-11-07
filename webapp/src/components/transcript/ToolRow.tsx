@@ -6,7 +6,7 @@ import { CopyButton, PayloadBlock, payloadText } from "./PayloadBlock";
 
 const KIND_ICON: Record<string, IconName> = {
   stage: "cpu",
-  agent_step: "graph",
+  agent_step: "terminal",
   intervention: "alert",
   hitl_pending: "clock",
   error: "alert",
@@ -14,11 +14,10 @@ const KIND_ICON: Record<string, IconName> = {
 
 export interface ToolRowProps {
   step: ToolStep;
-  onOpenGraph?: (nodeId: string | null) => void;
 }
 
 /** One journal row inside a stage group: 28 px, mono meta, hover actions. */
-export const ToolRow = memo(function ToolRow({ step, onOpenGraph }: ToolRowProps) {
+export const ToolRow = memo(function ToolRow({ step }: ToolRowProps) {
   const [payloadOpen, setPayloadOpen] = useState(false);
   const panelId = `payload-${step.id}`;
   const hasPayload = step.payload !== null;
@@ -43,17 +42,6 @@ export const ToolRow = memo(function ToolRow({ step, onOpenGraph }: ToolRowProps
           text={step.payload ? payloadText(step.payload) : step.label}
           label="Скопировать строку"
         />
-        {step.node && onOpenGraph ? (
-          <button
-            type="button"
-            className="tx-icon-btn"
-            aria-label="Открыть в графе"
-            title="Открыть в графе"
-            onClick={() => onOpenGraph(step.node)}
-          >
-            <Icon name="graph" size={14} />
-          </button>
-        ) : null}
         {hasPayload ? (
           <button
             type="button"

@@ -14,7 +14,7 @@ export type SessionStatus =
   | "refused"
   | "cancelled";
 
-export type TabKey = "transcript" | "graph" | "report" | "cost" | "observations";
+export type TabKey = "transcript" | "report" | "cost" | "observations";
 
 /** Pilot trust contract: reproduce is authoritative, explore is not. */
 export type RunMode = "reproduce" | "explore";

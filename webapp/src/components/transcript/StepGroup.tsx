@@ -8,16 +8,10 @@ export interface StepGroupProps {
   item: StageGroupItem;
   expanded: boolean;
   onToggle: (id: string) => void;
-  onOpenGraph?: (nodeId: string | null) => void;
 }
 
 /** A stage header (32 px) that discloses its tool rows. */
-export const StepGroup = memo(function StepGroup({
-  item,
-  expanded,
-  onToggle,
-  onOpenGraph,
-}: StepGroupProps) {
+export const StepGroup = memo(function StepGroup({ item, expanded, onToggle }: StepGroupProps) {
   const listId = `steps-${item.id}`;
   const summary = [item.stepsLabel, item.durationLabel].filter(Boolean).join(" · ");
 
@@ -58,11 +52,7 @@ export const StepGroup = memo(function StepGroup({
         aria-label={`${item.label}: ${item.stepsLabel}`}
         hidden={!expanded}
       >
-        {expanded
-          ? item.steps.map((step) => (
-              <ToolRow key={step.id} step={step} onOpenGraph={onOpenGraph} />
-            ))
-          : null}
+        {expanded ? item.steps.map((step) => <ToolRow key={step.id} step={step} />) : null}
       </div>
     </section>
   );

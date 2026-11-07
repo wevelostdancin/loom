@@ -21,15 +21,21 @@ export interface GraphNode {
   detail?: string | null;
 }
 
-export interface GraphEdge {
-  source: string;
-  target: string;
-  kind: "forward" | "reject";
-}
-
 export interface GraphModel {
   nodes: GraphNode[];
-  edges: GraphEdge[];
+}
+
+/**
+ * The latest PlanRun step report — the mission strip's plan progress and its
+ * live phase phrase (S6a payload: {step, status, completed_steps, total_steps,
+ * percent}). A Nextflow process row is a different shape and never lands here.
+ */
+export interface PlanChain {
+  step: string | null;
+  status: string | null;
+  completed: number | null;
+  total: number | null;
+  percent: number | null;
 }
 
 export interface ProcessProgress {
@@ -69,6 +75,8 @@ export interface FoldResult {
    * real number: an invented 0% would claim knowledge the journal lacks.
    */
   progress: number | null;
+  /** Latest plan step report; `null` until the plan reports at least once. */
+  chain: PlanChain | null;
 }
 
 /** Static topology: `[id, label, kind, layer]` in execution order. */
@@ -85,26 +93,6 @@ const TOPOLOGY: ReadonlyArray<readonly [string, string, GraphNode["kind"], numbe
   ["execute", "Выполнение кода", "stage", 9],
   ["interpret", "Интерпретация", "stage", 10],
   ["approve_conclusion", "Утверждение вывода", "gate", 11],
-];
-
-const STATIC_EDGES: ReadonlyArray<readonly [string, string, GraphEdge["kind"]]> = [
-  ["select_pipeline", "approve_pipeline_choice", "forward"],
-  ["approve_pipeline_choice", "plan", "forward"],
-  ["approve_pipeline_choice", "select_pipeline", "reject"],
-  ["plan", "approve_plan", "forward"],
-  ["approve_plan", "prepare_params", "forward"],
-  ["approve_plan", "plan", "reject"],
-  ["prepare_params", "approve_params", "forward"],
-  ["approve_params", "run_pipeline", "forward"],
-  ["approve_params", "prepare_params", "reject"],
-  ["run_pipeline", "generate", "forward"],
-  ["run_pipeline", "manual_review", "forward"],
-  ["manual_review", "generate", "forward"],
-  ["generate", "execute", "forward"],
-  ["generate", "interpret", "forward"],
-  ["execute", "generate", "reject"],
-  ["interpret", "approve_conclusion", "forward"],
-  ["approve_conclusion", "interpret", "reject"],
 ];
 
 /** HITL gate type → graph node id. Unknown types fall back to `manual_review`. */
@@ -128,15 +116,6 @@ const PROCESS_STATUS: Record<string, NodeStatus> = {
   aborted: "error",
 };
 
-export const NODE_STATUS_LABEL: Record<NodeStatus, string> = {
-  idle: "ожидание",
-  running: "выполняется",
-  done: "готово",
-  waiting_hitl: "ожидает подтверждения",
-  error: "ошибка",
-  skipped: "пропущено",
-};
-
 const TERMINAL: ReadonlySet<NodeStatus> = new Set(["done", "error", "skipped"]);
 
 function emptyGraph(): GraphModel {
@@ -148,38 +127,7 @@ function emptyGraph(): GraphModel {
       status: "idle" as NodeStatus,
       layer,
     })),
-    edges: STATIC_EDGES.map(([source, target, kind]) => ({ source, target, kind })),
   };
-}
-
-/**
- * Edges the fold does not declare but execution actually took.
- *
- * The agent-only path skips registered stages without emitting gate events, so
- * static edges leave consecutive reached stages disconnected. Link them in
- * layer order; callers render these as dotted "bypass" arrows.
- */
-export function shortcutEdges(graph: GraphModel): GraphEdge[] {
-  const declared = new Set(graph.edges.map((edge) => `${edge.source}->${edge.target}`));
-  const reached = graph.nodes
-    .filter((node) => node.status !== "idle" && node.kind !== "subprocess")
-    .sort((left, right) => left.layer - right.layer);
-  const reachedIds = new Set(reached.map((node) => node.id));
-  const leavesToReached = (id: string) =>
-    graph.edges.some((edge) => edge.source === id && reachedIds.has(edge.target));
-  const entersFromReached = (id: string) =>
-    graph.edges.some((edge) => edge.target === id && reachedIds.has(edge.source));
-  const derived: GraphEdge[] = [];
-  reached.forEach((node, index) => {
-    const next = reached[index + 1];
-    if (!next || next.layer <= node.layer) return;
-    // A declared continuation of either endpoint already explains the path;
-    // only genuinely undeclared hops become bypass edges.
-    if (declared.has(`${node.id}->${next.id}`)) return;
-    if (leavesToReached(node.id) || entersFromReached(next.id)) return;
-    derived.push({ source: node.id, target: next.id, kind: "forward" });
-  });
-  return derived;
 }
 
 function str(value: unknown): string | null {
@@ -284,6 +232,7 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
   // events that only a pipeline run emits.
   let sawAnalysis = false;
   let progress: number | null = null;
+  let chain: PlanChain | null = null;
 
   const mark = (id: string, status: NodeStatus, detail?: string | null) => {
     const node = byId.get(id);
@@ -338,9 +287,21 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
         // a Nextflow trace row reports one process instead. Both are the same
         // event kind, so the percent is read before the process check.
         const percent = num(payload.percent);
-        if (percent !== null) progress = Math.max(0, Math.min(100, Math.round(percent)));
+        const clamped = percent !== null ? Math.max(0, Math.min(100, Math.round(percent))) : null;
+        if (clamped !== null) progress = clamped;
         const name = str(payload.process);
-        if (!name) break;
+        if (!name) {
+          // The PlanRun shape: remember it for the mission strip's phase
+          // phrase («сборка · шаг 2/4») and plan bar.
+          chain = {
+            step: str(payload.step),
+            status: str(payload.status),
+            completed: num(payload.completed_steps),
+            total: num(payload.total_steps),
+            percent: clamped,
+          };
+          break;
+        }
         const status = str(payload.status) ?? "running";
         processes.set(name, {
           process: name,
@@ -362,7 +323,6 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
           };
           graph.nodes.push(node);
           byId.set(name, node);
-          graph.edges.push({ source: "run_pipeline", target: name, kind: "forward" });
         } else {
           mark(name, nodeStatus, str(payload.tag));
         }
@@ -418,6 +378,7 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
     finished,
     analysis: analysis ?? sawAnalysis,
     progress,
+    chain,
   };
 }
 
@@ -436,10 +397,15 @@ export function appendEvents(
   return foldEvents([...events, ...incoming], pending);
 }
 
-/** Whether a node should show its "detail" line (currently only processes). */
-export function nodeDetail(node: GraphNode): string | null {
-  if (node.kind === "subprocess") return node.detail ?? null;
-  return null;
+/** The stage the run is on right now: a gate awaiting a human, else the live stage. */
+export function activeNode(graph: GraphModel): GraphNode | null {
+  const waiting = graph.nodes.find((node) => node.status === "waiting_hitl");
+  if (waiting) return waiting;
+  return (
+    [...graph.nodes]
+      .reverse()
+      .find((node) => node.status === "running" && node.kind !== "subprocess") ?? null
+  );
 }
 
 export { TERMINAL };

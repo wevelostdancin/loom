@@ -763,10 +763,17 @@
 
 .tx-hitl {
   padding: 14px 16px;
-  border-left: 2px solid var(--loom-warn);
+  /* An open gate owns the screen's only accent edge (UI brief §3/§4):
+     --loom-now while the human is the blocker. */
+  border-left: 2px solid var(--loom-now);
   border-radius: var(--loom-r-lg);
   background: var(--loom-bg-l1);
   box-shadow: var(--loom-elev-prominent);
+}
+
+/* Gate decisions are the operator's main act: full 44px targets. */
+.tx-hitl-actions .tx-btn {
+  min-height: var(--loom-touch);
 }
 
 .tx-hitl-head {
@@ -1378,32 +1385,32 @@
   border-left: var(--loom-hairline) solid var(--loom-border-1);
 }
 
-/* Live chain: where we are now; determinate only when the journal has a real
-   percent (S6a chain runs), animated otherwise — never a fake number. */
+/* Mission strip plan bar: a hairline on the full column width, no frame;
+   determinate only when the journal has a real percent (S6a chain runs),
+   animated otherwise — never a fake number. */
 .tx-chain {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
-  margin: -6px 0 18px;
-  padding: 10px 2px 12px;
-  background: linear-gradient(to bottom, var(--loom-bg-base) 72%, transparent);
+  padding: 2px 20px 6px;
 }
 .tx-chain-label {
-  color: var(--loom-label-1);
-  font-size: var(--loom-fs-row);
-  font-weight: 550;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+  font-weight: 600;
 }
 .tx-chain-meta {
-  color: var(--loom-label-3);
+  color: var(--loom-label-caption);
   font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
 }
 .tx-chain-bar {
-  flex: 1 0 100%;
+  flex: 1;
   height: 2px;
   overflow: hidden;
   border-radius: 2px;
-  background: var(--loom-border-1);
+  background: var(--loom-border-2);
 }
 .tx-chain-bar i {
   display: block;
@@ -1527,6 +1534,12 @@
   line-height: var(--loom-lh-caption);
 }
 
+/* The rationale of the current step: quiet, italic — evidence, not chrome. */
+.tx-agent-step[data-state="now"] .tx-agent-thought {
+  color: var(--loom-label-3);
+  font-style: italic;
+}
+
 .tx-agent-call {
   display: flex;
   flex-wrap: wrap;
@@ -1567,6 +1580,53 @@
 .tx-agent-status {
   color: var(--tx-tone, var(--loom-label-caption));
   font-size: var(--loom-fs-micro);
+}
+
+/* Done row, second line: the clipped outcome of the step. */
+.tx-agent-summary {
+  margin: 0;
+  padding-left: 14px;
+  overflow: hidden;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tx-agent-dur {
+  color: var(--loom-label-caption);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-micro);
+  font-variant-numeric: tabular-nums;
+}
+
+/* «сейчас»: the only breathing element on screen (2.4s, UI brief §3). */
+.tx-agent-now {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--loom-now-text);
+  font-size: var(--loom-fs-micro);
+  font-weight: 600;
+}
+
+.tx-agent-now-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--loom-now);
+  animation: now-breathe 2.4s var(--loom-ease) infinite;
+}
+
+@keyframes now-breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
 }
 
 .tx-agent-meta {
@@ -1614,11 +1674,35 @@
   outline-offset: 1px;
 }
 
-.tx-agent-thinking {
+/* The future row: the reason the chain waits — never a blank placeholder. */
+.tx-agent-wait {
   display: flex;
   gap: 8px;
   align-items: center;
-  padding: 4px 6px;
+  padding: 2px 6px;
   color: var(--loom-label-3);
   font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.tx-agent-wait-mark {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border: var(--loom-hairline) solid var(--loom-label-caption);
+  border-radius: 50%;
+}
+
+.tx-agent-full {
+  display: grid;
+  gap: 6px;
+}
+
+.tx-agent-args-block {
+  padding-left: 14px;
+  overflow-wrap: anywhere;
+  color: var(--loom-label-3);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
 }

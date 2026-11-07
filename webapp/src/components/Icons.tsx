@@ -20,7 +20,6 @@ export type IconName =
   | "clock"
   | "cpu"
   | "terminal"
-  | "graph"
   | "list"
   | "report"
   | "cost"
@@ -61,8 +60,6 @@ const PATHS: Record<Exclude<IconName, "logo">, string> = {
   cpu: "M5 3h6a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm1.6 3h2.8v4H6.6V6ZM5 1v2M11 1v2M5 13v2M11 13v2M1 5h2M1 11h2M13 5h2M13 11h2",
   terminal: "M2.6 3.4h10.8v9.2H2.6V3.4Zm2.2 2.8 2 1.8-2 1.8M8.4 10.2h3",
   list: "M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01",
-  graph:
-    "M2.6 10.6h2.6v2.6H2.6v-2.6ZM6.7 2.8h2.6v2.6H6.7V2.8Zm4.1 5h2.6v2.6h-2.6V7.8Zm0 0M9.3 5.4v2.4M6.7 11.9H5.2v-1.3",
   report: "M4 2.4h5.4L12.6 5.6v8H4v-11.2Zm5.2 0v3.4h3.4M5.8 8h5M5.8 10.4h5",
   cost: "M8 2.6a5.4 5.4 0 1 0 0 10.8A5.4 5.4 0 0 0 8 2.6Zm1.8 4.2c0-.9-.8-1.5-1.8-1.5s-1.7.6-1.7 1.4c0 .9.6 1.2 1.7 1.5 1.2.3 1.9.6 1.9 1.6 0 .9-.8 1.5-1.9 1.5s-1.9-.6-1.9-1.5M8 3.8v1.1M8 10.2v1.1",
   chevron: "M5.4 6.4 8 9l2.6-2.6",

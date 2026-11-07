@@ -37,7 +37,7 @@ export interface ToolStep {
   seq: number;
   kind: string;
   label: string;
-  /** Graph node id this row belongs to (`onOpenGraph` target). */
+  /** Graph node id this row belongs to (stage ledger grouping). */
   node: string | null;
   at: string | null;
   clock: string | null;

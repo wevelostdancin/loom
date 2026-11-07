@@ -54,6 +54,12 @@
   --loom-amber-500: #f59e0b;
   --loom-amber-600: #dd8629;
   --loom-amber-900: #27241f;
+  /* Tokens v2 (docs/ui-direction.md): sodium "now/you", jade/vermilion statuses. */
+  --loom-sodium-400: #e7b45c;
+  --loom-sodium-600: #b87a1e;
+  --loom-sodium-700: #8f5c10;
+  --loom-jade-400: #74d6a6;
+  --loom-vermilion-400: #e96f55;
 
   /* ---- geometry, elevation, motion, type (theme-independent) --------- */
   --loom-r-xs: 4px;
@@ -81,7 +87,7 @@
     "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Helvetica, Arial, sans-serif;
   --loom-font-code: "SF Mono", "JetBrains Mono", "Fira Code", Consolas,
     "Liberation Mono", Menlo, Courier, monospace;
-  --loom-font-brand: "Montserrat", var(--loom-font-ui);
+  --loom-font-serif: Georgia, "Iowan Old Style", "Times New Roman", serif;
 
   /* Content scaling: every type size below is calc()'d from these two numbers,
      mirroring DSH's "one slider scales the whole transcript". */
@@ -100,8 +106,9 @@
   --loom-lh-h2: 30px;
   --loom-fs-title: 17px;
   --loom-lh-title: 24px;
-  --loom-fs-reading: 16px;
-  --loom-lh-reading: 27px;
+  /* The report reader: serif 17/28 (1.65) at a 68ch measure. */
+  --loom-fs-reading: 17px;
+  --loom-lh-reading: 28px;
   --loom-fs-meta: 12px;
   --loom-lh-meta: 18px;
   --loom-fs-ui: 15px;
@@ -121,7 +128,7 @@
   --loom-sidebar-min: 264px;
   --loom-sidebar-max: 420px;
   --loom-rail-w: 56px;
-  --loom-content-w: clamp(780px, 72%, 960px);
+  --loom-content-w: clamp(760px, 72%, 960px);
   --loom-content-max: 1200px;
   --loom-reading-w: 720px;
   --loom-measure-reading: 68ch;
@@ -138,6 +145,9 @@
   --loom-control-sm: 28px;
   --loom-control-md: 32px;
   --loom-control-lg: 36px;
+  /* Contract: every interactive target is ≥ 44×44 (--loom-touch) in compact
+     and touch contexts; --loom-control-* stays the visual size, the hit zone
+     grows around it. */
   --loom-touch: 44px;
   --loom-list-row: 60px;
   --loom-row-y: 8px;
@@ -196,10 +206,15 @@
 
   --loom-success: var(--loom-green-500);
   --loom-success-weak: var(--loom-green-900);
-  --loom-success-text: var(--loom-green-400);
+  /* Jade/vermilion are the status text colours (tokens v2). */
+  --loom-success-text: var(--loom-jade-400);
   --loom-error: var(--loom-red-400);
   --loom-error-weak: #3c1f1b;
-  --loom-error-text: #f87171;
+  --loom-error-text: var(--loom-vermilion-400);
+  /* "Now / you": the current step, the breathing dot, an open HITL gate.
+     The only accent besides --loom-accent (focus/links); never decorative. */
+  --loom-now: var(--loom-sodium-400);
+  --loom-now-text: var(--loom-sodium-400);
   --loom-warn: var(--loom-amber-500);
   --loom-warn-text: var(--loom-amber-400);
   --loom-warn-weak: var(--loom-amber-900);
@@ -274,7 +289,11 @@
   --loom-error: #b33a2c;
   --loom-error-weak: #fbe9e6;
   --loom-error-text: #9c3226;
-  --loom-warn: #a96a17;
+  /* Sodium amber; the text role is darker to clear AA on paper. */
+  --loom-now: var(--loom-sodium-600);
+  --loom-now-text: var(--loom-sodium-700);
+  /* Darkened just enough for white badge text to clear AA (4.7:1). */
+  --loom-warn: #a36512;
   --loom-warn-text: #7a4c0f;
   --loom-warn-weak: #f8eedd;
   --loom-idle: #c3ccd5;

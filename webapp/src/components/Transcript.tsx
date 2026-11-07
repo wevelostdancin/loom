@@ -26,7 +26,6 @@ import type { AppState } from "../store/appStore";
 import { HitlCard } from "./HitlCard";
 import { Icon } from "./Icons";
 import { AgentChain } from "./transcript/AgentChain";
-import { ChainBar } from "./transcript/ChainBar";
 import { CompletionCard, ProcessCard } from "./transcript/CompletionCard";
 import { ProfileCard } from "./transcript/ProfileCard";
 import { NewEventsPill } from "./transcript/NewEventsPill";
@@ -42,8 +41,6 @@ export interface TranscriptProps {
   busy: boolean;
   onApprove: (choice?: string, content?: Record<string, unknown>) => void;
   onReject: (comment: string) => void;
-  /** Deep link from a tool row into the graph view. */
-  onOpenGraph?: (nodeId: string | null) => void;
   onRetry?: () => void;
   onOpenReport?: () => void;
   /** Lets the header status chip jump to the stage that is running right now. */
@@ -117,7 +114,6 @@ export function Transcript({
   busy,
   onApprove,
   onReject,
-  onOpenGraph,
   onRetry,
   onOpenReport,
   jumpRef,
@@ -178,6 +174,16 @@ export function Transcript({
     return () => timers.forEach((timer) => window.clearTimeout(timer));
   }, [items.length, newCount]);
   const activeGroup = useMemo(() => activeStage(items), [items]);
+
+  // Why the live chain waits (UI brief §3): a gate, a running process, or
+  // simply the next step — a reason, never a blank row.
+  const waiting = useMemo(() => {
+    if (fold.pending) return "ждёт вашего решения";
+    const running = fold.processes.find(
+      (item) => item.status === "running" || item.status === "submitted",
+    );
+    return running ? `ждёт прогон ${running.process}` : null;
+  }, [fold]);
 
   // Stage changes go through one throttled polite region: the log itself is
   // aria-live="off" so a burst of SSE events cannot flood the screen reader.
@@ -269,16 +275,16 @@ export function Transcript({
         case "assistant":
           return <AssistantMessage item={item} />;
         case "stage":
+          return <StepGroup item={item} expanded={isExpanded(item)} onToggle={toggle} />;
+        case "agent":
           return (
-            <StepGroup
+            <AgentChain
               item={item}
               expanded={isExpanded(item)}
               onToggle={toggle}
-              onOpenGraph={onOpenGraph}
+              waiting={waiting}
             />
           );
-        case "agent":
-          return <AgentChain item={item} expanded={isExpanded(item)} onToggle={toggle} />;
         case "hitl":
           return (
             <HitlCard
@@ -313,34 +319,21 @@ export function Transcript({
       computeSeconds,
       isExpanded,
       onApprove,
-      onOpenGraph,
       onOpenReport,
       onReject,
       onRetry,
       tokens,
       toggle,
+      waiting,
     ],
   );
 
   const virtualItems = virtualize ? virtualizer.getVirtualItems() : [];
-  const stages = items.filter((item): item is StageGroupItem => item.type === "stage");
-  const current = activeStage(items);
-  const currentIndex = current ? stages.findIndex((item) => item.id === current.id) + 1 : 0;
   const waitingForFirstEvent =
     (session?.status === "running" || session?.status === "pending") && items.length === 0;
 
   return (
     <div className="tx" ref={rootRef} role="log" aria-label="Ход анализа" aria-live="off">
-      {current ? (
-        <ChainBar
-          label={current.label}
-          meta={`этап ${currentIndex} из ${stages.length} · ${current.statusLabel}${
-            fold.progress !== null ? ` · ${fold.progress}%` : ""
-          }`}
-          percent={fold.progress}
-        />
-      ) : null}
-
       {items.length === 0 ? (
         waitingForFirstEvent ? (
           <div className="tx-thinking" role="status" aria-live="polite">

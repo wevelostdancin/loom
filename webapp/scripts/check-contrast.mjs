@@ -108,9 +108,21 @@ const PAIRS = [
   { fg: "--loom-error-text", bg: "--loom-bg-base", min: 4.5 },
   { fg: "--loom-error-text", bg: "--loom-bg-l2", min: 4.5 },
   { fg: "--loom-warn-text", bg: "--loom-bg-base", min: 4.5 },
+  // Solid status fills carry the badge count in ink-on-fill.
+  { fg: "--loom-label-on-primary", bg: "--loom-warn", min: 4.5 },
+  { fg: "--loom-label-on-primary", bg: "--loom-error", min: 4.5 },
   { fg: "--loom-accent", bg: "--loom-bg-base", min: 3.0 },
   { fg: "--loom-accent-text", bg: "--loom-accent-weak", min: 4.5 },
   { fg: "--loom-accent-text", bg: "--loom-sidebar-fill", min: 4.5 },
+  // "Now / you" (tokens v2): the marker is a graphic (3:1), its words are text.
+  { fg: "--loom-now", bg: "--loom-bg-base", min: 3.0 },
+  { fg: "--loom-now", bg: "--loom-bg-l1", min: 3.0 },
+  { fg: "--loom-now-text", bg: "--loom-bg-base", min: 4.5 },
+  { fg: "--loom-now-text", bg: "--loom-bg-l1", min: 4.5 },
+  // Status text (jade/vermilion) also lands on l1/l2 rows.
+  { fg: "--loom-success-text", bg: "--loom-bg-l2", min: 4.5 },
+  { fg: "--loom-error-text", bg: "--loom-bg-l1", min: 4.5 },
+  { fg: "--loom-warn-text", bg: "--loom-bg-l1", min: 4.5 },
 ];
 
 let failed = 0;
