@@ -177,8 +177,9 @@ def test_sandbox_timeout_still_kills_the_worker(tmp_path: Path) -> None:
     tools = make_ptc_tools(tmp_path)
     try:
         slow = tools.run({"code": "while True:\n    pass", "timeout_s": 5})
-        after = tools.run({"code": "print('alive', 1 + 1)"})
+        after = tools.run({"code": "print('alive', tools.echo(text=str(1 + 1)))"})
     finally:
         tools.close()
     assert not slow.ok and "timed out" in (slow.error or "")
-    assert after.ok and "alive 2" in after.output
+    # A restarted worker re-connects the tool bridge on its first call.
+    assert after.ok and "alive echo:2" in after.output
