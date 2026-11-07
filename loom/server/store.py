@@ -32,6 +32,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -112,8 +113,17 @@ SCHEMA_VERSION = 1
 #: gated path where the human confirms the pipeline before compute.
 AGENT_MODES = frozenset({"auto", "manual", "explore"})
 
-#: Memory kinds (spec §1.3): what the agent keeps between sessions.
-MEMORY_KINDS = frozenset({"fact", "preference", "skill_hint"})
+#: Memory kinds (spec §1.3 + scientific memory): what the agent keeps between sessions.
+MEMORY_KINDS = frozenset(
+    {
+        "fact",
+        "preference",
+        "skill_hint",
+        "user_preference",
+        "domain_insight",
+        "dataset_lesson",
+    }
+)
 
 #: Inbox notification kinds (Task 6a): what may ping the pilot Inbox.
 NOTIFICATION_KINDS = frozenset({"job_done", "schedule_fired"})
@@ -152,6 +162,9 @@ FACT_KINDS = frozenset(
         # Task 6a: the goal round-driver state and the todo card (spec §2.4).
         "goal_state",
         "todo_state",
+        # A skill draft proposed at the end of a session that taught a lesson;
+        # it is a suggestion, never a file written without a human/agent decision.
+        "skill_suggestion",
     }
 )
 
@@ -315,10 +328,47 @@ CREATE TABLE IF NOT EXISTS agent_messages (
 CREATE TABLE IF NOT EXISTS memories (
   id INTEGER PRIMARY KEY,
   session_id TEXT,
+  run_id TEXT,
   kind TEXT NOT NULL,
   text TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+  text,
+  content='memories',
+  content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+  INSERT INTO memories_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+  INSERT INTO memories_fts(memories_fts, rowid, text) VALUES('delete', old.id, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+  INSERT INTO memories_fts(memories_fts, rowid, text) VALUES('delete', old.id, old.text);
+  INSERT INTO memories_fts(rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS agent_messages_fts USING fts5(
+  session_id UNINDEXED,
+  seq UNINDEXED,
+  content
+);
+
+CREATE TRIGGER IF NOT EXISTS agent_messages_ai AFTER INSERT ON agent_messages BEGIN
+  INSERT INTO agent_messages_fts(rowid, session_id, seq, content)
+  VALUES (new.rowid, new.session_id, new.seq, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_messages_ad AFTER DELETE ON agent_messages BEGIN
+  DELETE FROM agent_messages_fts WHERE rowid = old.rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS agent_messages_au AFTER UPDATE ON agent_messages BEGIN
+  DELETE FROM agent_messages_fts WHERE rowid = old.rowid;
+  INSERT INTO agent_messages_fts(rowid, session_id, seq, content)
+  VALUES (new.rowid, new.session_id, new.seq, new.content);
+END;
 
 CREATE TABLE IF NOT EXISTS pipeline_validations (
   pipeline TEXT NOT NULL,
@@ -538,6 +588,13 @@ def _migrate_sessions_add_execution_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} {declaration}")
 
 
+def _migrate_memories_add_run_id(conn: sqlite3.Connection) -> None:
+    """Add memories.run_id for evidence-backed domain memories."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
+    if "run_id" not in columns:
+        conn.execute("ALTER TABLE memories ADD COLUMN run_id TEXT")
+
+
 #: Ordered, idempotent schema upgrades. A database without a schema_version row
 #: is version 0 and runs them all; each function checks its own columns, so the
 #: list is safe to re-run after a crash between the ALTER and the commit.
@@ -548,7 +605,14 @@ _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (1, _migrate_session_facts_append_only),
     (1, _migrate_verdicts_add_category),
     (1, _migrate_costs_drop_cost_usd),
+    (1, _migrate_memories_add_run_id),
 )
+
+
+def _fts_query(query: str) -> str:
+    """Sanitize a user query into an FTS5 OR expression over word tokens."""
+    tokens = [tok for tok in re.findall(r"\w+", query.lower()) if tok]
+    return " OR ".join(f'"{tok}"' for tok in tokens)
 
 
 def _now() -> str:
@@ -645,6 +709,13 @@ class SessionStore:
             # the migration transaction: executescript commits implicitly.
             self._conn.executescript(_SCHEMA)
             self._migrate()
+            with self.write_transaction():
+                self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+                self._conn.execute(
+                    "INSERT INTO agent_messages_fts(rowid, session_id, seq, content)"
+                    " SELECT rowid, session_id, seq, content FROM agent_messages"
+                    " WHERE rowid NOT IN (SELECT rowid FROM agent_messages_fts)"
+                )
 
     def _enable_wal(self) -> None:
         """Switch to WAL, waiting out a concurrent schema writer.
@@ -1317,7 +1388,13 @@ class SessionStore:
             messages = [str(item) for item in (stored.get("messages") or [])]
             self.set_fact(session_id, "steer_queue", {"messages": messages[count:]})
 
-    def add_memory(self, text: str, kind: str, session_id: str | None = None) -> int:
+    def add_memory(
+        self,
+        text: str,
+        kind: str,
+        session_id: str | None = None,
+        run_id: str | None = None,
+    ) -> int:
         """Store one durable memory fact; return its id."""
         if kind not in MEMORY_KINDS:
             raise ValueError(
@@ -1328,50 +1405,93 @@ class SessionStore:
             raise ValueError("memory text is empty")
         with self.write_transaction() as conn:
             cursor = conn.execute(
-                "INSERT INTO memories (session_id, kind, text, created_at) VALUES (?, ?, ?, ?)",
-                (session_id, kind, text, _now()),
+                "INSERT INTO memories (session_id, run_id, kind, text, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (session_id, run_id, kind, text, _now()),
             )
         return int(cursor.lastrowid or 0)
 
     def search_memories(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
-        """Memories whose text mentions the query words (case-insensitive).
-
-        ponytail: LIKE matching, not FTS5 — the store has no FTS pattern and
-        the corpus is small; add FTS5 when memory search measurably falls short.
-        """
-        words = [f"%{word.lower()}%" for word in query.split() if word.strip()]
-        if not words:
+        """Memories whose text mentions the query words, ranked by FTS5 BM25."""
+        fts_q = _fts_query(query)
+        if not fts_q:
             return []
-        clause = " OR ".join("LOWER(text) LIKE ?" for _ in words)
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT id, session_id, kind, text, created_at FROM memories"
-                f" WHERE {clause} ORDER BY id DESC LIMIT ?",
-                (*words, max(1, int(limit))),
+                """
+                SELECT m.id, m.session_id, m.run_id, m.kind, m.text, m.created_at
+                FROM memories_fts
+                JOIN memories m ON m.id = memories_fts.rowid
+                WHERE memories_fts MATCH ?
+                ORDER BY bm25(memories_fts), m.id DESC
+                LIMIT ?
+                """,
+                (fts_q, max(1, int(limit))),
             ).fetchall()
         return [dict(row) for row in rows]
 
     def search_sessions(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
-        """Sessions whose task or transcript mentions the query words."""
+        """Sessions whose task or transcript mentions the query words (FTS5 BM25 + snippet)."""
+        fts_q = _fts_query(query)
         words = [f"%{word.lower()}%" for word in query.split() if word.strip()]
-        if not words:
+        if not fts_q or not words:
             return []
         match = " OR ".join("LOWER(COALESCE(s.task_text, '')) LIKE ?" for _ in words)
-        transcript = " OR ".join("LOWER(m.content) LIKE ?" for _ in words)
         with self._lock:
-            rows = self._conn.execute(
-                f"SELECT s.session_id, s.task_text, s.status, s.created_at,"
-                f" (SELECT SUBSTR(m.content, 1, 200) FROM agent_messages m"
-                f"  WHERE m.session_id = s.session_id"
-                f"  AND ({transcript})"
-                f"  ORDER BY m.seq LIMIT 1) AS snippet"
-                f" FROM sessions s WHERE ({match})"
-                f"  OR EXISTS (SELECT 1 FROM agent_messages m"
-                f"   WHERE m.session_id = s.session_id AND ({transcript}))"
-                f" ORDER BY s.created_at DESC LIMIT ?",
-                (*words, *words, *words, max(1, int(limit))),
+            fts_hits = self._conn.execute(
+                """
+                SELECT session_id,
+                       snippet(agent_messages_fts, 2, '', '', '…', 32) AS snippet,
+                       bm25(agent_messages_fts) AS score
+                FROM agent_messages_fts
+                WHERE agent_messages_fts MATCH ?
+                ORDER BY bm25(agent_messages_fts), CAST(seq AS INTEGER)
+                """,
+                (fts_q,),
             ).fetchall()
-        return [dict(row) for row in rows]
+            best_by_session: dict[str, tuple[float, str]] = {}
+            for hit in fts_hits:
+                sid = str(hit["session_id"])
+                score = float(hit["score"])
+                snip = str(hit["snippet"] or "")
+                if sid not in best_by_session or score < best_by_session[sid][0]:
+                    best_by_session[sid] = (score, snip)
+
+            rows = self._conn.execute(
+                f"SELECT s.session_id, s.task_text, s.status, s.created_at"
+                f" FROM sessions s WHERE ({match})"
+                f" ORDER BY s.created_at DESC",
+                (*words,),
+            ).fetchall()
+            by_id: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                item = dict(row)
+                sid = str(item["session_id"])
+                item["snippet"] = best_by_session.get(sid, (0.0, None))[1]
+                by_id[sid] = item
+            for sid, (_score, snip) in best_by_session.items():
+                if sid not in by_id:
+                    srow = self._conn.execute(
+                        "SELECT session_id, task_text, status, created_at"
+                        " FROM sessions WHERE session_id = ?",
+                        (sid,),
+                    ).fetchone()
+                    if srow is not None:
+                        item = dict(srow)
+                        item["snippet"] = snip
+                        by_id[sid] = item
+        ordered = sorted(
+            by_id.values(),
+            key=lambda item: (
+                best_by_session.get(str(item["session_id"]), (0.0, ""))[0],
+                -float(
+                    datetime.fromisoformat(str(item["created_at"])).timestamp()
+                    if item.get("created_at")
+                    else 0.0
+                ),
+            ),
+        )
+        return ordered[: max(1, int(limit))]
 
     def record_decision(
         self,

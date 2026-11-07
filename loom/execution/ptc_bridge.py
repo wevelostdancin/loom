@@ -24,17 +24,21 @@ import shutil
 import threading
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from loom.agent.policy import EffectPolicy, PolicyAction
-from loom.agent.tools.base import ToolDispatcher, ToolRegistry
+from loom.agent.tools.base import ToolDispatcher, ToolRegistry, ToolResult
 
 __all__ = ["MAX_TOOL_CALLS_PER_RUN", "PTCCallError", "ToolBridge"]
 
 #: Tool calls served per run_python execution (the Hermes execute_code budget).
 MAX_TOOL_CALLS_PER_RUN = 50
+
+#: tools.parallel runs at most this many calls at once.
+MAX_PARALLEL_CALLS = 4
 
 
 class PTCCallError(RuntimeError):
@@ -61,6 +65,21 @@ class ToolCallError(Exception):
     """A tools.* call from inside run_python was refused or failed."""
 
 
+class ToolOutput(str):
+    """The observation string plus the tool's structured facts.
+
+    It behaves exactly like the string the model already received, so existing
+    code (print(tools.x()), slicing, concatenation) keeps working; .data and
+    .ok carry the ToolResult facts for code that wants them.
+    """
+
+    def __new__(cls, text, data=None, ok=True):
+        obj = str.__new__(cls, text)
+        obj.data = data or {}
+        obj.ok = ok
+        return obj
+
+
 class _PtcState:
     """One request/response round trip to the host over the tool bridge."""
 
@@ -72,30 +91,53 @@ class _PtcState:
         self.lock = _ptc_threading.Lock()
         self.counter = 0
 
-    def call(self, tool, arguments):
+    def _exchange(self, payload, failure):
         with self.lock:
+            # Order matters: write the request first, then open the reply
+            # reader. Opening both before the write deadlocks the host, which
+            # only opens its writer after it has read a request.
             if self.request is None:
                 self.request = _ptc_os.fdopen(
                     _ptc_os.open(self.request_path, _ptc_os.O_WRONLY), "w"
                 )
             self.counter += 1
             request_id = "%d-%x" % (self.counter, int.from_bytes(_ptc_os.urandom(6), "big"))
-            self.request.write(
-                _ptc_json.dumps({"id": request_id, "tool": tool, "arguments": arguments}) + "\n"
-            )
+            payload["id"] = request_id
+            self.request.write(_ptc_json.dumps(payload) + "\n")
             self.request.flush()
             if self.response is None:
                 self.response = open(self.response_path, "r")
             while True:
                 line = self.response.readline()
                 if not line:
-                    raise ToolCallError(tool + ": tool bridge connection closed")
+                    raise ToolCallError(failure + ": tool bridge connection closed")
                 message = _ptc_json.loads(line)
                 if message.get("id") == request_id:
-                    break
-            if message.get("ok"):
-                return str(message.get("observation") or "")
-            raise ToolCallError(str(message.get("error") or "tool call failed"))
+                    return message
+
+    def call(self, tool, arguments, justification=None):
+        payload = {"tool": tool, "arguments": arguments}
+        if justification:
+            payload["justification"] = justification
+        message = self._exchange(payload, tool)
+        if message.get("ok"):
+            return ToolOutput(
+                str(message.get("observation") or ""), message.get("data") or {}, True
+            )
+        raise ToolCallError(str(message.get("error") or "tool call failed"))
+
+    def parallel(self, calls):
+        """Run several tools in one round trip; results keep the input order."""
+        message = self._exchange({"parallel": list(calls)}, "tools.parallel")
+        results = []
+        for item in message.get("results") or []:
+            if item.get("ok"):
+                results.append(
+                    ToolOutput(str(item.get("observation") or ""), item.get("data") or {}, True)
+                )
+            else:
+                results.append(ToolOutput(str(item.get("error") or "tool call failed"), {}, False))
+        return results
 
 
 class _PtcTools:
@@ -109,9 +151,18 @@ class _PtcTools:
             raise AttributeError(name)
 
         def invoke(**kwargs):
-            return self._state.call(name, kwargs)
+            justification = kwargs.pop("_justification", None)
+            return self._state.call(name, kwargs, justification)
 
         return invoke
+
+    def parallel(self, calls):
+        """Run several tools at once: [(name, kwargs), ...] -> [ToolOutput, ...]."""
+        normalized = []
+        for item in calls:
+            name, kwargs = item
+            normalized.append({"tool": name, "arguments": dict(kwargs)})
+        return self._state.parallel(normalized)
 
 
 if "__loom_ptc__" not in globals():
@@ -158,6 +209,7 @@ class ToolBridge:
         self._max_calls = max_calls
         self._exclude = exclude
         self._calls = 0
+        self._calls_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -173,22 +225,37 @@ class ToolBridge:
         """Start a new run_python execution: the call budget resets here."""
         self._calls = 0
 
-    def call(self, tool: str, arguments: Mapping[str, Any]) -> str:
-        """Dispatch one sandbox call; returns the observation.
+    def call(
+        self, tool: str, arguments: Mapping[str, Any], justification: str | None = None
+    ) -> str:
+        """Dispatch one sandbox call; returns the observation string."""
+        return self.call_result(tool, arguments, justification).observation
+
+    def call_result(
+        self, tool: str, arguments: Mapping[str, Any], justification: str | None = None
+    ) -> ToolResult:
+        """Dispatch one sandbox call and keep the structured result.
 
         Raises :class:`PTCCallError` for a refusal (unknown tool, invalid
         arguments, policy deny/ask, budget exceeded) or a failed tool.
         """
-        self._calls += 1
+        self._take_call()
         try:
-            observation = self._invoke(tool, arguments)
+            result = self._invoke(tool, arguments, justification=justification)
         except PTCCallError as exc:
             self._notify(tool, arguments, str(exc), ok=False)
             raise
-        self._notify(tool, arguments, observation, ok=True)
-        return observation
+        self._notify(tool, arguments, result.observation, ok=True)
+        return result
 
-    def _invoke(self, tool: str, arguments: Mapping[str, Any]) -> str:
+    def _take_call(self) -> None:
+        """Count one call against the per-run budget (parallel-safe)."""
+        with self._calls_lock:
+            self._calls += 1
+
+    def _invoke(
+        self, tool: str, arguments: Mapping[str, Any], justification: str | None = None
+    ) -> ToolResult:
         if self._calls > self._max_calls:
             raise PTCCallError(
                 f"tool call budget exceeded: at most {self._max_calls} tools.* calls per run_python"
@@ -207,7 +274,8 @@ class ToolBridge:
                 raise PTCCallError(
                     f"{tool}: requires approval: "
                     f"{'; '.join(verdict.findings) or verdict.provenance}; "
-                    "effect approvals cannot be granted from inside run_python"
+                    f"call {tool} directly in the transcript (choose «На сессию» to grant "
+                    "this exact call), then retry run_python"
                 )
         try:
             result = self._dispatcher.run(spec, arguments)
@@ -215,7 +283,7 @@ class ToolBridge:
             raise PTCCallError(f"{tool} failed: {exc}") from None
         if not result.ok:
             raise PTCCallError(f"{tool}: {result.error or result.observation or 'tool failed'}")
-        return result.observation
+        return result
 
     def _notify(
         self, tool: str, arguments: Mapping[str, Any], observation: str, *, ok: bool
@@ -321,12 +389,47 @@ class ToolBridge:
 
     def _reply(self, message: Any) -> dict[str, Any]:
         request_id = message.get("id")
+        parallel = message.get("parallel")
+        if isinstance(parallel, list):
+            return self._reply_parallel(request_id, parallel)
         tool = message.get("tool")
         arguments = message.get("arguments")
         if not isinstance(tool, str) or not isinstance(arguments, dict):
             return {"id": request_id, "ok": False, "error": "malformed tool request"}
+        justification = message.get("justification")
         try:
-            observation = self.call(tool, arguments)
+            result = self.call_result(
+                tool, arguments, str(justification) if justification else None
+            )
         except PTCCallError as exc:
             return {"id": request_id, "ok": False, "error": str(exc)}
-        return {"id": request_id, "ok": True, "observation": observation}
+        return {
+            "id": request_id,
+            "ok": True,
+            "observation": result.observation,
+            "data": dict(result.data),
+        }
+
+    def _reply_parallel(self, request_id: Any, calls: list[Any]) -> dict[str, Any]:
+        """Run several tools at once; one failure never sinks its neighbours."""
+
+        def run_one(item: Any) -> dict[str, Any]:
+            if not isinstance(item, dict):
+                return {"ok": False, "error": "malformed parallel item"}
+            tool = item.get("tool")
+            arguments = item.get("arguments")
+            if not isinstance(tool, str) or not isinstance(arguments, dict):
+                return {"ok": False, "error": "malformed parallel item"}
+            try:
+                result = self.call_result(tool, arguments)
+            except PTCCallError as exc:
+                return {"ok": False, "error": str(exc)}
+            return {
+                "ok": True,
+                "observation": result.observation,
+                "data": dict(result.data),
+            }
+
+        with ThreadPoolExecutor(max_workers=MAX_PARALLEL_CALLS) as pool:
+            results = list(pool.map(run_one, calls))
+        return {"id": request_id, "ok": True, "results": results}

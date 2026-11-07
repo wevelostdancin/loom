@@ -386,11 +386,18 @@ class EffectPolicy:
                 f"{SHELL_MODE_ENV} must be one of {'/'.join(SHELL_MODES)}, got {self.shell_mode!r}"
             )
 
-    def check(self, spec: ToolSpec, arguments: Mapping[str, Any]) -> PolicyDecision:
+    def check(
+        self, spec: ToolSpec, arguments: Mapping[str, Any], justification: str | None = None
+    ) -> PolicyDecision:
         """Classify one call; never executes anything."""
         denied = self._denied_path(arguments)
         if denied is not None:
             return denied
+
+        # A model-supplied justification never widens the policy: only the
+        # operator's grant (checked in _ask) turns an ASK into an ALLOW.
+        del justification
+
         if spec.name in self.ask_tools:
             return self._ask(
                 spec.name,

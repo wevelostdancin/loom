@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
+from contextlib import suppress
 from typing import Any
 
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
@@ -20,16 +21,35 @@ __all__ = [
     "MemoryTools",
     "collect_prompt_memories",
     "extract_memories",
+    "suggest_skill",
 ]
 
-MEMORY_KINDS = ("fact", "preference", "skill_hint")
+MEMORY_KINDS = (
+    "fact",
+    "preference",
+    "skill_hint",
+    "user_preference",
+    "domain_insight",
+    "dataset_lesson",
+)
 
 _EXTRACT_PROMPT = (
-    "Extract 0-5 durable facts or preferences about the USER (not the task) "
-    "from this conversation that are worth remembering across sessions: who "
-    "they are, how they work, stable preferences. Reply with a JSON object "
-    '{"memories": [{"kind": "fact|preference|skill_hint", "text": "..."}]}. '
+    "Extract 0-6 durable memories from this session. Kinds: user_preference "
+    "(stable facts about the user), domain_insight (a reusable scientific or "
+    "procedural lesson: parameters, pitfalls, organism or tool specifics), "
+    "dataset_lesson (what a concrete input needed or taught), fact, skill_hint. "
+    "Prefer domain_insight/dataset_lesson when the session produced a "
+    "non-obvious analytical decision. Reply with a JSON object "
+    '{"memories": [{"kind": "...", "text": "..."}]}. '
     'Reply {"memories": []} if nothing is worth keeping. JSON only.'
+)
+
+_SKILL_PROMPT = (
+    "If this session taught a reusable, non-obvious procedure (parameters, "
+    "pitfalls, organism or dataset specifics), reply with a JSON object "
+    '{"skill": {"name": "kebab-case", "description": "one line", '
+    '"when": "when to use it", "body": "markdown"}}. '
+    'Reply {"skill": null} when there is nothing durable to teach. JSON only.'
 )
 
 
@@ -117,11 +137,20 @@ def _json_object(text: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def extract_memories(store: Any, llm: Any, conversation: str, *, limit: int = 5) -> int:
+def extract_memories(
+    store: Any,
+    llm: Any,
+    conversation: str,
+    *,
+    session_id: str | None = None,
+    run_id: str | None = None,
+    limit: int = 5,
+) -> int:
     """Distill durable memories from a finished conversation into the store.
 
     Best-effort: a model error or an unparseable reply stores nothing and
-    returns 0. The caller never sees an exception.
+    returns 0. The caller never sees an exception. A memory that came from a
+    run keeps the session and run ids as its evidence.
     """
     conversation = conversation.strip()
     if not conversation or llm is None:
@@ -146,7 +175,7 @@ def extract_memories(store: Any, llm: Any, conversation: str, *, limit: int = 5)
             if not text or kind not in MEMORY_KINDS:
                 continue
             try:
-                store.add_memory(text, kind)
+                store.add_memory(text, kind, session_id=session_id, run_id=run_id)
                 stored += 1
             except ValueError:
                 continue
@@ -155,10 +184,58 @@ def extract_memories(store: Any, llm: Any, conversation: str, *, limit: int = 5)
         return 0
 
 
+def suggest_skill(
+    store: Any,
+    llm: Any,
+    conversation: str,
+    *,
+    session_id: str | None = None,
+    interventions: int = 0,
+) -> dict[str, Any] | None:
+    """Propose a skill draft after a session that produced a lesson (best-effort).
+
+    The draft is stored as a durable fact, never written to disk: a human (or
+    the agent through skill_write) decides whether it becomes a skill.
+    """
+    conversation = conversation.strip()
+    if not conversation or llm is None:
+        return None
+    try:
+        response = llm.invoke(
+            [
+                {"role": "system", "content": _SKILL_PROMPT},
+                {"role": "user", "content": conversation[-20_000:]},
+            ]
+        )
+        content = getattr(response, "content", "")
+        payload = _json_object(content if isinstance(content, str) else str(content))
+    except Exception:
+        return None
+    skill = payload.get("skill") if isinstance(payload, dict) else None
+    if not isinstance(skill, dict):
+        return None
+    name = str(skill.get("name") or "").strip()
+    body = str(skill.get("body") or "").strip()
+    if not name or not body:
+        return None
+    draft = {
+        "name": name,
+        "description": str(skill.get("description") or "").strip(),
+        "when": str(skill.get("when") or "").strip(),
+        "body": body,
+        "source_session": session_id,
+        "interventions": int(interventions),
+    }
+    if store is not None and session_id:
+        with suppress(Exception):
+            store.set_fact(session_id, "skill_suggestion", draft)
+    return draft
+
+
 def collect_prompt_memories(store: Any, query: str, limit: int = 3) -> str:
     """A prompt-ready block of memories relevant to the query (may be empty)."""
     rows = store.search_memories(query, limit=limit) if query.strip() else []
     if not rows:
         return ""
     lines = [f"- [{row['kind']}] {row['text']}" for row in rows]
-    return "Remembered about the user:\n" + "\n".join(lines)
+    return "Remembered context:\n" + "\n".join(lines)

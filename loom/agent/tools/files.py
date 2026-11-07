@@ -27,15 +27,26 @@ _MAX_GREP_BYTES = 2_000_000
 _MAX_SCAN_FILES = 2_000
 _MAX_SCAN_BYTES = 32_000_000
 _SCAN_SECONDS = 5.0
+#: Above this size read_file stops counting total lines and streams the page.
+_READ_COUNT_MAX_BYTES = 2_000_000
 
 
 class ReadFileArgs(ToolArgs):
     path: str
+    offset: int = 1
+    limit: int = 200
 
 
 class WriteFileArgs(ToolArgs):
     path: str
     content: str
+
+
+class EditFileArgs(ToolArgs):
+    path: str
+    old_string: str
+    new_string: str
+    replace_all: bool = False
 
 
 class ListDirArgs(ToolArgs):
@@ -99,17 +110,44 @@ class WorkspaceFiles:
 
     def read_file(self, args: Mapping[str, Any]) -> ToolResult:
         raw = args.get("path")
+        offset = max(1, int(args.get("offset", 1)))
+        limit = max(1, int(args.get("limit", 200)))
         try:
             path = self._read_path(raw)
-            with path.open("r", encoding="utf-8", errors="replace") as handle:
-                text = handle.read(_MAX_READ_CHARS + 1)
+            size = path.stat().st_size
         except ValueError as exc:
             return ToolResult(ok=False, error=str(exc))
         except OSError as exc:
             return self._read_error(raw, exc)
-        if len(text) > _MAX_READ_CHARS:
-            text = text[:_MAX_READ_CHARS] + f"\n… truncated at {_MAX_READ_CHARS} characters"
-        return ToolResult(ok=True, output=text)
+
+        start = offset - 1
+        end = start + limit
+        # Counting the total is what makes "of N lines" honest. A huge file is
+        # streamed page by page instead of being loaded into memory whole.
+        count_total = size <= _READ_COUNT_MAX_BYTES
+        selected: list[str] = []
+        total = 0
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                for index, line in enumerate(handle):
+                    total = index + 1
+                    if index < start:
+                        continue
+                    if index < end:
+                        selected.append(line.rstrip("\r\n"))
+                    elif not count_total:
+                        break
+        except OSError as exc:
+            return self._read_error(raw, exc)
+
+        output = "\n".join(f"L{idx}: {line}" for idx, line in enumerate(selected, start=offset))
+        if len(output) > _MAX_READ_CHARS:
+            output = output[:_MAX_READ_CHARS] + f"\n… truncated at {_MAX_READ_CHARS} characters"
+        elif count_total and total > end:
+            output += f"\n… truncated (showing {len(selected)} of {total} lines from L{offset})"
+        elif not count_total and total >= end:
+            output += f"\n… truncated (showing {len(selected)} lines from L{offset})"
+        return ToolResult(ok=True, output=output)
 
     def write_file(self, args: Mapping[str, Any]) -> ToolResult:
         content = args.get("content")
@@ -131,6 +169,34 @@ class WorkspaceFiles:
             return self._read_error(raw, exc)
         relative = self._relative(path)
         return ToolResult(ok=True, output=f"wrote {relative}", artifacts=(relative,))
+
+    def edit_file(self, args: Mapping[str, Any]) -> ToolResult:
+        path_raw = args.get("path")
+        old = args.get("old_string")
+        new = args.get("new_string")
+        replace_all = args.get("replace_all", False)
+
+        if not isinstance(old, str) or not isinstance(new, str):
+            return ToolResult(ok=False, error="old_string and new_string must be strings")
+
+        try:
+            path = self._path(path_raw)
+            content = path.read_text(encoding="utf-8", errors="replace")
+
+            if old not in content:
+                return ToolResult(ok=False, error=f"string not found: {old!r}")
+
+            if not replace_all and content.count(old) > 1:
+                return ToolResult(ok=False, error="multiple matches found; set replace_all=True")
+
+            updated = content.replace(old, new) if replace_all else content.replace(old, new, 1)
+            path.write_text(updated, encoding="utf-8")
+            relative = self._relative(path)
+            return ToolResult(ok=True, output=f"updated {relative}", artifacts=(relative,))
+        except ValueError as exc:
+            return ToolResult(ok=False, error=str(exc))
+        except OSError as exc:
+            return self._read_error(path_raw, exc)
 
     def list_dir(self, args: Mapping[str, Any]) -> ToolResult:
         raw = args.get("path", ".")
@@ -233,6 +299,15 @@ class WorkspaceFiles:
                 effect=ToolEffect.WRITE,
                 args_model=WriteFileArgs,
                 run=self.write_file,
+            )
+        )
+        registry.register(
+            ToolSpec(
+                name="edit_file",
+                description="Edit a UTF-8 text file inside the workspace.",
+                effect=ToolEffect.WRITE,
+                args_model=EditFileArgs,
+                run=self.edit_file,
             )
         )
         registry.register(

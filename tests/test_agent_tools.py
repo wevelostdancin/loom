@@ -35,9 +35,48 @@ def test_write_read_glob_grep_roundtrip(tmp_path: Path) -> None:
 
     assert written.ok
     assert written.artifacts == ("notes/a.txt",)
-    assert call("read_file", {"path": "notes/a.txt"}).output.startswith("hello world")
+    assert call("read_file", {"path": "notes/a.txt"}).output.startswith("L1: hello world")
     assert "notes/a.txt" in call("glob", {"pattern": "**/*.txt"}).output
     assert "hello world" in call("grep", {"pattern": "hello"}).output
+
+
+def test_read_file_offset_limit_and_edit_file(tmp_path: Path) -> None:
+    _, registry = make(tmp_path)
+    dispatcher = ToolDispatcher()
+
+    def call(name: str, arguments: dict):
+        return dispatcher.run(registry.get(name), arguments)
+
+    text = "\n".join(f"line-{i}" for i in range(1, 11))
+    assert call("write_file", {"path": "table.tsv", "content": text}).ok
+
+    page = call("read_file", {"path": "table.tsv", "offset": 3, "limit": 2})
+    assert page.ok
+    assert "L3: line-3\nL4: line-4" in page.output
+    assert "truncated" in page.output
+
+    edited = call(
+        "edit_file",
+        {"path": "table.tsv", "old_string": "line-4", "new_string": "line-four"},
+    )
+    assert edited.ok
+    assert edited.artifacts == ("table.tsv",)
+    verify = call("read_file", {"path": "table.tsv", "offset": 4, "limit": 1})
+    assert verify.output == "L4: line-four\n… truncated (showing 1 of 10 lines from L4)"
+
+    multi = call(
+        "edit_file",
+        {"path": "table.tsv", "old_string": "line-", "new_string": "row-", "replace_all": False},
+    )
+    assert not multi.ok
+    assert "multiple matches" in (multi.error or "")
+
+    replaced_all = call(
+        "edit_file",
+        {"path": "table.tsv", "old_string": "line-", "new_string": "row-", "replace_all": True},
+    )
+    assert replaced_all.ok
+    assert "L1: row-1" in call("read_file", {"path": "table.tsv", "offset": 1, "limit": 1}).output
 
 
 def test_unknown_tool_is_an_error_not_none(tmp_path: Path) -> None:

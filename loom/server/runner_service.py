@@ -53,7 +53,12 @@ from loom.agent.budget import Budget
 from loom.agent.goals import drive_message, take_round
 from loom.agent.jobs import JobRecord, JobRegistry, notify_job_done
 from loom.agent.loop import AgentRun, LoopState, ModelDecision
-from loom.agent.memory import MemoryTools, collect_prompt_memories, extract_memories
+from loom.agent.memory import (
+    MemoryTools,
+    collect_prompt_memories,
+    extract_memories,
+    suggest_skill,
+)
 from loom.agent.output import (
     apply_output_budget,
     budget_for_context_window,
@@ -2550,7 +2555,25 @@ class SessionRunnerService:
                 for entry in TranscriptStore(self.store).load(session_id)
                 if entry.content
             )
-            extract_memories(self.store, _memory_llm, _conversation)
+            _records = plan_service.records()
+            _run_id = _records[-1].run_id if _records else None
+            extract_memories(
+                self.store,
+                _memory_llm,
+                _conversation,
+                session_id=session_id,
+                run_id=_run_id,
+            )
+            # A session that produced an analysis over several steps likely
+            # taught a reusable procedure: propose a skill draft (a durable
+            # suggestion, never a file written without a decision).
+            if facts.analysis_performed and result.steps >= 5:
+                suggest_skill(
+                    self.store,
+                    _memory_llm,
+                    _conversation,
+                    session_id=session_id,
+                )
         except Exception:
             logger.debug("memory extraction skipped for %s", session_id, exc_info=True)
         self.store.set_fact(
