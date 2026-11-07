@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
+import type { AnswerDelta } from "./events";
 import { flushSse, parseSse, streamSession, toSessionEvent } from "./sse";
 
 describe("parseSse", () => {
@@ -160,5 +161,17 @@ describe("streamSession", () => {
     expect(reconnects).toBe(1);
     expect(eventsCalls[1]).toContain("after=1");
     vi.unstubAllGlobals();
+  });
+});
+
+describe("toSessionEvent — answer_delta", () => {
+  it("passes a streaming chunk frame through like any other event", () => {
+    const parsed = parseSse('id: 12\nevent: answer_delta\ndata: {"text_delta":"Прив"}\n\n');
+    const payload = { text_delta: "Прив" } satisfies AnswerDelta;
+    expect(toSessionEvent(parsed.frames[0]!)).toMatchObject({
+      seq: 12,
+      kind: "answer_delta",
+      payload,
+    });
   });
 });

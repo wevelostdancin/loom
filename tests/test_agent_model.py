@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessageChunk, ToolMessage
 
 from loom.agent.model import ChatModelDecider
 
@@ -331,3 +331,152 @@ def test_a_failing_model_without_a_fallback_raises() -> None:
 
     with pytest.raises(ValueError):
         decider.decide([])
+
+
+# -- streaming (spec §1.1): deltas to on_delta, one durable settle ----------
+
+
+class FakeStreamModel:
+    """stream/bind_tools surface: real chunks, no network."""
+
+    def __init__(self, calls: list[list[object]]) -> None:
+        self.calls = calls
+        self.seen: list[list[object]] = []
+        self.tools: list[dict[str, object]] | None = None
+
+    def bind_tools(self, tools: list[dict[str, object]]) -> FakeStreamModel:
+        self.tools = tools
+        return self
+
+    def stream(self, messages: list[object]):
+        self.seen.append(list(messages))
+        yield from self.calls.pop(0)
+
+
+class FlakyStreamModel(FakeStreamModel):
+    """stream() that dies after one partial delta while failures remain."""
+
+    def __init__(self, calls: list[list[object]], *, partial: str, failures: int) -> None:
+        super().__init__(calls)
+        self.partial = partial
+        self.failures = failures
+        self.stream_calls = 0
+
+    def stream(self, messages: list[object]):
+        self.stream_calls += 1
+        if self.failures > 0:
+            self.failures -= 1
+            yield AIMessageChunk(content=self.partial)
+            raise TimeoutError("connection dropped mid-stream")
+        yield from super().stream(messages)
+
+
+def test_streamed_deltas_reach_the_callback_and_the_final_is_their_join() -> None:
+    from loom.agent.transcript import TranscriptEntry
+
+    model = FakeStreamModel(
+        [
+            [
+                AIMessageChunk(content="Привет"),
+                AIMessageChunk(content=", мир"),
+                AIMessageChunk(
+                    content="!",
+                    usage_metadata={
+                        "input_tokens": 10,
+                        "output_tokens": 5,
+                        "total_tokens": 15,
+                    },
+                ),
+            ]
+        ]
+    )
+    deltas: list[str] = []
+    written: list[list[TranscriptEntry]] = []
+    decider = ChatModelDecider(
+        model,
+        task="t",
+        cost_of=price,
+        on_delta=deltas.append,
+        transcript=[TranscriptEntry(role="user", content="t")],
+        on_message=written.append,
+    )
+
+    decision = decider.decide([])
+
+    assert deltas == ["Привет", ", мир", "!"]
+    assert decision.final == "Привет, мир!"
+    # Durable settle: one transcript write, the joined text, exactly once.
+    assert [(entry.role, entry.content) for entry in written[0]] == [("assistant", "Привет, мир!")]
+    assert decision.cost_usd == 0.015
+
+
+def test_a_model_without_stream_falls_back_to_invoke() -> None:
+    deltas: list[str] = []
+    model = FakeModel([response("готово без стрима")])
+    decider = ChatModelDecider(model, task="t", cost_of=price, on_delta=deltas.append)
+
+    decision = decider.decide([])
+
+    assert decision.final == "готово без стрима"
+    # No streaming means no deltas: the answer settles at once, as before.
+    assert deltas == []
+
+
+def test_streaming_without_a_delta_callback_still_settles() -> None:
+    model = FakeStreamModel([[AIMessageChunk(content="раз"), AIMessageChunk(content=" два")]])
+    decider = ChatModelDecider(model, task="t", cost_of=price)
+
+    decision = decider.decide([])
+
+    assert decision.final == "раз два"
+
+
+def test_streamed_tool_call_chunks_merge_into_one_decision() -> None:
+    model = FakeStreamModel(
+        [
+            [
+                AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[
+                        {"name": "list_dir", "args": '{"pa', "id": "call_s", "index": 0}
+                    ],
+                ),
+                AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[{"name": None, "args": 'th": "."}', "id": None, "index": 0}],
+                ),
+            ]
+        ]
+    )
+    decider = ChatModelDecider(
+        model, task="t", tools=[{"name": "list_dir", "description": "list"}], cost_of=price
+    )
+
+    decision = decider.decide([])
+
+    assert decision.tool == "list_dir"
+    assert decision.arguments == {"path": "."}
+    assert decision.tool_call_id == "call_s"
+
+
+def test_a_retried_stream_does_not_double_the_deltas_already_shown() -> None:
+    """A generation that died mid-stream is retried silently: the live view
+    keeps what it already showed and is replaced by the settled message."""
+    model = FlakyStreamModel(
+        [[AIMessageChunk(content="Привет, я завершил анализ")]],
+        partial="Привет, я завер",
+        failures=1,
+    )
+    deltas: list[str] = []
+    decider = ChatModelDecider(
+        model,
+        task="t",
+        cost_of=price,
+        on_delta=deltas.append,
+        retry_sleep=lambda seconds: None,
+    )
+
+    decision = decider.decide([])
+
+    assert decision.final == "Привет, я завершил анализ"
+    assert deltas == ["Привет, я завер"]

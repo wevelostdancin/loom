@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { EVENT_KINDS, type SessionEvent } from "../api/types";
-import { appendEvents, foldEvents, GATE_NODES } from "./events";
+import { appendEvents, foldEvents, GATE_NODES, type AnswerDelta } from "./events";
 
 function event(seq: number, kind: string, payload: Record<string, unknown> = {}): SessionEvent {
   return { seq, kind, payload, created_at: null };
@@ -287,5 +287,44 @@ describe("foldEvents — durable execution contract", () => {
     expect(fold.progress).toBeNull();
     expect(fold.finished).toBe(true);
     expect(fold.error).toBeNull();
+  });
+});
+
+describe("foldEvents — answer streaming (spec §1.1)", () => {
+  it("accumulates answer_delta into the live draft and keeps it out of the log", () => {
+    const delta = { text_delta: "Привет" } satisfies AnswerDelta;
+    const fold = foldEvents([
+      event(1, "answer_delta", delta),
+      event(2, "answer_delta", { text_delta: ", мир" }),
+    ]);
+    expect(fold.answerDraft).toBe("Привет, мир");
+    // Chunks stay outside the log: only what settled is a journal fact.
+    expect(fold.log).toHaveLength(0);
+  });
+
+  it("replaces the draft when the settled message arrives", () => {
+    const fold = foldEvents([
+      event(1, "answer_delta", { text_delta: "Привет" }),
+      event(2, "agent_step", { action: "final", final: "Привет, мир!" }),
+    ]);
+    expect(fold.answerDraft).toBeNull();
+  });
+
+  it("drops the draft when the stream died without a message", () => {
+    const fold = foldEvents([
+      event(1, "answer_delta", { text_delta: "недоставленный текст" }),
+      event(2, "error", { error: "stream failed" }),
+      event(3, "done", { status: "failed" }),
+    ]);
+    expect(fold.answerDraft).toBeNull();
+  });
+
+  it("starts a fresh draft for the next answer", () => {
+    const fold = foldEvents([
+      event(1, "answer_delta", { text_delta: "первый" }),
+      event(2, "agent_step", { action: "final", final: "первый ответ" }),
+      event(3, "answer_delta", { text_delta: "второй" }),
+    ]);
+    expect(fold.answerDraft).toBe("второй");
   });
 });

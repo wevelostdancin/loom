@@ -30,7 +30,7 @@ import { CompletionCard, ProcessCard } from "./transcript/CompletionCard";
 import { ProfileCard } from "./transcript/ProfileCard";
 import { NewEventsPill } from "./transcript/NewEventsPill";
 import { StepGroup } from "./transcript/StepGroup";
-import { Turn } from "./transcript/Turn";
+import { Speaking, Turn } from "./transcript/Turn";
 import { findScroller, useStickToBottom } from "./transcript/useStickToBottom";
 
 import "./transcript/transcript.css";
@@ -395,6 +395,10 @@ export function Transcript({
           ))}
         </div>
       )}
+
+      {/* The answer being said right now: ephemeral, the settled message
+          replaces it (UI brief §5). Outside the virtual list — one block. */}
+      {fold.answerDraft != null ? <Speaking text={fold.answerDraft} /> : null}
 
       <div className="tx-pill-wrap">
         <NewEventsPill count={newCount} onClick={scrollToBottom} />

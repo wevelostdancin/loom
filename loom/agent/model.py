@@ -14,7 +14,13 @@ from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+    message_chunk_to_message,
+)
 
 from loom.agent.compaction import compact, provider_view
 from loom.agent.loop import PROMPT_PREFIX, ModelDecision, ToolCallArgs
@@ -36,6 +42,8 @@ __all__ = ["ChatModelDecider"]
 PriceOf = Callable[[Mapping[str, Any] | None], float]
 #: usage metadata (or None) -> side effect (the session token accounting)
 UsageSink = Callable[[Mapping[str, Any] | None], None]
+#: one streamed text delta -> the live answer view (spec §1.1)
+DeltaSink = Callable[[str], None]
 
 #: A model name -> a chat model with that name (the fallback chain builder).
 ModelFactory = Callable[[str], Any]
@@ -71,6 +79,20 @@ def _text(response: Any) -> str:
             for part in content
             if isinstance(part, (str, dict))
         ).strip()
+    return str(content or "")
+
+
+def _delta_text(chunk: Any) -> str:
+    """The answer text of one streamed chunk (reasoning never leaks here)."""
+    content = getattr(chunk, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part if isinstance(part, str) else str(part.get("text", ""))
+            for part in content
+            if isinstance(part, (str, dict))
+        )
     return str(content or "")
 
 
@@ -130,6 +152,9 @@ class ChatModelDecider:
         system: The system prompt of a fresh session.
         cost_of: usage metadata -> USD for this call.
         on_usage: usage metadata -> the session token accounting.
+        on_delta: One streamed text delta -> the live answer view. Deltas are
+            only streamed (never sent for an invoke fallback); the transcript
+            still gets one settled write per answer.
         transcript: The stored transcript. A mutable list is the live view the
             drive shares with its sink, so a message the loop persists is
             visible here without a reload.
@@ -147,6 +172,7 @@ class ChatModelDecider:
         system: str = "",
         cost_of: PriceOf | None = None,
         on_usage: UsageSink | None = None,
+        on_delta: DeltaSink | None = None,
         transcript: Sequence[TranscriptEntry] = (),
         on_message: MessageSink | None = None,
         compact_tokens: int = 0,
@@ -173,6 +199,10 @@ class ChatModelDecider:
         self._retry_sleep = retry_sleep
         self._cost_of = cost_of or (lambda usage: 0.0)
         self._on_usage = on_usage or (lambda usage: None)
+        self._on_delta = on_delta
+        # Whether the live view already saw text of the current decide call:
+        # a retried generation after a partial one streams silently.
+        self._deltas_sent = False
         # Compaction is a derived provider view: the transcript is never
         # rewritten, only one marker row is appended when a safe window exists.
         self._compact_tokens = compact_tokens
@@ -195,6 +225,7 @@ class ChatModelDecider:
 
     def decide(self, observations: Sequence[str]) -> ModelDecision:
         """Send the transcript to the model and return its next step."""
+        self._deltas_sent = False
         for text in observations[self._seen :]:
             self._seen += 1
             self._absorb(text)
@@ -253,7 +284,7 @@ class ChatModelDecider:
                     self._model if index == 0 else self._build_fallback(self._fallbacks[index - 1])
                 )
                 return retry_call(
-                    partial(model.invoke, messages),
+                    partial(self._complete, model, messages),
                     attempts=self._retry_attempts,
                     base_delay=self._retry_base_delay,
                     max_delay=self._retry_max_delay,
@@ -263,6 +294,33 @@ class ChatModelDecider:
                 last = exc
         assert last is not None  # at least the primary model was tried
         raise last
+
+    def _complete(self, model: Any, messages: list[Any]) -> Any:
+        """One provider call: streamed when the model can, invoked otherwise.
+
+        Deltas reach on_delta as they arrive so the operator sees the answer
+        grow; the durable transcript is written once at settle. A retried
+        generation after a partially delivered one streams silently: the live
+        view keeps what it already showed and is replaced by the settled
+        message, instead of doubling the text.
+        """
+        stream = getattr(model, "stream", None)
+        if not callable(stream):
+            return model.invoke(messages)
+        sink = self._on_delta if not self._deltas_sent else None
+        chunks: list[Any] = []
+        for chunk in stream(messages):
+            chunks.append(chunk)
+            text = _delta_text(chunk)
+            if text and sink is not None:
+                self._deltas_sent = True
+                sink(text)
+        if not chunks:
+            raise ValueError("the model stream returned no chunks")
+        merged = chunks[0]
+        for chunk in chunks[1:]:
+            merged = merged + chunk
+        return message_chunk_to_message(merged)
 
     def _build_fallback(self, name: str) -> Any:
         """One fallback model, bound to the same tool schemas."""

@@ -41,6 +41,9 @@ EVENT_KINDS = (
     # A truthful warning (a run accepted without an exit code is not success).
     "warning",
     "done",
+    # Streaming answer chunks (spec §1.1): ephemeral in the UI, journal rows
+    # here so the stream survives an SSE drop; the final settles one message.
+    "answer_delta",
     # Recovery narrative (spec section 4.6): what a restart found and settled.
     "recovery_started",
     "recovery_adopted",

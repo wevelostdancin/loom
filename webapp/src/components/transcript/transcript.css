@@ -1706,3 +1706,25 @@
   font-size: var(--loom-fs-micro);
   line-height: var(--loom-lh-micro);
 }
+
+/* ------------------------------------------------------- speaking */
+
+/* The in-flight answer (UI brief §5): ephemeral «говорит…» with the growing
+ * text — no card, no frame, the final message's colours (.tx-assistant-body).
+ * Follow-tail follows it while pinned; the settled message replaces it. */
+.tx-speaking {
+  display: grid;
+  gap: 2px;
+  padding: 2px 0 2px 2px;
+}
+
+.tx-speaking-label {
+  margin: 0;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.tx-speaking-text {
+  white-space: pre-wrap;
+}

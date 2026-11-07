@@ -55,6 +55,11 @@ export interface LogEntry {
   tone: "neutral" | "success" | "warn" | "error";
 }
 
+/** The `answer_delta` streaming chunk (spec §1.1): one piece of the in-flight answer. */
+export interface AnswerDelta {
+  text_delta: string;
+}
+
 export interface FoldResult {
   graph: GraphModel;
   log: LogEntry[];
@@ -77,6 +82,13 @@ export interface FoldResult {
   progress: number | null;
   /** Latest plan step report; `null` until the plan reports at least once. */
   chain: PlanChain | null;
+  /**
+   * The in-flight answer being streamed (`answer_delta`), or `null` when
+   * nothing is being said. Ephemeral by design: the settled message replaces
+   * it, and a stream that died leaves no draft behind — what was never
+   * delivered is never drawn as a result.
+   */
+  answerDraft: string | null;
 }
 
 /** Static topology: `[id, label, kind, layer]` in execution order. */
@@ -233,6 +245,7 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
   let sawAnalysis = false;
   let progress: number | null = null;
   let chain: PlanChain | null = null;
+  let answerDraft: string | null = null;
 
   const mark = (id: string, status: NodeStatus, detail?: string | null) => {
     const node = byId.get(id);
@@ -243,6 +256,16 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
 
   for (const event of events) {
     const payload = event.payload ?? {};
+    if (event.kind === "answer_delta") {
+      // Streaming chunks live only in the draft; the log records what settled.
+      const delta: AnswerDelta = {
+        text_delta: str(payload.text_delta) ?? "",
+      };
+      answerDraft = (answerDraft ?? "") + delta.text_delta;
+      continue;
+    }
+    // Anything else means the answer settled (or died): the draft is done.
+    answerDraft = null;
     if (
       event.kind === "stage" ||
       event.kind === "pipeline_progress" ||
@@ -379,6 +402,7 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
     analysis: analysis ?? sawAnalysis,
     progress,
     chain,
+    answerDraft,
   };
 }
 
