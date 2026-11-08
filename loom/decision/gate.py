@@ -27,6 +27,7 @@ from loom.decision.plan import (
 )
 from loom.decision.profiles import EnvelopeProfile, find_profile
 from loom.explore.models import (
+    DataKind,
     Decision,
     DecisionAction,
     ReferenceTier,
@@ -38,6 +39,11 @@ __all__ = ["POLICY_NAME", "GatePolicy", "SnapshotCheck", "decide_plan"]
 
 #: Recorded on every decision (docs/pilot.md §5, invariant 14).
 POLICY_NAME = POLICY_VERSION
+
+#: The assays a validated envelope profile can cover. A profile is keyed by
+#: assay, and only WGS has a validated pack today: a profile must never admit a
+#: plan whose data kind it was not calibrated for.
+_ASSAY_BY_DATA_KIND = {DataKind.WGS: "wgs"}
 
 
 @dataclass(frozen=True)
@@ -159,13 +165,21 @@ def decide_plan(
         else:
             reasons.append("declared organism Escherichia coli")
     else:
-        # A validated profile for this organism/assay is the one way past the
+        # A validated profile for this organism/ASSAY is the one way past the
         # experimental envelope: a human has already calibrated it and recorded
-        # the evidence. Every other condition below still applies.
-        profile = find_profile(policy.profiles, plan.declared_organism)
+        # the evidence. The assay must match the plan's data kind -- a WGS
+        # profile must never admit an RNA-seq run -- and every other condition
+        # below still applies.
+        assay = _ASSAY_BY_DATA_KIND.get(plan.data_kind)
+        profile = (
+            find_profile(policy.profiles, plan.declared_organism, assay)
+            if assay is not None
+            else None
+        )
         if profile is not None and profile.validated:
             reasons.append(
-                f"validated envelope profile for {profile.organism} (owner {profile.owner or 'unrecorded'})"
+                f"validated envelope profile for {profile.organism}/{profile.assay} "
+                f"(owner {profile.owner}, run {profile.known_good_run})"
             )
         else:
             block(

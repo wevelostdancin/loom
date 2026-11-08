@@ -15,7 +15,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 __all__ = ["EnvelopeProfile", "find_profile", "load_profiles"]
 
@@ -37,7 +37,22 @@ class EnvelopeProfile(BaseModel):
     owner: str = ""
     #: The run id whose evidence justified the validation.
     known_good_run: str = ""
+    #: The registry identity (organism/assembly) it was validated against.
+    reference: str = ""
     notes: str = ""
+
+    @model_validator(mode="after")
+    def _validated_needs_evidence(self) -> EnvelopeProfile:
+        """A validated profile without evidence is a claim, not a validation."""
+        if self.validated:
+            missing = [
+                name
+                for name in ("owner", "known_good_run", "reference")
+                if not getattr(self, name).strip()
+            ]
+            if missing:
+                raise ValueError("a validated envelope profile needs " + ", ".join(missing))
+        return self
 
     @field_validator("assay")
     @classmethod
@@ -80,7 +95,16 @@ def load_profiles(path: str | Path | None) -> tuple[EnvelopeProfile, ...]:
         return ()
     if not isinstance(data, list):
         raise ValueError(f"{target}: expected a YAML list of envelope profiles")
-    return tuple(EnvelopeProfile.model_validate(item) for item in data)
+    profiles = tuple(EnvelopeProfile.model_validate(item) for item in data)
+    seen: set[tuple[str, str]] = set()
+    for profile in profiles:
+        key = (_key(profile.organism), profile.assay)
+        if key in seen:
+            raise ValueError(
+                f"{target}: duplicate envelope profile for {profile.organism}/{profile.assay}"
+            )
+        seen.add(key)
+    return profiles
 
 
 def find_profile(

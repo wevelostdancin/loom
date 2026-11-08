@@ -114,6 +114,26 @@ expected_outputs:
     assert "demo" in guide
 
 
+def test_the_drive_pool_covers_compute_and_dialogs(tmp_path: Path) -> None:
+    """A conversation must start while every compute slot is busy."""
+    _config, _store, service = make_service(tmp_path)
+    try:
+        # The default config allows 2 concurrent runs; two dialog slots on top.
+        assert service.drive_workers == 4
+    finally:
+        service.shutdown(wait=False)
+
+
+def test_an_explicit_pool_size_wins(tmp_path: Path) -> None:
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"), artifact_root=str(tmp_path / "runs"))
+    store = SessionStore(config.db_path)
+    service = SessionRunnerService(store, config, max_workers=1)
+    try:
+        assert service.drive_workers == 1
+    finally:
+        service.shutdown(wait=False)
+
+
 def test_tool_result_budget_scales_with_the_context_window(tmp_path: Path) -> None:
     """A known window tightens the configured cap; an unknown one keeps it."""
     config, store, service = make_service(

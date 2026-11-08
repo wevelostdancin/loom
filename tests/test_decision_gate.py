@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
 from loom.decision.gate import GatePolicy, SnapshotCheck, decide_plan
 from loom.decision.plan import (
@@ -16,7 +17,13 @@ from loom.decision.plan import (
     ReferenceRole,
 )
 from loom.decision.profiles import EnvelopeProfile, find_profile, load_profiles
-from loom.explore.models import Decision, DecisionAction, ReferenceTier, SequenceCompatibility
+from loom.explore.models import (
+    DataKind,
+    Decision,
+    DecisionAction,
+    ReferenceTier,
+    SequenceCompatibility,
+)
 from tests.plan_fixtures import make_attestation, make_plan, make_reference, snapshot
 
 _AUTO = object()
@@ -74,6 +81,7 @@ def _profile(**overrides: object):
         "validated": True,
         "owner": "lab",
         "known_good_run": "run-1",
+        "reference": "Oryza_sativa/IRGSP-1.0",
     }
     fields.update(overrides)
     return EnvelopeProfile(**fields)
@@ -104,10 +112,55 @@ def test_a_profile_for_another_organism_changes_nothing() -> None:
     assert any("experimental bacterial envelope" in reason for reason in decision.reasons)
 
 
+def test_a_wgs_profile_does_not_admit_another_assay() -> None:
+    """M1: a WGS profile must never admit an RNA-seq plan."""
+    plan = experimental_plan(
+        declared_organism="Oryza_sativa",
+        data_kind=DataKind.RNASEQ,
+        chain_data_kind=DataKind.RNASEQ,
+    )
+
+    decision = decide(plan, policy=GatePolicy(profiles=(_profile(),)))
+
+    assert any("experimental bacterial envelope" in reason for reason in decision.reasons)
+    assert not any("validated envelope profile" in reason for reason in decision.reasons)
+
+
+def test_a_validated_profile_needs_evidence() -> None:
+    with pytest.raises(ValidationError, match="owner"):
+        EnvelopeProfile(organism="Oryza_sativa", validated=True)
+
+
+def test_duplicate_profiles_are_refused(tmp_path) -> None:
+    path = tmp_path / "profiles.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            [
+                {"organism": "Oryza_sativa", "validated": False},
+                {"organism": "Oryza sativa", "validated": False},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="duplicate envelope profile"):
+        load_profiles(path)
+
+
 def test_profiles_load_from_yaml(tmp_path) -> None:
     path = tmp_path / "profiles.yaml"
     path.write_text(
-        yaml.safe_dump([{"organism": "Oryza_sativa", "validated": True, "owner": "lab"}]),
+        yaml.safe_dump(
+            [
+                {
+                    "organism": "Oryza_sativa",
+                    "validated": True,
+                    "owner": "lab",
+                    "known_good_run": "run-1",
+                    "reference": "Oryza_sativa/IRGSP-1.0",
+                }
+            ]
+        ),
         encoding="utf-8",
     )
 

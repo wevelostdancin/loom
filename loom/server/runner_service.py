@@ -725,6 +725,11 @@ class SessionRunnerService:
         # journals itself and pings the Inbox through the on_done hook.
         self._jobs = JobRegistry(on_done=self._on_job_done)
 
+    @property
+    def drive_workers(self) -> int:
+        """Workers the drive pool runs with (compute concurrency + dialog headroom)."""
+        return int(self._executor._max_workers)
+
     # -- public API ------------------------------------------------------------
 
     def start_session(self, session_id: str, analysis: AnalysisSpec | None = None) -> None:
@@ -2826,10 +2831,10 @@ class SessionRunnerService:
             logger.info("session %s: the agent waits for an answer", session_id)
             return
         finally:
-            code_tools.close()
-            # The model stopped streaming: publish the tail of the answer
-            # before any terminal event or pause is written.
+            # Publish the tail of the answer before cleanup can fail: a sandbox
+            # shutdown must never swallow text the model already produced.
             self._flush_deltas(session_id)
+            code_tools.close()
         if result.stop.value == "paused":
             self._persist_agent_state(
                 session_id,
@@ -3478,6 +3483,9 @@ class SessionRunnerService:
             if buffer is None:
                 buffer = _DeltaBuffer(emit)
                 self._delta_buffers[session_id] = buffer
+        # push runs on the drive thread that owns this session (one drive per
+        # session is enforced by the execution lease); the lock only guards the
+        # dict, so a flush never holds it during a store write.
         buffer.push(text_delta)
 
     def _flush_deltas(self, session_id: str) -> None:
