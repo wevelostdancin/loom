@@ -1293,7 +1293,12 @@
 
 .tx-proc-row {
   display: grid;
-  grid-template-columns: 8px minmax(0, 1fr) auto auto auto;
+  /* dot | process | then implicit auto columns for tag/status/cpu/rss/elapsed.
+     Implicit tracks matter: a hidden (:empty) cell leaves no dead track and
+     no orphan gap behind, which explicit tracks did. */
+  grid-template-columns: 8px minmax(0, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: auto;
   align-items: center;
   gap: 8px;
   min-height: 22px;
@@ -1312,7 +1317,9 @@
 
 .tx-proc-tag,
 .tx-proc-status,
-.tx-proc-cpu {
+.tx-proc-cpu,
+.tx-proc-rss,
+.tx-proc-elapsed {
   font-family: var(--loom-font-code);
   font-size: var(--loom-fs-micro);
   line-height: 16px;
@@ -1327,8 +1334,27 @@
 }
 
 .tx-proc-tag:empty,
-.tx-proc-cpu:empty {
+.tx-proc-cpu:empty,
+.tx-proc-rss:empty,
+.tx-proc-elapsed:empty {
   display: none;
+}
+
+/* Memory and time are the two failure signatures of a Nextflow process:
+   they stay right-aligned on their own grid tracks so a column of runs
+   can be scanned vertically. */
+.tx-proc-rss,
+.tx-proc-elapsed {
+  text-align: right;
+}
+
+/* Below 900px the process row would push elapsed out of the card (the card
+   clips overflow): memory and time are the first thing to go. */
+@media (max-width: 899.98px) {
+  .tx-proc-rss,
+  .tx-proc-elapsed {
+    display: none;
+  }
 }
 
 /* ------------------------------------------------- focus & motion */

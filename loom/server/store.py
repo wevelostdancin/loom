@@ -36,8 +36,10 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
 __all__ = [
@@ -107,7 +109,10 @@ _SEQUENCE_TABLES: dict[SequenceTable, str] = {
 }
 
 #: Current shape of the durable store. Bump it when adding a migration below.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+
+#: Upper bound on read-only connections kept open (one per thread that reads).
+_MAX_READERS = 8
 
 #: Run modes the operator can pick for a session (docs/agent-auto.md §4, §10):
 #: auto walks the whole task, manual stops after every step, explore is the
@@ -123,6 +128,8 @@ MEMORY_KINDS = frozenset(
         "user_preference",
         "domain_insight",
         "dataset_lesson",
+        # A remembered pipeline failure and what fixed it (loom.healing.patterns).
+        "failure_pattern",
     }
 )
 
@@ -221,6 +228,10 @@ CREATE TABLE IF NOT EXISTS verdicts (
   thresholds TEXT,
   interventions_count INTEGER,
   category TEXT DEFAULT 'reproducibility',
+  -- Per-metric evidence (JSON list of MetricResult): the inspector draws a
+  -- bullet chart per row, so the operator sees why a verdict was reached
+  -- without opening the full Markdown report.
+  metrics TEXT,
   created_at TEXT
 );
 
@@ -607,6 +618,13 @@ def _migrate_memories_add_run_id(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE memories ADD COLUMN run_id TEXT")
 
 
+def _migrate_verdicts_add_metrics(conn: sqlite3.Connection) -> None:
+    """Add verdicts.metrics (per-metric evidence) to older databases."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(verdicts)")}
+    if "metrics" not in columns:
+        conn.execute("ALTER TABLE verdicts ADD COLUMN metrics TEXT")
+
+
 #: Ordered, idempotent schema upgrades. A database without a schema_version row
 #: is version 0 and runs them all; each function checks its own columns, so the
 #: list is safe to re-run after a crash between the ALTER and the commit.
@@ -622,6 +640,8 @@ _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (2, _migrate_memories_add_run_id),
     # v3: the legacy graph runtime is gone; its stored markers become 'agent'.
     (3, _migrate_runtime_marker_to_agent),
+    # v4: per-metric verdict evidence, drawn as bullet charts in the inspector.
+    (4, _migrate_verdicts_add_metrics),
 )
 
 
@@ -707,8 +727,20 @@ class SessionStore:
         # Concurrent first opens (several workers, a migration already running)
         # contend on the schema write lock; SQLite's 5 s default busy timeout is
         # short enough to fail under load, so wait a deployment-sized interval.
+        # Resolved once: a reader opened later must name the same file the
+        # writer connected to, not whatever cwd happens to be then.
+        self._path = ":memory:" if db_path == ":memory:" else str(Path(db_path).resolve())
         self._conn = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
+        #: Set once WAL is confirmed: without it a read-only connection would
+        #: take the same lock the writer holds and buy nothing.
+        self._wal = False
         self._conn.row_factory = sqlite3.Row
+        # Per-thread read-only connections: in WAL mode readers neither block
+        # the writer nor each other, while every reader on the single writer
+        # connection queued behind the lock.
+        self._readers = threading.local()
+        self._reader_pool: list[sqlite3.Connection] = []
+        self._reader_lock = threading.Lock()
         # Reentrant: dependent stores (PlanStore/RunLedger) compose their writes
         # through write_transaction/locked, which re-enter the same lock.
         self._lock = threading.RLock()
@@ -721,6 +753,10 @@ class SessionStore:
         with self._lock:
             # WAL for file databases; silently a no-op ("memory") for :memory:.
             self._enable_wal()
+            mode = self._conn.execute("PRAGMA journal_mode").fetchone()[0]
+            # SQLite may silently keep "delete" (an unsupported filesystem),
+            # so the premise of the reader pool is checked, not assumed.
+            self._wal = str(mode).lower() == "wal"
             # CREATE TABLE IF NOT EXISTS is idempotent and must not run inside
             # the migration transaction: executescript commits implicitly.
             self._conn.executescript(_SCHEMA)
@@ -732,6 +768,67 @@ class SessionStore:
                     " SELECT rowid, session_id, seq, content FROM agent_messages"
                     " WHERE rowid NOT IN (SELECT rowid FROM agent_messages_fts)"
                 )
+
+    def _query(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+        """Run a read-only query on the thread reader, else under the lock.
+
+        The two paths return the same rows; the reader one just never waits
+        for a writer to finish.
+        """
+        # Inside an open write transaction the writer holds rows no other
+        # connection can see yet: reading them from a reader would silently
+        # change what a caller sees mid-transaction.
+        reader = self.reader() if self._tx_depth == 0 else None
+        if reader is not None:
+            return reader.execute(sql, params).fetchall()
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
+
+    def reader(self) -> sqlite3.Connection | None:
+        """A read-only connection for this thread, or None when unavailable.
+
+        The writer connection is serialized by a lock, so a journal replay or
+        a UI poll used to wait for an in-flight transcript write. A read-only
+        connection sees the last committed snapshot (WAL) and is never
+        blocked by the writer. Callers fall back to the locked connection when
+        the database cannot be opened read-only (an in-memory store, a
+        platform without URI support), so the behaviour is unchanged there.
+        """
+        existing = getattr(self._readers, "conn", None)
+        if existing is not None:
+            return existing
+        if self._path == ":memory:" or not self._wal:
+            # Without WAL a reader takes the same lock the writer holds, so it
+            # buys nothing and only adds a connection.
+            return None
+        try:
+            uri = f"{Path(self._path).as_uri()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+        except (OSError, sqlite3.Error, ValueError):
+            return None
+        self._readers.conn = conn
+        with self._reader_lock:
+            self._reader_pool.append(conn)
+            # Threads come and go (a StreamingResponse may run on a pooled
+            # one): keep the newest few instead of one fd per thread ever seen.
+            while len(self._reader_pool) > _MAX_READERS:
+                stale = self._reader_pool.pop(0)
+                with suppress(sqlite3.Error):
+                    stale.close()
+        return conn
+
+    def close_readers(self) -> None:
+        """Close every read-only connection this store opened (idempotent)."""
+        # The calling thread caches its reader in thread-local storage: leaving
+        # it there hands out a closed connection on the next _query.
+        self._readers.conn = None
+        with self._reader_lock:
+            readers, self._reader_pool = self._reader_pool, []
+        for conn in readers:
+            with suppress(sqlite3.Error):
+                conn.close()
 
     def _enable_wal(self) -> None:
         """Switch to WAL, waiting out a concurrent schema writer.
@@ -1395,24 +1492,64 @@ class SessionStore:
             )
         return int(cursor.lastrowid or 0)
 
-    def search_memories(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
-        """Memories whose text mentions the query words, ranked by FTS5 BM25."""
+    def search_memories(
+        self,
+        query: str,
+        limit: int = 5,
+        *,
+        kind: str | None = None,
+        exclude_kind: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Memories whose text mentions the query words, ranked by FTS5 BM25.
+
+        kind/exclude_kind filter in SQL, before LIMIT. Filtering a page in
+        Python dropped the wanted rows whenever other kinds ranked higher:
+        twenty ordinary memories with the same tokens evicted every failure
+        pattern from the window.
+        """
         fts_q = _fts_query(query)
         if not fts_q:
             return []
-        with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT m.id, m.session_id, m.run_id, m.kind, m.text, m.created_at
-                FROM memories_fts
-                JOIN memories m ON m.id = memories_fts.rowid
-                WHERE memories_fts MATCH ?
-                ORDER BY bm25(memories_fts), m.id DESC
-                LIMIT ?
-                """,
-                (fts_q, max(1, int(limit))),
-            ).fetchall()
+        where = ["memories_fts MATCH ?"]
+        params: list[Any] = [fts_q]
+        if kind is not None:
+            where.append("m.kind = ?")
+            params.append(kind)
+        if exclude_kind is not None:
+            where.append("m.kind <> ?")
+            params.append(exclude_kind)
+        params.append(max(1, int(limit)))
+        rows = self._query(
+            f"""
+            SELECT m.id, m.session_id, m.run_id, m.kind, m.text, m.created_at
+            FROM memories_fts
+            JOIN memories m ON m.id = memories_fts.rowid
+            WHERE {" AND ".join(where)}
+            ORDER BY bm25(memories_fts), m.id DESC
+            LIMIT ?
+            """,
+            params,
+        )
         return [dict(row) for row in rows]
+
+    @_rollback_on_error
+    def prune_memories(self, kind: str, keep: int) -> int:
+        """Keep only the newest ``keep`` memories of one kind; return the count.
+
+        A failure pattern is written per failed run, and a retried lineage
+        writes several: without a cap the table grows for the life of the
+        installation. The newest rows are the ones a recall can use.
+        """
+        if keep < 1:
+            raise ValueError("keep must be at least 1")
+        with self._lock:
+            cursor = self._conn.execute(
+                "DELETE FROM memories WHERE kind = ? AND id NOT IN ("
+                " SELECT id FROM memories WHERE kind = ? ORDER BY id DESC LIMIT ?)",
+                (kind, kind, int(keep)),
+            )
+            self._commit()
+            return int(cursor.rowcount or 0)
 
     def search_sessions(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
         """Sessions whose task or transcript mentions the query words (FTS5 BM25 + snippet)."""
@@ -2328,18 +2465,26 @@ class SessionStore:
         thresholds_json: str,
         interventions_count: int,
         category: str = "reproducibility",
+        metrics_json: str | None = None,
     ) -> None:
-        """Append a verdict row (audit trail, §11)."""
+        """Append a verdict row (audit trail, §11).
+
+        metrics_json is the per-metric evidence (a JSON list of MetricResult).
+        It is optional so a caller without calibration data writes no fake
+        evidence: the inspector then shows the verdict without charts.
+        """
         with self._lock:
             self._conn.execute(
                 "INSERT INTO verdicts (session_id, verdict, thresholds,"
-                " interventions_count, category, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                " interventions_count, category, metrics, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     session_id,
                     verdict,
                     thresholds_json,
                     interventions_count,
                     category,
+                    metrics_json,
                     _now(),
                 ),
             )
@@ -2493,11 +2638,10 @@ class SessionStore:
             Event rows as dicts (``session_id, seq, kind, payload, created_at``).
 
         """
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC",
-                (session_id, after_seq),
-            ).fetchall()
+        rows = self._query(
+            "SELECT * FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC",
+            (session_id, after_seq),
+        )
         return [dict(row) for row in rows]
 
     def earliest_event_seq(self, session_id: str) -> int | None:
@@ -2535,11 +2679,10 @@ class SessionStore:
             event exists after the page.
 
         """
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
-                (session_id, after_seq, limit + 1),
-            ).fetchall()
+        rows = self._query(
+            "SELECT * FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+            (session_id, after_seq, limit + 1),
+        )
         has_more = len(rows) > limit
         return [dict(row) for row in rows[:limit]], has_more
 
@@ -2586,6 +2729,7 @@ class SessionStore:
         }
 
     def close(self) -> None:
-        """Close the underlying connection."""
+        """Close the writer connection and every reader this store opened."""
+        self.close_readers()
         with self._lock:
             self._conn.close()

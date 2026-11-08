@@ -11,6 +11,13 @@ Public API (plan §2 WP4):
 """
 
 from loom.healing.interventions import Intervention, InterventionType, utc_now_iso
+from loom.healing.patterns import (
+    FAILURE_KIND,
+    failure_facts,
+    failure_signature,
+    recall_failures,
+    record_failure,
+)
 from loom.healing.strategies import (
     DEFAULT_STRATEGIES,
     FailureContext,
@@ -25,6 +32,7 @@ from loom.healing.strategies import (
 
 __all__ = [
     "DEFAULT_STRATEGIES",
+    "FAILURE_KIND",
     "FailureContext",
     "Intervention",
     "InterventionType",
@@ -34,6 +42,10 @@ __all__ = [
     "VersionMismatchStrategy",
     "build_failure_context",
     "describe_request",
+    "failure_facts",
+    "failure_signature",
     "match_strategy",
+    "recall_failures",
+    "record_failure",
     "utc_now_iso",
 ]

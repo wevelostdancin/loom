@@ -187,6 +187,21 @@ def _contracts_for(spec: PipelineSpec) -> tuple[OutputContract, ...]:
     )
 
 
+def _is_memory_repair(step: PlanStep, manifest: ResourceRequest) -> bool:
+    """A repair revision may raise its memory request above the manifest hint.
+
+    The manifest resources are a hint, and the one thing a repair exists for
+    is to give a step that ran out of memory more of it. Every other step
+    stays pinned, and a repair may only go UP: a lower request would be a
+    silent downgrade of a verified manifest.
+    """
+    return (
+        step.kind == "repair"
+        and step.resources.measured is False
+        and step.resources.memory_gb > manifest.memory_gb
+    )
+
+
 def _resources_for(spec: PipelineSpec) -> ResourceRequest:
     memory = float(spec.resources.memory_gb) if spec.resources is not None else DEFAULT_MEMORY_GB
     return ResourceRequest(memory_gb=memory, measured=False)
@@ -483,10 +498,24 @@ def validate_plan(
             )
         if dict(step.params) != _validated_params(spec, dict(step.params)):
             raise ValueError(f"step {step.id!r}: parameters do not match the registry manifest")
-        if step.resources != _resources_for(spec):
-            raise ValueError(
-                f"step {step.id!r}: resource request does not match the registry manifest"
-            )
+        manifest_resources = _resources_for(spec)
+        if step.resources != manifest_resources:
+            if not _is_memory_repair(step, manifest_resources):
+                raise ValueError(
+                    f"step {step.id!r}: resource request does not match the registry manifest"
+                )
+            # The producer already caps the request, but a plan is re-read from
+            # the store and validated again: the budget must be enforced HERE,
+            # or a hand-edited revision could activate a step the executor will
+            # refuse anyway — after the revision was announced and recorded.
+            if step.resources.memory_gb > plan.limits.memory_budget_gb:
+                raise ValueError(
+                    f"step {step.id!r}: repair memory request "
+                    f"({step.resources.memory_gb:g} GB) exceeds the plan budget "
+                    f"({plan.limits.memory_budget_gb:g} GB)"
+                )
+            if step.parent_run_id is None:
+                raise ValueError(f"step {step.id!r}: a repair step must name the run it repairs")
         if step.reference_sha256 != _step_reference(spec, reference):
             raise ValueError(
                 f"step {step.id!r}: reference digest does not match the resolved reference"

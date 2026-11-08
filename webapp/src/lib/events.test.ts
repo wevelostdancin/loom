@@ -8,6 +8,35 @@ function event(seq: number, kind: string, payload: Record<string, unknown> = {})
 }
 
 describe("foldEvents", () => {
+  it("builds the macro plan from plan_compiled and moves its rows", () => {
+    const fold = foldEvents([
+      event(1, "plan_compiled", {
+        plan_id: "plan-abc",
+        revision: 1,
+        steps: [
+          { id: "qc", pipeline: "qc-fastq", kind: "pipeline", needs: [] },
+          { id: "rna", pipeline: "rnaseq-de-rice", kind: "pipeline", needs: ["qc"] },
+        ],
+      }),
+      event(2, "pipeline_progress", {
+        step: "qc",
+        status: "ok",
+        completed_steps: 1,
+        total_steps: 2,
+      }),
+      event(3, "pipeline_progress", { step: "rna", status: "running" }),
+    ]);
+
+    expect(fold.plan?.map((step) => step.id)).toEqual(["qc", "rna"]);
+    expect(fold.plan?.map((step) => step.status)).toEqual(["done", "running"]);
+    expect(fold.plan?.[1]?.needs).toEqual(["qc"]);
+  });
+
+  it("draws no macro plan before the server publishes one", () => {
+    const fold = foldEvents([event(1, "pipeline_progress", { step: "qc", status: "ok" })]);
+
+    expect(fold.plan).toBeNull();
+  });
   it("starts with the full static topology and every node idle", () => {
     const fold = foldEvents([]);
     expect(fold.graph.nodes).toHaveLength(12);

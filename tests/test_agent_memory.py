@@ -132,3 +132,29 @@ def test_a_memory_store_failure_does_not_kill_the_drive(tmp_path: Path, monkeypa
         service.shutdown()
 
     assert store.get_session("s1")["status"] == "done"
+
+
+def test_json_object_ignores_prose_after_the_object() -> None:
+    """A trailing explanation with braces must not corrupt the parsed object."""
+    from loom.agent.memory import _json_object
+
+    text = '{"memories": [{"kind": "fact", "text": "GRCh38"}]} and that is why {we keep it}'
+
+    assert _json_object(text) == {"memories": [{"kind": "fact", "text": "GRCh38"}]}
+
+
+def test_json_object_survives_a_fence_and_a_preamble() -> None:
+    from loom.agent.memory import _json_object
+
+    text = 'Here is the result:\n{"memories": []}\nHope it helps.'
+
+    assert _json_object(text) == {"memories": []}
+
+
+def test_json_object_skips_a_brace_that_is_not_json() -> None:
+    """The retry path: the first "{" belongs to prose, the real object follows."""
+    from loom.agent.memory import _json_object
+
+    text = '{not json} then {"memories": []}'
+
+    assert _json_object(text) == {"memories": []}

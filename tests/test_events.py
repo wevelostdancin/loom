@@ -671,3 +671,69 @@ parameters:
   contrast: stress_vs_control
 follow_up: null
 """
+
+
+def test_the_global_subscriber_sees_only_inbox_kinds(tmp_path: Path) -> None:
+    """The badge stream must not wake up on every pipeline progress frame."""
+    store = SessionStore(str(tmp_path / "loom.db"))
+    try:
+        bus = EventBus(store)
+        inbox = bus.subscribe_all()
+
+        bus.publish("s1", "pipeline_progress", {"step": "qc"})
+        bus.publish("s1", "hitl_pending", {"type": "effect_approval"})
+        bus.publish("s2", "done", {"status": "done"})
+
+        seen = [inbox.get_nowait().kind for _ in range(2)]
+
+        assert seen == ["hitl_pending", "done"]
+        assert inbox.empty()
+    finally:
+        store.close()
+
+
+def test_stream_global_yields_events_and_heartbeats(tmp_path: Path, monkeypatch) -> None:
+    # The real heartbeat is 15 s: the test must not wait for it.
+    monkeypatch.setattr("loom.server.events.HEARTBEAT_INTERVAL_S", 0.01)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    try:
+        bus = EventBus(store)
+        calls = {"n": 0}
+
+        def stop() -> bool:
+            calls["n"] += 1
+            return calls["n"] > 4
+
+        stream = bus.stream_global(stop=stop)
+        # A generator subscribes on its first next(): prime it so the event
+        # published below is actually delivered.
+        assert next(stream) is None
+
+        bus.publish("s1", "verdict", {"verdict": "reproduced"})
+
+        event = next(stream)
+        assert event is not None and event.kind == "verdict"
+        # No event within the heartbeat window: the stream yields a tick, not
+        # a dead connection.
+        assert next(stream) is None
+    finally:
+        store.close()
+
+
+def test_a_global_queue_drops_the_oldest_frame_when_it_fills(tmp_path: Path) -> None:
+    """A wedged client must not grow the process by every session's events."""
+    store = SessionStore(str(tmp_path / "loom.db"))
+    try:
+        bus = EventBus(store)
+        q = bus.subscribe_all()
+        # A tiny bound keeps the test fast; the drop policy is what matters.
+        q.maxsize = 2
+
+        for index in range(4):
+            bus.publish("s1", "done", {"index": index})
+
+        assert q.qsize() == 2
+        kinds = [q.get_nowait().payload["index"] for _ in range(2)]
+        assert kinds == [2, 3]
+    finally:
+        store.close()

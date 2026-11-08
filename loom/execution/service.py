@@ -43,6 +43,7 @@ from loom.execution.models import (
     PlanRun,
     PlanStatus,
     PlanStep,
+    ResourceRequest,
     RunState,
     StepRun,
     StepStatus,
@@ -442,15 +443,21 @@ class PlanService:
             except PlanConflict as exc:
                 logger.warning("session %s: repair not activated: %s", self._session_id, exc)
                 break
-            log.extend(records)
-            if on_intervention is not None:
-                for record in records:
-                    on_intervention(record)
             current = repair
             # Progress belongs to the plan the session started: a repair
             # revision would restart the bar (100 -> 50) for the same session.
             run = self.execute(repair, token=token, tool_call_id=tool_call_id)
             latest.update({step.step_id: step for step in run.steps})
+            # Published only after the repair ran: "applied" describes the
+            # launch, not the intent. A record written before execute would
+            # claim a change reached Nextflow when the revision may not even
+            # have started.
+            for record in records:
+                record["after"]["applied"] = self._repair_ran(repair, run, record)
+            log.extend(records)
+            if on_intervention is not None:
+                for record in records:
+                    on_intervention(record)
             repairs += 1
         projected = self._project(root, run, latest)
         self._last_run = projected
@@ -748,7 +755,9 @@ class PlanService:
                 continue
             if parent is None:
                 continue
-            repaired = self._repair_step(step, by_id, runs, repair_ids, parent)
+            repaired = self._repair_step(
+                step, by_id, runs, repair_ids, parent, plan.limits.memory_budget_gb
+            )
             if repaired is not None:
                 steps.append(repaired)
                 repair_ids.add(step.id)
@@ -780,6 +789,7 @@ class PlanService:
         runs: Mapping[str, StepRun],
         repair_ids: set[str],
         parent_run_id: str,
+        memory_budget_gb: float,
     ) -> PlanStep | None:
         """One failed or blocked step as a repair step with resolved inputs."""
         inputs: dict[str, str] = {}
@@ -821,8 +831,41 @@ class PlanService:
                 "parent_run_id": parent_run_id,
                 "needs": tuple(dep for dep in step.needs if dep in repair_ids),
                 "inputs": inputs,
+                "resources": self._healed_resources(step, runs.get(step.id), memory_budget_gb),
             }
         )
+
+    def _healed_resources(
+        self, step: PlanStep, step_run: StepRun | None, memory_budget_gb: float
+    ) -> Any:
+        """The resource request this repair carries, after the strategy.
+
+        The manifest hint is the floor; a matched strategy may raise it (an
+        OOM repair asks for double the memory). The plan budget is the
+        ceiling: a healing request is capped by it, never used to raise it —
+        the budget is a safety bound, and a repair that cannot fit keeps the
+        manifest request instead of failing the whole revision.
+        """
+        if step_run is None:
+            return step.resources
+        try:
+            strategy = self._matched_strategy(step_run)
+            if strategy is None:
+                return step.resources
+            _before, after = self._intended_change(step, strategy)
+            requested = (after.get("resources") or {}).get("memory_gb")
+        except Exception:
+            # The resource hint is an optimisation of the repair, not its
+            # reason: a manifest this code cannot read must not cost the step
+            # its repair revision.
+            logger.debug("healing resource hint unavailable", exc_info=True)
+            return step.resources
+        if not isinstance(requested, (int, float)):
+            return step.resources
+        capped = min(float(requested), float(memory_budget_gb))
+        if capped <= step.resources.memory_gb:
+            return step.resources
+        return ResourceRequest(memory_gb=capped, measured=False)
 
     def _matched_strategy(self, step_run: StepRun) -> Any:
         """The healing strategy recognising this failed run, if any."""
@@ -855,6 +898,8 @@ class PlanService:
             if strategy is None:
                 continue
             before, after = self._intended_change(step, strategy)
+            # Provisional: the caller sets it once the repair actually runs.
+            applied = False
             record = Intervention(
                 type=strategy.intervention_type,
                 strategy=strategy.name,
@@ -872,14 +917,39 @@ class PlanService:
                     "steps": [item.id for item in repair.steps],
                     "kind": "repair",
                     "parent_run_id": step_run.run_id,
-                    # Explicit: the strategy intent is recorded, the sealed plan
-                    # is not mutated, so this revision re-runs the step without
-                    # applying the change (the plan model cannot express it).
-                    "applied": False,
+                    # True when the repair revision carries the raised request
+                    # (an OOM repair); False when the strategy has no expression
+                    # in the plan (a missing index is built by the pipeline, not
+                    # by a resource request).
+                    "applied": applied,
                 },
             ).as_dict()
             records.append(record)
         return records
+
+    def _repair_ran(self, repair: ExecutionPlan, run: PlanRun, record: dict) -> bool:
+        """Whether the repaired step of this record actually launched.
+
+        The raise is carried by the repair step, and the launcher turns it
+        into a Nextflow directive — but only if that step ran. A revision that
+        was saved and never executed, or a step skipped because a dependency
+        failed, must not claim the change was applied.
+        """
+        parent = (record.get("before") or {}).get("run_id")
+        ids = {item.id for item in repair.steps if item.parent_run_id == parent}
+        if not ids:
+            return False
+        return any(
+            item.step_id in ids
+            and item.status
+            in (
+                StepStatus.SUCCEEDED,
+                StepStatus.SUCCEEDED_WITH_WARNINGS,
+                StepStatus.FAILED,
+                StepStatus.FAILED_OPTIONAL,
+            )
+            for item in run.steps
+        )
 
     def _intended_change(
         self, step: PlanStep, strategy: Any

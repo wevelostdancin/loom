@@ -198,11 +198,11 @@ def test_sync_discover_and_register(server_config):
 
 
 def test_sync_call_tool_threads_return_to_baseline(server_config):
-    """After a sync MCP call the process thread count returns to baseline.
+    """The persistent session releases its threads on close().
 
-    ``_run_async_in_thread`` joins the threads spawned by the stdio transport
-    (anyio reader threads) before returning, so no transport thread outlives
-    the sync call.
+    A sync call no longer tears the transport down per call (that was the
+    cold start the pool removed); the contract is that close() returns the
+    process to its baseline thread count.
     """
     client = McpClient(server_config)
     baseline = threading.active_count()
@@ -213,8 +213,9 @@ def test_sync_call_tool_threads_return_to_baseline(server_config):
     discovered = client.discover_tools_sync("test")
     assert {"add", "echo"} <= {tool.name for tool in discovered["test"]}
 
-    # Transport threads are joined inside _run_async_in_thread; allow a small
-    # grace period for the runner thread itself to be reaped by the OS.
+    client.close()
+
+    # Allow the loop thread to finish after close() stopped it.
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline and threading.active_count() > baseline:
         time.sleep(0.05)
@@ -224,9 +225,9 @@ def test_sync_call_tool_threads_return_to_baseline(server_config):
 def test_sync_call_tool_no_resource_warning_escalation(server_config, tmp_path):
     """A sync MCP session under ``-W error::ResourceWarning`` exits cleanly.
 
-    Deterministic transport teardown in ``_run_async_in_thread`` means no
-    unclosed stream/pipe ResourceWarning is raised after the coroutine
-    completes — escalated to an error here via the ``-W`` flag.
+    The persistent session must be closed explicitly: close() tears the
+    stdio transport down deterministically, so no unclosed stream/pipe
+    ResourceWarning is raised at exit (escalated to an error by ``-W``).
     """
     checker = tmp_path / "loom_check_resource_warning.py"
     checker.write_text(
@@ -242,6 +243,7 @@ result = client.call_tool_sync("test", "echo", {{"text": "hello"}})
 assert "HELLO" in str(result)
 discovered = client.discover_tools_sync("test")
 assert {{"add", "echo"}} <= {{tool.name for tool in discovered["test"]}}
+client.close()
 print("OK")
 """,
         encoding="utf-8",
@@ -268,3 +270,83 @@ def test_create_mcp_server_returns_server_with_tools():
     server = create_mcp_server({"add": add}, name="unit-test")
     tools = asyncio.run(server.list_tools())
     assert [tool.name for tool in tools] == ["add"]
+
+
+def test_sync_calls_reuse_one_persistent_session(server_config):
+    """Two calls share one live server session: no spawn per call."""
+    client = McpClient(server_config)
+    try:
+        assert client.open_sessions == ()
+
+        client.call_tool_sync("test", "echo", {"text": "one"})
+        client.call_tool_sync("test", "echo", {"text": "two"})
+
+        # One session, not two: the second call reused it.
+        assert client.open_sessions == ("test",)
+    finally:
+        client.close()
+
+    assert client.open_sessions == ()
+
+
+def test_close_is_idempotent(server_config):
+    client = McpClient(server_config)
+    client.call_tool_sync("test", "echo", {"text": "x"})
+
+    client.close()
+    client.close()
+
+    assert client.open_sessions == ()
+
+
+def test_close_actually_closes_the_event_loop(server_config):
+    """Stopping a loop is not closing it: the selector and self-pipe leak."""
+    client = McpClient(server_config)
+    client.call_tool_sync("test", "echo", {"text": "x"})
+    pool = client._pool
+    assert pool is not None
+    loop = pool._loop
+    assert loop is not None
+
+    client.close()
+
+    assert loop.is_closed()
+
+
+def test_the_client_is_a_context_manager(server_config):
+    with McpClient(server_config) as client:
+        result = client.call_tool_sync("test", "echo", {"text": "hello"})
+        assert "HELLO" in str(result)
+        assert client.open_sessions == ("test",)
+
+    assert client.open_sessions == ()
+
+
+def test_reset_drops_a_dead_session_so_the_next_call_reconnects(server_config):
+    """A killed server must not become a permanent outage."""
+    client = McpClient(server_config)
+    try:
+        client.call_tool_sync("test", "echo", {"text": "one"})
+        pool = client._pool
+        assert pool is not None
+
+        pool.reset("test")
+
+        assert client.open_sessions == ()
+        assert "TWO" in str(client.call_tool_sync("test", "echo", {"text": "two"}))
+        assert client.open_sessions == ("test",)
+    finally:
+        client.close()
+
+
+def test_the_two_registration_paths_install_matching_wrapper_shapes(server_config):
+    """Each entry point installs wrappers it can actually call."""
+    import inspect
+
+    sync_registry = FakeRegistry()
+    McpClient(server_config).register_tools_sync(sync_registry)
+    assert not inspect.iscoroutinefunction(sync_registry.tools["echo"][0])
+
+    async_registry = FakeRegistry()
+    asyncio.run(McpClient(server_config).register_tools(async_registry))
+    assert inspect.iscoroutinefunction(async_registry.tools["echo"][0])

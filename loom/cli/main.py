@@ -20,6 +20,7 @@ import typer
 import yaml
 
 from loom import __version__
+from loom.cli.provenance_cmd import provenance_app
 from loom.cli.references_cmd import references_app
 from loom.core.config import LoomConfig
 from loom.doctor import as_dict, run_checks
@@ -47,6 +48,7 @@ pipeline_app = typer.Typer(
 app.add_typer(pipeline_app, name="pipeline")
 
 app.add_typer(references_app, name="references")
+app.add_typer(provenance_app, name="provenance")
 
 
 def _build_llm(config: LoomConfig) -> Any:
@@ -667,6 +669,90 @@ def ui(
         share=share,
         api_token=os.getenv("LOOM_API_TOKEN"),
     )
+
+
+@app.command()
+def cleanup(
+    days: int | None = typer.Option(
+        None, "--days", help="Override the retention window (defaults to the config)."
+    ),
+    confirm: bool = typer.Option(
+        False, "--confirm", help="Delete for real; without it this is a dry run."
+    ),
+    actor: str = typer.Option("loom-cli", "--actor", help="Who applies the policy (audit)."),
+    json_output: bool = typer.Option(False, "--json", help="Machine-readable manifest."),
+) -> None:
+    """Prune expired sessions and their artifacts (dry run unless --confirm).
+
+    The same policy the HTTP surface applies: a session under legal hold, with
+    an active share link, an open RunRecord or a live execution lease is
+    reported as protected and never deleted. Exit code 1 means at least one
+    confirmed deletion failed.
+    """
+    import logging
+
+    from loom.pilot.retention import sweep
+    from loom.server.store import SessionStore
+
+    logger = logging.getLogger(__name__)
+
+    if days is not None and days < 1:
+        raise typer.BadParameter("--days must be at least 1", param_hint="--days")
+    config = LoomConfig()
+    # Opening the store CREATES it (schema, migrations, FTS rebuild): a dry run
+    # on a machine without a database must not leave one behind.
+    if not Path(config.db_path).is_file():
+        typer.echo(f"no database at {config.db_path}: nothing to clean")
+        return
+    store = SessionStore(config.db_path)
+    try:
+        manifest = sweep(
+            store,
+            config,
+            actor=actor,
+            older_than_days=days,
+            confirm=confirm,
+            dry_run=not confirm,
+        )
+        if not manifest.get("dry_run"):
+            # The HTTP surface records the sweep; a cron-driven run must leave
+            # the same trace, including one that deleted nothing.
+            try:
+                store.add_audit(
+                    actor,
+                    "retention.sweep",
+                    "cli",
+                    f"deleted={len(manifest.get('deleted') or [])}"
+                    f" failed={len(manifest.get('failed') or [])}"
+                    f" older_than_days={manifest.get('older_than_days')}",
+                )
+            except Exception:
+                logger.exception("cleanup: audit record failed")
+    finally:
+        store.close()
+
+    if json_output:
+        typer.echo(json.dumps(manifest, ensure_ascii=False, indent=2))
+    else:
+        mode = "dry run" if manifest.get("dry_run") else "sweep"
+        typer.echo(
+            f"{mode}: {manifest['total']} candidate(s) older than "
+            f"{manifest['older_than_days']} day(s), "
+            f"{manifest['protected']} protected, "
+            f"{manifest['reclaimable_bytes']} byte(s) reclaimable"
+        )
+        for item in manifest["items"]:
+            if item["protected"]:
+                typer.echo(f"  keep {item['session_id']}: {', '.join(item['reasons'])}")
+        for session_id in manifest.get("deleted") or []:
+            typer.echo(f"  deleted {session_id}")
+        for failure in manifest.get("failed") or []:
+            typer.echo(f"  failed {failure['session_id']}: {failure['error']}")
+        if manifest.get("dry_run") and manifest["total"]:
+            typer.echo("nothing was deleted; re-run with --confirm to apply")
+
+    if manifest.get("failed"):
+        raise typer.Exit(1)
 
 
 if __name__ == "__main__":  # python -m loom.cli.main

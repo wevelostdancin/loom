@@ -203,6 +203,16 @@ def run_pipeline(
             str(trace_path),
         ]
     )
+    memory_gb = request.metadata.get("memory_gb")
+    if isinstance(memory_gb, (int, float)) and memory_gb > 0:
+        # A healing revision that asked for more memory. This is a Nextflow
+        # DEFAULT, not a per-task override: the number applies to every
+        # process the pipeline launches, and a process pinned by
+        # withName/withLabel in the pipeline config still wins over it. The
+        # plan budget therefore bounds one step's request, not the run's
+        # total allocation; a scoped -c config would need the Nextflow process
+        # name, which the manifest does not carry.
+        command.extend(["-process.memory", f"{float(memory_gb):g} GB"])
     if resume:
         command.append("-resume")
 

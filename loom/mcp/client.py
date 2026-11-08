@@ -6,9 +6,9 @@ Ported from Biomni's ``agent/a1.py`` (``add_mcp`` at lines 350-588 and
 - stdio transport ONLY (HTTP/SSE transports are deferred to v2.0);
 - async-first API: :meth:`McpClient.discover_tools` and
   :meth:`McpClient.call_tool` are coroutines;
-- no ``nest_asyncio`` (banned, spike T0.1): sync entry points run the event
-  loop in a fresh thread via :func:`_run_async_in_thread`, which also fixes
-  the a1.py:434-435 bug where a task was created but never awaited;
+- no ``nest_asyncio`` (banned, spike T0.1): sync entry points own a
+  background loop thread (see _SessionPool), which also fixes the
+  a1.py:434-435 bug where a task was created but never awaited;
 - the tool registry is injected as a :class:`ToolRegistry` protocol instead
   of a hard dependency on a concrete registry class (a1.py:571 called
   ``ToolRegistry.register_tool`` directly).
@@ -33,14 +33,15 @@ import asyncio
 import logging
 import os
 import threading
-import time
 from collections.abc import Callable, Coroutine, Mapping
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+import anyio
 import yaml
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession, MCPError, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import CallToolResult
 
@@ -150,92 +151,200 @@ def _extract_tool_result(result: CallToolResult) -> Any:
     return joined
 
 
-#: Upper bound on waiting for transport threads (anyio reader threads, MCP
-#: server subprocess pumps) to finish their teardown after the coroutine
-#: completes. Teardown normally takes milliseconds; the bound only guards
-#: against a wedged transport hanging the sync caller forever.
-_TRANSPORT_TEARDOWN_TIMEOUT_SECONDS = 5.0
+def _is_transport_failure(exc: BaseException) -> bool:
+    """Whether the stdio transport died rather than the tool failing.
 
-
-def _join_transport_threads(threads_before: set[threading.Thread]) -> None:
-    """Join the threads spawned while the coroutine was running.
-
-    ``asyncio.run`` returns as soon as the coroutine completes, but stdio
-    transport teardown (anyio reader threads pumping the MCP server's
-    stdout/stderr, subprocess reaping) finishes asynchronously. Joining the
-    newly spawned threads — bounded by
-    ``_TRANSPORT_TEARDOWN_TIMEOUT_SECONDS`` — guarantees deterministic
-    cleanup before the sync caller resumes, so no transport thread outlives
-    the call and no teardown warning escalates into the caller's context.
-
-    Args:
-        threads_before: Thread snapshot taken before the coroutine ran.
-
+    A tool that fails on the server answers with an error result, not an
+    exception, so an exception here means the channel itself is gone:
+    retrying is safe and reconnecting is the only way out.
     """
-    deadline = time.monotonic() + _TRANSPORT_TEARDOWN_TIMEOUT_SECONDS
-    for thread in threading.enumerate():
-        if thread is threading.current_thread() or thread in threads_before:
-            continue
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        thread.join(remaining)
+    return isinstance(
+        exc,
+        (
+            ConnectionError,
+            BrokenPipeError,
+            anyio.BrokenResourceError,
+            anyio.ClosedResourceError,
+            anyio.EndOfStream,
+        ),
+    ) or (isinstance(exc, MCPError) and "connection closed" in str(exc).lower())
 
 
-def _run_async_in_thread(
-    coro: Coroutine[Any, Any, Any], timeout_s: float = _DEFAULT_CALL_TIMEOUT_SECONDS
-) -> Any:
-    """Run ``coro`` to completion in a fresh thread with its own event loop.
+class _SessionPool:
+    """A background event loop that keeps one live session per MCP server.
 
-    ``asyncio.run`` inside a live event loop requires ``nest_asyncio``, which
-    is banned in loom (spike T0.1). A fresh thread has no running loop, so
-    plain ``asyncio.run`` works there. Unlike a1.py:434-435 (where a task was
-    created but never awaited, losing the result) the coroutine is always
-    awaited and its result — or exception — is propagated to the caller.
-
-    After the coroutine completes, the threads spawned by the transport
-    during the run are joined (see :func:`_join_transport_threads`) so the
-    stdio teardown is deterministic before this function returns.
-
-    Args:
-        coro: Coroutine to execute.
-
-    Returns:
-        The coroutine's result.
-
-    Raises:
-        Exception: Whatever the coroutine raised (re-raised on the calling
-            thread).
-
+    The old bridge ran asyncio.run in a fresh thread for every call: the server
+    process was spawned, initialized and torn down each time, so a call cost
+    1-3 s of cold start and the server forgot everything between two calls. The
+    pool owns one loop thread for the client's lifetime and one ClientSession
+    per server, opened on first use.
     """
-    outcome: dict[str, Any] = {}
 
-    def _runner() -> None:
-        threads_before = set(threading.enumerate())
+    def __init__(self, servers: Mapping[str, StdioServerParameters], timeout_s: float) -> None:
+        self._servers = dict(servers)
+        self._timeout_s = timeout_s
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._sessions: dict[str, ClientSession] = {}
+        self._stacks: dict[str, AsyncExitStack] = {}
+        # One lock per server: a transport must be opened exactly once.
+        self._open_locks: dict[str, threading.Lock] = {}
+        self._lock = threading.Lock()
+
+    # -- lifecycle ------------------------------------------------------------
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        """Start the loop thread once and return its loop."""
+        with self._lock:
+            if self._loop is not None and self._thread is not None and self._thread.is_alive():
+                return self._loop
+            loop = asyncio.new_event_loop()
+            ready = threading.Event()
+
+            def runner() -> None:
+                asyncio.set_event_loop(loop)
+                loop.call_soon(ready.set)
+                loop.run_forever()
+
+            thread = threading.Thread(target=runner, name="loom-mcp-loop", daemon=True)
+            thread.start()
+            ready.wait(timeout=self._timeout_s)
+            self._loop = loop
+            self._thread = thread
+            return loop
+
+    def _run(self, coro: Any, timeout: float | None = None) -> Any:
+        """Run one coroutine on the pool loop and wait for its result."""
+        loop = self._ensure_loop()
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        return future.result(timeout if timeout is not None else self._timeout_s)
+
+    def _session(self, server_name: str) -> ClientSession:
+        """The live session of one server, opened on first use.
+
+        Opening is serialized per server: without it two threads racing on the
+        first call both spawn a transport, and the loser's AsyncExitStack is
+        dropped on the floor — a live server process nobody can close.
+        """
+        with self._lock:
+            session = self._sessions.get(server_name)
+            if session is not None:
+                return session
+            open_lock = self._open_locks.setdefault(server_name, threading.Lock())
+        with open_lock:
+            # Another thread may have won the race while we waited for it.
+            with self._lock:
+                session = self._sessions.get(server_name)
+                if session is not None:
+                    return session
+            params = self._servers[server_name]
+
+            async def open_session() -> ClientSession:
+                stack = AsyncExitStack()
+                try:
+                    reader, writer = await stack.enter_async_context(stdio_client(params))
+                    session = await stack.enter_async_context(ClientSession(reader, writer))
+                    await asyncio.wait_for(session.initialize(), self._timeout_s)
+                except BaseException:
+                    # AsyncExitStack is not a finalizer: a failed initialize
+                    # would leave the server process running forever.
+                    with suppress(Exception):
+                        await stack.aclose()
+                    raise
+                with self._lock:
+                    self._stacks[server_name] = stack
+                    self._sessions[server_name] = session
+                return session
+
+            return self._run(open_session())
+
+    def open_sessions(self) -> tuple[str, ...]:
+        """Servers whose session is currently open (diagnostics)."""
+        return tuple(sorted(self._sessions))
+
+    # -- operations -----------------------------------------------------------
+
+    def reset(self, server_name: str) -> None:
+        """Drop one server's session so the next call reconnects.
+
+        A killed server leaves a session that fails every call instantly, and
+        keeping it would make the pool a permanent outage. Closing the stack
+        reaps the transport; the next call opens a fresh one.
+        """
+        with self._lock:
+            stack = self._stacks.pop(server_name, None)
+            self._sessions.pop(server_name, None)
+        if stack is None:
+            return
+        with suppress(Exception):
+            self._run(stack.aclose())
+
+    def _with_reconnect(self, server_name: str, operation: Any) -> Any:
+        """Run one operation, reconnecting once when the transport is dead.
+
+        Only a transport failure is retried: a tool that failed on the server
+        answers normally, and re-running it could repeat a side effect.
+        """
+        session = self._session(server_name)
         try:
-            outcome["result"] = asyncio.run(coro)
-        except Exception as e:
-            outcome["error"] = e
-        _join_transport_threads(threads_before)
+            return operation(session)
+        except Exception as exc:
+            if not _is_transport_failure(exc):
+                raise
+            logger.warning("MCP server %s: transport lost, reconnecting", server_name)
+            self.reset(server_name)
+            return operation(self._session(server_name))
 
-    # Daemon: a wedged server leaves the worker behind without blocking exit.
-    thread = threading.Thread(target=_runner, name="loom-mcp-async-run", daemon=True)
-    thread.start()
-    thread.join(timeout_s)
-    if thread.is_alive():
-        raise TimeoutError(f"MCP call did not finish within {timeout_s}s")
-    if "error" in outcome:
-        raise outcome["error"]
-    return outcome.get("result")
+    def list_tools(self, server_name: str) -> list[Any]:
+        result = self._with_reconnect(
+            server_name,
+            lambda session: self._run(asyncio.wait_for(session.list_tools(), self._timeout_s)),
+        )
+        return list(result.tools)
+
+    def call(self, server_name: str, tool_name: str, arguments: Mapping[str, Any]) -> Any:
+        result = self._with_reconnect(
+            server_name,
+            lambda session: self._run(
+                asyncio.wait_for(session.call_tool(tool_name, dict(arguments)), self._timeout_s)
+            ),
+        )
+        return _extract_tool_result(result)
+
+    def close(self) -> None:
+        """Close every session and stop the loop thread (idempotent)."""
+        loop, thread = self._loop, self._thread
+        if loop is None or thread is None:
+            return
+
+        async def shutdown() -> None:
+            for stack in list(self._stacks.values()):
+                with suppress(Exception):
+                    await stack.aclose()
+            self._stacks.clear()
+            self._sessions.clear()
+
+        with suppress(Exception):
+            asyncio.run_coroutine_threadsafe(shutdown(), loop).result(self._timeout_s)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=self._timeout_s)
+        # Stopping a loop is not closing it: its self-pipe and selector stay
+        # open, and every close/reuse cycle would leak one.
+        with suppress(Exception):
+            loop.close()
+        with self._lock:
+            self._loop = None
+            self._thread = None
 
 
 class McpClient:
     """Async-first MCP client over the stdio transport.
 
-    Each tool call opens a fresh stdio connection to the server (stateless,
-    same semantics as a1.py:415-444). Sync counterparts (``*_sync``) are
-    provided for sync graph nodes; they run the event loop in a fresh thread
-    and never require ``nest_asyncio``.
+    The async API opens a fresh stdio connection per call (stateless, same
+    semantics as a1.py:415-444). The sync API (``*_sync``) is the one agent
+    tools use, and it keeps a persistent session per server on a background
+    loop thread: a tool call is one round trip, not a process spawn, and the
+    server keeps its state between calls. Call :meth:`close` to release them.
 
     Args:
         config: MCP configuration — a YAML file path or a mapping with an
@@ -254,6 +363,9 @@ class McpClient:
         timeout_s: float = _DEFAULT_CALL_TIMEOUT_SECONDS,
     ) -> None:
         self.timeout_s = timeout_s
+        # The persistent loop starts lazily, on the first sync call.
+        self._pool: _SessionPool | None = None
+        self._pool_lock = threading.Lock()
         normalized = load_mcp_config(config or {})
         self._servers: dict[str, StdioServerParameters] = {}
         self._manual_tools: dict[str, list[dict[str, Any]]] = {}
@@ -262,6 +374,37 @@ class McpClient:
                 continue
             self._servers[server_name] = _server_params(server_name, server_cfg)
             self._manual_tools[server_name] = server_cfg.get("tools") or []
+
+    @property
+    def open_sessions(self) -> tuple[str, ...]:
+        """Servers whose persistent session is open (diagnostics)."""
+        pool = self._pool
+        return pool.open_sessions() if pool is not None else ()
+
+    def close(self) -> None:
+        """Close the persistent sessions and stop the loop thread (idempotent)."""
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.close()
+
+    def __enter__(self) -> McpClient:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:  # pragma: no cover - defensive finalizer
+        # The persistent loop is a daemon thread: without this, a caller that
+        # forgets close() leaves the server subprocesses behind until exit.
+        with suppress(Exception):
+            self.close()
+
+    def _sessions(self) -> _SessionPool:
+        """The persistent pool, created on first use."""
+        with self._pool_lock:
+            if self._pool is None:
+                self._pool = _SessionPool(self._servers, self.timeout_s)
+            return self._pool
 
     @property
     def server_names(self) -> list[str]:
@@ -425,8 +568,29 @@ class McpClient:
     # --- sync API (fresh thread, no nest_asyncio) --------------------------
 
     def discover_tools_sync(self, server_name: str | None = None) -> dict[str, list[ToolInfo]]:
-        """Sync counterpart of :meth:`discover_tools`."""
-        return _run_async_in_thread(self.discover_tools(server_name), self.timeout_s)
+        """Sync counterpart of :meth:`discover_tools`, on the persistent session."""
+        pool = self._sessions()
+        names = [server_name] if server_name is not None else list(self._servers)
+        discovered: dict[str, list[ToolInfo]] = {}
+        for name in names:
+            if name not in self._servers:
+                continue
+            try:
+                tools = pool.list_tools(name)
+            except Exception as exc:
+                logger.warning("MCP discovery failed for %s: %s", name, exc)
+                continue
+            discovered[name] = [
+                ToolInfo(
+                    name=str(getattr(tool, "name", "")),
+                    description=str(getattr(tool, "description", "") or ""),
+                    input_schema=dict(getattr(tool, "input_schema", None) or {}),
+                    server_name=name,
+                )
+                for tool in tools
+                if getattr(tool, "name", None)
+            ]
+        return discovered
 
     def call_tool_sync(
         self,
@@ -439,17 +603,48 @@ class McpClient:
         Safe to call from a sync context even inside a live event loop
         (the loop runs in a separate thread).
         """
-        return _run_async_in_thread(
-            self.call_tool(server_name, tool_name, arguments), self.timeout_s
-        )
+        return self._sessions().call(server_name, tool_name, arguments or {})
 
     def register_tools_sync(
         self,
         registry: ToolRegistry,
         server_name: str | None = None,
     ) -> list[str]:
-        """Sync counterpart of :meth:`register_tools`."""
-        return _run_async_in_thread(self.register_tools(registry, server_name), self.timeout_s)
+        """Sync counterpart of :meth:`register_tools`, on the persistent session."""
+        names = [server_name] if server_name is not None else list(self._servers)
+        registered: list[str] = []
+        for name in names:
+            if name not in self._servers:
+                continue
+            manual = self._manual_tools.get(name) or []
+            if manual:
+                specs = [
+                    ToolInfo(
+                        name=str(entry.get("name")),
+                        description=str(entry.get("description") or f"MCP tool: {entry['name']}"),
+                        input_schema={"properties": entry.get("parameters") or {}},
+                        server_name=name,
+                    )
+                    for entry in manual
+                    if entry.get("name")
+                ]
+            else:
+                specs = self.discover_tools_sync(name).get(name, [])
+            for spec in specs:
+                # The wrapper is sync too: a sync registry never awaits.
+                wrapper = self._make_sync_wrapper(name, spec.name)
+                registry.register_tool(name=spec.name, fn=wrapper, description=spec.description)
+                registered.append(spec.name)
+        return registered
+
+    def _make_sync_wrapper(self, server_name: str, tool_name: str) -> Callable[..., Any]:
+        """Create a sync wrapper calling the MCP tool with keyword args."""
+
+        def tool_wrapper(**kwargs: Any) -> Any:
+            return self.call_tool_sync(server_name, tool_name, kwargs)
+
+        tool_wrapper.__name__ = tool_name
+        return tool_wrapper
 
 
 def create_mcp_server(tools: Mapping[str, Callable[..., Any]], name: str = "loom-tools") -> Any:

@@ -224,6 +224,17 @@ def generate_report(
     )
     if result.explanation is not None:
         lines.extend(["Explanation:", "", f"> {result.explanation}", ""])
+    if result.divergence is not None:
+        # Labelled as evidence, not as a cause: the verdict above is the one
+        # the numbers support, and this is what the tables show.
+        lines.extend(
+            [
+                "Divergence (evidence, not a cause):",
+                "",
+                f"> {result.divergence}",
+                "",
+            ]
+        )
     lines.extend(
         [
             "## Metrics vs thresholds",

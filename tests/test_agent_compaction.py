@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
 from types import SimpleNamespace
 
 from loom.agent.compaction import (
@@ -43,7 +44,15 @@ def _history() -> list[TranscriptEntry]:
     ]
 
 
-def test_a_marker_drops_its_covered_range_and_merges_the_summary() -> None:
+def _assert_alternating(view: list[TranscriptEntry]) -> None:
+    """No two user (or two assistant) turns in a row: providers reject it."""
+    for previous, current in pairwise(view):
+        assert not (previous.role in ("user", "assistant") and current.role == previous.role), (
+            f"two {current.role} turns in a row: {[entry.role for entry in view]}"
+        )
+
+
+def test_a_marker_drops_its_covered_range_and_keeps_the_system_prompt_intact() -> None:
     marker = TranscriptEntry(
         role="user",
         content=COMPACTION_PREFIX + '{"from_seq": 3, "to_seq": 6}\nsummary of the middle',
@@ -52,9 +61,59 @@ def test_a_marker_drops_its_covered_range_and_merges_the_summary() -> None:
 
     view = provider_view([*_history(), marker])
 
+    # The covered range is gone, the head and the tail stay.
     assert [entry.seq for entry in view] == [1, 2, 7, 8, 9]
-    assert "summary of the middle" in view[0].content
-    assert "system prompt" in view[0].content
+    # The system prompt is byte-identical: a compaction must never invalidate
+    # the provider prefix cache (the whole prefix is matched from byte zero).
+    assert view[0].content == "system prompt"
+    # The summary rides in the user turn it would have preceded: a standalone
+    # synthetic turn there would put two user turns in a row.
+    assert view[1].role == "user"
+    assert "summary of the middle" in view[1].content
+    _assert_alternating(view)
+
+
+def test_a_second_compaction_re_summarises_the_first_summary() -> None:
+    """The earlier summary is the only copy of its range: it must survive."""
+    history: list[TranscriptEntry] = [
+        TranscriptEntry(role="system", content="system prompt", seq=1),
+        TranscriptEntry(role="user", content="task", seq=2),
+        TranscriptEntry(role="assistant", content="ok", seq=3),
+    ]
+    seq = 4
+    for turn in range(60):
+        history.append(TranscriptEntry(role="user", content=f"u{turn} " + "x" * 400, seq=seq))
+        seq += 1
+        history.append(TranscriptEntry(role="assistant", content=f"a{turn} " + "y" * 400, seq=seq))
+        seq += 1
+
+    first = compact(
+        history, summarizer=lambda text: "SUM1", max_tokens=2_000, tail_tokens=500, prune_chars=0
+    )
+    assert first is not None
+    history.append(first)
+
+    # The session keeps growing after the first compaction, which is the
+    # situation the second marker has to summarise.
+    for turn in range(60, 120):
+        history.append(TranscriptEntry(role="user", content=f"u{turn} " + "x" * 400, seq=seq))
+        seq += 1
+        history.append(TranscriptEntry(role="assistant", content=f"a{turn} " + "y" * 400, seq=seq))
+        seq += 1
+
+    seen: list[str] = []
+
+    def capture(text: str) -> str:
+        seen.append(text)
+        return "SUM2"
+
+    second = compact(history, summarizer=capture, max_tokens=2_000, tail_tokens=500, prune_chars=0)
+
+    assert second is not None
+    # The summariser input starts at the previous summary, not after it:
+    # otherwise the first range is covered by a marker whose text is gone.
+    assert seen and "SUM1" in seen[0]
+    assert parse_marker(second) is not None
 
 
 def test_tool_results_are_pruned_only_in_the_view() -> None:
@@ -301,3 +360,29 @@ def test_a_short_transcript_still_compacts_with_the_token_tail() -> None:
     parsed = parse_marker(marker)
     assert parsed is not None
     assert parsed.from_seq >= 3
+
+
+def test_estimate_tokens_does_not_under_count_cyrillic() -> None:
+    """Cyrillic tokenizes denser than English: chars/4 would under-count it."""
+    latin = [TranscriptEntry(role="user", content="a" * 400, seq=1)]
+    cyrillic = [TranscriptEntry(role="user", content="ж" * 400, seq=1)]
+    mixed = [TranscriptEntry(role="user", content="a" * 200 + "ж" * 200, seq=1)]
+
+    # The Latin rate is pinned: without this the test passes for any rate.
+    assert estimate_tokens(latin) == 100
+    # Two characters per token, not four.
+    assert estimate_tokens(cyrillic) == 200
+    # Mixed text sits between the two rates.
+    assert estimate_tokens(latin) < estimate_tokens(mixed) < estimate_tokens(cyrillic)
+
+
+def test_a_zero_tail_budget_does_not_crash_compaction() -> None:
+    """tail_tokens=0 is allowed by config: the window must clamp, not raise."""
+    history = _history()
+
+    marker = compact(
+        history, summarizer=lambda text: "SUM", max_tokens=10, tail_tokens=0, prune_chars=0
+    )
+
+    # Either a safe window exists or compaction refuses; neither may raise.
+    assert marker is None or parse_marker(marker) is not None

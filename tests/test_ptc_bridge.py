@@ -151,3 +151,56 @@ def test_on_tool_call_observes_every_call(tmp_path: Path) -> None:
             False,
         ),
     ]
+
+
+def test_policy_ask_is_granted_through_the_approval_hook(tmp_path: Path) -> None:
+    """An approval hook turns ASK into a granted call instead of a refusal.
+
+    The sandbox keeps its namespace across the pause: the host asks, the
+    operator answers, and the same script continues on the same call.
+    """
+    asked: list[tuple[str, dict[str, Any]]] = []
+
+    def approve(tool: str, arguments: Any, justification: Any, verdict: Any) -> bool:
+        asked.append((tool, dict(arguments)))
+        return True
+
+    bridge = _bridge(
+        tmp_path,
+        effect_policy=EffectPolicy(workspace=tmp_path),
+        on_approval=approve,
+    )
+
+    assert bridge.call("shell", {"command": "mkdir build"})
+    assert asked == [("shell", {"command": "mkdir build"})]
+
+
+def test_policy_ask_is_refused_when_the_operator_denies(tmp_path: Path) -> None:
+    bridge = _bridge(
+        tmp_path,
+        effect_policy=EffectPolicy(workspace=tmp_path),
+        on_approval=lambda *args: False,
+    )
+
+    with pytest.raises(PTCCallError, match="operator denied"):
+        bridge.call("shell", {"command": "mkdir build"})
+
+
+def test_a_broken_approval_hook_refuses_instead_of_killing_the_bridge(tmp_path: Path) -> None:
+    """The hook runs on the bridge thread: an exception there must not wedge it."""
+
+    def explode(*args: Any) -> bool:
+        raise RuntimeError("the approval store is down")
+
+    bridge = _bridge(
+        tmp_path,
+        effect_policy=EffectPolicy(workspace=tmp_path),
+        on_approval=explode,
+    )
+
+    with pytest.raises(PTCCallError, match="approval failed"):
+        bridge.call("shell", {"command": "mkdir build"})
+
+    # The bridge is still serving: the next call gets a normal answer, so the
+    # sandbox was never left waiting for a reply that would never come.
+    assert bridge.call("echo", {"text": "ok"})

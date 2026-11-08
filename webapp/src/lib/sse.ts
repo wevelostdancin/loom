@@ -214,3 +214,67 @@ export function streamSession(
 
   return () => finish("stopped");
 }
+
+/**
+ * Follow the cross-session inbox stream until the caller stops it.
+ *
+ * The badge used to poll every 20 s, so a paused gate surfaced up to 20 s
+ * late. This stream carries only the four kinds that change the badge; a
+ * dropped connection reconnects with backoff, and the caller refetches the
+ * inbox on every frame instead of replaying a journal it never opened.
+ *
+ * @param onEvent Called for every complete frame (keep-alives are dropped by
+ *   the parser).
+ * @returns Stop function (aborts the request and suppresses reconnects).
+ */
+export function streamGlobal(onEvent: (frame: SseFrame) => void): () => void {
+  let stopped = false;
+  let attempt = 0;
+  let controller: AbortController | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const schedule = () => {
+    if (stopped) return;
+    attempt += 1;
+    const delay = Math.min(MAX_BACKOFF_MS, 1000 * 2 ** Math.min(attempt - 1, 4));
+    timer = setTimeout(() => void connect(), delay);
+  };
+
+  const connect = async (): Promise<void> => {
+    if (stopped) return;
+    controller = new AbortController();
+    try {
+      const response = await fetch("/events/global", {
+        credentials: "same-origin",
+        signal: controller.signal,
+        headers: { Accept: "text/event-stream" },
+      });
+      if (!response.ok || !response.body) {
+        schedule();
+        return;
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done || stopped) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        const parsed = parseSse(buffer);
+        buffer = parsed.rest;
+        attempt = 0;
+        for (const frame of parsed.frames) onEvent(frame);
+      }
+      if (!stopped) schedule();
+    } catch {
+      if (!stopped) schedule();
+    }
+  };
+
+  void connect();
+  return () => {
+    stopped = true;
+    controller?.abort();
+    if (timer) clearTimeout(timer);
+  };
+}

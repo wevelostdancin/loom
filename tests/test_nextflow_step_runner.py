@@ -103,6 +103,7 @@ def fake_launch(
                     "params": dict(request.params),
                     "inputs": dict(request.inputs),
                     "reference": request.reference,
+                    "metadata": dict(request.metadata),
                     "lock_exists": (work_dir / "launch.lock").exists(),
                     "launch_json": (
                         json.loads((work_dir / "launch.json").read_text(encoding="utf-8"))
@@ -700,3 +701,43 @@ def test_a_live_run_is_never_resumed(tmp_path: Path, monkeypatch) -> None:
     assert result.error_code == "open_run"
     assert seen == []
     assert (work_dir / "launch.json").exists()
+
+
+def test_a_repair_step_passes_its_raised_memory_to_the_launcher(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The plan asks for more memory; the launch must be told, or it is a wish."""
+    seen: list = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+    step = make_step(
+        kind="repair",
+        parent_run_id="run-parent",
+        resources={"memory_gb": 8.0},
+    )
+
+    runner.run(
+        step,
+        {"in": "/data/s.fastq"},
+        CancellationToken(),
+        run_id="run-1",
+        work_dir=tmp_path / "attempt",
+    )
+
+    assert seen and seen[0]["metadata"] == {"memory_gb": 8.0}
+
+
+def test_a_normal_step_passes_no_memory_override(tmp_path: Path, monkeypatch) -> None:
+    seen: list = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    runner.run(
+        make_step(),
+        {"in": "/data/s.fastq"},
+        CancellationToken(),
+        run_id="run-1",
+        work_dir=tmp_path / "attempt",
+    )
+
+    assert seen and seen[0]["metadata"] == {}

@@ -131,3 +131,108 @@ def test_profile_empty_dir_reports_blockers(tmp_path: Path) -> None:
     assert profile.samplesheet is None
     assert profile.organism_matches == []
     assert profile.blockers == ["no_fastq", "no_samplesheet", "unknown_kind"]
+
+
+def test_samplesheet_column_synonyms_are_folded(tmp_path: Path) -> None:
+    """A sheet that spells the columns differently is still a samplesheet.
+
+    Real exports call the same columns SampleName / Run / R1 / Group; a
+    profiler that only accepts "sample" and "fastq_1" silently treats the
+    dataset as having no metadata at all.
+    """
+    for sample in ("S1", "S2"):
+        for mate in ("R1", "R2"):
+            write_gzip(tmp_path / f"{sample}_{mate}.fastq.gz", fastq())
+    samplesheet = tmp_path / "samples.csv"
+    samplesheet.write_text(
+        "SampleName,R1,R2,Group\n"
+        "S1,S1_R1.fastq.gz,S1_R2.fastq.gz,control\n"
+        "S2,S2_R1.fastq.gz,S2_R2.fastq.gz,treatment\n",
+        encoding="utf-8",
+    )
+
+    profile = build_profile(tmp_path)
+
+    assert profile.samplesheet == str(samplesheet)
+    assert profile.samples == ["S1", "S2"]
+    # Group folds to condition: the samplesheet itself now proves RNA-seq.
+    assert profile.kind is DataKind.RNASEQ
+    assert any(item.source == "samplesheet" for item in profile.evidence)
+
+
+def test_amplicon_signal_identifies_a_16s_library_without_metadata(tmp_path: Path) -> None:
+    """Reads sharing a 5-prime primer are amplicon data when names say nothing.
+
+    The dataset below is the classic blind case: S1_R1.fastq.gz and a task
+    text that never mentions 16S. Filenames and metadata are silent; only the
+    content carries the answer.
+    """
+    primer = "CCTACGGGNGGCWGCAG"
+    body = "".join(
+        f"@r{i}\n{primer}{'A' * 100}\n+\n{'I' * (len(primer) + 100)}\n" for i in range(25)
+    )
+    for sample in ("S1", "S2"):
+        for mate in ("R1", "R2"):
+            write_gzip(tmp_path / f"{sample}_{mate}.fastq.gz", body)
+
+    profile = build_profile(tmp_path)
+
+    assert profile.kind is DataKind.AMPLICON_16S
+    assert any(item.source == "read_content" for item in profile.evidence)
+
+
+def test_shotgun_reads_are_not_mistaken_for_an_amplicon_library(tmp_path: Path) -> None:
+    """Reads that start everywhere carry no shared primer: no amplicon signal.
+
+    Every read gets its own 5-prime 15-mer (built from the bits of its index,
+    so all 25 are distinct), which is what a shotgun library looks like. The
+    assertion on distinct reads keeps the test honest: an earlier version
+    accidentally emitted 25 identical reads and passed for the wrong reason.
+    """
+    alphabet = "ACGT"
+    reads = ["".join(alphabet[(index >> bit) & 1] for bit in range(15)) for index in range(25)]
+    assert len(set(reads)) == 25
+    body = "".join(f"@r{i}\n{prefix}{'A' * 85}\n+\n{'I' * 100}\n" for i, prefix in enumerate(reads))
+    write_gzip(tmp_path / "S1_R1.fastq.gz", body)
+    write_gzip(tmp_path / "S1_R2.fastq.gz", body)
+
+    profile = build_profile(tmp_path)
+
+    assert profile.kind is DataKind.UNKNOWN
+    assert not any(item.source == "read_content" for item in profile.evidence)
+
+
+def test_a_duplicate_canonical_column_prefers_the_exact_spelling(tmp_path: Path) -> None:
+    """Run and SampleName both fold to sample: the exact column must win.
+
+    A run accession is not a sample name, so picking whichever column came
+    first silently profiled the wrong identifiers.
+    """
+    for sample in ("S1", "S2"):
+        write_gzip(tmp_path / f"{sample}_R1.fastq.gz", fastq())
+    samplesheet = tmp_path / "samples.csv"
+    samplesheet.write_text(
+        "Run,SampleName,R1,R2,Group\n"
+        "RUN1,S1,S1_R1.fastq.gz,S1_R2.fastq.gz,control\n"
+        "RUN2,S2,S2_R1.fastq.gz,S2_R2.fastq.gz,treatment\n",
+        encoding="utf-8",
+    )
+
+    profile = build_profile(tmp_path)
+
+    assert profile.samplesheet == str(samplesheet)
+    assert profile.samples == ["S1", "S2"]
+
+
+def test_a_synonym_missing_from_the_priority_table_still_resolves(monkeypatch) -> None:
+    """Adding a synonym must not silently disable the whole samplesheet.
+
+    The priority tuple is maintained by hand next to the synonym map, so a new
+    synonym can arrive without its rank. The resolver must then fall back to
+    "lowest priority" instead of returning None and dropping the file.
+    """
+    from loom.intake import profile as profile_module
+
+    monkeypatch.setitem(profile_module._COLUMN_PRIORITY, "sample", ("sample",))
+
+    assert profile_module._preferred_index(("samplename",), ("sample",), "sample") == 0

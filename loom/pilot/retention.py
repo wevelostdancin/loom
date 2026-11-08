@@ -8,12 +8,15 @@ protected. Deletion requires confirm=True and skips every protected run.
 
 from __future__ import annotations
 
+import logging
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from loom.core.config import LoomConfig
 from loom.server.store import SessionStore
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["build_manifest", "sweep"]
 
@@ -22,14 +25,52 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _session_dir(config: LoomConfig, session_id: str) -> Path:
-    root = Path(config.artifact_root).resolve(strict=False)
-    candidate = (root / "runs" / session_id).resolve(strict=False)
+def _inside(root: Path, *parts: str) -> Path:
+    """A path under the artifact root, or ValueError when it escapes it.
+
+    A symlinked directory that points outside the root must never be
+    followed by a recursive delete.
+    """
+    candidate = root.joinpath(*parts)
+    resolved = candidate.resolve(strict=False)
     try:
-        candidate.relative_to(root)
+        resolved.relative_to(root)
     except ValueError as exc:
-        raise ValueError(f"session artifact path escapes the artifact root: {session_id}") from exc
+        raise ValueError(f"path escapes the artifact root: {'/'.join(parts)}") from exc
+    # A symlink below the root passes the escape check when it points INSIDE
+    # the root, and rmtree would then delete its target (another session, or
+    # the shared runs/ directory). Refuse any symlinked component: a deletion
+    # only ever touches real directories of this session.
+    for index in range(1, len(parts) + 1):
+        if root.joinpath(*parts[:index]).is_symlink():
+            raise ValueError(f"path component is a symlink: {'/'.join(parts[:index])}")
     return candidate
+
+
+def _session_dirs(config: LoomConfig, session_id: str) -> tuple[Path, ...]:
+    """Every directory one session owns, not just its run artifacts.
+
+    The sweep used to reclaim artifact_root/runs/<session> only, while the
+    agent workspace (artifact_root/<session>/workspace with plots and spilled
+    tool output) and the sandbox workspace (artifact_root/sandbox/<session>)
+    kept growing for the life of the installation.
+    """
+    # The id names one directory under the root. A reserved or dotted id
+    # ("runs", "sandbox", ".", "" or anything with a separator) would point at
+    # a shared directory or at the root itself.
+    if (
+        not session_id
+        or session_id in {".", "..", "runs", "sandbox", "cache"}
+        or "/" in session_id
+        or "\\" in session_id
+    ):
+        raise ValueError(f"unsafe session id for retention: {session_id!r}")
+    root = Path(config.artifact_root).resolve(strict=False)
+    return (
+        _inside(root, "runs", session_id),
+        _inside(root, session_id),
+        _inside(root, "sandbox", session_id),
+    )
 
 
 def _dir_size(path: Path) -> int:
@@ -37,6 +78,10 @@ def _dir_size(path: Path) -> int:
         return 0
     total = 0
     for item in path.rglob("*"):
+        # A symlinked file is not this session's byte: counting it would report
+        # another directory's size as reclaimable.
+        if item.is_symlink():
+            continue
         if item.is_file():
             try:
                 total += item.stat().st_size
@@ -80,12 +125,14 @@ def build_manifest(
         # in the dry run instead of discovering it mid-purge.
         reasons.extend(store.deletion_blockers(str(row["session_id"])))
         try:
-            size = _dir_size(_session_dir(config, str(row["session_id"])))
+            directories = _session_dirs(config, str(row["session_id"]))
         except ValueError:
-            # A symlinked run directory that escapes the artifact root is
-            # never deleted automatically.
+            # A symlinked directory that escapes the artifact root is never
+            # deleted automatically.
             size = 0
             reasons.append("unsafe_path")
+        else:
+            size = sum(_dir_size(directory) for directory in directories)
         protected = bool(reasons)
         if protected:
             protected_bytes += size
@@ -160,32 +207,50 @@ def sweep(
             failed.append({"session_id": session_id, "error": str(exc)})
             continue
         # The row is gone: record it before touching disk. A later rmtree failure
-        # must not erase the only durable trace that the session existed.
-        store.add_audit(
-            actor,
-            "retention.delete",
-            session_id,
-            f"size_bytes={item['size_bytes']} older_than_days={manifest['older_than_days']}",
-        )
+        # must not erase the only durable trace that the session existed, and an
+        # audit that cannot be written must not abort the remaining purge.
         try:
-            path = _session_dir(config, session_id)
-            if path.is_dir():
+            store.add_audit(
+                actor,
+                "retention.delete",
+                session_id,
+                f"size_bytes={item['size_bytes']} older_than_days={manifest['older_than_days']}",
+            )
+        except Exception:
+            logger.exception("retention: audit record failed for %s", session_id)
+        leftovers: list[str] = []
+        try:
+            directories = _session_dirs(config, session_id)
+        except ValueError as exc:
+            directories = ()
+            leftovers.append(str(exc))
+        # Each directory is attempted on its own: one failure must not leave the
+        # other two behind silently.
+        for path in directories:
+            if not path.is_dir():
+                continue
+            try:
                 shutil.rmtree(path)
-        except (OSError, ValueError) as exc:
+            except OSError as exc:
+                leftovers.append(f"{path}: {exc}")
+        if leftovers:
             # The row is gone; leftover bytes are reported and attributed,
             # never a silent pass (the session is not listed again either).
             failed.append(
                 {
                     "session_id": session_id,
-                    "error": f"session row deleted, artifacts remain: {exc}",
+                    "error": "session row deleted, artifacts remain: " + "; ".join(leftovers),
                 }
             )
-            store.add_audit(
-                actor,
-                "retention.artifacts_left",
-                session_id,
-                f"artifacts remain after row deletion: {exc}",
-            )
+            try:
+                store.add_audit(
+                    actor,
+                    "retention.artifacts_left",
+                    session_id,
+                    f"artifacts remain after row deletion: {'; '.join(leftovers)}",
+                )
+            except Exception:
+                logger.exception("retention: audit record failed for %s", session_id)
             continue
         deleted.append(session_id)
     manifest["dry_run"] = False

@@ -110,6 +110,11 @@ const PROCESS_TONE = (status: string): "ok" | "run" | "err" => {
 
 const PROCESS_WORD = { ok: "готово", run: "выполняется", err: "ошибка" } as const;
 
+/** Nextflow reports peak_rss in decimal MB: keep the unit it reports. */
+function formatMem(mb: number): string {
+  return mb >= 1000 ? `${(mb / 1000).toFixed(1)} GB` : `${Math.round(mb)} MB`;
+}
+
 /** nextflow process card — status is a dot plus a word, never colour alone. */
 export const ProcessCard = memo(function ProcessCard({ item }: { item: ProcessesItem }) {
   const count = item.processes.length;
@@ -140,6 +145,13 @@ export const ProcessCard = memo(function ProcessCard({ item }: { item: Processes
               <span className="tx-proc-cpu">
                 {typeof process.cpu === "number" ? `${process.cpu.toFixed(0)}%` : ""}
               </span>
+              {/* The two numbers that explain most Nextflow failures: peak
+                  memory (an OOM shows up here before the log says so) and wall
+                  time (a hung process stops moving). */}
+              <span className="tx-proc-rss">
+                {typeof process.rss === "number" ? formatMem(process.rss) : ""}
+              </span>
+              <span className="tx-proc-elapsed">{process.elapsed ?? ""}</span>
             </li>
           );
         })}

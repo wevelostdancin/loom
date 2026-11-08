@@ -1124,3 +1124,55 @@ body[data-resizing="true"] {
     order: 2;
   }
 }
+
+/* ---- touch contract: the hit zone grows around the visual control --------
+ * tokens.css declares --loom-touch: 44px and states that the chrome keeps its
+ * compact size while the pointer/touch target grows around it (see .icon-btn,
+ * which does this with padding + a negative margin). These controls were left
+ * at 24-28px, which is below both the project contract and WCAG 2.2 AA.
+ * The pseudo-element is invisible, sits above the control and takes no layout
+ * space, so nothing moves.
+ */
+
+.rail-btn,
+.filter-chip,
+.inspector-tab,
+.tx-agent-more,
+.tx-agent-obs-toggle,
+.tx-reasoning-head {
+  position: relative;
+}
+
+.rail-btn::after,
+.filter-chip::after,
+.inspector-tab::after,
+.tx-agent-more::after,
+.tx-agent-obs-toggle::after,
+.tx-reasoning-head::after {
+  content: "";
+  position: absolute;
+}
+
+/* 38px visual box -> 44px target. */
+.rail-btn::after {
+  inset: -3px;
+}
+
+/* 26-28px chips and tabs grow vertically only: their width is already wide. */
+.filter-chip::after,
+.inspector-tab::after {
+  inset: -8px 0;
+}
+
+/* Text-only disclosure rows: 16-24px tall, so the growth is vertical. */
+.tx-agent-more::after {
+  inset: -14px -6px;
+}
+
+.tx-agent-obs-toggle::after {
+  inset: -12px -6px;
+}
+
+.tx-reasoning-head::after {
+  inset: -10px 0;
+}

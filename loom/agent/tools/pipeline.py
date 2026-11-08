@@ -27,10 +27,12 @@ from loom.execution.models import (
     PlanRun,
     PlanStatus,
     PlanStep,
+    StepRun,
     StepStatus,
 )
 from loom.execution.plan_store import PlanConflict
 from loom.execution.service import PlanService
+from loom.healing.patterns import failure_facts
 
 __all__ = [
     "INVALID_PLAN",
@@ -85,6 +87,10 @@ class ReadRunArgs(ToolArgs):
         min_length=1,
         description="Run id from run_plan, one of its steps, or the plan id.",
     )
+
+
+#: Recall a failure: facts in, the closest remembered patterns out.
+FailureMemory = Callable[[dict[str, Any]], list[dict[str, Any]]]
 
 
 def _proposal_error(exc: ValidationError) -> str:
@@ -151,10 +157,15 @@ class PipelineTools:
         on_step_done: StepDone | None = None,
         on_intervention: Intervention | None = None,
         on_plan_saved: PlanSaved | None = None,
+        on_failure: FailureMemory | None = None,
     ) -> None:
         self._service = plan_service
         self._on_step_done = on_step_done
         self._on_intervention = on_intervention
+        # A failed plan is remembered and answered with the closest past
+        # failures (loom.healing.patterns): the agent recalls instead of
+        # rediscovering the same incompatibility on every dataset.
+        self._on_failure = on_failure
         # The durable lineage-root pointer is written here, between save and
         # execute: a crash inside the execution must not lose the plan the
         # ledger records belong to (Task 7 carry-over).
@@ -244,6 +255,28 @@ class PipelineTools:
                 f" ({failed.error_code or failed.status.value})"
                 + (f": {failed.error}" if failed.error else "")
             )
+            similar = self._remember_failure(failed, run, interventions)
+            repaired = any(
+                isinstance(item.get("before"), Mapping)
+                and item["before"].get("run_id") == failed.run_id
+                for item in interventions
+            )
+            if not repaired:
+                # No deterministic strategy matched: the agent must diagnose
+                # before re-running, or it will spend the next attempt on the
+                # same failure. The work dir is the evidence it needs.
+                error += (
+                    "; no automatic repair matched this failure: inspect the work dir"
+                    " (read_run or a subagent) before re-running the step"
+                )
+            if similar:
+                # The model reads the error text, not the structured data: the
+                # hint must be in the sentence, not in a payload nobody renders.
+                error += "; seen before: " + "; ".join(
+                    f"{item.get('error_class') or 'unknown'}"
+                    f" (fix: {', '.join(item.get('fix') or []) or 'none recorded'})"
+                    for item in similar
+                )
         else:
             error = f"plan {run.status.value}"
         return ToolResult(
@@ -254,6 +287,52 @@ class PipelineTools:
             data=data,
             run_id=run_id,
         )
+
+    def _remember_failure(
+        self,
+        failed: StepRun,
+        run: PlanRun,
+        interventions: Sequence[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Recall similar past failures, then remember this one.
+
+        The recall happens first: the current failure must not answer itself.
+        The strategies that already ran on THIS attempt are passed on, so the
+        remembered pattern says what was tried, not only what broke.
+        Everything is best-effort — a memory backend that is down costs the
+        hint, never the run.
+        """
+        if self._on_failure is None:
+            return []
+        facts = failure_facts(
+            pipeline=self._pipeline_of(run, failed.step_id),
+            error_class=str(failed.error_code or failed.status.value),
+            exit_code=failed.exit_code,
+            error=str(failed.error or ""),
+            log_tail=_log_tail(failed.work_dir),
+        )
+        applied = [
+            item
+            for item in interventions
+            if isinstance(item.get("before"), Mapping)
+            and item["before"].get("run_id") == failed.run_id
+        ]
+        try:
+            return self._on_failure({**facts, "interventions": applied})
+        except Exception:  # a hint that cannot be built never fails the tool
+            return []
+
+    def _pipeline_of(self, run: PlanRun, step_id: str) -> str | None:
+        """The pipeline name of one step of this run, when the plan is loadable.
+
+        PlanRun carries no pipeline name, and a recall without it loses the
+        token that separates two assays failing the same way.
+        """
+        try:
+            plan = self._service.load(run.plan_id, run.revision)
+        except Exception:  # a plan that cannot be loaded costs a token, not the run
+            return None
+        return next((step.pipeline for step in plan.steps if step.id == step_id), None)
 
     # -- read_run -------------------------------------------------------------
 

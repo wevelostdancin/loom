@@ -329,12 +329,15 @@ def _summary(row: dict[str, Any]) -> SessionSummary:
 
 
 def _verdict(store: SessionStore, session_id: str) -> dict[str, Any] | None:
-    """Latest verdict row with decoded thresholds, or ``None``."""
+    """Latest verdict row with decoded thresholds and metrics, or ``None``."""
     verdict = store.get_latest_verdict(session_id)
     if verdict is None:
         return None
     decoded = dict(verdict)
     decoded["thresholds"] = _decode_json(verdict.get("thresholds"))
+    # Per-metric evidence for the inspector bullet charts; NULL when the run
+    # computed no calibration metric, so the UI draws no fake evidence.
+    decoded["metrics"] = _decode_json(verdict.get("metrics"))
     return decoded
 
 

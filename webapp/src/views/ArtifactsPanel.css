@@ -81,3 +81,90 @@
   min-height: 160px;
   padding: 24px 14px;
 }
+
+/* ---- inline artifact preview -------------------------------------------
+ * A plot, the RO-Crate metadata or the Nextflow trace used to require a
+ * download before it could be read. The preview renders images directly and
+ * fetches text into a bounded excerpt; the full file stays one click away.
+ */
+
+.artifact-preview-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: var(--loom-sp-4);
+  background: var(--loom-bg-mask);
+}
+
+.artifact-preview {
+  display: flex;
+  flex-direction: column;
+  width: min(920px, 100%);
+  max-height: min(80vh, 720px);
+  overflow: hidden;
+  border-radius: var(--loom-r-lg);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-shadow-3);
+}
+
+.artifact-preview-head {
+  display: flex;
+  align-items: center;
+  gap: var(--loom-sp-2);
+  padding: var(--loom-sp-2) var(--loom-sp-3);
+  border-bottom: var(--loom-hairline) solid var(--loom-border-1);
+}
+
+.artifact-preview-title {
+  flex: none;
+  font-size: var(--loom-fs-ui);
+  color: var(--loom-label-1);
+}
+
+.artifact-preview-key {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--loom-fs-micro);
+  color: var(--loom-label-caption);
+}
+
+.artifact-preview-close {
+  margin-left: auto;
+}
+
+.artifact-preview-body {
+  min-height: 0;
+  overflow: auto;
+  padding: var(--loom-sp-3);
+}
+
+.artifact-preview-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+
+.artifact-preview-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--loom-fs-code);
+  line-height: var(--loom-lh-code);
+  color: var(--loom-label-2);
+}
+
+.artifact-preview-hint,
+.artifact-preview-error {
+  margin: 0;
+  font-size: var(--loom-fs-caption);
+  color: var(--loom-label-3);
+}
+
+.artifact-preview-error {
+  color: var(--loom-error-text);
+}

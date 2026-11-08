@@ -1197,3 +1197,236 @@ def test_the_agent_sees_skills_network_and_code_tools(tmp_path: Path, monkeypatc
     assert isinstance(tools, dict)
     assert {"skill", "ncbi", "uniprot", "run_python", "ask_user"} <= set(tools)
     assert store.get_session("s1")["status"] == "done"
+
+
+def test_run_plan_publishes_the_compiled_plan(tmp_path: Path, monkeypatch) -> None:
+    """The client draws the macro plan from plan_compiled, not from a guess."""
+    import json
+
+    from tests.support.fake_step_runner import FakeStepRunner
+    from tests.test_plan_wiring import write_registry
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = FakeStepRunner(trace=True)
+    config, store, service = make_service(
+        tmp_path, step_runner=runner, registry_path=str(registry.path)
+    )
+    seed(config, store, tmp_path)
+    proposal = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
+    decisions = iter(
+        [
+            ModelDecision(
+                thought="запущу QC",
+                tool="run_plan",
+                arguments={"proposal": proposal},
+                tool_call_id="call-1",
+            ),
+            ModelDecision(thought="готово", final="QC запущен"),
+        ]
+    )
+    monkeypatch.setattr(
+        service,
+        "_build_decider",
+        lambda session_id, task, registry: lambda observations: next(decisions),
+    )
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    published = [
+        json.loads(str(row["payload"]))
+        for row in store.get_events("s1")
+        if row["kind"] == "plan_compiled"
+    ]
+
+    assert published, "plan_compiled must reach the journal"
+    assert [step["id"] for step in published[0]["steps"]] == ["step-a"]
+    assert published[0]["steps"][0]["pipeline"] == "step-a"
+    assert published[0]["revision"] == 1
+
+
+def test_the_subagent_tool_runs_a_child_loop_and_returns_only_its_answer(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The delegation seam, end to end: own history, read-only tools, one answer."""
+    from loom.agent.loop import ModelDecision
+    from tests.support.fake_step_runner import FakeStepRunner
+
+    config, store, service = make_service(tmp_path, step_runner=FakeStepRunner())
+    seed(config, store, tmp_path)
+    parent = iter(
+        [
+            ModelDecision(
+                thought="осмотрю данные через разведчика",
+                tool="subagent",
+                arguments={"task": "перечисли файлы в data", "max_steps": 3},
+                tool_call_id="call-1",
+            ),
+            ModelDecision(thought="готово", final="в каталоге два файла"),
+        ]
+    )
+    child = iter([ModelDecision(thought="", final="a_R1.fastq.gz, a_R2.fastq.gz")])
+    child_registries: list[object] = []
+
+    def build_decider(
+        session_id: str,
+        task: str,
+        registry,
+        *,
+        transcript=None,
+        sink=None,
+        system=None,
+        stream=True,
+    ):
+        if system is None:  # the parent drive
+            return lambda observations: next(parent)
+        child_registries.append(registry)
+        assert transcript is not None and transcript == []  # its own history
+        assert stream is False  # no deltas into the parent UI
+        return lambda observations: next(child)
+
+    monkeypatch.setattr(service, "_build_decider", build_decider)
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    # The child ran on a read-only subset of the real registry.
+    assert child_registries, "the subagent decider was never built"
+    names = set(child_registries[0].all())
+    assert "subagent" not in names and "run_plan" not in names and "write_file" not in names
+    assert "read_file" in names
+
+    # Only the parent answer is durable: the delegated reads never entered the
+    # session transcript.
+    from loom.agent.transcript import TranscriptStore
+
+    entries = TranscriptStore(store).load("s1")
+    body = "\n".join(entry.content for entry in entries)
+    # The parent sees the child report as one tool answer...
+    assert "a_R1.fastq.gz" in body
+    assert "subagent:" in body
+    # ...and nothing the child was asked or read lands in the session history.
+    assert "перечисли файлы в data" not in body
+
+
+def test_a_ptc_gate_blocks_until_the_human_approves(tmp_path: Path) -> None:
+    """The sandbox thread waits on the gate; approve wakes it with a grant."""
+    import threading
+
+    from loom.agent.policy import PolicyAction, PolicyDecision
+
+    _config, store, service = make_service(tmp_path, step_runner=FakeStepRunner())
+    store.create_session(
+        "s1",
+        source="test",
+        task_text="t",
+        data_dir=str(tmp_path),
+        mode="explore",
+        agent_mode="auto",
+    )
+    verdict = PolicyDecision(action=PolicyAction.ASK, risk="medium", findings=("writes",))
+    answer: dict[str, bool] = {}
+
+    def waiter() -> None:
+        answer["granted"] = service._wait_for_ptc_approval(
+            "s1", "shell", {"command": "mkdir build"}, None, verdict
+        )
+
+    thread = threading.Thread(target=waiter, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and store.get_pending("s1") is None:
+            time.sleep(0.02)
+        assert store.get_pending("s1") is not None
+
+        service.approve("s1", "effect_approval")
+
+        thread.join(timeout=5.0)
+        assert answer == {"granted": True}
+        # The gate is gone and the session runs again: the drive never unwound.
+        assert store.get_pending("s1") is None
+        assert store.get_session("s1")["status"] == "running"
+    finally:
+        service.shutdown()
+
+
+def test_a_ptc_gate_times_out_instead_of_wedging_the_sandbox(tmp_path: Path, monkeypatch) -> None:
+    from loom.agent.policy import PolicyAction, PolicyDecision
+
+    _config, store, service = make_service(tmp_path, step_runner=FakeStepRunner())
+    store.create_session(
+        "s1",
+        source="test",
+        task_text="t",
+        data_dir=str(tmp_path),
+        mode="explore",
+        agent_mode="auto",
+    )
+    monkeypatch.setattr(service, "_PTC_WAIT_TIMEOUT_S", 0.05)
+    verdict = PolicyDecision(action=PolicyAction.ASK)
+
+    granted = service._wait_for_ptc_approval("s1", "shell", {"command": "ls"}, None, verdict)
+
+    assert granted is False
+    service.shutdown()
+
+
+def test_a_ptc_gate_timeout_removes_the_durable_gate(tmp_path: Path, monkeypatch) -> None:
+    """A gate nobody waits on must not stay visible to the operator."""
+    from loom.agent.policy import PolicyAction, PolicyDecision
+
+    _config, store, service = make_service(tmp_path, step_runner=FakeStepRunner())
+    store.create_session(
+        "s1",
+        source="test",
+        task_text="t",
+        data_dir=str(tmp_path),
+        mode="explore",
+        agent_mode="auto",
+    )
+    monkeypatch.setattr(service, "_PTC_WAIT_TIMEOUT_S", 0.05)
+
+    granted = service._wait_for_ptc_approval(
+        "s1", "shell", {"command": "ls"}, None, PolicyDecision(action=PolicyAction.ASK)
+    )
+
+    assert granted is False
+    assert store.get_pending("s1") is None
+    assert store.get_session("s1")["status"] == "running"
+    assert service._ptc_waits == {}
+    service.shutdown()
+
+
+def test_answering_an_expired_ptc_gate_is_refused(tmp_path: Path, monkeypatch) -> None:
+    """A late approve must be an error, not a silent 200 that does nothing."""
+    import pytest
+
+    from loom.agent.policy import PolicyAction, PolicyDecision
+
+    _config, store, service = make_service(tmp_path, step_runner=FakeStepRunner())
+    store.create_session(
+        "s1",
+        source="test",
+        task_text="t",
+        data_dir=str(tmp_path),
+        mode="explore",
+        agent_mode="auto",
+    )
+    monkeypatch.setattr(service, "_PTC_WAIT_TIMEOUT_S", 0.05)
+    service._wait_for_ptc_approval(
+        "s1", "shell", {"command": "ls"}, None, PolicyDecision(action=PolicyAction.ASK)
+    )
+    # Re-create the row the way a stuck client would see it, then answer it.
+    service.store.set_pending(
+        "s1", "effect_approval", json.dumps({"ptc": True, "call_id": "ptc-dead"})
+    )
+    service.store.update_status("s1", "waiting_hitl")
+
+    with pytest.raises(ValueError, match="expired"):
+        service.approve("s1", "effect_approval")
+
+    assert service.store.get_pending("s1") is None
+    service.shutdown()

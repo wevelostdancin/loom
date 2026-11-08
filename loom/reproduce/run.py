@@ -253,9 +253,11 @@ def reproduce(
     )
     limits = PlanLimits(
         max_parallel=1,
-        memory_budget_gb=max(
-            1.0, float(pipeline.resources.memory_gb) if pipeline.resources else 1.0
-        ),
+        # A healing revision may raise a step above the manifest hint, so the
+        # budget must leave room for that growth: a budget equal to the hint
+        # silently turns every OOM repair into a no-op.
+        memory_budget_gb=2.0
+        * max(1.0, float(pipeline.resources.memory_gb) if pipeline.resources else 1.0),
     )
     store = SessionStore(str(run_root / "run.db"))
     try:

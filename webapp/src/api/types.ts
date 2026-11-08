@@ -100,12 +100,26 @@ export interface Pending {
   created_at?: string | null;
 }
 
+/** One calibration metric against its threshold (VerdictResult.metrics). */
+export interface VerdictMetric {
+  name: string;
+  /** null when the metric could not be computed (missing data). */
+  value: number | null;
+  /** null when the recorded threshold was not a finite number. */
+  threshold: number | null;
+  passed: boolean;
+  /** "min" = higher is better, "max" = lower is better; open for new metrics. */
+  direction: "min" | "max" | (string & {});
+}
+
 export interface Verdict {
   session_id?: string;
   verdict: string;
   thresholds?: unknown;
   interventions_count?: number;
   category?: "reproducibility" | "quality";
+  /** Per-metric evidence; absent for runs that computed no calibration. */
+  metrics?: VerdictMetric[] | null;
   created_at?: string | null;
 }
 
@@ -502,6 +516,8 @@ export const EVENT_KINDS = [
   "stage",
   "agent_step",
   "pipeline_progress",
+  // The compiled plan: the inspector draws its macro structure from it.
+  "plan_compiled",
   "intervention",
   "hitl_pending",
   "profile_report",

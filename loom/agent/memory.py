@@ -9,7 +9,6 @@ a missing model or a parse failure never breaks the session.
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping
 from contextlib import suppress
 from typing import Any
@@ -31,6 +30,9 @@ MEMORY_KINDS = (
     "user_preference",
     "domain_insight",
     "dataset_lesson",
+    # failure_pattern is deliberately absent: those rows are written and read
+    # by loom.healing.patterns as JSON, so memory_add/extract_memories must not
+    # be able to create a free-text one (a recall would skip it silently).
 )
 
 _EXTRACT_PROMPT = (
@@ -113,7 +115,7 @@ class MemoryTools:
     def search(self, args: Mapping[str, Any]) -> ToolResult:
         query = str(args.get("query") or "").strip()
         limit = int(args.get("limit") or 5)
-        rows = self._store.search_memories(query, limit=limit)
+        rows = self._store.search_memories(query, limit=limit, exclude_kind="failure_pattern")
         if not rows:
             return ToolResult(ok=True, output="no memories match", summary="0 memories")
         lines = [f"- [{row['kind']}] {row['text']}" for row in rows]
@@ -126,15 +128,23 @@ class MemoryTools:
 
 
 def _json_object(text: str) -> dict[str, Any] | None:
-    """The first JSON object in a model reply, or None (lenient parse)."""
-    match = re.search(r"\{.*\}", text, re.DOTALL)
-    if match is None:
-        return None
-    try:
-        payload = json.loads(match.group(0))
-    except json.JSONDecodeError:
-        return None
-    return payload if isinstance(payload, dict) else None
+    """The first complete JSON object in a model reply, or None.
+
+    A greedy regex is wrong here: a reply that explains itself after the JSON
+    ("...and that is why {we keep it}") made the match span both braces and
+    json.loads fail. raw_decode stops at the end of the first complete value,
+    so trailing prose is ignored instead of corrupting the parse.
+    """
+    decoder = json.JSONDecoder()
+    start = text.find("{")
+    while start != -1:
+        try:
+            value, _end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            start = text.find("{", start + 1)
+            continue
+        return value if isinstance(value, dict) else None
+    return None
 
 
 def extract_memories(
@@ -233,8 +243,17 @@ def suggest_skill(
 
 
 def collect_prompt_memories(store: Any, query: str, limit: int = 3) -> str:
-    """A prompt-ready block of memories relevant to the query (may be empty)."""
-    rows = store.search_memories(query, limit=limit) if query.strip() else []
+    """A prompt-ready block of memories relevant to the query (may be empty).
+
+    Failure patterns are excluded: they carry another session's pipeline
+    diagnostics and reach the model through the failure payload instead,
+    where the operator can see exactly what was recalled.
+    """
+    rows = (
+        store.search_memories(query, limit=limit, exclude_kind="failure_pattern")
+        if query.strip()
+        else []
+    )
     if not rows:
         return ""
     lines = [f"- [{row['kind']}] {row['text']}" for row in rows]

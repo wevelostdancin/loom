@@ -518,3 +518,119 @@ def test_retention_reports_artifacts_left_behind_by_a_failed_removal(
         assert "retention.artifacts_left" in actions
     finally:
         store.close()
+
+
+def test_retention_reclaims_the_agent_workspace_and_the_sandbox(tmp_path: Path) -> None:
+    """The sweep used to reclaim runs/<id> only, leaving the workspaces behind.
+
+    A session also owns artifact_root/<id>/workspace (plots, spilled tool
+    output) and artifact_root/sandbox/<id> (the code executor). Neither was
+    counted or deleted, so the installation grew forever.
+    """
+    store = SessionStore(str(tmp_path / "retention.db"))
+    config = LoomConfig(
+        db_path=str(tmp_path / "retention.db"),
+        artifact_root=str(tmp_path / "artifacts"),
+        actor="pilot-tester",
+    )
+    try:
+        store.create_session("s1", source="cli")
+        store.update_status("s1", "done")
+        old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+        with store._lock:
+            store._conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE session_id = 's1'", (old,)
+            )
+            store._conn.commit()
+        root = Path(config.artifact_root)
+        files = [
+            root / "runs" / "s1" / "report.md",
+            root / "s1" / "workspace" / "plots" / "qc.png",
+            root / "sandbox" / "s1" / "scratch.txt",
+        ]
+        for path in files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x" * 100, encoding="utf-8")
+
+        manifest = build_manifest(store, config, older_than_days=1)
+        item = next(row for row in manifest["items"] if row["session_id"] == "s1")
+        assert item["size_bytes"] == 300
+
+        applied = sweep(
+            store, config, actor="pilot-tester", older_than_days=1, confirm=True, dry_run=False
+        )
+
+        assert applied["deleted"] == ["s1"]
+        assert not any(path.exists() for path in files)
+    finally:
+        store.close()
+
+
+def test_a_symlink_inside_the_root_is_never_followed(tmp_path: Path) -> None:
+    """A symlink that points INSIDE the root passes the escape check.
+
+    rmtree would then delete its target: another session, or the shared runs/
+    directory. The path must be reported unsafe and the target left alone.
+    """
+    store = SessionStore(str(tmp_path / "retention.db"))
+    config = LoomConfig(
+        db_path=str(tmp_path / "retention.db"),
+        artifact_root=str(tmp_path / "artifacts"),
+        actor="pilot-tester",
+    )
+    try:
+        store.create_session("s1", source="cli")
+        store.update_status("s1", "done")
+        old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+        with store._lock:
+            store._conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE session_id = 's1'", (old,)
+            )
+            store._conn.commit()
+        root = Path(config.artifact_root)
+        other = root / "sandbox" / "s2"
+        other.mkdir(parents=True)
+        (other / "precious.txt").write_text("keep", encoding="utf-8")
+        (root / "sandbox" / "s1").symlink_to(other, target_is_directory=True)
+
+        manifest = build_manifest(store, config, older_than_days=1)
+        item = next(row for row in manifest["items"] if row["session_id"] == "s1")
+
+        assert item["protected"] is True
+        assert "unsafe_path" in item["reasons"]
+
+        applied = sweep(
+            store, config, actor="pilot-tester", older_than_days=1, confirm=True, dry_run=False
+        )
+
+        assert applied["deleted"] == []
+        assert (other / "precious.txt").exists()
+    finally:
+        store.close()
+
+
+def test_a_reserved_session_id_is_refused(tmp_path: Path) -> None:
+    """The id names ONE directory under the root; "runs" would name the shared one."""
+    store = SessionStore(str(tmp_path / "retention.db"))
+    config = LoomConfig(
+        db_path=str(tmp_path / "retention.db"),
+        artifact_root=str(tmp_path / "artifacts"),
+        actor="pilot-tester",
+    )
+    try:
+        store.create_session("runs", source="cli")
+        store.update_status("runs", "done")
+        old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+        with store._lock:
+            store._conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE session_id = 'runs'", (old,)
+            )
+            store._conn.commit()
+
+        manifest = build_manifest(store, config, older_than_days=1)
+        item = next(row for row in manifest["items"] if row["session_id"] == "runs")
+
+        assert item["protected"] is True
+        assert "unsafe_path" in item["reasons"]
+    finally:
+        store.close()

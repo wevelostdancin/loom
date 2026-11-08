@@ -43,8 +43,10 @@ export interface ProcessProgress {
   status: string;
   tag?: string | null;
   cpu?: number | null;
+  /** Nextflow peak RSS in MB, as the trace column reports it. */
   rss?: number | null;
-  elapsed?: number | null;
+  /** Nextflow wall time, already human-readable ("1m 30s"), never a number. */
+  elapsed?: string | null;
 }
 
 /** One background job (`bash(command, background=true)`), one row — the
@@ -68,6 +70,15 @@ export interface LogEntry {
 /** The `answer_delta` streaming chunk (spec §1.1): one piece of the in-flight answer. */
 export interface AnswerDelta {
   text_delta: string;
+}
+
+/** One step of the compiled plan (`plan_compiled`), with its live status. */
+export interface PlanStepRow {
+  id: string;
+  pipeline: string;
+  kind: string;
+  needs: string[];
+  status: NodeStatus;
 }
 
 export interface FoldResult {
@@ -94,6 +105,12 @@ export interface FoldResult {
   progress: number | null;
   /** Latest plan step report; `null` until the plan reports at least once. */
   chain: PlanChain | null;
+  /**
+   * The compiled plan, in execution order. `null` before `plan_compiled`:
+   * the inspector draws the macro structure only when the server published
+   * one, never a guessed chain.
+   */
+  plan: PlanStepRow[] | null;
   /**
    * The in-flight answer being streamed (`answer_delta`), or `null` when
    * nothing is being said. Ephemeral by design: the settled message replaces
@@ -141,6 +158,17 @@ const PROCESS_STATUS: Record<string, NodeStatus> = {
 };
 
 const TERMINAL: ReadonlySet<NodeStatus> = new Set(["done", "error", "skipped"]);
+
+/** PlanRun step status (the `pipeline_progress` contract) -> node status. */
+const STEP_STATUS: Record<string, NodeStatus> = {
+  ok: "done",
+  planned: "idle",
+  running: "running",
+  failed: "error",
+  skipped: "skipped",
+  cancelled: "error",
+  interrupted: "error",
+};
 
 function emptyGraph(): GraphModel {
   return {
@@ -210,6 +238,10 @@ function logText(event: SessionEvent): string {
       return `${label} · ${str(payload.status) ?? "?"}${
         str(payload.tag) ? ` [${str(payload.tag)}]` : ""
       }${count}${percent !== null ? ` · ${percent}%` : ""}`;
+    }
+    case "plan_compiled": {
+      const count = Array.isArray(payload.steps) ? payload.steps.length : 0;
+      return `план собран · ${count} ${count === 1 ? "шаг" : "шагов"}`;
     }
     case "intervention":
       return `интервенция · ${str(payload.strategy) ?? str(payload.reason) ?? "самолечение"}`;
@@ -285,6 +317,7 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
   let sawAnalysis = false;
   let progress: number | null = null;
   let chain: PlanChain | null = null;
+  let plan: PlanStepRow[] | null = null;
   let answerDraft: string | null = null;
 
   const mark = (id: string, status: NodeStatus, detail?: string | null) => {
@@ -370,6 +403,21 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
         current = gate;
         break;
       }
+      case "plan_compiled": {
+        const steps = Array.isArray(payload.steps) ? payload.steps : [];
+        plan = steps
+          .filter(
+            (item): item is Record<string, unknown> => Boolean(item) && typeof item === "object",
+          )
+          .map((item) => ({
+            id: str(item.id) ?? "?",
+            pipeline: str(item.pipeline) ?? "",
+            kind: str(item.kind) ?? "pipeline",
+            needs: Array.isArray(item.needs) ? item.needs.map((need) => String(need)) : [],
+            status: "idle" as NodeStatus,
+          }));
+        break;
+      }
       case "pipeline_progress": {
         // S6a: a chain step reports the percent of the chain finished so far;
         // a Nextflow trace row reports one process instead. Both are the same
@@ -377,6 +425,13 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
         const percent = num(payload.percent);
         const clamped = percent !== null ? Math.max(0, Math.min(100, Math.round(percent))) : null;
         if (clamped !== null) progress = clamped;
+        // A PlanRun step report names the step: it moves the macro row.
+        const stepId = str(payload.step);
+        if (plan && stepId) {
+          const row = plan.find((item) => item.id === stepId);
+          const status = STEP_STATUS[str(payload.status) ?? ""];
+          if (row && status) row.status = status;
+        }
         const name = str(payload.process);
         if (!name) {
           // The PlanRun shape: remember it for the mission strip's phase
@@ -397,7 +452,7 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
           tag: str(payload.tag),
           cpu: num(payload.percent_cpu),
           rss: num(payload.peak_rss),
-          elapsed: num(payload.elapsed),
+          elapsed: str(payload.elapsed),
         });
         const nodeStatus = PROCESS_STATUS[status] ?? "running";
         if (!byId.has(name)) {
@@ -468,6 +523,7 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
     analysis: analysis ?? sawAnalysis,
     progress,
     chain,
+    plan,
     answerDraft,
   };
 }

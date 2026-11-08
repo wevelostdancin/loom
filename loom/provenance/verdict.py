@@ -106,6 +106,11 @@ class VerdictResult:
         interventions_count: Number of interventions in the WP4 log.
         explanation: Human-readable reason when the verdict is
             ``not_reproduced_explained``; ``None`` otherwise.
+        divergence: Evidence of how the outputs differ from the ground truth
+            (see :func:`explain_divergence`). Deliberately NOT an
+            explanation: a divergence is a symptom, and promoting a symptom
+            to "explained" would hide the case the report calls the
+            interesting one.
 
     """
 
@@ -114,6 +119,7 @@ class VerdictResult:
     interventions_count: int
     explanation: str | None = None
     category: VerdictCategory = VerdictCategory.REPRODUCIBILITY
+    divergence: str | None = None
 
 
 @runtime_checkable
@@ -307,12 +313,19 @@ class AdapterContaminationMetric:
 
 
 def _as_float(value: Any) -> float | None:
+    """A finite float from a metric cell, or None.
+
+    NaN and the infinities are refused: a metric that cannot be compared is
+    "not computed", and a non-finite value would later reach a JSON encoder
+    that (correctly) refuses it.
+    """
     if isinstance(value, bool) or value is None:
         return None
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def _pearson(xs: list[float], ys: list[float]) -> float | None:
@@ -469,6 +482,7 @@ def compute_verdict(
     analysis_type: str | AnalysisType | None = None,
     explained: str | None = None,
     metric_overrides: Mapping[str, float] | None = None,
+    divergence: str | None = None,
 ) -> VerdictResult:
     """Compute the reproducibility verdict (§12; plan §2 WP5).
 
@@ -559,9 +573,77 @@ def compute_verdict(
             metrics=tuple(results),
             interventions_count=count,
             explanation=explained,
+            divergence=divergence,
         )
     return VerdictResult(
         verdict=Verdict.NOT_REPRODUCED_UNEXPLAINED,
         metrics=tuple(results),
         interventions_count=count,
+        # Evidence travels with the verdict, but the verdict stays
+        # unexplained: a divergence describes the symptom, not the cause.
+        divergence=divergence,
     )
+
+
+def _numeric_pairs(
+    ground_truth: Mapping[str, Any], outputs: Mapping[str, Any]
+) -> list[tuple[str, dict[str, float], dict[str, float]]]:
+    """(name, truth table, output table) for every comparable numeric map."""
+    pairs: list[tuple[str, dict[str, float], dict[str, float]]] = []
+    for name, truth in ground_truth.items():
+        produced = outputs.get(name)
+        if not isinstance(truth, Mapping) or not isinstance(produced, Mapping):
+            continue
+        left = {str(k): float(v) for k, v in truth.items() if _as_float(v) is not None}
+        right = {str(k): float(v) for k, v in produced.items() if _as_float(v) is not None}
+        if left and right:
+            pairs.append((str(name), left, right))
+    return pairs
+
+
+def explain_divergence(ground_truth: Mapping[str, Any], outputs: Mapping[str, Any]) -> str | None:
+    """Why two result tables disagree, in one factual sentence, or None.
+
+    Deterministic on purpose. It reads the same tables the metrics read and
+    reports only what it can prove: which keys are missing, how many shared
+    keys changed sign, and the largest magnitude drift. An explanation the
+    data supports is checkable; a model-written one is not.
+
+    Returns None when nothing comparable exists: an empty sentence would turn
+    an unexplained failure into a fake explanation.
+    """
+    pairs = _numeric_pairs(ground_truth, outputs)
+    if not pairs:
+        return None
+    parts: list[str] = []
+    for name, truth, produced in pairs:
+        shared = sorted(set(truth) & set(produced))
+        missing = len(set(truth) - set(produced))
+        extra = len(set(produced) - set(truth))
+        if not shared:
+            # Nothing was compared, so nothing may be claimed about signs or
+            # drift: "same signs" over an empty intersection is a fabrication.
+            parts.append(f"{name}: no comparable keys ({missing} missing, {extra} extra)")
+            continue
+        flips = sum(
+            1
+            for key in shared
+            if truth[key] * produced[key] < 0 and truth[key] != 0 and produced[key] != 0
+        )
+        drift = max(abs(truth[key] - produced[key]) for key in shared)
+        # A zero has no sign: the clause only holds when every compared value
+        # is non-zero.
+        if flips:
+            signs = f", {flips} sign flip(s)"
+        elif all(truth[key] != 0 and produced[key] != 0 for key in shared):
+            signs = ", same signs"
+        else:
+            signs = ", sign not comparable"
+        parts.append(
+            f"{name}: {len(shared)}/{len(truth)} keys shared"
+            + (f", {missing} missing" if missing else "")
+            + (f", {extra} extra" if extra else "")
+            + signs
+            + f", max |Δ| {drift:.3g}"
+        )
+    return "; ".join(parts)

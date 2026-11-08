@@ -167,6 +167,7 @@ def make_driver(
     analysis: AnalysisSpec = ANALYSIS,
     state: dict | None = None,
     plan_service: PlanService | None = None,
+    plans: list | None = None,
 ) -> PlanDriver:
     chain = load_chain_by_id(registry.path, "demo")
     if gates is None:
@@ -188,6 +189,7 @@ def make_driver(
         data_dir=str(tmp_path / "data"),
         state=state,
         on_progress=(progress.append if progress is not None else None),
+        on_plan_saved=(plans.append if plans is not None else None),
     )
 
 
@@ -562,3 +564,36 @@ def test_a_manifest_cannot_name_both_a_pipeline_and_a_chain(tmp_path: Path) -> N
 
     assert response.status_code == 422
     assert "either 'pipeline' or 'chain'" in response.json()["detail"]
+
+
+def test_the_deterministic_driver_announces_every_saved_plan(tmp_path: Path) -> None:
+    """The macro plan must exist for reproduce sessions too, not only agent runs."""
+    registry = write_registry(tmp_path / "pipelines")
+    runner = ChainRunner()
+    plans: list = []
+    driver = make_driver(registry, runner, tmp_path, plans=plans)
+
+    drive(driver)
+
+    assert plans, "the driver must report the plan it saved"
+    plan = plans[-1]
+    assert plan.session_id == "sess-chain-1"
+    assert [step.id for step in plan.steps] == ["a", "b"]
+    assert [step.pipeline for step in plan.steps] == ["step-a", "step-b"]
+
+
+def test_a_broken_plan_sink_does_not_stop_the_drive(tmp_path: Path) -> None:
+    """An observer must never fail the run it observes."""
+    registry = write_registry(tmp_path / "pipelines")
+    runner = ChainRunner()
+    driver = make_driver(registry, runner, tmp_path, plans=None)
+
+    def explode(plan) -> None:
+        raise RuntimeError("the journal is down")
+
+    driver._on_plan_saved = explode
+
+    values = drive(driver)
+
+    assert values["run_result"]["exit_code"] == 0
+    assert values["active_plan"]

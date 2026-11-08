@@ -440,6 +440,10 @@ class TestRunState:
         values = outcome.values
         assert len(values["interventions"]) == 2
         assert values["interventions"][0]["strategy"] == "oom"
+        # The repair revision carries the raised memory request, so the
+        # intervention says the change was applied — not just intended.
+        assert values["interventions"][0]["after"]["applied"] is True
+        assert values["interventions"][0]["after"]["resources"]["memory_gb"] > 1
         assert outcome.pending is not None
         assert outcome.pending["type"] == "manual_review"
         assert outcome.pending["content"]["interventions"] == values["interventions"]

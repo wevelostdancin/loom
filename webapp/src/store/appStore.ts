@@ -7,7 +7,7 @@
  * when they can have changed.
  */
 
-import { useSyncExternalStore } from "react";
+import { useRef, useSyncExternalStore } from "react";
 
 import { ApiError, api, type SessionQuery } from "../api/client";
 import type {
@@ -172,6 +172,38 @@ export function subscribe(listener: () => void): () => void {
 /** Subscribe a component to the whole snapshot (small app, cheap renders). */
 export function useAppState(): AppState {
   return useSyncExternalStore(subscribe, getState, getState);
+}
+
+/**
+ * Subscribe to one slice of the store.
+ *
+ * useAppState re-renders on every snapshot, and a streaming session produces
+ * one snapshot per SSE frame: the sidebar, the header and the inspector all
+ * re-rendered for a token only the transcript needed. A selector keeps the
+ * previous value while it is Object.is-equal, so a component re-renders only
+ * when the slice it reads actually changed.
+ *
+ * The selector must return a primitive or a reference the store already
+ * holds: a selector that builds a new object or array on every call returns a
+ * fresh snapshot each time and loops. Derive such shapes with useMemo over a
+ * selected slice instead.
+ */
+export function useAppSelector<T>(selector: (state: AppState) => T): T {
+  const cache = useRef<{ state: AppState; value: T } | null>(null);
+  const getSnapshot = (): T => {
+    const current = getState();
+    const cached = cache.current;
+    if (cached !== null && cached.state === current) return cached.value;
+    const value = selector(current);
+    if (cached !== null && Object.is(cached.value, value)) {
+      // Keep the previous reference so React sees an unchanged snapshot.
+      cache.current = { state: current, value: cached.value };
+      return cached.value;
+    }
+    cache.current = { state: current, value };
+    return value;
+  };
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 function toast(text: string, tone: Toast["tone"] = "info"): void {

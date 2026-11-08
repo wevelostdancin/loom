@@ -6,9 +6,12 @@ transcript. The marker records the covered seq range, so a restart rebuilds the
 same view from durable data.
 
 The view keeps the system prompt and the task (head), prunes long tool results,
-and keeps a recent tail verbatim. The middle is replaced by a summary merged
-into the system prompt, so no extra provider turn is added and role alternation
-stays valid. A failed summary call falls back to a deterministic digest.
+and keeps a recent tail verbatim. The middle is replaced by a summary carried
+in its own synthetic user turn, placed where the covered range was: the system
+prompt stays byte-identical so a provider prefix cache survives the compaction,
+and the turn is folded into a neighbouring user turn when one is adjacent, so
+role alternation stays valid. A failed summary call falls back to a
+deterministic digest.
 """
 
 from __future__ import annotations
@@ -17,10 +20,11 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
-from loom.agent.transcript import ASSISTANT, SYSTEM, TOOL, USER, TranscriptEntry
+from loom.agent.transcript import ASSISTANT, TOOL, USER, TranscriptEntry
 
 __all__ = [
     "COMPACTION_PREFIX",
+    "SUMMARY_PREFIX",
     "CompactionMarker",
     "compact",
     "compaction_trigger",
@@ -33,8 +37,18 @@ __all__ = [
 
 #: Prefix of the durable marker row. The JSON header carries the covered seqs.
 COMPACTION_PREFIX = "[[compaction]] "
-#: Characters per token, the same rough estimate the budget uses.
+#: Prefix of the synthetic user turn that carries the summary into the view.
+#: Deliberately distinct from COMPACTION_PREFIX: parse_marker must never mistake
+#: a summary turn for a marker row.
+SUMMARY_PREFIX = "[[compaction-summary]] "
+#: Characters per token for Latin text. The cost accounting in loom.llm.cost
+#: still uses a flat chars/4, so the two estimates disagree on non-Latin text:
+#: compaction is the conservative one (it fires earlier, never later).
 CHARS_PER_TOKEN = 4
+#: Characters per token for non-Latin text. Cyrillic and CJK tokenize far denser
+#: than English, so a flat /4 under-counts the prompt by roughly 2x: compaction
+#: then fires only after the window is already full.
+CHARS_PER_TOKEN_NON_LATIN = 2
 #: Messages kept verbatim at the start of the view (system prompt + task + the
 #: first assistant turn).
 HEAD_MESSAGES = 3
@@ -93,17 +107,46 @@ def _prune(entry: TranscriptEntry, limit: int) -> TranscriptEntry:
     return replace(entry, content=f"{head}\n... [{removed} chars pruned] ...\n{tail}")
 
 
-def _merge_summary(view: list[TranscriptEntry], summary: str) -> list[TranscriptEntry]:
-    """Put the summary into the system prompt instead of adding a provider turn."""
-    block = "\n\n## Compressed earlier history\n" + summary.strip()
-    for index, entry in enumerate(view):
-        if entry.role == SYSTEM:
-            return [
-                *view[:index],
-                replace(entry, content=entry.content + block),
-                *view[index + 1 :],
-            ]
-    return [TranscriptEntry(role=SYSTEM, content=summary.strip()), *view]
+def _insert_summary(
+    view: list[TranscriptEntry], summary: str, *, after_seq: int
+) -> list[TranscriptEntry]:
+    """Carry the summary as its own user turn instead of rewriting the system prompt.
+
+    The summary is deliberately NOT merged into the system message. A provider
+    matches its prefix cache from the first byte of the request, so mutating the
+    system prompt invalidated the whole cache on every compaction: the next call
+    paid full price for the entire prefix. Here the system prompt and the
+    protected head stay byte-identical, the new cache prefix simply ends at the
+    synthetic turn, and the next compaction starts from there.
+
+    The synthetic turn reuses the covered range last seq, so a later
+    compaction still records a truthful covered range. It never enters the
+    durable transcript: every read derives it from the marker row, which is
+    why a restart rebuilds exactly the same view.
+    """
+    entry = TranscriptEntry(role=USER, content=f"{SUMMARY_PREFIX}{summary.strip()}", seq=after_seq)
+    index = len(view)
+    for position, item in enumerate(view):
+        if item.seq > after_seq:
+            index = position
+            break
+    # Role alternation is preserved in BOTH directions: two user turns in a
+    # row are not a history every provider accepts.
+    #
+    # A following user turn is preferred: folding the summary there leaves the
+    # whole head (system prompt + task + first answer) byte-identical, which is
+    # exactly what the prefix cache needs. Only when the tail starts with an
+    # assistant turn does the summary have to join the user turn before the
+    # cut, and that turn then changes (the system prompt still does not).
+    previous = view[index - 1] if index > 0 else None
+    following = view[index] if index < len(view) else None
+    if following is not None and following.role == USER:
+        merged = replace(following, content=f"{entry.content}\n\n{following.content}")
+        return [*view[:index], merged, *view[index + 1 :]]
+    if previous is not None and previous.role == USER:
+        merged = replace(previous, content=f"{previous.content}\n\n{entry.content}")
+        return [*view[: index - 1], merged, *view[index:]]
+    return [*view[:index], entry, *view[index:]]
 
 
 def provider_view(
@@ -112,7 +155,8 @@ def provider_view(
     """The messages a provider should see, derived from the durable transcript.
 
     Covered ranges are dropped, marker rows never become turns, and long tool
-    results are pruned. The latest summary is merged into the system prompt.
+    results are pruned. The latest summary is carried as a synthetic user turn
+    at the position of the range it replaced; the system prompt is never edited.
     """
     markers = _markers(entries)
     covered = [(marker.from_seq, marker.to_seq) for marker in markers]
@@ -125,18 +169,32 @@ def provider_view(
             continue
         view.append(_prune(entry, prune_chars))
     if latest is not None and latest.summary.strip():
-        view = _merge_summary(view, latest.summary)
+        view = _insert_summary(view, latest.summary, after_seq=latest.to_seq)
     return view
 
 
+def _text_tokens(text: str) -> float:
+    """Rough token count that does not under-count non-Latin scripts.
+
+    A flat chars/4 assumes English-like BPE. Cyrillic and CJK sit closer to
+    two characters per token, so the non-ASCII share is priced at the denser
+    rate instead of being folded into the Latin estimate.
+    """
+    if not text:
+        return 0.0
+    non_ascii = sum(1 for char in text if ord(char) > 127)
+    latin = len(text) - non_ascii
+    return latin / CHARS_PER_TOKEN + non_ascii / CHARS_PER_TOKEN_NON_LATIN
+
+
 def estimate_tokens(entries: Sequence[TranscriptEntry]) -> int:
-    """Rough token estimate: characters / 4, tool calls included."""
-    total = 0
+    """Rough token estimate: characters / 4 for Latin, / 2 for the rest."""
+    total = 0.0
     for entry in entries:
-        total += len(entry.content)
+        total += _text_tokens(entry.content)
         for call in entry.tool_calls:
-            total += len(json.dumps(call, ensure_ascii=False, default=str))
-    return max(1, total // CHARS_PER_TOKEN)
+            total += _text_tokens(json.dumps(call, ensure_ascii=False, default=str))
+    return max(1, int(total))
 
 
 def render_entries(entries: Sequence[TranscriptEntry]) -> str:
@@ -206,6 +264,14 @@ def _window(
     # would stay in the head and the provider history would be invalid.
     while start > 0 and start < len(view) and view[start].role == TOOL:
         start -= 1
+    # A previous summary turn is the only copy of everything the earlier
+    # marker covered: the next summary must start at it. Starting after it
+    # dropped that text while the marker still claimed to cover the range,
+    # which made the second summary quietly lossy.
+    for position, item in enumerate(view):
+        if item.content.startswith(SUMMARY_PREFIX):
+            start = min(start, position)
+            break
     if start <= 0 or start >= len(view):
         return None
     end = len(view)
@@ -227,7 +293,10 @@ def _window(
                 break
             budget -= cost
             end -= 1
-    # The tail must start at a complete turn, never on a tool answer.
+    # The tail must start at a complete turn, never on a tool answer. end can
+    # still be len(view) when the tail budget is zero (config allows it), so
+    # the guard bounds it before the index is read.
+    end = min(end, len(view) - 1)
     while end > start and view[end].role == TOOL:
         end -= 1
     if end <= start or view[end].role not in (USER, ASSISTANT):

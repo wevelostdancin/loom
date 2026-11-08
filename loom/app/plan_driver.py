@@ -191,6 +191,9 @@ class PlanDriver:
         state: The durable state of a previous drive (resume), or ``None``.
         on_progress: One ``pipeline_progress`` payload per finished plan step.
         on_intervention: One self-healing record (SSE ``intervention``).
+        on_plan_saved: One saved plan revision (SSE ``plan_compiled``): the
+            inspector draws the macro plan from it, and the deterministic
+            runtime must publish the same shape as the agent runtime.
         on_state: Persist the state mapping after every durable transition.
     """
 
@@ -211,6 +214,7 @@ class PlanDriver:
         state: Mapping[str, Any] | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         on_intervention: Callable[[dict], None] | None = None,
+        on_plan_saved: Callable[[ExecutionPlan], None] | None = None,
         on_state: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._session_id = session_id
@@ -227,6 +231,7 @@ class PlanDriver:
         self._state: dict[str, Any] = dict(state or {})
         self._on_progress = on_progress
         self._on_intervention = on_intervention
+        self._on_plan_saved = on_plan_saved
         self._on_state = on_state
         self._stages: list[str] = []
 
@@ -385,6 +390,10 @@ class PlanDriver:
         qc_plan = self._compile_qc_plan()
         if qc_plan is not None:
             self._service.save(qc_plan)
+            # Deliberately not announced: the QC plan is superseded by the main
+            # one before it reports progress, and the client REPLACES its macro
+            # plan on every plan_compiled — announcing both would leave a plan
+            # whose steps never move.
             self._state["qc_plan"] = {"plan_id": qc_plan.plan_id, "revision": qc_plan.revision}
         if self._chain is not None:
             plan = self._service.compile_chain(self._chain, inputs=self._chain_base_inputs())
@@ -400,9 +409,19 @@ class PlanDriver:
                 params=dict(self._state.get("params") or self._analysis.parameters),
             )
         self._service.save(plan)
+        self._announce_plan(plan)
         self._state["active_plan"] = {"plan_id": plan.plan_id, "revision": plan.revision}
         self._stage("prepare_run")
         self._persist()
+
+    def _announce_plan(self, plan: ExecutionPlan) -> None:
+        """Report one saved revision; a broken sink never fails the drive."""
+        if self._on_plan_saved is None:
+            return
+        try:
+            self._on_plan_saved(plan)
+        except Exception:  # an observer must not stop the run it observes
+            logger.exception("session %s: plan_compiled sink failed", self._session_id)
 
     def _chain_base_inputs(self) -> dict[str, str]:
         """The manifest inputs as the chain compiler resolves them."""

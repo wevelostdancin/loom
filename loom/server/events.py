@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -34,6 +35,9 @@ EVENT_KINDS = (
     "stage",
     "agent_step",
     "pipeline_progress",
+    # The compiled plan (steps, pipelines, dependencies): the inspector draws
+    # the macro structure from it and pipeline_progress moves its rows.
+    "plan_compiled",
     "intervention",  # WP4 self-healing intervention record (§2.6)
     "hitl_pending",
     "profile_report",  # docs/agent-auto.md §3.2: the human-readable profile
@@ -140,6 +144,11 @@ def format_sse(event: Event, epoch: str | None = None) -> str:
     )
 
 
+#: Depth of a global subscriber queue. The badge needs the newest state, not
+#: a complete history: the client refetches the inbox on any frame.
+_GLOBAL_QUEUE_SIZE = 256
+
+
 class EventBus:
     """Durable + live event bus on top of :class:`SessionStore` (WP3, §8).
 
@@ -156,6 +165,8 @@ class EventBus:
         self._store = store
         self._lock = threading.Lock()
         self._subscribers: dict[str, list[queue.Queue[Event]]] = {}
+        # One list for every global subscriber (the inbox badge stream).
+        self._global_subscribers: list[queue.Queue[Event]] = []
         # Per-process epoch: every frame carries it, so a reconnecting client
         # can tell a restart (new epoch → refetch the snapshot) from a quiet
         # stream (same epoch → the cursor is still meaningful).
@@ -184,9 +195,61 @@ class EventBus:
         )
         with self._lock:
             queues = list(self._subscribers.get(session_id, ()))
+            inbox_queues = list(self._global_subscribers) if kind in self.INBOX_KINDS else []
         for q in queues:
             q.put(event)
+        for q in inbox_queues:
+            try:
+                q.put_nowait(event)
+            except queue.Full:
+                # Drop the OLDEST: the newest state is what the badge needs.
+                with suppress(queue.Empty):
+                    q.get_nowait()
+                with suppress(queue.Full):
+                    q.put_nowait(event)
         return event
+
+    #: Kinds a global subscriber needs: the inbox badge changes on exactly
+    #: these, and the per-session stream is not open for other sessions.
+    #: hitl_resolved matters as much as hitl_pending: without it a second tab
+    #: keeps showing a gate somebody else already answered.
+    INBOX_KINDS = frozenset({"hitl_pending", "hitl_resolved", "done", "error", "verdict"})
+
+    def subscribe_all(self) -> queue.Queue[Event]:
+        """Attach a queue receiving the inbox-worthy events of EVERY session.
+
+        Bounded: a client that stops reading (a wedged proxy) must not grow
+        the process by the events of every session. A dropped frame is safe —
+        the badge refetches the inbox on the next one.
+        """
+        q: queue.Queue[Event] = queue.Queue(maxsize=_GLOBAL_QUEUE_SIZE)
+        with self._lock:
+            self._global_subscribers.append(q)
+        return q
+
+    def unsubscribe_all(self, q: queue.Queue[Event]) -> None:
+        """Detach a global queue (idempotent)."""
+        with self._lock:
+            if q in self._global_subscribers:
+                self._global_subscribers.remove(q)
+
+    def stream_global(self, stop: Callable[[], bool] | None = None) -> Iterator[Event | None]:
+        """Live inbox events across sessions, with heartbeat ticks.
+
+        Live only, by design: the badge is a "something changed" signal, and
+        a client that missed a frame refetches the inbox instead of replaying
+        a journal it never opened.
+        """
+        should_stop = stop or (lambda: False)
+        q = self.subscribe_all()
+        try:
+            while not should_stop():
+                try:
+                    yield q.get(timeout=HEARTBEAT_INTERVAL_S)
+                except queue.Empty:
+                    yield None
+        finally:
+            self.unsubscribe_all(q)
 
     def subscribe(self, session_id: str) -> queue.Queue[Event]:
         """Attach a live queue for ``session_id``; returns it (unsub via :meth:`unsubscribe`)."""

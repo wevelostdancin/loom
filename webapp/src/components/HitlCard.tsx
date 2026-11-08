@@ -410,6 +410,12 @@ export function HitlCard({
       ? (pending.content as Record<string, unknown>)
       : null;
   const effectTool = pending.type === "effect_approval" ? str(contentRecord?.tool) : null;
+  // The server lists what it will accept. A PTC gate offers only "once"/"deny",
+  // and offering "session" anyway would promise a grant the server ignores.
+  const choices = Array.isArray(contentRecord?.choices)
+    ? (contentRecord.choices as unknown[]).map(String)
+    : null;
+  const canGrantSession = choices === null || choices.includes("session");
   const title =
     effectTool === "download" ? "Скачать данные из базы?" : (TITLES[pending.type] ?? pending.type);
   const hint =
@@ -846,7 +852,7 @@ export function HitlCard({
                 <Icon name="check" size={14} /> {approveLabel}
               </button>
             ) : null}
-            {pending.type === "effect_approval" ? (
+            {pending.type === "effect_approval" && canGrantSession ? (
               <button
                 type="button"
                 className="tx-btn"

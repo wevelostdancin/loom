@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import shutil
 import threading
@@ -29,8 +30,10 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from loom.agent.policy import EffectPolicy, PolicyAction
+from loom.agent.policy import EffectPolicy, PolicyAction, PolicyDecision
 from loom.agent.tools.base import ToolDispatcher, ToolRegistry, ToolResult
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["MAX_TOOL_CALLS_PER_RUN", "PTCCallError", "ToolBridge"]
 
@@ -184,6 +187,13 @@ class ToolBridge:
         on_tool_call: Sub-step callback `(tool, arguments, observation, ok)`,
             invoked for every call attempt with the text the sandbox receives
             and whether the call succeeded (a refusal is ok=False).
+        on_approval: Asked when the effect policy answers ASK. Returning True
+            grants this exact call and the sandbox keeps running with its
+            namespace intact; returning False refuses it. When the hook is
+            absent the bridge refuses with the legacy message (the model is
+            told to call the tool directly and retry run_python), because a
+            pause nobody can answer would wedge the sandbox until its
+            timeout.
         max_calls: Per-run call budget (:data:`MAX_TOOL_CALLS_PER_RUN`).
         exclude: Tools that must not be reachable from inside run_python.
     """
@@ -196,6 +206,9 @@ class ToolBridge:
         dispatcher: ToolDispatcher | None = None,
         effect_policy: EffectPolicy | None = None,
         on_tool_call: Callable[[str, Mapping[str, Any], str, bool], None] | None = None,
+        on_approval: (
+            Callable[[str, Mapping[str, Any], str | None, PolicyDecision], bool] | None
+        ) = None,
         max_calls: int = MAX_TOOL_CALLS_PER_RUN,
         exclude: frozenset[str] = frozenset(),
     ) -> None:
@@ -206,6 +219,7 @@ class ToolBridge:
         self._dispatcher = dispatcher or ToolDispatcher()
         self._effect_policy = effect_policy
         self._on_tool_call = on_tool_call
+        self._on_approval = on_approval
         self._max_calls = max_calls
         self._exclude = exclude
         self._calls = 0
@@ -281,13 +295,36 @@ class ToolBridge:
             if verdict.action is PolicyAction.DENY:
                 raise PTCCallError(f"{tool}: denied by policy: {'; '.join(verdict.findings)}")
             if verdict.action is PolicyAction.ASK:
-                hint = f" (justification: {justification})" if justification else ""
-                raise PTCCallError(
-                    f"{tool}: requires approval: "
-                    f"{'; '.join(verdict.findings) or verdict.provenance}{hint}; "
-                    f"call {tool} directly in the transcript (choose «На сессию» to grant "
-                    "this exact call), then retry run_python"
-                )
+                # The hook is how an approval gate pauses the sandbox instead of
+                # killing it: the worker keeps its namespace while the host waits
+                # for the operator, so a granted call resumes the same script.
+                if self._on_approval is not None:
+                    # The hook runs on the bridge thread, which has no
+                    # exception handler above it: an exception would kill the
+                    # service thread and leave the sandbox waiting for a reply
+                    # until its timeout. A broken hook is a refusal, not a
+                    # wedge.
+                    try:
+                        granted = self._on_approval(tool, arguments, justification, verdict)
+                    except Exception as exc:
+                        logger.warning("PTC approval hook failed for %s: %s", tool, exc)
+                        raise PTCCallError(f"{tool}: approval failed: {exc}") from None
+                    if not granted:
+                        raise PTCCallError(f"{tool}: the operator denied this call")
+                    if self._stop.is_set():
+                        # The sandbox that asked is gone (it timed out or the
+                        # bridge closed while the human was deciding): running
+                        # the tool now would perform an effect nobody waits
+                        # for, and the model has already been told it failed.
+                        raise PTCCallError(f"{tool}: the sandbox is gone; the approval is void")
+                else:
+                    hint = f" (justification: {justification})" if justification else ""
+                    raise PTCCallError(
+                        f"{tool}: requires approval: "
+                        f"{'; '.join(verdict.findings) or verdict.provenance}{hint}; "
+                        f"call {tool} directly in the transcript (choose «На сессию» to grant "
+                        "this exact call), then retry run_python"
+                    )
         try:
             result = self._dispatcher.run(spec, arguments)
         except Exception as exc:  # a tool bug is an error for the caller code

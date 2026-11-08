@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 __all__ = [
@@ -170,9 +170,19 @@ class SandboxedPython:
         }
         (self.workspace / "tmp").mkdir(parents=True, exist_ok=True)
         worker = Path(__file__).with_name("sandbox_worker.py")
+        argv = [sys.executable, "-I", str(worker), str(config_path)]
         try:
             self._process = subprocess.Popen(
-                [sys.executable, "-I", str(worker), str(config_path)],
+                worker_command(
+                    argv,
+                    # The wrapper builds its profile from the policy workspace,
+                    # and a policy without one falls back to cwd — which is not
+                    # this worker's workspace. Point it at the real one, or the
+                    # profile would deny the worker its own config file.
+                    self.policy
+                    if self.policy.workspace is not None
+                    else replace(self.policy, workspace=self.workspace),
+                ),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -315,6 +325,11 @@ class SandboxedPython:
 # -- shell / R -----------------------------------------------------------------
 
 
+#: Probe results per workspace: the wrapper is a property of the host, and
+#: starting a worker must not pay for a probe every time.
+_PLATFORM_PROBE: dict[str, bool] = {}
+
+
 def _sandbox_profile(policy: SandboxPolicy) -> str | None:
     if sys.platform != "darwin" or shutil.which("sandbox-exec") is None:
         return None
@@ -327,6 +342,9 @@ def _sandbox_profile(policy: SandboxPolicy) -> str | None:
         "(allow signal)\n"
         "(allow sysctl-read)\n"
         "(allow mach-lookup)\n"
+        # /dev/null and /dev/urandom are read by ordinary Python code; under
+        # (deny default) they would be refused.
+        '(allow file-read* (subpath "/dev"))\n'
         f"(allow file-read* {read_rules})\n"
         f'(allow file-write* (subpath "{workspace}"))\n'
         "(deny network*)\n"
@@ -361,8 +379,44 @@ def sandboxed_command(argv: list[str], policy: SandboxPolicy) -> list[str] | Non
     return None
 
 
+def worker_command(argv: list[str], policy: SandboxPolicy) -> list[str]:
+    """The Python worker argv, wrapped in the platform sandbox when it works.
+
+    The worker enforces policy with CPython audit hooks and rlimits, which a
+    C extension (numpy, pandas, pyarrow, h5py) walks straight past: it calls
+    libc directly. The OS wrapper (seatbelt on macOS, bubblewrap on Linux) is
+    the only layer that closes that hole, so the worker gets the same wrapper
+    the shell backend already had.
+
+    Opt-in (LOOM_SANDBOX_OS_WRAPPER=1), not default, and probed before use:
+    the profile allows reads only under the policy roots, while a Python
+    interpreter needs its own installation (stdlib, libpython, dyld cache).
+    The probe runs /usr/bin/true, which does not touch those, so a host can
+    pass the probe and still fail to start the worker. Until the profile is
+    validated on a host where the wrapper actually runs, the default stays
+    the audit-hook-only worker: a silent, unstartable sandbox would be worse
+    than a documented gap.
+    """
+    if os.environ.get("LOOM_SANDBOX_OS_WRAPPER", "0") != "1":
+        return argv
+    wrapped = sandboxed_command(argv, policy)
+    if wrapped is None or not sandbox_available(policy):
+        return argv
+    return wrapped
+
+
 def sandbox_available(policy: SandboxPolicy) -> bool:
     """Whether the platform wrapper can actually run a trivial command."""
+    key = str(policy.workspace)
+    cached = _PLATFORM_PROBE.get(key)
+    if cached is not None:
+        return cached
+    verdict = _probe_platform_wrapper(policy)
+    _PLATFORM_PROBE[key] = verdict
+    return verdict
+
+
+def _probe_platform_wrapper(policy: SandboxPolicy) -> bool:
     argv = sandboxed_command(["/usr/bin/true"], policy)
     if argv is None:
         return False

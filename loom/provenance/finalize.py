@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -28,7 +29,12 @@ from loom.provenance.etl import build_crate, save_crate, validate_crate
 from loom.provenance.expected import load_expected_results
 from loom.provenance.outputs import extract_metric_outputs
 from loom.provenance.report import generate_report, render_agent_report
-from loom.provenance.verdict import VerdictResult, compute_qc_verdict, compute_verdict
+from loom.provenance.verdict import (
+    VerdictResult,
+    compute_qc_verdict,
+    compute_verdict,
+    explain_divergence,
+)
 from loom.registry.enums import AnalysisType
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec, PipelineSpec
@@ -437,6 +443,12 @@ def finalize_provenance(
     explained = _explained(values)
     if explained is None and failed_run:
         explained = f"pipeline failed (exit_code={exit_code})"
+    # The divergence of the two tables is evidence the data supports (which
+    # keys are missing, which changed sign, how far the magnitudes drifted).
+    # It is NOT an explanation: promoting a symptom to "explained" would make
+    # not_reproduced_unexplained unreachable and hide the case the report
+    # calls the interesting one.
+    divergence = explain_divergence(ground_truth or {}, outputs)
     result = compute_verdict(
         ground_truth or {},
         outputs,
@@ -444,6 +456,7 @@ def finalize_provenance(
         interventions,
         analysis_type=analysis_type,
         explained=explained,
+        divergence=divergence,
     )
     if result.metrics or failed_run:
         store.save_verdict(
@@ -452,6 +465,7 @@ def finalize_provenance(
             json.dumps(thresholds, ensure_ascii=False),
             len(interventions),
             category=result.category.value,
+            metrics_json=_metrics_json(result),
         )
         events.publish(
             session_id,
@@ -461,6 +475,7 @@ def finalize_provenance(
                 "category": result.category.value,
                 "interventions_count": len(interventions),
                 "authoritative": mode == "reproduce",
+                "divergence": result.divergence,
             },
         )
     else:
@@ -548,6 +563,33 @@ def _run_pipelines(facts: AgentFacts) -> dict[tuple[str, int, str], str]:
     return pipelines
 
 
+def _metrics_json(result: VerdictResult) -> str | None:
+    """Per-metric evidence as JSON, or None when nothing was computed.
+
+    The inspector draws one bullet chart per row (value against its
+    threshold), so the operator sees why a verdict was reached without
+    opening the Markdown report. An empty list is stored as NULL: a chart
+    of nothing is not evidence.
+    """
+    rows = [
+        {
+            "name": metric.name,
+            # NaN/inf cannot be represented in JSON (and starlette refuses
+            # it): a non-finite metric is "not computed", stored as null.
+            "value": metric.value
+            if metric.value is not None and math.isfinite(metric.value)
+            else None,
+            # A non-finite threshold is unknown, not zero: zero would draw a
+            # tick at the origin and claim a requirement nobody declared.
+            "threshold": metric.threshold if math.isfinite(metric.threshold) else None,
+            "passed": metric.passed,
+            "direction": metric.direction,
+        }
+        for metric in result.metrics
+    ]
+    return json.dumps(rows, ensure_ascii=False) if rows else None
+
+
 def _qc_verdict_for_agent(
     facts: AgentFacts, registry: RegistryIndex
 ) -> tuple[VerdictResult, PipelineSpec] | None:
@@ -609,6 +651,7 @@ def _record_agent_verdict(
         json.dumps(thresholds, ensure_ascii=False),
         result.interventions_count,
         category=result.category.value,
+        metrics_json=_metrics_json(result),
     )
     if events is not None:
         events.publish(

@@ -32,6 +32,7 @@ import os
 import socket
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -59,6 +60,7 @@ from loom.agent.output import (
 from loom.agent.policy import ApprovalRequired, EffectPolicy, PolicyDecision
 from loom.agent.session import run_agent_session
 from loom.agent.skills_service import SkillsService, make_skill_write_tool
+from loom.agent.subagent import SubagentTool
 from loom.agent.tools.ask import AskUserTool, QuestionRequired
 from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry
 from loom.agent.tools.code import CodeTools
@@ -124,6 +126,7 @@ from loom.execution.recovery import (
 )
 from loom.execution.service import PlanService
 from loom.explore.models import POLICY_VERSION, Decision, DecisionAction
+from loom.healing.patterns import recall_failures, record_failure
 from loom.intake.profile import build_profile
 from loom.intake.profiling import profile_dataset
 from loom.intake.report import ProfileReport
@@ -169,6 +172,17 @@ _ADMISSION_KINDS = {
     "multiple_samples": "choice",
     "mixed_layout": "correction",
 }
+
+#: System prompt of a delegated reconnaissance run: report, do not act.
+_SUBAGENT_SYSTEM_PROMPT = """Ты — делегированный агент-разведчик платформы Loom.
+
+Тебе дали одну узкую задачу: осмотреть данные и вернуть вывод. У тебя есть
+только read-only инструменты: читать файлы и каталоги, искать, звать сетевые
+базы. Пайплайны и код тебе недоступны — не предлагай их запускать.
+
+Верни компактный структурированный отчёт: что нашёл, точные числа и имена,
+какие проблемы заметил и что вызывающему нужно знать, чтобы спланировать
+следующий шаг. Без вступлений и извинений."""
 
 #: Tool-use protocol of the agent loop (§5, §6). The task text says what to do;
 #: this says how the tools are driven, and that the answer is a final message —
@@ -354,6 +368,28 @@ def _plan_reference(payload: object) -> tuple[str, int] | None:
 _TRACE_INTERVAL_S = 5.0
 
 
+def plan_compiled_payload(plan: ExecutionPlan) -> dict[str, Any]:
+    """The ``plan_compiled`` payload: steps, pipelines and dependencies.
+
+    One shape for both runtimes: the agent publishes it from the plan tool,
+    the deterministic driver from every saved revision, so the inspector
+    draws the same macro plan whichever runtime ran the session.
+    """
+    return {
+        "plan_id": plan.plan_id,
+        "revision": plan.revision,
+        "steps": [
+            {
+                "id": step.id,
+                "pipeline": step.pipeline,
+                "kind": step.kind,
+                "needs": list(step.needs),
+            }
+            for step in plan.steps
+        ],
+    }
+
+
 def _trace_payload(trace_event: TraceEvent) -> dict[str, Any]:
     """``pipeline_progress`` payload of one completed trace row (§8)."""
     return {
@@ -501,6 +537,14 @@ class _ExecutionLeaseKeeper:
 # --- service -----------------------------------------------------------------
 
 
+@dataclasses.dataclass
+class _PtcGate:
+    """One waiting PTC approval: the event to wake and the human's answer."""
+
+    event: threading.Event = dataclasses.field(default_factory=threading.Event)
+    granted: bool = False
+
+
 class SessionRunnerService:
     """Executes one session per worker thread (WP2).
 
@@ -546,6 +590,13 @@ class SessionRunnerService:
         )
         self._futures: dict[str, Future] = {}
         self._step_log: dict[str, list[str]] = {}
+        # PTC approval gates: the sandbox thread blocks here until a human
+        # answers, and the drive thread stays alive (no resume round trip).
+        self._ptc_waits: dict[str, _PtcGate] = {}
+        self._ptc_lock = threading.Lock()
+        # Set on shutdown: a gate nobody will answer must release its thread
+        # instead of holding the pool for the whole wait timeout.
+        self._ptc_stop = threading.Event()
         # Per-session Python execution contexts (audit №2): isolated REPL
         # namespace + plots per session; dropped on terminal status.
         self._exec_contexts: dict[str, ExecutionContext] = {}
@@ -640,6 +691,15 @@ class SessionRunnerService:
         with self._session_lock(session_id):
             self._require_waiting_hitl(session_id)
             pending = self._check_pending(session_id, type)
+            if (
+                type == "effect_approval"
+                and pending is not None
+                # A PTC gate wakes the sandbox thread that waits on it; an
+                # ordinary one resumes the drive. _answer_ptc tells them apart
+                # and returns False for the ordinary case.
+                and self._answer_ptc(session_id, pending, granted=True)
+            ):
+                return
             if type == INTERRUPTED_RUN:
                 # The explicit approve route of an interrupted run: only after
                 # the durable launch record confirms the process is dead.
@@ -695,7 +755,7 @@ class SessionRunnerService:
                         "answers": answers if isinstance(answers, dict) else {},
                     },
                 )
-            self.store.clear_pending(session_id)
+            self._resolve_gate(session_id, "approve")
             self.store.update_status(session_id, "running")
             payload = dict(content or {})
             # The deterministic driver records which gate the operator approved
@@ -770,6 +830,173 @@ class SessionRunnerService:
             self._cancelled.discard(session_id)
             self._submit(session_id, _MODE_RESUME)
 
+    #: How long a tools.* call waits for a human. Deliberately below the default
+    #: run_python timeout (120 s): an answer that arrives after the sandbox is
+    #: gone must not run the effect with nobody waiting for it.
+    _PTC_WAIT_TIMEOUT_S = 100.0
+
+    def _ptc_approval_hook(self, session_id: str) -> Callable[..., bool]:
+        """The bridge hook: block the sandbox until a human answers."""
+
+        def ask(
+            tool: str,
+            arguments: Mapping[str, Any],
+            justification: str | None,
+            verdict: PolicyDecision,
+        ) -> bool:
+            return self._wait_for_ptc_approval(session_id, tool, arguments, justification, verdict)
+
+        return ask
+
+    @staticmethod
+    def _is_ptc_gate(pending: Mapping[str, Any]) -> bool:
+        """Whether a pending row is a PTC approval (not an ordinary one)."""
+        try:
+            stored = json.loads(pending.get("content") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            return False
+        return bool(stored.get("ptc"))
+
+    def _wait_for_ptc_approval(
+        self,
+        session_id: str,
+        tool: str,
+        arguments: Mapping[str, Any],
+        justification: str | None,
+        verdict: PolicyDecision,
+    ) -> bool:
+        """Publish the gate, wait for the operator, return the decision.
+
+        Unlike a direct tool call, this pause does not unwind the drive: the
+        sandbox keeps its namespace, so the same script continues on the same
+        call after a grant. The wait polls for cancellation, and every exit
+        path removes the durable gate — a pending row nobody waits on is worse
+        than no gate at all, because the operator would answer it and get 200.
+        """
+        call_id = f"ptc-{uuid.uuid4().hex[:12]}"
+        gate = _PtcGate()
+        payload: dict[str, object] = {
+            "call_id": call_id,
+            "tool": tool,
+            "arguments": dict(arguments),
+            "risk": verdict.risk,
+            "findings": list(verdict.findings),
+            "provenance": verdict.provenance,
+            # A PTC grant covers this exact call only: the sandbox may not
+            # ask for a blanket permission on behalf of code it runs.
+            "choices": ["once", "deny"],
+            "ptc": True,
+            "justification": justification,
+        }
+        try:
+            # Registered inside the try: an exception in any write below must
+            # not leave a gate in the dictionary forever.
+            with self._ptc_lock:
+                self._ptc_waits[call_id] = gate
+            with self._session_lock(session_id):
+                pending = self.store.get_pending(session_id)
+                if pending is not None and self._is_ptc_gate(pending):
+                    # The pending slot holds one gate: a second concurrent
+                    # tools.* call would replace the first and make it
+                    # unanswerable, so it is refused instead.
+                    logger.info("session %s: another PTC approval is already pending", session_id)
+                    return False
+                self.store.set_pending(
+                    session_id, "effect_approval", json.dumps(payload, ensure_ascii=False)
+                )
+                self.store.update_status(session_id, "waiting_hitl")
+            self.events.publish(
+                session_id, "hitl_pending", pending_payload("effect_approval", payload)
+            )
+            deadline = time.monotonic() + self._PTC_WAIT_TIMEOUT_S
+            while time.monotonic() < deadline:
+                if gate.event.wait(0.25):
+                    return gate.granted
+                if self._is_cancelled(session_id) or self._ptc_stop.is_set():
+                    return False
+            # An answer may land between the last wait and the deadline check.
+            if gate.event.is_set():
+                return gate.granted
+            logger.info("session %s: PTC approval for %s timed out", session_id, tool)
+            return False
+        finally:
+            with self._ptc_lock:
+                self._ptc_waits.pop(call_id, None)
+            self._expire_ptc_gate(session_id, call_id)
+
+    def _expire_ptc_gate(self, session_id: str, call_id: str) -> None:
+        """Remove the durable gate when nobody is waiting for it any more."""
+        pending = self.store.get_pending(session_id)
+        if pending is None or not self._is_ptc_gate(pending):
+            return
+        try:
+            stored = json.loads(pending.get("content") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            return
+        if stored.get("call_id") != call_id:
+            return
+        # _session_lock is not reentrant: a caller that already holds it (a
+        # late answer) must use _clear_ptc_gate_locked instead.
+        with self._session_lock(session_id):
+            self._clear_ptc_gate_locked(session_id)
+        self.events.publish(
+            session_id, "hitl_resolved", {"decision": "expired", "call_id": call_id}
+        )
+
+    def _clear_ptc_gate_locked(self, session_id: str) -> None:
+        """Drop the pending row and resume the session (caller holds the lock)."""
+        self.store.clear_pending(session_id)
+        session = self.store.get_session(session_id) or {}
+        if session.get("status") == "waiting_hitl" and not self._is_cancelled(session_id):
+            self.store.update_status(session_id, "running")
+
+    def _answer_ptc(self, session_id: str, pending: Mapping[str, Any], granted: bool) -> bool:
+        """Wake a waiting PTC call instead of resuming the drive.
+
+        Returns True when the gate belonged to a PTC call (handled here) and
+        False for an ordinary effect approval, which resumes the session.
+
+        Raises:
+            ValueError: The gate has expired (its waiter is gone). Answering it
+                would be a 200 for an action that does nothing.
+        """
+        if not self._is_ptc_gate(pending):
+            return False
+        try:
+            stored = json.loads(pending.get("content") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            return False
+        call_id = str(stored.get("call_id") or "")
+        with self._ptc_lock:
+            gate = self._ptc_waits.get(call_id)
+        if gate is None:
+            # The caller (approve/reject) already holds _session_lock, so the
+            # cleanup must not take it again.
+            self._clear_ptc_gate_locked(session_id)
+            raise ValueError("the PTC approval gate has expired")
+        # The caller (approve/reject) holds _session_lock, which is not
+        # reentrant: reuse the locked variant instead of taking it again.
+        self._clear_ptc_gate_locked(session_id)
+        self.events.publish(
+            session_id,
+            "hitl_resolved",
+            {"decision": "approve" if granted else "reject", "call_id": call_id},
+        )
+        # Last, so the woken waiter sees the durable state already updated.
+        gate.granted = granted
+        gate.event.set()
+        return True
+
+    def _resolve_gate(self, session_id: str, decision: str) -> None:
+        """Clear the pending gate and tell every client the badge changed.
+
+        The inbox stream carries the APPEARANCE of a gate (hitl_pending);
+        without this, a second tab keeps showing "waiting for me" until the
+        session reaches done/error or the fallback poll fires.
+        """
+        self.store.clear_pending(session_id)
+        self.events.publish(session_id, "hitl_resolved", {"decision": decision})
+
     def reject(self, session_id: str, type: str, comment: str) -> None:
         """Reject the pending step: comment → HumanMessage → previous stage (§4).
 
@@ -788,6 +1015,13 @@ class SessionRunnerService:
                 # durable record attributes it), clear the lock, record it.
                 self._cancel_hitl_run(session_id, pending, comment)
                 return
+            if (
+                type == "effect_approval"
+                and pending is not None
+                # A PTC gate wakes the waiting sandbox instead of resuming.
+                and self._answer_ptc(session_id, pending, granted=False)
+            ):
+                return
             if type == "effect_approval" and pending is not None:
                 # A refused effect is not a session refusal: the model sees the
                 # denial and may choose another action.
@@ -797,7 +1031,7 @@ class SessionRunnerService:
                     stored = {}
                 stored.update({"decision": "reject", "comment": comment})
                 self.store.set_fact(session_id, "effect_approval", stored)
-                self.store.clear_pending(session_id)
+                self._resolve_gate(session_id, "reject")
                 self.store.update_status(session_id, "running")
                 self._submit(session_id, _MODE_START)
                 return
@@ -1235,6 +1469,12 @@ class SessionRunnerService:
         its RunRecord. Only rows this process owns (or adopted at recovery) are
         stopped; a run of a live foreign owner is left running.
         """
+        # Waiting PTC gates would keep the pool alive for the whole wait
+        # timeout: wake them first, they answer "no" and unwind.
+        self._ptc_stop.set()
+        for gate in list(self._ptc_waits.values()):
+            gate.granted = False
+            gate.event.set()
         # A hung Nextflow run would make executor.shutdown(wait=True) block the
         # whole process stop: terminate the owned runs first (they escalate to
         # SIGKILL inside cancel_work_dir).
@@ -2053,6 +2293,22 @@ class SessionRunnerService:
             """One repair revision -> SSE event kind intervention (WP4)."""
             self.events.publish(session_id, "intervention", record)
 
+        def remember_failure(facts: dict[str, Any]) -> list[dict[str, Any]]:
+            """Recall similar past failures, then remember this one.
+
+            The recall runs first so the current failure cannot answer itself.
+            A memory backend that is down costs the hint, never the run: both
+            helpers are best-effort by construction.
+            """
+            similar = recall_failures(self.store, facts)
+            record_failure(
+                self.store,
+                facts,
+                session_id=session_id,
+                interventions=facts.get("interventions") or (),
+            )
+            return similar
+
         def persist_plan_root(plan: ExecutionPlan) -> None:
             """Persist the lineage root BEFORE the plan executes (Task 7 carry-over).
 
@@ -2066,6 +2322,10 @@ class SessionRunnerService:
             reference = (plan.plan_id, plan.revision)
             root["ref"] = reference
             self._persist_plan_root(session_id, reference)
+            # The client cannot draw a plan it never received: the steps,
+            # their pipelines and their dependencies are published with the
+            # pointer, and every later pipeline_progress updates one of them.
+            self.events.publish(session_id, "plan_compiled", plan_compiled_payload(plan))
 
         registry = ToolRegistry()
         WorkspaceFiles(workspace, read_roots=read_roots).register(registry)
@@ -2100,10 +2360,15 @@ class SessionRunnerService:
         # A read-only research subagent (audit A7): raw literature/database
         # traffic stays out of the main context, only the synthesis returns.
         def research_usage(usage: Mapping[str, Any] | None) -> None:
+            # Same provider label the decider uses: a cost row attributed to
+            # "agent" would split one provider into two in the cost view.
+            from loom.llm.cost import detect_provider
+
+            provider = detect_provider(self.config.llm, self.config.source)
             try:
                 self.store.add_cost(
                     session_id,
-                    "agent",
+                    provider,
                     int((usage or {}).get("input_tokens") or 0),
                     int((usage or {}).get("output_tokens") or 0),
                     0.0,
@@ -2120,12 +2385,44 @@ class SessionRunnerService:
             model_factory=research_model,
             registry=registry,
             on_usage=research_usage,
+            # Both kinds of delegation stop with the session.
+            should_stop=lambda: self._is_cancelled(session_id),
+        ).register(registry)
+
+        # A general delegated run (read-only subset, own history, own budget):
+        # dirty-data reconnaissance that must not spend the main transcript.
+        def subagent_decider(task: str, sub_registry: ToolRegistry) -> Any:
+            history: list[TranscriptEntry] = []
+
+            def sink(entries: Sequence[TranscriptEntry]) -> None:
+                history.extend(entries)
+
+            return self._build_decider(
+                session_id,
+                task,
+                sub_registry,
+                transcript=history,
+                sink=sink,
+                system=_SUBAGENT_SYSTEM_PROMPT,
+                stream=False,
+            )
+
+        # The session budget is built further down (the drive needs the loop
+        # state first); the tool reads it lazily so a delegated run spends what
+        # is LEFT of it instead of a fresh copy of the ceiling.
+        session_budget: dict[str, Budget] = {}
+        SubagentTool(
+            parent=registry,
+            factory=subagent_decider,
+            budget_source=lambda: session_budget.get("budget"),
+            should_stop=lambda: self._is_cancelled(session_id),
         ).register(registry)
         pipeline_tools = PipelineTools(
             plan_service=plan_service,
             on_step_done=publish_step,
             on_intervention=publish_intervention,
             on_plan_saved=persist_plan_root,
+            on_failure=remember_failure,
         )
         pipeline_tools.register(registry)
         # The durable transcript is the only provider history: every tool answer
@@ -2268,6 +2565,10 @@ class SessionRunnerService:
             )
 
         code_tools = CodeTools(
+            # A tools.* call from inside run_python that the policy answers
+            # ASK pauses the sandbox until the operator decides; the hook
+            # blocks the bridge thread and returns the answer.
+            on_approval=self._ptc_approval_hook(session_id),
             policy=sandbox_policy_for(
                 read_roots=read_roots,
                 workspace=workspace,
@@ -2326,11 +2627,14 @@ class SessionRunnerService:
                 events=self.events,
                 session_id=session_id,
                 workspace=workspace,
-                budget=Budget(
-                    max_usd=self.config.agent_max_usd,
-                    max_steps=self.config.agent_max_steps,
-                    max_wall_minutes=self.config.agent_max_minutes,
-                    absolute_deadline_epoch=state.absolute_deadline_epoch,
+                budget=session_budget.setdefault(
+                    "budget",
+                    Budget(
+                        max_usd=self.config.agent_max_usd,
+                        max_steps=self.config.agent_max_steps,
+                        max_wall_minutes=self.config.agent_max_minutes,
+                        absolute_deadline_epoch=state.absolute_deadline_epoch,
+                    ),
                 ),
                 decider=decider,
                 registry=registry,
@@ -2901,8 +3205,23 @@ class SessionRunnerService:
         self.store.set_fact(session_id, "agent_answer", {**payload, "resolved": True})
         return entries
 
-    def _build_decider(self, session_id: str, task: str, registry: ToolRegistry) -> Any:
-        """Bind the configured chat model to the tool schemas of this session."""
+    def _build_decider(
+        self,
+        session_id: str,
+        task: str,
+        registry: ToolRegistry,
+        *,
+        transcript: list[TranscriptEntry] | None = None,
+        sink: MessageSink | None = None,
+        system: str | None = None,
+        stream: bool = True,
+    ) -> Any:
+        """Bind the configured chat model to the tool schemas of this session.
+
+        transcript/sink/system/stream are the delegation seam: a subagent
+        needs its own history, its own prompt and no deltas in the parent UI,
+        while the parent keeps the durable transcript and the live stream.
+        """
         from loom.agent.model import ChatModelDecider
         from loom.llm.cost import detect_provider
         from loom.llm.factory import get_llm
@@ -2953,19 +3272,24 @@ class SessionRunnerService:
             content = getattr(response, "content", "")
             return content if isinstance(content, str) else str(content)
 
-        transcript, sink = self._transcripts.get(session_id, ((), None))
+        # The parent drives from its durable transcript; a delegated run brings
+        # its own history and never writes into the session transcript.
+        history: Sequence[TranscriptEntry] = transcript if transcript is not None else ()
+        message_sink = sink
+        if transcript is None:
+            history, message_sink = self._transcripts.get(session_id, ((), None))
         return ChatModelDecider(
             model,
             task=task,
             tools=registry.specs(),
-            system=_AGENT_SYSTEM_PROMPT,
+            system=system or _AGENT_SYSTEM_PROMPT,
             cost_of=cost_of,
             on_usage=on_usage,
-            transcript=transcript,
-            on_message=sink,
+            transcript=history,
+            on_message=message_sink,
             # Streaming answer chunks to the UI (spec §1.1); the transcript
             # settles one final message, deltas stay ephemeral in the client.
-            on_delta=lambda d: self._publish_delta(session_id, d),
+            on_delta=(lambda d: self._publish_delta(session_id, d)) if stream else None,
             compact_tokens=self.config.agent_compact_tokens,
             compact_tail_tokens=self.config.agent_compact_tail_tokens,
             prune_tool_chars=self.config.agent_prune_tool_chars,
@@ -3379,6 +3703,10 @@ class SessionRunnerService:
                 """One repair revision -> SSE event ``intervention`` (WP4)."""
                 self.events.publish(session_id, "intervention", record)
 
+            def publish_plan(saved: ExecutionPlan) -> None:
+                """One saved revision of the deterministic runtime."""
+                self.events.publish(session_id, "plan_compiled", plan_compiled_payload(saved))
+
             driver = PlanDriver(
                 session_id=session_id,
                 analysis=analysis,
@@ -3394,6 +3722,7 @@ class SessionRunnerService:
                 state=state,
                 on_progress=on_progress,
                 on_intervention=on_intervention,
+                on_plan_saved=publish_plan,
                 on_state=on_state,
             )
             # The per-session lock makes a concurrent approve/reject wait for

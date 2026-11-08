@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Protocol
 
 from loom.core.config import NextflowConfig
+from loom.execution.compiler import DEFAULT_MEMORY_GB
 from loom.execution.executor import CancellationToken, StepExecution
 from loom.execution.models import PlanStep, RunState
 from loom.registry.loader import PipelineSpec, load_pipeline
@@ -374,6 +375,13 @@ def cancel_work_dir(
     return True
 
 
+def _manifest_memory(spec: PipelineSpec) -> float:
+    """The memory the manifest pins (the compiler's default when it pins none)."""
+    if spec.resources is not None:
+        return float(spec.resources.memory_gb)
+    return DEFAULT_MEMORY_GB
+
+
 class NextflowStepRunner:
     """Launch one plan step through the existing Nextflow runner.
 
@@ -534,6 +542,15 @@ class NextflowStepRunner:
                     # it and the pipeline may misread it).
                     reference=self._reference if spec.reference_required else None,
                     session_id=self._session_id,
+                    # A repair revision may carry a higher memory request than
+                    # the manifest hint (an OOM repair). The launcher turns it
+                    # into a Nextflow process directive; without this the plan
+                    # would ask for more memory and the launch would not.
+                    metadata=(
+                        {"memory_gb": step.resources.memory_gb}
+                        if step.resources.memory_gb > _manifest_memory(spec)
+                        else {}
+                    ),
                 )
                 # A manifest may pin its own profile (e.g. "local" for a
                 # pipeline that needs no container engine); otherwise the

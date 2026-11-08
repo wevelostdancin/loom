@@ -24,6 +24,78 @@ __all__ = ["build_profile"]
 
 _MAX_PROBED_FILES = 10
 _FASTQ_COLUMNS = ("fastq_1", "fastq_2", "fastq")
+
+#: Header spellings real samplesheets use for the columns the profiler reads.
+#: Folded to the canonical names, so a sheet that calls the sample column
+#: "sample_id", "SampleName" or "Run" is profiled instead of being ignored.
+#: Aliases only ever add a canonical name; an unknown column keeps its own.
+_COLUMN_SYNONYMS: dict[str, str] = {
+    "sample_id": "sample",
+    "sampleid": "sample",
+    "sample_name": "sample",
+    "samplename": "sample",
+    "run": "sample",
+    "run_accession": "sample",
+    "library": "sample",
+    "fastq1": "fastq_1",
+    "fastq_1_path": "fastq_1",
+    "read1": "fastq_1",
+    "r1": "fastq_1",
+    "fastq2": "fastq_2",
+    "fastq_2_path": "fastq_2",
+    "read2": "fastq_2",
+    "r2": "fastq_2",
+    "group": "condition",
+    "treatment": "condition",
+    "condition_name": "condition",
+}
+
+
+def _canonical_field(field: str) -> str:
+    """The canonical name of a samplesheet column (its synonym, or itself)."""
+    normalized = field.strip().lower()
+    return _COLUMN_SYNONYMS.get(normalized, normalized)
+
+
+#: Preference order when several columns fold to the same canonical name: an
+#: exact canonical spelling wins, then the more specific synonym. A sample
+#: name identifies a sample; a run accession identifies a sequencing run.
+_COLUMN_PRIORITY: dict[str, tuple[str, ...]] = {
+    "sample": (
+        "sample",
+        "sample_name",
+        "samplename",
+        "sample_id",
+        "sampleid",
+        "library",
+        "run",
+        "run_accession",
+    ),
+}
+
+
+def _preferred_index(raw: tuple[str, ...], fields: tuple[str, ...], canonical: str) -> int | None:
+    """Index of a canonical column, resolved by explicit priority.
+
+    "Run" and "SampleName" both fold to "sample". Picking whichever column
+    came first silently profiled run accessions as sample names; the priority
+    table makes the choice deliberate and independent of column order.
+    """
+    order = _COLUMN_PRIORITY.get(canonical, (canonical,))
+    best: int | None = None
+    # One past the known ranks: a synonym that folds to the canonical name but
+    # is missing from the priority tuple still resolves instead of dropping the
+    # whole samplesheet (adding a synonym must not silently disable the file).
+    best_rank = len(order) + 1
+    for position, name in enumerate(raw):
+        if fields[position] != canonical:
+            continue
+        rank = order.index(name) if name in order else len(order)
+        if rank < best_rank:
+            best, best_rank = position, rank
+    return best
+
+
 _KIND_PATTERNS: tuple[tuple[DataKind, re.Pattern[str]], ...] = (
     (DataKind.RNASEQ, re.compile(r"\b(?:rna|transcript\w*|differential)\b", re.I)),
     (DataKind.AMPLICON_16S, re.compile(r"\b(?:16s|its|amplicon\w*)\b", re.I)),
@@ -44,10 +116,13 @@ def read_samplesheet(path: Path) -> Samplesheet | None:
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
             reader = csv.reader(handle, delimiter=delimiter)
             header = next(reader)
-            fields = tuple(field.strip().lower() for field in header)
+            raw = tuple(field.strip().lower() for field in header)
+            fields = tuple(_canonical_field(field) for field in raw)
             if "sample" not in fields or not any(column in fields for column in _FASTQ_COLUMNS):
                 return None
-            sample_index = fields.index("sample")
+            sample_index = _preferred_index(raw, fields, "sample")
+            if sample_index is None:
+                return None
             samples: list[str] = []
             seen: set[str] = set()
             for row in reader:
@@ -79,20 +154,32 @@ def _match_kind(text: str) -> tuple[DataKind, str] | None:
 
 
 def _infer_kind(
-    files: DatasetFiles, sheet: Samplesheet | None, task_text: str | None
+    files: DatasetFiles,
+    sheet: Samplesheet | None,
+    task_text: str | None,
+    *,
+    amplicon_signal: str | None = None,
 ) -> tuple[DataKind, Evidence]:
     matched = _match_kind(task_text or "")
     if matched:
         kind, token = matched
         return kind, Evidence(source="task_text", detail=f"task text mentions '{token}'")
-    if sheet is not None and "condition" in sheet.fields:
-        return DataKind.RNASEQ, Evidence(
-            source="samplesheet", detail=f"'condition' column in {sheet.path.name}"
-        )
     matched = _match_kind(" ".join(path.name for path in files.fastqs))
     if matched:
         kind, token = matched
         return kind, Evidence(source="filenames", detail=f"fastq filenames mention '{token}'")
+    # The reads outrank the metadata: a "condition" column is as common in
+    # amplicon studies as in RNA-seq, while a shared 5-prime primer is not.
+    if amplicon_signal is not None:
+        # The reads themselves carry the answer when names and task text do
+        # not: an amplicon library starts with the same primer in every read.
+        return DataKind.AMPLICON_16S, Evidence(
+            source="read_content", detail=f"shared read prefix {amplicon_signal}"
+        )
+    if sheet is not None and "condition" in sheet.fields:
+        return DataKind.RNASEQ, Evidence(
+            source="samplesheet", detail=f"'condition' column in {sheet.path.name}"
+        )
     return DataKind.UNKNOWN, Evidence(source="files", detail="no data-kind signal")
 
 
@@ -108,17 +195,25 @@ def _infer_layout(files: DatasetFiles) -> ReadLayout:
     return ReadLayout.SINGLE
 
 
-def _median_read_length(files: DatasetFiles) -> tuple[int | None, int]:
+def _probe_dataset(files: DatasetFiles) -> tuple[int | None, int, str | None]:
+    """Median read length, probed file count and the amplicon signal.
+
+    One probe pass answers three questions at once: how long the reads are,
+    how many files were sampled, and whether the reads share a 5-prime prefix
+    (an amplicon library). Probing twice for the same data was pure cost.
+    """
     lengths: list[int] = []
     probed = 0
+    amplicon_signal: str | None = None
     for path in files.fastqs[:_MAX_PROBED_FILES]:
         probe = probe_fastq(path)
         probed += 1
         if probe.read_length is not None:
             lengths.append(probe.read_length)
-    if not lengths:
-        return None, probed
-    return round(statistics.median(lengths)), probed
+        if amplicon_signal is None and probe.amplicon_signal is not None:
+            amplicon_signal = probe.amplicon_signal
+    read_length = round(statistics.median(lengths)) if lengths else None
+    return read_length, probed, amplicon_signal
 
 
 def _samples(files: DatasetFiles, sheet: Samplesheet | None) -> tuple[Path | None, list[str]]:
@@ -231,9 +326,11 @@ def build_profile(
     files = discover_dataset(root)
     sheet = find_samplesheet(files.samplesheets)
 
-    kind, kind_evidence = _infer_kind(files, sheet, task_text)
+    # Probe once: the read length, the sampled count and the amplicon signal
+    # all come from the same pass over the first reads.
+    read_length, probed, amplicon_signal = _probe_dataset(files)
+    kind, kind_evidence = _infer_kind(files, sheet, task_text, amplicon_signal=amplicon_signal)
     layout = _infer_layout(files)
-    read_length, probed = _median_read_length(files)
     samplesheet, samples = _samples(files, sheet)
 
     evidence = [kind_evidence]

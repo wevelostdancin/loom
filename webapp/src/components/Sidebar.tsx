@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 
 import type { SessionStatus, SessionSummary } from "../api/types";
 import { STATUS_LABEL, STATUS_TONE, formatRelative, taskTitle } from "../lib/format";
 import { AGENT_MODE_LABEL, MODE_LABEL, agentModeOf, modeOf } from "../lib/mode";
-import type { AppState } from "../store/appStore";
+import { useAppSelector } from "../store/appStore";
 import { Icon } from "./Icons";
 
 const FILTERS: { value: SessionStatus | undefined; label: string }[] = [
@@ -73,8 +73,7 @@ function SessionRow({
   );
 }
 
-export function Sidebar({
-  state,
+export const Sidebar = memo(function Sidebar({
   onOpen,
   onNew,
   onFilter,
@@ -84,7 +83,6 @@ export function Sidebar({
   onClearFilters,
   inert = false,
 }: {
-  state: AppState;
   onOpen: (id: string) => void;
   onNew: () => void;
   onFilter: (status?: SessionStatus) => void;
@@ -94,12 +92,23 @@ export function Sidebar({
   onClearFilters: () => void;
   inert?: boolean;
 }) {
-  const [draft, setDraft] = useState(state.filter.q);
+  // Slices, not the whole snapshot: a streamed answer re-renders the
+  // transcript, not the session list.
+  const sessions = useAppSelector((snapshot) => snapshot.sessions);
+  const sessionsTotal = useAppSelector((snapshot) => snapshot.sessionsTotal);
+  const sessionsOffset = useAppSelector((snapshot) => snapshot.sessionsOffset);
+  const sessionsLoading = useAppSelector((snapshot) => snapshot.sessionsLoading);
+  const sessionsLoadingMore = useAppSelector((snapshot) => snapshot.sessionsLoadingMore);
+  const filterQuery = useAppSelector((snapshot) => snapshot.filter.q);
+  const filterStatus = useAppSelector((snapshot) => snapshot.filter.status);
+  const currentId = useAppSelector((snapshot) => snapshot.currentId);
+  const sidebarOpen = useAppSelector((snapshot) => snapshot.sidebarOpen);
+  const [draft, setDraft] = useState(filterQuery);
   const timer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
-    setDraft(state.filter.q);
-  }, [state.filter.q]);
+    setDraft(filterQuery);
+  }, [filterQuery]);
 
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
@@ -111,23 +120,23 @@ export function Sidebar({
 
   const groups = useMemo(() => {
     const buckets = new Map<string, SessionSummary[]>();
-    for (const session of state.sessions) {
+    for (const session of sessions) {
       const key = groupOf(session.created_at);
       const list = buckets.get(key) ?? [];
       list.push(session);
       buckets.set(key, list);
     }
     return [...buckets.entries()];
-  }, [state.sessions]);
+  }, [sessions]);
 
-  const filtered = Boolean(state.filter.q || state.filter.status);
-  const hasMore = state.sessionsOffset < state.sessionsTotal;
+  const filtered = Boolean(filterQuery || filterStatus);
+  const hasMore = sessionsOffset < sessionsTotal;
 
   return (
     <aside
       className="sidebar"
       id="session-sidebar"
-      data-open={state.sidebarOpen}
+      data-open={sidebarOpen}
       aria-label="Список анализов"
       {...(inert ? { inert: "" } : {})}
     >
@@ -198,8 +207,8 @@ export function Sidebar({
             key={filter.label}
             type="button"
             className="filter-chip"
-            data-active={state.filter.status === filter.value}
-            aria-pressed={state.filter.status === filter.value}
+            data-active={filterStatus === filter.value}
+            aria-pressed={filterStatus === filter.value}
             onClick={() => onFilter(filter.value)}
           >
             {filter.label}
@@ -207,10 +216,10 @@ export function Sidebar({
         ))}
       </div>
       <div className="session-list">
-        {state.sessionsLoading && state.sessions.length === 0 ? (
+        {sessionsLoading && sessions.length === 0 ? (
           <div className="empty-hint">Загружаю анализы…</div>
         ) : null}
-        {!state.sessionsLoading && state.sessions.length === 0 ? (
+        {!sessionsLoading && sessions.length === 0 ? (
           <div className="empty-hint">
             {filtered ? (
               <>
@@ -234,7 +243,7 @@ export function Sidebar({
               <SessionRow
                 key={session.session_id}
                 session={session}
-                active={session.session_id === state.currentId}
+                active={session.session_id === currentId}
                 onOpen={onOpen}
               />
             ))}
@@ -245,14 +254,14 @@ export function Sidebar({
             <button
               type="button"
               className="btn btn-ghost btn-sm btn-block"
-              disabled={state.sessionsLoadingMore}
+              disabled={sessionsLoadingMore}
               onClick={onLoadMore}
             >
-              {state.sessionsLoadingMore ? "Загружаю…" : "Показать ещё"}
+              {sessionsLoadingMore ? "Загружаю…" : "Показать ещё"}
             </button>
           </div>
         ) : null}
       </div>
     </aside>
   );
-}
+});

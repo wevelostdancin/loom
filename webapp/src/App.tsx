@@ -22,6 +22,7 @@ import { ChainBar } from "./components/transcript/ChainBar";
 import { SessionTimeline } from "./components/transcript/SessionTimeline";
 import { activeNode, foldEvents } from "./lib/events";
 import { STATUS_LABEL, taskTitle } from "./lib/format";
+import { streamGlobal } from "./lib/sse";
 import { useHotkeys } from "./lib/useHotkeys";
 import { useMediaQuery } from "./lib/useMediaQuery";
 import { useResizable } from "./lib/useResizable";
@@ -160,12 +161,18 @@ export function App() {
     void actions.boot();
   }, []);
 
-  // The HITL inbox must survive a closed tab: poll so the badge and the list
-  // reflect runs that started waiting elsewhere (another tab, the CLI).
+  // The HITL inbox must reflect runs that start waiting elsewhere (another
+  // tab, the CLI). A cross-session stream makes the badge instant; a slow
+  // poll stays as the fallback for a dropped stream or an old server that
+  // does not have /events/global yet.
   useEffect(() => {
     if (!state.auth?.authenticated) return;
-    const timer = window.setInterval(() => void actions.refreshInbox(), 20_000);
-    return () => window.clearInterval(timer);
+    const stop = streamGlobal(() => void actions.refreshInbox());
+    const timer = window.setInterval(() => void actions.refreshInbox(), 60_000);
+    return () => {
+      stop();
+      window.clearInterval(timer);
+    };
   }, [state.auth?.authenticated]);
 
   useEffect(() => {
@@ -683,7 +690,6 @@ export function App() {
         />
       ) : null}
       <Sidebar
-        state={state}
         onOpen={(id) => {
           setView("sessions");
           void actions.openSession(id);

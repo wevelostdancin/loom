@@ -1753,6 +1753,36 @@ def create_app(
         app.state.store.add_audit(app.state.config.actor, "schedule.delete", None, schedule_id)
         return {"ok": True}
 
+    @app.get("/events/global", dependencies=secure)
+    async def global_events() -> StreamingResponse:
+        """SSE stream of inbox-worthy events across every session.
+
+        The inbox badge used to poll every 20 seconds, so an operator learned
+        about a paused gate up to 20 s late. This stream is live only: it
+        carries the kinds that change the badge (hitl_pending, hitl_resolved,
+        done, error, verdict), and a client that missed a frame simply refetches
+        the inbox instead of replaying a journal it never opened.
+        """
+        bus = app.state.service.events
+
+        def sse() -> Iterator[str]:
+            yield "retry: 3000\n\n"
+            for event in bus.stream_global():
+                if event is None:
+                    yield ": keep-alive\n\n"
+                else:
+                    yield format_sse(event, epoch=bus.epoch)
+
+        return StreamingResponse(
+            sse(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+                "X-Event-Epoch": bus.epoch,
+            },
+        )
+
     @app.get("/sessions/{session_id}/events", dependencies=secure)
     async def session_events(
         session_id: str,

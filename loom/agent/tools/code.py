@@ -25,7 +25,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from loom.agent.policy import EffectPolicy
+from loom.agent.policy import EffectPolicy, PolicyDecision
 from loom.agent.tools.base import (
     ToolArgs,
     ToolDispatcher,
@@ -60,6 +60,9 @@ class CodeTools:
         dispatcher: ToolDispatcher | None = None,
         effect_policy: EffectPolicy | None = None,
         on_tool_call: Callable[[str, Mapping[str, Any], str, bool], None] | None = None,
+        on_approval: (
+            Callable[[str, Mapping[str, Any], str | None, PolicyDecision], bool] | None
+        ) = None,
     ) -> None:
         self._policy = policy
         self._workspace = Path(workspace).resolve()
@@ -80,6 +83,9 @@ class CodeTools:
                 dispatcher=dispatcher,
                 effect_policy=effect_policy,
                 on_tool_call=on_tool_call,
+                # The HITL seam: the host may block this call until a human
+                # answers, and the sandbox keeps its namespace while it waits.
+                on_approval=on_approval,
                 exclude=frozenset({"run_python"}),
             )
 

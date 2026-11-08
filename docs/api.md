@@ -295,10 +295,15 @@ data: {"stage":"plan","status":"done"}
 - the stream ends after the session reaches a terminal status;
 - a keep-alive comment is sent while the run is idle.
 
-Event kinds: `stage`, `agent_step`, `pipeline_progress`, `intervention`, `hitl_pending`,
-`profile_report`, `verdict`, `error`, `warning`, `done`, `recovery_started`, `recovery_adopted`,
-`recovery_resumed`, `recovery_hitl`. The `verdict` payload carries `authoritative: true|false`,
-matching the run mode.
+Event kinds: `stage`, `agent_step`, `pipeline_progress`, `plan_compiled`, `intervention`,
+`hitl_pending`, `profile_report`, `verdict`, `error`, `warning`, `done`, `recovery_started`,
+`recovery_adopted`, `recovery_resumed`, `recovery_hitl`. The `verdict` payload carries
+`authoritative: true|false`, matching the run mode.
+
+`plan_compiled` carries `{"plan_id", "revision", "steps": [{"id", "pipeline", "kind", "needs"}]}`
+and is published once per announced plan, before its first step runs (repair revisions of a
+running plan are not announced; they appear as `intervention`). The step `id` is the
+same identifier `pipeline_progress.step` reports, so a client can move one plan row per report.
 
 `pipeline_progress` for a planned run carries exactly
 `{"step", "status", "completed_steps", "total_steps", "percent"}`; a skipped or failed step still

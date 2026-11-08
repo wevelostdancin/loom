@@ -161,12 +161,188 @@
   color: var(--loom-label-caption);
 }
 
+/* ---- narrow screens: the inspector is a drawer, never a disappearance ---
+ * Hiding it with display:none used to remove the only path to the artifacts
+ * (RO-Crate, trace, report) on any laptop narrower than 1100px. The drawer
+ * keeps every tab reachable and closes on Escape or a backdrop click.
+ */
+
+.inspector-toggle {
+  display: none;
+}
+
 @media (max-width: 1099.98px) {
   .workbench {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .inspector {
-    display: none;
+  .inspector-toggle {
+    display: inline-flex;
+    position: fixed;
+    right: var(--loom-sp-4);
+    bottom: var(--loom-sp-4);
+    z-index: 30;
+    align-items: center;
+    gap: 6px;
+    min-height: var(--loom-touch);
+    padding: 0 var(--loom-sp-4);
+    border: 0;
+    border-radius: var(--loom-r-pill);
+    background: var(--loom-bg-overlay);
+    color: var(--loom-label-1);
+    font-size: var(--loom-fs-caption);
+    box-shadow: var(--loom-elev-prominent);
+    cursor: pointer;
   }
+
+  .inspector-toggle:focus-visible {
+    outline: 2px solid var(--loom-focus);
+    outline-offset: 2px;
+  }
+
+  .inspector-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 39;
+    background: var(--loom-bg-mask);
+  }
+
+  .inspector {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    width: min(380px, 92vw);
+    border-left: var(--loom-hairline) solid var(--loom-border-2);
+    box-shadow: var(--loom-shadow-3);
+    transform: translateX(100%);
+    transition: transform var(--loom-t-base) var(--loom-ease);
+  }
+
+  .inspector[data-open="true"] {
+    transform: none;
+  }
+}
+/* ---- verdict metrics: one bullet chart per calibration row ------------ */
+
+.inspector-metrics {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.inspector-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.inspector-metric-head,
+.inspector-metric-foot {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.inspector-metric-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--loom-label-2);
+}
+
+/* The word carries the state; the colour only reinforces it. */
+.inspector-metric-word {
+  flex: none;
+  font-size: var(--loom-fs-micro);
+  color: var(--loom-label-3);
+}
+
+.inspector-metric-word[data-state="pass"] {
+  color: var(--loom-success-text);
+}
+
+.inspector-metric-word[data-state="fail"] {
+  color: var(--loom-error-text);
+}
+
+/* A metric that could not be computed is neutral: red would read as FAIL. */
+.inspector-metric-word[data-state="na"] {
+  color: var(--loom-label-3);
+}
+
+/* The track is the full scale, the fill is the value, the tick is the
+   threshold the value had to clear. */
+.inspector-metric-track {
+  position: relative;
+  height: 6px;
+  border-radius: var(--loom-r-pill);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-stroke);
+}
+
+.inspector-metric-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background: var(--loom-accent);
+}
+
+.inspector-metric-fill[data-state="pass"] {
+  background: var(--loom-success-text);
+}
+
+.inspector-metric-fill[data-state="fail"] {
+  background: var(--loom-error-text);
+}
+
+.inspector-metric-fill[data-state="na"] {
+  background: var(--loom-label-dimmed);
+}
+
+.inspector-metric-threshold {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--loom-label-2);
+}
+
+.inspector-metric-foot {
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+  color: var(--loom-label-caption);
+}
+
+.inspector-plan-macro {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* The step id is the anchor a log line or a run id refers to: it stays
+   visible but muted, right-aligned so the pipelines scan as a column. */
+.inspector-step-meta {
+  margin-left: auto;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--loom-fs-micro);
+  color: var(--loom-label-caption);
+}
+
+.inspector-step[data-tone="idle"] .status-dot {
+  background: var(--loom-idle);
+}
+
+.inspector-step[data-tone="skip"] .status-dot {
+  background: var(--loom-label-dimmed);
 }

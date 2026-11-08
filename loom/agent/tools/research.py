@@ -23,7 +23,14 @@ __all__ = ["RESEARCH_SYSTEM", "DelegateResearchArgs", "ResearchTools"]
 #: Effects a research subagent may use: read-only sources and files.
 READ_ONLY_EFFECTS = frozenset({ToolEffect.READ, ToolEffect.NETWORK})
 #: Tools that are never delegated even when their effect looks read-only.
-NEVER_DELEGATED = frozenset({"delegate_research", "ask_user", "todo_write", "skill_write"})
+#:
+#: "subagent" and "memory_add" are here for the same reason as
+#: "delegate_research": a delegated run must not delegate again (the depth
+#: would be unbounded, every level with its own budget), and it must not write
+#: durable memories while the parent believes it only read.
+NEVER_DELEGATED = frozenset(
+    {"delegate_research", "subagent", "ask_user", "todo_write", "skill_write", "memory_add"}
+)
 
 RESEARCH_SYSTEM = (
     "You are a read-only research subagent. Use the available tools to answer "
@@ -53,6 +60,7 @@ class ResearchTools:
         on_usage: Callable[[Mapping[str, Any] | None], None] | None = None,
         max_steps: int = 6,
         allowed: frozenset[str] | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> None:
         self._model_factory = model_factory
         self._registry = registry
@@ -60,6 +68,9 @@ class ResearchTools:
         self._on_usage = on_usage
         self._max_steps = max_steps
         self._allowed = allowed
+        # The session's cancellation: a research child must not outlive the
+        # session that started it, the same guarantee the general subagent has.
+        self._should_stop = should_stop
 
     def register(self, registry: ToolRegistry) -> None:
         registry.register(
@@ -116,6 +127,7 @@ class ResearchTools:
             decide=decider.decide,
             registry=child,
             budget=Budget(max_steps=max_steps),
+            should_stop=self._should_stop,
         )
         if run.stop.value != "final" or not run.final:
             return ToolResult(

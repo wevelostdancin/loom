@@ -663,6 +663,8 @@ release and whether one is installed, and never selects one automatically.
 | `loom reproduce <paper.yaml> [--dry-run] [--profile P] [--work-dir D] [--out-dir D] [--timeout S]` | reproduce a published paper |
 | `loom pipeline new <slug> --analysis-type T [--organism O] [--dir D] [--force]` | scaffold a validated pipeline manifest |
 | `loom doctor [--json] [--papers DIR]` | check that this machine can run a real paper test |
+| `loom provenance verify <path> [--json]` | check an exported RO-Crate: descriptor, root dataset, every declared part |
+| `loom cleanup [--days N] [--confirm] [--json]` | retention sweep: dry run unless `--confirm`; legal hold and shares are never deleted |
 | `loom serve [--host] [--port] [--registry-path P] [--no-worker]` | FastAPI + queue worker |
 | `loom worker [--interval-s 1.0]` | queue worker loop without the HTTP API |
 | `loom ui [--api-url URL] [--host] [--port] [--share]` | legacy Gradio demo (needs `loom[web]`) |

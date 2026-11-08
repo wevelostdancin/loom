@@ -11,7 +11,7 @@ from __future__ import annotations
 import sqlite3
 
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SCHEMA_VERSION, SESSION_RUNTIMES, SessionStore
+from loom.server.store import SESSION_RUNTIMES, SessionStore
 from tests.support.fake_step_runner import analysis_yaml, graph_config
 
 
@@ -36,10 +36,13 @@ def test_a_stored_graph_row_is_migrated_to_agent(tmp_path) -> None:
         store.create_session("s1", source="interactive")
     finally:
         store.close()
-    # Simulate a database written by the release that still had the graph.
+    # Simulate a database written by the release that still had the graph:
+    # that release stopped at schema version 2, so the v3 runtime migration
+    # (and every later one) must still run on open. Pinning the version to
+    # SCHEMA_VERSION - 1 would silently stop testing this once a v4 exists.
     with sqlite3.connect(path) as conn:
         conn.execute("UPDATE sessions SET runtime = 'graph' WHERE session_id = 's1'")
-        conn.execute("UPDATE schema_version SET version = ? WHERE id = 1", (SCHEMA_VERSION - 1,))
+        conn.execute("UPDATE schema_version SET version = 2 WHERE id = 1")
         conn.commit()
 
     reopened = SessionStore(path)
