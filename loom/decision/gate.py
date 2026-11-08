@@ -46,6 +46,11 @@ POLICY_NAME = POLICY_VERSION
 _ASSAY_BY_DATA_KIND = {DataKind.WGS: "wgs"}
 
 
+def _reference_key(value: str) -> str:
+    """A folded comparison key for a reference identity (case, - and space)."""
+    return value.strip().casefold().replace("-", "_").replace(" ", "_")
+
+
 @dataclass(frozen=True)
 class GatePolicy:
     """The policy that decides; its version must match the plan and attestation.
@@ -176,10 +181,27 @@ def decide_plan(
             if assay is not None
             else None
         )
-        if profile is not None and profile.validated:
+        # A profile is evidence for one reference: admitting a plan that uses
+        # another assembly would extend the validation to data nobody checked.
+        plan_reference = f"{plan.reference.organism}/{plan.reference.assembly}"
+        reference_mismatch = (
+            profile is not None
+            and profile.validated
+            and bool(profile.reference)
+            and _reference_key(profile.reference) != _reference_key(plan_reference)
+        )
+        if profile is not None and profile.validated and not reference_mismatch:
             reasons.append(
                 f"validated envelope profile for {profile.organism}/{profile.assay} "
                 f"(owner {profile.owner}, run {profile.known_good_run})"
+            )
+        elif reference_mismatch and profile is not None:
+            block(
+                _Action.ASK,
+                "profile_reference_mismatch",
+                f"the validated profile for {profile.organism} was calibrated on "
+                f"{profile.reference}, but the plan uses {plan_reference}: a human must "
+                "confirm or re-validate the profile",
             )
         else:
             block(

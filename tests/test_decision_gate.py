@@ -88,7 +88,16 @@ def _profile(**overrides: object):
 
 
 def test_a_validated_profile_admits_another_organism() -> None:
-    plan = experimental_plan(declared_organism="Oryza_sativa")
+    plan = experimental_plan(
+        declared_organism="Oryza_sativa",
+        reference=make_reference(
+            origin=ReferenceOrigin.USER,
+            pack=None,
+            identity="declared_only",
+            organism="Oryza_sativa",
+            assembly="IRGSP-1.0",
+        ),
+    )
 
     decision = decide(plan, policy=GatePolicy(profiles=(_profile(),)))
 
@@ -123,6 +132,19 @@ def test_a_wgs_profile_does_not_admit_another_assay() -> None:
     decision = decide(plan, policy=GatePolicy(profiles=(_profile(),)))
 
     assert any("experimental bacterial envelope" in reason for reason in decision.reasons)
+    assert not any("validated envelope profile" in reason for reason in decision.reasons)
+
+
+def test_a_profile_for_another_reference_does_not_admit() -> None:
+    """The profile's evidence is one assembly; another assembly must ask."""
+    plan = experimental_plan(declared_organism="Oryza_sativa")
+
+    decision = decide(
+        plan,
+        policy=GatePolicy(profiles=(_profile(reference="Oryza_sativa/OTHER-1.0"),)),
+    )
+
+    assert any("calibrated on" in reason for reason in decision.reasons)
     assert not any("validated envelope profile" in reason for reason in decision.reasons)
 
 
