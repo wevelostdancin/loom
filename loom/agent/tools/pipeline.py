@@ -74,8 +74,10 @@ class RunPlanArgs(ToolArgs):
     proposal: PlanProposal = Field(
         description=(
             "Plan to run: {goal, steps: [{id, pipeline, inputs, params, needs, "
-            "optional}]}. Inputs are paths (the data dir or an earlier run's "
-            "output); params are manifest parameters."
+            "optional, reference}]}. Inputs are paths (the data dir or an earlier "
+            "run's output); params are manifest parameters. A step of a "
+            "reference-required pipeline names reference {organism, assembly, "
+            "source_release?}; the compiler resolves it against the registry."
         )
     )
 

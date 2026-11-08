@@ -33,15 +33,18 @@ from loom.execution.models import (
     PlanStatus,
     PlanStep,
     ProposalStep,
+    ReferenceSelector,
     ResourceRequest,
     StepRun,
     StepStatus,
     seal_plan,
 )
+from loom.execution.service import PlanService
 from loom.explore.models import ChainSpec, ChainStep, DataKind
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import PipelineSpec
 from loom.registry.references import ReferenceEntry
+from loom.server.store import SessionStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_PIPELINES = REPO_ROOT / "pipelines"
@@ -1213,3 +1216,192 @@ def test_an_uppercase_reference_digest_is_normalized(
 
     assert plan.steps[0].reference_sha256 == "a" * 64
     assert validate_plan(plan, ref_registry, workspace, (), reference=upper) is None
+
+
+# --- a proposal names its reference by identity (text-only sessions) ----------
+
+
+def _selector(**overrides: Any) -> ReferenceSelector:
+    payload: dict[str, Any] = {"organism": "Oryza_sativa", "assembly": "IRGSP-1.0"}
+    payload.update(overrides)
+    return ReferenceSelector(**payload)
+
+
+def _refp_proposal(*, reference: ReferenceSelector | None = None) -> PlanProposal:
+    return _proposal(ProposalStep(id="align", pipeline="refp", reference=reference))
+
+
+def test_a_proposal_selector_resolves_the_pinned_reference(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """A text-only session has no manifest: the step names the reference itself."""
+    plan = compile_agent_proposal(
+        _refp_proposal(reference=_selector()),
+        ref_registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+        references=(REFERENCE,),
+    )
+
+    assert plan.steps[0].reference_sha256 == REFERENCE.sha256
+
+
+def test_a_prose_spelling_resolves_the_same_reference(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """A model writes Oryza sativa; the curated registry says Oryza_sativa."""
+    plan = compile_agent_proposal(
+        _refp_proposal(reference=_selector(organism="Oryza sativa", assembly="irgsp-1.0")),
+        ref_registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+        references=(REFERENCE,),
+    )
+
+    assert plan.steps[0].reference_sha256 == REFERENCE.sha256
+
+
+def test_an_unknown_selector_lists_the_known_references(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    with pytest.raises(ValueError, match=r"known: Oryza_sativa/IRGSP\-1\.0"):
+        compile_agent_proposal(
+            _refp_proposal(reference=_selector(assembly="GRCh38")),
+            ref_registry,
+            "sess-1",
+            workspace,
+            (),
+            limits,
+            references=(REFERENCE,),
+        )
+
+
+def test_an_ambiguous_selector_asks_for_the_release(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    other = REFERENCE.model_copy(update={"source_release": "release 60", "sha256": "b" * 64})
+
+    with pytest.raises(ValueError, match="source_release"):
+        compile_agent_proposal(
+            _refp_proposal(reference=_selector()),
+            ref_registry,
+            "sess-1",
+            workspace,
+            (),
+            limits,
+            references=(REFERENCE, other),
+        )
+
+
+def test_a_selector_on_a_pipeline_without_a_reference_is_refused(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    proposal = _proposal(ProposalStep(id="demo", pipeline="demo", reference=_selector()))
+
+    with pytest.raises(ValueError, match="does not consume a reference"):
+        compile_agent_proposal(
+            proposal, registry, "sess-1", workspace, (), limits, references=(REFERENCE,)
+        )
+
+
+def test_a_reference_required_proposal_without_a_reference_is_refused(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """The refusal is actionable before a plan is saved, not a launch failure."""
+    with pytest.raises(ValueError, match="pin_reference"):
+        compile_agent_proposal(_refp_proposal(), ref_registry, "sess-1", workspace, (), limits)
+
+
+def test_an_unpinned_selector_names_the_pin_as_the_fix(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    stub = REFERENCE.model_copy(update={"sha256": "PLACEHOLDER"})
+
+    with pytest.raises(ValueError, match="not pinned"):
+        compile_agent_proposal(
+            _refp_proposal(reference=_selector()),
+            ref_registry,
+            "sess-1",
+            workspace,
+            (),
+            limits,
+            references=(stub,),
+        )
+
+
+def test_a_proposal_without_a_selector_keeps_the_session_reference(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """A manifest session keeps working exactly as before."""
+    plan = compile_agent_proposal(
+        _refp_proposal(),
+        ref_registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+        reference=REFERENCE,
+    )
+
+    assert plan.steps[0].reference_sha256 == REFERENCE.sha256
+
+
+def _registry_yaml(tmp_path: Path, sha256: str) -> Path:
+    path = tmp_path / "registry.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "organism": "Oryza_sativa",
+                    "assembly": "IRGSP-1.0",
+                    "source": "Ensembl Plants",
+                    "source_release": "release 59",
+                    "sha256": sha256,
+                    "annotation_quality": "high",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_plan_service_picks_up_a_reference_pinned_mid_session(
+    tmp_path: Path, registry_dir: Path, limits: PlanLimits
+) -> None:
+    """Unpinned registry refuses; the pin makes the same proposal compile.
+
+    This is the text-only-session contract: the registry is re-read at compile
+    time, so pin_reference followed by run_plan works without a restart.
+    """
+    write_pipeline(registry_dir, "refp", reference_required=True)
+    registry = RegistryIndex(registry_dir)
+    path = _registry_yaml(tmp_path, "PLACEHOLDER")
+    store = SessionStore(str(tmp_path / "loom.db"))
+    store.create_session("sess-1", source="interactive")
+    service = PlanService(
+        store,
+        registry,
+        session_id="sess-1",
+        workspace=tmp_path,
+        read_roots=(tmp_path,),
+        limits=limits,
+        step_runner=None,
+        base_work_dir=tmp_path / "work",
+        owner_instance_id="owner",
+        boot_id="boot",
+        references_path=path,
+    )
+    proposal = _refp_proposal(reference=_selector())
+
+    with pytest.raises(ValueError, match="not pinned"):
+        service.compile_proposal(proposal)
+
+    _registry_yaml(tmp_path, "a" * 64)
+    plan = service.compile_proposal(proposal)
+
+    assert plan.steps[0].reference_sha256 == "a" * 64

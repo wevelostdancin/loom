@@ -61,7 +61,7 @@ from loom.healing.strategies import (
 )
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import load_pipeline
-from loom.registry.references import ReferenceEntry
+from loom.registry.references import ReferenceEntry, load_references
 from loom.server.store import SessionStore
 
 logger = logging.getLogger(__name__)
@@ -108,6 +108,7 @@ class PlanService:
         boot_id: str,
         input_roots: Sequence[str | Path] | None = None,
         reference: ReferenceEntry | None = None,
+        references_path: str | Path | None = None,
     ) -> None:
         self.store = store
         self._registry = registry
@@ -119,6 +120,10 @@ class PlanService:
         # pins its digest in the plan (spec 4.1), and execution re-checks it so a
         # changed reference can never reuse an old verified RunRecord.
         self._reference = reference
+        # Where a proposal selector resolves its identity. Re-read on every
+        # compile, so a reference pinned earlier in the same session (via
+        # pin_reference) is visible to the next run_plan without a restart.
+        self._references_path = Path(references_path) if references_path is not None else None
         # The attempt space is created once here: it is the executor's work-dir
         # root and a read root for repair inputs, so an input manifest must be
         # able to resolve it before the first step exists.
@@ -270,6 +275,7 @@ class PlanService:
         The proposal carries only what to run and on which inputs; identity,
         limits, outputs and provenance stay server-owned (compile_agent_proposal
         refuses an unknown pipeline or a malformed graph before any side effect).
+        A step selector resolves against the reference registry as it is NOW.
         """
         plan = compile_agent_proposal(
             proposal,
@@ -279,8 +285,28 @@ class PlanService:
             self._read_roots,
             self._limits,
             reference=self._reference,
+            references=self._references(),
         )
         return self._at_revision(plan, self.next_revision())
+
+    def _references(self) -> tuple[ReferenceEntry, ...]:
+        """The registry entries a proposal selector may resolve against.
+
+        Best-effort: an unreadable registry costs a selector its resolution and
+        produces the compiler's actionable error (which lists what is known),
+        never a failed session. A registry entry still carrying PLACEHOLDER is
+        returned as-is so the compiler can name the pin as the fix.
+        """
+        path = self._references_path
+        if path is None:
+            return ()
+        if path.is_dir():
+            path = path / "registry.yaml"
+        try:
+            return tuple(load_references(path))
+        except (OSError, ValueError):
+            logger.warning("reference registry %s is unreadable", path, exc_info=True)
+            return ()
 
     def compile_preflight(
         self,

@@ -21,6 +21,7 @@ from loom.execution.models import (
     PlanLimits,
     PlanProposal,
     PlanStep,
+    ReferenceSelector,
     ResourceRequest,
     RetryPolicy,
     canonical_json,
@@ -320,6 +321,97 @@ def compile_chain(
     )
 
 
+def _reference_key(value: str) -> str:
+    """A comparison key for a registry identity: case, spaces and dashes folded.
+
+    The registry is curated by hand (Oryza_sativa, IRGSP-1.0), while a model
+    names the same organism in prose (Oryza sativa). Folding both sides keeps
+    the selector usable without letting two genuinely different identities
+    collide: the assembly string is compared as a whole, never as a prefix.
+    """
+    return value.strip().casefold().replace("-", "_").replace(" ", "_")
+
+
+def _resolve_selector(
+    selector: ReferenceSelector,
+    references: Sequence[ReferenceEntry],
+    *,
+    step_id: str,
+) -> ReferenceEntry:
+    """Resolve a proposal's reference identity against the registry entries.
+
+    Raises:
+        ValueError: No entry matches (the message lists what the registry
+            holds), more than one matches (the caller must name the release),
+            or the matching entry is still a PLACEHOLDER.
+    """
+    organism = _reference_key(selector.organism)
+    assembly = _reference_key(selector.assembly)
+    release = _reference_key(selector.source_release) if selector.source_release else None
+    matches = [
+        entry
+        for entry in references
+        if _reference_key(entry.organism) == organism
+        and _reference_key(entry.assembly) == assembly
+        and (release is None or _reference_key(entry.source_release) == release)
+    ]
+    if not matches:
+        known = (
+            ", ".join(sorted(f"{entry.organism}/{entry.assembly}" for entry in references))
+            or "(the reference registry is empty)"
+        )
+        raise ValueError(
+            f"step {step_id!r}: reference {selector.organism}/{selector.assembly} is not in "
+            f"the reference registry; known: {known}"
+        )
+    if len(matches) > 1:
+        releases = ", ".join(sorted({entry.source_release for entry in matches}))
+        raise ValueError(
+            f"step {step_id!r}: reference {selector.organism}/{selector.assembly} is ambiguous; "
+            f"pass source_release (one of: {releases})"
+        )
+    return matches[0]
+
+
+def _proposal_reference(
+    proposed: Any,
+    spec: PipelineSpec,
+    references: Sequence[ReferenceEntry],
+    session_reference: ReferenceEntry | None,
+) -> ReferenceEntry | None:
+    """The entry a proposed step consumes, or an actionable refusal.
+
+    A selector is resolved against the registry; without one the step inherits
+    the session's entry (a manifest session keeps working unchanged). A
+    reference-required pipeline is refused HERE, before a plan is saved, with
+    the fix the model can perform (name a reference in the step, or pin one),
+    instead of failing at Nextflow launch after the plan was announced.
+    """
+    if proposed.reference is not None and not spec.reference_required:
+        raise ValueError(
+            f"step {proposed.id!r}: pipeline {proposed.pipeline!r} does not consume a "
+            "reference; remove the reference selector"
+        )
+    entry = (
+        _resolve_selector(proposed.reference, references, step_id=proposed.id)
+        if proposed.reference is not None
+        else session_reference
+    )
+    if not spec.reference_required:
+        return entry
+    if entry is None:
+        raise ValueError(
+            f"step {proposed.id!r}: pipeline {proposed.pipeline!r} requires a reference; "
+            "add reference {organism, assembly} to the step, or pin one with pin_reference"
+        )
+    if entry.sha256 == PLACEHOLDER_SHA256:
+        raise ValueError(
+            f"step {proposed.id!r}: reference {entry.organism}/{entry.assembly} is not pinned "
+            "(sha256 is PLACEHOLDER); pin it with pin_reference or loom references pin"
+        )
+    return entry
+
+
 def compile_agent_proposal(
     proposal: PlanProposal,
     registry: RegistryIndex,
@@ -329,8 +421,15 @@ def compile_agent_proposal(
     limits: PlanLimits,
     *,
     reference: ReferenceEntry | None = None,
+    references: Sequence[ReferenceEntry] = (),
 ) -> ExecutionPlan:
-    """Compile a model proposal; identity, limits and outputs stay server-owned."""
+    """Compile a model proposal; identity, limits and outputs stay server-owned.
+
+    references are the registry entries a step selector may resolve against;
+    reference is the session-level entry a step without a selector inherits. A
+    text-only session passes no session reference and lets every step name its
+    own.
+    """
     ws, roots = _roots(workspace, read_roots)
     steps: list[PlanStep] = []
     for proposed in proposal.steps:
@@ -353,7 +452,7 @@ def compile_agent_proposal(
                 source=None,
                 workspace=ws,
                 read_roots=roots,
-                reference=reference,
+                reference=_proposal_reference(proposed, spec, references, reference),
             )
         )
     return seal_plan(

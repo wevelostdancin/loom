@@ -1927,6 +1927,10 @@ class SessionRunnerService:
             boot_id=self._boot_id,
             # A plan pins the reference digest its steps consume (spec 4.1).
             reference=reference,
+            # A step selector in an agent proposal resolves against the live
+            # registry, so a reference pinned mid-session is picked up by the
+            # next run_plan (no analysis.yaml required).
+            references_path=self.config.references_path,
         )
 
     def recovery_plan_service(self, session_id: str) -> PlanService:

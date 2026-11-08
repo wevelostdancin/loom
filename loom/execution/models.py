@@ -38,6 +38,7 @@ __all__ = [
     "PlanStatus",
     "PlanStep",
     "ProposalStep",
+    "ReferenceSelector",
     "ResourceRequest",
     "RetryPolicy",
     "RunState",
@@ -318,6 +319,29 @@ class PlanStep(_Strict):
         return self
 
 
+class ReferenceSelector(_Strict):
+    """A reference a proposal asks for by identity, resolved by the compiler.
+
+    A text-only session has no analysis.yaml to name a reference, so the step
+    names the identity instead (organism/assembly, plus the source release when
+    the registry holds several) and the compiler resolves it to the pinned
+    entry. Resolution happens at compile time, so a reference pinned earlier in
+    the same session is picked up by the next run_plan call.
+    """
+
+    organism: str = Field(min_length=1)
+    assembly: str = Field(min_length=1)
+    source_release: str | None = None
+
+    @field_validator("organism", "assembly")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("must not be blank")
+        return stripped
+
+
 class ProposalStep(_Strict):
     """A step as proposed by a model: only declarative fields, no hashes.
 
@@ -334,6 +358,9 @@ class ProposalStep(_Strict):
     params: dict[str, ScalarParam] = Field(default_factory=dict)
     optional: bool = False
     parent_run_id: str | None = Field(default=None, pattern=_NAME_PATTERN)
+    #: The reference this step consumes, by identity; resolved against the
+    #: registry at compile time. None keeps the session's resolved reference.
+    reference: ReferenceSelector | None = None
 
     @field_validator("params")
     @classmethod
