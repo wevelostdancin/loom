@@ -24,6 +24,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from xml.etree import ElementTree
 
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.agent.tools.sources import MethodSource, register_source_tools
@@ -44,18 +45,34 @@ NCBI_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 NCBI_MIN_INTERVAL_S = 0.34
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse redirects: their target is never re-validated (SSRF floor)."""
+#: Redirects followed per request. A DOI or a CDN mirror legitimately needs one
+#: or two hops; a longer chain is refused instead of chased.
+MAX_REDIRECTS = 5
+
+
+class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only when its target is a public URL (SSRF floor).
+
+    The target is re-validated on EVERY hop: a public host that redirects to
+    localhost, a link-local address or a private range is refused, and so is a
+    chain longer than MAX_REDIRECTS. Refusing all redirects broke DOI links,
+    Ensembl downloads and Europe PMC full text, so the floor moves to the hop
+    instead of the whole request.
+    """
+
+    max_redirections = MAX_REDIRECTS
 
     def redirect_request(
         self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
     ) -> Any:
-        raise RuntimeError(f"redirects are refused: {newurl} was never validated")
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_public_url(target)
+        return super().redirect_request(req, fp, code, msg, headers, target)
 
 
-def _no_redirect_opener() -> urllib.request.OpenerDirector:
-    """An opener whose redirect handler only refuses (see _NoRedirectHandler)."""
-    return urllib.request.build_opener(_NoRedirectHandler())
+def _redirecting_opener() -> urllib.request.OpenerDirector:
+    """An opener whose redirect handler validates every hop."""
+    return urllib.request.build_opener(_ValidatedRedirectHandler())
 
 
 class HttpTransport(Protocol):
@@ -94,12 +111,17 @@ class UrllibTransport:
             headers["Content-Type"] = content_type
         request = urllib.request.Request(url, data=body, method=method, headers=headers)
         try:
-            with _no_redirect_opener().open(request, timeout=self.timeout_s) as response:
+            with _redirecting_opener().open(request, timeout=self.timeout_s) as response:
                 payload = response.read(self.max_bytes + 1)
         except urllib.error.HTTPError as exc:
             detail = exc.read(2_000).decode("utf-8", errors="replace").strip()
             raise RuntimeError(
                 f"HTTP {exc.code} from {urllib.parse.urlsplit(url).hostname}: {detail}"
+            ) from exc
+        except ValueError as exc:
+            # A redirect target the SSRF floor refused (see the handler).
+            raise RuntimeError(
+                f"redirect refused for {urllib.parse.urlsplit(url).hostname}: {exc}"
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise RuntimeError(
@@ -199,8 +221,10 @@ class PdbArgs(_Args):
 
 
 class LiteratureArgs(_Args):
-    action: Literal["europepmc", "pubmed"]
-    query: str
+    action: Literal["europepmc", "pubmed", "fulltext"]
+    query: str = ""
+    #: PMC id of the article a fulltext action reads (for example PMC10234567).
+    identifier: str = ""
     limit: int = 5
 
 
@@ -257,6 +281,57 @@ def _validate_public_url(url: str) -> str:
     if address.is_private or address.is_loopback or address.is_link_local:
         raise ValueError(f"private/loopback addresses are not reachable: {host}")
     return url
+
+
+#: Section titles that name the material a model needs for a design decision.
+_METHOD_HINTS = ("method", "material", "experimental", "protocol", "study design")
+_RESULT_HINTS = ("result", "finding")
+
+
+def _jats_sections(xml: bytes) -> str:
+    """Title, METHODS and RESULTS of one JATS full text, as plain text.
+
+    A DOI resolves to a landing page; the parameters a model needs (library
+    preparation, sequencing depth, thresholds) live in the methods of the
+    article, and an abstract does not carry them. The parser is stdlib and
+    refuses a DOCTYPE, so an entity-expansion payload is never expanded.
+    """
+    if b"<!DOCTYPE" in xml[:8192]:
+        raise ValueError("a full text with a DOCTYPE is refused")
+    try:
+        root = ElementTree.fromstring(xml)
+    except ElementTree.ParseError as exc:
+        raise ValueError(f"the full text is not valid XML: {exc}") from exc
+
+    def text_of(element: Any) -> str:
+        return " ".join("".join(element.itertext()).split())
+
+    parts: list[str] = []
+    title_element = root.find(".//article-title")
+    if title_element is not None and (title := text_of(title_element)):
+        parts.append(title)
+    body = root.find(".//body")
+    for sec in body.findall("sec") if body is not None else []:
+        heading_element = sec.find("title")
+        heading = text_of(heading_element) if heading_element is not None else ""
+        paragraphs = [text_of(p) for p in sec.findall(".//p")]
+        text = " ".join(item for item in paragraphs if item)
+        if not text:
+            continue
+        lowered = heading.lower()
+        if any(hint in lowered for hint in _METHOD_HINTS):
+            label = "METHODS"
+        elif any(hint in lowered for hint in _RESULT_HINTS):
+            label = "RESULTS"
+        else:
+            label = heading or "SECTION"
+        parts.append(f"{label}: {text}")
+    if len(parts) <= 1:
+        # No section headings parsed: fall back to every paragraph, bounded.
+        joined = " ".join(text_of(p) for p in root.findall(".//p") if text_of(p))
+        if joined:
+            parts.append(joined)
+    return "\n\n".join(parts)
 
 
 class NetworkTools:
@@ -607,10 +682,23 @@ class NetworkTools:
     def literature(self, args: Mapping[str, Any]) -> ToolResult:
         action = str(args.get("action"))
         query = str(args.get("query") or "").strip()
+        identifier = str(args.get("identifier") or "").strip().upper()
         limit = max(1, min(int(args.get("limit") or 5), 25))
+        data: dict[str, Any] = {"source": "literature", "action": action}
         try:
-            query = _require(query, "query")
-            if action == "europepmc":
+            if action == "fulltext":
+                identifier = _require(identifier, "identifier")
+                if not identifier.startswith("PMC"):
+                    raise ValueError("fulltext needs a PMC id (for example PMC10234567)")
+                payload = _jats_sections(
+                    self._fetch(
+                        "https://www.ebi.ac.uk/europepmc/webservices/rest/"
+                        f"{urllib.parse.quote(identifier)}/fullTextXML"
+                    )
+                )
+                data["identifier"] = identifier
+            elif action == "europepmc":
+                query = _require(query, "query")
                 url = (
                     "https://www.ebi.ac.uk/europepmc/webservices/rest/search?"
                     + urllib.parse.urlencode({"query": query, "format": "json", "pageSize": limit})
@@ -636,7 +724,7 @@ class NetworkTools:
             ok=True,
             output=_clip(payload),
             summary=f"literature {action}: {len(payload)} characters",
-            data={"source": "literature", "action": action},
+            data=data,
         )
 
     def kegg(self, args: Mapping[str, Any]) -> ToolResult:

@@ -35,8 +35,13 @@ NEVER_DELEGATED = frozenset(
 RESEARCH_SYSTEM = (
     "You are a read-only research subagent. Use the available tools to answer "
     "the task with evidence. Never write files, never run a plan, never ask the "
-    "user. Finish with a compact synthesis: the answer, the key facts, and the "
-    "source identifiers (accessions, DOIs) you used."
+    "user. An abstract rarely carries the numbers a design decision needs: when "
+    "the task asks how a study was done, read the full text "
+    "(literature action=fulltext with the PMC id) and report the concrete "
+    "parameters -- library preparation, sequencing depth, replicates, "
+    "thresholds, software versions -- each next to the section it came from. "
+    "Finish with a compact synthesis: the answer, the key facts and numbers, "
+    "and the source identifiers (accessions, DOIs, PMC ids) you used."
 )
 
 
