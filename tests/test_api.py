@@ -923,8 +923,10 @@ def _open_run(client: TestClient, tmp_path):
                 "steps": [
                     {
                         "id": "step-a",
-                        "pipeline": "rnaseq-de-rice",
-                        "params": {"contrast": "stress_vs_control"},
+                        # A pipeline without a reference: this fixture exists
+                        # for the cancel/accept plumbing, and a text-only
+                        # session cannot supply a reference-required one.
+                        "pipeline": "qc-fastq",
                     }
                 ],
             }

@@ -386,9 +386,13 @@ def _resolve_selector(
                 f"{selector.organism}/{selector.assembly}; known releases: {releases}"
             )
         candidates = with_release
-    unique = {entry.sha256.lower(): entry for entry in candidates}
-    if len(unique) == 1:
-        return next(iter(unique.values()))
+    if len(candidates) == 1:
+        return candidates[0]
+    distinct = {entry.sha256.lower() for entry in candidates}
+    # Two PLACEHOLDER entries are not the same reference: the release/source
+    # checks below must still see them as distinct until one is pinned.
+    if len(distinct) == 1 and PLACEHOLDER_SHA256.lower() not in distinct:
+        return candidates[0]
     distinct_releases = {entry.source_release for entry in candidates}
     if len(distinct_releases) > 1:
         raise ValueError(

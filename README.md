@@ -166,6 +166,15 @@ was started.
 - Self-healing v0: memory doubling up to 64 GB, missing index and version-mismatch strategies.
 - Paged file tools (`read_file` offset/limit, `edit_file`) and a read-only research subagent
   (`delegate_research`) that keeps raw literature and database traffic out of the main context.
+- A text-only session can run a reference-required pipeline: a plan step names the reference by
+  identity (`reference {organism, assembly}`), resolved against the live registry, so
+  `pin_reference` followed by `run_plan` works without an `analysis.yaml`. A manifest session
+  keeps its pinned reference: a selector cannot silently replace the human's choice.
+- Experiment design on the agent's own surface: `profile_data` measures a folder before compute,
+  `design_experiment` drafts groups, depth and risks, and `interpret_results` separates
+  observations from hypotheses.
+- `literature action=fulltext` reads the Europe PMC JATS and returns METHODS/RESULTS, so a design
+  can cite sequencing depth and library preparation instead of an abstract.
 - Cross-session memory with FTS5 search; `domain_insight` / `dataset_lesson` memories keep the
   session and run that produced them.
 - `pin_reference` pins a PLACEHOLDER reference from a local file or the registry locator as one

@@ -108,7 +108,8 @@ class ReferenceTools:
                 error=f"unknown reference {organism}/{assembly}; known: {known}",
             )
         if len(matches) > 1:
-            if len({entry.sha256.lower() for entry in matches}) == 1:
+            digests = {entry.sha256.lower() for entry in matches}
+            if len(digests) == 1 and PLACEHOLDER_SHA256.lower() not in digests:
                 matches = [matches[0]]
             else:
                 releases = sorted({entry.source_release for entry in matches})
