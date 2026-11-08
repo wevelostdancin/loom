@@ -243,6 +243,21 @@ def same_reference_identity(left: ReferenceEntry, right: ReferenceEntry) -> bool
     return reference_identity(left) == reference_identity(right)
 
 
+def reference_registry_file(path: str | Path | None) -> Path | None:
+    """The registry file a path names, when it exists.
+
+    A directory means its registry.yaml. None means "no registry at all": a
+    deployment without one is legitimate, while a file that exists but does not
+    parse is a configuration error (load_reference_entries raises it).
+    """
+    if path is None:
+        return None
+    target = Path(path)
+    if target.is_dir():
+        target = target / "registry.yaml"
+    return target if target.is_file() else None
+
+
 def load_reference_entries(path: str | Path | None) -> tuple[ReferenceEntry, ...]:
     """The registry entries a selector or a stored digest resolves against.
 
@@ -252,12 +267,8 @@ def load_reference_entries(path: str | Path | None) -> tuple[ReferenceEntry, ...
     configuration error, and the caller must see the loader's message instead
     of "the registry is empty". A directory path is read as its registry.yaml.
     """
-    if path is None:
-        return ()
-    target = Path(path)
-    if target.is_dir():
-        target = target / "registry.yaml"
-    if not target.is_file():
+    target = reference_registry_file(path)
+    if target is None:
         return ()
     return tuple(load_references(target))
 
@@ -528,6 +539,7 @@ __all__ = [
     "load_reference_entries",
     "load_references",
     "reference_identity",
+    "reference_registry_file",
     "resolve_reference",
     "same_reference_identity",
     "verify_registry",

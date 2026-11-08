@@ -34,6 +34,7 @@ from loom.registry.loader import PipelineSpec, load_pipeline
 from loom.registry.references import (
     ReferenceEntry,
     load_reference_entries,
+    reference_registry_file,
     same_reference_identity,
 )
 from loom.runner.nextflow import (
@@ -448,7 +449,7 @@ class NextflowStepRunner:
         for candidate in entries:
             if same_reference_identity(candidate, entry):
                 return candidate
-        if entries:
+        if reference_registry_file(self._references_path) is not None:
             raise ValueError(
                 f"the session reference {entry.organism}/{entry.assembly} is no longer in "
                 "the registry: re-pin it before launching another plan"

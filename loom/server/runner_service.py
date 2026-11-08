@@ -3091,12 +3091,16 @@ class SessionRunnerService:
         registry_root = Path(self.config.registry_path).parent
         # The identities a reference-required step may name: without them the
         # model's first selector is a guess that costs a turn.
-        known = ", ".join(
-            sorted(
-                f"{entry.organism}/{entry.assembly}"
-                for entry in load_reference_entries(self._references_path_for(session or {}))
+        try:
+            reference_entries = load_reference_entries(self._references_path_for(session or {}))
+            known = ", ".join(
+                sorted(f"{entry.organism}/{entry.assembly}" for entry in reference_entries)
             )
-        )
+        except (OSError, ValueError) as exc:
+            # A malformed registry must not abort a reference-free conversation
+            # at prompt-build time: the model sees the problem in the guide, and
+            # only an actual reference step fails with invalid_plan.
+            known = f"registry unreadable ({exc})"
         lines: list[str] = []
         for spec in sorted(index.all_specs(), key=lambda item: item.name):
             state, reason = self._pipeline_state(spec, registry_root)

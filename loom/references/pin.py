@@ -16,6 +16,7 @@ comments in references/registry.yaml survive a pin.
 
 from __future__ import annotations
 
+import os
 import re
 import tempfile
 from dataclasses import dataclass
@@ -257,6 +258,11 @@ def update_registry_entry(registry: Path, entry: ReferenceEntry, updates: dict[s
                 inserted.append(rendered)
         block[anchor + 1 : anchor + 1] = inserted
         lines[start:stop] = block
-        registry.write_text("\n".join(lines) + ("\n" if trailing_newline else ""), encoding="utf-8")
+        # Write atomically: a launch re-reads this file on every attempt, and a
+        # half-written registry must never surface as "invalid YAML".
+        text = "\n".join(lines) + ("\n" if trailing_newline else "")
+        temporary = registry.with_name(f".{registry.name}.{os.getpid()}.tmp")
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, registry)
         return
     raise ValueError(f"{entry_name(entry)}: entry not found in {registry}")

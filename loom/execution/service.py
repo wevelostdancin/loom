@@ -64,6 +64,7 @@ from loom.registry.loader import load_pipeline
 from loom.registry.references import (
     ReferenceEntry,
     load_reference_entries,
+    reference_registry_file,
     same_reference_identity,
 )
 from loom.server.store import SessionStore
@@ -248,7 +249,7 @@ class PlanService:
             self._read_roots,
             self._limits,
             inputs=inputs,
-            reference=self._session_entry(),
+            reference=self._needed_session_entry([step.pipeline for step in chain.steps]),
         )
         return self._at_revision(plan, self.next_revision())
 
@@ -269,7 +270,7 @@ class PlanService:
             self._limits,
             inputs=inputs,
             params=params,
-            reference=self._session_entry(),
+            reference=self._needed_session_entry([pipeline]),
         )
         return self._at_revision(plan, self.next_revision())
 
@@ -288,7 +289,7 @@ class PlanService:
             self._workspace,
             self._read_roots,
             self._limits,
-            reference=self._session_entry(),
+            reference=self._needed_session_entry([step.pipeline for step in proposal.steps]),
             references=self._references(),
         )
         return self._at_revision(plan, self.next_revision())
@@ -296,6 +297,24 @@ class PlanService:
     def _references(self) -> tuple[ReferenceEntry, ...]:
         """The registry entries a selector or a stored digest resolves against."""
         return load_reference_entries(self._references_path)
+
+    def _needed_session_entry(self, pipelines: Sequence[str]) -> ReferenceEntry | None:
+        """The session entry, resolved only when a step actually consumes one.
+
+        A plan whose pipelines take no reference must compile even when the
+        registry dropped the session identity: failing it there would turn a
+        registry edit into an outage for reference-free work. An unknown
+        pipeline still resolves (the compiler reports it with its own error).
+        """
+        if not any(self._pipeline_needs_reference(name) for name in pipelines):
+            return None
+        return self._session_entry()
+
+    def _pipeline_needs_reference(self, name: str) -> bool:
+        try:
+            return bool(self._registry.get(name).reference_required)
+        except KeyError:
+            return True
 
     def _session_entry(self) -> ReferenceEntry | None:
         """The session entry, refreshed from the live registry after a pin.
@@ -319,7 +338,7 @@ class PlanService:
         for candidate in entries:
             if same_reference_identity(candidate, entry):
                 return candidate
-        if entries:
+        if reference_registry_file(self._references_path) is not None:
             raise ValueError(
                 f"the session reference {entry.organism}/{entry.assembly} is no longer in "
                 "the registry: re-pin it before running another plan"

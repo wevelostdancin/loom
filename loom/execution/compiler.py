@@ -399,6 +399,18 @@ def _resolve_selector(
         )
     distinct = {entry.sha256.lower() for entry in candidates}
     if len(distinct) == 1 and PLACEHOLDER_SHA256.lower() not in distinct:
+        # One digest can still name several references (two sources of the
+        # same file). The plan records only the digest, so accepting it here
+        # would compile a plan that validate_plan and the runner always refuse.
+        identities = {
+            (entry.organism, entry.assembly, entry.source, entry.source_release)
+            for entry in candidates
+        }
+        if len(identities) > 1:
+            raise ValueError(
+                f"step {step_id!r}: reference digest {candidates[0].sha256} maps to several "
+                "registry identities; the registry must disambiguate"
+            )
         return candidates[0]
     sources = ", ".join(
         sorted({f"{entry.source} ({entry.source_release})" for entry in candidates})

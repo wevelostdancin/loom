@@ -72,6 +72,21 @@ def seed(config: LoomConfig, store: SessionStore, tmp_path: Path, agent_mode: st
     return str(data)
 
 
+def test_a_malformed_reference_registry_does_not_abort_the_prompt(
+    tmp_path: Path,
+) -> None:
+    """M4: the guide renders the problem; only a reference step fails."""
+    registry = tmp_path / "pipelines"
+    registry.mkdir()
+    references = tmp_path / "references.yaml"
+    references.write_text("- organism: [unclosed\n", encoding="utf-8")
+    _config, _store, service = make_service(
+        tmp_path, registry_path=str(registry), references_path=str(references)
+    )
+
+    assert service._pipeline_guide({}) == ""
+
+
 def test_tool_result_budget_scales_with_the_context_window(tmp_path: Path) -> None:
     """A known window tightens the configured cap; an unknown one keeps it."""
     config, store, service = make_service(

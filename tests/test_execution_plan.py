@@ -1662,6 +1662,82 @@ def test_plan_service_fails_closed_when_the_registry_drops_the_identity(
         service._session_entry()
 
 
+def test_a_digest_shared_by_two_sources_is_refused_at_compile(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """M1: compile must not accept a digest that validate/launch will refuse."""
+    ncbi = REFERENCE.model_copy(update={"source": "NCBI RefSeq"})
+
+    with pytest.raises(ValueError, match="maps to several registry identities"):
+        compile_agent_proposal(
+            _refp_proposal(reference=_selector()),
+            ref_registry,
+            "sess-1",
+            workspace,
+            (),
+            limits,
+            references=(REFERENCE, ncbi),
+        )
+
+
+def test_an_empty_registry_file_fails_closed(
+    tmp_path: Path, registry_dir: Path, limits: PlanLimits
+) -> None:
+    """M2: a present-but-empty registry is not the same as an absent one."""
+    write_pipeline(registry_dir, "refp", reference_required=True)
+    registry = RegistryIndex(registry_dir)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    store.create_session("sess-1", source="interactive")
+    path = tmp_path / "registry.yaml"
+    path.write_text("[]", encoding="utf-8")
+    service = PlanService(
+        store,
+        registry,
+        session_id="sess-1",
+        workspace=tmp_path,
+        read_roots=(tmp_path,),
+        limits=limits,
+        step_runner=None,
+        base_work_dir=tmp_path / "work",
+        owner_instance_id="owner",
+        boot_id="boot",
+        reference=REFERENCE,
+        references_path=path,
+    )
+
+    with pytest.raises(ValueError, match="no longer in the registry"):
+        service._session_entry()
+
+
+def test_a_reference_free_plan_still_compiles_after_a_registry_drop(
+    tmp_path: Path, registry_dir: Path, limits: PlanLimits
+) -> None:
+    """M3: a registry edit must not break reference-free work."""
+    write_pipeline(registry_dir, "demo")
+    registry = RegistryIndex(registry_dir)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    store.create_session("sess-1", source="interactive")
+    path = _registry_yaml(tmp_path, "b" * 64)  # the session identity is absent
+    service = PlanService(
+        store,
+        registry,
+        session_id="sess-1",
+        workspace=tmp_path,
+        read_roots=(tmp_path,),
+        limits=limits,
+        step_runner=None,
+        base_work_dir=tmp_path / "work",
+        owner_instance_id="owner",
+        boot_id="boot",
+        reference=REFERENCE,
+        references_path=path,
+    )
+
+    plan = service.compile_single("demo")
+
+    assert plan.steps[0].reference_sha256 is None
+
+
 def test_plan_service_picks_up_a_reference_pinned_mid_session(
     tmp_path: Path, registry_dir: Path, limits: PlanLimits
 ) -> None:
