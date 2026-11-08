@@ -853,8 +853,11 @@ The generate/execute loop does not run generated code in the API process:
   namespace; a timeout kills the whole process group.
 - An audit hook denies network access, process creation, `ctypes`/`dlopen`, and file access outside the
   mounted data roots, artifacts and workspace. `.env`-like files are always read-denied.
-- Bash/R are **disabled by default**. If enabled explicitly, they run under macOS `sandbox-exec` or
-  Linux `bwrap`; without a working wrapper they fail closed.
+- Bash/R are **disabled by default**. If enabled explicitly, `bash` runs under macOS
+  `sandbox-exec` or Linux `bwrap` when the host supports it (`LOOM_SHELL_SANDBOX=auto`, the
+  default); `require` fails closed without a wrapper, and `off` is the explicit escape hatch.
+  A sandboxed command gets a private `HOME` and `TMPDIR` inside the session workspace. R execution
+  is not implemented.
 - This is a process sandbox, not a hypervisor or a container per run; the worker still shares the
   kernel.
 

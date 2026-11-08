@@ -86,6 +86,8 @@ class JobRegistry:
         command: str,
         cwd: Path | str,
         timeout_s: int,
+        argv: list[str] | None = None,
+        env: dict[str, str] | None = None,
     ) -> JobRecord:
         """Launch one background command; the waiter owns its lifecycle.
 
@@ -101,10 +103,11 @@ class JobRegistry:
             output_path = Path(output_name)
             try:
                 process = subprocess.Popen(
-                    ["bash", "-c", command],
+                    argv or ["bash", "-c", command],
                     cwd=str(cwd),
                     stdout=output_fd,
                     stderr=subprocess.STDOUT,
+                    env=env,
                     start_new_session=True,
                 )
             except OSError:

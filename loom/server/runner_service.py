@@ -2337,7 +2337,15 @@ class SessionRunnerService:
         registry.register(make_skill_write_tool(self.skills_service()))
         MemoryTools(self.store).register(registry)
         AskUserTool().register(registry)
-        ShellTools(workspace=workspace, session_id=session_id, jobs=self._jobs).register(registry)
+        # The shell gets the same policy the Python sandbox uses, so an enabled
+        # bash is wrapped by sandbox-exec/bwrap instead of running on the host
+        # (LOOM_SHELL_SANDBOX=auto|require|off, see ShellTools._launch).
+        ShellTools(
+            workspace=workspace,
+            session_id=session_id,
+            jobs=self._jobs,
+            policy=sandbox_policy_for(workspace=workspace, read_roots=read_roots),
+        ).register(registry)
         TaskTools(store=self.store, session_id=session_id, jobs=self._jobs).register(registry)
         NetworkTools(
             cache_dir=(
