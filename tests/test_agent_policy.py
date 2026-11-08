@@ -324,6 +324,38 @@ def test_the_classifier_refuses_what_it_cannot_parse() -> None:
         assert not is_read_only_shell(command), command
 
 
+#: Bio utilities whose reading subcommands must not stop an autonomous run.
+BIO_READ_COMMANDS = (
+    "samtools flagstat reads.bam",
+    "samtools view reads.bam",
+    "samtools --version",
+    "bcftools stats calls.vcf",
+    "seqkit stats reads.fq.gz",
+    "bedtools intersect -a a.bed -b b.bed",
+)
+
+#: The same utilities when they write: index building, output flags, reports.
+BIO_WRITE_COMMANDS = (
+    "samtools index reads.bam",
+    "samtools sort -o sorted.bam reads.bam",
+    "samtools view -o out.bam reads.bam",
+    "bcftools view -o out.vcf calls.vcf",
+    "seqkit stats -o stats.tsv reads.fq",
+    "bedtools getfasta -fo out.fa -fi ref.fa -bed regions.bed",
+    "fastqc reads.fq",
+)
+
+
+@pytest.mark.parametrize("command", BIO_READ_COMMANDS)
+def test_a_reading_bio_command_needs_no_approval(command: str) -> None:
+    assert is_read_only_shell(command), command
+
+
+@pytest.mark.parametrize("command", BIO_WRITE_COMMANDS)
+def test_a_writing_bio_command_keeps_asking(command: str) -> None:
+    assert not is_read_only_shell(command), command
+
+
 def test_the_loop_denies_without_running_the_tool(tmp_path: Path) -> None:
     ran: list[bool] = []
     registry = ToolRegistry()

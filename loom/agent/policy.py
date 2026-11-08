@@ -61,6 +61,8 @@ HARDLINE_SHELL = (
 READ_ONLY_SHELL_COMMANDS = frozenset(
     {
         "awk",
+        "bcftools",
+        "bedtools",
         "cat",
         "cut",
         "date",
@@ -75,7 +77,9 @@ READ_ONLY_SHELL_COMMANDS = frozenset(
         "ls",
         "pwd",
         "rg",
+        "samtools",
         "sed",
+        "seqkit",
         "sort",
         "stat",
         "tail",
@@ -197,8 +201,65 @@ def _env_args(args: Sequence[str]) -> bool:
     return all(arg in _ENV_READ_ARGS for arg in args)
 
 
+#: Flags of the bio utilities that name an output file: a command that writes
+#: is not a read, whatever its subcommand.
+_BIO_OUTPUT_FLAGS = ("-o", "--output", "--out-file", "--outdir", "-fo")
+
+#: Subcommands of the bio utilities that only read (they print to stdout).
+_SAMTOOLS_READ = frozenset(
+    {"flagstat", "idxstats", "stats", "quickcheck", "head", "view", "depth", "coverage", "mpileup"}
+)
+_BCFTOOLS_READ = frozenset({"stats", "head", "query", "view", "gtcheck"})
+_SEQKIT_READ = frozenset({"stats", "head", "fx2tab", "seq", "grep", "sum", "translate", "subseq"})
+_BEDTOOLS_READ = frozenset(
+    {
+        "intersect",
+        "sort",
+        "merge",
+        "subtract",
+        "closest",
+        "coverage",
+        "genomecov",
+        "bamtobed",
+        "bedtobam",
+        "getfasta",
+        "map",
+        "multicov",
+        "jaccard",
+        "reldist",
+        "cluster",
+        "window",
+        "expand",
+        "shift",
+        "slop",
+        "makewindows",
+    }
+)
+
+
+def _bio_args(allowed: frozenset[str]) -> Callable[[Sequence[str]], bool]:
+    """A bio utility reads only with a reading subcommand and no output flag.
+
+    The whitelist is deliberately narrow: index building, sorting into a file
+    and every other writer stays an ASK. A bare --version is always a read.
+    """
+
+    def check(args: Sequence[str]) -> bool:
+        if len(args) == 1 and args[0] in {"--version", "-v", "version"}:
+            return True
+        if not args or args[0] not in allowed:
+            return False
+        return not any(arg.startswith(_BIO_OUTPUT_FLAGS) for arg in args)
+
+    return check
+
+
 _READ_ONLY_ARGS: dict[str, Callable[[Sequence[str]], bool]] = {
     "awk": _awk_args,
+    "bcftools": _bio_args(_BCFTOOLS_READ),
+    "bedtools": _bio_args(_BEDTOOLS_READ),
+    "samtools": _bio_args(_SAMTOOLS_READ),
+    "seqkit": _bio_args(_SEQKIT_READ),
     "date": _date_args,
     "env": _env_args,
     "file": _file_args,

@@ -320,18 +320,27 @@ def _resolve_manifest_inputs(
     return analysis.model_copy(update={"inputs": resolved})
 
 
-def _grant_signature(tool: str, arguments: Mapping[str, Any]) -> str:
-    """The identity of one approved call: the same tool with the same arguments.
+def _grant_scope(tool: str, arguments: Mapping[str, Any]) -> str:
+    """The class of operations one session grant covers.
 
-    A session grant is keyed by this, not by the tool name: "allow bash" must
-    not silently allow every command of the session.
+    A grant used to be keyed by the exact arguments of the approved call, so
+    "allow for the session" on one download did not cover the second file and
+    the operator was asked again for every new path: an autonomous run became a
+    queue of prompts. The scope is the smallest class that is still honest --
+    a download from the same database, any command in the session workspace, a
+    write inside it, or a reference pin. The hardline floor and the deny-globs
+    are evaluated BEFORE a grant, so a scope can never widen them.
     """
-    return json.dumps(
-        {"tool": tool, "arguments": dict(arguments)},
-        sort_keys=True,
-        ensure_ascii=False,
-        default=str,
-    )
+    if tool == "download":
+        source = str(arguments.get("source") or "url").strip().lower() or "url"
+        return f"download:source:{source}"
+    if tool == "bash":
+        return "bash:workspace"
+    if tool in {"write_file", "edit_file"}:
+        return "write:workspace"
+    if tool == "pin_reference":
+        return "pin_reference:registry"
+    return f"{tool}:call"
 
 
 def _agent_mode_of(session: Mapping[str, Any] | None, default: str = "auto") -> str:
@@ -731,12 +740,11 @@ class SessionRunnerService:
                 self.store.set_fact(session_id, "effect_approval", stored)
                 if (content or {}).get("grant") == "session":
                     grants = dict(self.store.get_fact(session_id, "approval_grants") or {})
-                    grants[
-                        _grant_signature(
-                            str(stored.get("tool") or ""),
-                            stored.get("arguments") or {},
-                        )
-                    ] = {"tool": stored.get("tool")}
+                    scope = _grant_scope(
+                        str(stored.get("tool") or ""),
+                        stored.get("arguments") or {},
+                    )
+                    grants[scope] = {"tool": stored.get("tool"), "scope": scope}
                     self.store.set_fact(session_id, "approval_grants", grants)
             if type == "agent_question" and pending is not None:
                 # The answer is a durable fact; the resumed drive appends it as
@@ -2549,10 +2557,12 @@ class SessionRunnerService:
             allow_globs=tuple(
                 item.strip() for item in self.config.agent_allow_globs.split(",") if item.strip()
             ),
-            # A "session" grant skips the next identical call: the operator
-            # approved this exact tool+arguments once, not every write.
+            # A "session" grant skips the next call of the same SCOPE (a
+            # download from the same database, any command in this workspace):
+            # the operator approved a class of operations once, and the
+            # hardline floor and deny-globs still run before the grant.
             grants=lambda tool, arguments: (
-                _grant_signature(tool, arguments)
+                _grant_scope(tool, arguments)
                 in (self.store.get_fact(session_id, "approval_grants") or {})
             ),
             risk_assessor=risk_assessor,

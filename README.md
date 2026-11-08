@@ -1160,8 +1160,11 @@ Makefile                    # init / up / down / logs / check / open / demo / te
 - **No browser upload for run data** — the browser takes small text and a directory selection inside a
   mounted root; FASTQ/BAM/reference files go in via `rsync`/`scp`/`docker compose cp`.
 - **Shell off by default** — the agent's `bash` tool is gated by `LOOM_AGENT_SHELL` (`ask` requires an
-  operator approval per command, `on` allows non-hardline commands); every executed command is
-  journaled into the run record and the RO-Crate. R execution is not implemented.
+  operator approval per command, `on` allows non-hardline commands); provably read-only commands
+  (`ls`, `grep`, `samtools flagstat`, `seqkit stats`, `bcftools stats`, ...) run without asking, and
+  "allow for the session" grants a scope (a database, the workspace) rather than one exact call.
+  Every executed command is journaled into the run record and the RO-Crate. R execution is not
+  implemented.
 - **One execution path** — there is no runtime switch: interactive sessions run the agent loop and
   an explicit manifest or chain runs the deterministic PlanService driver. A stored `graph` marker
   from an older release is migrated to `agent` on open.
