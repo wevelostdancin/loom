@@ -131,7 +131,11 @@ class DesignTools:
         if not raw:
             return ToolResult(ok=False, error="profile_data: path is required")
         path = Path(raw)
-        resolved = path.resolve() if path.is_absolute() else (Path.cwd() / path).resolve()
+        # A relative path is the agent's view of its workspace, exactly like
+        # WorkspaceFiles: resolving against the process cwd would reject
+        # profile_data("data") as outside the read roots.
+        base = self._workspace if self._workspace is not None else Path.cwd()
+        resolved = path.resolve() if path.is_absolute() else (base / path).resolve()
         if not any(resolved == root or root in resolved.parents for root in self._read_roots):
             return ToolResult(
                 ok=False, error=f"profile_data: path is outside the session read roots: {raw}"

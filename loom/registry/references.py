@@ -223,6 +223,45 @@ def load_references(path: str | Path) -> list[ReferenceEntry]:
     return entries
 
 
+def _identity_fold(value: str) -> str:
+    """A comparison key: case and separators folded (Oryza sativa == Oryza_sativa)."""
+    return value.strip().casefold().replace("-", "_").replace(" ", "_")
+
+
+def reference_identity(entry: ReferenceEntry) -> tuple[str, str, str, str]:
+    """The folded 4-key identity of one entry, for matching across re-spellings."""
+    return (
+        _identity_fold(entry.organism),
+        _identity_fold(entry.assembly),
+        _identity_fold(entry.source),
+        _identity_fold(entry.source_release),
+    )
+
+
+def same_reference_identity(left: ReferenceEntry, right: ReferenceEntry) -> bool:
+    """Whether two entries describe the same reference (folded 4-key)."""
+    return reference_identity(left) == reference_identity(right)
+
+
+def load_reference_entries(path: str | Path | None) -> tuple[ReferenceEntry, ...]:
+    """The registry entries a selector or a stored digest resolves against.
+
+    A missing file is best-effort (an empty tuple): a deployment without a
+    reference registry is legitimate, and the compiler's own error lists what
+    is known. A file that exists but does not parse is NOT swallowed: it is a
+    configuration error, and the caller must see the loader's message instead
+    of "the registry is empty". A directory path is read as its registry.yaml.
+    """
+    if path is None:
+        return ()
+    target = Path(path)
+    if target.is_dir():
+        target = target / "registry.yaml"
+    if not target.is_file():
+        return ()
+    return tuple(load_references(target))
+
+
 def _resolve_params(root: Path, params: dict[str, str]) -> dict[str, str]:
     """Map relative params onto absolute files under ``root``."""
     resolved_root = root.resolve()
@@ -486,7 +525,10 @@ __all__ = [
     "ResolvedReference",
     "find_reference",
     "hash_tree",
+    "load_reference_entries",
     "load_references",
+    "reference_identity",
     "resolve_reference",
+    "same_reference_identity",
     "verify_registry",
 ]

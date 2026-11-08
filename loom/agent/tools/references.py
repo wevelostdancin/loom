@@ -108,19 +108,22 @@ class ReferenceTools:
                 error=f"unknown reference {organism}/{assembly}; known: {known}",
             )
         if len(matches) > 1:
+            # The release check runs before the digest dedupe: two unpinned
+            # releases share the PLACEHOLDER marker, and collapsing them would
+            # pin one of two references without saying which.
+            releases = sorted({entry.source_release for entry in matches})
+            if len(releases) > 1:
+                return ToolResult(
+                    ok=False,
+                    error=(
+                        f"ambiguous reference {organism}/{assembly}: pass source_release "
+                        f"(one of: {', '.join(releases)})"
+                    ),
+                )
             digests = {entry.sha256.lower() for entry in matches}
             if len(digests) == 1 and PLACEHOLDER_SHA256.lower() not in digests:
                 matches = [matches[0]]
             else:
-                releases = sorted({entry.source_release for entry in matches})
-                if len(releases) > 1:
-                    return ToolResult(
-                        ok=False,
-                        error=(
-                            f"ambiguous reference {organism}/{assembly}: pass source_release "
-                            f"(one of: {', '.join(releases)})"
-                        ),
-                    )
                 sources = ", ".join(sorted({entry.source for entry in matches}))
                 return ToolResult(
                     ok=False,

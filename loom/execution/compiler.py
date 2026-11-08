@@ -388,30 +388,48 @@ def _resolve_selector(
         candidates = with_release
     if len(candidates) == 1:
         return candidates[0]
-    distinct = {entry.sha256.lower() for entry in candidates}
-    # Two PLACEHOLDER entries are not the same reference: the release/source
-    # checks below must still see them as distinct until one is pinned.
-    if len(distinct) == 1 and PLACEHOLDER_SHA256.lower() not in distinct:
-        return candidates[0]
+    # The release check runs BEFORE the digest dedupe: two entries with the
+    # same digest (PLACEHOLDER is not a digest) but different releases are two
+    # references, and the caller must name the one it means.
     distinct_releases = {entry.source_release for entry in candidates}
     if len(distinct_releases) > 1:
         raise ValueError(
-            f"step {step_id!r}: reference {selector.organism}/{selector.assembly} is "
+            f"step {step_id!r}: reference {selector.organism!r}/{selector.assembly!r} is "
             f"ambiguous; pass source_release (one of: {', '.join(sorted(distinct_releases))})"
         )
+    distinct = {entry.sha256.lower() for entry in candidates}
+    if len(distinct) == 1 and PLACEHOLDER_SHA256.lower() not in distinct:
+        return candidates[0]
     sources = ", ".join(
         sorted({f"{entry.source} ({entry.source_release})" for entry in candidates})
     )
     raise ValueError(
-        f"step {step_id!r}: reference {selector.organism}/{selector.assembly} is ambiguous "
+        f"step {step_id!r}: reference {selector.organism!r}/{selector.assembly!r} is ambiguous "
         f"across sources: {sources}; the registry must disambiguate"
     )
 
 
 def _entry_by_digest(references: Sequence[ReferenceEntry], digest: str) -> ReferenceEntry | None:
-    """The entry whose pinned digest a stored step names, or None."""
+    """The entry whose pinned digest a stored step names, or None.
+
+    Raises:
+        ValueError: The digest maps to several registry identities. A digest
+            alone cannot tell them apart, and launching with the wrong one
+            would attach another organism's reference to the run.
+    """
     wanted = digest.lower()
-    return next((entry for entry in references if entry.sha256.lower() == wanted), None)
+    matches = [entry for entry in references if entry.sha256.lower() == wanted]
+    if not matches:
+        return None
+    identities = {
+        (entry.organism, entry.assembly, entry.source, entry.source_release) for entry in matches
+    }
+    if len(identities) > 1:
+        raise ValueError(
+            f"reference digest {digest} maps to several registry identities; "
+            "the registry must disambiguate"
+        )
+    return matches[0]
 
 
 def _proposal_reference(
@@ -444,9 +462,10 @@ def _proposal_reference(
         ):
             raise ValueError(
                 f"step {proposed.id!r}: the session manifest pins "
-                f"{session_reference.organism}/{session_reference.assembly}, not "
-                f"{entry.organism}/{entry.assembly}; a manifest session cannot override "
-                "its pinned reference"
+                f"{session_reference.organism}/{session_reference.assembly} "
+                f"({session_reference.source_release}), not "
+                f"{entry.organism}/{entry.assembly} ({entry.source_release}); "
+                "a manifest session cannot override its pinned reference"
             )
     else:
         entry = session_reference

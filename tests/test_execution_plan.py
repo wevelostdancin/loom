@@ -1540,6 +1540,128 @@ def test_the_same_selector_compiles_to_the_same_plan(
     assert first.plan_id == second.plan_id
 
 
+def test_the_runner_rereads_the_registry_after_a_pin(tmp_path: Path, registry_dir: Path) -> None:
+    """N1: the runner is built before the pin; it must re-read the registry."""
+    write_pipeline(registry_dir, "refp", reference_required=True)
+    registry = RegistryIndex(registry_dir)
+    path = _registry_yaml(tmp_path, "PLACEHOLDER")
+    plan = compile_agent_proposal(
+        _refp_proposal(reference=_selector()),
+        registry,
+        "sess-1",
+        tmp_path,
+        (),
+        PlanLimits(max_parallel=2, memory_budget_gb=4.0),
+        references=(REFERENCE,),
+    )
+    runner = NextflowStepRunner(
+        registry, NextflowConfig(), session_id="sess-1", references_path=path
+    )
+
+    with pytest.raises(ValueError, match="not in the registry"):
+        runner._reference_for(plan.steps[0])
+
+    _registry_yaml(tmp_path, "a" * 64)
+
+    assert runner._reference_for(plan.steps[0]).sha256 == "a" * 64
+
+
+def test_the_runner_refuses_a_plan_that_disagrees_with_the_session_pin(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """N4: relaunch_attempt bypasses validate_plan; the runner is the last guard."""
+    plan = compile_agent_proposal(
+        _refp_proposal(reference=_selector()),
+        ref_registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+        references=(REFERENCE,),
+    )
+    runner = NextflowStepRunner(
+        ref_registry, NextflowConfig(), session_id="sess-1", reference=REFERENCE
+    )
+
+    assert runner._reference_for(plan.steps[0]) == REFERENCE
+    other = REFERENCE.model_copy(update={"sha256": "b" * 64})
+    conflicting = NextflowStepRunner(
+        ref_registry, NextflowConfig(), session_id="sess-1", reference=other
+    )
+    with pytest.raises(ValueError, match="cannot override"):
+        conflicting._reference_for(plan.steps[0])
+
+
+def test_a_digest_mapping_to_several_identities_is_refused() -> None:
+    """N5: the plan records no identity, so an ambiguous digest must fail closed."""
+    from loom.execution.compiler import _entry_by_digest
+
+    tomato = REFERENCE.model_copy(update={"organism": "Solanum_lycopersicum", "assembly": "SL4.0"})
+    with pytest.raises(ValueError, match="several registry identities"):
+        _entry_by_digest((REFERENCE, tomato), REFERENCE.sha256)
+
+
+def test_a_placeholder_release_is_ambiguous_not_unpinned(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """N2: two unpinned releases are two references, not one."""
+    other = REFERENCE.model_copy(update={"source_release": "release 60"})
+
+    with pytest.raises(ValueError, match="pass source_release"):
+        compile_agent_proposal(
+            _refp_proposal(reference=_selector()),
+            ref_registry,
+            "sess-1",
+            workspace,
+            (),
+            limits,
+            references=(REFERENCE, other),
+        )
+
+
+def test_plan_service_fails_closed_when_the_registry_drops_the_identity(
+    tmp_path: Path, registry_dir: Path, limits: PlanLimits
+) -> None:
+    """N6: a readable registry without the identity is an error, not a stale launch."""
+    write_pipeline(registry_dir, "refp", reference_required=True)
+    registry = RegistryIndex(registry_dir)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    store.create_session("sess-1", source="interactive")
+    path = _registry_yaml(tmp_path, "a" * 64)
+    service = PlanService(
+        store,
+        registry,
+        session_id="sess-1",
+        workspace=tmp_path,
+        read_roots=(tmp_path,),
+        limits=limits,
+        step_runner=None,
+        base_work_dir=tmp_path / "work",
+        owner_instance_id="owner",
+        boot_id="boot",
+        reference=REFERENCE,
+        references_path=path,
+    )
+    path.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "organism": "Solanum_lycopersicum",
+                    "assembly": "SL4.0",
+                    "source": "Ensembl Plants",
+                    "source_release": "release 59",
+                    "sha256": "b" * 64,
+                    "annotation_quality": "high",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="no longer in the registry"):
+        service._session_entry()
+
+
 def test_plan_service_picks_up_a_reference_pinned_mid_session(
     tmp_path: Path, registry_dir: Path, limits: PlanLimits
 ) -> None:

@@ -31,7 +31,11 @@ from loom.execution.compiler import DEFAULT_MEMORY_GB
 from loom.execution.executor import CancellationToken, StepExecution
 from loom.execution.models import PlanStep, RunState
 from loom.registry.loader import PipelineSpec, load_pipeline
-from loom.registry.references import ReferenceEntry
+from loom.registry.references import (
+    ReferenceEntry,
+    load_reference_entries,
+    same_reference_identity,
+)
 from loom.runner.nextflow import (
     CANCEL_GRACE_S,
     PipelineRunRequest,
@@ -411,6 +415,7 @@ class NextflowStepRunner:
         session_id: str,
         reference: ReferenceEntry | None = None,
         references: Sequence[ReferenceEntry] = (),
+        references_path: str | Path | None = None,
         run_timeout_s: float | None = None,
     ) -> None:
         self._registry = registry
@@ -418,30 +423,75 @@ class NextflowStepRunner:
         self._session_id = session_id
         self._reference = reference
         self._references = tuple(references)
+        # The live registry file: re-read on every launch, so a reference
+        # pinned mid-session (the runner was built before the pin) is found.
+        self._references_path = Path(references_path) if references_path is not None else None
         self._run_timeout_s = config.run_timeout_s if run_timeout_s is None else run_timeout_s
+
+    def _entries(self) -> Sequence[ReferenceEntry]:
+        """The registry entries as they are NOW: a pin rewrites the file."""
+        if self._references_path is not None:
+            return load_reference_entries(self._references_path)
+        return self._references
+
+    def _session_entry(self, entries: Sequence[ReferenceEntry]) -> ReferenceEntry | None:
+        """The session entry refreshed by 4-key identity, or a fail-closed refusal.
+
+        The drive's runner is built before a mid-session pin, so self._reference
+        may still carry PLACEHOLDER; the live registry is consulted first. A
+        readable registry that no longer holds the identity is an error, never
+        a silent fallback to another reference.
+        """
+        entry = self._reference
+        if entry is None:
+            return None
+        for candidate in entries:
+            if same_reference_identity(candidate, entry):
+                return candidate
+        if entries:
+            raise ValueError(
+                f"the session reference {entry.organism}/{entry.assembly} is no longer in "
+                "the registry: re-pin it before launching another plan"
+            )
+        return entry
 
     def _reference_for(self, step: PlanStep) -> ReferenceEntry | None:
         """The entry a step consumes: its pinned digest, resolved live.
 
-        A plan records only the digest. A manifest session resolves it through
-        its own entry (the human pin); a text-only session has none, so the
-        digest is looked up in the registry entries the service loaded. A
-        digest the registry no longer holds raises: launching with a different
+        A plan records only the digest. A manifest session pins the entry, and
+        the step must agree with it (relaunch_attempt bypasses validate_plan,
+        so the runner is the last guard). A text-only session has no entry, so
+        the digest is looked up in the live registry; a digest that is absent,
+        or maps to several identities, fails closed: launching with another
         reference would claim a provenance the plan never recorded.
         """
+        entries = self._entries()
+        session_entry = self._session_entry(entries)
         digest = step.reference_sha256
-        if digest:
-            wanted = digest.lower()
-            for entry in self._references:
-                if entry.sha256.lower() == wanted:
-                    return entry
-            if self._reference is not None and self._reference.sha256.lower() == wanted:
-                return self._reference
+        if not digest:
+            return session_entry
+        wanted = digest.lower()
+        if session_entry is not None:
+            if session_entry.sha256.lower() != wanted:
+                raise ValueError(
+                    f"step {step.id!r}: the plan pins {wanted}, but the session pins "
+                    f"{session_entry.sha256.lower()}; a manifest session cannot override "
+                    "its reference"
+                )
+            return session_entry
+        matches = [entry for entry in entries if entry.sha256.lower() == wanted]
+        if not matches:
+            raise ValueError(f"step {step.id!r}: reference digest {digest} is not in the registry")
+        identities = {
+            (entry.organism, entry.assembly, entry.source, entry.source_release)
+            for entry in matches
+        }
+        if len(identities) > 1:
             raise ValueError(
-                f"step {step.id!r}: reference digest {digest} is not in the registry "
-                "(re-pinned since the plan was compiled?)"
+                f"step {step.id!r}: reference digest {digest} maps to several registry "
+                "identities; the registry must disambiguate"
             )
-        return self._reference
+        return matches[0]
 
     def run(
         self,

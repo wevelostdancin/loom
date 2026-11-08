@@ -61,36 +61,19 @@ from loom.healing.strategies import (
 )
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import load_pipeline
-from loom.registry.references import ReferenceEntry, load_references
+from loom.registry.references import (
+    ReferenceEntry,
+    load_reference_entries,
+    same_reference_identity,
+)
 from loom.server.store import SessionStore
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["MAX_REPAIRS_PER_RUN", "PlanService"]
+__all__ = ["MAX_REPAIRS_PER_RUN", "PlanService", "load_reference_entries"]
 
 #: Repairs attempted after one failed plan run (the WP4 intervention budget).
 MAX_REPAIRS_PER_RUN = 2
-
-
-def load_reference_entries(path: str | Path | None) -> tuple[ReferenceEntry, ...]:
-    """The registry entries a selector or a stored digest resolves against.
-
-    Best-effort by design: an unreadable registry costs a selector its
-    resolution and produces the compiler's actionable error (which lists what
-    is known), never a failed session. A directory path is read as its
-    registry.yaml. An entry still carrying PLACEHOLDER is returned as-is so the
-    compiler can name the pin as the fix.
-    """
-    if path is None:
-        return ()
-    target = Path(path)
-    if target.is_dir():
-        target = target / "registry.yaml"
-    try:
-        return tuple(load_references(target))
-    except (OSError, ValueError):
-        logger.warning("reference registry %s is unreadable", target, exc_info=True)
-        return ()
 
 
 class PlanService:
@@ -320,21 +303,27 @@ class PlanService:
         _reference is the entry resolved when the drive started. pin_reference
         rewrites the registry file, so a manifest session that retries after a
         pin must see the new digest: the same 4-key identity is looked up again
-        and replaces the stale snapshot. A registry that no longer holds the
-        identity keeps the snapshot, which then fails closed with the pin
-        message instead of silently using another organism.
+        and replaces the stale snapshot. Matching folds case and separators,
+        exactly like the compiler, so a re-spelled registry entry is not read
+        as a different reference.
+
+        A registry that is readable but no longer holds the identity fails
+        closed: launching with the stale snapshot would claim a digest the
+        registry no longer vouches for. An absent registry file keeps the
+        snapshot (a deployment without a registry is legitimate).
         """
         entry = self._reference
         if entry is None:
             return None
-        for candidate in self._references():
-            if (
-                candidate.organism == entry.organism
-                and candidate.assembly == entry.assembly
-                and candidate.source == entry.source
-                and candidate.source_release == entry.source_release
-            ):
+        entries = self._references()
+        for candidate in entries:
+            if same_reference_identity(candidate, entry):
                 return candidate
+        if entries:
+            raise ValueError(
+                f"the session reference {entry.organism}/{entry.assembly} is no longer in "
+                "the registry: re-pin it before running another plan"
+            )
         return entry
 
     def compile_preflight(

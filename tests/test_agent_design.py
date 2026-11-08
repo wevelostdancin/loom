@@ -79,6 +79,24 @@ def test_profile_data_measures_a_folder(tmp_path: Path) -> None:
     assert "kind" in result.data
 
 
+def test_profile_data_resolves_a_relative_path_against_the_workspace(
+    tmp_path: Path,
+) -> None:
+    """The agent's relative path is its workspace, not the process cwd."""
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "S1_R1.fastq").write_text("@r1\nACGT\n+\nIIII\n", encoding="utf-8")
+    tools = DesignTools(
+        llm_factory=lambda: FakeLLM({}),
+        read_roots=(tmp_path,),
+        workspace=tmp_path,
+    )
+
+    result = tools.profile_data({"path": "data"})
+
+    assert result.ok
+
+
 def test_design_experiment_returns_a_structured_draft(tmp_path: Path) -> None:
     llm = FakeLLM(
         {

@@ -1964,6 +1964,9 @@ class SessionRunnerService:
                     session_id=session_id,
                     reference=reference,
                     references=load_reference_entries(references_path),
+                    # Re-read on every launch: a reference pinned after this
+                    # runner was built must still be found by _reference_for.
+                    references_path=references_path,
                 ),
                 session_id,
             ),
@@ -2273,7 +2276,7 @@ class SessionRunnerService:
         profile = self._profile_summary(session_id)
         if profile:
             task = f"{task}\n\nПрофиль данных (посчитан до запуска, используй в отчёте):\n{profile}"
-        guide = self._pipeline_guide()
+        guide = self._pipeline_guide(session)
         if guide:
             task = f"{task}\n\nПайплайны этой сборки (run_plan):\n{guide}"
         skills = self.skills_service().registry()
@@ -2408,10 +2411,15 @@ class SessionRunnerService:
         # The reference a plan needs may still be a PLACEHOLDER; the agent can
         # pin it (from a local file or the registry locator) as one approved
         # step instead of failing at plan compilation (audit A8).
-        references_dir = Path(self.config.references_path)
+        # The session's own registry: a manifest bundle that ships its own
+        # references.yaml must be pinnable, or the compiler's "pin it with
+        # pin_reference" is unfulfillable for that bundle.
+        session_references = Path(self._references_path_for(session))
         ReferenceTools(
             registry_path=(
-                references_dir / "registry.yaml" if references_dir.is_dir() else references_dir
+                session_references / "registry.yaml"
+                if session_references.is_dir()
+                else session_references
             ),
             read_roots=read_roots,
         ).register(registry)
@@ -3066,7 +3074,7 @@ class SessionRunnerService:
             lines.append(f"- {root}: {listing}")
         return "\n".join(lines)
 
-    def _pipeline_guide(self) -> str:
+    def _pipeline_guide(self, session: Mapping[str, Any] | None = None) -> str:
         """Every registry manifest with its state, inputs and params.
 
         The state is this host's view: executable means a container-free
@@ -3086,7 +3094,7 @@ class SessionRunnerService:
         known = ", ".join(
             sorted(
                 f"{entry.organism}/{entry.assembly}"
-                for entry in load_reference_entries(self.config.references_path)
+                for entry in load_reference_entries(self._references_path_for(session or {}))
             )
         )
         lines: list[str] = []
