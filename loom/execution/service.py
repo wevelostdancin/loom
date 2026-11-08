@@ -72,6 +72,27 @@ __all__ = ["MAX_REPAIRS_PER_RUN", "PlanService"]
 MAX_REPAIRS_PER_RUN = 2
 
 
+def load_reference_entries(path: str | Path | None) -> tuple[ReferenceEntry, ...]:
+    """The registry entries a selector or a stored digest resolves against.
+
+    Best-effort by design: an unreadable registry costs a selector its
+    resolution and produces the compiler's actionable error (which lists what
+    is known), never a failed session. A directory path is read as its
+    registry.yaml. An entry still carrying PLACEHOLDER is returned as-is so the
+    compiler can name the pin as the fix.
+    """
+    if path is None:
+        return ()
+    target = Path(path)
+    if target.is_dir():
+        target = target / "registry.yaml"
+    try:
+        return tuple(load_references(target))
+    except (OSError, ValueError):
+        logger.warning("reference registry %s is unreadable", target, exc_info=True)
+        return ()
+
+
 class PlanService:
     """Compile, save and execute the plans of one session.
 
@@ -244,7 +265,7 @@ class PlanService:
             self._read_roots,
             self._limits,
             inputs=inputs,
-            reference=self._reference,
+            reference=self._session_entry(),
         )
         return self._at_revision(plan, self.next_revision())
 
@@ -265,7 +286,7 @@ class PlanService:
             self._limits,
             inputs=inputs,
             params=params,
-            reference=self._reference,
+            reference=self._session_entry(),
         )
         return self._at_revision(plan, self.next_revision())
 
@@ -284,29 +305,37 @@ class PlanService:
             self._workspace,
             self._read_roots,
             self._limits,
-            reference=self._reference,
+            reference=self._session_entry(),
             references=self._references(),
         )
         return self._at_revision(plan, self.next_revision())
 
     def _references(self) -> tuple[ReferenceEntry, ...]:
-        """The registry entries a proposal selector may resolve against.
+        """The registry entries a selector or a stored digest resolves against."""
+        return load_reference_entries(self._references_path)
 
-        Best-effort: an unreadable registry costs a selector its resolution and
-        produces the compiler's actionable error (which lists what is known),
-        never a failed session. A registry entry still carrying PLACEHOLDER is
-        returned as-is so the compiler can name the pin as the fix.
+    def _session_entry(self) -> ReferenceEntry | None:
+        """The session entry, refreshed from the live registry after a pin.
+
+        _reference is the entry resolved when the drive started. pin_reference
+        rewrites the registry file, so a manifest session that retries after a
+        pin must see the new digest: the same 4-key identity is looked up again
+        and replaces the stale snapshot. A registry that no longer holds the
+        identity keeps the snapshot, which then fails closed with the pin
+        message instead of silently using another organism.
         """
-        path = self._references_path
-        if path is None:
-            return ()
-        if path.is_dir():
-            path = path / "registry.yaml"
-        try:
-            return tuple(load_references(path))
-        except (OSError, ValueError):
-            logger.warning("reference registry %s is unreadable", path, exc_info=True)
-            return ()
+        entry = self._reference
+        if entry is None:
+            return None
+        for candidate in self._references():
+            if (
+                candidate.organism == entry.organism
+                and candidate.assembly == entry.assembly
+                and candidate.source == entry.source
+                and candidate.source_release == entry.source_release
+            ):
+                return candidate
+        return entry
 
     def compile_preflight(
         self,
@@ -374,7 +403,8 @@ class PlanService:
             self._registry,
             self._workspace,
             self._input_roots,
-            reference=self._reference,
+            reference=self._session_entry(),
+            references=self._references(),
         )
         executor = PlanExecutor(
             self._ledger,

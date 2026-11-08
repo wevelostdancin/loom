@@ -21,6 +21,7 @@ from loom.execution.models import (
     PlanLimits,
     PlanProposal,
     PlanStep,
+    ProposalStep,
     ReferenceSelector,
     ResourceRequest,
     RetryPolicy,
@@ -321,15 +322,14 @@ def compile_chain(
     )
 
 
-def _reference_key(value: str) -> str:
-    """A comparison key for a registry identity: case, spaces and dashes folded.
+def _exact_key(value: str) -> str:
+    """The identity as written, trimmed and case-folded."""
+    return value.strip().casefold()
 
-    The registry is curated by hand (Oryza_sativa, IRGSP-1.0), while a model
-    names the same organism in prose (Oryza sativa). Folding both sides keeps
-    the selector usable without letting two genuinely different identities
-    collide: the assembly string is compared as a whole, never as a prefix.
-    """
-    return value.strip().casefold().replace("-", "_").replace(" ", "_")
+
+def _folded_key(value: str) -> str:
+    """A fallback key: separators folded, so Oryza sativa matches Oryza_sativa."""
+    return _exact_key(value).replace("-", "_").replace(" ", "_")
 
 
 def _resolve_selector(
@@ -340,41 +340,78 @@ def _resolve_selector(
 ) -> ReferenceEntry:
     """Resolve a proposal's reference identity against the registry entries.
 
-    Raises:
-        ValueError: No entry matches (the message lists what the registry
-            holds), more than one matches (the caller must name the release),
-            or the matching entry is still a PLACEHOLDER.
+    Matching is exact (trim + casefold) first; a separator-folded match is only
+    a fallback, so IRGSP-1.0 and IRGSP_1.0 stay distinct unless the model's
+    spelling matches neither. The release is checked separately, so a typo in
+    the release names the known releases instead of claiming the identity is
+    unknown; an ambiguity that survives the release names the sources and is
+    reported as a registry-authoring error.
     """
-    organism = _reference_key(selector.organism)
-    assembly = _reference_key(selector.assembly)
-    release = _reference_key(selector.source_release) if selector.source_release else None
-    matches = [
+
+    def exact(left: str, right: str) -> bool:
+        return _exact_key(left) == _exact_key(right)
+
+    def folded(left: str, right: str) -> bool:
+        return _folded_key(left) == _folded_key(right)
+
+    candidates = [
         entry
         for entry in references
-        if _reference_key(entry.organism) == organism
-        and _reference_key(entry.assembly) == assembly
-        and (release is None or _reference_key(entry.source_release) == release)
+        if exact(entry.organism, selector.organism) and exact(entry.assembly, selector.assembly)
     ]
-    if not matches:
+    if not candidates:
+        candidates = [
+            entry
+            for entry in references
+            if folded(entry.organism, selector.organism)
+            and folded(entry.assembly, selector.assembly)
+        ]
+    if not candidates:
         known = (
             ", ".join(sorted(f"{entry.organism}/{entry.assembly}" for entry in references))
             or "(the reference registry is empty)"
         )
         raise ValueError(
-            f"step {step_id!r}: reference {selector.organism}/{selector.assembly} is not in "
-            f"the reference registry; known: {known}"
+            f"step {step_id!r}: reference {selector.organism!r}/{selector.assembly!r} is not "
+            f"in the reference registry; known: {known}"
         )
-    if len(matches) > 1:
-        releases = ", ".join(sorted({entry.source_release for entry in matches}))
+    if selector.source_release:
+        with_release = [
+            entry for entry in candidates if exact(entry.source_release, selector.source_release)
+        ]
+        if not with_release:
+            releases = ", ".join(sorted({entry.source_release for entry in candidates}))
+            raise ValueError(
+                f"step {step_id!r}: unknown source_release {selector.source_release!r} for "
+                f"{selector.organism}/{selector.assembly}; known releases: {releases}"
+            )
+        candidates = with_release
+    unique = {entry.sha256.lower(): entry for entry in candidates}
+    if len(unique) == 1:
+        return next(iter(unique.values()))
+    distinct_releases = {entry.source_release for entry in candidates}
+    if len(distinct_releases) > 1:
         raise ValueError(
-            f"step {step_id!r}: reference {selector.organism}/{selector.assembly} is ambiguous; "
-            f"pass source_release (one of: {releases})"
+            f"step {step_id!r}: reference {selector.organism}/{selector.assembly} is "
+            f"ambiguous; pass source_release (one of: {', '.join(sorted(distinct_releases))})"
         )
-    return matches[0]
+    sources = ", ".join(
+        sorted({f"{entry.source} ({entry.source_release})" for entry in candidates})
+    )
+    raise ValueError(
+        f"step {step_id!r}: reference {selector.organism}/{selector.assembly} is ambiguous "
+        f"across sources: {sources}; the registry must disambiguate"
+    )
+
+
+def _entry_by_digest(references: Sequence[ReferenceEntry], digest: str) -> ReferenceEntry | None:
+    """The entry whose pinned digest a stored step names, or None."""
+    wanted = digest.lower()
+    return next((entry for entry in references if entry.sha256.lower() == wanted), None)
 
 
 def _proposal_reference(
-    proposed: Any,
+    proposed: ProposalStep,
     spec: PipelineSpec,
     references: Sequence[ReferenceEntry],
     session_reference: ReferenceEntry | None,
@@ -383,26 +420,38 @@ def _proposal_reference(
 
     A selector is resolved against the registry; without one the step inherits
     the session's entry (a manifest session keeps working unchanged). A
+    manifest session's entry is the human's pin: a selector that resolves to a
+    different digest is refused, never silently substituted. A
     reference-required pipeline is refused HERE, before a plan is saved, with
-    the fix the model can perform (name a reference in the step, or pin one),
-    instead of failing at Nextflow launch after the plan was announced.
+    the fix the model can perform, instead of failing at Nextflow launch after
+    the plan was announced.
     """
     if proposed.reference is not None and not spec.reference_required:
         raise ValueError(
             f"step {proposed.id!r}: pipeline {proposed.pipeline!r} does not consume a "
             "reference; remove the reference selector"
         )
-    entry = (
-        _resolve_selector(proposed.reference, references, step_id=proposed.id)
-        if proposed.reference is not None
-        else session_reference
-    )
+    entry: ReferenceEntry | None
+    if proposed.reference is not None:
+        entry = _resolve_selector(proposed.reference, references, step_id=proposed.id)
+        if (
+            session_reference is not None
+            and entry.sha256.lower() != session_reference.sha256.lower()
+        ):
+            raise ValueError(
+                f"step {proposed.id!r}: the session manifest pins "
+                f"{session_reference.organism}/{session_reference.assembly}, not "
+                f"{entry.organism}/{entry.assembly}; a manifest session cannot override "
+                "its pinned reference"
+            )
+    else:
+        entry = session_reference
     if not spec.reference_required:
         return entry
     if entry is None:
         raise ValueError(
             f"step {proposed.id!r}: pipeline {proposed.pipeline!r} requires a reference; "
-            "add reference {organism, assembly} to the step, or pin one with pin_reference"
+            "pin it with pin_reference, then name reference {organism, assembly} in the step"
         )
     if entry.sha256 == PLACEHOLDER_SHA256:
         raise ValueError(
@@ -557,6 +606,7 @@ def validate_plan(
     read_roots: Sequence[str | Path],
     *,
     reference: ReferenceEntry | None = None,
+    references: Sequence[ReferenceEntry] = (),
 ) -> None:
     """Re-check a stored plan before execution; any drift fails closed.
 
@@ -615,7 +665,18 @@ def validate_plan(
                 )
             if step.parent_run_id is None:
                 raise ValueError(f"step {step.id!r}: a repair step must name the run it repairs")
-        if step.reference_sha256 != _step_reference(spec, reference):
-            raise ValueError(
-                f"step {step.id!r}: reference digest does not match the resolved reference"
+        expected = _step_reference(spec, reference)
+        if step.reference_sha256 != expected:
+            # A text-only session has no session entry: the plan's own digest is
+            # re-resolved against the live registry, so a selector plan (and a
+            # re-pin) still executes the reference it recorded. A manifest
+            # session keeps the strict comparison -- its entry is the human pin.
+            resolved_entry = (
+                _entry_by_digest(references, step.reference_sha256)
+                if reference is None and step.reference_sha256 is not None
+                else None
             )
+            if resolved_entry is None:
+                raise ValueError(
+                    f"step {step.id!r}: reference digest does not match the resolved reference"
+                )

@@ -329,9 +329,9 @@ class ReferenceSelector(_Strict):
     the same session is picked up by the next run_plan call.
     """
 
-    organism: str = Field(min_length=1)
-    assembly: str = Field(min_length=1)
-    source_release: str | None = None
+    organism: str = Field(min_length=1, max_length=200)
+    assembly: str = Field(min_length=1, max_length=200)
+    source_release: str | None = Field(default=None, max_length=200)
 
     @field_validator("organism", "assembly")
     @classmethod
@@ -340,6 +340,15 @@ class ReferenceSelector(_Strict):
         if not stripped:
             raise ValueError("must not be blank")
         return stripped
+
+    @field_validator("source_release")
+    @classmethod
+    def _blank_release_is_none(cls, value: str | None) -> str | None:
+        """A blank release means "any", never a literal empty string to match."""
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
 
 
 class ProposalStep(_Strict):

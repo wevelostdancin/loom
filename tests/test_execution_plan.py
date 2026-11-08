@@ -16,6 +16,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from loom.core.config import NextflowConfig
 from loom.execution.compiler import (
     compile_agent_proposal,
     compile_chain,
@@ -39,6 +40,7 @@ from loom.execution.models import (
     StepStatus,
     seal_plan,
 )
+from loom.execution.nextflow_runner import NextflowStepRunner
 from loom.execution.service import PlanService
 from loom.explore.models import ChainSpec, ChainStep, DataKind
 from loom.registry.index import RegistryIndex
@@ -1368,6 +1370,174 @@ def _registry_yaml(tmp_path: Path, sha256: str) -> Path:
         encoding="utf-8",
     )
     return path
+
+
+def test_a_selector_plan_validates_against_the_live_registry(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """A text-only session has no session entry: the plan digest resolves live.
+
+    Without this, a selector plan compiles but validate_plan (and the runner)
+    compare against the absent session entry and the plan can never execute.
+    """
+    plan = compile_agent_proposal(
+        _refp_proposal(reference=_selector()),
+        ref_registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+        references=(REFERENCE,),
+    )
+
+    assert (
+        validate_plan(plan, ref_registry, workspace, (), reference=None, references=(REFERENCE,))
+        is None
+    )
+    with pytest.raises(ValueError, match="reference digest"):
+        validate_plan(plan, ref_registry, workspace, (), reference=None, references=())
+
+
+def test_the_runner_resolves_the_entry_from_the_plan_digest(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """The launch receives the selector-resolved entry, never the session one."""
+    plan = compile_agent_proposal(
+        _refp_proposal(reference=_selector()),
+        ref_registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+        references=(REFERENCE,),
+    )
+    runner = NextflowStepRunner(
+        ref_registry, NextflowConfig(), session_id="sess-1", references=(REFERENCE,)
+    )
+
+    assert runner._reference_for(plan.steps[0]) == REFERENCE
+    with pytest.raises(ValueError, match="not in the registry"):
+        runner._reference_for(plan.steps[0].model_copy(update={"reference_sha256": "b" * 64}))
+
+
+def test_a_selector_cannot_override_the_manifest_pin(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """The human's pinned manifest reference is not replaceable by the model."""
+    tomato = REFERENCE.model_copy(
+        update={
+            "organism": "Solanum_lycopersicum",
+            "assembly": "SL4.0",
+            "sha256": "b" * 64,
+        }
+    )
+
+    with pytest.raises(ValueError, match="cannot override"):
+        compile_agent_proposal(
+            _refp_proposal(reference=_selector()),
+            ref_registry,
+            "sess-1",
+            workspace,
+            (),
+            limits,
+            reference=tomato,
+            references=(REFERENCE, tomato),
+        )
+
+
+def test_the_release_disambiguates_after_the_ambiguity_error(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    other = REFERENCE.model_copy(update={"source_release": "release 60", "sha256": "b" * 64})
+
+    with pytest.raises(ValueError, match="release 59, release 60"):
+        compile_agent_proposal(
+            _refp_proposal(reference=_selector()),
+            ref_registry,
+            "sess-1",
+            workspace,
+            (),
+            limits,
+            references=(REFERENCE, other),
+        )
+
+    plan = compile_agent_proposal(
+        _refp_proposal(reference=_selector(source_release="release 60")),
+        ref_registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+        references=(REFERENCE, other),
+    )
+
+    assert plan.steps[0].reference_sha256 == "b" * 64
+
+
+def test_same_release_different_source_is_a_registry_error(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    ncbi = REFERENCE.model_copy(update={"source": "NCBI RefSeq", "sha256": "b" * 64})
+
+    with pytest.raises(ValueError, match="across sources"):
+        compile_agent_proposal(
+            _refp_proposal(reference=_selector()),
+            ref_registry,
+            "sess-1",
+            workspace,
+            (),
+            limits,
+            references=(REFERENCE, ncbi),
+        )
+
+
+def test_an_exact_spelling_wins_over_the_folded_fallback(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    folded = REFERENCE.model_copy(update={"assembly": "IRGSP_1.0", "sha256": "b" * 64})
+
+    plan = compile_agent_proposal(
+        _refp_proposal(reference=_selector(assembly="IRGSP-1.0")),
+        ref_registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+        references=(REFERENCE, folded),
+    )
+
+    assert plan.steps[0].reference_sha256 == REFERENCE.sha256
+
+
+def test_a_blank_release_means_any_release() -> None:
+    selector = ReferenceSelector(organism="Oryza_sativa", assembly="IRGSP-1.0", source_release="  ")
+
+    assert selector.source_release is None
+
+
+def test_the_same_selector_compiles_to_the_same_plan(
+    ref_registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    first = compile_agent_proposal(
+        _refp_proposal(reference=_selector()),
+        ref_registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+        references=(REFERENCE,),
+    )
+    second = compile_agent_proposal(
+        _refp_proposal(reference=_selector()),
+        ref_registry,
+        "sess-1",
+        workspace,
+        (),
+        limits,
+        references=(REFERENCE,),
+    )
+
+    assert first.plan_id == second.plan_id
 
 
 def test_plan_service_picks_up_a_reference_pinned_mid_session(

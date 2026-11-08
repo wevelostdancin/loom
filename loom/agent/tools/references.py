@@ -73,13 +73,34 @@ class ReferenceTools:
             entries = load_references(self._registry_path)
         except (OSError, ValueError) as exc:
             return ToolResult(ok=False, error=f"cannot read the reference registry: {exc}")
+
+        def exact(left: str, right: str) -> bool:
+            return left.strip().casefold() == right.strip().casefold()
+
+        def folded(left: str, right: str) -> bool:
+            def key(value: str) -> str:
+                return value.strip().casefold().replace("-", "_").replace(" ", "_")
+
+            return key(left) == key(right)
+
+        wanted_release = release.strip() if isinstance(release, str) else None
         matches = [
             entry
             for entry in entries
-            if entry.organism == organism
-            and entry.assembly == assembly
-            and (release is None or entry.source_release == release)
+            if exact(entry.organism, organism)
+            and exact(entry.assembly, assembly)
+            and (not wanted_release or exact(entry.source_release, wanted_release))
         ]
+        if not matches:
+            # Same fallback the compiler applies, so the pin the model is told
+            # to perform accepts the spelling the compiler accepted.
+            matches = [
+                entry
+                for entry in entries
+                if folded(entry.organism, organism)
+                and folded(entry.assembly, assembly)
+                and (not wanted_release or exact(entry.source_release, wanted_release))
+            ]
         if not matches:
             known = ", ".join(entry_name(entry) for entry in entries) or "(registry is empty)"
             return ToolResult(
@@ -87,14 +108,26 @@ class ReferenceTools:
                 error=f"unknown reference {organism}/{assembly}; known: {known}",
             )
         if len(matches) > 1:
-            releases = ", ".join(sorted({entry.source_release for entry in matches}))
-            return ToolResult(
-                ok=False,
-                error=(
-                    f"ambiguous reference {organism}/{assembly}: pass source_release "
-                    f"(one of: {releases})"
-                ),
-            )
+            if len({entry.sha256.lower() for entry in matches}) == 1:
+                matches = [matches[0]]
+            else:
+                releases = sorted({entry.source_release for entry in matches})
+                if len(releases) > 1:
+                    return ToolResult(
+                        ok=False,
+                        error=(
+                            f"ambiguous reference {organism}/{assembly}: pass source_release "
+                            f"(one of: {', '.join(releases)})"
+                        ),
+                    )
+                sources = ", ".join(sorted({entry.source for entry in matches}))
+                return ToolResult(
+                    ok=False,
+                    error=(
+                        f"ambiguous reference {organism}/{assembly} across sources: {sources}; "
+                        "the registry must disambiguate"
+                    ),
+                )
         entry = matches[0]
         if entry.sha256 != PLACEHOLDER_SHA256:
             return ToolResult(

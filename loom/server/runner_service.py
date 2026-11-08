@@ -64,6 +64,7 @@ from loom.agent.subagent import SubagentTool
 from loom.agent.tools.ask import AskUserTool, QuestionRequired
 from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry
 from loom.agent.tools.code import CodeTools
+from loom.agent.tools.design import DesignTools
 from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.knowledge import SkillTools
 from loom.agent.tools.network import NetworkTools
@@ -124,7 +125,7 @@ from loom.execution.recovery import (
     RecoveryResult,
     recover_session,
 )
-from loom.execution.service import PlanService
+from loom.execution.service import PlanService, load_reference_entries
 from loom.explore.models import POLICY_VERSION, Decision, DecisionAction
 from loom.healing.patterns import recall_failures, record_failure
 from loom.intake.profile import build_profile
@@ -209,6 +210,15 @@ _AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универ�
   риды SRA), предложи оператору скачать их самому и продолжи с локальным путём;
 - skill(name) — загрузить знание: когда применять, какой пайплайн, параметры,
   ловушки; каталог скиллов уже в задании;
+- profile_data(path) — измерить каталог данных до compute: вид, layout, число
+  образцов, Q30/GC/дупликация, риски; дешевле, чем читать FASTQ;
+- design_experiment(task, pipeline, data_dir) — черновик дизайна эксперимента
+  (гипотеза, группы, реплики, глубина, риски); это draft, а не запуск;
+- interpret_results(results, verdict) — интерпретация уже полученных
+  результатов: наблюдения отдельно от гипотез;
+- delegate_research(task) — изолированный поиск по литературе и базам: сырой
+  трафик статей не попадает в этот контекст, возвращается только выжимка;
+  полный текст статьи читается по PMC id (literature action=fulltext);
 - ask_user(questions) — задать оператору 1-4 вопроса, если без решения нельзя
   двигаться; варианты — в options, свободный ответ — без options.
 
@@ -223,12 +233,16 @@ _AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универ�
 - числа, идентификаторы и метрики бери только из инструментов и файлов;
 - для зарегистрированных анализов используй скилл и run_plan; для таблиц,
   статистики и нестандартных форматов — run_python; не дублируй одно другим;
+- параметры пайплайна, взятые из статьи, называй вместе с DOI/PMC id; числа
+  без источника помечай как дефолт манифеста;
 - вход пайплайна бери из карточки (например fastq: <каталог>); цепочку продолжай
   по выходным путям read_run, а не по исходному каталогу;
 - не читай FASTQ/BAM целиком: это бинарные/gzip-файлы, числа даёт QC-пайплайн;
 - если задача — приветствие, вопрос или уточнение, ничего не запускай: ответь по
   существу (при наличии данных — коротко скажи, что видишь) и спроси, что нужно;
-- спрашивай только то, что нельзя выяснить из данных; 1-4 вопроса за раз;
+- спрашивай только то, что нельзя выяснить из данных или литературы; 1-4
+  вопроса за раз; сначала profile_data/read_file/delegate_research, и только
+  если ответа всё равно нет — ask_user;
 - когда ответ готов, верни ФИНАЛЬНЫЙ ответ на русском: что сделано, какие числа
   и идентификаторы, что осталось неизвестным и какие ограничения.
 """
@@ -393,6 +407,9 @@ def plan_compiled_payload(plan: ExecutionPlan) -> dict[str, Any]:
                 "pipeline": step.pipeline,
                 "kind": step.kind,
                 "needs": list(step.needs),
+                # The digest the step will consume: the plan view can then show
+                # which reference a selector resolved to before it runs.
+                "reference_sha256": step.reference_sha256,
             }
             for step in plan.steps
         ],
@@ -1816,6 +1833,21 @@ class SessionRunnerService:
                 "check LOOM_REGISTRY_PATH"
             ) from None
 
+    def _references_path_for(self, session: Mapping[str, Any]) -> str:
+        """The reference registry this session resolves against.
+
+        A manifest bundle that ships references.yaml next to its registry wins
+        over the deployment-wide file: the synthetic demo and a paper bundle
+        carry their own identities, and a selector must not resolve to a
+        different entry that happens to share organism/assembly.
+        """
+        manifest_dir = session.get("manifest_dir")
+        if manifest_dir:
+            local = Path(manifest_dir) / "references.yaml"
+            if local.is_file():
+                return str(local)
+        return self.config.references_path
+
     def _resolve_reference(
         self, analysis: AnalysisSpec, manifest_dir: str | None = None
     ) -> ReferenceEntry | None:
@@ -1890,7 +1922,11 @@ class SessionRunnerService:
         records and output verification.
         """
         data_dir = session.get("data_dir")
-        references = Path(self.config.references_path)
+        # A manifest bundle may ship its own references.yaml (the synthetic
+        # fixture does): the selector and the runner must resolve against the
+        # same registry the session pinned from, never a global lookalike.
+        references_path = self._references_path_for(session)
+        references = Path(references_path)
         read_roots = tuple(
             str(root)
             for root in (
@@ -1927,6 +1963,7 @@ class SessionRunnerService:
                     run_config.nextflow,
                     session_id=session_id,
                     reference=reference,
+                    references=load_reference_entries(references_path),
                 ),
                 session_id,
             ),
@@ -1937,8 +1974,10 @@ class SessionRunnerService:
             reference=reference,
             # A step selector in an agent proposal resolves against the live
             # registry, so a reference pinned mid-session is picked up by the
-            # next run_plan (no analysis.yaml required).
-            references_path=self.config.references_path,
+            # next run_plan (no analysis.yaml required). A manifest bundle that
+            # ships its own references.yaml keeps it: the selector must resolve
+            # against the same registry the session pinned from.
+            references_path=references_path,
         )
 
     def recovery_plan_service(self, session_id: str) -> PlanService:
@@ -2407,6 +2446,17 @@ class SessionRunnerService:
             on_usage=research_usage,
             # Both kinds of delegation stop with the session.
             should_stop=lambda: self._is_cancelled(session_id),
+        ).register(registry)
+
+        # Experiment design and data profiling on the agent's own surface: the
+        # same bounded LLM calls the UI button makes, so a text-only session can
+        # profile the data, draft a design and turn it into a run_plan proposal
+        # without a human opening the panel.
+        DesignTools(
+            llm_factory=research_model,
+            read_roots=read_roots,
+            workspace=workspace,
+            pipeline_lookup=registry_index.get,
         ).register(registry)
 
         # A general delegated run (read-only subset, own history, own budget):
@@ -3031,6 +3081,14 @@ class SessionRunnerService:
         except (FileNotFoundError, ValueError):
             return ""
         registry_root = Path(self.config.registry_path).parent
+        # The identities a reference-required step may name: without them the
+        # model's first selector is a guess that costs a turn.
+        known = ", ".join(
+            sorted(
+                f"{entry.organism}/{entry.assembly}"
+                for entry in load_reference_entries(self.config.references_path)
+            )
+        )
         lines: list[str] = []
         for spec in sorted(index.all_specs(), key=lambda item: item.name):
             state, reason = self._pipeline_state(spec, registry_root)
@@ -3040,7 +3098,12 @@ class SessionRunnerService:
                 params = (
                     ", ".join(f"{param.name}={param.default}" for param in spec.parameters) or "нет"
                 )
-                lines.append(f"{label}{inputs}; params: {params}; state: executable")
+                reference = (
+                    f"; reference required (known: {known or 'registry is empty'})"
+                    if spec.reference_required
+                    else ""
+                )
+                lines.append(f"{label}{inputs}; params: {params}{reference}; state: executable")
             else:
                 lines.append(f"{label}; state: {state} ({reason})")
         return "\n".join(lines)

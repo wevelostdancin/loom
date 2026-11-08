@@ -21,7 +21,7 @@ import os
 import signal
 import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
@@ -392,6 +392,10 @@ class NextflowStepRunner:
         reference: Reference entry for pipelines that require one. A step whose
             pipeline does not require a reference never receives it, even when
             the session resolved one (a chain mixes pipelines).
+        references: Registry entries used to resolve a step's pinned digest. A
+            text-only session has no session entry, so the plan's own
+            reference_sha256 is looked up here; a digest the registry no longer
+            holds fails closed instead of launching with another reference.
         run_timeout_s: Wall-clock cap for one launch; None takes the value of
             config.run_timeout_s (which the session service fills from
             LOOM_RUN_TIMEOUT_SECONDS). A timed-out run is cancelled and reaped,
@@ -406,13 +410,38 @@ class NextflowStepRunner:
         *,
         session_id: str,
         reference: ReferenceEntry | None = None,
+        references: Sequence[ReferenceEntry] = (),
         run_timeout_s: float | None = None,
     ) -> None:
         self._registry = registry
         self._config = config
         self._session_id = session_id
         self._reference = reference
+        self._references = tuple(references)
         self._run_timeout_s = config.run_timeout_s if run_timeout_s is None else run_timeout_s
+
+    def _reference_for(self, step: PlanStep) -> ReferenceEntry | None:
+        """The entry a step consumes: its pinned digest, resolved live.
+
+        A plan records only the digest. A manifest session resolves it through
+        its own entry (the human pin); a text-only session has none, so the
+        digest is looked up in the registry entries the service loaded. A
+        digest the registry no longer holds raises: launching with a different
+        reference would claim a provenance the plan never recorded.
+        """
+        digest = step.reference_sha256
+        if digest:
+            wanted = digest.lower()
+            for entry in self._references:
+                if entry.sha256.lower() == wanted:
+                    return entry
+            if self._reference is not None and self._reference.sha256.lower() == wanted:
+                return self._reference
+            raise ValueError(
+                f"step {step.id!r}: reference digest {digest} is not in the registry "
+                "(re-pinned since the plan was compiled?)"
+            )
+        return self._reference
 
     def run(
         self,
@@ -540,7 +569,7 @@ class NextflowStepRunner:
                     # pipeline requires one: an unrelated chain step must not
                     # get a block it never asked for (the runner warns about
                     # it and the pipeline may misread it).
-                    reference=self._reference if spec.reference_required else None,
+                    reference=(self._reference_for(step) if spec.reference_required else None),
                     session_id=self._session_id,
                     # A repair revision may carry a higher memory request than
                     # the manifest hint (an OOM repair). The launcher turns it

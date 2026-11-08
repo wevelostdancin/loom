@@ -206,7 +206,12 @@ def load_references(path: str | Path) -> list[ReferenceEntry]:
 
     """
     file_path = Path(path)
-    data = yaml.safe_load(file_path.read_text(encoding="utf-8"))
+    try:
+        data = yaml.safe_load(file_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        # One error type for every caller: a hand-edited registry is a
+        # configuration problem, not a parser traceback in a tool result.
+        raise ValueError(f"{file_path}: invalid YAML: {exc}") from exc
     if not isinstance(data, list):
         raise ValueError(f"{file_path}: expected a YAML list at the top level")
 

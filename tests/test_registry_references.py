@@ -62,6 +62,13 @@ class TestLoadReferences:
         with pytest.raises(ValueError, match="YAML list"):
             load_references(path)
 
+    def test_malformed_yaml_is_a_value_error(self, tmp_path: Path) -> None:
+        """A hand-edited registry is a config problem, not a parser traceback."""
+        path = tmp_path / "registry.yaml"
+        path.write_text("- organism: [unclosed\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="invalid YAML"):
+            load_references(path)
+
     def test_duplicate_4key_raises(self, tmp_path: Path) -> None:
         entry = _valid_entry()
         path = _write_registry(tmp_path, [entry, dict(entry)])
