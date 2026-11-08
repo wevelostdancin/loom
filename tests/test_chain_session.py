@@ -169,6 +169,12 @@ def make_driver(
     plan_service: PlanService | None = None,
 ) -> PlanDriver:
     chain = load_chain_by_id(registry.path, "demo")
+    if gates is None:
+        gates = Gates(
+            approve_plan=analysis.hitl.approve_plan,
+            approve_params=analysis.hitl.approve_params,
+            approve_conclusion=analysis.hitl.approve_conclusion,
+        )
     return PlanDriver(
         session_id="sess-chain-1",
         analysis=analysis,
@@ -301,6 +307,50 @@ def test_re_entry_reuses_the_finished_steps_instead_of_relaunching(tmp_path: Pat
 
     assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
     assert second["run_result"]["steps"] == values["run_result"]["steps"]
+
+
+def test_the_params_gate_pauses_before_the_plan_is_compiled(tmp_path: Path) -> None:
+    """The manifest's params approval is a driver pause, not a graph node."""
+    from loom.registry.loader import HitlSpec
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = ChainRunner()
+    gated = ANALYSIS.model_copy(update={"hitl": HitlSpec(approve_params=True)})
+    driver = make_driver(registry, runner, tmp_path, analysis=gated)
+
+    first = driver.run()
+
+    assert first.pending is not None
+    assert first.pending["type"] == "params"
+    assert first.pending["content"]["params"] == {}
+    assert first.values.get("active_plan") is None  # nothing compiled yet
+    assert runner.calls == []
+
+    second = driver.run(approved_type="params")
+
+    assert second.finished
+    assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
+
+
+def test_the_conclusion_gate_pauses_after_the_report_is_rendered(tmp_path: Path) -> None:
+    from loom.registry.loader import HitlSpec
+
+    registry = write_registry(tmp_path / "pipelines")
+    runner = ChainRunner()
+    gated = ANALYSIS.model_copy(update={"hitl": HitlSpec(approve_conclusion=True)})
+    driver = make_driver(registry, runner, tmp_path, analysis=gated)
+
+    first = driver.run()
+
+    assert first.pending is not None
+    assert first.pending["type"] == "conclusion"
+    assert "## Chain steps" in first.pending["content"]["report"]
+    assert first.finished is False
+
+    second = driver.run(approved_type="conclusion")
+
+    assert second.finished
+    assert second.values["report"] == first.pending["content"]["report"]
 
 
 def test_finalize_aggregates_every_step_trace_into_one_crate(tmp_path: Path) -> None:
