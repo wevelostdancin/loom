@@ -168,6 +168,10 @@ STEERABLE_STATUSES = frozenset({"running", "paused", "waiting_hitl"})
 #: How long rewind waits for the current drive to stop at a boundary.
 _REWIND_STOP_S = 30.0
 
+#: Extra drive workers beyond the compute concurrency: a conversation must
+#: still start while every pipeline slot is busy.
+_DIALOG_HEADROOM = 2
+
 #: Streaming deltas are coalesced into one durable event per window: a 1000
 #: chunk answer otherwise writes 1000 rows through the store's single writer
 #: lock. The UI sees the text with at most this latency.
@@ -651,7 +655,7 @@ class SessionRunnerService:
         llm: Any = None,
         execute_fn: Callable[[str, int], Any] | None = None,
         step_runner: StepRunner | None = None,
-        max_workers: int = 2,
+        max_workers: int | None = None,
         events: EventBus | None = None,
         trace_interval_s: float = _TRACE_INTERVAL_S,
     ) -> None:
@@ -662,9 +666,15 @@ class SessionRunnerService:
         self._injected_llm = llm
         self._injected_execute_fn = execute_fn
         self._injected_step_runner = step_runner
-        self._executor = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="loom-session"
+        # A drive owns one worker for its whole lifetime, and a Nextflow step
+        # keeps it for hours: the pool must cover the compute concurrency PLUS
+        # the conversations that would otherwise queue behind a long run.
+        workers = (
+            max_workers
+            if max_workers is not None
+            else max(2, int(config.nextflow.max_concurrent_runs) + _DIALOG_HEADROOM)
         )
+        self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="loom-session")
         self._futures: dict[str, Future] = {}
         self._step_log: dict[str, list[str]] = {}
         # PTC approval gates: the sandbox thread blocks here until a human

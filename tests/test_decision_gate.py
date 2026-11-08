@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+import yaml
 
 from loom.decision.gate import GatePolicy, SnapshotCheck, decide_plan
 from loom.decision.plan import (
@@ -14,6 +15,7 @@ from loom.decision.plan import (
     ReferenceOrigin,
     ReferenceRole,
 )
+from loom.decision.profiles import EnvelopeProfile, find_profile, load_profiles
 from loom.explore.models import Decision, DecisionAction, ReferenceTier, SequenceCompatibility
 from tests.plan_fixtures import make_attestation, make_plan, make_reference, snapshot
 
@@ -60,6 +62,63 @@ def experimental_plan(**overrides: object) -> ExecutionPlan:
     }
     fields.update(overrides)
     return make_plan(**fields)
+
+
+# --- validated envelopes beyond the built-in E. coli pack ---------------------
+
+
+def _profile(**overrides: object):
+    fields: dict[str, object] = {
+        "organism": "Oryza_sativa",
+        "assay": "wgs",
+        "validated": True,
+        "owner": "lab",
+        "known_good_run": "run-1",
+    }
+    fields.update(overrides)
+    return EnvelopeProfile(**fields)
+
+
+def test_a_validated_profile_admits_another_organism() -> None:
+    plan = experimental_plan(declared_organism="Oryza_sativa")
+
+    decision = decide(plan, policy=GatePolicy(profiles=(_profile(),)))
+
+    assert any("validated envelope profile" in reason for reason in decision.reasons)
+    assert not any("experimental bacterial envelope" in reason for reason in decision.reasons)
+
+
+def test_an_unvalidated_profile_changes_nothing() -> None:
+    plan = experimental_plan(declared_organism="Oryza_sativa")
+
+    decision = decide(plan, policy=GatePolicy(profiles=(_profile(validated=False),)))
+
+    assert any("experimental bacterial envelope" in reason for reason in decision.reasons)
+
+
+def test_a_profile_for_another_organism_changes_nothing() -> None:
+    plan = experimental_plan(declared_organism="Solanum_lycopersicum")
+
+    decision = decide(plan, policy=GatePolicy(profiles=(_profile(),)))
+
+    assert any("experimental bacterial envelope" in reason for reason in decision.reasons)
+
+
+def test_profiles_load_from_yaml(tmp_path) -> None:
+    path = tmp_path / "profiles.yaml"
+    path.write_text(
+        yaml.safe_dump([{"organism": "Oryza_sativa", "validated": True, "owner": "lab"}]),
+        encoding="utf-8",
+    )
+
+    profiles = load_profiles(path)
+
+    profile = find_profile(profiles, "Oryza sativa")
+    assert profile is not None and profile.validated
+
+
+def test_a_missing_profiles_file_means_no_profiles(tmp_path) -> None:
+    assert load_profiles(tmp_path / "missing.yaml") == ()
 
 
 def test_the_clean_ecoli_plan_is_auto() -> None:

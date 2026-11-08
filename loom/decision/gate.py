@@ -25,6 +25,7 @@ from loom.decision.plan import (
     is_ecoli,
     normalize_organism,
 )
+from loom.decision.profiles import EnvelopeProfile, find_profile
 from loom.explore.models import (
     Decision,
     DecisionAction,
@@ -41,9 +42,18 @@ POLICY_NAME = POLICY_VERSION
 
 @dataclass(frozen=True)
 class GatePolicy:
-    """The policy that decides; its version must match the plan and attestation."""
+    """The policy that decides; its version must match the plan and attestation.
+
+    Args:
+        policy_version: Version recorded on every decision.
+        profiles: Validated envelopes for organisms beyond the built-in E. coli
+            pack. A validated match admits that organism's WGS; every other
+            condition of the gate still applies. An empty tuple keeps the
+            historical behaviour (any other organism asks).
+    """
 
     policy_version: str = POLICY_NAME
+    profiles: tuple[EnvelopeProfile, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -149,11 +159,21 @@ def decide_plan(
         else:
             reasons.append("declared organism Escherichia coli")
     else:
-        block(
-            _Action.ASK,
-            "experimental_envelope",
-            "experimental bacterial envelope: one human confirmation is required before compute",
-        )
+        # A validated profile for this organism/assay is the one way past the
+        # experimental envelope: a human has already calibrated it and recorded
+        # the evidence. Every other condition below still applies.
+        profile = find_profile(policy.profiles, plan.declared_organism)
+        if profile is not None and profile.validated:
+            reasons.append(
+                f"validated envelope profile for {profile.organism} (owner {profile.owner or 'unrecorded'})"
+            )
+        else:
+            block(
+                _Action.ASK,
+                "experimental_envelope",
+                "experimental bacterial envelope: one human confirmation is required "
+                "before compute",
+            )
 
     # 4. Sequence compatibility (D2, condition 5).
     if plan.sequence_compatibility is SequenceCompatibility.COMPATIBLE:
