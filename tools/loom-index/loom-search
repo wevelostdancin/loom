@@ -19,7 +19,8 @@ fi
 export HF_HUB_OFFLINE=1
 
 case "${1:-}" in
-    build|stats) exec "$PY" "$TOOL" "$@" ;;   # build is explicit; stats must see real drift
+    build|stats|show) exec "$PY" "$TOOL" "$@" ;;   # build is explicit; stats must see real drift
+    search) exec "$PY" "$TOOL" search --refresh "${@:2}" ;;
 esac
 
 build_log="$("$PY" "$TOOL" build --if-stale 2>&1 >/dev/null)" || {

@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -57,6 +59,11 @@ EXCLUDE_DIRS = {
     "build",
     "runs",
     "loom_work",
+    "work",
+    "results",
+    ".uv-cache",
+    "uv-cache",
+    ".loom-index",
     ".DS_Store",
 }
 EXTS = {".py", ".ts", ".tsx", ".js", ".jsx", ".md", ".sql", ".yml", ".yaml", ".toml"}
@@ -188,7 +195,9 @@ def chunk_file(path_abs, root):
 
 def walk(root, path_filter=None):
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDE_DIRS)
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in EXCLUDE_DIRS and not d.startswith("loom_work")
+        )
         for fn in sorted(filenames):
             p = Path(dirpath) / fn
             if p.suffix not in EXTS or fn == ".DS_Store":
@@ -609,6 +618,21 @@ def _grep_fallback(root: Path, query: str) -> list[str]:
 
 def cmd_search(args):
     index_dir = Path(args.index).expanduser().resolve()
+    if getattr(args, "refresh", False):
+        with contextlib.suppress(Exception):
+            probe_db = connect(index_dir, write=False)
+            with closing(probe_db):
+                probe_root = index_root(probe_db, index_dir)
+            if probe_root is not None:
+                build_args = argparse.Namespace(
+                    root=str(probe_root),
+                    index=str(index_dir),
+                    force=False,
+                    if_stale=True,
+                    path_filter=None,
+                )
+                with build_lock(index_dir), contextlib.redirect_stdout(io.StringIO()):
+                    _build(build_args, probe_root, index_dir)
     db = connect(index_dir, write=False)
     root = index_root(db, index_dir)
     if root is not None and not args.no_stale_check:
@@ -823,6 +847,11 @@ def main(argv=None):
         action="store_true",
         dest="fallback_grep",
         help="print capped grep hits when the semantic match is not confident",
+    )
+    s.add_argument(
+        "--refresh",
+        action="store_true",
+        help="incrementally rebuild stale files in the same process before searching",
     )
     s.set_defaults(func=cmd_search)
 
