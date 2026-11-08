@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import uuid
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -261,8 +262,12 @@ def update_registry_entry(registry: Path, entry: ReferenceEntry, updates: dict[s
         # Write atomically: a launch re-reads this file on every attempt, and a
         # half-written registry must never surface as "invalid YAML".
         text = "\n".join(lines) + ("\n" if trailing_newline else "")
-        temporary = registry.with_name(f".{registry.name}.{os.getpid()}.tmp")
-        temporary.write_text(text, encoding="utf-8")
-        os.replace(temporary, registry)
+        temporary = registry.with_name(f".{registry.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        try:
+            temporary.write_text(text, encoding="utf-8")
+            os.replace(temporary, registry)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
         return
     raise ValueError(f"{entry_name(entry)}: entry not found in {registry}")

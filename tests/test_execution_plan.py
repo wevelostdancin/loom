@@ -25,6 +25,7 @@ from loom.execution.compiler import (
     pipeline_content_hash,
     validate_plan,
 )
+from loom.execution.executor import StepExecution
 from loom.execution.models import (
     ExecutionPlan,
     OutputContract,
@@ -36,6 +37,7 @@ from loom.execution.models import (
     ProposalStep,
     ReferenceSelector,
     ResourceRequest,
+    RunState,
     StepRun,
     StepStatus,
     seal_plan,
@@ -1736,6 +1738,77 @@ def test_a_reference_free_plan_still_compiles_after_a_registry_drop(
     plan = service.compile_single("demo")
 
     assert plan.steps[0].reference_sha256 is None
+
+
+class _OkRunner:
+    """A step runner that satisfies every declared output (no Nextflow)."""
+
+    def run(self, step: Any, inputs: Any, token: Any, *, run_id: str, work_dir: Path) -> Any:
+        work_dir = Path(work_dir)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        for output in step.outputs:
+            target = work_dir / output.glob
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("output\n", encoding="utf-8")
+        return StepExecution(state=RunState.SUCCEEDED, exit_code=0, work_dir=work_dir, pid=1)
+
+
+def test_execute_of_a_reference_free_plan_ignores_a_dropped_identity(
+    tmp_path: Path, registry_dir: Path, limits: PlanLimits
+) -> None:
+    """M3 on the execute path: a registry edit must not fail reference-free runs."""
+    write_pipeline(registry_dir, "demo")
+    registry = RegistryIndex(registry_dir)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    store.create_session("sess-1", source="interactive")
+    path = _registry_yaml(tmp_path, "b" * 64)  # the session identity is absent
+    service = PlanService(
+        store,
+        registry,
+        session_id="sess-1",
+        workspace=tmp_path,
+        read_roots=(tmp_path,),
+        limits=limits,
+        step_runner=_OkRunner(),
+        base_work_dir=tmp_path / "work",
+        owner_instance_id="owner",
+        boot_id="boot",
+        reference=REFERENCE,
+        references_path=path,
+    )
+    plan = service.compile_single("demo")
+    service.save(plan)
+
+    run = service.execute(plan)
+
+    assert run.status is PlanStatus.SUCCEEDED
+
+
+def test_an_unknown_pipeline_reports_its_own_error(
+    tmp_path: Path, registry_dir: Path, limits: PlanLimits
+) -> None:
+    """M3 nit: a typo must not be reported as a missing session reference."""
+    registry = RegistryIndex(registry_dir)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    store.create_session("sess-1", source="interactive")
+    path = _registry_yaml(tmp_path, "b" * 64)
+    service = PlanService(
+        store,
+        registry,
+        session_id="sess-1",
+        workspace=tmp_path,
+        read_roots=(tmp_path,),
+        limits=limits,
+        step_runner=None,
+        base_work_dir=tmp_path / "work",
+        owner_instance_id="owner",
+        boot_id="boot",
+        reference=REFERENCE,
+        references_path=path,
+    )
+
+    with pytest.raises(ValueError, match="is not in the registry"):
+        service.compile_single("nope")
 
 
 def test_plan_service_picks_up_a_reference_pinned_mid_session(

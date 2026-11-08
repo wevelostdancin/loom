@@ -77,14 +77,41 @@ def test_a_malformed_reference_registry_does_not_abort_the_prompt(
 ) -> None:
     """M4: the guide renders the problem; only a reference step fails."""
     registry = tmp_path / "pipelines"
-    registry.mkdir()
+    (registry / "demo").mkdir(parents=True)
+    (registry / "local").mkdir(parents=True)
+    (registry / "local" / "demo.nf").write_text("// demo\n", encoding="utf-8")
+    (registry / "demo" / "pipeline.yaml").write_text(
+        """\
+schema_version: 1
+name: demo
+version: 1.0.0
+description: Demo pipeline for the guide test.
+analysis_type: preprocessing
+organism_scope: []
+input_types: [fastq]
+reference_required: true
+nextflow:
+  pipeline: pipelines/local/demo.nf
+  revision: "v1"
+parameters: []
+thresholds: {}
+expected_outputs:
+  - name: summary
+    path: results/summary.tsv
+    format: tsv
+""",
+        encoding="utf-8",
+    )
     references = tmp_path / "references.yaml"
     references.write_text("- organism: [unclosed\n", encoding="utf-8")
     _config, _store, service = make_service(
         tmp_path, registry_path=str(registry), references_path=str(references)
     )
 
-    assert service._pipeline_guide({}) == ""
+    guide = service._pipeline_guide({})
+
+    assert "registry unreadable" in guide
+    assert "demo" in guide
 
 
 def test_tool_result_budget_scales_with_the_context_window(tmp_path: Path) -> None:

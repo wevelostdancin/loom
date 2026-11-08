@@ -311,10 +311,13 @@ class PlanService:
         return self._session_entry()
 
     def _pipeline_needs_reference(self, name: str) -> bool:
+        # An unknown pipeline is the compiler's error to report ("pipeline ...
+        # is not in the registry"), not a reference-resolution failure: saying
+        # "the session reference is gone" for a typo would hide the real cause.
         try:
             return bool(self._registry.get(name).reference_required)
         except KeyError:
-            return True
+            return False
 
     def _session_entry(self) -> ReferenceEntry | None:
         """The session entry, refreshed from the live registry after a pin.
@@ -411,7 +414,9 @@ class PlanService:
             self._registry,
             self._workspace,
             self._input_roots,
-            reference=self._session_entry(),
+            # A reference-free plan must execute even when the registry dropped
+            # the session identity: resolve the entry only when a step uses one.
+            reference=self._needed_session_entry([step.pipeline for step in plan.steps]),
             references=self._references(),
         )
         executor = PlanExecutor(
