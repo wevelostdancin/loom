@@ -168,6 +168,57 @@ STEERABLE_STATUSES = frozenset({"running", "paused", "waiting_hitl"})
 #: How long rewind waits for the current drive to stop at a boundary.
 _REWIND_STOP_S = 30.0
 
+#: Streaming deltas are coalesced into one durable event per window: a 1000
+#: chunk answer otherwise writes 1000 rows through the store's single writer
+#: lock. The UI sees the text with at most this latency.
+DELTA_FLUSH_INTERVAL_S = 0.05
+#: A chunk that pushes the buffer over this size flushes immediately.
+DELTA_FLUSH_CHARS = 512
+
+
+class _DeltaBuffer:
+    """Coalesce answer chunks into few durable events (spec §1.1, WP3).
+
+    push() appends to a per-session buffer and publishes one concatenated
+    event when the window elapses or the buffer grows past DELTA_FLUSH_CHARS;
+    flush() publishes whatever is left. The event contract is unchanged: every
+    published delta has a real seq and is stored, so replay stays correct.
+    """
+
+    def __init__(
+        self,
+        publish: Callable[[str], None],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        interval_s: float = DELTA_FLUSH_INTERVAL_S,
+        max_chars: int = DELTA_FLUSH_CHARS,
+    ) -> None:
+        self._publish = publish
+        self._clock = clock
+        self._interval_s = interval_s
+        self._max_chars = max_chars
+        self._text: list[str] = []
+        self._size = 0
+        self._last = 0.0
+
+    def push(self, text: str) -> None:
+        if not text:
+            return
+        self._text.append(text)
+        self._size += len(text)
+        if self._size >= self._max_chars or self._clock() - self._last >= self._interval_s:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self._text:
+            return
+        text = "".join(self._text)
+        self._text.clear()
+        self._size = 0
+        self._last = self._clock()
+        self._publish(text)
+
+
 #: Interaction kind of an admission ask, by its blocker (docs/pilot.md D10).
 _ADMISSION_KINDS = {
     "multiple_samples": "choice",
@@ -636,6 +687,11 @@ class SessionRunnerService:
         # registry itself. Locks are dropped at a terminal status.
         self._session_locks: dict[str, threading.Lock] = {}
         self._session_locks_guard = threading.Lock()
+        # Streaming answers are coalesced (spec §1.1): one SQLite row per
+        # window instead of one per provider chunk, so a long answer does not
+        # take the store's single writer lock a thousand times.
+        self._delta_buffers: dict[str, _DeltaBuffer] = {}
+        self._delta_lock = threading.Lock()
         # Plan ownership (spec §4.5): every RunRecord this process writes is
         # attributed to this instance and this boot. Task 8 replaces the pair
         # with the execution lease; Task 6a only needs the attribution.
@@ -2761,6 +2817,9 @@ class SessionRunnerService:
             return
         finally:
             code_tools.close()
+            # The model stopped streaming: publish the tail of the answer
+            # before any terminal event or pause is written.
+            self._flush_deltas(session_id)
         if result.stop.value == "paused":
             self._persist_agent_state(
                 session_id,
@@ -3394,8 +3453,29 @@ class SessionRunnerService:
         ).decide
 
     def _publish_delta(self, session_id: str, text_delta: str) -> None:
-        """One streaming answer chunk to the UI (spec §1.1); sink returns None."""
-        self.events.publish(session_id, "answer_delta", {"text_delta": text_delta})
+        """One streaming answer chunk, coalesced before it is stored (spec §1.1).
+
+        The sink returns None: the client renders the text, the durable row is
+        written by the buffer's flush (window or size), and _flush_deltas
+        drains the tail when the drive stops.
+        """
+
+        def emit(text: str) -> None:
+            self.events.publish(session_id, "answer_delta", {"text_delta": text})
+
+        with self._delta_lock:
+            buffer = self._delta_buffers.get(session_id)
+            if buffer is None:
+                buffer = _DeltaBuffer(emit)
+                self._delta_buffers[session_id] = buffer
+        buffer.push(text_delta)
+
+    def _flush_deltas(self, session_id: str) -> None:
+        """Publish the tail of a coalesced answer (drive end, pause, error)."""
+        with self._delta_lock:
+            buffer = self._delta_buffers.pop(session_id, None)
+        if buffer is not None:
+            buffer.flush()
 
     def _pause_for_profile(self, session_id: str, report: ProfileReport) -> None:
         """Manual mode: show the profile report and wait for the human (§3.3)."""
