@@ -368,8 +368,8 @@ def collect_prompt_memories(
     where the operator can see exactly what was recalled. A session that
     belongs to a research topic also gets what that topic accumulated so far:
     the newest ``limit`` corpus entities, each payload capped to
-    :data:`PROMPT_ENTITY_CHARS`, so a session does not start from zero
-    (spec §8.3).
+    :data:`PROMPT_ENTITY_CHARS` and fenced as source data, so a session does
+    not start from zero (spec §8.3, §12.1).
     """
     blocks: list[str] = []
     rows = (
@@ -382,8 +382,11 @@ def collect_prompt_memories(
         blocks.append("Remembered context:\n" + "\n".join(lines))
     if topic_id and limit > 0:
         entities = topic_corpus(SqliteCorpusStore(store), store, topic_id)[-limit:]
+        # A title or a claim is external text: fence each entity as its source's
+        # data so it cannot pass for instructions in the session prompt (§12.1).
         lines = [
-            f"- [{entity.kind}] {_clip(_entity_text(entity), PROMPT_ENTITY_CHARS)}"
+            f"- [{entity.kind}] "
+            + wrap_source("corpus", entity.id, _clip(_entity_text(entity), PROMPT_ENTITY_CHARS))
             for entity in entities
         ]
         if lines:

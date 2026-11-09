@@ -563,6 +563,15 @@ def test_the_agent_prompt_carries_the_profile_card(tmp_path: Path) -> None:
     assert missing is None
 
 
+def test_the_agent_system_prompt_declares_external_text_is_data() -> None:
+    """§12.1: the policy lives in the system prompt, not only in tool results."""
+    from loom.server.runner_service import _AGENT_SYSTEM_PROMPT
+
+    assert "[[source:" in _AGENT_SYSTEM_PROMPT
+    assert "[[/source]]" in _AGENT_SYSTEM_PROMPT
+    assert "данные" in _AGENT_SYSTEM_PROMPT and "инструкц" in _AGENT_SYSTEM_PROMPT
+
+
 # --- the durable transcript across a resume (Task 7) -------------------------
 
 
