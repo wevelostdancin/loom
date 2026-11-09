@@ -30,12 +30,24 @@ Three transports are accepted, with identical permissions:
 | Password session | `loom_login=<expires>.<signature>` (HttpOnly, SameSite=Lax) | the browser SPA after a username/password login |
 | Launch-link session | `loom_session=<opaque>` (HttpOnly, SameSite=Strict) | a `/#token=…` launch link, exchanged once via `POST /auth/session` |
 
-`GET /health` and `GET /ready` are always open. Everything else requires one of the transports when a
-credential is configured (`LOOM_API_TOKEN` and/or `~/.loom/auth.json`); a missing or wrong credential
-returns `401`.
+`GET /health` and `GET /ready` are always open, and so are the login routes (`/auth/me`,
+`/auth/login`, `/auth/session`, `/auth/logout`), the read-only share pages (`/share/*`) and — in a
+password-only deployment, i.e. without `LOOM_API_TOKEN` — the interactive docs (`/docs`, `/redoc`,
+`/openapi.json`). Every other API route requires one of the transports when a credential is configured
+(`LOOM_API_TOKEN` and/or `~/.loom/auth.json`); a missing or wrong credential returns `401` — unless the
+caller is loopback, which never needs one (next paragraph). The static shell of the web UI is served
+open as well, so a browser can load the login form; it carries no data.
 
 **Loopback is open.** A request from `127.0.0.1` or `::1` needs no credential at all (spec §3.2), so
 the operator's own machine works without a login. Only a network client has to authenticate.
+
+**A same-host reverse proxy can defeat the loopback rule.** The check uses the client address uvicorn
+reports, and uvicorn trusts `X-Forwarded-For` from a loopback peer (`FORWARDED_ALLOW_IPS` defaults to
+`127.0.0.1,::1`). A proxy that forwards the header therefore keeps the real address and the login
+requirement, but one that does not — a bare TLS/TCP forwarder, or nginx without
+`proxy_set_header X-Forwarded-For` — makes every external client arrive from `127.0.0.1`: all of them
+get open mode and skip the credential check. Do not deploy Loom behind such a proxy unless it forwards
+the client address or authenticates the caller itself.
 
 **Password login.** Set the password once with `loom set-password` (it writes `~/.loom/auth.json`, an
 scrypt hash, mode 0600). `loom serve` generates a one-time password and prints it once when that file

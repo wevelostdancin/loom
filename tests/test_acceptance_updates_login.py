@@ -69,6 +69,9 @@ REMOTE = ("10.0.0.5", 4242)
 #: Seconds to wait for the delayed browser-open timer (fires 0.8 s after bind).
 _TIMER_WAIT_S = 3.0
 
+#: Where ``acceptance_update_app`` keeps the database the server really serves.
+LIVE_DB = Path("server") / "loom.db"
+
 
 # ---------------------------------------------------------------------------
 # Git fixtures: a checkout with a bare origin, as on the operator's second PC
@@ -167,6 +170,27 @@ def _wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> None:
         time.sleep(0.01)
 
 
+def _live_db_state(db_path: Path) -> tuple[list[tuple[str, str]], int | None]:
+    """Read the served SQLite file: its session rows and its schema version.
+
+    The acceptance criteria are about the *live* database ("SQLite and the
+    artifacts are intact" after an update, "nothing was changed" on a refusal),
+    so the assertions re-read the file the server writes instead of trusting the
+    HTTP layer or the pre-update snapshot.
+    """
+    connection = sqlite3.connect(db_path)
+    try:
+        rows = connection.execute(
+            "SELECT session_id, status FROM sessions ORDER BY session_id"
+        ).fetchall()
+        version = connection.execute("SELECT version FROM schema_version WHERE id = 1").fetchone()
+    finally:
+        connection.close()
+    return [(str(session_id), str(status)) for session_id, status in rows], (
+        int(version[0]) if version is not None else None
+    )
+
+
 # ---------------------------------------------------------------------------
 # Criterion 1: bare ``loom`` is the launcher (server up, browser open, UI works)
 # ---------------------------------------------------------------------------
@@ -227,7 +251,7 @@ def acceptance_update_app(
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("LOOM_SOURCE", "OpenAI")
     monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0")
-    db_path = tmp_path / "server" / "loom.db"
+    db_path = tmp_path / LIVE_DB
     db_path.parent.mkdir(parents=True, exist_ok=True)
     config = graph_config(tmp_path, db_path=str(db_path), update_check_interval_s=0)
     app = create_app(config)
@@ -259,6 +283,9 @@ def test_criterion_2_button_backs_up_fast_forwards_and_restarts(
     artifact.parent.mkdir(parents=True, exist_ok=True)
     artifact.write_text("artifacts survive the update\n", encoding="utf-8")
     app.state.store.create_session("s1", source="test")
+    db_path = tmp_path / LIVE_DB
+    before_db = _live_db_state(db_path)
+    assert [session_id for session_id, _status in before_db[0]] == ["s1"]
     client = TestClient(app, client=LOCAL)
     before = _git(work, "rev-parse", "HEAD")
 
@@ -300,6 +327,12 @@ def test_criterion_2_button_backs_up_fast_forwards_and_restarts(
     assert artifact.read_text(encoding="utf-8") == "artifacts survive the update\n"
     assert client.get("/sessions").status_code == 200
 
+    # The live database is intact: the same session row and schema version are
+    # there after the update (only the pre-update snapshot was read so far).
+    after_db = _live_db_state(db_path)
+    assert after_db == before_db
+    assert len(after_db[0]) == 1
+
     # The restart is requested through the wrapper seam (scripts/loom-serve.sh
     # or systemd starts the new code), not executed in the test.
     _wait_until(lambda: bool(exits))
@@ -326,6 +359,9 @@ def test_criterion_3_dirty_tree_and_diverged_branch_are_refused_untouched(
     app, exits = acceptance_update_app
     work = update_checkout
     app.state.store.create_session("s1", source="test")
+    db_path = tmp_path / LIVE_DB
+    before_db = _live_db_state(db_path)
+    assert [session_id for session_id, _status in before_db[0]] == ["s1"]
     client = TestClient(app, client=LOCAL)
     _push_remote_commit(work)
     before = _git(work, "rev-parse", "HEAD")
@@ -344,6 +380,8 @@ def test_criterion_3_dirty_tree_and_diverged_branch_are_refused_untouched(
     assert not (tmp_path / "runs" / "backups").exists()
     assert exits == []
     assert app.state.draining is False
+    # The served database was not touched by the refusal either.
+    assert _live_db_state(db_path) == before_db
 
     # A clean tree that cannot fast-forward: one local and one remote commit.
     (work / "README.md").write_text("one\n", encoding="utf-8")
@@ -368,6 +406,8 @@ def test_criterion_3_dirty_tree_and_diverged_branch_are_refused_untouched(
     assert app.state.draining is False
     # The database keeps serving: the refusal did not take the server down.
     assert client.get("/sessions").status_code == 200
+    # ... and the diverged refusal left the live database exactly as it was.
+    assert _live_db_state(db_path) == before_db
 
 
 # ---------------------------------------------------------------------------
@@ -594,6 +634,44 @@ def test_docker_deployment_hides_the_button_and_refuses_the_update(
 # ---------------------------------------------------------------------------
 
 
+def _markdown_section(text: str, heading: str) -> str:
+    """Body of one Markdown section: up to the next heading of the same level.
+
+    The documentation assertions are scoped to the section that must carry the
+    claim, so a snippet sitting in an unrelated paragraph cannot satisfy them (a
+    ``uv tool install .`` in the Windows bullet is not the install guide, and a
+    ``docker compose build --pull`` in the update section is not the container
+    runbook).
+    """
+    lines = text.splitlines()
+    pattern = re.compile(rf"^(#{{1,6}}) {re.escape(heading)}$")
+    in_fence = False
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        match = pattern.match(line)
+        if match is None:
+            continue
+        level = len(match.group(1))
+        body: list[str] = []
+        fence = False
+        for following in lines[index + 1 :]:
+            if following.lstrip().startswith("```"):
+                fence = not fence
+                body.append(following)
+                continue
+            if not fence:
+                next_heading = re.match(r"^(#{1,6}) ", following)
+                if next_heading is not None and len(next_heading.group(1)) <= level:
+                    break
+            body.append(following)
+        return "\n".join(body)
+    raise AssertionError(f"missing Markdown section {heading!r}")
+
+
 def test_deployment_docs_cover_the_launcher_login_and_update_contract() -> None:
     """README, docs/api.md and .env.example describe exactly what ships."""
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
@@ -601,31 +679,43 @@ def test_deployment_docs_cover_the_launcher_login_and_update_contract() -> None:
     env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
 
     # Native install → bare `loom` → password login → updates → restart wrapper.
-    for snippet in (
-        "uv tool install .",
-        "loom set-password",
-        "loom update",
-        "scripts/loom-serve.sh",
-        "LOOM_OPEN_BROWSER",
-        "WSL2",
-        "docker compose build --pull",
-    ):
-        assert snippet in readme, snippet
+    install = _markdown_section(readme, "Install and start")
+    for snippet in ("uv tool install .", "LOOM_OPEN_BROWSER", "scripts/loom-serve.sh"):
+        assert snippet in install, snippet
+    # The update button only restarts anything when a wrapper owns the process.
+    assert "restart wrapper" in install.lower(), "the wrapper caveat is missing"
+
+    login = _markdown_section(readme, "Password login")
+    assert "loom set-password" in login
+
+    updates = _markdown_section(readme, "Updates: button and CLI")
+    for snippet in ("loom update", "scripts/loom-serve.sh", "Restart=always"):
+        assert snippet in updates, snippet
+
+    windows = _markdown_section(readme, "Windows")
+    assert "WSL2" in windows
+    assert "Docker Desktop" in windows
+
+    container_ops = _markdown_section(readme, "Day-2 container operations")
+    assert "docker compose build --pull" in container_ops
+
+    # A same-host reverse proxy makes every client look local: the guide says so.
+    security = _markdown_section(readme, "Security model")
+    assert "reverse proxy" in security.lower()
+
     # The system and login endpoints are in the API reference.
-    for path in (
-        "/system/version",
-        "/system/update-check",
-        "/system/drain",
-        "/system/update",
-        "/auth/login",
-        "/auth/logout",
-        "/auth/me",
-    ):
-        assert path in api_doc, path
+    system_doc = _markdown_section(api_doc, "System endpoints")
+    for path in ("/system/version", "/system/update-check", "/system/drain", "/system/update"):
+        assert path in system_doc, path
+    auth_endpoints = _markdown_section(api_doc, "Authentication endpoints")
+    for path in ("/auth/login", "/auth/logout", "/auth/me"):
+        assert path in auth_endpoints, path
     # Bearer stays the machine path and the password cookie the browser one.
-    assert "Bearer" in api_doc
-    assert "HttpOnly" in api_doc
-    assert "Retry-After" in api_doc
+    auth_doc = _markdown_section(api_doc, "Authentication")
+    assert "Bearer" in auth_doc
+    assert "HttpOnly" in auth_doc
+    assert "Retry-After" in auth_doc
+    assert "reverse proxy" in auth_doc.lower()
     # The new knobs are in the example environment file.
     for name in (
         "LOOM_AUTH_FILE",

@@ -377,17 +377,25 @@ database, fast-forward the checkout and exit for the restart wrapper.
 
 ```bash
 git clone <your-repo-url> loom && cd loom
-uv tool install ".[llm-anthropic]"      # puts `loom` on PATH; pick your provider extra
+uv tool install .                       # puts `loom` on PATH
 loom                                    # start the server and open http://127.0.0.1:8000/
 ```
 
-`loom` without a subcommand is `loom serve` plus the browser: the server binds `127.0.0.1:8000` and the
-web UI opens shortly after the bind. `loom --help` still lists the subcommands. For a server
-deployment keep the browser closed:
+`uv tool install .` installs the base package; add your provider extra to the same command, e.g.
+`uv tool install ".[llm-anthropic]"` (the provider table in [Requirements](#requirements) names each
+extra). `loom` without a subcommand is `loom serve` plus the browser: the server binds
+`127.0.0.1:8000` and the web UI opens shortly after the bind. `loom --help` still lists the
+subcommands. For a server deployment keep the browser closed:
 
 ```bash
 loom serve --host 0.0.0.0 --port 8000 --no-open    # or LOOM_OPEN_BROWSER=0
 ```
+
+**The update button needs a restart wrapper.** A successful `POST /system/update` pulls the new code
+and then stops the process; it never starts a replacement itself. Started as a bare `loom` or
+`loom serve`, the server stays down after the button succeeds and you have to start it again by hand.
+Run it under `scripts/loom-serve.sh` or a systemd unit with `Restart=always` (both recipes are in
+[Updates: button and CLI](#updates-button-and-cli)) when the button should finish the job.
 
 `loom serve` serves a built SPA from `webapp/dist`; build it once with
 `npm --prefix webapp ci && npm --prefix webapp run build`. Without it the API still works and `/`
@@ -396,8 +404,8 @@ the platform sandbox is available, whether the checkout has an `origin` to updat
 login is configured.
 
 **Updatable server.** The update pipeline pulls the checkout and runs `uv sync --frozen` in it, then
-restarts the process. Run the server from the checkout's own virtualenv so the restarted process is
-the new code, and put that virtualenv first on `PATH` for the restart wrapper:
+exits so the restart wrapper starts the new code. Run the server from the checkout's own virtualenv so
+the restarted process is the new code, and put that virtualenv first on `PATH` for the wrapper:
 
 ```bash
 uv sync --frozen --extra dev --extra web --extra llm-openai --extra llm-anthropic --extra provenance
@@ -448,7 +456,9 @@ the same `scripts/update.sh`:
    `uv sync --frozen --extra llm-anthropic`.
 
 Then the server stops and the wrapper starts the new code. The banner also updates: `/system/version`
-reports the new `commit`.
+reports the new `commit`. Without such a wrapper the update still succeeds, but the process stays down
+until it is started again by hand (see the warning in
+[Install and start](#install-and-start)).
 
 `loom update [--skip-drain]` does the same from a terminal and must be run from the checkout
 (`scripts/update.sh` is resolved relative to the working directory). The restart is the wrapper's job:
@@ -1193,7 +1203,12 @@ artifact tree.
   single-user password (`~/.loom/auth.json`) is the browser path. A missing or wrong credential returns
   `401`.
 - **Loopback is open** — a request from `127.0.0.1`/`::1` needs no credential, so the operator's laptop
-  works with no login at all. Only network clients authenticate.
+  works with no login at all. Only network clients authenticate. The check uses the client address
+  uvicorn reports, and uvicorn trusts `X-Forwarded-For` from a loopback peer: a same-host reverse proxy
+  that forwards the header keeps the real address (and the login), while one that does not — a bare
+  TLS/TCP forwarder, or nginx without `proxy_set_header X-Forwarded-For` — makes every external client
+  look local and hands it open mode. Do not put Loom behind such a proxy unless it forwards the client
+  address or authenticates the caller itself.
 - **Fail-closed binds** — `loom serve` refuses a non-loopback bind unless a bearer token or a password
   file exists, because an unauthenticated API exposes code execution and Nextflow launches.
   `LOOM_ALLOW_INSECURE_BIND=1` is a throwaway-local escape hatch that logs a warning. Compose passes
