@@ -9,17 +9,19 @@ a kernel process, a network or a writable path outside the session workspace.
 from __future__ import annotations
 
 import hashlib
+import time
 from collections.abc import Callable, Generator
 from pathlib import Path
+from typing import Any, cast
 
 import nbformat
 import pytest
 
 from loom.agent.budget import Budget
 from loom.agent.tools.base import ToolRegistry
-from loom.agent.tools.notebook import NotebookTools
+from loom.agent.tools.notebook import MAX_READ_CHARS, NotebookTools
 from loom.core.execution import ExecutionContext
-from loom.core.sandbox import SandboxPolicy
+from loom.core.sandbox import SandboxPolicy, SandboxResponse
 from loom.corpus.store import SqliteCorpusStore
 from loom.provenance.artifacts import LocalStore
 from loom.server.store import SessionStore
@@ -149,6 +151,8 @@ def test_run_executes_cells_and_stores_outputs(tmp_path: Path, store: SessionSto
     outputs = nb.cells[0].outputs
     assert any(output.output_type == "stream" and "value 4" in output.text for output in outputs)
     assert nb.cells[0].execution_count == 1
+    # print() returns None: a None value is never an execute_result (as in Jupyter).
+    assert all(output.output_type != "execute_result" for output in outputs)
 
     # The executed notebook is the artifact: the same bytes a human opens.
     stored = artifacts.read_bytes(result.artifacts[0])
@@ -269,3 +273,125 @@ def test_magics_sh_and_pip_disabled(tmp_path: Path, store: SessionStore) -> None
     # Nothing ran: the notebook still carries no outputs.
     nb = nbformat.read(notebook_path(tmp_path), as_version=4)
     assert all(not cell.get("outputs") for cell in nb.cells)
+
+
+def test_read_caps_the_whole_answer(tmp_path: Path, store: SessionStore) -> None:
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    source = "print('" + "x" * 1_500 + "')"
+    for _ in range(20):
+        assert tools.edit({"path": "lab.ipynb", "op": "add", "source": source}).ok
+
+    read = tools.read({"path": "lab.ipynb"})
+
+    assert read.ok, read.error
+    # Per-cell clipping alone would pour 20 cells into the model's context.
+    assert len(read.output) <= MAX_READ_CHARS + 300
+    assert "more cell(s) not shown" in read.output
+    assert read.data["cells"] == 20
+    # The cap never hides a cell the caller asked for by index.
+    one = tools.read({"path": "lab.ipynb", "cell": 19})
+    assert one.ok and "xxxx" in one.output
+
+
+class _RecordingSandbox:
+    """A stand-in sandbox that records the timeout each cell was granted."""
+
+    def __init__(self, delay: float) -> None:
+        self.delay = delay
+        self.timeouts: list[int] = []
+
+    def run(self, code: str, timeout_s: float = 600) -> SandboxResponse:
+        self.timeouts.append(int(timeout_s))
+        time.sleep(self.delay)
+        return SandboxResponse(output="", plots=[], exit_code=0)
+
+    def close(self) -> None:
+        pass
+
+
+class _RecordingContext(ExecutionContext):
+    """An execution context whose kernel is :class:`_RecordingSandbox`."""
+
+    def __init__(self, sandbox: _RecordingSandbox) -> None:
+        super().__init__(SandboxPolicy())
+        self._recording = sandbox
+
+    def sandbox(self) -> Any:
+        return self._recording
+
+
+def test_run_deadline_is_shared_by_every_cell(tmp_path: Path, store: SessionStore) -> None:
+    sandbox = _RecordingSandbox(delay=1.5)
+    tools = make_tools(
+        tmp_path, store=store, timeout_s=2, factory=lambda: _RecordingContext(sandbox)
+    )
+    tools.create({"path": "lab.ipynb"})
+    for _ in range(3):
+        assert tools.edit({"path": "lab.ipynb", "op": "add", "source": "print('tick')"}).ok
+
+    started = time.monotonic()
+    result = tools.run_notebook({"path": "lab.ipynb"})
+    elapsed = time.monotonic() - started
+
+    # Three cells must not each receive the whole two-second cap: the first
+    # gets the cap, the second only what is left, the third never starts.
+    assert sandbox.timeouts == [2, 1]
+    assert elapsed < 4.5
+    assert not result.ok
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    assert any(output.output_type == "error" for output in nb.cells[2].outputs)
+
+
+def test_run_saves_execute_result(tmp_path: Path, store: SessionStore) -> None:
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "{'answer': 42}"})
+
+    result = tools.run_notebook({"path": "lab.ipynb"})
+
+    assert result.ok, result.error
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    results = [output for output in nb.cells[0].outputs if output.output_type == "execute_result"]
+    assert results
+    assert "42" in results[0].data["text/plain"]
+    assert results[0].execution_count == 1
+    # The transport marker is not part of the record.
+    assert "__loom" not in results[0].data["text/plain"]
+    assert "__loom" not in result.output
+    assert "1 cell result(s)" in result.output
+    assert "42" in tools.read({"path": "lab.ipynb"}).output
+
+    # A run whose only output is the value still hangs the corpus record.
+    kinds = {entity.kind for entity in SqliteCorpusStore(store).by_session("s1")}
+    assert {"algorithm", "experiment_note"} <= kinds
+
+
+def test_corpus_attachment_failure_is_reported(tmp_path: Path, store: SessionStore) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+    tools = NotebookTools(
+        ToolRegistry(),
+        workspace=workspace,
+        sandbox_factory=lambda: ExecutionContext(
+            SandboxPolicy(read_roots=(tmp_path,), workspace=workspace)
+        ),
+        artifacts=LocalStore(tmp_path / "runs"),
+        corpus=cast(SessionStore, object()),
+        session_id="s1",
+        budget=Budget(max_wall_minutes=10),
+        timeout_s=60,
+    )
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "print('kept', 1)"})
+
+    result = tools.run_notebook({"path": "lab.ipynb"})
+
+    # The run itself succeeded and its notebook is stored; what failed is the
+    # corpus link, and §8.4 says that is never silent.
+    assert result.ok, result.error
+    assert result.artifacts
+    assert "corpus attachment failed" in result.output
+    assert "corpus attachment failed" in result.summary
+    assert result.data["attach_error"]
+    assert result.data["attached"] == []
