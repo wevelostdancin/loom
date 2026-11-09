@@ -28,7 +28,7 @@ import { streamGlobal } from "./lib/sse";
 import { useHotkeys } from "./lib/useHotkeys";
 import { useMediaQuery } from "./lib/useMediaQuery";
 import { useResizable } from "./lib/useResizable";
-import { actions, authMode, useAppState } from "./store/appStore";
+import { actions, authMode, shellUnlocked, useAppState } from "./store/appStore";
 import { ArtifactsPanel } from "./views/ArtifactsPanel";
 import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
@@ -164,28 +164,33 @@ export function App() {
     void actions.boot();
   }, []);
 
+  // The shell's background work runs behind a session and behind loopback
+  // open mode; only the password card has nothing to refresh yet. Gating on
+  // `authenticated` alone skipped both effects on the open-mode dev server.
+  const unlocked = shellUnlocked(state.auth);
+
   // The HITL inbox must reflect runs that start waiting elsewhere (another
   // tab, the CLI). A cross-session stream makes the badge instant; a slow
   // poll stays as the fallback for a dropped stream or an old server that
   // does not have /events/global yet.
   useEffect(() => {
-    if (!state.auth?.authenticated) return;
+    if (!unlocked) return;
     const stop = streamGlobal(() => void actions.refreshInbox());
     const timer = window.setInterval(() => void actions.refreshInbox(), 60_000);
     return () => {
       stop();
       window.clearInterval(timer);
     };
-  }, [state.auth?.authenticated]);
+  }, [unlocked]);
 
   // Update check: once when the shell opens, then every six hours. A failed
   // check is silent — an older server has no `/system/*` and shows no banner.
   useEffect(() => {
-    if (!state.auth?.authenticated) return;
+    if (!unlocked) return;
     void actions.refreshUpdateCheck();
     const timer = window.setInterval(() => void actions.refreshUpdateCheck(), 6 * 60 * 60 * 1000);
     return () => window.clearInterval(timer);
-  }, [state.auth?.authenticated]);
+  }, [unlocked]);
 
   useEffect(() => {
     return () => {

@@ -280,6 +280,17 @@ export function authMode(auth: AuthMe | null): AuthMode {
   return "password";
 }
 
+/**
+ * Whether the shell's background work (the global event stream and the update
+ * check) may start. It hangs on `authMode`, not on `authenticated`: loopback
+ * answers `authenticated: false, open_mode: true`, and gating on
+ * `authenticated` alone left the main development path without a stream and
+ * without update checks.
+ */
+export function shellUnlocked(auth: AuthMe | null): boolean {
+  return authMode(auth) !== "password";
+}
+
 function isTerminal(status: SessionStatus | undefined): boolean {
   return status === "done" || status === "failed" || status === "refused" || status === "cancelled";
 }
@@ -437,7 +448,8 @@ export const actions = {
       const auth = await api.me();
       set({ auth, booted: true });
       // The open-mode card waits for "Продолжить": the server already accepts
-      // loopback requests, so nothing is fetched behind a sign-in screen.
+      // loopback requests, so no shell data is fetched behind a sign-in
+      // screen (only the App-level update check and inbox stream run).
       if (authMode(auth) !== "session") return;
       await actions.refreshSessions();
       void actions.refreshInbox();

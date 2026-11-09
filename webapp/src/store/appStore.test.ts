@@ -259,6 +259,53 @@ describe("loopback open mode", () => {
     vi.restoreAllMocks();
   });
 
+  it("starts the shell's background work in open mode too", async () => {
+    const { shellUnlocked } = await import("./appStore");
+    // App.tsx gates the global stream and the update check on this predicate.
+    // A loopback dev server answers `authenticated: false, open_mode: true`
+    // (spec §3.2), so gating on `authenticated` alone left the main dev path
+    // with no update check and no stream at all.
+    expect(
+      shellUnlocked({
+        ok: true,
+        authenticated: false,
+        open_mode: true,
+        auth_required: false,
+        username: null,
+      }),
+    ).toBe(true);
+    // Both open-mode answers start the work, and so does a real session.
+    expect(
+      shellUnlocked({
+        ok: true,
+        authenticated: true,
+        open_mode: true,
+        auth_required: false,
+        username: null,
+      }),
+    ).toBe(true);
+    expect(
+      shellUnlocked({
+        ok: true,
+        authenticated: true,
+        open_mode: false,
+        auth_required: false,
+        username: "alice",
+      }),
+    ).toBe(true);
+    // Behind the password card there is no shell to refresh yet.
+    expect(shellUnlocked(null)).toBe(false);
+    expect(
+      shellUnlocked({
+        ok: true,
+        authenticated: false,
+        open_mode: false,
+        auth_required: true,
+        username: null,
+      }),
+    ).toBe(false);
+  });
+
   it("reads open_mode and auth_required instead of demanding a password", async () => {
     const { authMode } = await import("./appStore");
     expect(authMode(null)).toBe("password");
