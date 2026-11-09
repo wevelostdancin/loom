@@ -32,6 +32,7 @@ import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -86,6 +87,7 @@ from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
 from loom.server.pilot import build_pilot_public_router, build_pilot_router
 from loom.server.runner_service import STEERABLE_STATUSES, SessionRunnerService
 from loom.server.store import SessionStore
+from loom.server.update import UpdateCheck, UpdateOps, check_for_update
 from loom.server.web_ui import (
     MAX_SEQ,
     SESSION_COOKIE,
@@ -273,6 +275,29 @@ class ReadyResponse(BaseModel):
     llm: str
     sqlite: str
     minio: str = "not_configured"  # TODO: MinIO health check — Этап 1
+
+
+class VersionResponse(BaseModel):
+    """What this deployment runs (spec §2.1); no secrets."""
+
+    version: str
+    commit: str | None = None
+    started_at: str
+    #: "native" (a git checkout) or "docker" (the container cannot self-update).
+    deploy: str
+
+
+class UpdateCheckResponse(BaseModel):
+    """Result of the read-only ``git ls-remote`` probe (spec §2.1); no secrets."""
+
+    update_available: bool
+    behind_count: int
+    remote_commit: str | None = None
+    local_commit: str | None = None
+    remote_date: str | None = None
+    checked_at: str
+    #: False in a container deployment: the UI shows the command instead.
+    ui_update_supported: bool
 
 
 class PipelineListResponse(BaseModel):
@@ -952,6 +977,10 @@ def create_app(
     # The service owns the one runtime: the agent loop drives interactive
     # same plan executor, so there is no launcher to inject (spec §4).
     app.state.service = service or SessionRunnerService(app.state.store, app.state.config)
+    # When this process came up — "/system/version" answers "what do I run".
+    app.state.started_at = datetime.now(UTC).isoformat()
+    # Read-only git probes for /system/*; tests replace this with a fake.
+    app.state.update_ops = UpdateOps(ui_update_supported=app_config.deploy_kind != "docker")
 
     # Optional bearer-token auth (audit fix #1): the token is read once at app
     # creation from ``LoomConfig.api_token`` (env override ``LOOM_API_TOKEN``).
@@ -1157,6 +1186,38 @@ def create_app(
         names). Protected by the bearer token like the other endpoints.
         """
         return Response(content=render_metrics(app.state.store), media_type=METRICS_CONTENT_TYPE)
+
+    # -- system: version and update check (spec §2.1) -------------------------
+
+    @app.get("/system/version", response_model=VersionResponse, dependencies=secure)
+    def system_version() -> VersionResponse:
+        """Which build this process runs, and how it is deployed."""
+        return VersionResponse(
+            version=__version__,
+            commit=app.state.update_ops.local_head(),
+            started_at=app.state.started_at,
+            deploy=app.state.config.deploy_kind,
+        )
+
+    @app.get("/system/update-check", response_model=UpdateCheckResponse, dependencies=secure)
+    def system_update_check() -> UpdateCheckResponse:
+        """Whether ``origin/main`` has moved ahead of this checkout.
+
+        The probe is cached for ``update_check_interval_s`` so the UI can poll
+        it on open without one ``git ls-remote`` per request.
+        """
+        check: UpdateCheck = check_for_update(
+            app.state.update_ops, app.state.config.update_check_interval_s
+        )
+        return UpdateCheckResponse(
+            update_available=check.update_available,
+            behind_count=check.behind_count,
+            remote_commit=check.remote_commit,
+            local_commit=check.local_commit,
+            remote_date=check.remote_date,
+            checked_at=check.checked_at,
+            ui_update_supported=check.ui_update_supported,
+        )
 
     # -- registry ------------------------------------------------------------
 

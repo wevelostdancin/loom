@@ -267,6 +267,13 @@ class LoomConfig:
     #: it adds a QC run and a human decision for borderline data).
     preflight_qc: bool = False
 
+    # -- Deployment / updates (spec §2) --------------------------------------
+    #: "native" (a git checkout that can update itself) or "docker" (the
+    #: container cannot rebuild itself, so the UI hides the update button).
+    deploy_kind: str = "native"
+    #: How long ``/system/update-check`` caches its git probe (seconds).
+    update_check_interval_s: int = 21600
+
     def __post_init__(self) -> None:
         """Load any environment variable overrides if they exist."""
         # Check for environment variable overrides (optional)
@@ -518,6 +525,15 @@ class LoomConfig:
                 "yes",
                 "on",
             }
+        env_deploy = os.getenv("LOOM_DEPLOY")
+        if env_deploy:
+            deploy_kind = env_deploy.strip().lower()
+            if deploy_kind not in {"native", "docker"}:
+                raise ValueError(f"LOOM_DEPLOY must be 'native' or 'docker', got {env_deploy!r}")
+            self.deploy_kind = deploy_kind
+        env_update_interval = os.getenv("LOOM_UPDATE_CHECK_INTERVAL_S")
+        if env_update_interval:
+            self.update_check_interval_s = int(env_update_interval)
         # Fail at config load, not mid-session: a typo in the effect list would
         # otherwise turn every agent session into a startup error.
         effects = {"read", "write", "compute", "network", "shell"}

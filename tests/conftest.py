@@ -44,6 +44,8 @@ _ENV_VARS_TO_ISOLATE: tuple[str, ...] = (
     "LOOM_SANDBOX_ALLOW_SHELL",
     "LOOM_SANDBOX_MEMORY_MB",
     "LOOM_PREFLIGHT_QC",
+    "LOOM_DEPLOY",
+    "LOOM_UPDATE_CHECK_INTERVAL_S",
     # Agent tool-output budget (loom/core/config.py).
     "LOOM_AGENT_CONTEXT_TOKENS",
     # LLM factory / provider credentials (loom/llm/factory.py, server/api.py).

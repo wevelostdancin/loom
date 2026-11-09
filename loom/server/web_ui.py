@@ -77,6 +77,7 @@ _API_PREFIXES = (
     "pilot",
     "share",
     "assistant",
+    "system",
 )
 
 
