@@ -178,6 +178,11 @@ FACT_KINDS = frozenset(
         # Task 1: one corpus attachment (claim/algorithm/experiment note) with
         # its entity id and provenance, written in the same transaction.
         "corpus_attach",
+        # Task 4: a durable research insight distilled at session end, and a
+        # reference to one corpus entity that session attached ({"entity_id",
+        # "kind"}), so the next session can follow an insight to its evidence.
+        "domain_insight",
+        "corpus_ref",
         # Task 2: the research topic a session belongs to (spec §4.1). Append-
         # only, so moving a session keeps the previous link readable.
         "topic_id",
