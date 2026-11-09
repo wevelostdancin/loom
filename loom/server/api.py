@@ -1204,7 +1204,8 @@ def create_app(
         """Whether ``origin/main`` has moved ahead of this checkout.
 
         The probe is cached for ``update_check_interval_s`` so the UI can poll
-        it on open without one ``git ls-remote`` per request.
+        it on open without one ``git ls-remote`` (plus the lazy ``git fetch``
+        that supplies the commit count and date) per request.
         """
         check: UpdateCheck = check_for_update(
             app.state.update_ops, app.state.config.update_check_interval_s

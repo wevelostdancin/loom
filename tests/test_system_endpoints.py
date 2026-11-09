@@ -1,13 +1,15 @@
 """Tests for ``/system/version`` and ``/system/update-check`` (spec §2.1).
 
-The update probe is a replaceable seam: every test scripts the git operations
-instead of running them, so nothing here touches the network or the real
-remote. The cache is exercised through the injectable clock — no sleeps.
+The update probe is a replaceable seam: most tests script the git operations
+instead of running them. The lazy ``git fetch`` is additionally covered against
+a real local bare repository (``file://``-style remote), so no test reaches the
+network. The cache is exercised through the injectable clock — no sleeps.
 """
 
 from __future__ import annotations
 
 import itertools
+import shutil
 import subprocess
 from collections.abc import Callable, Iterator
 from datetime import datetime
@@ -46,6 +48,7 @@ class FakeUpdateOps(UpdateOps):
         self._behind = behind
         self.local_calls = 0
         self.remote_calls = 0
+        self.behind_calls = 0
 
     def local_head(self) -> str | None:
         self.local_calls += 1
@@ -56,6 +59,7 @@ class FakeUpdateOps(UpdateOps):
         return self._remote
 
     def behind_count(self, remote: str) -> tuple[int, str | None]:
+        self.behind_calls += 1
         return self._behind
 
 
@@ -167,13 +171,15 @@ def test_update_check_reports_available_update_with_count(make_app: AppFactory) 
 def test_update_check_up_to_date(make_app: AppFactory) -> None:
     """Equal local and remote commits report no update and nothing behind."""
     app = make_app()
-    app.state.update_ops = FakeUpdateOps(local="aaa", remote="aaa", behind=(0, None))
+    ops = FakeUpdateOps(local="aaa", remote="aaa", behind=(0, None))
+    app.state.update_ops = ops
     client = TestClient(app)
 
     body = client.get("/system/update-check").json()
     assert body["update_available"] is False
     assert body["behind_count"] == 0
     assert body["remote_date"] is None
+    assert ops.behind_calls == 0
 
 
 def test_update_check_cached_for_interval(
@@ -240,3 +246,138 @@ def test_update_ops_parses_git_output(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ops.remote_head() == "2222222"
     assert ops.behind_count("2222222") == (3, "2026-11-08")
     assert calls[0] == ("rev-parse", "HEAD")
+
+
+def _git(*args: str, cwd: Path) -> str:
+    """Run one git command in a throw-away repo and return its trimmed output."""
+    completed = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
+    return completed.stdout.strip()
+
+
+def _seed_and_clone(tmp_path: Path) -> tuple[Path, Path]:
+    """A bare origin with one commit, plus a clone that has it checked out."""
+    origin = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "init", "--quiet", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "init", "--quiet", str(seed)], check=True)
+    _git("config", "user.email", "loom@example.invalid", cwd=seed)
+    _git("config", "user.name", "Loom Tests", cwd=seed)
+    (seed / "file.txt").write_text("one\n", encoding="utf-8")
+    _git("add", "file.txt", cwd=seed)
+    _git("commit", "--quiet", "-m", "one", cwd=seed)
+    _git("branch", "-M", "main", cwd=seed)
+    _git("remote", "add", "origin", str(origin), cwd=seed)
+    _git("push", "--quiet", "origin", "main", cwd=seed)
+    subprocess.run(["git", "clone", "--quiet", str(origin), str(clone)], check=True)
+    return seed, clone
+
+
+@pytest.fixture()
+def behind_checkout(tmp_path: Path) -> tuple[UpdateOps, str, str]:
+    """A clone two commits behind its origin: the normal "update available" case."""
+    seed, clone = _seed_and_clone(tmp_path)
+    # These two commits land on origin only: the clone has never fetched them.
+    for name in ("two", "three"):
+        (seed / f"{name}.txt").write_text(f"{name}\n", encoding="utf-8")
+        _git("add", f"{name}.txt", cwd=seed)
+        _git("commit", "--quiet", "-m", name, cwd=seed)
+    _git("push", "--quiet", "origin", "main", cwd=seed)
+    remote_sha = _git("rev-parse", "HEAD", cwd=seed)
+    remote_date = _git("show", "-s", "--format=%cs", remote_sha, cwd=seed)
+    return UpdateOps(repo_root=clone), remote_sha, remote_date
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_update_ops_fetches_lazily_when_remote_commit_is_missing(
+    behind_checkout: tuple[UpdateOps, str, str],
+) -> None:
+    """A count and a date appear after the lazy fetch, without touching the tree."""
+    ops, remote_sha, remote_date = behind_checkout
+    clone = ops.repo_root
+    assert clone is not None
+    missing = subprocess.run(
+        ["git", "cat-file", "-e", f"{remote_sha}^{{commit}}"],
+        cwd=clone,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing.returncode != 0  # ls-remote alone leaves the object absent
+
+    assert ops.behind_count(remote_sha) == (2, remote_date)
+
+    # The fetch writes .git metadata only: same HEAD, same clean working tree.
+    assert _git("rev-parse", "HEAD", cwd=clone) == ops.local_head()
+    assert _git("status", "--porcelain", cwd=clone) == ""
+    assert (clone / "file.txt").read_text(encoding="utf-8") == "one\n"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_update_check_reports_count_and_date_after_lazy_fetch(
+    behind_checkout: tuple[UpdateOps, str, str],
+) -> None:
+    """The reported pair is consistent: the update has a real count and date."""
+    ops, remote_sha, remote_date = behind_checkout
+
+    check = update_module.check_for_update(ops, interval_s=0)
+
+    assert check.update_available is True
+    assert check.behind_count == 2
+    assert check.remote_commit == remote_sha
+    assert check.remote_date == remote_date
+    assert check.local_commit is not None
+
+
+def test_update_ops_does_not_fetch_when_remote_commit_is_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An already-fetched commit is counted locally; no second fetch is made."""
+    outputs = {
+        ("rev-list", "--count", "HEAD..2222222"): "3\n",
+        ("show", "-s", "--format=%cs", "2222222"): "2026-11-08\n",
+    }
+    calls: list[tuple[str, ...]] = []
+
+    def _run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(tuple(args[1:]))
+        assert args[1] != "fetch", "fetch must stay lazy"
+        return subprocess.CompletedProcess(args, 0, stdout=outputs[tuple(args[1:])], stderr="")
+
+    monkeypatch.setattr(update_module.subprocess, "run", _run)
+
+    assert UpdateOps().behind_count("2222222") == (3, "2026-11-08")
+    assert [call[0] for call in calls] == ["rev-list", "show"]
+
+
+def test_update_ops_reports_unknown_count_when_fetch_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreachable remote fails closed: no count, no date, no exception."""
+    calls: list[tuple[str, ...]] = []
+
+    def _run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(tuple(args[1:]))
+        return subprocess.CompletedProcess(args, 128, stdout="", stderr="fatal: unreachable")
+
+    monkeypatch.setattr(update_module.subprocess, "run", _run)
+
+    assert UpdateOps().behind_count("deadbeef") == (0, None)
+    assert calls.count(("fetch", "--quiet", "--no-tags", "origin", "main")) == 1
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_update_check_local_ahead_is_not_an_available_update(tmp_path: Path) -> None:
+    """Unpushed local commits are ahead, not behind: no "0 commits" update banner."""
+    _, clone = _seed_and_clone(tmp_path)
+    _git("config", "user.email", "loom@example.invalid", cwd=clone)
+    _git("config", "user.name", "Loom Tests", cwd=clone)
+    (clone / "local.txt").write_text("local\n", encoding="utf-8")
+    _git("add", "local.txt", cwd=clone)
+    _git("commit", "--quiet", "-m", "local", cwd=clone)
+
+    check = update_module.check_for_update(UpdateOps(repo_root=clone), interval_s=0)
+
+    assert check.local_commit != check.remote_commit
+    assert check.update_available is False
+    assert check.behind_count == 0

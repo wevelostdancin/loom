@@ -1,9 +1,13 @@
 """Git probes behind the update check (spec §2.1).
 
-The check is read-only: ``git ls-remote`` asks the remote for ``origin/main``
-and the working tree is never touched. :class:`UpdateOps` is the seam tests
-replace on ``app.state.update_ops``; :func:`check_for_update` adds the
-in-memory cache so the UI can poll without hitting the network every time.
+The check never touches the working tree: ``git ls-remote`` asks the remote
+for ``origin/main`` and, when that commit is not in the local object database
+yet, ``git fetch origin main`` downloads it (``.git`` metadata only — no
+merge, no checkout). The fetch is lazy, i.e. only on a hash mismatch, because
+counting "N commits from <date>" needs the remote commit object (spec §2.1).
+:class:`UpdateOps` is the seam tests replace on ``app.state.update_ops``;
+:func:`check_for_update` adds the in-memory cache so the UI can poll without
+hitting the network every time.
 
 No secrets are read or returned here: the payload is commit hashes and dates.
 """
@@ -54,7 +58,7 @@ class UpdateOps:
         default=None, init=False, repr=False, compare=False
     )
 
-    def _git(self, *args: str) -> str | None:
+    def _run(self, *args: str) -> subprocess.CompletedProcess[str] | None:
         """Run one git command; any failure (missing binary, non-repo) is None."""
         try:
             completed = subprocess.run(
@@ -68,6 +72,13 @@ class UpdateOps:
         except (OSError, subprocess.SubprocessError):
             return None
         if completed.returncode != 0:
+            return None
+        return completed
+
+    def _git(self, *args: str) -> str | None:
+        """Run one git command and return its trimmed output; failure is None."""
+        completed = self._run(*args)
+        if completed is None:
             return None
         return completed.stdout.strip() or None
 
@@ -83,21 +94,42 @@ class UpdateOps:
         parts = output.split()
         return parts[0] if parts else None
 
-    def behind_count(self, remote: str) -> tuple[int, str | None]:
-        """Commits between the local HEAD and ``remote``, plus its commit date.
+    def fetch_remote(self) -> bool:
+        """Download ``origin/main`` into the local object database.
 
-        Both values need the remote commit object locally, which a plain
-        ``ls-remote`` does not fetch: without it the count stays 0 and the date
-        None, while ``update_available`` is still driven by the hash mismatch.
+        Only ``.git`` metadata is written: no working-tree file, branch or
+        index is touched, and nothing is merged or checked out. This is the
+        lazy half of the probe — ``ls-remote`` advertises a hash, and the
+        count/date the UI shows need the commit object itself (spec §2.1).
         """
+        return self._run("fetch", "--quiet", "--no-tags", "origin", "main") is not None
+
+    def _count_behind(self, remote: str) -> tuple[int, str | None] | None:
+        """Count commits and read the date, or None when the object is absent."""
         raw = self._git("rev-list", "--count", f"HEAD..{remote}")
         if raw is None:
-            return 0, None
+            return None
         try:
             count = int(raw)
         except ValueError:
-            return 0, None
+            return None
         return count, self._git("show", "-s", "--format=%cs", remote)
+
+    def behind_count(self, remote: str) -> tuple[int, str | None]:
+        """Commits between the local HEAD and ``remote``, plus its commit date.
+
+        ``git ls-remote`` advertises a hash without downloading the commit, so
+        a first ``rev-list`` normally fails: the remote is then fetched lazily
+        (metadata only) and the probe retried. Without network access the count
+        stays 0 and the date None, while ``update_available`` still reflects
+        the hash mismatch; with the fetch the pair is consistent ("N commits
+        from <date>").
+        """
+        counted = self._count_behind(remote)
+        if counted is None:
+            self.fetch_remote()
+            counted = self._count_behind(remote)
+        return (0, None) if counted is None else counted
 
 
 def _now() -> float:
@@ -107,6 +139,10 @@ def _now() -> float:
 
 def check_for_update(ops: UpdateOps, interval_s: int, now: float | None = None) -> UpdateCheck:
     """Probe the remote unless a result younger than ``interval_s`` is cached.
+
+    ``update_available`` means "the remote has commits this checkout lacks":
+    the hash comparison triggers the probe, and the lazy fetch makes the count
+    readable so a checkout merely *ahead* of origin is not reported as behind.
 
     Args:
         ops: Git operations (real or a test double).
@@ -122,9 +158,21 @@ def check_for_update(ops: UpdateOps, interval_s: int, now: float | None = None) 
         return ops._cached[1]
     local = ops.local_head()
     remote = ops.remote_head()
-    behind, remote_date = ops.behind_count(remote) if remote is not None else (0, None)
+    # A lazy fetch is only justified by a hash mismatch: when the checkout is
+    # current the count is 0 by definition and no network round-trip is made.
+    if local is not None and remote is not None and local != remote:
+        hashes_differ = True
+        behind, remote_date = ops.behind_count(remote)
+    else:
+        hashes_differ = False
+        behind, remote_date = 0, None
+    # Once the remote commit is readable the count is authoritative: a checkout
+    # *ahead* of origin is not an available update, even though the hashes
+    # differ. Only when the commit could not be read at all (fetch failed) does
+    # the bare hash comparison have to decide.
+    update_available = hashes_differ and (behind > 0 or remote_date is None)
     result = UpdateCheck(
-        update_available=bool(local is not None and remote is not None and local != remote),
+        update_available=update_available,
         behind_count=behind,
         remote_commit=remote,
         local_commit=local,
