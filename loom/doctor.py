@@ -14,6 +14,7 @@ import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
 
 import yaml
 
@@ -292,6 +293,27 @@ def _git_checkout_root() -> Path:
     return candidate if (candidate / ".git").exists() else Path.cwd()
 
 
+def _redact_remote(remote: str) -> str:
+    """Drop userinfo from a git remote before it reaches text or ``--json``.
+
+    A remote may carry a token (``https://<token>@host/...``); ``loom doctor``
+    prints its detail to the terminal and to CI logs, so the userinfo half of
+    the URL must never survive. Host, port and path stay readable.
+    """
+    remote = remote.strip()
+    try:
+        parsed = urlsplit(remote)
+    except ValueError:
+        # A malformed URL must not crash the readiness report.
+        return "<unparseable remote>"
+    if parsed.scheme:
+        netloc = parsed.netloc.rsplit("@", 1)[-1]
+        return urlunsplit(parsed._replace(netloc=netloc))
+    # scp-like ``user@host:path`` has no scheme for urllib to parse.
+    _, at, host_path = remote.partition("@")
+    return host_path if at else remote
+
+
 def check_git_checkout(root: Path | None = None) -> Check:
     """Updates pull from origin; a checkout without one cannot be updated (§2)."""
     checkout = root if root is not None else _git_checkout_root()
@@ -311,7 +333,7 @@ def check_git_checkout(root: Path | None = None) -> Check:
             f"{checkout}: {head}",
             "the checkout is not a usable git repository",
         )
-    return Check("git", "ok", f"{checkout} @ {head} (origin: {remote})")
+    return Check("git", "ok", f"{checkout} @ {head} (origin: {_redact_remote(remote)})")
 
 
 def check_auth(config: LoomConfig) -> Check:

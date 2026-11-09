@@ -10,6 +10,7 @@ is this a checkout that can update, and is a login configured?
 
 from __future__ import annotations
 
+import json
 import sys
 import time
 import types
@@ -249,7 +250,7 @@ def test_check_git_checkout_reports_origin_and_head(
 ) -> None:
     def probe(argv: list[str]) -> tuple[bool, str]:
         if "remote" in argv:
-            return True, "git@github.com:example/loom.git"
+            return True, "https://ghp_secret@github.com/example/loom.git"
         return True, "abc1234"
 
     monkeypatch.setattr(doctor, "_probe", probe)
@@ -257,8 +258,43 @@ def test_check_git_checkout_reports_origin_and_head(
     check = doctor.check_git_checkout(tmp_path)
 
     assert check.status == "ok"
-    assert "git@github.com:example/loom.git" in check.detail
+    assert "https://github.com/example/loom.git" in check.detail
     assert "abc1234" in check.detail
+    assert "ghp_secret" not in check.detail
+    assert "ghp_secret" not in json.dumps(doctor.as_dict([check]))
+
+
+def test_check_git_checkout_redacts_scp_like_userinfo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def probe(argv: list[str]) -> tuple[bool, str]:
+        if "remote" in argv:
+            return True, "git@github.com:example/loom.git"
+        return True, "abc1234"
+
+    monkeypatch.setattr(doctor, "_probe", probe)
+
+    check = doctor.check_git_checkout(tmp_path)
+
+    assert "github.com:example/loom.git" in check.detail
+    assert "git@" not in check.detail
+
+
+def test_check_git_checkout_survives_a_malformed_remote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def probe(argv: list[str]) -> tuple[bool, str]:
+        if "remote" in argv:
+            return True, "https://ghp_secret@[::1"
+        return True, "abc1234"
+
+    monkeypatch.setattr(doctor, "_probe", probe)
+
+    check = doctor.check_git_checkout(tmp_path)
+
+    assert check.status == "ok"
+    assert "unparseable remote" in check.detail
+    assert "ghp_secret" not in check.detail
 
 
 def test_check_git_checkout_without_origin_is_a_warning(
