@@ -141,7 +141,7 @@ class MemoryTools:
             ok=True,
             output="\n".join(lines),
             summary=f"{len(hits)} results",
-            data={"results": hits},
+            data={"memories": hits, "results": hits},
         )
 
 
