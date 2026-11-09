@@ -13,7 +13,10 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import sys
+import threading
 import uuid
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +41,8 @@ from loom.registry.scaffold import scaffold_pipeline
 app = typer.Typer(
     name="loom",
     help="Reproducible agro/biotech analysis platform with audit.",
-    no_args_is_help=True,
+    invoke_without_command=True,
+    no_args_is_help=False,
 )
 
 pipeline_app = typer.Typer(
@@ -79,8 +83,65 @@ def _version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
-@app.callback()
+#: ``loom serve`` defaults, reused by the bare ``loom`` launcher (spec §4).
+_DEFAULT_HOST = "127.0.0.1"
+_DEFAULT_PORT = 8000
+
+#: Seconds between the server start and the browser open (spec §4).
+_BROWSER_OPEN_DELAY_S = 0.8
+
+#: Fail-closed answer for native Windows (spec §5): no sandbox, no bash tools.
+_WSL2_INSTRUCTION = (
+    "native Windows is not supported (spec §5): use WSL2 or Docker Desktop.\n"
+    "  WSL2 (all features): in an elevated PowerShell run `wsl --install`, open "
+    "the Ubuntu shell, clone the repository there and run `loom` "
+    "(or `uv tool install .`).\n"
+    "  Docker Desktop: run the compose stack from README.md.\n"
+    "Nothing was started."
+)
+
+
+def _refuse_native_windows() -> bool:
+    """Print the WSL2 instruction and return True on native Windows (spec §5)."""
+    if sys.platform != "win32":
+        return False
+    typer.echo(f"error: {_WSL2_INSTRUCTION}", err=True)
+    return True
+
+
+def _browser_url(host: str, port: int) -> str:
+    """URL the launcher opens: a wildcard bind is reachable on loopback only."""
+    reachable = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
+    return f"http://{reachable}:{port}/"
+
+
+def _browser_open_enabled(flag: bool | None, configured: bool | None) -> bool:
+    """Resolve ``--open`` / ``--no-open`` / ``LOOM_OPEN_BROWSER`` (spec §4).
+
+    ``--no-open`` and ``LOOM_OPEN_BROWSER=0`` are hard vetoes (a server
+    deployment must never pop a browser); ``--open``, ``LOOM_OPEN_BROWSER=1``
+    or the bare ``loom`` launcher (``flag=True``) open it.
+    """
+    if flag is False or configured is False:
+        return False
+    return flag is True or configured is True
+
+
+def _schedule_browser_open(host: str, port: int) -> None:
+    """Open the web UI shortly after uvicorn binds (spec §4).
+
+    The timer is a daemon thread: a browser that cannot start never keeps the
+    server (or a test) alive.
+    """
+    url = _browser_url(host, port)
+    timer = threading.Timer(_BROWSER_OPEN_DELAY_S, webbrowser.open, args=(url,))
+    timer.daemon = True
+    timer.start()
+
+
+@app.callback(invoke_without_command=True)
 def main(
+    ctx: typer.Context,
     version: bool = typer.Option(
         False,
         "--version",
@@ -89,7 +150,20 @@ def main(
         help="Show the loom version and exit.",
     ),
 ) -> None:
-    """Loom command-line interface."""
+    """Loom command-line interface.
+
+    Without a subcommand, ``loom`` starts the server (``loom serve``) and opens
+    the web UI in the default browser (spec §4); ``--no-open`` or
+    ``LOOM_OPEN_BROWSER=0`` keep it closed.
+    """
+    if ctx.invoked_subcommand is None:
+        serve(
+            host=_DEFAULT_HOST,
+            port=_DEFAULT_PORT,
+            registry_path=None,
+            no_worker=False,
+            open_browser=True,
+        )
 
 
 @app.command()
@@ -494,8 +568,14 @@ def doctor(
 
     Probes the interpreter, Nextflow, Java, the Docker daemon (when the profile
     needs it), the reference registry and cache, and counts paper manifests that
-    would pass the pre-flight right now. Exit code 1 means a hard blocker.
+    would pass the pre-flight right now. The launcher probes answer spec §4:
+    is the SPA built, is the platform sandbox available, is this a checkout
+    with an origin, and is a login (``auth.json`` or ``LOOM_API_TOKEN``)
+    configured. Exit code 1 means a hard blocker; native Windows prints the
+    WSL2 instruction instead (spec §5).
     """
+    if _refuse_native_windows():
+        raise typer.Exit(code=1)
     checks = run_checks(LoomConfig(), papers)
     payload = as_dict(checks)
     if json_output:
@@ -513,13 +593,21 @@ def doctor(
 
 @app.command()
 def serve(
-    host: str = typer.Option("127.0.0.1", help="Bind host."),
-    port: int = typer.Option(8000, help="Bind port."),
+    host: str = typer.Option(_DEFAULT_HOST, help="Bind host."),
+    port: int = typer.Option(_DEFAULT_PORT, help="Bind port."),
     registry_path: Path | None = typer.Option(
         None, help="Override the pipeline registry directory."
     ),
     no_worker: bool = typer.Option(
         False, "--no-worker", help="Disable the background queue worker (WP7, §9.2)."
+    ),
+    open_browser: bool | None = typer.Option(
+        None,
+        "--open/--no-open",
+        help=(
+            "Open the web UI in the default browser once the server is up "
+            "(default: LOOM_OPEN_BROWSER; the bare `loom` launcher always opens)."
+        ),
     ),
 ) -> None:
     """Serve the Loom HTTP API (uvicorn) with the queue worker (WP7, §9.2).
@@ -527,7 +615,11 @@ def serve(
     The worker drains the durable queue (interactive priority 0 < batch 10,
     max_concurrent_runs from the config) in a daemon thread; ``--no-worker``
     disables it (sessions stay queued and pending until the next start).
+    ``--open`` opens the web UI in the browser shortly after the bind;
+    ``--no-open`` (or ``LOOM_OPEN_BROWSER=0``) is the server-deployment opt-out.
     """
+    if _refuse_native_windows():
+        raise typer.Exit(code=1)
     try:
         import uvicorn
     except ImportError as exc:
@@ -584,6 +676,8 @@ def serve(
             err=True,
         )
     try:
+        if _browser_open_enabled(open_browser, config.open_browser):
+            _schedule_browser_open(host, port)
         uvicorn.run(application, host=host, port=port)
     finally:
         if stop_event is not None and worker_thread is not None:
@@ -638,6 +732,8 @@ def update(
     script receives this shell's configured database and snapshot directory
     (absolute), so it never guesses which database to back up.
     """
+    if _refuse_native_windows():
+        raise typer.Exit(code=1)
     import subprocess
 
     from loom.server.update import update_env

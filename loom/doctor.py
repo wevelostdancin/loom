@@ -242,6 +242,103 @@ def check_papers(config: LoomConfig, papers_dir: Path | None = None) -> Check:
     return Check("papers", "ok", f"{len(ready)}/{len(manifests)} ready: {', '.join(ready)}")
 
 
+def check_webapp(config: LoomConfig) -> Check:
+    """The launcher opens the SPA at ``/``; without a build that page is a 503."""
+    index = Path(config.webapp_dist) / "index.html"
+    if index.is_file():
+        return Check("webapp", "ok", str(index))
+    return Check(
+        "webapp",
+        "fail",
+        f"no built SPA at {index}",
+        "build it: `cd webapp && npm ci && npm run build`",
+    )
+
+
+def check_sandbox() -> Check:
+    """The agent shell is fail-closed without the platform sandbox (spec §5)."""
+    if sys.platform == "darwin":
+        binary = shutil.which("sandbox-exec")
+        if binary is None:
+            return Check(
+                "sandbox",
+                "fail",
+                "sandbox-exec not found",
+                "macOS ships it at /usr/bin/sandbox-exec; reinstall the system tools",
+            )
+        return Check("sandbox", "ok", binary)
+    if sys.platform.startswith("linux"):
+        binary = shutil.which("bwrap")
+        if binary is None:
+            return Check(
+                "sandbox",
+                "warn",
+                "bwrap not found",
+                "install bubblewrap (`apt install bubblewrap`); without it the agent "
+                "shell stays fail-closed, or use the container backend",
+            )
+        return Check("sandbox", "ok", binary)
+    return Check(
+        "sandbox",
+        "warn",
+        f"no platform sandbox on {sys.platform}",
+        "run loom inside WSL2 or Docker Desktop (spec §5)",
+    )
+
+
+def _git_checkout_root() -> Path:
+    """Repository checkout that hosts this code, else the cwd (tool install)."""
+    candidate = Path(__file__).resolve().parents[1]
+    return candidate if (candidate / ".git").exists() else Path.cwd()
+
+
+def check_git_checkout(root: Path | None = None) -> Check:
+    """Updates pull from origin; a checkout without one cannot be updated (§2)."""
+    checkout = root if root is not None else _git_checkout_root()
+    worked, remote = _probe(["git", "-C", str(checkout), "remote", "get-url", "origin"])
+    if not worked or not remote:
+        return Check(
+            "git",
+            "warn",
+            f"no origin remote at {checkout}",
+            "one-button updates need a clone with origin; reinstall with `uv tool install .`",
+        )
+    worked, head = _probe(["git", "-C", str(checkout), "rev-parse", "--short", "HEAD"])
+    if not worked:
+        return Check(
+            "git",
+            "fail",
+            f"{checkout}: {head}",
+            "the checkout is not a usable git repository",
+        )
+    return Check("git", "ok", f"{checkout} @ {head} (origin: {remote})")
+
+
+def check_auth(config: LoomConfig) -> Check:
+    """Login is configured when auth.json exists or a bearer token is set (§3)."""
+    from loom.server.auth import auth_configured  # lazy: keeps `loom --version` light
+
+    try:
+        configured = auth_configured(config.auth_file)
+    except ValueError as exc:
+        return Check(
+            "auth",
+            "fail",
+            f"corrupt auth file: {exc}",
+            "re-run `loom set-password` (serve refuses a corrupt file, fail closed)",
+        )
+    if configured:
+        return Check("auth", "ok", f"password login: {Path(config.auth_file).expanduser()}")
+    if config.api_token:
+        return Check("auth", "ok", "bearer token: LOOM_API_TOKEN is set")
+    return Check(
+        "auth",
+        "warn",
+        "no password and no token: loopback-only open mode",
+        "set one with `loom set-password` (browser) or LOOM_API_TOKEN (machines)",
+    )
+
+
 def run_checks(config: LoomConfig, papers_dir: Path | None = None) -> list[Check]:
     """Run every readiness probe in a deterministic order."""
     return [
@@ -253,6 +350,10 @@ def run_checks(config: LoomConfig, papers_dir: Path | None = None) -> list[Check
         check_instruments(),
         check_reference_cache(config),
         check_papers(config, papers_dir),
+        check_webapp(config),
+        check_sandbox(),
+        check_git_checkout(),
+        check_auth(config),
     ]
 
 
@@ -268,7 +369,9 @@ __all__ = [
     "Check",
     "Status",
     "as_dict",
+    "check_auth",
     "check_docker",
+    "check_git_checkout",
     "check_instruments",
     "check_java",
     "check_nextflow",
@@ -276,5 +379,7 @@ __all__ = [
     "check_python",
     "check_reference_cache",
     "check_registry",
+    "check_sandbox",
+    "check_webapp",
     "run_checks",
 ]

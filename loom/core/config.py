@@ -119,6 +119,11 @@ class LoomConfig:
     #: pretending the UI exists; the JSON API is unaffected either way.
     webapp_dist: str = "./webapp/dist"
 
+    #: Open the web UI in the default browser once the server is up (spec §4).
+    #: ``None`` = unset: ``loom serve`` stays quiet while bare ``loom`` opens;
+    #: ``LOOM_OPEN_BROWSER=0`` is the hard opt-out for server deployments.
+    open_browser: bool | None = None
+
     # Artifact storage root (WP5 LocalStore; MinIO — v1.0, §16)
     artifact_root: str = "./runs"
 
@@ -342,6 +347,11 @@ class LoomConfig:
         env_webapp_dist = os.getenv("LOOM_WEBAPP_DIST")
         if env_webapp_dist:
             self.webapp_dist = env_webapp_dist
+        env_open_browser = os.getenv("LOOM_OPEN_BROWSER")
+        if env_open_browser is not None:
+            # Any explicit value is an answer: 1/true/yes/on opens, everything
+            # else (0/false/no/off) keeps the browser closed (spec §4).
+            self.open_browser = env_open_browser.strip().lower() in {"1", "true", "yes", "on"}
         env_api_token = os.getenv("LOOM_API_TOKEN")
         if env_api_token:
             self.api_token = env_api_token
