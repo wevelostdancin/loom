@@ -68,6 +68,7 @@ from loom.agent.tools.design import DesignTools
 from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.knowledge import SkillTools
 from loom.agent.tools.network import NetworkTools
+from loom.agent.tools.notebook import NotebookTools
 from loom.agent.tools.pipeline import PipelineTools
 from loom.agent.tools.references import ReferenceTools
 from loom.agent.tools.research import ResearchTools
@@ -2724,19 +2725,23 @@ class SessionRunnerService:
                 outcome="ok" if ok else "error",
             )
 
+        # The same sandbox policy the Python REPL uses: a notebook must not
+        # gain a capability a run_python cell does not have (no network, no
+        # subprocesses, read-only data roots, writes inside the workspace).
+        compute_policy = sandbox_policy_for(
+            read_roots=read_roots,
+            workspace=workspace,
+            allow_shell=False,
+            memory_mb=self.config.sandbox_memory_mb,
+            packages=self.config.sandbox_packages,
+            enabled=self.config.sandbox_enabled,
+        )
         code_tools = CodeTools(
             # A tools.* call from inside run_python that the policy answers
             # ASK pauses the sandbox until the operator decides; the hook
             # blocks the bridge thread and returns the answer.
             on_approval=self._ptc_approval_hook(session_id),
-            policy=sandbox_policy_for(
-                read_roots=read_roots,
-                workspace=workspace,
-                allow_shell=False,
-                memory_mb=self.config.sandbox_memory_mb,
-                packages=self.config.sandbox_packages,
-                enabled=self.config.sandbox_enabled,
-            ),
+            policy=compute_policy,
             workspace=workspace,
             registry=registry,
             dispatcher=ToolDispatcher(),
@@ -2744,6 +2749,20 @@ class SessionRunnerService:
             on_tool_call=journal_ptc,
         )
         code_tools.register(registry)
+
+        # The experiment journal (spec §7.1): a notebook is the durable record
+        # of a run -- code, outputs and figures in the .ipynb a human opens in
+        # JupyterLab. COMPUTE, so the effect policy never gates it; the budget
+        # is read lazily because it is built after the registry.
+        notebook_tools = NotebookTools(
+            registry,
+            workspace=workspace,
+            sandbox_factory=lambda: ExecutionContext(compute_policy),
+            artifacts=LocalStore(self.config.artifact_root),
+            corpus=self.store,
+            session_id=session_id,
+            budget=lambda: session_budget.get("budget"),
+        )
 
         def request_approval(decision: ModelDecision, verdict: PolicyDecision) -> dict[str, object]:
             """Persist the pending gate; the loop then raises ApprovalRequired."""
@@ -2845,6 +2864,7 @@ class SessionRunnerService:
             # shutdown must never swallow text the model already produced.
             self._flush_deltas(session_id)
             code_tools.close()
+            notebook_tools.close()
         if result.stop.value == "paused":
             self._persist_agent_state(
                 session_id,
