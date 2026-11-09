@@ -174,6 +174,7 @@ class DockerExecutor:
                     "write_roots": [str(self.workspace)],
                     "memory_mb": self.policy.memory_mb,
                     "file_size_mb": self.policy.file_size_mb,
+                    "packages": list(self.policy.packages),
                 }
             ),
             encoding="utf-8",

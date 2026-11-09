@@ -2734,6 +2734,7 @@ class SessionRunnerService:
                 workspace=workspace,
                 allow_shell=False,
                 memory_mb=self.config.sandbox_memory_mb,
+                packages=self.config.sandbox_packages,
                 enabled=self.config.sandbox_enabled,
             ),
             workspace=workspace,
@@ -4015,6 +4016,7 @@ class SessionRunnerService:
             workspace=workspace,
             allow_shell=self.config.sandbox_allow_shell,
             memory_mb=self.config.sandbox_memory_mb,
+            packages=self.config.sandbox_packages,
             enabled=self.config.sandbox_enabled,
         )
 

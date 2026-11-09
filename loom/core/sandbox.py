@@ -31,6 +31,8 @@ import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from loom.core.config import DEFAULT_SANDBOX_PACKAGES
+
 __all__ = [
     "SandboxPolicy",
     "SandboxedPython",
@@ -79,6 +81,9 @@ class SandboxPolicy:
             sandbox-exec/bwrap.
         memory_mb: Address-space limit for the child.
         file_size_mb: Maximum file size a child may create.
+        packages: Modules the worker imports before the audit hook is installed
+            (spec §7.2). The scientific stack is configuration, so an
+            experiment names its real environment instead of guessing.
         backend: Which executor runs the code: "process" (the isolated worker
             process, the default) or "container" (docker; fails closed with
             SANDBOX_UNAVAILABLE when docker is unavailable — never a silent
@@ -91,6 +96,7 @@ class SandboxPolicy:
     allow_shell: bool = False
     memory_mb: int = 4096
     file_size_mb: int = 256
+    packages: tuple[str, ...] = DEFAULT_SANDBOX_PACKAGES
     enabled: bool = True
     backend: str | None = None
 
@@ -156,6 +162,7 @@ class SandboxedPython:
             "write_roots": [str(self.workspace)],
             "memory_mb": self.policy.memory_mb,
             "file_size_mb": self.policy.file_size_mb,
+            "packages": list(self.policy.packages),
         }
         config_path.write_text(json.dumps(config), encoding="utf-8")
         env = {
@@ -440,6 +447,7 @@ def sandbox_policy_for(
     workspace: str | Path | None = None,
     allow_shell: bool = False,
     memory_mb: int = 4096,
+    packages: tuple[str, ...] = DEFAULT_SANDBOX_PACKAGES,
     enabled: bool = True,
 ) -> SandboxPolicy:
     """Build a policy from app config without importing the server layer."""
@@ -448,5 +456,6 @@ def sandbox_policy_for(
         workspace=Path(workspace) if workspace is not None else None,
         allow_shell=allow_shell,
         memory_mb=memory_mb,
+        packages=packages,
         enabled=enabled,
     )

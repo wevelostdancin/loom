@@ -8,6 +8,26 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+#: Modules the sandbox preloads before the audit hook is installed (spec §7.2).
+#: C extensions legitimately call ``ctypes.dlopen``, so importing them inside
+#: the sandbox would be indistinguishable from an escape. The set is
+#: configuration (``LOOM_SANDBOX_PACKAGES``), not a guess by the model, and it
+#: is recorded in provenance: an experiment must name its real environment.
+DEFAULT_SANDBOX_PACKAGES: tuple[str, ...] = (
+    "numpy",
+    "pandas",
+    "matplotlib",
+    "matplotlib.pyplot",
+    "scipy",
+    "statsmodels",
+    "sklearn",
+    "seaborn",
+    "networkx",
+    "Bio",
+    "pysam",
+    "duckdb",
+)
+
 
 @dataclass
 class NextflowConfig:
@@ -274,6 +294,9 @@ class LoomConfig:
     #: through the platform sandbox (sandbox-exec/bwrap) or fails closed.
     sandbox_allow_shell: bool = False
     sandbox_memory_mb: int = 4096
+    #: Modules preloaded in the sandbox before the audit hook (spec §7.2);
+    #: comma-separated in ``LOOM_SANDBOX_PACKAGES``, which replaces the default.
+    sandbox_packages: tuple[str, ...] = DEFAULT_SANDBOX_PACKAGES
 
     #: Optional pre-flight QC gate before the main pipeline (off by default:
     #: it adds a QC run and a human decision for borderline data).
@@ -545,6 +568,11 @@ class LoomConfig:
         env_sandbox_mem = os.getenv("LOOM_SANDBOX_MEMORY_MB")
         if env_sandbox_mem:
             self.sandbox_memory_mb = int(env_sandbox_mem)
+        env_sandbox_packages = os.getenv("LOOM_SANDBOX_PACKAGES")
+        if env_sandbox_packages is not None:
+            self.sandbox_packages = tuple(
+                item.strip() for item in env_sandbox_packages.split(",") if item.strip()
+            )
         env_preflight_qc = os.getenv("LOOM_PREFLIGHT_QC")
         if env_preflight_qc is not None:
             self.preflight_qc = env_preflight_qc.strip().lower() in {
@@ -647,5 +675,6 @@ class LoomConfig:
             "sandbox_enabled": self.sandbox_enabled,
             "sandbox_allow_shell": self.sandbox_allow_shell,
             "sandbox_memory_mb": self.sandbox_memory_mb,
+            "sandbox_packages": list(self.sandbox_packages),
             "preflight_qc": self.preflight_qc,
         }
