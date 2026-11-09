@@ -198,7 +198,7 @@ export function SettingsDialog({
             <dl className="settings-facts">
               <div>
                 <dt>Доступ</dt>
-                <dd>{state.auth?.open_mode ? "без токена" : "по токену"}</dd>
+                <dd>{state.auth?.open_mode ? "без входа" : "по паролю"}</dd>
               </div>
               <div>
                 <dt>Режим</dt>
@@ -206,7 +206,7 @@ export function SettingsDialog({
               </div>
               <div>
                 <dt>Актор аудита</dt>
-                <dd className="mono">{state.pilot?.actor ?? state.auth?.actor ?? "—"}</dd>
+                <dd className="mono">{state.pilot?.actor ?? state.auth?.username ?? "—"}</dd>
               </div>
               <div>
                 <dt>Каталогов данных</dt>

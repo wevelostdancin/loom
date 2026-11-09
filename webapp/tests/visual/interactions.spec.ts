@@ -379,3 +379,33 @@ test("a paused drive resumes from the composer", async ({ page }) => {
   await expect(page.locator(".toasts")).toHaveCount(0);
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
+
+test("password login sends the form and opens the shell", async ({ page }) => {
+  const { unhandled } = await stubApi(page, { authenticated: false });
+  let posted: unknown = null;
+  await page.route("**/auth/login", async (route) => {
+    posted = route.request().postDataJSON();
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ ok: true, open_mode: false }),
+    });
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Имя пользователя").fill("operator");
+  await page.getByLabel("Пароль").fill("s3cret");
+  await page.getByLabel("Запомнить меня").check();
+  await page.getByRole("button", { name: "Войти" }).click();
+
+  await expect(page.locator(".welcome")).toBeVisible();
+  expect(posted).toEqual({ username: "operator", password: "s3cret", remember: true });
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("an empty login form reports the first missing field inline", async ({ page }) => {
+  await stubApi(page, { authenticated: false });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Войти" }).click();
+  await expect(page.locator('[role="alert"]')).toHaveText("Введите имя пользователя.");
+});

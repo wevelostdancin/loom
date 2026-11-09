@@ -211,13 +211,18 @@ export async function stubApi(
     const sessionId = rawId === undefined ? null : decodeURIComponent(rawId);
 
     if (pathname === "/auth/me") {
+      const authenticated = options.authenticated ?? true;
       return json(route, {
-        authenticated: options.authenticated ?? true,
+        ok: true,
+        authenticated,
         open_mode: false,
-        cookie: "loom_session",
+        auth_required: !authenticated,
+        username: authenticated ? "operator" : null,
       });
     }
-    if (pathname.startsWith("/auth/")) return json(route, { ok: true, open_mode: false });
+    if (pathname === "/auth/login") return json(route, { ok: true, open_mode: false });
+    if (pathname === "/auth/logout") return json(route, { ok: true });
+    if (pathname === "/auth/session") return json(route, { ok: true, open_mode: false });
     // Readiness probe: the shell polls it on every screen, so it must never
     // depend on a live server (the header shows the LLM/Nextflow status).
     if (pathname === "/ready") {

@@ -14,6 +14,7 @@ import type {
   JournalPage,
   LlmSettingsInput,
   LlmSettingsView,
+  LoginInput,
   PipelineCatalogResponse,
   PipelineEstimate,
   PipelineListResponse,
@@ -103,7 +104,14 @@ export function artifactPath(sessionId: string, key: string): string {
 export const api = {
   me: () => request<AuthMe>("/auth/me"),
 
-  login: (token: string) =>
+  login: (input: LoginInput) =>
+    request<{ ok: boolean; open_mode: boolean }>("/auth/login", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  /** Launch link (`#token=…`): exchange the fragment token for a session cookie. */
+  exchangeToken: (token: string) =>
     request<{ ok: boolean; open_mode: boolean }>("/auth/session", {
       method: "POST",
       body: JSON.stringify({ token }),

@@ -553,7 +553,7 @@ export function App() {
       <LoginView
         openMode={state.auth?.open_mode ?? false}
         error={state.authError}
-        onSubmit={(token) => actions.login(token)}
+        onSubmit={(input) => actions.login(input)}
       />
     );
   }

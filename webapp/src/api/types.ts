@@ -238,12 +238,23 @@ export interface PipelineMutationResult {
   entry: PipelineSummary;
 }
 
+/** `GET /auth/me`: who the caller is, and whether a password is required at all. */
 export interface AuthMe {
+  ok: boolean;
   authenticated: boolean;
+  /** Loopback deployment: no sign-in is needed (spec §3.2). */
   open_mode: boolean;
-  cookie: string;
-  mode: "pilot_single_user";
-  actor: string;
+  /** Non-loopback without a valid session: the SPA must ask for a password. */
+  auth_required: boolean;
+  username: string | null;
+}
+
+/** Body of `POST /auth/login`: a password session, optionally remembered. */
+export interface LoginInput {
+  username: string;
+  password: string;
+  /** Keep the cookie for 30 days instead of the browser session. */
+  remember: boolean;
 }
 
 export interface PilotStatus {

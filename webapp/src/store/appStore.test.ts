@@ -174,6 +174,77 @@ describe("openSession races", () => {
   });
 });
 
+describe("password login", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("posts username, password and remember to /auth/login", async () => {
+    const { actions, getState } = await import("./appStore");
+    await actions.logout();
+    const posted: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/auth/login") {
+          posted.push(JSON.parse(String(init?.body ?? "{}")));
+          return json({ ok: true, open_mode: false });
+        }
+        if (url === "/auth/me") {
+          return json({
+            ok: true,
+            authenticated: true,
+            open_mode: false,
+            auth_required: false,
+            username: "alice",
+          });
+        }
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    const ok = await actions.login({ username: "alice", password: "s3cret", remember: true });
+
+    expect(ok).toBe(true);
+    expect(posted).toEqual([{ username: "alice", password: "s3cret", remember: true }]);
+    expect(getState().auth).toMatchObject({ authenticated: true, username: "alice" });
+    expect(getState().authError).toBeNull();
+  });
+
+  it("answers a rejected password with one message that names no field", async () => {
+    const { actions, getState } = await import("./appStore");
+    await actions.logout();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (String(input) === "/auth/login") {
+          return new Response(JSON.stringify({ detail: "invalid credentials" }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    const ok = await actions.login({ username: "alice", password: "nope", remember: false });
+
+    expect(ok).toBe(false);
+    expect(getState().authError).toBe("Неверные имя пользователя или пароль");
+    expect(getState().auth).toBeNull();
+  });
+});
+
 describe("session list pagination", () => {
   beforeEach(() => {
     vi.stubGlobal("window", {

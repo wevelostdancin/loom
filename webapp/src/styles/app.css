@@ -816,6 +816,31 @@ textarea::placeholder {
   line-height: var(--loom-lh-ui);
 }
 
+/* The sign-in screen is the one screen a finger may meet first: both controls
+   reach the 44px touch target without resizing the shared `.btn`. */
+.login-card .btn {
+  min-height: 44px;
+}
+
+.login-remember {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  margin-bottom: 10px;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-ui);
+  cursor: pointer;
+}
+
+.login-remember input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--loom-accent);
+  cursor: pointer;
+}
+
 .field {
   display: grid;
   gap: 6px;

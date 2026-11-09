@@ -44,7 +44,7 @@ const scene = (name: string, scope: string, marker: string, extra: Partial<Scene
 const TASK = "Дифференциальная экспрессия";
 
 const SCENES: Scene[] = [
-  scene("login", ".login-card", "Токен доступа", { authenticated: false }),
+  scene("login", ".login-card", "Имя пользователя", { authenticated: false }),
   scene("welcome", ".main .content", "Что проанализируем?"),
   scene("transcript", ".tx", TASK, { hash: hash("transcript") }),
   scene("transcript-hitl", ".tx-hitl", "Утвердить параметры", {

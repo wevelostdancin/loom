@@ -17,6 +17,7 @@ import type {
   CostSummary,
   Goal,
   InboxItem,
+  LoginInput,
   Pending,
   PilotStatus,
   RunMode,
@@ -212,17 +213,19 @@ function toast(text: string, tone: Toast["tone"] = "info"): void {
   setTimeout(() => actions.dismissToast(id), tone === "error" ? 8000 : 4000);
 }
 
+/** Auth snapshot of a signed-out tab: no cookie yet, or one that has expired. */
+function signedOut(): AuthMe {
+  return {
+    ok: true,
+    authenticated: false,
+    open_mode: false,
+    auth_required: true,
+    username: null,
+  };
+}
+
 function expireSession(): void {
-  set({
-    auth: {
-      authenticated: false,
-      open_mode: false,
-      cookie: "loom_session",
-      mode: "pilot_single_user",
-      actor: "",
-    },
-    authError: "Сессия истекла — войдите снова",
-  });
+  set({ auth: signedOut(), authError: "Сессия истекла — войдите снова" });
 }
 
 function isTerminal(status: SessionStatus | undefined): boolean {
@@ -292,6 +295,25 @@ function takeBootstrapToken(): string | null {
   return token || null;
 }
 
+/** Load the shell after a sign-in: remember the identity, then fetch its data. */
+async function completeLogin(auth: AuthMe): Promise<void> {
+  set({ auth });
+  // The actor is attribution for the audit trail; the login itself already
+  // succeeded, so a failed probe must not turn into a login failure.
+  try {
+    const me = await api.me();
+    if (me?.authenticated) set({ auth: me });
+  } catch {
+    // Keep the synthesized auth state above.
+  }
+  await actions.refreshSessions();
+  void actions.refreshInbox();
+  void actions.refreshPilot();
+  void actions.refreshReady();
+  const { sessionId } = parseHash();
+  if (sessionId) await actions.openSession(sessionId);
+}
+
 export const actions = {
   dismissToast(id: number): void {
     set((previous) => ({ toasts: previous.toasts.filter((item) => item.id !== id) }));
@@ -305,7 +327,7 @@ export const actions = {
       // change; exchange it before treating the rest as a route.
       const bootstrap = takeBootstrapToken();
       if (bootstrap) {
-        void actions.login(bootstrap);
+        void actions.loginWithToken(bootstrap);
         return;
       }
       const { sessionId, tab } = parseHash();
@@ -320,7 +342,7 @@ export const actions = {
     if (bootstrap) {
       // A launch link (``/#token=…``) authenticates and opens the requested
       // session; failing that the login form stays with the error message.
-      await actions.login(bootstrap);
+      await actions.loginWithToken(bootstrap);
       set({ booted: true });
       return;
     }
@@ -339,54 +361,54 @@ export const actions = {
     } catch (error) {
       set({
         booted: true,
-        auth: {
-          authenticated: false,
-          open_mode: false,
-          cookie: "loom_session",
-          mode: "pilot_single_user",
-          actor: "",
-        },
+        auth: signedOut(),
         authError: error instanceof Error ? error.message : String(error),
       });
     }
   },
 
-  async login(token: string): Promise<boolean> {
+  /** Password sign-in (spec §3): the cookie is set by the server, not by the SPA. */
+  async login(input: LoginInput): Promise<boolean> {
     set({ authError: null });
     try {
-      const result = await api.login(token);
-      set({
-        auth: {
-          authenticated: true,
-          open_mode: result.open_mode,
-          cookie: "loom_session",
-          mode: "pilot_single_user",
-          actor: "",
-        },
+      const result = await api.login(input);
+      await completeLogin({
+        ok: true,
+        authenticated: true,
+        open_mode: result.open_mode,
+        auth_required: false,
+        username: input.username,
       });
-      // The actor is attribution for the audit trail; the login itself already
-      // succeeded, so a failed probe must not turn into a login failure.
-      try {
-        const me = await api.me();
-        if (me?.authenticated) set({ auth: me });
-      } catch {
-        // Keep the synthesized auth state above.
-      }
-      await actions.refreshSessions();
-      void actions.refreshInbox();
-      void actions.refreshPilot();
-      void actions.refreshReady();
-      const { sessionId } = parseHash();
-      if (sessionId) await actions.openSession(sessionId);
       return true;
     } catch (error) {
       const message =
         error instanceof ApiError && error.status === 401
-          ? "Неверный токен доступа"
-          : error instanceof Error
-            ? error.message
-            : String(error);
+          ? "Неверные имя пользователя или пароль"
+          : error instanceof ApiError && error.status === 429
+            ? "Слишком много попыток — повторите позже"
+            : error instanceof Error
+              ? error.message
+              : String(error);
       set({ authError: message });
+      return false;
+    }
+  },
+
+  /** Launch link (``#token=…``) from the console: still a token for machines. */
+  async loginWithToken(token: string): Promise<boolean> {
+    set({ authError: null });
+    try {
+      const result = await api.exchangeToken(token);
+      await completeLogin({
+        ok: true,
+        authenticated: true,
+        open_mode: result.open_mode,
+        auth_required: false,
+        username: null,
+      });
+      return true;
+    } catch (error) {
+      set({ authError: error instanceof Error ? error.message : String(error) });
       return false;
     }
   },
