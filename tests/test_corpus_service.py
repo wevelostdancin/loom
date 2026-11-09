@@ -194,6 +194,17 @@ def test_experiment_note_numbers_require_run_or_artifact(
     assert entity.kind == "experiment_note"
     assert entity.payload["run_id"] == "run-1"
 
+    # Numbers may also be backed by the artifact they were read from, with no run.
+    artifact_id = attach_experiment_note(
+        store,
+        ExperimentNote(text="library yield was 450 ng", artifact_path="runs/s1/qc.tsv"),
+        session_id="s1",
+    )
+    artifact_note = corpus.get(artifact_id)
+    assert artifact_note is not None
+    assert artifact_note.payload["artifact_path"] == "runs/s1/qc.tsv"
+    assert artifact_note.payload["run_id"] is None
+
     # A qualitative observation without numbers needs no run to back it.
     note_id = attach_experiment_note(
         store,

@@ -6,12 +6,13 @@ rows only, a typed JSON payload bounded to 4 KiB, and links between entities.
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Generator
 from pathlib import Path
 
 import pytest
 
-from loom.corpus.models import ValidationError
+from loom.corpus.models import CorpusEntity, ValidationError, canonical_payload
 from loom.corpus.store import SqliteCorpusStore
 from loom.server.store import SessionStore
 
@@ -110,3 +111,82 @@ def test_payload_size_rejected_over_4kb(corpus: SqliteCorpusStore) -> None:
         corpus.add_entity("paper", _paper(abstract="a" * 5000))
 
     assert corpus.search("a") == []
+
+
+def test_unknown_kind_and_mismatched_payload_are_rejected(
+    corpus: SqliteCorpusStore,
+) -> None:
+    with pytest.raises(ValidationError, match="unknown corpus entity kind"):
+        canonical_payload("protocol", {"description": "not a corpus kind"})
+    with pytest.raises(ValidationError, match="unknown corpus entity kind"):
+        corpus.add_entity("protocol", {"description": "not a corpus kind"})
+    # A payload that does not fit the kind's dataclass is refused, not stored.
+    with pytest.raises(ValidationError, match="does not match its model"):
+        corpus.add_entity("paper", {"title": "No year or authors"})
+    assert corpus.search("") == []
+
+
+def test_entity_guard_rejects_unknown_kind_and_oversized_payload() -> None:
+    with pytest.raises(ValidationError, match="unknown corpus entity kind"):
+        CorpusEntity(
+            id="e1",
+            kind="protocol",
+            topic_id=None,
+            session_id=None,
+            created_at="2026-11-09T00:00:00+00:00",
+            payload={"description": "not a corpus kind"},
+        )
+    with pytest.raises(ValidationError, match="corpus budget"):
+        CorpusEntity(
+            id="e2",
+            kind="paper",
+            topic_id=None,
+            session_id=None,
+            created_at="2026-11-09T00:00:00+00:00",
+            payload={"title": "x", "abstract": "a" * 5000},
+        )
+
+
+def test_search_by_topic_and_empty_query(corpus: SqliteCorpusStore) -> None:
+    paper_id = corpus.add_entity("paper", _paper(), topic_id="t1")
+    claim_id = corpus.add_entity(
+        "claim",
+        {
+            "text": "Maize roots induce suberin biosynthesis under drought",
+            "paper_id": paper_id,
+            "locator": "section:Results#p3",
+            "quote": "suberin biosynthesis genes were induced 4-fold",
+        },
+        topic_id="t1",
+    )
+    other_id = corpus.add_entity("paper", _paper(title="Rice panicle architecture"), topic_id="t2")
+
+    # An empty/whitespace query is no filter: every entity, newest first.
+    assert [entity.id for entity in corpus.search("")] == [other_id, claim_id, paper_id]
+    assert [entity.id for entity in corpus.search("   ")] == [other_id, claim_id, paper_id]
+    # The topic filter narrows a query and stands on its own.
+    assert [entity.id for entity in corpus.search("suberin", topic_id="t1")] == [claim_id]
+    assert corpus.search("suberin", topic_id="t2") == []
+    assert [entity.id for entity in corpus.search("", topic_id="t1")] == [claim_id, paper_id]
+
+
+def test_repeated_link_is_rejected_and_not_duplicated(
+    store: SessionStore, corpus: SqliteCorpusStore
+) -> None:
+    paper_id = corpus.add_entity("paper", _paper())
+    claim_id = corpus.add_entity(
+        "claim",
+        {
+            "text": "Maize roots induce suberin biosynthesis under drought",
+            "paper_id": paper_id,
+            "locator": "section:Results#p3",
+            "quote": "suberin biosynthesis genes were induced 4-fold",
+        },
+    )
+
+    corpus.link(claim_id, paper_id, "claim_of")
+    with pytest.raises(sqlite3.IntegrityError):
+        corpus.link(claim_id, paper_id, "claim_of")
+
+    with store.locked() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM corpus_links").fetchone()["n"] == 1
