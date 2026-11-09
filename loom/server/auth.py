@@ -164,11 +164,15 @@ def save_auth(path: str | Path, record: AuthRecord) -> None:
 
 
 def auth_configured(path: str | Path) -> bool:
-    """Whether a usable password file exists (a corrupt one counts as no)."""
-    try:
-        return load_auth(path) is not None
-    except ValueError:
-        return False
+    """Whether a usable password file exists; absence is the only "no".
+
+    Raises:
+        ValueError: The file exists but is corrupt. Swallowing it would let a
+            caller treat a broken auth file as "no password" and overwrite it
+            with generated credentials, so doubt must stay an error.
+
+    """
+    return load_auth(path) is not None
 
 
 def _cookie_signature(record: AuthRecord, expires_at: int) -> str:
@@ -196,7 +200,12 @@ def verify_login_cookie(
     if expires_at < (now if now is not None else time.time()):
         return False
     try:
-        return hmac.compare_digest(signature, _cookie_signature(record, expires_at))
+        # Compare bytes: ``hmac.compare_digest`` raises TypeError on non-ASCII
+        # str, and a cookie is untrusted input (a malformed value must be a
+        # plain "no", never a 500 — same contract as ``tokens_equal``).
+        return hmac.compare_digest(
+            signature.encode(), _cookie_signature(record, expires_at).encode()
+        )
     except (AttributeError, UnicodeError):
         return False
 

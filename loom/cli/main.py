@@ -550,8 +550,15 @@ def serve(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     # Spec §3.1: first start without a password prints one once, so a network
-    # client can log in. Loopback callers never need it (spec §3.2).
-    if not auth_configured(config.auth_file):
+    # client can log in. Loopback callers never need it (spec §3.2). Only a
+    # missing file is generated: a corrupt one is refused (fail closed) rather
+    # than silently replaced with a fresh password.
+    try:
+        has_password = auth_configured(config.auth_file)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if not has_password:
         generated = secrets.token_urlsafe(12)
         save_auth(Path(config.auth_file), make_record(config.actor or "loom", generated))
         typer.echo(

@@ -115,9 +115,13 @@ def test_load_auth_missing_file_is_none_and_corrupt_file_fails_closed(
     empty.write_text('{"username": "alice", "salt": "00", "hash": ""}', encoding="utf-8")
     with pytest.raises(ValueError):
         load_auth(empty)
-    assert auth_configured(broken) is False
-    assert auth_configured(empty) is False
     assert auth_configured(tmp_path / "absent.json") is False
+    # A corrupt file is doubt, not "no password": callers that would generate
+    # or overwrite credentials must refuse instead.
+    with pytest.raises(ValueError):
+        auth_configured(broken)
+    with pytest.raises(ValueError):
+        auth_configured(empty)
 
 
 def test_login_cookie_rejects_tampering_expiry_and_garbage(auth_file: Path) -> None:
@@ -137,6 +141,10 @@ def test_login_cookie_rejects_tampering_expiry_and_garbage(auth_file: Path) -> N
 
     for garbage in (None, "", "garbage", "not.a.cookie", "123.", ".abc"):
         assert verify_login_cookie(record, garbage, now=1_000) is False
+    # A raw non-ASCII cookie byte reaches the parser as a str; comparing it
+    # must be a plain "no", never a TypeError (see ``tokens_equal``).
+    assert verify_login_cookie(record, "9999999999.\xff", now=1_000) is False
+    assert verify_login_cookie(record, "9999999999.\udcff", now=1_000) is False
     assert verify_login_cookie(None, value, now=1_000) is False
 
 
@@ -314,6 +322,18 @@ def test_bearer_token_still_works_for_machines(make_auth_app: AppFactory) -> Non
     assert response.status_code == 200
 
 
+def test_non_ascii_login_cookie_is_a_plain_401_not_a_500(make_auth_app: AppFactory) -> None:
+    """A malformed (non-ASCII) cookie fails closed on public and protected routes."""
+    client = TestClient(make_auth_app(), client=REMOTE, raise_server_exceptions=False)
+    headers = [(b"Cookie", b"loom_login=9999999999.\xff")]
+
+    me = client.get("/auth/me", headers=headers)
+    assert me.status_code == 200
+    assert me.json()["authenticated"] is False
+    assert me.json()["auth_required"] is True
+    assert client.get("/sessions", headers=headers).status_code == 401
+
+
 def test_require_secure_bind_accepts_password_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -325,6 +345,12 @@ def test_require_secure_bind_accepts_password_config(
 
     monkeypatch.setenv("LOOM_AUTH_FILE", str(tmp_path / "absent.json"))
     with pytest.raises(ValueError, match="LOOM_API_TOKEN"):
+        require_secure_bind("0.0.0.0", LoomConfig())
+
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("LOOM_AUTH_FILE", str(corrupt))
+    with pytest.raises(ValueError, match="not a valid loom password file"):
         require_secure_bind("0.0.0.0", LoomConfig())
 
 
@@ -376,3 +402,21 @@ def test_set_password_cli_rejects_a_mismatch(
 
     assert result.exit_code == 1
     assert not target.exists()
+
+
+def test_serve_refuses_a_corrupt_auth_file_instead_of_overwriting_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A broken auth.json is refused with instructions, not silently re-keyed."""
+    target = tmp_path / "auth.json"
+    target.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("LOOM_AUTH_FILE", str(target))
+    # Reaching the server would mean the corrupt file was silently replaced.
+    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: pytest.fail("serve started"))
+
+    result = CliRunner().invoke(cli_app, ["serve", "--no-worker"])
+
+    assert result.exit_code == 1
+    assert "not a valid loom password file" in result.output
+    assert "loom set-password" in result.output
+    assert target.read_text(encoding="utf-8") == "{not json"
