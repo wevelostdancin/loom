@@ -47,6 +47,7 @@ _ENV_VARS_TO_ISOLATE: tuple[str, ...] = (
     "LOOM_DEPLOY",
     "LOOM_UPDATE_CHECK_INTERVAL_S",
     "LOOM_DRAIN_TIMEOUT_S",
+    "LOOM_BACKUPS_DIR",
     # Agent tool-output budget (loom/core/config.py).
     "LOOM_AGENT_CONTEXT_TOKENS",
     # LLM factory / provider credentials (loom/llm/factory.py, server/api.py).

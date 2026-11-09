@@ -381,7 +381,12 @@ def backup_sqlite(db: Path, backups_dir: Path, keep: int = 5) -> Path:
     db = Path(db)
     backups_dir = Path(backups_dir)
     if not db.is_file():
-        raise UpdateError(f"no database at {db}: nothing to back up")
+        # Fail closed: without a snapshot of the live database the update must
+        # not proceed, and a missing file means the path is not the live one.
+        raise UpdateError(
+            f"no database at {db.resolve()}: point the update pipeline at the "
+            "database the server uses (LOOM_DB_PATH); nothing was updated"
+        )
     target = _backup_path(backups_dir)
     backups_dir.mkdir(parents=True, exist_ok=True)
     try:

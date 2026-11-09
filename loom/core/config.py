@@ -544,6 +544,9 @@ class LoomConfig:
         env_drain_timeout = os.getenv("LOOM_DRAIN_TIMEOUT_S")
         if env_drain_timeout:
             self.drain_timeout_s = int(env_drain_timeout)
+        env_backups_dir = os.getenv("LOOM_BACKUPS_DIR")
+        if env_backups_dir:
+            self.backups_dir = env_backups_dir
         # The snapshot directory follows the artifact root unless pinned, and
         # the artifact root itself may have come from the environment above.
         if not self.backups_dir:

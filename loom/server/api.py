@@ -992,6 +992,21 @@ def _restart_after_update(app: FastAPI) -> None:
         app.state.update_exit()
 
 
+def _update_env(config: LoomConfig) -> dict[str, str]:
+    """Environment for ``scripts/update.sh``: the paths this process really uses.
+
+    The script resolves its own defaults from the environment, so a server built
+    with a programmatic config (or started from another directory) would
+    otherwise snapshot a different database than the one it serves. Absolute
+    paths make the child independent of its working directory.
+    """
+    return {
+        **os.environ,
+        "LOOM_DB_PATH": os.path.abspath(config.db_path),
+        "LOOM_BACKUPS_DIR": os.path.abspath(config.backups_dir),
+    }
+
+
 def _update_error(completed: subprocess.CompletedProcess[str], steps: list[UpdateStep]) -> str:
     """The failing step's last log line, else the script's stderr."""
     for step in reversed(steps):
@@ -1307,7 +1322,19 @@ def create_app(
         the caller is expected to update and restart next.
         """
         app.state.draining = True
-        cancelled = drain(app.state.service, app.state.config.drain_timeout_s)
+        try:
+            cancelled = drain(app.state.service, app.state.config.drain_timeout_s)
+        except Exception as exc:
+            # The flag stays on only after a successful drain: an unexpected
+            # error would otherwise refuse new sessions until a restart.
+            app.state.draining = False
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"the drain failed: {exc}; maintenance was lifted and the server "
+                    "keeps serving — retry, or stop the server manually"
+                ),
+            ) from exc
         return DrainResponse(draining=True, active_sessions=cancelled)
 
     @app.post("/system/update", response_model=UpdateResponse, dependencies=secure)
@@ -1330,6 +1357,7 @@ def create_app(
             )
         if not app.state.update_lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="an update is already running")
+        updated = False
         try:
             app.state.draining = True
             drain(app.state.service, app.state.config.drain_timeout_s)
@@ -1351,6 +1379,7 @@ def create_app(
                     text=True,
                     timeout=_UPDATE_TIMEOUT_S,
                     check=False,
+                    env=_update_env(app.state.config),
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 app.state.draining = False
@@ -1365,6 +1394,7 @@ def create_app(
                     steps=[UpdateStepModel(name=s.name, ok=s.ok, log=s.log) for s in steps],
                     error=_update_error(completed, steps),
                 )
+            updated = True
             threading.Timer(
                 app.state.update_shutdown_delay_s, _restart_after_update, args=(app,)
             ).start()
@@ -1372,6 +1402,26 @@ def create_app(
                 ok=True,
                 steps=[UpdateStepModel(name=s.name, ok=s.ok, log=s.log) for s in steps],
             )
+        except Exception as exc:
+            # Never leave maintenance on after an unexpected error: new sessions
+            # would be refused until the process restarts, with no reset endpoint.
+            app.state.draining = False
+            if updated:
+                raise HTTPException(
+                    status_code=500,
+                    detail=(
+                        f"the update completed but the restart could not be scheduled: {exc}; "
+                        "restart the server manually (scripts/loom-serve.sh or systemd)"
+                    ),
+                ) from exc
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"the update failed: {exc}; nothing was updated, maintenance was "
+                    "lifted and the server keeps serving — retry, or run scripts/update.sh "
+                    "manually"
+                ),
+            ) from exc
         finally:
             app.state.update_lock.release()
 

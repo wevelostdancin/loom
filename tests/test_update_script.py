@@ -71,7 +71,12 @@ def update_checkout(tmp_path: Path) -> Path:
     return work
 
 
-def _run_script(work: Path, tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _run_script(
+    work: Path,
+    tmp_path: Path,
+    *args: str,
+    env_overrides: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     """Run the checkout's own script with a stubbed ``uv`` and a tmp database."""
     stub_bin = tmp_path / "bin"
     stub_bin.mkdir(exist_ok=True)
@@ -86,6 +91,7 @@ def _run_script(work: Path, tmp_path: Path, *args: str) -> subprocess.CompletedP
         "LOOM_URL": "http://127.0.0.1:9",  # nothing listens; drain is skipped
         "LOOM_DB_PATH": str(tmp_path / "loom.db"),
         "LOOM_ARTIFACT_ROOT": str(tmp_path / "runs"),
+        **(env_overrides or {}),
     }
     return subprocess.run(
         ["bash", str(work / "scripts" / "update.sh"), *args],
@@ -151,4 +157,52 @@ def test_script_fails_closed_on_dirty_tree(update_checkout: Path, tmp_path: Path
     assert "::step pull" not in output
     assert _git(work, "rev-parse", "HEAD") == before
     assert (work / "README.md").read_text() == "local edit\n"
+    assert not (tmp_path / "runs" / "backups").exists()
+
+
+def test_script_fails_closed_without_a_database(update_checkout: Path, tmp_path: Path) -> None:
+    """A missing database is a wrong path, not permission to update unbacked-up."""
+    work = update_checkout
+    _push_remote_commit(work)
+    before = _git(work, "rev-parse", "HEAD")
+
+    completed = _run_script(
+        work,
+        tmp_path,
+        "--skip-drain",
+        env_overrides={"LOOM_DB_PATH": str(tmp_path / "absent.db")},
+    )
+
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 1, output
+    assert "::step-fail backup" in output
+    assert "::step-ok backup" not in output
+    # The refusal tells the operator which knob points at the live database.
+    assert "LOOM_DB_PATH" in output
+    assert "nothing was updated" in output
+    assert "::step pull" not in output
+    assert _git(work, "rev-parse", "HEAD") == before
+    assert not (tmp_path / "runs" / "backups").exists()
+
+
+def test_script_writes_snapshots_to_the_configured_backups_dir(
+    update_checkout: Path, tmp_path: Path
+) -> None:
+    """LOOM_BACKUPS_DIR wins over the artifact-root default (server-supplied path)."""
+    work = update_checkout
+    _push_remote_commit(work)
+    _make_database(tmp_path / "loom.db")
+    backups = tmp_path / "snapshots"
+
+    completed = _run_script(
+        work,
+        tmp_path,
+        "--skip-drain",
+        env_overrides={"LOOM_BACKUPS_DIR": str(backups)},
+    )
+
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 0, output
+    assert "::step-ok backup" in output
+    assert len(list(backups.glob("loom-*.db"))) == 1
     assert not (tmp_path / "runs" / "backups").exists()

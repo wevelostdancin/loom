@@ -9,6 +9,7 @@ real.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import threading
@@ -259,7 +260,10 @@ def test_backup_rejects_a_missing_database(tmp_path: Path) -> None:
     with pytest.raises(UpdateError) as excinfo:
         backup_sqlite(tmp_path / "absent.db", tmp_path / "backups")
 
+    # Fail-closed: a missing file is a wrong path, not "nothing to back up".
     assert "absent.db" in str(excinfo.value)
+    assert "LOOM_DB_PATH" in str(excinfo.value)
+    assert "nothing was updated" in str(excinfo.value)
 
 
 def test_backup_rejects_a_corrupt_database(tmp_path: Path) -> None:
@@ -311,6 +315,13 @@ class FakeService:
         self.shutdown_calls += 1
 
 
+class ExplodingService(FakeService):
+    """A service whose session query fails (an unexpected drain/update error)."""
+
+    def active_session_ids(self) -> list[str]:
+        raise RuntimeError("the store is unavailable")
+
+
 def test_drain_waits_for_active_sessions_then_proceeds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -339,6 +350,22 @@ def test_drain_waits_for_active_sessions_then_proceeds(
     assert app.state.service.cancelled == ["s2"]
     refused = client.post("/sessions", json={"task_text": "t"})
     assert refused.status_code == 503
+
+
+def test_drain_endpoint_lifts_maintenance_when_drain_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed drain must not leave the server refusing sessions forever."""
+    app = _app(tmp_path, monkeypatch, drain_timeout_s=0)
+    app.state.service = ExplodingService()
+
+    response = TestClient(app).post("/system/drain")
+
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert "the store is unavailable" in detail
+    assert "maintenance was lifted" in detail
+    assert app.state.draining is False
 
 
 # ---------------------------------------------------------------------------
@@ -452,6 +479,97 @@ def test_update_endpoint_refuses_a_container_deployment(
 
     assert response.status_code == 409
     assert "docker compose" in response.json()["detail"]
+
+
+def test_update_endpoint_passes_its_own_database_and_backup_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The script must snapshot the database this process serves, not an env default."""
+    app = _app(tmp_path, monkeypatch)
+    app.state.service = FakeService()
+    env_file = tmp_path / "env.txt"
+    monkeypatch.setenv("UPDATE_TEST_ENV", str(env_file))
+    script = tmp_path / "update.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf "%s\\n%s\\n" "$LOOM_DB_PATH" "$LOOM_BACKUPS_DIR" > "$UPDATE_TEST_ENV"\n'
+        "echo '::step backup'\n"
+        "echo '::step-ok backup'\n"
+    )
+    app.state.update_script = script
+    app.state.update_shutdown_delay_s = 0.0
+    app.state.update_exit = lambda: None
+
+    response = TestClient(app).post("/system/update")
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    db_path, backups_dir = env_file.read_text().splitlines()
+    # Absolute paths: the script changes into the checkout before using them.
+    assert db_path == os.path.abspath(app.state.config.db_path)
+    assert backups_dir == os.path.abspath(app.state.config.backups_dir)
+    assert Path(db_path).is_absolute()
+    assert Path(backups_dir).is_absolute()
+
+
+def test_update_endpoint_lifts_maintenance_when_drain_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unexpected error must not leave the server refusing sessions forever."""
+    app = _app(tmp_path, monkeypatch, drain_timeout_s=0)
+    app.state.service = ExplodingService()
+    marker = tmp_path / "ran.txt"
+    monkeypatch.setenv("UPDATE_TEST_MARKER", str(marker))
+    script = tmp_path / "update.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf "ran\\n" > "$UPDATE_TEST_MARKER"\n'
+        "echo '::step backup'\n"
+        "echo '::step-ok backup'\n"
+    )
+    app.state.update_script = script
+    app.state.update_exit = lambda: None
+
+    response = TestClient(app).post("/system/update")
+
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert "the store is unavailable" in detail
+    assert "maintenance was lifted" in detail
+    assert "nothing was updated" in detail
+    # Nothing ran, the server keeps serving and the lock is free again.
+    assert not marker.exists()
+    assert app.state.draining is False
+    assert app.state.update_lock.acquire(blocking=False) is True
+    app.state.update_lock.release()
+
+
+def test_update_endpoint_reports_an_unschedulable_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The update landed but the restart timer failed: say so, do not stay drained."""
+    app = _app(tmp_path, monkeypatch)
+    app.state.service = FakeService()
+    script = tmp_path / "update.sh"
+    script.write_text("#!/usr/bin/env bash\necho '::step pull'\necho '::step-ok pull'\n")
+    app.state.update_script = script
+    app.state.update_shutdown_delay_s = 0.0
+
+    class BrokenTimer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(api_module.threading, "Timer", BrokenTimer)
+
+    response = TestClient(app).post("/system/update")
+
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert "can't start new thread" in detail
+    assert "restart the server manually" in detail
+    assert app.state.draining is False
+    assert app.state.update_lock.acquire(blocking=False) is True
+    app.state.update_lock.release()
 
 
 def test_parse_steps_reads_markers_and_failure() -> None:

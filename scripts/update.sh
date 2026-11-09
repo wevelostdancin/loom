@@ -8,9 +8,9 @@
 # Usage: scripts/update.sh [--skip-drain]
 #   --skip-drain  the caller already drained (POST /system/update does that)
 #
-# Environment: LOOM_DB_PATH, LOOM_ARTIFACT_ROOT, LOOM_URL (default
-# http://127.0.0.1:8000) and LOOM_PYTHON (interpreter for the inline helpers;
-# the checkout's .venv is preferred).
+# Environment: LOOM_DB_PATH, LOOM_BACKUPS_DIR (default <artifact_root>/backups),
+# LOOM_ARTIFACT_ROOT, LOOM_URL (default http://127.0.0.1:8000) and LOOM_PYTHON
+# (interpreter for the inline helpers; the checkout's .venv is preferred).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,6 +19,7 @@ cd "$ROOT"
 LOOM_URL="${LOOM_URL:-http://127.0.0.1:8000}"
 LOOM_DB_PATH="${LOOM_DB_PATH:-./loom.db}"
 LOOM_ARTIFACT_ROOT="${LOOM_ARTIFACT_ROOT:-./runs}"
+LOOM_BACKUPS_DIR="${LOOM_BACKUPS_DIR:-$LOOM_ARTIFACT_ROOT/backups}"
 
 SKIP_DRAIN=0
 for argument in "$@"; do
@@ -81,16 +82,13 @@ from pathlib import Path
 from loom.server.update import UpdateError, backup_sqlite
 
 db = Path(sys.argv[1])
-if not db.is_file():
-    print(f"no database at {db}: nothing to back up")
-else:
-    try:
-        target = backup_sqlite(db, Path(sys.argv[2]) / "backups")
-    except UpdateError as exc:
-        print(exc)
-        raise SystemExit(1)
-    print(f"backup: {target}")
-' "$LOOM_DB_PATH" "$LOOM_ARTIFACT_ROOT" 2>&1)" || fail backup "$backup_out"
+try:
+    target = backup_sqlite(db, Path(sys.argv[2]))
+except UpdateError as exc:
+    print(exc)
+    raise SystemExit(1)
+print(f"backup: {target}")
+' "$LOOM_DB_PATH" "$LOOM_BACKUPS_DIR" 2>&1)" || fail backup "$backup_out"
 printf '%s\n' "$backup_out"
 step_ok backup
 
