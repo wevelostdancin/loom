@@ -14,6 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from loom.agent.tools.base import ToolResult
+from loom.agent.tools.sources.base import SOURCE_CLOSE
 
 __all__ = [
     "CHARS_PER_TOKEN",
@@ -86,6 +87,36 @@ def budget_for_context_window(
     return per_result, per_turn
 
 
+def _fenced_preview(text: str, limit: int) -> str | None:
+    """Cut fenced external text to `limit` while keeping both fence markers.
+
+    A read can be larger than the result budget (a full text at MAX_TEXT_CHARS).
+    Cutting its tail would drop ``[[/source]]`` and leave the model unable to
+    tell where the data ends, so the cut happens inside the fence: the open
+    marker and the close marker stay, and the truncation note travels with the
+    body as data (§12.1). Returns None for text that is not one fenced block.
+    """
+    stripped = text.rstrip()
+    if not stripped.startswith("[[source:") or not stripped.endswith(SOURCE_CLOSE):
+        return None
+    first_newline = stripped.find("\n")
+    if first_newline == -1:
+        return None
+    opening = stripped[:first_newline]
+    if not opening.endswith("]]"):
+        return None
+    body = stripped[first_newline + 1 : -len(SOURCE_CLOSE)].rstrip("\n")
+    room = limit - len(opening) - len(SOURCE_CLOSE) - 2  # the two line breaks
+    # Budget the note at the widest cut it can report, so the preview never
+    # exceeds the limit after the real (never longer) number goes in.
+    widest = f"\n... [{len(body)} chars truncated]"
+    keep = room - len(widest)
+    if keep < 0:
+        return None
+    note = f"\n... [{len(body) - keep} chars truncated]"
+    return "\n".join((opening, body[:keep].rstrip() + note, SOURCE_CLOSE))
+
+
 def apply_output_budget(
     result: ToolResult,
     tool: str,
@@ -102,6 +133,9 @@ def apply_output_budget(
     Pinned tools (PINNED_TOOLS, e.g. read_file) are never truncated: the model
     asked for that exact content. The passed default_chars is the cap; a
     per-tool entry may only tighten it, never raise it.
+
+    Fenced external text (a source read) is cut inside its markers, so both the
+    open and the close marker survive a truncation (§12.1).
     """
     text = result.output if result.ok else (result.error or result.summary or "")
     if not text or tool in PINNED_TOOLS:
@@ -110,7 +144,9 @@ def apply_output_budget(
     if len(text) <= limit:
         return result
     reference = spill(tool, text)
-    preview = text[:limit].rstrip() + f"\n... [{len(text) - limit} chars truncated]"
+    preview = _fenced_preview(text, limit)
+    if preview is None:
+        preview = text[:limit].rstrip() + f"\n... [{len(text) - limit} chars truncated]"
     if result.ok:
         return replace(result, summary=preview, full_output=reference)
     return replace(result, error=preview, summary=preview, full_output=reference)
