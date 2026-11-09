@@ -60,14 +60,18 @@ def source_chunk(
     limit: int,
     fmt: str,
 ) -> ToolResult:
-    """One read result: the chunk at `locator`, or the first chunk that fits `limit`.
+    """One read result: the chunk at `locator`, or the window that fits `limit`.
 
     A locator names an exact paragraph, so a claim can cite it; without one the
-    read starts at the first paragraph and fills up to `limit` characters.
+    read starts at the first paragraph and fills up to `limit` characters. A
+    window covers several paragraphs, so ``data["locators"]`` lists every one of
+    them (``data["locator"]`` is the first): each is resolvable on its own and
+    its text is inside the window, so a claim cites the paragraph it quotes.
     """
     if not chunks:
         return ToolResult(ok=False, error=f"{name} read {identifier}: no readable text")
     budget = max(1, limit)
+    covered: list[str]
     if locator:
         found = next((text for key, text in chunks if key == locator), None)
         if found is None:
@@ -77,22 +81,25 @@ def source_chunk(
                 error=f"{name} read {identifier}: no locator {locator!r}; available: {available}",
             )
         chosen, text = locator, found[:budget]
+        covered = [chosen]
     else:
-        chosen = chunks[0][0]
         parts: list[str] = []
+        covered = []
         used = 0
-        for _, text in chunks:
-            addition = len(text) + (2 if parts else 0)
+        for key, chunk_text in chunks:
+            addition = len(chunk_text) + (2 if parts else 0)
             if parts and used + addition > budget:
                 break
-            parts.append(text)
+            parts.append(chunk_text)
+            covered.append(key)
             used += addition
+        chosen = covered[0]
         text = "\n\n".join(parts)[:budget]
     return ToolResult(
         ok=True,
         output=wrap_source(name, identifier, text),
         summary=f"{name} read {chosen}: {len(text)} characters",
-        data={"locator": chosen, "text": text, "source": name, "format": fmt},
+        data={"locator": chosen, "locators": covered, "text": text, "source": name, "format": fmt},
     )
 
 

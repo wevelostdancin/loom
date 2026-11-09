@@ -30,7 +30,7 @@ from xml.etree import ElementTree
 
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.agent.tools.sources import MethodSource, register_source_tools
-from loom.agent.tools.sources.base import DEFAULT_READ_LIMIT, source_chunk
+from loom.agent.tools.sources.base import DEFAULT_READ_LIMIT, source_chunk, wrap_source
 from loom.agent.tools.sources.biorxiv import BioRxivSource
 from loom.agent.tools.sources.registry import SourceRegistry
 
@@ -844,7 +844,13 @@ class NetworkTools:
                 data.update(
                     {"identifier": identifier, "count": len(citations), "citations": citations}
                 )
-                payload = _citation_lines(citations)
+                lines = _clip(_citation_lines(citations))
+                return ToolResult(
+                    ok=True,
+                    output=wrap_source("literature", identifier, lines),
+                    summary=f"literature {action}: {len(lines)} characters",
+                    data=data,
+                )
             elif action == "fulltext":
                 identifier = _require(identifier, "identifier")
                 if not identifier.startswith("PMC"):
