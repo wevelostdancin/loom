@@ -10,14 +10,21 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+import loom.server.api as api_module
+from loom.server.api import create_app
 from loom.server.store import SessionStore
 from loom.server.update import parse_steps
+from tests.support.fake_step_runner import graph_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 UPDATE_SCRIPT = REPO_ROOT / "scripts" / "update.sh"
@@ -206,3 +213,126 @@ def test_script_writes_snapshots_to_the_configured_backups_dir(
     assert "::step-ok backup" in output
     assert len(list(backups.glob("loom-*.db"))) == 1
     assert not (tmp_path / "runs" / "backups").exists()
+
+
+def test_script_refuses_without_a_database_path(update_checkout: Path, tmp_path: Path) -> None:
+    """The script never guesses the database: an unset path is a usage error."""
+    work = update_checkout
+    _push_remote_commit(work)
+    before = _git(work, "rev-parse", "HEAD")
+
+    completed = _run_script(work, tmp_path, "--skip-drain", env_overrides={"LOOM_DB_PATH": ""})
+
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 2, output
+    # The refusal names the knob and the command that supplies it.
+    assert "LOOM_DB_PATH" in output
+    assert "loom update" in output
+    # Fail-closed: nothing ran before the check, nothing was touched.
+    assert "::step" not in output
+    assert _git(work, "rev-parse", "HEAD") == before
+    assert not (tmp_path / "runs" / "backups").exists()
+
+
+# ---------------------------------------------------------------------------
+# POST /system/update running the real script
+# ---------------------------------------------------------------------------
+
+
+class _IdleService:
+    """Just enough service for the in-process drain: no active runs."""
+
+    def active_session_ids(self) -> list[str]:
+        return []
+
+    def cancel_session(self, session_id: str) -> str:
+        return "cancelled"
+
+    def shutdown(self, wait: bool = True) -> None:
+        return None
+
+
+def _update_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_path: Path) -> FastAPI:
+    """The real app with the real script wired to ``db_path`` as its database."""
+    monkeypatch.setenv("LOOM_PYTHON", sys.executable)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("LOOM_SOURCE", "OpenAI")
+    # No dependency sync in the endpoint tests: stub ``uv`` on PATH.
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir(exist_ok=True)
+    uv = stub_bin / "uv"
+    uv.write_text('#!/usr/bin/env bash\necho "stub uv $*"\nexit 0\n')
+    uv.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub_bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0")
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    app = create_app(graph_config(tmp_path, db_path=str(db_path)))
+    app.state.service = _IdleService()
+    app.state.update_shutdown_delay_s = 0.0
+    return app
+
+
+def test_endpoint_backs_up_the_served_database_before_pulling(
+    update_checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The endpoint's own database is snapshotted before the pull (not an env default)."""
+    work = update_checkout
+    remote_head = _push_remote_commit(work)
+    db_path = tmp_path / "server" / "loom.db"
+    app = _update_app(tmp_path, monkeypatch, db_path)
+    app.state.store.create_session("s1", source="test")
+    app.state.update_script = work / "scripts" / "update.sh"
+    exits: list[bool] = []
+    app.state.update_exit = lambda: exits.append(True)
+
+    response = TestClient(app).post("/system/update")
+
+    payload = response.json()
+    assert response.status_code == 200, payload
+    assert payload["ok"] is True, payload
+    # The pull happened only after a snapshot of the database this process serves.
+    assert _git(work, "rev-parse", "HEAD") == remote_head
+    snapshots = list((tmp_path / "runs" / "backups").glob("loom-*.db"))
+    assert len(snapshots) == 1
+    copy = sqlite3.connect(snapshots[0])
+    try:
+        assert copy.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
+    finally:
+        copy.close()
+    # The restart timer runs in the background: wait for it instead of racing it.
+    deadline = time.monotonic() + 5.0
+    while not exits and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert exits == [True]
+    app.state.store.close()
+
+
+def test_endpoint_refuses_to_update_without_a_backup(
+    update_checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database path that does not point at a file stops the pipeline before the pull."""
+    work = update_checkout
+    _push_remote_commit(work)
+    before = _git(work, "rev-parse", "HEAD")
+    db_path = tmp_path / "server" / "loom.db"
+    app = _update_app(tmp_path, monkeypatch, db_path)
+    app.state.update_script = work / "scripts" / "update.sh"
+    # The path no longer points at the live database (moved/removed after start).
+    db_path.unlink()
+
+    response = TestClient(app).post("/system/update")
+
+    payload = response.json()
+    assert response.status_code == 200, payload
+    assert payload["ok"] is False
+    assert "backup" in payload["error"]
+    assert "nothing was updated" in payload["error"]
+    assert [(step["name"], step["ok"]) for step in payload["steps"]] == [
+        ("preflight", True),
+        ("backup", False),
+    ]
+    # Fail-closed: no pull, no restart, maintenance lifted, the server keeps serving.
+    assert _git(work, "rev-parse", "HEAD") == before
+    assert not (tmp_path / "runs" / "backups").exists()
+    assert app.state.draining is False
+    app.state.store.close()

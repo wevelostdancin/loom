@@ -586,9 +586,13 @@ def update(
 
     Runs ``scripts/update.sh`` from the repository checkout with its output
     streamed and its exit code propagated. Nothing is merged: a dirty tree or a
-    diverged branch is refused with an instruction to update manually.
+    diverged branch is refused with an instruction to update manually. The
+    script receives this shell's configured database and snapshot directory
+    (absolute), so it never guesses which database to back up.
     """
     import subprocess
+
+    from loom.server.update import update_env
 
     script = Path("scripts/update.sh")
     if not script.is_file():
@@ -601,7 +605,12 @@ def update(
     command = ["bash", str(script)]
     if skip_drain:
         command.append("--skip-drain")
-    completed = subprocess.run(command, check=False)
+    config = LoomConfig()
+    completed = subprocess.run(
+        command,
+        check=False,
+        env=update_env(config.db_path, config.backups_dir),
+    )
     raise typer.Exit(code=completed.returncode)
 
 

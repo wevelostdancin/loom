@@ -322,6 +322,13 @@ class ExplodingService(FakeService):
         raise RuntimeError("the store is unavailable")
 
 
+class FailingCancelService(FakeService):
+    """A service whose cancel races with deletion (the session is already gone)."""
+
+    def cancel_session(self, session_id: str) -> str:
+        raise ValueError(f"no such session: {session_id}")
+
+
 def test_drain_waits_for_active_sessions_then_proceeds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -510,6 +517,67 @@ def test_update_endpoint_passes_its_own_database_and_backup_paths(
     assert backups_dir == os.path.abspath(app.state.config.backups_dir)
     assert Path(db_path).is_absolute()
     assert Path(backups_dir).is_absolute()
+
+
+def test_update_endpoint_resolves_a_relative_database_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative config path reaches the script absolute, independent of its cwd."""
+    app = _app(tmp_path, monkeypatch, db_path="./loom.db")
+    app.state.service = FakeService()
+    env_file = tmp_path / "env.txt"
+    monkeypatch.setenv("UPDATE_TEST_ENV", str(env_file))
+    script = tmp_path / "update.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf "%s\\n%s\\n" "$LOOM_DB_PATH" "$LOOM_BACKUPS_DIR" > "$UPDATE_TEST_ENV"\n'
+        "echo '::step backup'\n"
+        "echo '::step-ok backup'\n"
+    )
+    app.state.update_script = script
+    app.state.update_shutdown_delay_s = 0.0
+    app.state.update_exit = lambda: None
+
+    response = TestClient(app).post("/system/update")
+
+    assert response.status_code == 200
+    db_path, backups_dir = env_file.read_text().splitlines()
+    # The script changes into the checkout before using the paths: a relative
+    # config value must be resolved against the server's cwd, not the script's.
+    assert db_path == os.path.abspath("./loom.db")
+    assert Path(backups_dir).is_absolute()
+
+
+def test_update_endpoint_lifts_maintenance_when_cancelling_a_session_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancel racing with deletion must not strand the maintenance flag."""
+    app = _app(tmp_path, monkeypatch, drain_timeout_s=0)
+    app.state.service = FailingCancelService(active=["gone"])
+    marker = tmp_path / "ran.txt"
+    monkeypatch.setenv("UPDATE_TEST_MARKER", str(marker))
+    script = tmp_path / "update.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf "ran\\n" > "$UPDATE_TEST_MARKER"\n'
+        "echo '::step backup'\n"
+        "echo '::step-ok backup'\n"
+    )
+    app.state.update_script = script
+    app.state.update_exit = lambda: None
+
+    response = TestClient(app).post("/system/update")
+
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert "no such session" in detail
+    assert "maintenance was lifted" in detail
+    assert "nothing was updated" in detail
+    # Nothing ran, the server keeps serving and the lock is free again.
+    assert not marker.exists()
+    assert app.state.draining is False
+    assert app.state.update_lock.acquire(blocking=False) is True
+    app.state.update_lock.release()
 
 
 def test_update_endpoint_lifts_maintenance_when_drain_raises(

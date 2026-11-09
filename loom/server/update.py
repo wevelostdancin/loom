@@ -20,6 +20,7 @@ No secrets are read or returned here: the payload is commit hashes and dates.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import time
@@ -38,6 +39,7 @@ __all__ = [
     "drain",
     "parse_steps",
     "preflight",
+    "update_env",
 ]
 
 
@@ -440,3 +442,28 @@ def drain(service: Any, timeout_s: float, *, poll_s: float = 0.1) -> int:
                 service.cancel_session(session_id)
             return len(active)
         time.sleep(min(poll_s, remaining))
+
+
+def update_env(db_path: str, backups_dir: str) -> dict[str, str]:
+    """Environment for ``scripts/update.sh``: the paths the caller really uses.
+
+    The script changes into the checkout before it touches anything, so a
+    relative database path would resolve against the wrong directory, and a
+    caller that lets the child fall back to its own defaults may snapshot a
+    different database than the one it serves. Both callers (``POST
+    /system/update`` and ``loom update``) therefore hand the child their own
+    absolute paths; the script refuses to guess when they are missing.
+
+    Args:
+        db_path: The live database (``LoomConfig.db_path``).
+        backups_dir: Where the snapshots go (``LoomConfig.backups_dir``).
+
+    Returns:
+        The inherited environment with both paths pinned absolute.
+
+    """
+    return {
+        **os.environ,
+        "LOOM_DB_PATH": os.path.abspath(db_path),
+        "LOOM_BACKUPS_DIR": os.path.abspath(backups_dir),
+    }

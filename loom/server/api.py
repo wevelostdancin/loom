@@ -97,6 +97,7 @@ from loom.server.update import (
     check_for_update,
     drain,
     parse_steps,
+    update_env,
 )
 from loom.server.web_ui import (
     MAX_SEQ,
@@ -992,21 +993,6 @@ def _restart_after_update(app: FastAPI) -> None:
         app.state.update_exit()
 
 
-def _update_env(config: LoomConfig) -> dict[str, str]:
-    """Environment for ``scripts/update.sh``: the paths this process really uses.
-
-    The script resolves its own defaults from the environment, so a server built
-    with a programmatic config (or started from another directory) would
-    otherwise snapshot a different database than the one it serves. Absolute
-    paths make the child independent of its working directory.
-    """
-    return {
-        **os.environ,
-        "LOOM_DB_PATH": os.path.abspath(config.db_path),
-        "LOOM_BACKUPS_DIR": os.path.abspath(config.backups_dir),
-    }
-
-
 def _update_error(completed: subprocess.CompletedProcess[str], steps: list[UpdateStep]) -> str:
     """The failing step's last log line, else the script's stderr."""
     for step in reversed(steps):
@@ -1379,7 +1365,7 @@ def create_app(
                     text=True,
                     timeout=_UPDATE_TIMEOUT_S,
                     check=False,
-                    env=_update_env(app.state.config),
+                    env=update_env(app.state.config.db_path, app.state.config.backups_dir),
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 app.state.draining = False

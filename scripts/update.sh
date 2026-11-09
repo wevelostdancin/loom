@@ -8,16 +8,18 @@
 # Usage: scripts/update.sh [--skip-drain]
 #   --skip-drain  the caller already drained (POST /system/update does that)
 #
-# Environment: LOOM_DB_PATH, LOOM_BACKUPS_DIR (default <artifact_root>/backups),
+# Environment: LOOM_DB_PATH (required: the live database — the script never
+# guesses one), LOOM_BACKUPS_DIR (default <artifact_root>/backups),
 # LOOM_ARTIFACT_ROOT, LOOM_URL (default http://127.0.0.1:8000) and LOOM_PYTHON
 # (interpreter for the inline helpers; the checkout's .venv is preferred).
+# `loom update` and POST /system/update pass LOOM_DB_PATH/LOOM_BACKUPS_DIR
+# themselves, absolute, from the configuration they run with.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 LOOM_URL="${LOOM_URL:-http://127.0.0.1:8000}"
-LOOM_DB_PATH="${LOOM_DB_PATH:-./loom.db}"
 LOOM_ARTIFACT_ROOT="${LOOM_ARTIFACT_ROOT:-./runs}"
 LOOM_BACKUPS_DIR="${LOOM_BACKUPS_DIR:-$LOOM_ARTIFACT_ROOT/backups}"
 
@@ -31,6 +33,13 @@ for argument in "$@"; do
       ;;
   esac
 done
+
+# Fail closed before anything runs: without the path there is no database to
+# snapshot, and falling back to a default file would back up the wrong one.
+if [ -z "${LOOM_DB_PATH:-}" ]; then
+  echo "LOOM_DB_PATH is not set: point it at the live database, or run \`loom update\` (it passes the configured path)" >&2
+  exit 2
+fi
 
 if [ -n "${LOOM_PYTHON:-}" ]; then
   PYTHON_BIN="$LOOM_PYTHON"
