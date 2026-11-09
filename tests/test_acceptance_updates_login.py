@@ -538,6 +538,15 @@ def _compose_service_block(compose: str, name: str) -> str:
     return rest if end is None else rest[: end.start()]
 
 
+def _compose_service_names(compose: str) -> list[str]:
+    """Every service key under the top-level ``services:`` map."""
+    section = compose.split("\nservices:\n", 1)[1]
+    end = re.search(r"\n[a-z][\w-]*:\n", section)
+    if end is not None:
+        section = section[: end.start()]
+    return re.findall(r"^  ([a-z][\w-]+):$", section, re.MULTILINE)
+
+
 def test_shipped_container_sets_the_docker_deploy_kind() -> None:
     """The image and compose declare ``docker``: no button, no self-update.
 
@@ -551,7 +560,9 @@ def test_shipped_container_sets_the_docker_deploy_kind() -> None:
     assert re.search(r"^\s+LOOM_DEPLOY=docker\b", dockerfile, re.MULTILINE), "Dockerfile"
 
     compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    for service in ("api", "worker"):
+    services = _compose_service_names(compose)
+    assert services, "no services parsed from docker-compose.yml"
+    for service in services:
         assert "- LOOM_DEPLOY=docker" in _compose_service_block(compose, service), service
 
 

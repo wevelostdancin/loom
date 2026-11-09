@@ -156,6 +156,7 @@ services:
     environment:
       # The UI proxies to the token-protected API, so it must hold the token.
       - LOOM_API_TOKEN=${LOOM_API_TOKEN:?set LOOM_API_TOKEN in .env — the UI calls the authenticated API}
+      - LOOM_DEPLOY=docker  # the same container truth as the api service
       # A non-loopback Gradio bind requires basic auth. Empty credentials are
       # allowed at interpolation time (so the pilot quick start parses), and
       # `loom ui` itself fails closed when the password is empty.
