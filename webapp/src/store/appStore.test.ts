@@ -271,6 +271,17 @@ describe("loopback open mode", () => {
         username: "alice",
       }),
     ).toBe("session");
+    // A server may also answer `authenticated: true` in open mode: an existing
+    // session wins, the card must not cover the shell.
+    expect(
+      authMode({
+        ok: true,
+        authenticated: true,
+        open_mode: true,
+        auth_required: false,
+        username: null,
+      }),
+    ).toBe("session");
     expect(
       authMode({
         ok: true,

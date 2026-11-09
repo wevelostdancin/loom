@@ -427,13 +427,29 @@ test("the sign-in controls are finger-sized", async ({ page }) => {
 
 test("loopback open mode enters the shell without a password", async ({ page }) => {
   const { unhandled } = await stubApi(page, { authenticated: false, openMode: true });
+  let probes = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/auth/me") probes += 1;
+  });
   await page.goto("/");
   await expect(page.locator(".login-card")).toContainText("доступ открыт, вход не требуется");
   await expect(page.locator('.login-card input[type="password"]')).toHaveCount(0);
 
+  const beforeContinue = probes;
   await page.getByRole("button", { name: "Продолжить" }).click();
 
   // A reload would re-ask `/auth/me` and land on this same card forever.
   await expect(page.locator(".welcome")).toBeVisible();
+  expect(probes, "continuing must not re-probe /auth/me").toBe(beforeContinue);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("a loopback server that already trusts the request skips the card", async ({ page }) => {
+  // Task 3 may answer `authenticated: true` in open mode as well; both shapes
+  // must open the shell, so neither branch is dead.
+  const { unhandled } = await stubApi(page, { authenticated: true, openMode: true });
+  await page.goto("/");
+  await expect(page.locator(".welcome")).toBeVisible();
+  await expect(page.locator(".login-card")).toHaveCount(0);
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
