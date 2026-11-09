@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { LoginView, loginPayload, loginValidationError } from "./LoginView";
 
 const submit = async () => true;
+const noop = () => {};
 
 function render(props: { openMode?: boolean; error?: string | null } = {}): string {
   return renderToStaticMarkup(
@@ -12,6 +13,7 @@ function render(props: { openMode?: boolean; error?: string | null } = {}): stri
       openMode: props.openMode ?? false,
       error: props.error ?? null,
       onSubmit: submit,
+      onContinue: noop,
     }),
   );
 }
@@ -76,6 +78,8 @@ describe("LoginView", () => {
   it("keeps the open-mode card with the access-open copy", () => {
     const html = render({ openMode: true });
     expect(html).toContain("доступ открыт, вход не требуется");
+    expect(html).toContain("Продолжить");
+    expect(html).not.toContain("<form");
     expect(html).not.toContain('type="password"');
     expect(html.toLowerCase()).not.toContain("токен");
   });

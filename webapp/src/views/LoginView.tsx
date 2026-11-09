@@ -25,10 +25,13 @@ export function LoginView({
   openMode,
   error,
   onSubmit,
+  onContinue,
 }: {
   openMode: boolean;
   error: string | null;
   onSubmit: (input: LoginInput) => Promise<boolean>;
+  /** Open mode only: the server needs no password, so the card just opens the shell. */
+  onContinue: () => void;
 }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -50,11 +53,7 @@ export function LoginView({
             <code>loom set-password</code>. Коллегам передавайте экспортированный пакет или ссылку с
             сроком действия.
           </p>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => window.location.reload()}
-          >
+          <button type="button" className="btn btn-primary" onClick={onContinue}>
             Продолжить
           </button>
         </div>

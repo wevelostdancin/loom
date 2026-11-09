@@ -228,6 +228,21 @@ function expireSession(): void {
   set({ auth: signedOut(), authError: "Сессия истекла — войдите снова" });
 }
 
+/** What the SPA must show for the current `/auth/me` answer. */
+export type AuthMode = "session" | "open" | "password";
+
+/**
+ * Decide the gate from the Task 3 fields, not from `authenticated` alone: on
+ * loopback the server needs no password (`open_mode`, spec §3.2) and keeps
+ * `authenticated: false`, while `auth_required` is the explicit "ask for a
+ * password" flag of a remote client. Anything unknown asks for a password.
+ */
+export function authMode(auth: AuthMe | null): AuthMode {
+  if (auth?.authenticated) return "session";
+  if (auth && !auth.auth_required && auth.open_mode) return "open";
+  return "password";
+}
+
 function isTerminal(status: SessionStatus | undefined): boolean {
   return status === "done" || status === "failed" || status === "refused" || status === "cancelled";
 }
@@ -295,6 +310,16 @@ function takeBootstrapToken(): string | null {
   return token || null;
 }
 
+/** Fetch everything the shell needs once access is granted. */
+async function loadShell(): Promise<void> {
+  await actions.refreshSessions();
+  void actions.refreshInbox();
+  void actions.refreshPilot();
+  void actions.refreshReady();
+  const { sessionId } = parseHash();
+  if (sessionId) await actions.openSession(sessionId);
+}
+
 /** Load the shell after a sign-in: remember the identity, then fetch its data. */
 async function completeLogin(auth: AuthMe): Promise<void> {
   set({ auth });
@@ -306,12 +331,7 @@ async function completeLogin(auth: AuthMe): Promise<void> {
   } catch {
     // Keep the synthesized auth state above.
   }
-  await actions.refreshSessions();
-  void actions.refreshInbox();
-  void actions.refreshPilot();
-  void actions.refreshReady();
-  const { sessionId } = parseHash();
-  if (sessionId) await actions.openSession(sessionId);
+  await loadShell();
 }
 
 export const actions = {
@@ -350,7 +370,9 @@ export const actions = {
     try {
       const auth = await api.me();
       set({ auth, booted: true });
-      if (!auth.authenticated) return;
+      // The open-mode card waits for "Продолжить": the server already accepts
+      // loopback requests, so nothing is fetched behind a sign-in screen.
+      if (authMode(auth) !== "session") return;
       await actions.refreshSessions();
       void actions.refreshInbox();
       void actions.refreshPilot();
@@ -411,6 +433,25 @@ export const actions = {
       set({ authError: error instanceof Error ? error.message : String(error) });
       return false;
     }
+  },
+
+  /**
+   * Loopback open mode (spec §3.2): the server needs no password, so the card
+   * only has to open the shell. Reloading would re-ask `/auth/me`, get the same
+   * `authenticated: false` and land on this card forever.
+   */
+  async enterOpenMode(): Promise<void> {
+    set({
+      authError: null,
+      auth: {
+        ok: true,
+        authenticated: true,
+        open_mode: true,
+        auth_required: false,
+        username: null,
+      },
+    });
+    await loadShell();
   },
 
   async logout(): Promise<void> {

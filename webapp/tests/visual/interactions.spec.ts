@@ -409,3 +409,31 @@ test("an empty login form reports the first missing field inline", async ({ page
   await page.getByRole("button", { name: "Войти" }).click();
   await expect(page.locator('[role="alert"]')).toHaveText("Введите имя пользователя.");
 });
+
+test("the sign-in controls are finger-sized", async ({ page }) => {
+  await stubApi(page, { authenticated: false });
+  await page.goto("/");
+  await expect(page.locator(".login-card")).toBeVisible();
+
+  for (const label of ["Имя пользователя", "Пароль"]) {
+    const box = await page.getByLabel(label).boundingBox();
+    expect(box?.height ?? 0, `${label} is a 44px touch target`).toBeGreaterThanOrEqual(44);
+  }
+  const remember = await page.locator(".login-remember").boundingBox();
+  expect(remember?.height ?? 0, "remember-me row is 44px").toBeGreaterThanOrEqual(44);
+  const submit = await page.getByRole("button", { name: "Войти" }).boundingBox();
+  expect(submit?.height ?? 0, "sign-in button is 44px").toBeGreaterThanOrEqual(44);
+});
+
+test("loopback open mode enters the shell without a password", async ({ page }) => {
+  const { unhandled } = await stubApi(page, { authenticated: false, openMode: true });
+  await page.goto("/");
+  await expect(page.locator(".login-card")).toContainText("доступ открыт, вход не требуется");
+  await expect(page.locator('.login-card input[type="password"]')).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Продолжить" }).click();
+
+  // A reload would re-ask `/auth/me` and land on this same card forever.
+  await expect(page.locator(".welcome")).toBeVisible();
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});

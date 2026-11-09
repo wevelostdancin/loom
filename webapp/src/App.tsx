@@ -26,7 +26,7 @@ import { streamGlobal } from "./lib/sse";
 import { useHotkeys } from "./lib/useHotkeys";
 import { useMediaQuery } from "./lib/useMediaQuery";
 import { useResizable } from "./lib/useResizable";
-import { actions, useAppState } from "./store/appStore";
+import { actions, authMode, useAppState } from "./store/appStore";
 import { ArtifactsPanel } from "./views/ArtifactsPanel";
 import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
@@ -548,12 +548,14 @@ export function App() {
     return <div className="empty">Загружаю Loom…</div>;
   }
 
-  if (!state.auth?.authenticated) {
+  const mode = authMode(state.auth);
+  if (mode !== "session") {
     return (
       <LoginView
-        openMode={state.auth?.open_mode ?? false}
+        openMode={mode === "open"}
         error={state.authError}
         onSubmit={(input) => actions.login(input)}
+        onContinue={() => void actions.enterOpenMode()}
       />
     );
   }

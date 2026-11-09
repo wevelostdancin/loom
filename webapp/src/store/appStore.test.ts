@@ -245,6 +245,116 @@ describe("password login", () => {
   });
 });
 
+describe("loopback open mode", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("reads open_mode and auth_required instead of demanding a password", async () => {
+    const { authMode } = await import("./appStore");
+    expect(authMode(null)).toBe("password");
+    expect(
+      authMode({
+        ok: true,
+        authenticated: true,
+        open_mode: false,
+        auth_required: false,
+        username: "alice",
+      }),
+    ).toBe("session");
+    expect(
+      authMode({
+        ok: true,
+        authenticated: false,
+        open_mode: true,
+        auth_required: false,
+        username: null,
+      }),
+    ).toBe("open");
+    expect(
+      authMode({
+        ok: true,
+        authenticated: false,
+        open_mode: false,
+        auth_required: true,
+        username: null,
+      }),
+    ).toBe("password");
+  });
+
+  it("boots into the open-mode card without fetching the shell", async () => {
+    const { actions, authMode, getState } = await import("./appStore");
+    await actions.logout();
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        calls.push(String(input));
+        if (String(input) === "/auth/me") {
+          return json({
+            ok: true,
+            authenticated: false,
+            open_mode: true,
+            auth_required: false,
+            username: null,
+          });
+        }
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.boot();
+
+    expect(getState().booted).toBe(true);
+    expect(authMode(getState().auth)).toBe("open");
+    expect(getState().auth?.authenticated).toBe(false);
+    // Nothing but the probe: the shell must not load behind the card.
+    expect(calls).toEqual(["/auth/me"]);
+  });
+
+  it("enters the shell without a reload or a password when the operator continues", async () => {
+    const { actions, getState } = await import("./appStore");
+    await actions.logout();
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        calls.push(String(input));
+        if (String(input) === "/auth/me") {
+          return json({
+            ok: true,
+            authenticated: false,
+            open_mode: true,
+            auth_required: false,
+            username: null,
+          });
+        }
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.boot();
+    await actions.enterOpenMode();
+
+    expect(getState().auth).toMatchObject({
+      authenticated: true,
+      open_mode: true,
+      auth_required: false,
+    });
+    expect(calls.some((url) => url.startsWith("/sessions"))).toBe(true);
+    expect(calls).not.toContain("/auth/login");
+  });
+});
+
 describe("session list pagination", () => {
   beforeEach(() => {
     vi.stubGlobal("window", {

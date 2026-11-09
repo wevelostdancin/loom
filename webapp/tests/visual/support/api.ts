@@ -192,6 +192,8 @@ export async function stubApi(
   page: Page,
   options: {
     authenticated?: boolean;
+    /** Loopback deployment: `/auth/me` reports open mode, no password needed. */
+    openMode?: boolean;
     status?: SessionDetail["session"]["status"];
     /** Adds a finished conversation (no plan, no report) to the fixtures. */
     conversation?: boolean;
@@ -212,11 +214,12 @@ export async function stubApi(
 
     if (pathname === "/auth/me") {
       const authenticated = options.authenticated ?? true;
+      const openMode = options.openMode ?? false;
       return json(route, {
         ok: true,
         authenticated,
-        open_mode: false,
-        auth_required: !authenticated,
+        open_mode: openMode,
+        auth_required: !authenticated && !openMode,
         username: authenticated ? "operator" : null,
       });
     }

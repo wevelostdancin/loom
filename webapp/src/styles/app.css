@@ -816,9 +816,14 @@ textarea::placeholder {
   line-height: var(--loom-lh-ui);
 }
 
-/* The sign-in screen is the one screen a finger may meet first: both controls
-   reach the 44px touch target without resizing the shared `.btn`. */
+/* The sign-in screen is the one screen a finger may meet first: its fields,
+   remember-me row and primary button all reach the 44px touch target without
+   resizing the shared `.field` or `.btn`. */
 .login-card .btn {
+  min-height: 44px;
+}
+
+.login-card .field input {
   min-height: 44px;
 }
 
