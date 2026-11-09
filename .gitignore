@@ -26,6 +26,7 @@ uv-cache/
 # ------------------------------------------------------------------ tooling
 .serena/
 .superpowers/
+.worktrees/
 .DS_Store
 **/.DS_Store
 # Local BuildKit config for docker compose build in a sandboxed shell.
