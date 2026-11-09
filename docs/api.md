@@ -22,32 +22,64 @@ reference below is grouped by resource. All examples assume the default local de
 
 ## Authentication
 
-Two transports are accepted, with identical permissions:
+Three transports are accepted, with identical permissions:
 
 | Transport | Header / cookie | Used by |
 |---|---|---|
 | Bearer token | `Authorization: Bearer <LOOM_API_TOKEN>` | CLI, scripts, API clients, curl |
-| Session cookie | `loom_session=<opaque>` (HttpOnly, SameSite=Strict) | browser SPA and its SSE stream |
+| Password session | `loom_login=<expires>.<signature>` (HttpOnly, SameSite=Lax) | the browser SPA after a username/password login |
+| Launch-link session | `loom_session=<opaque>` (HttpOnly, SameSite=Strict) | a `/#token=…` launch link, exchanged once via `POST /auth/session` |
 
-`GET /health` and `GET /ready` are always open. Everything else requires one of the two transports when
-`LOOM_API_TOKEN` is set; a missing or wrong credential returns `401`.
+`GET /health` and `GET /ready` are always open, and so are the login routes (`/auth/me`,
+`/auth/login`, `/auth/session`, `/auth/logout`), the read-only share pages (`/share/*`) and — in a
+password-only deployment, i.e. without `LOOM_API_TOKEN` — the interactive docs (`/docs`, `/redoc`,
+`/openapi.json`). Every other API route requires one of the transports when a credential is configured
+(`LOOM_API_TOKEN` and/or `~/.loom/auth.json`); a missing or wrong credential returns `401` — unless the
+caller is loopback, which never needs one (next paragraph). The static shell of the web UI is served
+open as well, so a browser can load the login form; it carries no data.
 
-Browsers cannot attach an `Authorization` header to an SSE request, so the SPA exchanges the token from
-the URL fragment for a cookie:
+**Loopback is open.** A request from `127.0.0.1` or `::1` needs no credential at all (spec §3.2), so
+the operator's own machine works without a login. Only a network client has to authenticate.
+
+**A same-host reverse proxy can defeat the loopback rule.** The check uses the client address uvicorn
+reports, and uvicorn trusts `X-Forwarded-For` from a loopback peer (`FORWARDED_ALLOW_IPS` defaults to
+`127.0.0.1,::1`). A proxy that forwards the header therefore keeps the real address and the login
+requirement, but one that does not — a bare TLS/TCP forwarder, or nginx without
+`proxy_set_header X-Forwarded-For` — makes every external client arrive from `127.0.0.1`: all of them
+get open mode and skip the credential check. Do not deploy Loom behind such a proxy unless it forwards
+the client address or authenticates the caller itself.
+
+**Password login.** Set the password once with `loom set-password` (it writes `~/.loom/auth.json`, an
+scrypt hash, mode 0600). `loom serve` generates a one-time password and prints it once when that file
+is absent:
 
 ```bash
-curl -s -X POST http://localhost:8000/auth/session \
+curl -s -X POST http://localhost:8000/auth/login \
   -H 'Content-Type: application/json' \
-  -d '{"token":"<LOOM_API_TOKEN>"}' -c cookies.txt
+  -d '{"username":"pilot","password":"<password>","remember":true}' -c cookies.txt
 
+curl -s -b cookies.txt http://localhost:8000/auth/me
 curl -s -b cookies.txt http://localhost:8000/pipelines
 ```
 
-The fragment (`/#token=…`) never reaches the server or its logs. On a cookie-authenticated request, a
-cross-site request (mismatched `Origin`/`Host`) is rejected with `403`.
+`remember: true` sets a 30-day `Max-Age`; without it the cookie is a session cookie that dies with the
+browser. The cookie is signed with a key derived from the stored hash: it survives a server restart and
+stops working when the password changes. An unknown user and a wrong password get the same
+`401 {"detail":"invalid credentials"}` and the same scrypt time, so the answer does not reveal which
+accounts exist. After five failed attempts from one source address within a minute the endpoint
+answers `429 {"detail":"too many attempts"}` with a growing `Retry-After` (2 s, 4 s, … capped at 300 s).
 
-**Open mode.** Without `LOOM_API_TOKEN`, every endpoint is open. `loom serve` only allows that on a
-loopback bind; a non-loopback bind without a token fails at startup unless
+`POST /auth/logout` drops both cookies (idempotent).
+
+**Token paste is gone.** The login form accepts a username and a password only. Token deployments (the
+compose stack, for example) still authenticate a browser with a launch link: `/#token=…` is read by the
+SPA and exchanged through `POST /auth/session`; the fragment never reaches the server or its logs. On a
+cookie-authenticated request that changes state (anything but `GET`/`HEAD`/`OPTIONS`), a cross-site
+request (mismatched `Origin`/`Host`, or `Sec-Fetch-Site` other than `same-origin`/`none`) is rejected
+with `403`.
+
+**Open mode.** Without any credential, every endpoint is open. `loom serve` only allows that on a
+loopback bind; a non-loopback bind fails at startup unless a bearer token or a password file exists, or
 `LOOM_ALLOW_INSECURE_BIND=1` is set (logged as a warning).
 
 ---
@@ -70,7 +102,7 @@ loopback bind; a non-loopback bind without a token fails at startup unless
 ```bash
 BASE=http://localhost:8000
 H='Content-Type: application/json'
-A='Authorization: Bearer <token>'        # omit in open mode
+A='Authorization: Bearer <token>'        # omit on loopback (or in open mode)
 
 # 1. create a session
 SID=$(curl -s -X POST $BASE/sessions -H "$H" -H "$A" -d '{}' \
@@ -104,6 +136,10 @@ curl -s $BASE/sessions/$SID/export -H "$A" -o loom-$SID.zip
 | GET | `/health` | liveness; always `200`, open |
 | GET | `/ready` | readiness: Nextflow version, LLM credential, writable SQLite; `503` on failure, open |
 | GET | `/metrics` | Prometheus text exposition computed from the durable store |
+| GET | `/system/version` | `{version, commit, started_at, deploy}`: what this process runs |
+| GET | `/system/update-check` | `{update_available, behind_count, remote_commit, local_commit, remote_date, checked_at, ui_update_supported}`: is `origin/main` ahead |
+| POST | `/system/drain` | `{draining, active_sessions}`: maintenance on, wait for active runs |
+| POST | `/system/update` | `{ok, steps, error}`: snapshot, fast-forward, sync, then exit for the wrapper |
 
 `/ready` returns `{"status":"ok","nextflow":"24.10.0","llm":"ok","sqlite":"ok"}` on success. A `503`
 names the failing dependency in `detail`.
@@ -117,17 +153,57 @@ loom_run_duration_seconds_count
 loom_session_errors_total
 ```
 
+### Updates
+
+`GET /system/version` reports the running version, the checkout's commit (`null` outside a git
+checkout), the process start time and the deployment shape (`native`, or `docker` when
+`LOOM_DEPLOY=docker`). No secrets are included.
+
+`GET /system/update-check` never touches the working tree: it compares `git ls-remote origin main` with
+`HEAD` and, on a hash mismatch, lazily runs `git fetch origin main` (metadata only — no merge, no
+checkout) to read the commit count and date. The probe is cached for `LOOM_UPDATE_CHECK_INTERVAL_S`
+(default 6 h; `0` probes on every request). `update_available` means the remote has commits this
+checkout lacks; a checkout merely ahead of origin is not reported as behind. `behind_count` is `null`
+when the remote commit stayed unreadable after the fetch — never `0`, which would contradict the
+banner. `ui_update_supported` is `false` when the deployment reports `LOOM_DEPLOY=docker`: the shipped
+image sets it, `docker-compose.yml` passes it to every service, and any other container has to set it
+itself. The UI then shows the host command instead of the button.
+
+`POST /system/drain` turns maintenance on (new sessions get `503` until the process restarts) and waits
+up to `LOOM_DRAIN_TIMEOUT_S` (default 300 s) for active runs; runs still going at the deadline are
+stopped through the normal cancel path and `active_sessions` reports how many. Durable recovery
+re-drives them after the restart.
+
+`POST /system/update` drains in-process, then runs `scripts/update.sh --skip-drain`: preflight →
+SQLite snapshot (rotation keeps five) → `git pull --ff-only` → `uv sync --frozen`. Each step is
+reported as `{name, ok, log}`. On success the response is sent and the process exits so
+`scripts/loom-serve.sh` or systemd starts the new code — poll `GET /health` until it answers. A refusal
+(dirty tree, diverged branch, missing `origin`, no database) or a failing step returns `ok: false` with
+the failing step's last log line in `error`, lifts maintenance and keeps the server running. The
+endpoint answers `409` in a `docker` deployment (rebuild on the host) and while an update is already
+running.
+
 ---
 
 ## Authentication endpoints
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/auth/me` | `{authenticated, open_mode, cookie, mode, actor}` |
-| POST | `/auth/session` | exchange the API token for the session cookie (`{"token": "..."}`) |
-| POST | `/auth/logout` | drop the cookie (idempotent) |
+| GET | `/auth/me` | `{ok, authenticated, open_mode, auth_required, username, cookie, mode, actor}` |
+| POST | `/auth/login` | password login: `{"username","password","remember"}` → `200` + HttpOnly cookie |
+| POST | `/auth/session` | exchange the launch token for the session cookie (`{"token": "..."}`) |
+| POST | `/auth/logout` | drop both cookies (idempotent) |
 
-`/auth/me` reports `mode: "pilot_single_user"` — the pilot has one trusted operator and no RBAC roles.
+`/auth/me` reports `open_mode: true` when the request comes from loopback (or no credential is
+configured at all) — then `authenticated` is `true` and no login is needed. `auth_required` is `true`
+for a network client without a valid session. `username` is filled only for a valid password cookie.
+`mode: "pilot_single_user"` states the pilot has one trusted operator and no RBAC roles.
+
+`/auth/login` answers `401 {"detail":"invalid credentials"}` for both an unknown user and a wrong
+password (identical status, body and headers), and `429 {"detail":"too many attempts"}` with a
+`Retry-After` header once the per-source limit is exceeded. The password and its hash never appear in
+any response. `/auth/session` remains the launch-link path for token-only deployments and is
+unnecessary for password logins.
 
 ---
 
