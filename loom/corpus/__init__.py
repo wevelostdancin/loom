@@ -8,5 +8,7 @@ Modules:
   its SQLite implementation over the shared durable store;
 - [loom/corpus/service.py](loom/corpus/service.py) — provenance-checked
   attachments (claim, algorithm, experiment note) written atomically with
-  their audit entry and session fact.
+  their audit entry and session fact;
+- [loom/corpus/topics.py](loom/corpus/topics.py) — research topics: a durable
+  thread whose corpus is the union of its sessions' corpora (spec §4.1).
 """

@@ -178,6 +178,9 @@ FACT_KINDS = frozenset(
         # Task 1: one corpus attachment (claim/algorithm/experiment note) with
         # its entity id and provenance, written in the same transaction.
         "corpus_attach",
+        # Task 2: the research topic a session belongs to (spec §4.1). Append-
+        # only, so moving a session keeps the previous link readable.
+        "topic_id",
     }
 )
 

@@ -77,6 +77,7 @@ _API_PREFIXES = (
     "sessions",
     "batch",
     "batches",
+    "corpus",
     "pipelines",
     "health",
     "ready",
