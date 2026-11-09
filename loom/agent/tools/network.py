@@ -11,6 +11,7 @@ tests use a fake that maps URLs to fixtures and never touches the network.
 
 from __future__ import annotations
 
+import email.utils
 import hashlib
 import ipaddress
 import json
@@ -20,18 +21,21 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from xml.etree import ElementTree
 
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.agent.tools.sources import MethodSource, register_source_tools
+from loom.agent.tools.sources.base import DEFAULT_READ_LIMIT, source_chunk, wrap_source
 from loom.agent.tools.sources.biorxiv import BioRxivSource
 from loom.agent.tools.sources.registry import SourceRegistry
 
 __all__ = [
+    "HttpStatusError",
     "HttpTransport",
     "NetworkTools",
     "UrllibTransport",
@@ -43,6 +47,15 @@ MAX_TEXT_CHARS = 20_000
 MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 NCBI_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 NCBI_MIN_INTERVAL_S = 0.34
+
+#: A throttled public database is retried this many times before the error stands.
+MAX_RETRIES = 2
+#: Statuses a polite client retries (§12.3); any other status fails immediately.
+RETRY_STATUSES = frozenset({429, 503})
+#: Seconds between retries when the upstream sends no Retry-After.
+RETRY_BACKOFF_S = 1.0
+#: A Retry-After longer than this is not waited out inside one tool call.
+MAX_RETRY_WAIT_S = 30.0
 
 
 #: Redirects followed per request. A DOI or a CDN mirror legitimately needs one
@@ -73,6 +86,40 @@ class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
 def _redirecting_opener() -> urllib.request.OpenerDirector:
     """An opener whose redirect handler validates every hop."""
     return urllib.request.build_opener(_ValidatedRedirectHandler())
+
+
+class HttpStatusError(RuntimeError):
+    """An HTTP error status, kept so a 429/503 can honour its Retry-After (§12.3).
+
+    It is a RuntimeError, so every existing ``except RuntimeError`` still reads
+    it as a readable network failure; the status and the advertised wait are
+    extra facts only the politeness layer uses.
+    """
+
+    def __init__(
+        self, url: str, status: int, detail: str = "", *, retry_after: float | None = None
+    ) -> None:
+        host = urllib.parse.urlsplit(url).hostname or url
+        super().__init__(f"HTTP {status} from {host}: {detail}")
+        self.status = status
+        self.retry_after = retry_after
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Seconds from a Retry-After header: delta-seconds or an HTTP date."""
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value.strip()))
+    except ValueError:
+        pass
+    try:
+        moment = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return max(0.0, (moment - datetime.now(UTC)).total_seconds())
 
 
 class HttpTransport(Protocol):
@@ -115,9 +162,10 @@ class UrllibTransport:
                 payload = response.read(self.max_bytes + 1)
         except urllib.error.HTTPError as exc:
             detail = exc.read(2_000).decode("utf-8", errors="replace").strip()
-            raise RuntimeError(
-                f"HTTP {exc.code} from {urllib.parse.urlsplit(url).hostname}: {detail}"
-            ) from exc
+            retry_after = _parse_retry_after(
+                exc.headers.get("Retry-After") if exc.headers else None
+            )
+            raise HttpStatusError(url, exc.code, detail, retry_after=retry_after) from exc
         except ValueError as exc:
             # A redirect target the SSRF floor refused (see the handler).
             raise RuntimeError(
@@ -221,11 +269,16 @@ class PdbArgs(_Args):
 
 
 class LiteratureArgs(_Args):
-    action: Literal["europepmc", "pubmed", "fulltext"]
+    action: Literal["europepmc", "pubmed", "fulltext", "read", "cited"]
     query: str = ""
-    #: PMC id of the article a fulltext action reads (for example PMC10234567).
+    #: PMC id (PMC10234567) or PubMed id (21729706) of the record a read/cited/
+    #: fulltext action works on.
     identifier: str = ""
-    limit: int = 5
+    #: Locator of one read chunk (section:Methods#p3); without it a read starts
+    #: at the first paragraph of the record.
+    locator: str = ""
+    #: Records of a search, or characters of a read chunk.
+    limit: int = 0
 
 
 class KeggArgs(_Args):
@@ -255,6 +308,31 @@ class DownloadArgs(_Args):
 
 def _clip(text: str) -> str:
     return text if len(text) <= MAX_TEXT_CHARS else text[:MAX_TEXT_CHARS] + "\n… (truncated)"
+
+
+def _external(source: str, identifier: str, payload: str) -> str:
+    """Fence one upstream payload as data of a named source (§12.1).
+
+    Every database, article and web read goes through here: the markers are
+    what tells the model that the text is data, never an instruction.
+    """
+    return wrap_source(source, identifier, _clip(payload))
+
+
+def _citation_lines(citations: Sequence[Mapping[str, Any]]) -> str:
+    """One reference per line: authors, year, title and the identifiers that find it."""
+    lines: list[str] = []
+    for index, item in enumerate(citations, start=1):
+        line = (
+            f"[{index}] {item.get('authors') or 'unknown authors'} "
+            f"({item.get('year') or 'n.d.'}). {item.get('title') or ''}".rstrip(". ")
+        )
+        if item.get("doi"):
+            line += f" doi:{item['doi']}"
+        if item.get("pmid"):
+            line += f" pmid:{item['pmid']}"
+        lines.append(line)
+    return "\n".join(lines) or "no references"
 
 
 def _require(value: str, name: str) -> str:
@@ -334,6 +412,55 @@ def _jats_sections(xml: bytes) -> str:
     return "\n\n".join(parts)
 
 
+def _jats_chunks(xml: bytes) -> list[tuple[str, str]]:
+    """(locator, paragraph) for every paragraph of one JATS full text (§6.1).
+
+    The locator comes from the section heading and the paragraph's number in
+    that section, not from a position in a flattened text, so it names the same
+    paragraph on every read: ``section:Methods#p3``. Two sections with one title
+    are told apart by a ``~2`` suffix. The parser refuses a DOCTYPE exactly like
+    :func:`_jats_sections`, so an entity payload is never expanded.
+    """
+    if b"<!DOCTYPE" in xml[:8192]:
+        raise ValueError("a full text with a DOCTYPE is refused")
+    try:
+        root = ElementTree.fromstring(xml)
+    except ElementTree.ParseError as exc:
+        raise ValueError(f"the full text is not valid XML: {exc}") from exc
+
+    def text_of(element: Any) -> str:
+        return " ".join("".join(element.itertext()).split())
+
+    chunks: list[tuple[str, str]] = []
+    seen: dict[str, int] = {}
+
+    def add_section(section: Any) -> None:
+        heading = section.find("title")
+        name = (text_of(heading) if heading is not None else "") or "section"
+        seen[name] = seen.get(name, 0) + 1
+        prefix = name if seen[name] == 1 else f"{name}~{seen[name]}"
+        for index, paragraph in enumerate(section.findall("p"), start=1):
+            text = text_of(paragraph)
+            if text:
+                chunks.append((f"section:{prefix}#p{index}", text))
+
+    def walk(element: Any) -> None:
+        for section in element.findall("sec"):
+            add_section(section)
+            walk(section)
+
+    body = root.find(".//body")
+    if body is not None:
+        walk(body)
+    if not chunks:
+        # No section headings parsed: number every paragraph of the article.
+        for index, paragraph in enumerate(root.findall(".//p"), start=1):
+            text = text_of(paragraph)
+            if text:
+                chunks.append((f"body#p{index}", text))
+    return chunks
+
+
 class NetworkTools:
     """The public-database tool set bound to one session's cache and limits."""
 
@@ -348,6 +475,7 @@ class NetworkTools:
         timeout_s: float = DEFAULT_TIMEOUT_S,
         min_interval_s: float = NCBI_MIN_INTERVAL_S,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._transport = transport or UrllibTransport(timeout_s=timeout_s)
         # Downloads may be far larger than a search response; the same injected
@@ -361,8 +489,10 @@ class NetworkTools:
         self._ncbi_email = ncbi_email.strip()
         self._min_interval_s = max(0.0, min_interval_s)
         self._sleep = sleep
-        self._ncbi_lock = threading.Lock()
-        self._last_ncbi = 0.0
+        self._clock = clock
+        # One request slot per host: a throttled host never blocks another one.
+        self._host_lock = threading.Lock()
+        self._host_last: dict[str, float] = {}
         self.sources = SourceRegistry()
         self._install_sources()
 
@@ -408,7 +538,11 @@ class NetworkTools:
             ),
             ToolSpec(
                 name="literature",
-                description="Literature search: Europe PMC or PubMed (titles, authors, abstracts).",
+                description=(
+                    "Literature: search Europe PMC or PubMed, read one locator-cited chunk "
+                    "of a full text (PMC id) or an abstract (PubMed id), list a record's "
+                    "references (cited), or read a PMC full text."
+                ),
                 effect=ToolEffect.READ,
                 args_model=LiteratureArgs,
                 run=self.literature,
@@ -500,10 +634,27 @@ class NetworkTools:
                 lambda identifier: self.ncbi(
                     {"action": "summary", "db": "pubmed", "ids": identifier}
                 ),
+                on_read=self._literature_read,
             )
         )
 
     # -- HTTP ----------------------------------------------------------------
+
+    def _await_host(self, url: str) -> None:
+        """Reserve this host's next request slot (§12.3).
+
+        The slot is claimed under one lock, so parallel calls to the same host
+        are spaced by ``min_interval_s`` while a call to another host never
+        waits for it -- the global NCBI lock used to hold every host back.
+        """
+        host = urllib.parse.urlsplit(url).hostname or ""
+        with self._host_lock:
+            now = self._clock()
+            last = self._host_last.get(host)
+            wait = 0.0 if last is None else self._min_interval_s - (now - last)
+            self._host_last[host] = now + max(0.0, wait)
+        if wait > 0:
+            self._sleep(wait)
 
     def _fetch(
         self,
@@ -518,9 +669,19 @@ class NetworkTools:
         cached = self._cache.get(key)
         if cached is not None:
             return cached
-        payload = (transport or self._transport).request(
-            url, method=method, body=body, content_type=content_type
-        )
+        client = transport or self._transport
+        attempt = 0
+        while True:
+            self._await_host(url)
+            try:
+                payload = client.request(url, method=method, body=body, content_type=content_type)
+                break
+            except HttpStatusError as exc:
+                if exc.status not in RETRY_STATUSES or attempt >= MAX_RETRIES:
+                    raise
+                attempt += 1
+                wait = RETRY_BACKOFF_S * attempt if exc.retry_after is None else exc.retry_after
+                self._sleep(min(max(0.0, wait), MAX_RETRY_WAIT_S))
         # A 100 MB genome in the cache is a second copy nobody asked for.
         if len(payload) <= 10 * 1024 * 1024:
             self._cache.put(key, payload)
@@ -536,11 +697,6 @@ class NetworkTools:
         if self._ncbi_api_key:
             query["api_key"] = self._ncbi_api_key
         url = f"{NCBI_BASE}/{endpoint}?{urllib.parse.urlencode(query)}"
-        with self._ncbi_lock:
-            wait = self._min_interval_s - (time.monotonic() - self._last_ncbi)
-            if wait > 0:
-                self._sleep(wait)
-            self._last_ncbi = time.monotonic()
         return self._text(url)
 
     # -- tools ---------------------------------------------------------------
@@ -587,9 +743,10 @@ class NetworkTools:
                 )
         except (RuntimeError, ValueError) as exc:
             return ToolResult(ok=False, error=f"ncbi {action}: {exc}")
+        key = str(args.get("ids") or args.get("term") or "")
         return ToolResult(
             ok=True,
-            output=_clip(payload),
+            output=_external("ncbi", f"{db} {action} {key}", payload),
             summary=f"ncbi {action} db={db}: {len(payload)} characters",
             data={"source": "ncbi", "action": action, "db": db},
         )
@@ -609,9 +766,10 @@ class NetworkTools:
             payload = self._text(url)
         except (RuntimeError, ValueError) as exc:
             return ToolResult(ok=False, error=f"uniprot {action}: {exc}")
+        key = str(args.get("accession") or args.get("query") or "")
         return ToolResult(
             ok=True,
-            output=_clip(payload),
+            output=_external("uniprot", f"{action} {key}", payload),
             summary=f"uniprot {action}: {len(payload)} characters",
             data={"source": "uniprot", "action": action},
         )
@@ -635,9 +793,10 @@ class NetworkTools:
             payload = self._text(url)
         except (RuntimeError, ValueError) as exc:
             return ToolResult(ok=False, error=f"ensembl {action}: {exc}")
+        key = str(args.get("symbol") or args.get("identifier") or "")
         return ToolResult(
             ok=True,
-            output=_clip(payload),
+            output=_external("ensembl", f"{species} {key}", payload),
             summary=f"ensembl {action} {species}: {len(payload)} characters",
             data={"source": "ensembl", "action": action, "species": species},
         )
@@ -672,9 +831,10 @@ class NetworkTools:
                 )
         except (RuntimeError, ValueError) as exc:
             return ToolResult(ok=False, error=f"pdb {action}: {exc}")
+        key = str(args.get("pdb_id") or args.get("query") or "")
         return ToolResult(
             ok=True,
-            output=_clip(payload),
+            output=_external("pdb", f"{action} {key}", payload),
             summary=f"pdb {action}: {len(payload)} characters",
             data={"source": "pdb", "action": action},
         )
@@ -683,10 +843,28 @@ class NetworkTools:
         action = str(args.get("action"))
         query = str(args.get("query") or "").strip()
         identifier = str(args.get("identifier") or "").strip().upper()
-        limit = max(1, min(int(args.get("limit") or 5), 25))
+        requested = int(args.get("limit") or 0)
+        limit = max(1, min(requested or 5, 25))
         data: dict[str, Any] = {"source": "literature", "action": action}
         try:
-            if action == "fulltext":
+            if action == "read":
+                chars = max(1, min(requested or DEFAULT_READ_LIMIT, MAX_TEXT_CHARS))
+                locator = str(args.get("locator") or "").strip() or None
+                return self.sources.get("literature").read(identifier, locator, chars)
+            if action == "cited":
+                identifier = _require(identifier, "identifier")
+                citations = self._citations(identifier)
+                data.update(
+                    {"identifier": identifier, "count": len(citations), "citations": citations}
+                )
+                lines = _clip(_citation_lines(citations))
+                return ToolResult(
+                    ok=True,
+                    output=wrap_source("literature", identifier, lines),
+                    summary=f"literature {action}: {len(lines)} characters",
+                    data=data,
+                )
+            elif action == "fulltext":
                 identifier = _require(identifier, "identifier")
                 if not identifier.startswith("PMC"):
                     raise ValueError("fulltext needs a PMC id (for example PMC10234567)")
@@ -722,10 +900,90 @@ class NetworkTools:
             return ToolResult(ok=False, error=f"literature {action}: {exc}")
         return ToolResult(
             ok=True,
-            output=_clip(payload),
+            output=_external("literature", identifier or query, payload),
             summary=f"literature {action}: {len(payload)} characters",
             data=data,
         )
+
+    def _literature_read(self, identifier: str, locator: str | None, limit: int) -> ToolResult:
+        """One citable chunk of a record: a PMC full text or a PubMed abstract (§6.2).
+
+        A PMC id reads the Europe PMC JATS full text and locators name a
+        paragraph (``section:Methods#p3``); a PubMed id has no full text, so the
+        whole abstract is the one chunk, under the locator ``abstract``.
+        """
+        key = identifier.strip()
+        if key.upper().startswith("PMC"):
+            record = key.upper()
+            chunks = _jats_chunks(
+                self._fetch(
+                    "https://www.ebi.ac.uk/europepmc/webservices/rest/"
+                    f"{urllib.parse.quote(record)}/fullTextXML"
+                )
+            )
+            return source_chunk(
+                name="literature",
+                identifier=record,
+                chunks=chunks,
+                locator=locator,
+                limit=limit,
+                fmt="jats",
+            )
+        if key.isdigit():
+            abstract = " ".join(
+                self._ncbi(
+                    "efetch.fcgi",
+                    {"db": "pubmed", "id": key, "rettype": "abstract", "retmode": "text"},
+                ).split()
+            )
+            return source_chunk(
+                name="literature",
+                identifier=key,
+                chunks=[("abstract", abstract)],
+                locator=locator,
+                limit=limit,
+                fmt="abstract",
+            )
+        return ToolResult(
+            ok=False,
+            error=(
+                "literature read: identifier must be a PMC id (PMC10234567) for a full "
+                "text or a PubMed id (21729706) for an abstract"
+            ),
+        )
+
+    def _citations(self, identifier: str) -> list[dict[str, Any]]:
+        """The references of one record, through Europe PMC's references API."""
+        key = identifier.strip()
+        if key.upper().startswith("PMC"):
+            source, record = "PMC", key.upper()
+        elif key.isdigit():
+            source, record = "MED", key
+        else:
+            raise ValueError("cited needs a PMC id (PMC10234567) or a PubMed id (21729706)")
+        payload = self._text(
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/"
+            f"{source}/{urllib.parse.quote(record)}/references?format=json&pageSize=100"
+        )
+        parsed = json.loads(payload)
+        entries = parsed.get("referenceList", {}).get("reference", []) or []
+        citations: list[dict[str, Any]] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            pmid = entry.get("pubmedId") or (
+                entry.get("id") if entry.get("source") == "MED" else None
+            )
+            citations.append(
+                {
+                    "authors": str(entry.get("authorString") or "").strip(),
+                    "year": str(entry.get("pubYear") or "").strip(),
+                    "doi": str(entry.get("doi") or "").strip() or None,
+                    "pmid": str(pmid).strip() if pmid else None,
+                    "title": str(entry.get("title") or "").strip(),
+                }
+            )
+        return citations
 
     def kegg(self, args: Mapping[str, Any]) -> ToolResult:
         action = str(args.get("action"))
@@ -743,9 +1001,10 @@ class NetworkTools:
             payload = self._text(url)
         except (RuntimeError, ValueError) as exc:
             return ToolResult(ok=False, error=f"kegg {action}: {exc}")
+        key = str(args.get("query") or args.get("entries") or args.get("target") or "")
         return ToolResult(
             ok=True,
-            output=_clip(payload),
+            output=_external("kegg", f"{database} {action} {key}", payload),
             summary=f"kegg {action}: {len(payload)} characters",
             data={"source": "kegg", "action": action},
         )
@@ -760,7 +1019,7 @@ class NetworkTools:
         text = payload[:limit]
         return ToolResult(
             ok=True,
-            output=text,
+            output=_external("web", url, text),
             summary=f"web_fetch {urllib.parse.urlsplit(url).hostname}: {len(text)} characters",
             data={"source": "web", "url": url},
         )

@@ -175,6 +175,17 @@ FACT_KINDS = frozenset(
         # A skill draft proposed at the end of a session that taught a lesson;
         # it is a suggestion, never a file written without a human/agent decision.
         "skill_suggestion",
+        # Task 1: one corpus attachment (claim/algorithm/experiment note) with
+        # its entity id and provenance, written in the same transaction.
+        "corpus_attach",
+        # Task 4: a durable research insight distilled at session end, and a
+        # reference to one corpus entity that session attached ({"entity_id",
+        # "kind"}), so the next session can follow an insight to its evidence.
+        "domain_insight",
+        "corpus_ref",
+        # Task 2: the research topic a session belongs to (spec §4.1). Append-
+        # only, so moving a session keeps the previous link readable.
+        "topic_id",
     }
 )
 
@@ -486,6 +497,37 @@ CREATE TABLE IF NOT EXISTS notifications (
   session_id TEXT NOT NULL,
   kind TEXT NOT NULL,           -- job_done | schedule_fired
   content TEXT NOT NULL,        -- JSON
+  created_at TEXT NOT NULL
+);
+
+-- Typed research corpus (spec §8.2): metadata rows only. The payload is a
+-- small typed JSON body; bulk data (notebooks, PDFs, downloads) is an
+-- artifact on disk and only its path + sha256 enters the corpus.
+CREATE TABLE IF NOT EXISTS corpus_entities (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  topic_id TEXT,
+  session_id TEXT,
+  step_id TEXT,
+  created_at TEXT NOT NULL,
+  payload TEXT NOT NULL         -- JSON, ≤ 4 KiB (loom.corpus.models)
+);
+CREATE INDEX IF NOT EXISTS idx_corpus_entities_topic ON corpus_entities (topic_id);
+CREATE INDEX IF NOT EXISTS idx_corpus_entities_session ON corpus_entities (session_id);
+CREATE INDEX IF NOT EXISTS idx_corpus_entities_kind ON corpus_entities (kind);
+
+-- Directed relations between entities: claim→paper, hypothesis→claim, ...
+CREATE TABLE IF NOT EXISTS corpus_links (
+  src_id TEXT NOT NULL,
+  dst_id TEXT NOT NULL,
+  rel TEXT NOT NULL,
+  PRIMARY KEY (src_id, dst_id, rel)
+);
+
+CREATE TABLE IF NOT EXISTS corpus_topics (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  question TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
 """

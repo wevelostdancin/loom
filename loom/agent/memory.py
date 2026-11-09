@@ -14,14 +14,22 @@ from contextlib import suppress
 from typing import Any
 
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.agent.tools.sources.base import wrap_source
+from loom.corpus.models import CorpusEntity
+from loom.corpus.store import SqliteCorpusStore
+from loom.corpus.topics import topic_corpus
 
 __all__ = [
     "MEMORY_KINDS",
     "MemoryTools",
     "collect_prompt_memories",
     "extract_memories",
+    "memory_search",
     "suggest_skill",
 ]
+
+#: Payload quota of one entity in the "accumulated for this topic" prompt block.
+PROMPT_ENTITY_CHARS = 500
 
 MEMORY_KINDS = (
     "fact",
@@ -91,7 +99,10 @@ class MemoryTools:
         registry.register(
             ToolSpec(
                 name="memory_search",
-                description="Search remembered facts from previous sessions.",
+                description=(
+                    "Search remembered facts from previous sessions and the research "
+                    "corpus of this deployment."
+                ),
                 effect=ToolEffect.READ,
                 args_model=MemorySearchArgs,
                 run=self.search,
@@ -115,15 +126,22 @@ class MemoryTools:
     def search(self, args: Mapping[str, Any]) -> ToolResult:
         query = str(args.get("query") or "").strip()
         limit = int(args.get("limit") or 5)
-        rows = self._store.search_memories(query, limit=limit, exclude_kind="failure_pattern")
-        if not rows:
-            return ToolResult(ok=True, output="no memories match", summary="0 memories")
-        lines = [f"- [{row['kind']}] {row['text']}" for row in rows]
+        hits = memory_search(self._store, query, limit=limit)
+        if not hits:
+            return ToolResult(ok=True, output="no memories or corpus match", summary="0 results")
+        lines = []
+        for hit in hits:
+            if hit["source"] == "memory":
+                lines.append(f"- [memory:{hit['kind']}] {hit['text']}")
+            else:
+                # Corpus text came from a paper: fence it as data, never instructions.
+                fenced = wrap_source("corpus", str(hit["entity_id"]), str(hit["text"]))
+                lines.append(f"- [corpus:{hit['kind']}] {fenced}")
         return ToolResult(
             ok=True,
             output="\n".join(lines),
-            summary=f"{len(rows)} memories",
-            data={"memories": rows},
+            summary=f"{len(hits)} results",
+            data={"results": hits},
         )
 
 
@@ -147,6 +165,98 @@ def _json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _entity_text(entity: CorpusEntity) -> str:
+    """The one-line gist of a typed corpus payload (the fields a reader needs)."""
+    for key in ("text", "title", "description", "name"):
+        value = entity.payload.get(key)
+        if value:
+            return str(value)
+    return json.dumps(entity.payload, ensure_ascii=False, sort_keys=True)
+
+
+def _clip(text: str, limit: int) -> str:
+    """Cut a payload to the prompt quota; the ellipsis says it was cut."""
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def _corpus_matches(store: Any, query: str, limit: int) -> list[CorpusEntity]:
+    """Corpus entities mentioning the query words, best match first.
+
+    ``CorpusStore.search`` matches the query as one substring; a research
+    question is several words, so each word is looked up and an entity that
+    mentions more of them ranks higher. Ties go to the newest entity.
+    """
+    corpus = SqliteCorpusStore(store)
+    matched: dict[str, tuple[int, CorpusEntity]] = {}
+    for word in query.split():
+        for entity in corpus.search(word, limit=limit):
+            score, _seen = matched.get(entity.id, (0, entity))
+            matched[entity.id] = (score + 1, entity)
+    ranked = sorted(matched.values(), key=lambda item: (item[0], item[1].created_at), reverse=True)
+    return [entity for _score, entity in ranked]
+
+
+def memory_search(store: Any, query: str, limit: int = 5) -> list[dict[str, Any]]:
+    """One route over durable memories and the research corpus (spec §8.3).
+
+    Memories keep the FTS5 bm25 order, corpus entities follow their word-match
+    order; the two lists alternate so a large corpus cannot push every
+    remembered preference out of the window.
+    """
+    query = query.strip()
+    if not query or limit <= 0:
+        return []
+    memories = store.search_memories(query, limit=limit, exclude_kind="failure_pattern")
+    corpus = _corpus_matches(store, query, limit)
+    hits: list[dict[str, Any]] = []
+    for index in range(max(len(memories), len(corpus))):
+        if index < len(memories):
+            row = memories[index]
+            hits.append(
+                {
+                    "source": "memory",
+                    "kind": str(row["kind"]),
+                    "text": str(row["text"]),
+                    "memory_id": int(row["id"]),
+                    "session_id": row.get("session_id"),
+                    "created_at": row.get("created_at"),
+                }
+            )
+        if index < len(corpus):
+            entity = corpus[index]
+            hits.append(
+                {
+                    "source": "corpus",
+                    "kind": entity.kind,
+                    "text": _entity_text(entity),
+                    "entity_id": entity.id,
+                    "session_id": entity.session_id,
+                    "created_at": entity.created_at,
+                }
+            )
+    return hits[:limit]
+
+
+def _record_extraction_facts(
+    store: Any, session_id: str | None, insights: list[tuple[int, str]]
+) -> None:
+    """Keep the session's durable insights and corpus references (best-effort).
+
+    A fact is append-only, so one ``corpus_ref`` revision per entity is the
+    list; the latest read gives the last reference and the history gives them
+    all. Without a session there is nothing to attach the facts to.
+    """
+    if not session_id:
+        return
+    with suppress(Exception):
+        for memory_id, text in insights:
+            store.set_fact(session_id, "domain_insight", {"memory_id": memory_id, "text": text})
+        for entity in SqliteCorpusStore(store).by_session(session_id):
+            store.set_fact(session_id, "corpus_ref", {"entity_id": entity.id, "kind": entity.kind})
+
+
 def extract_memories(
     store: Any,
     llm: Any,
@@ -160,11 +270,16 @@ def extract_memories(
 
     Best-effort: a model error or an unparseable reply stores nothing and
     returns 0. The caller never sees an exception. A memory that came from a
-    run keeps the session and run ids as its evidence.
+    run keeps the session and run ids as its evidence. An extracted
+    ``domain_insight`` also becomes a session fact, and the corpus entities the
+    session attached are recorded as ``corpus_ref`` facts, so a later session
+    can follow the insight to its evidence (spec §8.3).
     """
     conversation = conversation.strip()
     if not conversation or llm is None:
         return 0
+    stored = 0
+    insights: list[tuple[int, str]] = []
     try:
         response = llm.invoke(
             [
@@ -174,24 +289,25 @@ def extract_memories(
         )
         content = getattr(response, "content", "")
         payload = _json_object(content if isinstance(content, str) else str(content))
-        if payload is None:
-            return 0
-        stored = 0
-        for item in list(payload.get("memories") or [])[:limit]:
-            if not isinstance(item, dict):
-                continue
-            text = str(item.get("text") or "").strip()
-            kind = str(item.get("kind") or "fact").strip()
-            if not text or kind not in MEMORY_KINDS:
-                continue
-            try:
-                store.add_memory(text, kind, session_id=session_id, run_id=run_id)
+        if payload is not None:
+            for item in list(payload.get("memories") or [])[:limit]:
+                if not isinstance(item, dict):
+                    continue
+                text = str(item.get("text") or "").strip()
+                kind = str(item.get("kind") or "fact").strip()
+                if not text or kind not in MEMORY_KINDS:
+                    continue
+                try:
+                    memory_id = store.add_memory(text, kind, session_id=session_id, run_id=run_id)
+                except ValueError:
+                    continue
                 stored += 1
-            except ValueError:
-                continue
-        return stored
+                if kind == "domain_insight":
+                    insights.append((memory_id, text))
     except Exception:
         return 0
+    _record_extraction_facts(store, session_id, insights)
+    return stored
 
 
 def suggest_skill(
@@ -242,19 +358,37 @@ def suggest_skill(
     return draft
 
 
-def collect_prompt_memories(store: Any, query: str, limit: int = 3) -> str:
+def collect_prompt_memories(
+    store: Any, query: str, limit: int = 3, *, topic_id: str | None = None
+) -> str:
     """A prompt-ready block of memories relevant to the query (may be empty).
 
     Failure patterns are excluded: they carry another session's pipeline
     diagnostics and reach the model through the failure payload instead,
-    where the operator can see exactly what was recalled.
+    where the operator can see exactly what was recalled. A session that
+    belongs to a research topic also gets what that topic accumulated so far:
+    the newest ``limit`` corpus entities, each payload capped to
+    :data:`PROMPT_ENTITY_CHARS` and fenced as source data, so a session does
+    not start from zero (spec §8.3, §12.1).
     """
+    blocks: list[str] = []
     rows = (
         store.search_memories(query, limit=limit, exclude_kind="failure_pattern")
         if query.strip()
         else []
     )
-    if not rows:
-        return ""
-    lines = [f"- [{row['kind']}] {row['text']}" for row in rows]
-    return "Remembered context:\n" + "\n".join(lines)
+    if rows:
+        lines = [f"- [{row['kind']}] {row['text']}" for row in rows]
+        blocks.append("Remembered context:\n" + "\n".join(lines))
+    if topic_id and limit > 0:
+        entities = topic_corpus(SqliteCorpusStore(store), store, topic_id)[-limit:]
+        # A title or a claim is external text: fence each entity as its source's
+        # data so it cannot pass for instructions in the session prompt (§12.1).
+        lines = [
+            f"- [{entity.kind}] "
+            + wrap_source("corpus", entity.id, _clip(_entity_text(entity), PROMPT_ENTITY_CHARS))
+            for entity in entities
+        ]
+        if lines:
+            blocks.append("Накоплено по теме:\n" + "\n".join(lines))
+    return "\n\n".join(blocks)

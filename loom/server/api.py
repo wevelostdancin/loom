@@ -51,6 +51,9 @@ from loom.agent.skills_service import SkillError, SkillsService
 from loom.chains.registry import load_chain_by_id
 from loom.core.config import LoomConfig
 from loom.core.hitl import interaction_type_of
+from loom.corpus import topics as corpus_topics
+from loom.corpus.models import ENTITY_MODELS
+from loom.corpus.store import SqliteCorpusStore
 from loom.explore.models import (
     ChainSpec,
     DataProfile,
@@ -784,6 +787,74 @@ class BatchCancelResponse(BaseModel):
 
     batch_id: str
     cancelled: int
+
+
+class TopicCreateRequest(BaseModel):
+    """Create a research topic (spec §4.1): its title and the question it asks."""
+
+    title: str = Field(min_length=1, max_length=200)
+    question: str = ""
+
+
+class TopicView(BaseModel):
+    """One research topic."""
+
+    id: str
+    title: str
+    question: str
+    created_at: str
+
+
+class TopicCounts(BaseModel):
+    """Accumulated corpus of a topic by kind (spec §4.1 home counters)."""
+
+    papers: int = 0
+    claims: int = 0
+    algorithms: int = 0
+    hypotheses: int = 0
+
+
+class TopicSummary(TopicView):
+    """A topic with its counters, as the Explore home lists it."""
+
+    counts: TopicCounts
+
+
+class TopicListResponse(BaseModel):
+    """Every topic, oldest first."""
+
+    topics: list[TopicSummary]
+
+
+class SessionTopicRequest(BaseModel):
+    """Attach a session to a research topic."""
+
+    topic_id: str = Field(min_length=1)
+
+
+class SessionTopicView(BaseModel):
+    """The session→topic link that was stored."""
+
+    session_id: str
+    topic_id: str
+
+
+class CorpusEntityView(BaseModel):
+    """One corpus entity as the API returns it."""
+
+    id: str
+    kind: str
+    topic_id: str | None = None
+    session_id: str | None = None
+    created_at: str
+    payload: dict[str, Any]
+
+
+class TopicEntitiesResponse(BaseModel):
+    """The accumulated corpus of one topic."""
+
+    topic_id: str
+    entities: list[CorpusEntityView]
 
 
 # ---------------------------------------------------------------------------
@@ -2445,6 +2516,77 @@ def create_app(
                 status_code=422, detail="status must be 'experimental' or 'validated'"
             )
         return {"items": app.state.store.list_validations(status=status)}
+
+    # -- research topics (spec §4.1) -----------------------------------------
+
+    @app.post("/corpus/topics", response_model=TopicView, status_code=201, dependencies=secure)
+    async def create_research_topic(request: TopicCreateRequest) -> TopicView:
+        """Create a research topic: the shell around a series of sessions."""
+        try:
+            topic = corpus_topics.create_topic(app.state.store, request.title, request.question)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return TopicView(
+            id=topic.id,
+            title=topic.title,
+            question=topic.question,
+            created_at=topic.created_at,
+        )
+
+    @app.get("/corpus/topics", response_model=TopicListResponse, dependencies=secure)
+    async def list_research_topics() -> TopicListResponse:
+        """Topics with the accumulated corpus counters the Explore home shows."""
+        return TopicListResponse(
+            topics=[
+                TopicSummary.model_validate(item)
+                for item in corpus_topics.list_topics(app.state.store)
+            ]
+        )
+
+    @app.get(
+        "/corpus/topics/{topic_id}/entities",
+        response_model=TopicEntitiesResponse,
+        dependencies=secure,
+    )
+    async def list_topic_entities(topic_id: str, kind: str | None = None) -> TopicEntitiesResponse:
+        """Union of the corpora of the topic's sessions and its own attachments."""
+        store = app.state.store
+        if corpus_topics.get_topic(store, topic_id) is None:
+            raise HTTPException(status_code=404, detail=f"unknown topic: {topic_id}")
+        if kind is not None and kind not in ENTITY_MODELS:
+            raise HTTPException(status_code=422, detail=f"unknown corpus kind: {kind}")
+        entities = corpus_topics.topic_corpus(SqliteCorpusStore(store), store, topic_id)
+        return TopicEntitiesResponse(
+            topic_id=topic_id,
+            entities=[
+                CorpusEntityView(
+                    id=entity.id,
+                    kind=entity.kind,
+                    topic_id=entity.topic_id,
+                    session_id=entity.session_id,
+                    created_at=entity.created_at,
+                    payload=entity.payload,
+                )
+                for entity in entities
+                if kind is None or entity.kind == kind
+            ],
+        )
+
+    @app.post(
+        "/sessions/{session_id}/topic",
+        response_model=SessionTopicView,
+        dependencies=secure,
+    )
+    async def attach_session_topic(
+        session_id: str, request: SessionTopicRequest
+    ) -> SessionTopicView:
+        """Point a session at a research topic (an append-only session fact)."""
+        _get_session(app, session_id)
+        try:
+            corpus_topics.set_session_topic(app.state.store, session_id, request.topic_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return SessionTopicView(session_id=session_id, topic_id=request.topic_id)
 
     # Registered last: the SPA fallback must only see paths the API did not
     # claim, otherwise an unknown /sessions/... would answer HTML.
