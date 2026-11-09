@@ -519,6 +519,30 @@ export interface SkillUpdateInput {
   body?: string;
 }
 
+/** `GET /system/update-check`: what the update banner above the content shows. */
+export interface UpdateCheck {
+  update_available: boolean;
+  behind_count: number;
+  /** Date of the newest remote commit, `YYYY-MM-DD`; null when unknown. */
+  remote_date: string | null;
+  /** Docker deploys cannot restart themselves: the banner shows a host command. */
+  ui_update_supported: boolean;
+}
+
+/** One step of `scripts/update.sh`, as `POST /system/update` reports it. */
+export interface UpdateStep {
+  name: string;
+  ok: boolean;
+  log: string;
+}
+
+export interface UpdateResult {
+  ok: boolean;
+  steps: UpdateStep[];
+  /** Operator-facing failure text with the manual instruction; null on success. */
+  error: string | null;
+}
+
 /**
  * Server-published session kinds (`EVENT_KINDS` in `events.py`) plus the
  * assistant-endpoint kind, which is not a session journal event.

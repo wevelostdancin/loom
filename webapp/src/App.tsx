@@ -18,6 +18,8 @@ import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { Toasts } from "./components/Toasts";
 import { Transcript } from "./components/Transcript";
+import { UpdateBanner } from "./components/UpdateBanner";
+import { UpdateDialog } from "./components/UpdateDialog";
 import { ChainBar } from "./components/transcript/ChainBar";
 import { SessionTimeline } from "./components/transcript/SessionTimeline";
 import { activeNode, foldEvents } from "./lib/events";
@@ -151,6 +153,7 @@ export function App() {
   const [seedKey, setSeedKey] = useState(0);
   const [announcement, setAnnouncement] = useState("");
   const [confirmStop, setConfirmStop] = useState(false);
+  const [updateOpen, setUpdateOpen] = useState(false);
   // Filled by Transcript while the log is mounted; the header chip calls it.
   const transcriptJump = useRef<(() => void) | null>(null);
 
@@ -173,6 +176,15 @@ export function App() {
       stop();
       window.clearInterval(timer);
     };
+  }, [state.auth?.authenticated]);
+
+  // Update check: once when the shell opens, then every six hours. A failed
+  // check is silent — an older server has no `/system/*` and shows no banner.
+  useEffect(() => {
+    if (!state.auth?.authenticated) return;
+    void actions.refreshUpdateCheck();
+    const timer = window.setInterval(() => void actions.refreshUpdateCheck(), 6 * 60 * 60 * 1000);
+    return () => window.clearInterval(timer);
   }, [state.auth?.authenticated]);
 
   useEffect(() => {
@@ -277,6 +289,13 @@ export function App() {
   const navigate = (next: ShellView) => {
     setView(next);
     actions.toggleSidebar(false);
+  };
+
+  // One button: the dialog is the receipt (steps, logs, the restart), so it
+  // opens before the request leaves and stays open if the update fails.
+  const startUpdate = () => {
+    setUpdateOpen(true);
+    void actions.startUpdate();
   };
 
   const send = async (input: ComposerInput): Promise<string | null> => {
@@ -747,6 +766,7 @@ export function App() {
           phase={phase}
           pending={Boolean(fold.pending)}
         />
+        <UpdateBanner update={state.update} onUpdate={startUpdate} />
         {fold.chain ? (
           <ChainBar
             label="План"
@@ -791,6 +811,9 @@ export function App() {
         <AssistantDialog taskText={seed || null} onClose={() => setAssistantOpen(false)} />
       ) : null}
       {scheduleOpen ? <ScheduleDialog open onClose={() => setScheduleOpen(false)} /> : null}
+      {updateOpen ? (
+        <UpdateDialog update={state.update} onClose={() => setUpdateOpen(false)} />
+      ) : null}
       {settings ? (
         <SettingsDialog
           state={state}

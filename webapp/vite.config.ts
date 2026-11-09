@@ -22,6 +22,7 @@ export default defineConfig({
         "/health",
         "/ready",
         "/metrics",
+        "/system",
       ].map((path) => [path, { target: API_TARGET, changeOrigin: false }]),
     ),
   },

@@ -42,6 +42,8 @@ import type {
   SkillUpdateInput,
   TaskAcceptance,
   TodosResponse,
+  UpdateCheck,
+  UpdateResult,
   Verdict,
 } from "./types";
 
@@ -118,6 +120,15 @@ export const api = {
     }),
 
   logout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),
+
+  /** Update check the banner reads: one call on open, then every six hours. */
+  updateCheck: () => request<UpdateCheck>("/system/update-check"),
+
+  /** Runs the managed update (`scripts/update.sh`); the server restarts after it. */
+  runUpdate: () => request<UpdateResult>("/system/update", { method: "POST" }),
+
+  /** Liveness probe: polled while the updated server restarts. */
+  health: () => request<{ status: string }>("/health"),
 
   sessions: (params: SessionQuery = {}) =>
     request<SessionListResponse>(`/sessions${query({ ...params })}`),

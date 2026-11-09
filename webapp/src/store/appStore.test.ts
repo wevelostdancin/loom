@@ -1227,3 +1227,116 @@ describe("steer queue counter resets (M5)", () => {
     held.controller?.close();
   });
 });
+
+describe("update banner", () => {
+  /** The store touches `window` for the route and, on success, for the reload. */
+  function stubWindow() {
+    const location = { hash: "", pathname: "/", search: "", reload: vi.fn() };
+    vi.stubGlobal("window", {
+      location,
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+    return location;
+  }
+
+  beforeEach(stubWindow);
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("records an available update from /system/update-check", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        json({
+          update_available: true,
+          behind_count: 3,
+          remote_date: "2026-11-08",
+          ui_update_supported: true,
+        }),
+      ),
+    );
+
+    await actions.refreshUpdateCheck();
+
+    expect(getState().update).toMatchObject({
+      available: true,
+      behindCount: 3,
+      remoteDate: "2026-11-08",
+      uiSupported: true,
+    });
+  });
+
+  it("hides the banner when the server has no update endpoint", async () => {
+    const { actions, getState } = await import("./appStore");
+    // The store is module state: start this case from a signed-out snapshot so
+    // a banner left by an earlier case cannot make the assertion pass by luck.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ detail: "Not Found" }), { status: 404 })),
+    );
+    await actions.logout();
+
+    await actions.refreshUpdateCheck();
+
+    expect(getState().update.available).toBe(false);
+    expect(getState().update.error).toBeNull();
+  });
+
+  it("keeps the step log and the server error when the update fails", async () => {
+    const { actions, getState } = await import("./appStore");
+    const fetchMock = vi.fn(async (input: string) => {
+      if (String(input).endsWith("/system/update")) {
+        return json({
+          ok: false,
+          steps: [{ name: "preflight", ok: false, log: "рабочее дерево изменено" }],
+          error: "Рабочее дерево изменено: обновите вручную.",
+        });
+      }
+      return json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await actions.startUpdate();
+
+    const { update } = getState();
+    expect(update.running).toBe(false);
+    expect(update.restarting).toBe(false);
+    expect(update.steps).toEqual([
+      { name: "preflight", ok: false, log: "рабочее дерево изменено" },
+    ]);
+    expect(update.error).toBe("Рабочее дерево изменено: обновите вручную.");
+    // A failed update must not probe the server or reload the page.
+    expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/health"))).toBe(false);
+  });
+
+  it("waits for /health after a successful update and reloads the page", async () => {
+    const { actions, getState } = await import("./appStore");
+    const location = stubWindow();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.endsWith("/system/update")) {
+          return json({
+            ok: true,
+            steps: [{ name: "pull", ok: true, log: "fast-forward" }],
+            error: null,
+          });
+        }
+        if (url.endsWith("/health")) return json({ status: "ok" });
+        return json({});
+      }),
+    );
+
+    await actions.startUpdate();
+
+    expect(getState().update.restarting).toBe(true);
+    expect(getState().update.error).toBeNull();
+    expect(location.reload).toHaveBeenCalledTimes(1);
+  });
+});
