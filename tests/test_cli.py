@@ -457,3 +457,78 @@ def test_ui_share_with_basic_auth_proceeds(monkeypatch: pytest.MonkeyPatch) -> N
 
     assert result.exit_code == 0, result.output
     assert calls and calls[0]["share"] is True
+
+
+# -- `loom update` (spec §2.2) ----------------------------------------------
+
+
+def test_update_streams_the_script_and_propagates_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    calls: list[list[str]] = []
+
+    def fake_run(
+        command: list[str], check: bool, env: dict[str, str]
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append(list(command))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    result = runner.invoke(app, ["update", "--skip-drain"])
+
+    assert result.exit_code == 0, result.output
+    assert calls == [["bash", "scripts/update.sh", "--skip-drain"]]
+
+
+def test_update_passes_the_configured_database_to_the_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The script gets this shell's config paths, absolute (it changes cwd)."""
+    import os
+    import subprocess
+
+    monkeypatch.setenv("LOOM_DB_PATH", "./relative.db")
+    monkeypatch.setenv("LOOM_ARTIFACT_ROOT", str(tmp_path / "artefacts"))
+    captured: list[dict[str, str]] = []
+
+    def fake_run(
+        command: list[str], check: bool, env: dict[str, str]
+    ) -> subprocess.CompletedProcess[str]:
+        captured.append(env)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    result = runner.invoke(app, ["update"])
+
+    assert result.exit_code == 0, result.output
+    assert captured[0]["LOOM_DB_PATH"] == os.path.abspath("./relative.db")
+    assert captured[0]["LOOM_BACKUPS_DIR"] == str(tmp_path / "artefacts" / "backups")
+
+
+def test_update_propagates_the_script_exit_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda command, check, env: subprocess.CompletedProcess(command, 1),
+    )
+
+    result = runner.invoke(app, ["update"])
+
+    assert result.exit_code == 1
+
+
+def test_update_refuses_outside_the_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["update"])
+
+    assert result.exit_code == 1
+    assert "repository checkout" in result.output

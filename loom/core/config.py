@@ -6,6 +6,7 @@ Simple configuration class for centralizing common settings.
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass
@@ -118,6 +119,11 @@ class LoomConfig:
     #: pretending the UI exists; the JSON API is unaffected either way.
     webapp_dist: str = "./webapp/dist"
 
+    #: Open the web UI in the default browser once the server is up (spec §4).
+    #: ``None`` = unset: ``loom serve`` stays quiet while bare ``loom`` opens;
+    #: ``LOOM_OPEN_BROWSER=0`` is the hard opt-out for server deployments.
+    open_browser: bool | None = None
+
     # Artifact storage root (WP5 LocalStore; MinIO — v1.0, §16)
     artifact_root: str = "./runs"
 
@@ -134,6 +140,12 @@ class LoomConfig:
     # non-loopback bind without a token is refused at startup unless
     # ``allow_insecure_bind`` is explicitly set (post-review hardening, P0-1).
     api_token: str | None = None
+
+    #: Single-user password file written by ``loom set-password`` (scrypt hash
+    #: plus salt, mode 0600). When it exists, a non-loopback bind may serve the
+    #: browser UI behind a password session instead of a bearer token
+    #: (spec §3.2); loopback callers stay in open mode either way.
+    auth_file: str = "~/.loom/auth.json"
 
     # Escape hatch for trusted lab networks: allow serving the API on a
     # non-loopback interface WITHOUT a token. The agent executes LLM-generated
@@ -267,6 +279,19 @@ class LoomConfig:
     #: it adds a QC run and a human decision for borderline data).
     preflight_qc: bool = False
 
+    # -- Deployment / updates (spec §2) --------------------------------------
+    #: "native" (a git checkout that can update itself) or "docker" (the
+    #: container cannot rebuild itself, so the UI hides the update button).
+    deploy_kind: str = "native"
+    #: How long ``/system/update-check`` caches its git probe (seconds).
+    update_check_interval_s: int = 21600
+    #: How long ``POST /system/drain`` waits for active runs before cancelling
+    #: them through the normal cancel path (spec §2.2.3).
+    drain_timeout_s: int = 300
+    #: Where the update pipeline keeps SQLite snapshots (spec §2.2.2); empty
+    #: means ``<artifact_root>/backups``.
+    backups_dir: str = ""
+
     def __post_init__(self) -> None:
         """Load any environment variable overrides if they exist."""
         # Check for environment variable overrides (optional)
@@ -322,9 +347,17 @@ class LoomConfig:
         env_webapp_dist = os.getenv("LOOM_WEBAPP_DIST")
         if env_webapp_dist:
             self.webapp_dist = env_webapp_dist
+        env_open_browser = os.getenv("LOOM_OPEN_BROWSER")
+        if env_open_browser is not None:
+            # Any explicit value is an answer: 1/true/yes/on opens, everything
+            # else (0/false/no/off) keeps the browser closed (spec §4).
+            self.open_browser = env_open_browser.strip().lower() in {"1", "true", "yes", "on"}
         env_api_token = os.getenv("LOOM_API_TOKEN")
         if env_api_token:
             self.api_token = env_api_token
+        env_auth_file = os.getenv("LOOM_AUTH_FILE")
+        if env_auth_file:
+            self.auth_file = env_auth_file
         env_ref_cache = os.getenv("LOOM_REFERENCE_CACHE")
         if env_ref_cache:
             self.reference_cache_dir = env_ref_cache
@@ -518,6 +551,25 @@ class LoomConfig:
                 "yes",
                 "on",
             }
+        env_deploy = os.getenv("LOOM_DEPLOY")
+        if env_deploy:
+            deploy_kind = env_deploy.strip().lower()
+            if deploy_kind not in {"native", "docker"}:
+                raise ValueError(f"LOOM_DEPLOY must be 'native' or 'docker', got {env_deploy!r}")
+            self.deploy_kind = deploy_kind
+        env_update_interval = os.getenv("LOOM_UPDATE_CHECK_INTERVAL_S")
+        if env_update_interval:
+            self.update_check_interval_s = int(env_update_interval)
+        env_drain_timeout = os.getenv("LOOM_DRAIN_TIMEOUT_S")
+        if env_drain_timeout:
+            self.drain_timeout_s = int(env_drain_timeout)
+        env_backups_dir = os.getenv("LOOM_BACKUPS_DIR")
+        if env_backups_dir:
+            self.backups_dir = env_backups_dir
+        # The snapshot directory follows the artifact root unless pinned, and
+        # the artifact root itself may have come from the environment above.
+        if not self.backups_dir:
+            self.backups_dir = str(Path(self.artifact_root) / "backups")
         # Fail at config load, not mid-session: a typo in the effect list would
         # otherwise turn every agent session into a startup error.
         effects = {"read", "write", "compute", "network", "shell"}
