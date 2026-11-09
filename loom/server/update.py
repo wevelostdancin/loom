@@ -1,4 +1,4 @@
-"""Git probes behind the update check (spec §2.1).
+"""Git probes behind the update check (spec §2.1) and the update pipeline (spec §2.2).
 
 The check never touches the working tree: ``git ls-remote`` asks the remote
 for ``origin/main`` and, when that commit is not in the local object database
@@ -9,18 +9,36 @@ counting "N commits from <date>" needs the remote commit object (spec §2.1).
 :func:`check_for_update` adds the in-memory cache so the UI can poll without
 hitting the network every time.
 
+The pipeline half is what ``scripts/update.sh`` and ``POST /system/update``
+run: :func:`preflight` refuses (fail-closed) a checkout that cannot be
+fast-forwarded, :func:`backup_sqlite` snapshots the database through the SQLite
+backup API and :func:`drain` waits for active runs before the restart.
+
 No secrets are read or returned here: the payload is commit hashes and dates.
 """
 
 from __future__ import annotations
 
+import json
+import sqlite3
 import subprocess
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
-__all__ = ["UpdateCheck", "UpdateOps", "check_for_update"]
+__all__ = [
+    "UpdateCheck",
+    "UpdateError",
+    "UpdateOps",
+    "UpdateStep",
+    "backup_sqlite",
+    "check_for_update",
+    "drain",
+    "parse_steps",
+    "preflight",
+]
 
 
 @dataclass(frozen=True)
@@ -192,3 +210,228 @@ def check_for_update(ops: UpdateOps, interval_s: int, now: float | None = None) 
     )
     ops._cached = (moment, result)
     return result
+
+
+# ---------------------------------------------------------------------------
+# The managed update pipeline (spec §2.2): preflight, backup, drain
+# ---------------------------------------------------------------------------
+
+
+class UpdateError(Exception):
+    """The update refused to run; the message is the operator's instruction."""
+
+
+@dataclass(frozen=True)
+class UpdateStep:
+    """One step of ``scripts/update.sh`` as ``POST /system/update`` reports it."""
+
+    name: str
+    ok: bool
+    log: str
+
+
+_STEP = "::step "
+_STEP_OK = "::step-ok "
+_STEP_FAIL = "::step-fail "
+
+
+def parse_steps(stdout: str) -> list[UpdateStep]:
+    """Turn the script's ``::step`` markers into structured steps.
+
+    The protocol is line based: ``::step <name>`` opens a step, every following
+    line is its log, and ``::step-ok <name>`` / ``::step-fail <name> <reason>``
+    closes it. An unterminated step (the script died mid-step) is reported as
+    failed, so a crash is never mistaken for success.
+    """
+    steps: list[UpdateStep] = []
+    current: str | None = None
+    log: list[str] = []
+    for raw in stdout.splitlines():
+        line = raw.rstrip()
+        if line.startswith(_STEP):
+            current, log = line[len(_STEP) :].strip(), []
+        elif line.startswith(_STEP_OK):
+            steps.append(
+                UpdateStep(name=line[len(_STEP_OK) :].strip(), ok=True, log="\n".join(log))
+            )
+            current, log = None, []
+        elif line.startswith(_STEP_FAIL):
+            name, _, reason = line[len(_STEP_FAIL) :].strip().partition(" ")
+            if reason:
+                log.append(reason)
+            steps.append(UpdateStep(name=name, ok=False, log="\n".join(log)))
+            current, log = None, []
+        elif current is not None:
+            log.append(line)
+    if current is not None:
+        steps.append(UpdateStep(name=current, ok=False, log="\n".join(log)))
+    return steps
+
+
+def _run_git(repo: Path, *args: str, timeout_s: float = 60.0) -> subprocess.CompletedProcess[str]:
+    """Run one git command in ``repo``; a spawn failure is an UpdateError."""
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UpdateError(f"cannot run git ({exc}): update manually") from exc
+
+
+def preflight(repo: Path) -> None:
+    """Refuse to update unless the checkout is clean and fast-forwardable.
+
+    Fail-closed (spec §2.2.1): every doubt is a refusal with an instruction and
+    nothing is touched. The only write is ``git fetch origin main``, which
+    updates ``.git`` metadata — no working-tree file, branch or index changes.
+
+    Args:
+        repo: The checkout to update.
+
+    Raises:
+        UpdateError: Not a checkout, no ``origin``, detached HEAD, uncommitted
+            changes, unreachable remote, or a diverged branch.
+
+    """
+    repo = Path(repo)
+    if _run_git(repo, "rev-parse", "--git-dir").returncode != 0:
+        raise UpdateError(f"{repo} is not a git checkout: update manually (clone again)")
+    if _run_git(repo, "remote", "get-url", "origin").returncode != 0:
+        raise UpdateError(f"{repo} has no 'origin' remote: add it or update manually")
+    if _run_git(repo, "symbolic-ref", "-q", "HEAD").returncode != 0:
+        raise UpdateError("HEAD is detached: check out a branch, then update manually")
+    status = _run_git(repo, "status", "--porcelain")
+    if status.returncode != 0:
+        raise UpdateError("cannot read the working tree status: update manually")
+    if status.stdout.strip():
+        raise UpdateError(
+            "the working tree has uncommitted changes: commit or stash them, "
+            "then update manually (nothing was touched)"
+        )
+    if _run_git(repo, "fetch", "--quiet", "--no-tags", "origin", "main").returncode != 0:
+        raise UpdateError(
+            "cannot fetch origin/main (network, credentials or a missing branch): update manually"
+        )
+    local = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    remote = _run_git(repo, "rev-parse", "FETCH_HEAD").stdout.strip()
+    if not local or not remote:
+        raise UpdateError("cannot resolve HEAD or origin/main: update manually")
+    if local == remote:
+        return
+    merge_base = _run_git(repo, "merge-base", "HEAD", "FETCH_HEAD")
+    base = merge_base.stdout.strip() if merge_base.returncode == 0 else ""
+    if base not in {local, remote}:
+        raise UpdateError(
+            "the local branch and origin/main have diverged: update manually "
+            "(this pipeline never merges or rebases)"
+        )
+
+
+def _backup_path(backups_dir: Path) -> Path:
+    """A unique ``loom-YYYYmmdd-HHMMSS.db`` path (UTC stamp)."""
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    candidate = backups_dir / f"loom-{stamp}.db"
+    index = 1
+    while candidate.exists() or candidate.with_suffix(".meta").exists():
+        candidate = backups_dir / f"loom-{stamp}_{index}.db"
+        index += 1
+    return candidate
+
+
+def _rotate(backups_dir: Path, keep: int, protect: Path) -> None:
+    """Keep the ``keep`` newest snapshots (name order is time order).
+
+    ``protect`` — the snapshot just written — always survives: a rotated-out
+    name is reused within the same second, and the fresh copy must never be the
+    one deleted.
+    """
+    if keep <= 0:
+        return
+    ordered = sorted(backups_dir.glob("loom-*.db"), key=lambda path: (path == protect, path.name))
+    for old in ordered[:-keep]:
+        old.unlink(missing_ok=True)
+        old.with_suffix(".meta").unlink(missing_ok=True)
+
+
+def backup_sqlite(db: Path, backups_dir: Path, keep: int = 5) -> Path:
+    """Snapshot the SQLite database and rotate the oldest copies out.
+
+    The copy is made through :meth:`sqlite3.Connection.backup`, not a file copy,
+    so it stays consistent while the server keeps writing (WAL). The schema
+    version travels next to the copy in a ``.meta`` file, so a restore knows
+    what the snapshot holds.
+
+    Args:
+        db: Database to snapshot.
+        backups_dir: Destination directory (created when missing).
+        keep: How many snapshots to retain; 0 or less disables rotation.
+
+    Returns:
+        The snapshot path.
+
+    Raises:
+        UpdateError: The database is missing or cannot be copied.
+
+    """
+    db = Path(db)
+    backups_dir = Path(backups_dir)
+    if not db.is_file():
+        raise UpdateError(f"no database at {db}: nothing to back up")
+    target = _backup_path(backups_dir)
+    backups_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        source = sqlite3.connect(db, timeout=30.0)
+        try:
+            destination = sqlite3.connect(target)
+            try:
+                source.backup(destination)
+                destination.commit()
+                try:
+                    row = destination.execute(
+                        "SELECT version FROM schema_version WHERE id = 1"
+                    ).fetchone()
+                except sqlite3.Error:
+                    # A database without the version table is still worth
+                    # copying: the snapshot is valid, only its version is unknown.
+                    row = None
+            finally:
+                destination.close()
+        finally:
+            source.close()
+    except sqlite3.Error as exc:
+        raise UpdateError(f"cannot back up {db}: {exc}") from exc
+    meta = {"schema_version": int(row[0]) if row is not None else None, "database": str(db)}
+    target.with_suffix(".meta").write_text(json.dumps(meta, indent=2) + "\n")
+    _rotate(backups_dir, keep, target)
+    return target
+
+
+def drain(service: Any, timeout_s: float, *, poll_s: float = 0.1) -> int:
+    """Wait for active sessions, cancelling whatever runs at the deadline.
+
+    Args:
+        service: Session runner service (``active_session_ids`` and
+            ``cancel_session`` — the normal cancel path, not a kill).
+        timeout_s: How long to wait before cancelling; 0 cancels immediately.
+        poll_s: Poll interval while waiting.
+
+    Returns:
+        How many sessions had to be cancelled at the deadline (0 = clean drain).
+
+    """
+    deadline = time.monotonic() + max(timeout_s, 0.0)
+    while True:
+        active = list(service.active_session_ids())
+        if not active:
+            return 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            for session_id in active:
+                service.cancel_session(session_id)
+            return len(active)
+        time.sleep(min(poll_s, remaining))

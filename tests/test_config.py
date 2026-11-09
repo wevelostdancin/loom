@@ -68,6 +68,17 @@ class TestLoomConfigDefaults:
 
 
 class TestLoomConfigEnvOverrides:
+    def test_backups_dir_follows_the_artifact_root(self, monkeypatch):
+        """Snapshots live under <artifact_root>/backups unless pinned (§2.2.2)."""
+        monkeypatch.setenv("LOOM_ARTIFACT_ROOT", "/tmp/artifacts")
+
+        assert LoomConfig().backups_dir == "/tmp/artifacts/backups"
+
+    def test_drain_timeout_env_override(self, monkeypatch):
+        monkeypatch.setenv("LOOM_DRAIN_TIMEOUT_S", "15")
+
+        assert LoomConfig().drain_timeout_s == 15
+
     def test_path_override(self, monkeypatch):
         monkeypatch.setenv("LOOM_PATH", "/custom/data")
         config = LoomConfig()

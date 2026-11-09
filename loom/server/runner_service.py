@@ -1550,6 +1550,15 @@ class SessionRunnerService:
         """Stages executed so far for the session (in-memory step log)."""
         return list(self._step_log.get(session_id, []))
 
+    def active_session_ids(self) -> list[str]:
+        """Sessions this process is driving right now (the drain seam).
+
+        The durable ledger decides ownership, so a run of a live foreign owner
+        is never listed and an update can never cancel it. ``POST
+        /system/drain`` waits on this list before the restart (spec §2.2.3).
+        """
+        return self._sessions_with_open_runs()
+
     def _is_cancelled(self, session_id: str) -> bool:
         """Whether the session was cancelled (in-memory flag or store status)."""
         if session_id in self._cancelled:

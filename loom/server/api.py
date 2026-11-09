@@ -27,6 +27,9 @@ import ipaddress
 import json
 import logging
 import os
+import signal
+import subprocess
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -87,7 +90,14 @@ from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
 from loom.server.pilot import build_pilot_public_router, build_pilot_router
 from loom.server.runner_service import STEERABLE_STATUSES, SessionRunnerService
 from loom.server.store import SessionStore
-from loom.server.update import UpdateCheck, UpdateOps, check_for_update
+from loom.server.update import (
+    UpdateCheck,
+    UpdateOps,
+    UpdateStep,
+    check_for_update,
+    drain,
+    parse_steps,
+)
 from loom.server.web_ui import (
     MAX_SEQ,
     SESSION_COOKIE,
@@ -300,6 +310,31 @@ class UpdateCheckResponse(BaseModel):
     checked_at: str
     #: False in a container deployment: the UI shows the command instead.
     ui_update_supported: bool
+
+
+class DrainResponse(BaseModel):
+    """``POST /system/drain``: maintenance is on and active work was drained."""
+
+    draining: bool
+    #: Sessions still running when the timeout expired; they were cancelled.
+    active_sessions: int
+
+
+class UpdateStepModel(BaseModel):
+    """One executed step of ``scripts/update.sh`` (spec §2.2)."""
+
+    name: str
+    ok: bool
+    log: str
+
+
+class UpdateResponse(BaseModel):
+    """``POST /system/update``: the script's steps and the overall outcome."""
+
+    ok: bool
+    steps: list[UpdateStepModel]
+    #: Why the pipeline refused or failed; None on success.
+    error: str | None = None
 
 
 class PipelineListResponse(BaseModel):
@@ -936,6 +971,39 @@ def _resume_on_start_default() -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+#: How long ``POST /system/update`` lets the script run (pull + ``uv sync``).
+_UPDATE_TIMEOUT_S = 1800
+
+
+def _terminate_process() -> None:
+    """Ask this process to stop (SIGTERM): uvicorn shuts down, lifespan closes.
+
+    A replacement process is not started here — ``scripts/loom-serve.sh`` or
+    systemd owns the restart (spec §2.2.5).
+    """
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _restart_after_update(app: FastAPI) -> None:
+    """Stop the service, then terminate so the wrapper starts the new code."""
+    try:
+        app.state.service.shutdown()
+    finally:
+        app.state.update_exit()
+
+
+def _update_error(completed: subprocess.CompletedProcess[str], steps: list[UpdateStep]) -> str:
+    """The failing step's last log line, else the script's stderr."""
+    for step in reversed(steps):
+        if not step.ok:
+            tail = step.log.strip().splitlines()
+            return f"{step.name}: {tail[-1]}" if tail else f"{step.name} failed"
+    stderr = (completed.stderr or "").strip().splitlines()
+    if stderr:
+        return stderr[-1]
+    return f"update script exited with {completed.returncode}"
+
+
 def create_app(
     config: LoomConfig | None = None,
     *,
@@ -983,6 +1051,13 @@ def create_app(
     app.state.started_at = datetime.now(UTC).isoformat()
     # Read-only git probes for /system/*; tests replace this with a fake.
     app.state.update_ops = UpdateOps(ui_update_supported=app_config.deploy_kind != "docker")
+    # Managed update (spec §2.2): maintenance flag, one-update-at-a-time lock,
+    # the script to run and the seams tests replace (no real pull, no signal).
+    app.state.draining = False
+    app.state.update_lock = threading.Lock()
+    app.state.update_script = Path("scripts/update.sh")
+    app.state.update_shutdown_delay_s = 1.0
+    app.state.update_exit = _terminate_process
 
     # Optional bearer-token auth (audit fix #1): the token is read once at app
     # creation from ``LoomConfig.api_token`` (env override ``LOOM_API_TOKEN``).
@@ -1222,6 +1297,84 @@ def create_app(
             ui_update_supported=check.ui_update_supported,
         )
 
+    @app.post("/system/drain", response_model=DrainResponse, dependencies=secure)
+    def system_drain() -> DrainResponse:
+        """Enter maintenance and wait for active runs (spec §2.2.3).
+
+        New sessions are refused from this moment; runs that outlive
+        ``drain_timeout_s`` are stopped through the normal cancel path, and the
+        durable recovery re-drives them after the restart. The flag stays on:
+        the caller is expected to update and restart next.
+        """
+        app.state.draining = True
+        cancelled = drain(app.state.service, app.state.config.drain_timeout_s)
+        return DrainResponse(draining=True, active_sessions=cancelled)
+
+    @app.post("/system/update", response_model=UpdateResponse, dependencies=secure)
+    def system_update() -> UpdateResponse:
+        """Update through ``scripts/update.sh``, then exit for the wrapper.
+
+        Drain runs in-process first (the script is told ``--skip-drain``), the
+        script's steps are reported verbatim, and on success the service stops
+        and the process asks to be replaced — ``scripts/loom-serve.sh`` or
+        systemd starts the new code (spec §2.2.5). A refusal or a failing step
+        leaves the process running and reports which step failed.
+        """
+        if app.state.config.deploy_kind == "docker":
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "this deployment runs in a container and cannot rebuild itself: "
+                    "run `docker compose build --pull && docker compose up -d` on the host"
+                ),
+            )
+        if not app.state.update_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="an update is already running")
+        try:
+            app.state.draining = True
+            drain(app.state.service, app.state.config.drain_timeout_s)
+            script = Path(app.state.update_script)
+            if not script.is_file():
+                app.state.draining = False
+                return UpdateResponse(
+                    ok=False,
+                    steps=[],
+                    error=(
+                        f"update script not found: {script}: start the server from the "
+                        "repository checkout"
+                    ),
+                )
+            try:
+                completed = subprocess.run(
+                    ["bash", str(script), "--skip-drain"],
+                    capture_output=True,
+                    text=True,
+                    timeout=_UPDATE_TIMEOUT_S,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                app.state.draining = False
+                return UpdateResponse(ok=False, steps=[], error=f"cannot run the update: {exc}")
+            steps = parse_steps(completed.stdout)
+            ok = completed.returncode == 0 and bool(steps) and all(step.ok for step in steps)
+            if not ok:
+                # Nothing was updated: leave maintenance so the server keeps serving.
+                app.state.draining = False
+                return UpdateResponse(
+                    ok=False,
+                    steps=[UpdateStepModel(name=s.name, ok=s.ok, log=s.log) for s in steps],
+                    error=_update_error(completed, steps),
+                )
+            threading.Timer(
+                app.state.update_shutdown_delay_s, _restart_after_update, args=(app,)
+            ).start()
+            return UpdateResponse(
+                ok=True,
+                steps=[UpdateStepModel(name=s.name, ok=s.ok, log=s.log) for s in steps],
+            )
+        finally:
+            app.state.update_lock.release()
+
     # -- registry ------------------------------------------------------------
 
     @app.get("/pipelines", response_model=PipelineListResponse, dependencies=secure)
@@ -1448,6 +1601,13 @@ def create_app(
 
     @app.post("/sessions", response_model=SessionCreated, status_code=201, dependencies=secure)
     async def create_session(request: TaskRequest) -> SessionCreated:
+        if app.state.draining:
+            # Maintenance (spec §2.2.3): an update is in flight or the restart
+            # is imminent, so new work would be lost.
+            raise HTTPException(
+                status_code=503,
+                detail="the server is draining for an update: retry in a moment",
+            )
         if request.mode == "reproduce" and not request.analysis_yaml:
             raise HTTPException(
                 status_code=422,

@@ -575,6 +575,37 @@ def serve(
 
 
 @app.command()
+def update(
+    skip_drain: bool = typer.Option(
+        False,
+        "--skip-drain",
+        help="Do not POST /system/drain (the server is not running).",
+    ),
+) -> None:
+    """Update this checkout from origin: preflight → backup → drain → pull → sync.
+
+    Runs ``scripts/update.sh`` from the repository checkout with its output
+    streamed and its exit code propagated. Nothing is merged: a dirty tree or a
+    diverged branch is refused with an instruction to update manually.
+    """
+    import subprocess
+
+    script = Path("scripts/update.sh")
+    if not script.is_file():
+        typer.echo(
+            f"no update script at {script.resolve()}: "
+            "run `loom update` from the repository checkout",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    command = ["bash", str(script)]
+    if skip_drain:
+        command.append("--skip-drain")
+    completed = subprocess.run(command, check=False)
+    raise typer.Exit(code=completed.returncode)
+
+
+@app.command()
 def worker(
     interval_s: float = typer.Option(1.0, help="Idle poll interval in seconds."),
 ) -> None:

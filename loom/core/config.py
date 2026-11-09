@@ -6,6 +6,7 @@ Simple configuration class for centralizing common settings.
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass
@@ -273,6 +274,12 @@ class LoomConfig:
     deploy_kind: str = "native"
     #: How long ``/system/update-check`` caches its git probe (seconds).
     update_check_interval_s: int = 21600
+    #: How long ``POST /system/drain`` waits for active runs before cancelling
+    #: them through the normal cancel path (spec §2.2.3).
+    drain_timeout_s: int = 300
+    #: Where the update pipeline keeps SQLite snapshots (spec §2.2.2); empty
+    #: means ``<artifact_root>/backups``.
+    backups_dir: str = ""
 
     def __post_init__(self) -> None:
         """Load any environment variable overrides if they exist."""
@@ -534,6 +541,13 @@ class LoomConfig:
         env_update_interval = os.getenv("LOOM_UPDATE_CHECK_INTERVAL_S")
         if env_update_interval:
             self.update_check_interval_s = int(env_update_interval)
+        env_drain_timeout = os.getenv("LOOM_DRAIN_TIMEOUT_S")
+        if env_drain_timeout:
+            self.drain_timeout_s = int(env_drain_timeout)
+        # The snapshot directory follows the artifact root unless pinned, and
+        # the artifact root itself may have come from the environment above.
+        if not self.backups_dir:
+            self.backups_dir = str(Path(self.artifact_root) / "backups")
         # Fail at config load, not mid-session: a typo in the effect list would
         # otherwise turn every agent session into a startup error.
         effects = {"read", "write", "compute", "network", "shell"}
