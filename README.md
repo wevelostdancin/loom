@@ -41,6 +41,11 @@ means adding a registry entry, not rewriting the core.
   - [4. Open the web UI](#4-open-the-web-ui)
   - [5. Verify the stack](#5-verify-the-stack)
   - [6. Run the built-in demo](#6-run-the-built-in-demo)
+- [Native deployment](#native-deployment)
+  - [Install and start](#install-and-start)
+  - [Password login](#password-login)
+  - [Updates: button and CLI](#updates-button-and-cli)
+  - [Windows](#windows)
 - [Day-2 container operations](#day-2-container-operations)
 - [Compose reference](#compose-reference)
 - [Data and storage](#data-and-storage)
@@ -227,6 +232,7 @@ was started.
 | **JVM + Nextflow** | native non-Docker runs | the container image already includes both |
 | **An LLM provider key** | planning, selection, interpretation | Anthropic, OpenAI, Azure OpenAI, Gemini, Groq, Bedrock, Ollama or any OpenAI-compatible endpoint |
 | **≈ 4 GB RAM** | a real pipeline run | reference-based nf-core runs are heavier; see the [runbook](docs/nf-core-runbook.md) |
+| **macOS, Linux or WSL2** | native deployment | native Windows is refused with an instruction; use WSL2 or Docker Desktop ([Windows](#windows)) |
 
 Supported providers and their credentials:
 
@@ -317,6 +323,13 @@ its logs), exchanges it for an `HttpOnly`, `SameSite=Strict` cookie via `POST /a
 clears the fragment from the address bar. Browsers cannot attach an `Authorization` header to an SSE
 request, which is exactly why the cookie exists.
 
+Without the launch link the SPA shows the username/password form. The container generates a one-time
+password when no password file exists and prints it once
+(`docker compose logs api | grep password`); log in as the `LOOM_ACTOR` user (`pilot` by default). The
+file lives inside the container, so a re-created container gets a fresh password — the launch link
+(7-day cookie) stays the stable way in. The token in the launch link keeps working: it is the machine
+path, and the login form no longer accepts a pasted token.
+
 Without `LOOM_API_TOKEN` the UI would open in *open mode* — allowed only on loopback and not used by
 compose.
 
@@ -351,6 +364,136 @@ and known expected DE genes — and exercises:
 4. share link and export zip.
 
 A successful demo is the fastest end-to-end proof that the deployment is healthy.
+
+---
+
+## Native deployment
+
+The pilot also runs as a Python tool on the operator's own machine, without a container. This is the
+path where the update button works end to end: the process owns a git checkout, so it can snapshot its
+database, fast-forward the checkout and exit for the restart wrapper.
+
+### Install and start
+
+```bash
+git clone <your-repo-url> loom && cd loom
+uv tool install ".[llm-anthropic]"      # puts `loom` on PATH; pick your provider extra
+loom                                    # start the server and open http://127.0.0.1:8000/
+```
+
+`loom` without a subcommand is `loom serve` plus the browser: the server binds `127.0.0.1:8000` and the
+web UI opens shortly after the bind. `loom --help` still lists the subcommands. For a server
+deployment keep the browser closed:
+
+```bash
+loom serve --host 0.0.0.0 --port 8000 --no-open    # or LOOM_OPEN_BROWSER=0
+```
+
+`loom serve` serves a built SPA from `webapp/dist`; build it once with
+`npm --prefix webapp ci && npm --prefix webapp run build`. Without it the API still works and `/`
+returns a `503` that names the build command. `loom doctor` reports whether the SPA is built, whether
+the platform sandbox is available, whether the checkout has an `origin` to update from, and whether a
+login is configured.
+
+**Updatable server.** The update pipeline pulls the checkout and runs `uv sync --frozen` in it, then
+restarts the process. Run the server from the checkout's own virtualenv so the restarted process is
+the new code, and put that virtualenv first on `PATH` for the restart wrapper:
+
+```bash
+uv sync --frozen --extra dev --extra web --extra llm-openai --extra llm-anthropic --extra provenance
+PATH="$PWD/.venv/bin:$PATH" scripts/loom-serve.sh --host 0.0.0.0 --no-open
+```
+
+A `uv tool install` copy is not touched by `uv sync`; refresh it with `uv tool install --reinstall .`
+after pulling if `loom` on `PATH` is the copy.
+
+### Password login
+
+The laptop itself needs no login: a loopback request is authenticated without a password. A colleague
+on another machine signs in with a username and password, and a non-loopback bind can then be served
+with a password instead of `LOOM_API_TOKEN`:
+
+```bash
+loom set-password        # prompts twice without echo, writes ~/.loom/auth.json (mode 0600)
+```
+
+`loom serve` generates a one-time password and prints it once when that file is absent; change it with
+`loom set-password`. Set it **before** the first non-loopback start: the bind check runs before a
+password is generated, so `loom serve --host 0.0.0.0` on a machine with no credential exits with an
+instruction instead of opening a password-less server. The login form has a "Запомнить меня" checkbox:
+the cookie lives 30 days and survives a browser restart (and a server restart — it is signed with a key
+derived from the stored hash). Five failed attempts per source address in a minute are throttled: the
+endpoint answers `429` with a growing `Retry-After`, and a wrong password and an unknown user get the
+same answer, so the response never reveals which accounts exist.
+
+Machines keep the token: `curl -H "Authorization: Bearer $LOOM_API_TOKEN" …` works as before. Pasting a
+token into the login form is gone; a `/#token=…` launch link still authenticates a browser in a
+token-only deployment. Full contract: [`docs/api.md`](docs/api.md#authentication).
+
+### Updates: button and CLI
+
+When `origin/main` moves ahead of the checkout, the SPA shows a banner — "Доступно обновление: N
+коммитов от <дата>" — with an **Обновить и перезапустить** button. The button and `loom update` run
+the same `scripts/update.sh`:
+
+1. **preflight** — the checkout has an `origin`, `HEAD` is on a branch, the working tree is clean and
+   the branch can fast-forward;
+2. **backup** — a consistent SQLite snapshot (SQLite backup API) plus its `schema_version` in
+   `<artifact_root>/backups`, keeping the last five;
+3. **drain** — new sessions are refused, active runs are waited for and cancelled through the normal
+   path at the timeout (`LOOM_DRAIN_TIMEOUT_S`, default 300 s; durable recovery re-drives them);
+4. **pull** — `git pull --ff-only`, never a merge;
+5. **sync** — `uv sync --frozen` for the new code. This installs the base dependency set, so a
+   deployment that needs a provider extra re-adds it after the update:
+   `uv sync --frozen --extra llm-anthropic`.
+
+Then the server stops and the wrapper starts the new code. The banner also updates: `/system/version`
+reports the new `commit`.
+
+`loom update [--skip-drain]` does the same from a terminal and must be run from the checkout
+(`scripts/update.sh` is resolved relative to the working directory). The restart is the wrapper's job:
+
+```bash
+PATH="$PWD/.venv/bin:$PATH" scripts/loom-serve.sh --host 0.0.0.0 --no-open
+# scripts/loom-serve.sh is: while true; do loom serve "$@" || true; done
+```
+
+or systemd:
+
+```ini
+[Unit]
+Description=Loom
+After=network-online.target
+
+[Service]
+WorkingDirectory=/home/<user>/loom
+Environment=LOOM_DB_PATH=/home/<user>/loom/loom.db
+Environment=LOOM_AUTH_FILE=/home/<user>/.loom/auth.json
+ExecStart=/home/<user>/loom/.venv/bin/loom serve --host 0.0.0.0 --no-open
+Restart=always
+
+[Install]
+WantedBy=default.target
+```
+
+A dirty working tree or a branch that has diverged from `origin/main` is refused with an instruction
+to update manually: nothing is merged, pulled or backed up in that case, and the server keeps serving.
+Updates never run on their own — only the button or `loom update` starts them.
+
+Container deployments do not update themselves: the banner shows the host command instead —
+`docker compose build --pull && docker compose up -d`.
+
+### Windows
+
+Native Windows is not supported and refuses instead of crashing: `loom`, `loom serve`, `loom update`
+and `loom doctor` print the instruction and exit `1`. Use one of:
+
+- **WSL2** — in an elevated PowerShell run `wsl --install`, open the Ubuntu shell, clone the repository
+  there and run `loom` (or `uv tool install .`);
+- **Docker Desktop** — the compose stack from [Quick start (Docker)](#quick-start-docker).
+
+The refusal exists because the platform sandbox (`sandbox-exec`/`bwrap`), the agent's bash tools and
+process groups with timeouts have no native Windows equivalent.
 
 ---
 
@@ -493,6 +636,19 @@ that directory while diagnosing. `docker compose restart worker` re-claims queue
 **Permission denied on a bind mount.** The container user is UID `10001`. Use named volumes (the
 default) or adjust ownership on the host directory.
 
+**The update button refuses: "uncommitted changes" / "diverged".** That is the fail-closed preflight.
+Commit or stash local edits (or reconcile the branch against `origin/main` by hand) and press the
+button again; nothing was pulled and nothing was backed up in the refusal.
+
+**Login returns `429` with `Retry-After`.** Five failed attempts from one address in a minute are
+throttled; wait for the number of seconds in `Retry-After` (it doubles per extra attempt, up to 300 s).
+
+**`loom` prints the WSL2 instruction on Windows.** Native Windows is unsupported by design; run the
+stack in WSL2 or Docker Desktop, see [Windows](#windows).
+
+**The update button is replaced by a `docker compose build --pull` hint.** The deployment reports
+`LOOM_DEPLOY=docker` (or runs in the container), so it cannot rebuild itself; update from the host.
+
 ---
 
 ## Configuration
@@ -516,10 +672,22 @@ list is in [`loom/core/config.py`](loom/core/config.py).
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `LOOM_API_TOKEN` | bearer token protecting the API; **required** for any non-loopback bind | — |
+| `LOOM_API_TOKEN` | bearer token for machines; a non-loopback bind needs it **or** a password file | — |
+| `LOOM_AUTH_FILE` | single-user password file (scrypt hash, written by `loom set-password`) | `~/.loom/auth.json` |
+| `LOOM_OPEN_BROWSER` | open the web UI on start (`1/true/yes/on`); `0` is the server-deployment opt-out | unset (only the bare `loom` launcher opens) |
 | `LOOM_ALLOW_INSECURE_BIND` | opt out of the fail-closed bind check (`1/true/yes/on`); a warning is logged | `false` |
 | `LOOM_UI_USER` / `LOOM_UI_PASSWORD` | basic auth for the legacy Gradio UI (both required for a non-loopback bind) | unset; compose defaults the user to `loom` |
 | `LOOM_API_URL` | target API for `loom ui` | `http://127.0.0.1:8000` |
+
+### Updates
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `LOOM_DEPLOY` | deployment shape reported by `/system/version`: `native` (the button updates it) or `docker` (the banner shows the host command) | `native` |
+| `LOOM_UPDATE_CHECK_INTERVAL_S` | how long `/system/update-check` caches its `git ls-remote` probe; `0` probes on every request | `21600` (6 h) |
+| `LOOM_DRAIN_TIMEOUT_S` | how long `POST /system/drain` waits for active runs before cancelling them through the normal path | `300` |
+| `LOOM_BACKUPS_DIR` | where `scripts/update.sh` keeps SQLite snapshots before a pull | `<artifact_root>/backups` |
+| `LOOM_PYTHON` | interpreter the update script uses for its inline preflight/backup helpers (read by the script, not by `LoomConfig`) | the checkout's `.venv`, else `python3` |
 
 ### Paths and runtime
 
@@ -609,10 +777,15 @@ LOOM_ACTOR=pilot
 | **Пайплайны** | registry with loader errors, tiers, statuses and historical runtime ranges |
 | **История** | finished runs |
 
-The Welcome screen carries the first-run checklist and the one-click synthetic demo.
+The Welcome screen carries the first-run checklist and the one-click synthetic demo. When an update is
+available the header shows a banner with the one-button update (see
+[Updates](#updates-button-and-cli)).
 
-Auth: open `/#token=<token>` once; the fragment is exchanged for an `HttpOnly` cookie and removed from
-the address bar. `/auth/me` reports `open_mode: true` only when no token is configured (loopback use).
+Auth: the laptop (loopback) needs no login. From another machine the SPA shows the username/password
+form ("Запомнить меня" keeps the session for 30 days); the password is set with `loom set-password`. A
+token-only deployment can still open `/#token=<token>` once — the fragment is exchanged for an
+`HttpOnly` cookie and removed from the address bar. `/auth/me` reports `open_mode: true` for loopback
+requests and `auth_required: true` for an unauthenticated network client.
 
 ### Run modes
 
@@ -664,6 +837,7 @@ release and whether one is installed, and never selects one automatically.
 
 | Command | Description |
 |---|---|
+| `loom` | start the server and open the web UI (same as `loom serve --open`) |
 | `loom --version` | print the version |
 | `loom validate <path>` | validate a `pipeline.yaml` or `analysis.yaml` (`schema_version: 1`) |
 | `loom pipelines` | list the registry (name, tier, status, version, analysis type, description) |
@@ -671,10 +845,12 @@ release and whether one is installed, and never selects one automatically.
 | `loom run <analysis.yaml> [--db PATH] [--task TEXT]` | run an analysis through the server's execution path |
 | `loom reproduce <paper.yaml> [--dry-run] [--profile P] [--work-dir D] [--out-dir D] [--timeout S]` | reproduce a published paper |
 | `loom pipeline new <slug> --analysis-type T [--organism O] [--dir D] [--force]` | scaffold a validated pipeline manifest |
-| `loom doctor [--json] [--papers DIR]` | check that this machine can run a real paper test |
+| `loom doctor [--json] [--papers DIR]` | check that this machine can run a real paper test, and the launcher probes (SPA build, sandbox, updatable checkout, login) |
 | `loom provenance verify <path> [--json]` | check an exported RO-Crate: descriptor, root dataset, every declared part |
 | `loom cleanup [--days N] [--confirm] [--json]` | retention sweep: dry run unless `--confirm`; legal hold and shares are never deleted |
-| `loom serve [--host] [--port] [--registry-path P] [--no-worker]` | FastAPI + queue worker |
+| `loom serve [--host] [--port] [--registry-path P] [--no-worker] [--open/--no-open]` | FastAPI + queue worker |
+| `loom update [--skip-drain]` | pull, back up and sync this checkout from `origin` (see [Updates](#updates-button-and-cli)) |
+| `loom set-password [--username]` | set the single-user web password (`~/.loom/auth.json`) |
 | `loom worker [--interval-s 1.0]` | queue worker loop without the HTTP API |
 | `loom ui [--api-url URL] [--host] [--port] [--share]` | legacy Gradio demo (needs `loom[web]`) |
 
@@ -701,14 +877,16 @@ or pipeline failure.
 
 ### HTTP API
 
-`loom serve` exposes a JSON API on the same origin as the SPA. With `LOOM_API_TOKEN` set, every
-endpoint except `GET /health` and `GET /ready` requires:
+`loom serve` exposes a JSON API on the same origin as the SPA. Except for `GET /health` and
+`GET /ready`, a credential is required when one is configured — and a loopback request counts as
+authenticated, so the operator's own machine needs none. Network clients send the bearer header:
 
 ```bash
 -H "Authorization: Bearer <token>"
 ```
 
-Short walkthrough (open mode; add the header when a token is configured):
+or use the browser password session (`POST /auth/login` sets the cookie). Short walkthrough (open
+mode; add the header when a token is configured):
 
 ```bash
 BASE=http://localhost:8000
@@ -1000,22 +1178,38 @@ The volume name is `<compose-project>_loom-data`; with the default project name 
 directory called `loom` it is `loom_loom-data`. Restore into the same volume, then start the stack.
 Nextflow work directories are large and reproducible — back them up only if a resumed run matters.
 
+**Native updates snapshot automatically.** Before every pull `scripts/update.sh` writes a consistent
+SQLite copy (SQLite backup API, safe while the server is writing) plus a `.meta` file carrying its
+`schema_version` to `<artifact_root>/backups/` (or `LOOM_BACKUPS_DIR`), keeping the last five. To
+restore, stop the server and copy the snapshot back over `LOOM_DB_PATH`. An update never touches the
+artifact tree.
+
 ### Security model
 
-- **Token auth** — `LOOM_API_TOKEN` protects every endpoint except `/health` and `/ready`. A missing or
-  wrong token returns `401`.
-- **Fail-closed binds** — `loom serve` refuses a non-loopback bind without a token, because an
-  unauthenticated API exposes code execution and Nextflow launches. `LOOM_ALLOW_INSECURE_BIND=1` is a
-  throwaway-local escape hatch that logs a warning. Compose passes the token with a `:?` guard, so
-  `docker compose up` fails fast when it is missing.
-- **Browser auth** — the SPA exchanges the token for an `HttpOnly`, `SameSite=Strict` cookie
-  (`POST /auth/session`); cross-site requests on the cookie path receive `403`. The token in the URL
-  fragment never reaches the server or its logs.
+- **Two credentials** — `LOOM_API_TOKEN` stays the machine path (CLI, scripts, integrations) and the
+  single-user password (`~/.loom/auth.json`) is the browser path. A missing or wrong credential returns
+  `401`.
+- **Loopback is open** — a request from `127.0.0.1`/`::1` needs no credential, so the operator's laptop
+  works with no login at all. Only network clients authenticate.
+- **Fail-closed binds** — `loom serve` refuses a non-loopback bind unless a bearer token or a password
+  file exists, because an unauthenticated API exposes code execution and Nextflow launches.
+  `LOOM_ALLOW_INSECURE_BIND=1` is a throwaway-local escape hatch that logs a warning. Compose passes
+  the token with a `:?` guard, so `docker compose up` fails fast when it is missing.
+- **Browser auth** — the SPA signs in with a username and password; the server sets an `HttpOnly`,
+  `SameSite=Lax` cookie (30 days with "Запомнить меня", otherwise session-only), signed with a key
+  derived from the stored hash, so changing the password invalidates every outstanding cookie. A
+  token-only deployment keeps the launch link (`/#token=…` → `POST /auth/session`, `SameSite=Strict`);
+  cross-site state-changing requests on a cookie path receive `403`. Login attempts are throttled per
+  source address (5/min, then an exponentially growing `Retry-After`), and a wrong password and an
+  unknown user are indistinguishable.
 - **Single trusted operator** — no roles or RBAC. `LOOM_ACTOR` is attribution, not authentication;
   colleagues get expiring read-only links or export packages.
 - **Sandbox** — generated code runs in a separate process with resource and filesystem limits, but it
-  shares the kernel. Keep the API behind a token and on a trusted network until a container-per-run
-  executor exists.
+  shares the kernel. Keep the API behind a credential and on a trusted network until a
+  container-per-run executor exists.
+- **Updates are explicit** — nothing updates on its own; the button or `loom update` runs a
+  fail-closed pipeline that refuses a dirty tree or a diverged branch, snapshots the database first and
+  never merges.
 - **Never commit secrets** — `.env` is gitignored; `.env.example` contains placeholders only.
 
 ---
