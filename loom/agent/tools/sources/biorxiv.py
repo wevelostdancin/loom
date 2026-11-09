@@ -13,7 +13,7 @@ from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any
 
 from loom.agent.tools.base import ToolResult
-from loom.agent.tools.sources.base import DEFAULT_READ_LIMIT, source_chunk
+from loom.agent.tools.sources.base import DEFAULT_READ_LIMIT, source_chunk, wrap_source
 
 if TYPE_CHECKING:
     from loom.agent.tools.network import NetworkTools
@@ -136,7 +136,7 @@ class BioRxivSource:
         kept = records[: max(1, limit)]
         return ToolResult(
             ok=True,
-            output=json.dumps(kept, ensure_ascii=False),
+            output=wrap_source(self.name, action, json.dumps(kept, ensure_ascii=False)),
             summary=f"biorxiv {action}: {len(kept)} record(s)",
             data={"source": "biorxiv", "action": action, "count": len(kept)},
         )

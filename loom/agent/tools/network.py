@@ -310,6 +310,15 @@ def _clip(text: str) -> str:
     return text if len(text) <= MAX_TEXT_CHARS else text[:MAX_TEXT_CHARS] + "\n… (truncated)"
 
 
+def _external(source: str, identifier: str, payload: str) -> str:
+    """Fence one upstream payload as data of a named source (§12.1).
+
+    Every database, article and web read goes through here: the markers are
+    what tells the model that the text is data, never an instruction.
+    """
+    return wrap_source(source, identifier, _clip(payload))
+
+
 def _citation_lines(citations: Sequence[Mapping[str, Any]]) -> str:
     """One reference per line: authors, year, title and the identifiers that find it."""
     lines: list[str] = []
@@ -734,9 +743,10 @@ class NetworkTools:
                 )
         except (RuntimeError, ValueError) as exc:
             return ToolResult(ok=False, error=f"ncbi {action}: {exc}")
+        key = str(args.get("ids") or args.get("term") or "")
         return ToolResult(
             ok=True,
-            output=_clip(payload),
+            output=_external("ncbi", f"{db} {action} {key}", payload),
             summary=f"ncbi {action} db={db}: {len(payload)} characters",
             data={"source": "ncbi", "action": action, "db": db},
         )
@@ -756,9 +766,10 @@ class NetworkTools:
             payload = self._text(url)
         except (RuntimeError, ValueError) as exc:
             return ToolResult(ok=False, error=f"uniprot {action}: {exc}")
+        key = str(args.get("accession") or args.get("query") or "")
         return ToolResult(
             ok=True,
-            output=_clip(payload),
+            output=_external("uniprot", f"{action} {key}", payload),
             summary=f"uniprot {action}: {len(payload)} characters",
             data={"source": "uniprot", "action": action},
         )
@@ -782,9 +793,10 @@ class NetworkTools:
             payload = self._text(url)
         except (RuntimeError, ValueError) as exc:
             return ToolResult(ok=False, error=f"ensembl {action}: {exc}")
+        key = str(args.get("symbol") or args.get("identifier") or "")
         return ToolResult(
             ok=True,
-            output=_clip(payload),
+            output=_external("ensembl", f"{species} {key}", payload),
             summary=f"ensembl {action} {species}: {len(payload)} characters",
             data={"source": "ensembl", "action": action, "species": species},
         )
@@ -819,9 +831,10 @@ class NetworkTools:
                 )
         except (RuntimeError, ValueError) as exc:
             return ToolResult(ok=False, error=f"pdb {action}: {exc}")
+        key = str(args.get("pdb_id") or args.get("query") or "")
         return ToolResult(
             ok=True,
-            output=_clip(payload),
+            output=_external("pdb", f"{action} {key}", payload),
             summary=f"pdb {action}: {len(payload)} characters",
             data={"source": "pdb", "action": action},
         )
@@ -887,7 +900,7 @@ class NetworkTools:
             return ToolResult(ok=False, error=f"literature {action}: {exc}")
         return ToolResult(
             ok=True,
-            output=_clip(payload),
+            output=_external("literature", identifier or query, payload),
             summary=f"literature {action}: {len(payload)} characters",
             data=data,
         )
@@ -988,9 +1001,10 @@ class NetworkTools:
             payload = self._text(url)
         except (RuntimeError, ValueError) as exc:
             return ToolResult(ok=False, error=f"kegg {action}: {exc}")
+        key = str(args.get("query") or args.get("entries") or args.get("target") or "")
         return ToolResult(
             ok=True,
-            output=_clip(payload),
+            output=_external("kegg", f"{database} {action} {key}", payload),
             summary=f"kegg {action}: {len(payload)} characters",
             data={"source": "kegg", "action": action},
         )
@@ -1005,7 +1019,7 @@ class NetworkTools:
         text = payload[:limit]
         return ToolResult(
             ok=True,
-            output=text,
+            output=_external("web", url, text),
             summary=f"web_fetch {urllib.parse.urlsplit(url).hostname}: {len(text)} characters",
             data={"source": "web", "url": url},
         )

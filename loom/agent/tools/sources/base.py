@@ -41,10 +41,15 @@ def _fence_text(text: str) -> str:
 
 
 def wrap_source(name: str, identifier: str, text: str) -> str:
-    """Fence one chunk of external text as data of a named source."""
+    """Fence one chunk of external text as data of a named source.
+
+    The identifier sits inside the open marker, so it is disarmed and flattened
+    too: a hostile URL or query cannot close the fence or start a new one.
+    """
+    label = _fence_text(" ".join(identifier.split()))
     return "\n".join(
         (
-            SOURCE_OPEN.format(name=name, identifier=identifier),
+            SOURCE_OPEN.format(name=name, identifier=label),
             _fence_text(text),
             SOURCE_CLOSE,
         )

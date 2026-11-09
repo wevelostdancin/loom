@@ -78,6 +78,11 @@ class DummySource:
 # -- biorxiv on fixtures -----------------------------------------------------
 
 
+def _fenced_body(output: str) -> str:
+    """The text between the source markers of one tool output."""
+    return output[output.index("\n") + 1 : output.rindex("[[/source]]")].rstrip("\n")
+
+
 def test_biorxiv_search_fetches_an_interval_and_trims_to_the_limit(
     tmp_path: Path,
 ) -> None:
@@ -93,7 +98,9 @@ def test_biorxiv_search_fetches_an_interval_and_trims_to_the_limit(
     result = BioRxivSource(tools).search("10d", 1)
 
     assert result.ok
-    records = json.loads(result.output)
+    # Manuscript metadata is external text: it is fenced as source data (§12.1).
+    assert result.output.startswith("[[source: biorxiv ")
+    records = json.loads(_fenced_body(result.output))
     assert [record["doi"] for record in records] == ["10.1101/a"]
     assert transport.calls[0][1] == "https://api.biorxiv.org/details/biorxiv/10d/0/json"
     assert result.data["source"] == "biorxiv"
@@ -108,6 +115,8 @@ def test_biorxiv_fetch_by_doi_uses_the_single_manuscript_endpoint(
     result = BioRxivSource(tools).fetch("10.1101/2020.01.01.12345")
 
     assert result.ok
+    assert result.output.startswith("[[source: biorxiv fetch 10.1101/2020.01.01.12345]]")
+    assert json.loads(_fenced_body(result.output))[0]["doi"] == "10.1101/2020.01.01.12345"
     assert (
         transport.calls[0][1]
         == "https://api.biorxiv.org/details/biorxiv/10.1101/2020.01.01.12345/na/json"
