@@ -289,16 +289,21 @@ def main() -> None:
     config = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     _limit_resources(config)
     policy = _Policy(config)
-    _preload_scientific_stack(tuple(config.get("packages") or ()))
-    sys.addaudithook(_make_audit_hook(policy))
-    os.chdir(policy.workspace)
 
     command_fd = int(config["command_fd"])
     response_fd = int(config["response_fd"])
     commands = os.fdopen(command_fd, "r", encoding="utf-8")
     responses = os.fdopen(response_fd, "w", encoding="utf-8")
     namespace: dict[str, Any] = {"__name__": "__loom_sandbox__", "__builtins__": __builtins__}
+    # Ready is the cheap handshake, so the parent's short ready window cannot
+    # expire while a cold install verifies the extension modules below. No
+    # command is read before the preload returns (the loop starts after it), so
+    # user code cannot run ahead of the environment it was promised.
     _respond(responses, {"ready": True, "pid": os.getpid()})
+    _preload_scientific_stack(tuple(config.get("packages") or ()))
+    sys.addaudithook(_make_audit_hook(policy))
+    os.chdir(policy.workspace)
+    _respond(responses, {"preloaded": True})
 
     for line in commands:
         try:

@@ -45,6 +45,20 @@ __all__ = [
 BACKEND_ENV = "LOOM_SANDBOX_BACKEND"
 BACKENDS = ("process", "container")
 
+#: The worker script this executor starts (a test seam: a fake worker pins the
+#: handshake without paying for the real research stack).
+_WORKER_PATH = Path(__file__).with_name("sandbox_worker.py")
+
+#: How long the interpreter may take to answer the ready handshake. It is cheap
+#: on purpose: the research stack is imported *after* it (see _await_preload).
+READY_TIMEOUT_S = 10.0
+
+#: How long the worker may spend preloading the research stack. Its own budget:
+#: a cold install verifies freshly written extension modules for much longer
+#: than it takes to start the interpreter, and that must not be mistaken for a
+#: hung run (nor be charged to the first code execution's timeout).
+PRELOAD_TIMEOUT_S = 300.0
+
 
 def _system_read_roots() -> tuple[Path, ...]:
     roots: set[Path] = set()
@@ -176,7 +190,7 @@ class SandboxedPython:
             "LANG": "C.UTF-8",
         }
         (self.workspace / "tmp").mkdir(parents=True, exist_ok=True)
-        worker = Path(__file__).with_name("sandbox_worker.py")
+        worker = _WORKER_PATH
         argv = [sys.executable, "-I", str(worker), str(config_path)]
         try:
             self._process = subprocess.Popen(
@@ -211,17 +225,47 @@ class SandboxedPython:
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
         try:
-            ready = self._read_line(timeout_s=10.0)
+            ready = self._read_line(timeout_s=READY_TIMEOUT_S)
         except TimeoutError as exc:
             self.close()
             raise SandboxStartError("sandbox worker did not become ready") from exc
         if ready is None:
             self.close()
             raise SandboxStartError("sandbox worker exited before becoming ready")
+        self._await_preload()
         # The worker has consumed its config; do not leave the fd numbers in a
         # file the user code can read.
         with contextlib.suppress(OSError):
             config_path.unlink(missing_ok=True)
+
+    def _await_preload(self) -> None:
+        """Wait for the research stack the worker imports after the handshake.
+
+        The worker answers ready before the preload because a cold install can
+        spend longer verifying freshly written extension modules than starting
+        the interpreter; charging that to the ready window made every cold start
+        a SandboxStartError. The preload has its own budget here, and the worker
+        reads no command before it finishes, so the first execution's timeout
+        measures user code only and user code cannot run ahead of the
+        environment it was promised.
+        """
+        try:
+            raw = self._read_line(timeout_s=PRELOAD_TIMEOUT_S)
+        except TimeoutError as exc:
+            self.close()
+            raise SandboxStartError(
+                f"sandbox worker did not finish preloading in {PRELOAD_TIMEOUT_S:.0f}s"
+            ) from exc
+        if raw is None:
+            self.close()
+            raise SandboxStartError("sandbox worker exited before finishing the preload")
+        try:
+            message = json.loads(raw)
+        except json.JSONDecodeError:
+            message = None
+        if not isinstance(message, dict) or not message.get("preloaded"):
+            self.close()
+            raise SandboxStartError("sandbox worker sent an unexpected message before the preload")
 
     def _read_loop(self) -> None:
         assert self._response_fd is not None

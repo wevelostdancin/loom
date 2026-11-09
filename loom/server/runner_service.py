@@ -138,6 +138,7 @@ from loom.llm.cost import (
 )
 from loom.provenance.agent_facts import AgentFacts, build_agent_facts
 from loom.provenance.artifacts import LocalStore
+from loom.provenance.environment import environment_facts
 from loom.provenance.finalize import (
     ProvenanceResult,
     finalize_agent_run,
@@ -1384,17 +1385,16 @@ class SessionRunnerService:
         )
 
     def _provenance_environment(self) -> dict[str, str]:
-        """Environment facts the provenance records (profile and binary name).
+        """Environment facts the provenance records.
 
         A nextflow -version probe would spawn a process during finalization, so
         the version is recorded only when a session fact already carries it
         (build_agent_facts merges that fact); the profile and the binary are
-        always known here.
+        always known here. The sandbox composition (spec §7.2) is part of the
+        same builder: this is the path that runs run_python, so the loop's
+        crates must name the packages they actually had.
         """
-        return {
-            "nextflow_profile": self.config.nextflow.profile,
-            "nextflow_binary": self.config.nextflow.nextflow_path or "nextflow",
-        }
+        return environment_facts(self.config)
 
     def _hitl_run_id(
         self, pending: Mapping[str, Any] | None, content: Mapping[str, Any] | None

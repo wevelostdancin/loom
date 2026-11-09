@@ -25,7 +25,7 @@ from loom.execution.plan_store import PlanNotFound, PlanStore
 from loom.llm.cost import render_usage_summary
 from loom.provenance.agent_facts import AgentFacts, ProvenanceError, build_agent_facts
 from loom.provenance.artifacts import LocalStore
-from loom.provenance.environment import sandbox_environment_facts
+from loom.provenance.environment import environment_facts
 from loom.provenance.etl import build_crate, save_crate, validate_crate
 from loom.provenance.expected import load_expected_results
 from loom.provenance.outputs import extract_metric_outputs
@@ -167,15 +167,6 @@ class ProvenanceResult:
             raise ValueError("provenance result needs a report key")
 
 
-def _environment(config: LoomConfig) -> dict[str, str]:
-    """Environment facts the crate records (profile, binary, research packages)."""
-    return {
-        "nextflow_profile": config.nextflow.profile,
-        "nextflow_binary": config.nextflow.nextflow_path or "nextflow",
-        **sandbox_environment_facts(config.sandbox_packages),
-    }
-
-
 def _facts_document(facts: AgentFacts) -> bytes:
     """Deterministic bytes of the stored facts artifact."""
     return json.dumps(
@@ -263,7 +254,7 @@ def _graph_facts(
         store,
         session_id,
         plan=plan,
-        environment=_environment(config),
+        environment=environment_facts(config),
         interventions=list(values.get("interventions") or []),
     )
 

@@ -9,14 +9,22 @@ so a session cannot mutate its environment.
 from __future__ import annotations
 
 import json
+import os
+import select
+import subprocess
+import sys
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from loom.core.config import DEFAULT_SANDBOX_PACKAGES, LoomConfig
 from loom.core.execution import ExecutionContext, execute
-from loom.core.sandbox import SandboxPolicy, sandbox_policy_for
+from loom.core.sandbox import SandboxedPython, SandboxPolicy, sandbox_policy_for
 from loom.provenance.environment import sandbox_environment_facts
+
+WORKER = Path(__file__).resolve().parents[1] / "loom" / "core" / "sandbox_worker.py"
 
 
 def _context(tmp_path: Path, *, packages: tuple[str, ...] | None = None) -> ExecutionContext:
@@ -123,3 +131,143 @@ def test_provenance_env_records_package_versions() -> None:
     # The distribution name differs from the import name for scikit-learn.
     assert versions["sklearn"] != "scikit-learn"
     assert all(isinstance(value, str) and value for value in versions.values())
+
+
+# -- the preload handshake ----------------------------------------------------
+
+
+class _Channel:
+    """Newline-delimited JSON from the worker's response pipe, with a deadline."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self._buffer = b""
+
+    def next(self, timeout_s: float = 60.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_s
+        while b"\n" not in self._buffer:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, "the sandbox worker did not answer in time"
+            readable, _, _ = select.select([self._fd], [], [], remaining)
+            assert readable, "the sandbox worker did not answer in time"
+            chunk = os.read(self._fd, 4096)
+            assert chunk, "the sandbox worker closed the protocol channel"
+            self._buffer += chunk
+        line, self._buffer = self._buffer.split(b"\n", 1)
+        message = json.loads(line)
+        assert isinstance(message, dict)
+        return message
+
+    def close(self) -> None:
+        os.close(self._fd)
+
+
+def _raw_worker(
+    tmp_path: Path, packages: list[str]
+) -> tuple[subprocess.Popen[bytes], int, _Channel]:
+    """Start sandbox_worker.py directly, without SandboxedPython's handshake."""
+    workspace = tmp_path / "worker"
+    workspace.mkdir()
+    command_r, command_w = os.pipe()
+    response_r, response_w = os.pipe()
+    config = workspace / ".loom-sandbox.json"
+    config.write_text(
+        json.dumps(
+            {
+                "command_fd": command_r,
+                "response_fd": response_w,
+                "workspace": str(workspace),
+                "read_roots": [],
+                "write_roots": [str(workspace)],
+                "memory_mb": 2048,
+                "file_size_mb": 64,
+                "packages": packages,
+            }
+        ),
+        encoding="utf-8",
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-I", str(WORKER), str(config)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd=str(workspace),
+        pass_fds=(command_r, response_w),
+        start_new_session=True,
+    )
+    os.close(command_r)
+    os.close(response_w)
+    return process, command_w, _Channel(response_r)
+
+
+def test_the_worker_preloads_after_the_ready_handshake(tmp_path: Path) -> None:
+    """Ready is cheap; the preload happens behind it and gates user code.
+
+    A cold install can spend longer verifying freshly written extension modules
+    than starting the interpreter, so the preload must not sit in front of the
+    ready handshake (the parent's ready window is short). The worker announces
+    the preload's completion and reads no command before it, so a command
+    written during the preload still runs only after the environment exists.
+    """
+    process, command_w, channel = _raw_worker(tmp_path, ["numpy"])
+    try:
+        assert channel.next()["ready"] is True
+        # Written while the worker may still be preloading: it must be buffered
+        # in the pipe, not executed before the preload finishes.
+        os.write(command_w, json.dumps({"code": "print('after-preload')"}).encode() + b"\n")
+        assert channel.next()["preloaded"] is True
+        response = channel.next()
+        assert response["exit_code"] == 0
+        assert "after-preload" in str(response["output"])
+        os.write(command_w, b'{"shutdown": true}\n')
+        assert process.wait(timeout=30) == 0
+    finally:
+        channel.close()
+        os.close(command_w)
+        if process.poll() is None:
+            process.kill()
+
+
+def test_a_slow_preload_does_not_look_like_a_dead_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cold preload outliving the ready window must not fail the start.
+
+    The regression: ready used to be sent after the preload, so a first cold
+    start (macOS verifying the freshly installed stack) hit the fixed 10 s ready
+    window and every sandbox start raised SandboxStartError. The preload now has
+    its own budget and is awaited before the first command, so it is charged
+    neither to the ready window nor to the code timeout.
+    """
+    fake = tmp_path / "slow_worker.py"
+    fake.write_text(
+        "import json, os, sys, time\n"
+        "config = json.loads(open(sys.argv[1], encoding='utf-8').read())\n"
+        "commands = os.fdopen(int(config['command_fd']), 'r', encoding='utf-8')\n"
+        "responses = os.fdopen(int(config['response_fd']), 'w', encoding='utf-8')\n"
+        "responses.write(json.dumps({'ready': True, 'pid': os.getpid()}) + '\\n')\n"
+        "responses.flush()\n"
+        "time.sleep(0.8)\n"
+        "responses.write(json.dumps({'preloaded': True}) + '\\n')\n"
+        "responses.flush()\n"
+        "for line in commands:\n"
+        "    if json.loads(line).get('shutdown'):\n"
+        "        break\n"
+        "    responses.write(json.dumps({'output': 'ok', 'exit_code': 0}) + '\\n')\n"
+        "    responses.flush()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("loom.core.sandbox._WORKER_PATH", fake)
+    monkeypatch.setattr("loom.core.sandbox.READY_TIMEOUT_S", 0.2)
+    monkeypatch.setattr("loom.core.sandbox.PRELOAD_TIMEOUT_S", 5.0)
+    # The fake worker is not the real script; an OS wrapper would hide it.
+    monkeypatch.delenv("LOOM_SANDBOX_OS_WRAPPER", raising=False)
+    sandbox = SandboxedPython(SandboxPolicy(workspace=tmp_path / "workspace", packages=("numpy",)))
+
+    try:
+        response = sandbox.run("print('x')", timeout_s=0.5)
+    finally:
+        sandbox.close()
+
+    assert response.exit_code == 0
+    assert response.output == "ok"
