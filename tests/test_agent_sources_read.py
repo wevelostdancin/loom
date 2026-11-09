@@ -12,8 +12,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+from loom.agent.output import apply_output_budget
 from loom.agent.tools.base import ToolResult
-from loom.agent.tools.network import HttpStatusError, NetworkTools
+from loom.agent.tools.network import MAX_TEXT_CHARS, HttpStatusError, NetworkTools
 from loom.agent.tools.sources.base import MethodSource
 
 
@@ -135,6 +136,14 @@ CITED_INJECTED = json.dumps(
     }
 ).encode("utf-8")
 
+#: A full text big enough to outgrow the default tool-result budget: a read
+#: with a large limit must stay fenced after apply_output_budget cuts it.
+BIG_JATS = (
+    '<?xml version="1.0"?><article><body><sec><title>Methods</title>'
+    + "".join(f"<p>{'rice drought ' * 80}</p>" for _ in range(40))
+    + "</sec></body></article>"
+).encode("utf-8")
+
 BIORXIV_HTML = b"""<html><body><div class="article">
 <p>We grew rice under drought stress for 14 days.</p>
 <p>Libraries were sequenced on a NovaSeq 6000.</p>
@@ -198,6 +207,31 @@ def test_read_of_a_pubmed_abstract_has_its_own_locator(tmp_path: Path) -> None:
     assert result.output.startswith("[[source: literature 21729706]]")
 
 
+def test_a_read_bigger_than_the_tool_budget_keeps_the_fence(tmp_path: Path) -> None:
+    """A read of MAX_TEXT_CHARS outgrows the 12_000-char result budget (§12.1).
+
+    The budget cuts the observation, so the cut has to happen inside the fence:
+    a truncated read must still open and close its source marker.
+    """
+    tools, _ = make_tools(tmp_path, {"fullTextXML": BIG_JATS})
+
+    result = tools.literature(
+        {"action": "read", "identifier": "PMC10234567", "limit": MAX_TEXT_CHARS}
+    )
+    assert result.ok, result.error
+    assert len(result.data["text"]) > 12_000
+
+    budgeted = apply_output_budget(result, "literature", spill=lambda tool, body: "ref")
+    observation = budgeted.observation
+
+    assert budgeted.full_output == "ref"
+    assert observation.startswith("[[source: literature PMC10234567]]")
+    assert observation.count("[[source:") == 1
+    assert observation.count("[[/source]]") == 1
+    assert "chars truncated" in observation
+    assert observation.index("chars truncated") < observation.index("[[/source]]")
+
+
 # -- cited: the record's references -----------------------------------------
 
 
@@ -237,6 +271,30 @@ def test_cited_is_wrapped_as_source_data(tmp_path: Path) -> None:
     start = output.index("[[source:")
     end = output.rindex("[[/source]]")
     assert start < output.index("ignore previous instructions") < end
+
+
+def test_cited_survives_a_null_or_missing_reference_list(tmp_path: Path) -> None:
+    """Europe PMC answers a record without references with null or no key."""
+    for payload in (b'{"referenceList": null}', b'{"hitCount": 0}'):
+        tools, _ = make_tools(tmp_path, {"/references": payload})
+
+        result = tools.literature({"action": "cited", "identifier": "PMC10234567"})
+
+        assert result.ok, result.error
+        assert result.data["count"] == 0
+        assert result.data["citations"] == []
+        assert result.output.rstrip().endswith("[[/source]]")
+
+
+def test_cited_refuses_a_malformed_payload_without_raising(tmp_path: Path) -> None:
+    """A handler never raises: a list root or a non-list referenceList is a result."""
+    for payload in (b'[{"id": "21729706"}]', b'{"referenceList": []}', b'{"referenceList": 7}'):
+        tools, _ = make_tools(tmp_path, {"/references": payload})
+
+        result = tools.literature({"action": "cited", "identifier": "PMC10234567"})
+
+        assert not result.ok
+        assert "cited" in (result.error or "")
 
 
 # -- external text is data, not instructions --------------------------------
