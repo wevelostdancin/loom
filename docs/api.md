@@ -153,8 +153,9 @@ checkout) to read the commit count and date. The probe is cached for `LOOM_UPDAT
 (default 6 h; `0` probes on every request). `update_available` means the remote has commits this
 checkout lacks; a checkout merely ahead of origin is not reported as behind. `behind_count` is `null`
 when the remote commit stayed unreadable after the fetch — never `0`, which would contradict the
-banner. `ui_update_supported` is `false` in a container, where the UI shows the host command instead of
-the button.
+banner. `ui_update_supported` is `false` when the deployment reports `LOOM_DEPLOY=docker`: the shipped
+image sets it, `docker-compose.yml` passes it to every service, and any other container has to set it
+itself. The UI then shows the host command instead of the button.
 
 `POST /system/drain` turns maintenance on (new sessions get `503` until the process restarts) and waits
 up to `LOOM_DRAIN_TIMEOUT_S` (default 300 s) for active runs; runs still going at the deadline are

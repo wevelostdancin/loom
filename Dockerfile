@@ -31,6 +31,11 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /uvx /bin/
 # NXF_VER mirrors the Nextflow release baked in below (kept in sync with
 # ARG NEXTFLOW_VERSION) and NXF_HOME is fixed (instead of ~/.nextflow) so the
 # framework lives at a predictable path shared by every runtime user.
+# Deployment shape (spec §2.1): the image cannot rebuild itself — it ships no
+# `scripts/update.sh` — so /system/version must report "docker", the banner
+# shows the host command instead of the update button and POST /system/update
+# answers 409. docker-compose.yml passes the same value in each service's
+# `environment:` block, where it takes precedence over a stale `.env`.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     NXF_VER=24.10.0 \
@@ -38,6 +43,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never \
+    LOOM_DEPLOY=docker \
     PATH="/app/.venv/bin:$PATH"
 
 WORKDIR /app

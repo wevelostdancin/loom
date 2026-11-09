@@ -27,6 +27,11 @@ services:
     env_file: .env
     environment:
       - LOOM_ARTIFACT_ROOT=/data/runs
+      # The container cannot rebuild itself (the image ships no
+      # scripts/update.sh): /system/version reports "docker" and the banner
+      # shows the host command instead of the button. This block wins over
+      # `.env`, where a stale LOOM_DEPLOY=native would re-enable the button.
+      - LOOM_DEPLOY=docker
       # Nextflow intermediates on the shared volume: a container restart must
       # find the run markers and attach via -resume instead of starting over.
       - LOOM_NEXTFLOW_WORK_DIR=/data/loom_work
@@ -93,6 +98,7 @@ services:
     env_file: .env
     environment:
       - LOOM_ARTIFACT_ROOT=/data/runs
+      - LOOM_DEPLOY=docker  # the same container truth as the api service
       - LOOM_NEXTFLOW_WORK_DIR=/data/loom_work
       # Same shared sqlite queue DB as the api service (see above).
       - LOOM_DB_PATH=/data/loom.db

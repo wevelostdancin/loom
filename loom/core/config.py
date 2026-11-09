@@ -282,6 +282,8 @@ class LoomConfig:
     # -- Deployment / updates (spec §2) --------------------------------------
     #: "native" (a git checkout that can update itself) or "docker" (the
     #: container cannot rebuild itself, so the UI hides the update button).
+    #: The shipped image sets ``LOOM_DEPLOY=docker`` and docker-compose.yml
+    #: passes it to every service; any other container must set it itself.
     deploy_kind: str = "native"
     #: How long ``/system/update-check`` caches its git probe (seconds).
     update_check_interval_s: int = 21600

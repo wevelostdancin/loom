@@ -25,6 +25,7 @@ The last test pins the deployment documentation this task ships (README,
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -521,6 +522,60 @@ def test_criterion_6_native_windows_prints_a_wsl2_instruction(
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "WSL2" in readme
     assert "docker compose" in readme
+
+
+# ---------------------------------------------------------------------------
+# The container deployment reports itself as one and cannot offer the button
+# ---------------------------------------------------------------------------
+
+
+def _compose_service_block(compose: str, name: str) -> str:
+    """The text of one ``docker-compose.yml`` service (two-space key to key)."""
+    marker = f"\n  {name}:\n"
+    assert marker in compose, f"service {name!r} is missing from docker-compose.yml"
+    rest = compose.split(marker, 1)[1]
+    end = re.search(r"\n  [a-z][\w-]*:\n", rest)
+    return rest if end is None else rest[: end.start()]
+
+
+def test_shipped_container_sets_the_docker_deploy_kind() -> None:
+    """The image and compose declare ``docker``: no button, no self-update.
+
+    The image ships no ``scripts/update.sh`` and cannot rebuild itself, so a
+    container that reported ``native`` would advertise an update button that
+    fails on the missing script. The Dockerfile sets the flag for any container
+    run of the image; ``docker-compose.yml`` passes it in each service's
+    ``environment:`` block, which beats a stale ``.env`` value.
+    """
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert re.search(r"^\s+LOOM_DEPLOY=docker\b", dockerfile, re.MULTILINE), "Dockerfile"
+
+    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    for service in ("api", "worker"):
+        assert "- LOOM_DEPLOY=docker" in _compose_service_block(compose, service), service
+
+
+def test_docker_deployment_hides_the_button_and_refuses_the_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``docker`` deployment: ``deploy=docker``, no button, `409` with the host command."""
+    monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0")
+    config = graph_config(tmp_path, db_path=str(tmp_path / "loom.db"), deploy_kind="docker")
+    app = create_app(config)
+    try:
+        # A tmp repo root keeps the probe off the checkout (and the network).
+        app.state.update_ops = UpdateOps(repo_root=tmp_path, ui_update_supported=False)
+        client = TestClient(app)
+
+        assert client.get("/system/version").json()["deploy"] == "docker"
+        assert client.get("/system/update-check").json()["ui_update_supported"] is False
+        refused = client.post("/system/update")
+        assert refused.status_code == 409
+        assert "docker compose build --pull" in refused.json()["detail"]
+        # Nothing was drained: the refusal is not a half-started update.
+        assert app.state.draining is False
+    finally:
+        app.state.store.close()
 
 
 # ---------------------------------------------------------------------------

@@ -480,7 +480,8 @@ A dirty working tree or a branch that has diverged from `origin/main` is refused
 to update manually: nothing is merged, pulled or backed up in that case, and the server keeps serving.
 Updates never run on their own — only the button or `loom update` starts them.
 
-Container deployments do not update themselves: the banner shows the host command instead —
+Container deployments do not update themselves: the shipped image sets `LOOM_DEPLOY=docker` (so does
+`docker-compose.yml`, for every service), and the banner shows the host command instead —
 `docker compose build --pull && docker compose up -d`.
 
 ### Windows
@@ -647,7 +648,9 @@ throttled; wait for the number of seconds in `Retry-After` (it doubles per extra
 stack in WSL2 or Docker Desktop, see [Windows](#windows).
 
 **The update button is replaced by a `docker compose build --pull` hint.** The deployment reports
-`LOOM_DEPLOY=docker` (or runs in the container), so it cannot rebuild itself; update from the host.
+`LOOM_DEPLOY=docker` — the shipped image sets it and compose passes it to every service — so it cannot
+rebuild itself; update from the host. A container started from a differently built image has to set
+`LOOM_DEPLOY=docker` itself.
 
 ---
 
@@ -683,7 +686,7 @@ list is in [`loom/core/config.py`](loom/core/config.py).
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `LOOM_DEPLOY` | deployment shape reported by `/system/version`: `native` (the button updates it) or `docker` (the banner shows the host command) | `native` |
+| `LOOM_DEPLOY` | deployment shape reported by `/system/version`: `native` (the button updates it) or `docker` (the banner shows the host command); the image and compose set `docker` | `native` |
 | `LOOM_UPDATE_CHECK_INTERVAL_S` | how long `/system/update-check` caches its `git ls-remote` probe; `0` probes on every request | `21600` (6 h) |
 | `LOOM_DRAIN_TIMEOUT_S` | how long `POST /system/drain` waits for active runs before cancelling them through the normal path | `300` |
 | `LOOM_BACKUPS_DIR` | where `scripts/update.sh` keeps SQLite snapshots before a pull | `<artifact_root>/backups` |
