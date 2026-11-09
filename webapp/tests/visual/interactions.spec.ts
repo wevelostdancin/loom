@@ -379,3 +379,140 @@ test("a paused drive resumes from the composer", async ({ page }) => {
   await expect(page.locator(".toasts")).toHaveCount(0);
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
+
+test("password login sends the form and opens the shell", async ({ page }) => {
+  const { unhandled } = await stubApi(page, { authenticated: false });
+  let posted: unknown = null;
+  await page.route("**/auth/login", async (route) => {
+    posted = route.request().postDataJSON();
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ ok: true, open_mode: false }),
+    });
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Имя пользователя").fill("operator");
+  await page.getByLabel("Пароль").fill("s3cret");
+  await page.getByLabel("Запомнить меня").check();
+  await page.getByRole("button", { name: "Войти" }).click();
+
+  await expect(page.locator(".welcome")).toBeVisible();
+  expect(posted).toEqual({ username: "operator", password: "s3cret", remember: true });
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("an empty login form reports the first missing field inline", async ({ page }) => {
+  await stubApi(page, { authenticated: false });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Войти" }).click();
+  await expect(page.locator('[role="alert"]')).toHaveText("Введите имя пользователя.");
+});
+
+test("the sign-in controls are finger-sized", async ({ page }) => {
+  await stubApi(page, { authenticated: false });
+  await page.goto("/");
+  await expect(page.locator(".login-card")).toBeVisible();
+
+  for (const label of ["Имя пользователя", "Пароль"]) {
+    const box = await page.getByLabel(label).boundingBox();
+    expect(box?.height ?? 0, `${label} is a 44px touch target`).toBeGreaterThanOrEqual(44);
+  }
+  const remember = await page.locator(".login-remember").boundingBox();
+  expect(remember?.height ?? 0, "remember-me row is 44px").toBeGreaterThanOrEqual(44);
+  const submit = await page.getByRole("button", { name: "Войти" }).boundingBox();
+  expect(submit?.height ?? 0, "sign-in button is 44px").toBeGreaterThanOrEqual(44);
+});
+
+test("loopback open mode enters the shell without a password", async ({ page }) => {
+  const { unhandled } = await stubApi(page, { authenticated: false, openMode: true });
+  let probes = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/auth/me") probes += 1;
+  });
+  await page.goto("/");
+  await expect(page.locator(".login-card")).toContainText("доступ открыт, вход не требуется");
+  await expect(page.locator('.login-card input[type="password"]')).toHaveCount(0);
+
+  const beforeContinue = probes;
+  await page.getByRole("button", { name: "Продолжить" }).click();
+
+  // A reload would re-ask `/auth/me` and land on this same card forever.
+  await expect(page.locator(".welcome")).toBeVisible();
+  expect(probes, "continuing must not re-probe /auth/me").toBe(beforeContinue);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("a loopback server that already trusts the request skips the card", async ({ page }) => {
+  // Task 3 may answer `authenticated: true` in open mode as well; both shapes
+  // must open the shell, so neither branch is dead.
+  const { unhandled } = await stubApi(page, { authenticated: true, openMode: true });
+  await page.goto("/");
+  await expect(page.locator(".welcome")).toBeVisible();
+  await expect(page.locator(".login-card")).toHaveCount(0);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("the update banner runs a managed update and logs its steps", async ({ page }) => {
+  const { unhandled } = await stubApi(page, {
+    update: {
+      available: true,
+      behindCount: 3,
+      remoteDate: "2026-11-08",
+      result: {
+        ok: false,
+        steps: [
+          { name: "preflight", ok: true, log: "рабочее дерево чистое" },
+          { name: "pull", ok: false, log: "fatal: расхождение веток" },
+        ],
+        error: "Расхождение веток: обновите вручную по инструкции в docs/updates.md.",
+      },
+    },
+  });
+  await page.goto(HASH);
+
+  const banner = page.locator(".update-banner");
+  await expect(banner).toContainText("Доступно обновление: 3 коммита от 08.11.2026");
+
+  const action = page.getByRole("button", { name: "Обновить и перезапустить" });
+  const box = await action.boundingBox();
+  expect(box?.height ?? 0, "the update button is a 44px touch target").toBeGreaterThanOrEqual(44);
+
+  await action.click();
+  const dialog = page.getByRole("dialog", { name: "Обновление Loom" });
+  await expect(dialog).toBeVisible();
+  // The log of every step is the receipt of what the server did.
+  await expect(dialog).toContainText("preflight");
+  await expect(dialog).toContainText("рабочее дерево чистое");
+  await expect(dialog).toContainText("fatal: расхождение веток");
+  // A failure is shown at the point of action, with the server's instruction.
+  await expect(dialog.locator('[role="alert"]')).toHaveText(/Расхождение веток/);
+  expect(await page.locator(".toasts").count(), "no toasts on screen").toBe(0);
+
+  // Two "Закрыть" controls: the head icon and the footer button.
+  await dialog.getByRole("button", { name: "Закрыть" }).last().click();
+  await expect(dialog).toHaveCount(0);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("docker deployments get the host command instead of the update button", async ({ page }) => {
+  const { unhandled } = await stubApi(page, {
+    update: { available: true, behindCount: 2, remoteDate: "2026-11-08", supported: false },
+  });
+  await page.goto(HASH);
+
+  const banner = page.locator(".update-banner");
+  await expect(banner).toContainText("Обновите на хосте:");
+  await expect(banner).toContainText("docker compose build --pull && up -d");
+  await expect(page.getByRole("button", { name: "Обновить и перезапустить" })).toHaveCount(0);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("no banner when the deployment is up to date", async ({ page }) => {
+  const { unhandled } = await stubApi(page);
+  await page.goto(HASH);
+  await page.locator(".tx").waitFor();
+  await expect(page.locator(".update-banner")).toHaveCount(0);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});

@@ -18,6 +18,8 @@ import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { Toasts } from "./components/Toasts";
 import { Transcript } from "./components/Transcript";
+import { UpdateBanner } from "./components/UpdateBanner";
+import { UpdateDialog } from "./components/UpdateDialog";
 import { ChainBar } from "./components/transcript/ChainBar";
 import { SessionTimeline } from "./components/transcript/SessionTimeline";
 import { activeNode, foldEvents } from "./lib/events";
@@ -26,7 +28,7 @@ import { streamGlobal } from "./lib/sse";
 import { useHotkeys } from "./lib/useHotkeys";
 import { useMediaQuery } from "./lib/useMediaQuery";
 import { useResizable } from "./lib/useResizable";
-import { actions, useAppState } from "./store/appStore";
+import { actions, authMode, shellUnlocked, useAppState } from "./store/appStore";
 import { ArtifactsPanel } from "./views/ArtifactsPanel";
 import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
@@ -151,6 +153,7 @@ export function App() {
   const [seedKey, setSeedKey] = useState(0);
   const [announcement, setAnnouncement] = useState("");
   const [confirmStop, setConfirmStop] = useState(false);
+  const [updateOpen, setUpdateOpen] = useState(false);
   // Filled by Transcript while the log is mounted; the header chip calls it.
   const transcriptJump = useRef<(() => void) | null>(null);
 
@@ -161,19 +164,33 @@ export function App() {
     void actions.boot();
   }, []);
 
+  // The shell's background work runs behind a session and behind loopback
+  // open mode; only the password card has nothing to refresh yet. Gating on
+  // `authenticated` alone skipped both effects on the open-mode dev server.
+  const unlocked = shellUnlocked(state.auth);
+
   // The HITL inbox must reflect runs that start waiting elsewhere (another
   // tab, the CLI). A cross-session stream makes the badge instant; a slow
   // poll stays as the fallback for a dropped stream or an old server that
   // does not have /events/global yet.
   useEffect(() => {
-    if (!state.auth?.authenticated) return;
+    if (!unlocked) return;
     const stop = streamGlobal(() => void actions.refreshInbox());
     const timer = window.setInterval(() => void actions.refreshInbox(), 60_000);
     return () => {
       stop();
       window.clearInterval(timer);
     };
-  }, [state.auth?.authenticated]);
+  }, [unlocked]);
+
+  // Update check: once when the shell opens, then every six hours. A failed
+  // check is silent — an older server has no `/system/*` and shows no banner.
+  useEffect(() => {
+    if (!unlocked) return;
+    void actions.refreshUpdateCheck();
+    const timer = window.setInterval(() => void actions.refreshUpdateCheck(), 6 * 60 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [unlocked]);
 
   useEffect(() => {
     return () => {
@@ -277,6 +294,13 @@ export function App() {
   const navigate = (next: ShellView) => {
     setView(next);
     actions.toggleSidebar(false);
+  };
+
+  // One button: the dialog is the receipt (steps, logs, the restart), so it
+  // opens before the request leaves and stays open if the update fails.
+  const startUpdate = () => {
+    setUpdateOpen(true);
+    void actions.startUpdate();
   };
 
   const send = async (input: ComposerInput): Promise<string | null> => {
@@ -548,12 +572,14 @@ export function App() {
     return <div className="empty">Загружаю Loom…</div>;
   }
 
-  if (!state.auth?.authenticated) {
+  const mode = authMode(state.auth);
+  if (mode !== "session") {
     return (
       <LoginView
-        openMode={state.auth?.open_mode ?? false}
+        openMode={mode === "open"}
         error={state.authError}
-        onSubmit={(token) => actions.login(token)}
+        onSubmit={(input) => actions.login(input)}
+        onContinue={() => void actions.enterOpenMode()}
       />
     );
   }
@@ -745,6 +771,7 @@ export function App() {
           phase={phase}
           pending={Boolean(fold.pending)}
         />
+        <UpdateBanner update={state.update} onUpdate={startUpdate} />
         {fold.chain ? (
           <ChainBar
             label="План"
@@ -789,6 +816,9 @@ export function App() {
         <AssistantDialog taskText={seed || null} onClose={() => setAssistantOpen(false)} />
       ) : null}
       {scheduleOpen ? <ScheduleDialog open onClose={() => setScheduleOpen(false)} /> : null}
+      {updateOpen ? (
+        <UpdateDialog update={state.update} onClose={() => setUpdateOpen(false)} />
+      ) : null}
       {settings ? (
         <SettingsDialog
           state={state}

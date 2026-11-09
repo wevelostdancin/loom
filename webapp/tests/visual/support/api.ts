@@ -23,6 +23,7 @@ import type {
   SessionDetail,
   SessionEvent,
   SessionSummary,
+  UpdateStep,
 } from "../../../src/api/types";
 
 export const DONE_ID = "demo-done-0001";
@@ -127,7 +128,7 @@ const SCHEDULES = [
 
 /** Paths the SPA owns; everything else is a static asset. */
 const API_PATH =
-  /^\/(auth|sessions|pipelines|batches|batch|settings|health|ready|metrics|skills|schedules)\b/;
+  /^\/(auth|sessions|pipelines|batches|batch|settings|health|ready|metrics|skills|schedules|system)\b/;
 
 const BATCH_ID = data.batches[0]?.batch_id ?? "batch-7f21";
 
@@ -192,9 +193,19 @@ export async function stubApi(
   page: Page,
   options: {
     authenticated?: boolean;
+    /** Loopback deployment: `/auth/me` reports open mode, no password needed. */
+    openMode?: boolean;
     status?: SessionDetail["session"]["status"];
     /** Adds a finished conversation (no plan, no report) to the fixtures. */
     conversation?: boolean;
+    /** Update banner scene: what `GET /system/update-check` and `POST /system/update` answer. */
+    update?: {
+      available?: boolean;
+      behindCount?: number;
+      remoteDate?: string | null;
+      supported?: boolean;
+      result?: { ok: boolean; steps: UpdateStep[]; error: string | null };
+    };
   } = {},
 ): Promise<Stub> {
   const unhandled: string[] = [];
@@ -211,13 +222,19 @@ export async function stubApi(
     const sessionId = rawId === undefined ? null : decodeURIComponent(rawId);
 
     if (pathname === "/auth/me") {
+      const authenticated = options.authenticated ?? true;
+      const openMode = options.openMode ?? false;
       return json(route, {
-        authenticated: options.authenticated ?? true,
-        open_mode: false,
-        cookie: "loom_session",
+        ok: true,
+        authenticated,
+        open_mode: openMode,
+        auth_required: !authenticated && !openMode,
+        username: authenticated ? "operator" : null,
       });
     }
-    if (pathname.startsWith("/auth/")) return json(route, { ok: true, open_mode: false });
+    if (pathname === "/auth/login") return json(route, { ok: true, open_mode: false });
+    if (pathname === "/auth/logout") return json(route, { ok: true });
+    if (pathname === "/auth/session") return json(route, { ok: true, open_mode: false });
     // Readiness probe: the shell polls it on every screen, so it must never
     // depend on a live server (the header shows the LLM/Nextflow status).
     if (pathname === "/ready") {
@@ -233,6 +250,29 @@ export async function stubApi(
       });
     }
     if (pathname === "/health") return json(route, { status: "ok" });
+    if (pathname === "/system/update-check") {
+      return json(route, {
+        update_available: options.update?.available ?? false,
+        behind_count: options.update?.behindCount ?? 0,
+        remote_date: options.update?.remoteDate ?? null,
+        ui_update_supported: options.update?.supported ?? true,
+      });
+    }
+    if (pathname === "/system/update") {
+      return json(
+        route,
+        options.update?.result ?? {
+          ok: true,
+          steps: [
+            { name: "preflight", ok: true, log: "рабочее дерево чистое" },
+            { name: "backup", ok: true, log: "loom-20261109-120000.db" },
+            { name: "pull", ok: true, log: "origin/main: 3 коммита" },
+            { name: "sync", ok: true, log: "uv sync --frozen" },
+          ],
+          error: null,
+        },
+      );
+    }
     if (pathname.startsWith("/settings/llm")) {
       // The settings dialog reads the provider on open; save/test answer with
       // the same view so the scene never depends on a provider being reachable.

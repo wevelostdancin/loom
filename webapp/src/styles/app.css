@@ -816,6 +816,36 @@ textarea::placeholder {
   line-height: var(--loom-lh-ui);
 }
 
+/* The sign-in screen is the one screen a finger may meet first: its fields,
+   remember-me row and primary button all reach the 44px touch target without
+   resizing the shared `.field` or `.btn`. */
+.login-card .btn {
+  min-height: 44px;
+}
+
+.login-card .field input {
+  min-height: 44px;
+}
+
+.login-remember {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  margin-bottom: 10px;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-ui);
+  cursor: pointer;
+}
+
+.login-remember input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--loom-accent);
+  cursor: pointer;
+}
+
 .field {
   display: grid;
   gap: 6px;
@@ -1418,4 +1448,101 @@ textarea::placeholder {
 }
 .welcome-status-more {
   color: var(--loom-label-3);
+}
+
+/* Update banner: a deploy that can update itself says so above the content. */
+.update-banner {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 20px;
+  border-bottom: var(--loom-hairline) solid var(--loom-border-1);
+  background: var(--loom-warn-weak);
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-caption);
+}
+
+.update-banner > svg {
+  flex: none;
+  color: var(--loom-warn-text);
+}
+
+.update-banner-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* One primary action: 44px tall so it is a touch target, not a link. */
+.update-banner-action {
+  flex: none;
+  min-height: 44px;
+  padding: 0 16px;
+}
+
+.update-banner-hint {
+  flex: 1 1 100%;
+  color: var(--loom-label-2);
+}
+
+.update-banner-hint code {
+  font-family: var(--loom-font-code);
+  color: var(--loom-label-1);
+}
+
+.dialog-update {
+  width: min(720px, calc(100vw - 32px));
+}
+
+.update-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.update-step {
+  padding: 8px 10px;
+  border: var(--loom-hairline) solid var(--loom-border-1);
+  border-radius: var(--loom-r-sm);
+}
+
+.update-step-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--loom-fs-caption);
+  font-weight: 600;
+  color: var(--loom-label-1);
+}
+
+.update-step[data-ok="true"] .update-step-name svg {
+  color: var(--loom-success);
+}
+
+.update-step[data-ok="false"] .update-step-name svg {
+  color: var(--loom-error);
+}
+
+.update-step-log {
+  margin: 6px 0 0;
+  max-height: 160px;
+  overflow: auto;
+  color: var(--loom-label-2);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-micro);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.update-error {
+  margin-top: 12px;
+}
+
+.update-restarting {
+  margin-top: 12px;
+  color: var(--loom-label-2);
 }

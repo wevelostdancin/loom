@@ -29,6 +29,8 @@ interface Scene {
   click?: string; // rail button (by aria-label) opened on top of the shell
   theme?: "dark" | "light";
   authenticated?: boolean;
+  /** An update is waiting: the banner above the content is part of the screen. */
+  update?: boolean;
 }
 
 /** Matches the fixtures: they are dated three days before this instant. */
@@ -44,9 +46,13 @@ const scene = (name: string, scope: string, marker: string, extra: Partial<Scene
 const TASK = "Дифференциальная экспрессия";
 
 const SCENES: Scene[] = [
-  scene("login", ".login-card", "Токен доступа", { authenticated: false }),
+  scene("login", ".login-card", "Имя пользователя", { authenticated: false }),
   scene("welcome", ".main .content", "Что проанализируем?"),
   scene("transcript", ".tx", TASK, { hash: hash("transcript") }),
+  scene("update", ".update-banner", "Доступно обновление", {
+    hash: hash("transcript"),
+    update: true,
+  }),
   scene("transcript-hitl", ".tx-hitl", "Утвердить параметры", {
     hash: hash("transcript", WAIT_ID),
   }),
@@ -87,7 +93,12 @@ for (const item of SCENES) {
     // Freeze wall clock and drop localStorage state: baselines must not depend
     // on the day the suite runs.
     await page.clock.setFixedTime(FROZEN_NOW);
-    const { unhandled } = await stubApi(page, { authenticated: item.authenticated ?? true });
+    const { unhandled } = await stubApi(page, {
+      authenticated: item.authenticated ?? true,
+      update: item.update
+        ? { available: true, behindCount: 3, remoteDate: "2026-11-08", supported: true }
+        : undefined,
+    });
     if (item.theme) {
       await page.addInitScript(
         (theme) => window.localStorage.setItem("loom-theme", theme),

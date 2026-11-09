@@ -17,6 +17,7 @@ import type {
   CostSummary,
   Goal,
   InboxItem,
+  LoginInput,
   Pending,
   PilotStatus,
   RunMode,
@@ -28,6 +29,8 @@ import type {
   SessionSummary,
   TabKey,
   TodoItem,
+  UpdateResult,
+  UpdateStep,
 } from "../api/types";
 import { appendDraft, resetDraft } from "../lib/draft";
 import { foldEvents, type FoldResult } from "../lib/events";
@@ -74,6 +77,38 @@ function storedNumber(key: string, fallback: number, min: number, max: number): 
   }
 }
 
+/**
+ * Update banner state.
+ *
+ * The server answers `/system/update-check`; a managed update then runs
+ * `scripts/update.sh`, streams its steps back and restarts the process. Docker
+ * deploys cannot restart themselves (`uiSupported: false`), so the banner shows
+ * the host command instead of the button.
+ */
+export interface UpdateState {
+  available: boolean;
+  behindCount: number;
+  remoteDate: string | null;
+  uiSupported: boolean;
+  running: boolean;
+  /** The server accepted the update and is restarting; the page reloads itself. */
+  restarting: boolean;
+  steps: UpdateStep[];
+  /** Failure text from the server (dirty tree, diverged branch) with instructions. */
+  error: string | null;
+}
+
+const NO_UPDATE: UpdateState = {
+  available: false,
+  behindCount: 0,
+  remoteDate: null,
+  uiSupported: true,
+  running: false,
+  restarting: false,
+  steps: [],
+  error: null,
+};
+
 export interface AppState {
   booted: boolean;
   auth: AuthMe | null;
@@ -113,6 +148,8 @@ export interface AppState {
   todos: TodoItem[];
   /** Scheduled runs; managed from the settings section. */
   schedules: Schedule[];
+  /** Update banner: one check when the shell opens, then every six hours. */
+  update: UpdateState;
 }
 
 const initial: AppState = {
@@ -149,6 +186,7 @@ const initial: AppState = {
   goal: null,
   todos: [],
   schedules: [],
+  update: NO_UPDATE,
 };
 
 let state: AppState = initial;
@@ -212,17 +250,45 @@ function toast(text: string, tone: Toast["tone"] = "info"): void {
   setTimeout(() => actions.dismissToast(id), tone === "error" ? 8000 : 4000);
 }
 
+/** Auth snapshot of a signed-out tab: no cookie yet, or one that has expired. */
+function signedOut(): AuthMe {
+  return {
+    ok: true,
+    authenticated: false,
+    open_mode: false,
+    auth_required: true,
+    username: null,
+  };
+}
+
 function expireSession(): void {
-  set({
-    auth: {
-      authenticated: false,
-      open_mode: false,
-      cookie: "loom_session",
-      mode: "pilot_single_user",
-      actor: "",
-    },
-    authError: "Сессия истекла — войдите снова",
-  });
+  set({ auth: signedOut(), authError: "Сессия истекла — войдите снова" });
+}
+
+/** What the SPA must show for the current `/auth/me` answer. */
+export type AuthMode = "session" | "open" | "password";
+
+/**
+ * Decide the gate from the Task 3 fields, not from `authenticated` alone: on
+ * loopback the server needs no password (`open_mode`, spec §3.2) and keeps
+ * `authenticated: false`, while `auth_required` is the explicit "ask for a
+ * password" flag of a remote client. Anything unknown asks for a password.
+ */
+export function authMode(auth: AuthMe | null): AuthMode {
+  if (auth?.authenticated) return "session";
+  if (auth && !auth.auth_required && auth.open_mode) return "open";
+  return "password";
+}
+
+/**
+ * Whether the shell's background work (the global event stream and the update
+ * check) may start. It hangs on `authMode`, not on `authenticated`: loopback
+ * answers `authenticated: false, open_mode: true`, and gating on
+ * `authenticated` alone left the main development path without a stream and
+ * without update checks.
+ */
+export function shellUnlocked(auth: AuthMe | null): boolean {
+  return authMode(auth) !== "password";
 }
 
 function isTerminal(status: SessionStatus | undefined): boolean {
@@ -277,6 +343,13 @@ let listGeneration = 0;
 /** Page size for the session browser; "load more" appends the next page. */
 const SESSIONS_PAGE_SIZE = 60;
 
+/** How long the restarted server may stay down before the reload gives up. */
+const RESTART_GRACE_MS = 1500;
+const RESTART_PROBE_MS = 1000;
+const RESTART_PROBES = 60;
+
+const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 const BOOTSTRAP_PREFIX = "#token=";
 
 /** Read ``#token=…`` once, clear it from the address bar, and return the value.
@@ -292,6 +365,52 @@ function takeBootstrapToken(): string | null {
   return token || null;
 }
 
+/** Poll `/health` until the updated server answers, then reload the page. */
+async function awaitRestart(): Promise<void> {
+  // The old process keeps answering for a moment after the update returns.
+  await wait(RESTART_GRACE_MS);
+  for (let attempt = 0; attempt < RESTART_PROBES; attempt += 1) {
+    try {
+      await api.health();
+      window.location.reload();
+      return;
+    } catch {
+      await wait(RESTART_PROBE_MS);
+    }
+  }
+  set((previous) => ({
+    update: {
+      ...previous.update,
+      restarting: false,
+      error: "Сервер не ответил после перезапуска — обновите страницу вручную.",
+    },
+  }));
+}
+
+/** Fetch everything the shell needs once access is granted. */
+async function loadShell(): Promise<void> {
+  await actions.refreshSessions();
+  void actions.refreshInbox();
+  void actions.refreshPilot();
+  void actions.refreshReady();
+  const { sessionId } = parseHash();
+  if (sessionId) await actions.openSession(sessionId);
+}
+
+/** Load the shell after a sign-in: remember the identity, then fetch its data. */
+async function completeLogin(auth: AuthMe): Promise<void> {
+  set({ auth });
+  // The actor is attribution for the audit trail; the login itself already
+  // succeeded, so a failed probe must not turn into a login failure.
+  try {
+    const me = await api.me();
+    if (me?.authenticated) set({ auth: me });
+  } catch {
+    // Keep the synthesized auth state above.
+  }
+  await loadShell();
+}
+
 export const actions = {
   dismissToast(id: number): void {
     set((previous) => ({ toasts: previous.toasts.filter((item) => item.id !== id) }));
@@ -305,7 +424,7 @@ export const actions = {
       // change; exchange it before treating the rest as a route.
       const bootstrap = takeBootstrapToken();
       if (bootstrap) {
-        void actions.login(bootstrap);
+        void actions.loginWithToken(bootstrap);
         return;
       }
       const { sessionId, tab } = parseHash();
@@ -320,7 +439,7 @@ export const actions = {
     if (bootstrap) {
       // A launch link (``/#token=…``) authenticates and opens the requested
       // session; failing that the login form stays with the error message.
-      await actions.login(bootstrap);
+      await actions.loginWithToken(bootstrap);
       set({ booted: true });
       return;
     }
@@ -328,7 +447,10 @@ export const actions = {
     try {
       const auth = await api.me();
       set({ auth, booted: true });
-      if (!auth.authenticated) return;
+      // The open-mode card waits for "Продолжить": the server already accepts
+      // loopback requests, so no shell data is fetched behind a sign-in
+      // screen (only the App-level update check and inbox stream run).
+      if (authMode(auth) !== "session") return;
       await actions.refreshSessions();
       void actions.refreshInbox();
       void actions.refreshPilot();
@@ -339,56 +461,75 @@ export const actions = {
     } catch (error) {
       set({
         booted: true,
-        auth: {
-          authenticated: false,
-          open_mode: false,
-          cookie: "loom_session",
-          mode: "pilot_single_user",
-          actor: "",
-        },
+        auth: signedOut(),
         authError: error instanceof Error ? error.message : String(error),
       });
     }
   },
 
-  async login(token: string): Promise<boolean> {
+  /** Password sign-in (spec §3): the cookie is set by the server, not by the SPA. */
+  async login(input: LoginInput): Promise<boolean> {
     set({ authError: null });
     try {
-      const result = await api.login(token);
-      set({
-        auth: {
-          authenticated: true,
-          open_mode: result.open_mode,
-          cookie: "loom_session",
-          mode: "pilot_single_user",
-          actor: "",
-        },
+      const result = await api.login(input);
+      await completeLogin({
+        ok: true,
+        authenticated: true,
+        open_mode: result.open_mode,
+        auth_required: false,
+        username: input.username,
       });
-      // The actor is attribution for the audit trail; the login itself already
-      // succeeded, so a failed probe must not turn into a login failure.
-      try {
-        const me = await api.me();
-        if (me?.authenticated) set({ auth: me });
-      } catch {
-        // Keep the synthesized auth state above.
-      }
-      await actions.refreshSessions();
-      void actions.refreshInbox();
-      void actions.refreshPilot();
-      void actions.refreshReady();
-      const { sessionId } = parseHash();
-      if (sessionId) await actions.openSession(sessionId);
       return true;
     } catch (error) {
       const message =
         error instanceof ApiError && error.status === 401
-          ? "Неверный токен доступа"
-          : error instanceof Error
-            ? error.message
-            : String(error);
+          ? "Неверные имя пользователя или пароль"
+          : error instanceof ApiError && error.status === 429
+            ? "Слишком много попыток — повторите позже"
+            : error instanceof Error
+              ? error.message
+              : String(error);
       set({ authError: message });
       return false;
     }
+  },
+
+  /** Launch link (``#token=…``) from the console: still a token for machines. */
+  async loginWithToken(token: string): Promise<boolean> {
+    set({ authError: null });
+    try {
+      const result = await api.exchangeToken(token);
+      await completeLogin({
+        ok: true,
+        authenticated: true,
+        open_mode: result.open_mode,
+        auth_required: false,
+        username: null,
+      });
+      return true;
+    } catch (error) {
+      set({ authError: error instanceof Error ? error.message : String(error) });
+      return false;
+    }
+  },
+
+  /**
+   * Loopback open mode (spec §3.2): the server needs no password, so the card
+   * only has to open the shell. Reloading would re-ask `/auth/me`, get the same
+   * `authenticated: false` and land on this card forever.
+   */
+  async enterOpenMode(): Promise<void> {
+    set({
+      authError: null,
+      auth: {
+        ok: true,
+        authenticated: true,
+        open_mode: true,
+        auth_required: false,
+        username: null,
+      },
+    });
+    await loadShell();
   },
 
   async logout(): Promise<void> {
@@ -996,6 +1137,67 @@ export const actions = {
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
     }
+  },
+
+  // -- system update (Task 6) ---------------------------------------------
+  // One check on open and every six hours; a failure is silent (an old server
+  // without `/system/*` must not nag), while a failed *update* is shown in the
+  // dialog with the instruction the server sent.
+
+  async refreshUpdateCheck(): Promise<void> {
+    try {
+      const check = await api.updateCheck();
+      set((previous) => ({
+        update: {
+          ...previous.update,
+          available: check.update_available,
+          behindCount: check.behind_count,
+          remoteDate: check.remote_date,
+          uiSupported: check.ui_update_supported,
+        },
+      }));
+    } catch {
+      // No banner: the endpoint may predate this SPA.
+    }
+  },
+
+  /** Run the managed update, then wait for the restart and reload the SPA. */
+  async startUpdate(): Promise<void> {
+    if (getState().update.running) return;
+    set((previous) => ({
+      update: {
+        ...previous.update,
+        running: true,
+        restarting: false,
+        steps: [],
+        error: null,
+      },
+    }));
+    let result: UpdateResult;
+    try {
+      result = await api.runUpdate();
+    } catch (error) {
+      // The process may die before it can answer (a restart raced the response).
+      set((previous) => ({
+        update: {
+          ...previous.update,
+          running: false,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      }));
+      return;
+    }
+    set((previous) => ({
+      update: {
+        ...previous.update,
+        running: false,
+        restarting: result.ok,
+        steps: result.steps,
+        error: result.error,
+      },
+    }));
+    if (!result.ok) return;
+    await awaitRestart();
   },
 
   async refreshReady(): Promise<void> {

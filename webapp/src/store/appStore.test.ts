@@ -174,6 +174,245 @@ describe("openSession races", () => {
   });
 });
 
+describe("password login", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("posts username, password and remember to /auth/login", async () => {
+    const { actions, getState } = await import("./appStore");
+    await actions.logout();
+    const posted: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/auth/login") {
+          posted.push(JSON.parse(String(init?.body ?? "{}")));
+          return json({ ok: true, open_mode: false });
+        }
+        if (url === "/auth/me") {
+          return json({
+            ok: true,
+            authenticated: true,
+            open_mode: false,
+            auth_required: false,
+            username: "alice",
+          });
+        }
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    const ok = await actions.login({ username: "alice", password: "s3cret", remember: true });
+
+    expect(ok).toBe(true);
+    expect(posted).toEqual([{ username: "alice", password: "s3cret", remember: true }]);
+    expect(getState().auth).toMatchObject({ authenticated: true, username: "alice" });
+    expect(getState().authError).toBeNull();
+  });
+
+  it("answers a rejected password with one message that names no field", async () => {
+    const { actions, getState } = await import("./appStore");
+    await actions.logout();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (String(input) === "/auth/login") {
+          return new Response(JSON.stringify({ detail: "invalid credentials" }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    const ok = await actions.login({ username: "alice", password: "nope", remember: false });
+
+    expect(ok).toBe(false);
+    expect(getState().authError).toBe("Неверные имя пользователя или пароль");
+    expect(getState().auth).toBeNull();
+  });
+});
+
+describe("loopback open mode", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("starts the shell's background work in open mode too", async () => {
+    const { shellUnlocked } = await import("./appStore");
+    // App.tsx gates the global stream and the update check on this predicate.
+    // A loopback dev server answers `authenticated: false, open_mode: true`
+    // (spec §3.2), so gating on `authenticated` alone left the main dev path
+    // with no update check and no stream at all.
+    expect(
+      shellUnlocked({
+        ok: true,
+        authenticated: false,
+        open_mode: true,
+        auth_required: false,
+        username: null,
+      }),
+    ).toBe(true);
+    // Both open-mode answers start the work, and so does a real session.
+    expect(
+      shellUnlocked({
+        ok: true,
+        authenticated: true,
+        open_mode: true,
+        auth_required: false,
+        username: null,
+      }),
+    ).toBe(true);
+    expect(
+      shellUnlocked({
+        ok: true,
+        authenticated: true,
+        open_mode: false,
+        auth_required: false,
+        username: "alice",
+      }),
+    ).toBe(true);
+    // Behind the password card there is no shell to refresh yet.
+    expect(shellUnlocked(null)).toBe(false);
+    expect(
+      shellUnlocked({
+        ok: true,
+        authenticated: false,
+        open_mode: false,
+        auth_required: true,
+        username: null,
+      }),
+    ).toBe(false);
+  });
+
+  it("reads open_mode and auth_required instead of demanding a password", async () => {
+    const { authMode } = await import("./appStore");
+    expect(authMode(null)).toBe("password");
+    expect(
+      authMode({
+        ok: true,
+        authenticated: true,
+        open_mode: false,
+        auth_required: false,
+        username: "alice",
+      }),
+    ).toBe("session");
+    // A server may also answer `authenticated: true` in open mode: an existing
+    // session wins, the card must not cover the shell.
+    expect(
+      authMode({
+        ok: true,
+        authenticated: true,
+        open_mode: true,
+        auth_required: false,
+        username: null,
+      }),
+    ).toBe("session");
+    expect(
+      authMode({
+        ok: true,
+        authenticated: false,
+        open_mode: true,
+        auth_required: false,
+        username: null,
+      }),
+    ).toBe("open");
+    expect(
+      authMode({
+        ok: true,
+        authenticated: false,
+        open_mode: false,
+        auth_required: true,
+        username: null,
+      }),
+    ).toBe("password");
+  });
+
+  it("boots into the open-mode card without fetching the shell", async () => {
+    const { actions, authMode, getState } = await import("./appStore");
+    await actions.logout();
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        calls.push(String(input));
+        if (String(input) === "/auth/me") {
+          return json({
+            ok: true,
+            authenticated: false,
+            open_mode: true,
+            auth_required: false,
+            username: null,
+          });
+        }
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.boot();
+
+    expect(getState().booted).toBe(true);
+    expect(authMode(getState().auth)).toBe("open");
+    expect(getState().auth?.authenticated).toBe(false);
+    // Nothing but the probe: the shell must not load behind the card.
+    expect(calls).toEqual(["/auth/me"]);
+  });
+
+  it("enters the shell without a reload or a password when the operator continues", async () => {
+    const { actions, getState } = await import("./appStore");
+    await actions.logout();
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        calls.push(String(input));
+        if (String(input) === "/auth/me") {
+          return json({
+            ok: true,
+            authenticated: false,
+            open_mode: true,
+            auth_required: false,
+            username: null,
+          });
+        }
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.boot();
+    await actions.enterOpenMode();
+
+    expect(getState().auth).toMatchObject({
+      authenticated: true,
+      open_mode: true,
+      auth_required: false,
+    });
+    expect(calls.some((url) => url.startsWith("/sessions"))).toBe(true);
+    expect(calls).not.toContain("/auth/login");
+  });
+});
+
 describe("session list pagination", () => {
   beforeEach(() => {
     vi.stubGlobal("window", {
@@ -1033,5 +1272,118 @@ describe("steer queue counter resets (M5)", () => {
     // A real step passed its boundary: the queue drained before that call.
     expect(getState().steerQueued).toBe(0);
     held.controller?.close();
+  });
+});
+
+describe("update banner", () => {
+  /** The store touches `window` for the route and, on success, for the reload. */
+  function stubWindow() {
+    const location = { hash: "", pathname: "/", search: "", reload: vi.fn() };
+    vi.stubGlobal("window", {
+      location,
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+    return location;
+  }
+
+  beforeEach(stubWindow);
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("records an available update from /system/update-check", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        json({
+          update_available: true,
+          behind_count: 3,
+          remote_date: "2026-11-08",
+          ui_update_supported: true,
+        }),
+      ),
+    );
+
+    await actions.refreshUpdateCheck();
+
+    expect(getState().update).toMatchObject({
+      available: true,
+      behindCount: 3,
+      remoteDate: "2026-11-08",
+      uiSupported: true,
+    });
+  });
+
+  it("hides the banner when the server has no update endpoint", async () => {
+    const { actions, getState } = await import("./appStore");
+    // The store is module state: start this case from a signed-out snapshot so
+    // a banner left by an earlier case cannot make the assertion pass by luck.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ detail: "Not Found" }), { status: 404 })),
+    );
+    await actions.logout();
+
+    await actions.refreshUpdateCheck();
+
+    expect(getState().update.available).toBe(false);
+    expect(getState().update.error).toBeNull();
+  });
+
+  it("keeps the step log and the server error when the update fails", async () => {
+    const { actions, getState } = await import("./appStore");
+    const fetchMock = vi.fn(async (input: string) => {
+      if (String(input).endsWith("/system/update")) {
+        return json({
+          ok: false,
+          steps: [{ name: "preflight", ok: false, log: "рабочее дерево изменено" }],
+          error: "Рабочее дерево изменено: обновите вручную.",
+        });
+      }
+      return json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await actions.startUpdate();
+
+    const { update } = getState();
+    expect(update.running).toBe(false);
+    expect(update.restarting).toBe(false);
+    expect(update.steps).toEqual([
+      { name: "preflight", ok: false, log: "рабочее дерево изменено" },
+    ]);
+    expect(update.error).toBe("Рабочее дерево изменено: обновите вручную.");
+    // A failed update must not probe the server or reload the page.
+    expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/health"))).toBe(false);
+  });
+
+  it("waits for /health after a successful update and reloads the page", async () => {
+    const { actions, getState } = await import("./appStore");
+    const location = stubWindow();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.endsWith("/system/update")) {
+          return json({
+            ok: true,
+            steps: [{ name: "pull", ok: true, log: "fast-forward" }],
+            error: null,
+          });
+        }
+        if (url.endsWith("/health")) return json({ status: "ok" });
+        return json({});
+      }),
+    );
+
+    await actions.startUpdate();
+
+    expect(getState().update.restarting).toBe(true);
+    expect(getState().update.error).toBeNull();
+    expect(location.reload).toHaveBeenCalledTimes(1);
   });
 });

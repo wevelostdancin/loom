@@ -238,12 +238,23 @@ export interface PipelineMutationResult {
   entry: PipelineSummary;
 }
 
+/** `GET /auth/me`: who the caller is, and whether a password is required at all. */
 export interface AuthMe {
+  ok: boolean;
   authenticated: boolean;
+  /** Loopback deployment: no sign-in is needed (spec §3.2). */
   open_mode: boolean;
-  cookie: string;
-  mode: "pilot_single_user";
-  actor: string;
+  /** Non-loopback without a valid session: the SPA must ask for a password. */
+  auth_required: boolean;
+  username: string | null;
+}
+
+/** Body of `POST /auth/login`: a password session, optionally remembered. */
+export interface LoginInput {
+  username: string;
+  password: string;
+  /** Keep the cookie for 30 days instead of the browser session. */
+  remember: boolean;
 }
 
 export interface PilotStatus {
@@ -506,6 +517,30 @@ export interface SkillUpdateInput {
   pipelines?: string[];
   version?: string;
   body?: string;
+}
+
+/** `GET /system/update-check`: what the update banner above the content shows. */
+export interface UpdateCheck {
+  update_available: boolean;
+  behind_count: number;
+  /** Date of the newest remote commit, `YYYY-MM-DD`; null when unknown. */
+  remote_date: string | null;
+  /** Docker deploys cannot restart themselves: the banner shows a host command. */
+  ui_update_supported: boolean;
+}
+
+/** One step of `scripts/update.sh`, as `POST /system/update` reports it. */
+export interface UpdateStep {
+  name: string;
+  ok: boolean;
+  log: string;
+}
+
+export interface UpdateResult {
+  ok: boolean;
+  steps: UpdateStep[];
+  /** Operator-facing failure text with the manual instruction; null on success. */
+  error: string | null;
 }
 
 /**
