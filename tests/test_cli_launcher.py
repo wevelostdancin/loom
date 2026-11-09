@@ -280,6 +280,47 @@ def test_check_git_checkout_redacts_scp_like_userinfo(
     assert "git@" not in check.detail
 
 
+def test_check_git_checkout_redacts_all_userinfo_before_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def probe(argv: list[str]) -> tuple[bool, str]:
+        if "remote" in argv:
+            return True, "git@ghp_secret@github.com:example/loom.git"
+        return True, "abc1234"
+
+    monkeypatch.setattr(doctor, "_probe", probe)
+
+    check = doctor.check_git_checkout(tmp_path)
+
+    assert "github.com:example/loom.git" in check.detail
+    assert "ghp_secret" not in check.detail
+
+
+@pytest.mark.parametrize(
+    "remote",
+    [
+        "/Volumes/Backup@2026/loom.git",
+        "../repo@2",
+        "~/repos/team@work/loom.git",
+    ],
+)
+def test_check_git_checkout_keeps_local_paths_that_contain_an_at_sign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote: str
+) -> None:
+    def probe(argv: list[str]) -> tuple[bool, str]:
+        if "remote" in argv:
+            return True, remote
+        return True, "abc1234"
+
+    monkeypatch.setattr(doctor, "_probe", probe)
+
+    check = doctor.check_git_checkout(tmp_path)
+
+    # Only scp-like ``user@host:path`` carries userinfo; a path with ``@`` is a
+    # plain filesystem path and must be reported verbatim.
+    assert f"(origin: {remote})" in check.detail
+
+
 def test_check_git_checkout_survives_a_malformed_remote(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

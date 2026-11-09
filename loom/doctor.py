@@ -8,6 +8,7 @@ is attempted, and names the exact fix for each missing piece.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -293,12 +294,20 @@ def _git_checkout_root() -> Path:
     return candidate if (candidate / ".git").exists() else Path.cwd()
 
 
+#: scp-like ``user@host:path``: no ``/`` before the host and no ``/`` or ``:``
+#: in it, so a local path that happens to contain ``@`` is not mistaken for
+#: userinfo (``/Volumes/Backup@2026/loom.git``). A greedy user part keeps the
+#: whole userinfo out of the report even if it carries an extra ``@``.
+_SCP_LIKE_REMOTE = re.compile(r"^[^/:]*@(?P<host_path>[^/:]+:.*)$")
+
+
 def _redact_remote(remote: str) -> str:
     """Drop userinfo from a git remote before it reaches text or ``--json``.
 
     A remote may carry a token (``https://<token>@host/...``); ``loom doctor``
     prints its detail to the terminal and to CI logs, so the userinfo half of
-    the URL must never survive. Host, port and path stay readable.
+    the URL must never survive. Host, port and path stay readable; a plain
+    filesystem path is reported verbatim.
     """
     remote = remote.strip()
     try:
@@ -310,8 +319,10 @@ def _redact_remote(remote: str) -> str:
         netloc = parsed.netloc.rsplit("@", 1)[-1]
         return urlunsplit(parsed._replace(netloc=netloc))
     # scp-like ``user@host:path`` has no scheme for urllib to parse.
-    _, at, host_path = remote.partition("@")
-    return host_path if at else remote
+    match = _SCP_LIKE_REMOTE.match(remote)
+    if match is not None:
+        return match.group("host_path")
+    return remote
 
 
 def check_git_checkout(root: Path | None = None) -> Check:
