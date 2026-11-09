@@ -28,7 +28,10 @@ class UpdateCheck:
     """Result of one update probe (the JSON contract of ``/system/update-check``)."""
 
     update_available: bool
-    behind_count: int
+    #: Commits between HEAD and the remote commit; None when the remote commit
+    #: object could not be read even after the lazy fetch. Unknown is never
+    #: reported as 0, which the UI would render as "0 commits from <date>".
+    behind_count: int | None
     remote_commit: str | None
     local_commit: str | None
     remote_date: str | None
@@ -115,21 +118,20 @@ class UpdateOps:
             return None
         return count, self._git("show", "-s", "--format=%cs", remote)
 
-    def behind_count(self, remote: str) -> tuple[int, str | None]:
+    def behind_count(self, remote: str) -> tuple[int, str | None] | None:
         """Commits between the local HEAD and ``remote``, plus its commit date.
 
         ``git ls-remote`` advertises a hash without downloading the commit, so
         a first ``rev-list`` normally fails: the remote is then fetched lazily
-        (metadata only) and the probe retried. Without network access the count
-        stays 0 and the date None, while ``update_available`` still reflects
-        the hash mismatch; with the fetch the pair is consistent ("N commits
-        from <date>").
+        (metadata only) and the probe retried. None means the commit object is
+        still unreadable (the fetch failed), i.e. the count is unknown — it is
+        not reported as 0, which would contradict ``update_available``.
         """
         counted = self._count_behind(remote)
         if counted is None:
             self.fetch_remote()
             counted = self._count_behind(remote)
-        return (0, None) if counted is None else counted
+        return counted
 
 
 def _now() -> float:
@@ -143,6 +145,8 @@ def check_for_update(ops: UpdateOps, interval_s: int, now: float | None = None) 
     ``update_available`` means "the remote has commits this checkout lacks":
     the hash comparison triggers the probe, and the lazy fetch makes the count
     readable so a checkout merely *ahead* of origin is not reported as behind.
+    When the count stays unreadable the payload reports it as None (unknown)
+    instead of 0, so no field pair contradicts the banner text.
 
     Args:
         ops: Git operations (real or a test double).
@@ -158,19 +162,25 @@ def check_for_update(ops: UpdateOps, interval_s: int, now: float | None = None) 
         return ops._cached[1]
     local = ops.local_head()
     remote = ops.remote_head()
+    behind: int | None
+    remote_date: str | None
     # A lazy fetch is only justified by a hash mismatch: when the checkout is
     # current the count is 0 by definition and no network round-trip is made.
     if local is not None and remote is not None and local != remote:
-        hashes_differ = True
-        behind, remote_date = ops.behind_count(remote)
+        counted = ops.behind_count(remote)
+        if counted is None:
+            # The remote commit could not be read: only the hash comparison is
+            # known, so the count and the date stay unknown rather than 0/None.
+            behind, remote_date = None, None
+            update_available = True
+        else:
+            behind, remote_date = counted
+            # A readable count is authoritative: a checkout *ahead* of origin
+            # is not an available update, even though the hashes differ.
+            update_available = behind > 0
     else:
-        hashes_differ = False
         behind, remote_date = 0, None
-    # Once the remote commit is readable the count is authoritative: a checkout
-    # *ahead* of origin is not an available update, even though the hashes
-    # differ. Only when the commit could not be read at all (fetch failed) does
-    # the bare hash comparison have to decide.
-    update_available = hashes_differ and (behind > 0 or remote_date is None)
+        update_available = False
     result = UpdateCheck(
         update_available=update_available,
         behind_count=behind,

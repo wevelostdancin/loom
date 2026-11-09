@@ -40,7 +40,7 @@ class FakeUpdateOps(UpdateOps):
         *,
         local: str | None = "aaa",
         remote: str | None = "bbb",
-        behind: tuple[int, str | None] = (3, "2026-11-08"),
+        behind: tuple[int, str | None] | None = (3, "2026-11-08"),
     ) -> None:
         super().__init__()
         self._local = local
@@ -58,7 +58,7 @@ class FakeUpdateOps(UpdateOps):
         self.remote_calls += 1
         return self._remote
 
-    def behind_count(self, remote: str) -> tuple[int, str | None]:
+    def behind_count(self, remote: str) -> tuple[int, str | None] | None:
         self.behind_calls += 1
         return self._behind
 
@@ -168,6 +168,34 @@ def test_update_check_reports_available_update_with_count(make_app: AppFactory) 
     assert datetime.fromisoformat(body["checked_at"])
 
 
+def test_update_check_reports_unknown_count_as_null_not_zero(make_app: AppFactory) -> None:
+    """An unreadable remote commit is reported as unknown, never as "0 commits".
+
+    ``behind_count=0`` would make the UI render "0 commits from <date>" while
+    ``update_available`` says there is one; null keeps the payload honest.
+    """
+    app = make_app()
+    app.state.update_ops = FakeUpdateOps(local="aaa", remote="bbb", behind=None)
+    client = TestClient(app)
+
+    body = client.get("/system/update-check").json()
+    assert body["update_available"] is True
+    assert body["behind_count"] is None
+    assert body["remote_date"] is None
+
+
+def test_update_check_known_zero_count_is_not_an_available_update(make_app: AppFactory) -> None:
+    """A readable "0 commits behind" is authoritative even if the date is absent."""
+    app = make_app()
+    app.state.update_ops = FakeUpdateOps(local="aaa", remote="bbb", behind=(0, None))
+    client = TestClient(app)
+
+    body = client.get("/system/update-check").json()
+    assert body["update_available"] is False
+    assert body["behind_count"] == 0
+    assert body["remote_date"] is None
+
+
 def test_update_check_up_to_date(make_app: AppFactory) -> None:
     """Equal local and remote commits report no update and nothing behind."""
     app = make_app()
@@ -222,7 +250,7 @@ def test_update_ops_outside_a_git_checkout_returns_none(tmp_path: Path) -> None:
 
     assert ops.local_head() is None
     assert ops.remote_head() is None
-    assert ops.behind_count("deadbeef") == (0, None)
+    assert ops.behind_count("deadbeef") is None
 
 
 def test_update_ops_parses_git_output(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -353,7 +381,7 @@ def test_update_ops_does_not_fetch_when_remote_commit_is_present(
 def test_update_ops_reports_unknown_count_when_fetch_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unreachable remote fails closed: no count, no date, no exception."""
+    """An unreachable remote fails closed: the count stays unknown, no exception."""
     calls: list[tuple[str, ...]] = []
 
     def _run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -362,7 +390,7 @@ def test_update_ops_reports_unknown_count_when_fetch_fails(
 
     monkeypatch.setattr(update_module.subprocess, "run", _run)
 
-    assert UpdateOps().behind_count("deadbeef") == (0, None)
+    assert UpdateOps().behind_count("deadbeef") is None
     assert calls.count(("fetch", "--quiet", "--no-tags", "origin", "main")) == 1
 
 

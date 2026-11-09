@@ -291,7 +291,9 @@ class UpdateCheckResponse(BaseModel):
     """Result of the read-only ``git ls-remote`` probe (spec §2.1); no secrets."""
 
     update_available: bool
-    behind_count: int
+    #: None when the remote commit stayed unreadable (lazy fetch failed): the
+    #: UI then shows the banner without "N commits from <date>", never "0".
+    behind_count: int | None = None
     remote_commit: str | None = None
     local_commit: str | None = None
     remote_date: str | None = None
