@@ -136,6 +136,12 @@ class LoomConfig:
     # ``allow_insecure_bind`` is explicitly set (post-review hardening, P0-1).
     api_token: str | None = None
 
+    #: Single-user password file written by ``loom set-password`` (scrypt hash
+    #: plus salt, mode 0600). When it exists, a non-loopback bind may serve the
+    #: browser UI behind a password session instead of a bearer token
+    #: (spec §3.2); loopback callers stay in open mode either way.
+    auth_file: str = "~/.loom/auth.json"
+
     # Escape hatch for trusted lab networks: allow serving the API on a
     # non-loopback interface WITHOUT a token. The agent executes LLM-generated
     # Python in-process, so an unauthenticated public bind is remote code
@@ -339,6 +345,9 @@ class LoomConfig:
         env_api_token = os.getenv("LOOM_API_TOKEN")
         if env_api_token:
             self.api_token = env_api_token
+        env_auth_file = os.getenv("LOOM_AUTH_FILE")
+        if env_auth_file:
+            self.auth_file = env_auth_file
         env_ref_cache = os.getenv("LOOM_REFERENCE_CACHE")
         if env_ref_cache:
             self.reference_cache_dir = env_ref_cache

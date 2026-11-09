@@ -85,6 +85,13 @@ from loom.registry.on_demand import (
 from loom.runner.nextflow import check_nextflow
 from loom.server import scheduler
 from loom.server.assistant import build_assistant_router
+from loom.server.auth import (
+    RateLimiter,
+    auth_configured,
+    load_auth,
+    request_is_loopback,
+    verify_login_cookie,
+)
 from loom.server.events import format_sse
 from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
 from loom.server.pilot import build_pilot_public_router, build_pilot_router
@@ -100,6 +107,7 @@ from loom.server.update import (
     update_env,
 )
 from loom.server.web_ui import (
+    LOGIN_COOKIE,
     MAX_SEQ,
     SESSION_COOKIE,
     build_private_router,
@@ -157,15 +165,18 @@ def require_secure_bind(host: str, config: LoomConfig) -> None:
     The agent executes LLM-generated Python in the server process and the API
     accepts arbitrary ``analysis_yaml``, so an open public bind is remote code
     execution. The rule is fail-closed: a non-loopback bind needs
-    ``LOOM_API_TOKEN``; a trusted-network deployment can opt out explicitly
-    with ``LOOM_ALLOW_INSECURE_BIND=1`` (logged as a warning).
+    ``LOOM_API_TOKEN`` or a configured password file (``loom set-password``);
+    a trusted-network deployment can opt out explicitly with
+    ``LOOM_ALLOW_INSECURE_BIND=1`` (logged as a warning).
 
     Args:
         host: Bind host.
-        config: Loom configuration carrying ``api_token`` / ``allow_insecure_bind``.
+        config: Loom configuration carrying ``api_token`` / ``auth_file`` /
+            ``allow_insecure_bind``.
 
     Raises:
-        ValueError: Non-loopback bind without a token and without the opt-out.
+        ValueError: Non-loopback bind without authentication and without the
+            opt-out.
 
     """
     if is_loopback_host(host):
@@ -178,6 +189,10 @@ def require_secure_bind(host: str, config: LoomConfig) -> None:
             "or the 'change-me' value copied from .env.example): generate a real "
             "secret, e.g. `openssl rand -hex 32`"
         )
+    # Spec §3.2: a password session satisfies the gate, so a bearer token is
+    # no longer mandatory for a network bind.
+    if auth_configured(config.auth_file):
+        return
     if config.allow_insecure_bind:
         logger.warning(
             "serving the API on non-loopback host %r WITHOUT a bearer token "
@@ -188,8 +203,8 @@ def require_secure_bind(host: str, config: LoomConfig) -> None:
         return
     raise ValueError(
         f"refusing to bind the API to {host!r} without authentication: set "
-        "LOOM_API_TOKEN (<secret>) or, for a trusted network only, "
-        "LOOM_ALLOW_INSECURE_BIND=1"
+        "LOOM_API_TOKEN (<secret>), set a web password (`loom set-password`) "
+        "or, for a trusted network only, LOOM_ALLOW_INSECURE_BIND=1"
     )
 
 
@@ -1065,22 +1080,38 @@ def create_app(
     # When set, every route except ``/health`` and ``/ready`` requires
     # ``Authorization: Bearer <token>``; when unset → open local dev mode.
     api_token = app.state.config.api_token
+    # Single-user password login (spec §3): read once at startup. A corrupt
+    # file raises here instead of silently degrading to open mode.
+    auth_record = load_auth(app.state.config.auth_file)
+    app.state.auth_record = auth_record
+    app.state.login_limiter = RateLimiter()
 
     def verify_token(request: Request, authorization: str | None = Header(default=None)) -> None:
         """Authenticate by bearer header (CLI/API) or by browser cookie (SPA).
 
-        The cookie path exists because ``EventSource`` cannot send an
-        ``Authorization`` header; ``POST /auth/session`` exchanges the launch
-        token for it. Unsafe methods authenticated by cookie additionally
-        require a same-origin fetch context (``SameSite=Strict`` is the first
-        line of defence, this is the second).
+        Order (spec §3.2): a loopback caller needs nothing, the bearer token
+        stays the machine path, then the password login cookie, then the
+        legacy token cookie. The cookie paths exist because ``EventSource``
+        cannot send an ``Authorization`` header; ``POST /auth/session``
+        exchanges the launch token for one and ``POST /auth/login`` issues the
+        password one. Unsafe methods authenticated by cookie additionally
+        require a same-origin fetch context (``SameSite`` is the first line of
+        defence, this is the second).
         """
-        if not api_token:
+        if not api_token and auth_record is None:
+            # No credential configured at all: the old open dev mode, which a
+            # non-loopback bind cannot reach (``require_secure_bind``).
             return
-        if authorization and tokens_equal(authorization, f"Bearer {api_token}"):
+        if request_is_loopback(request):
             return
-        cookie = request.cookies.get(SESSION_COOKIE)
-        if cookie and verify_cookie(api_token, cookie):
+        if api_token and authorization and tokens_equal(authorization, f"Bearer {api_token}"):
+            return
+        cookie_authenticated = verify_login_cookie(
+            auth_record, request.cookies.get(LOGIN_COOKIE)
+        ) or (
+            api_token is not None and verify_cookie(api_token, request.cookies.get(SESSION_COOKIE))
+        )
+        if cookie_authenticated:
             if request.method not in {"GET", "HEAD", "OPTIONS"}:
                 site = request.headers.get("sec-fetch-site")
                 if site is not None:
@@ -1089,7 +1120,7 @@ def create_app(
                 else:
                     # Older browsers do not send Sec-Fetch-Site; fall back to
                     # Origin. A missing Origin stays allowed (same-origin
-                    # navigations, curl) — SameSite=Strict still gates browsers.
+                    # navigations, curl) — SameSite still gates browsers.
                     origin = request.headers.get("origin")
                     if origin and urlsplit(origin).netloc != request.headers.get("host", ""):
                         raise HTTPException(status_code=403, detail="cross-site request rejected")
@@ -1160,7 +1191,7 @@ def create_app(
 
     # Browser surface (WP11): login/logout, the session browser the SPA reads,
     # and the SPA itself. All additive — the bearer API above is unchanged.
-    app.include_router(build_public_router(app.state.config))
+    app.include_router(build_public_router(app.state.config, auth_record))
     app.include_router(
         build_assistant_router(
             app.state.config,

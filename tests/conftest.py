@@ -29,6 +29,7 @@ _ENV_VARS_TO_ISOLATE: tuple[str, ...] = (
     "LOOM_SOURCE",
     "LOOM_ARTIFACT_ROOT",
     "LOOM_API_TOKEN",
+    "LOOM_AUTH_FILE",
     # Pilot policy (loom/core/config.py).
     "LOOM_ACTOR",
     "LOOM_DATA_ROOTS",
@@ -94,6 +95,9 @@ def _isolate_run_paths(
     """
     monkeypatch.setenv("LOOM_NEXTFLOW_WORK_DIR", str(tmp_path / "loom_work"))
     monkeypatch.setenv("LOOM_ARTIFACT_ROOT", str(tmp_path / "runs"))
+    # The password file default is the developer's real ``~/.loom/auth.json``;
+    # point it at tmp so a configured laptop does not change auth behaviour.
+    monkeypatch.setenv("LOOM_AUTH_FILE", str(tmp_path / "auth.json"))
 
 
 class FakeLLM:

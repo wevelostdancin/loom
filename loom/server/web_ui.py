@@ -32,10 +32,21 @@ from pydantic import BaseModel, Field
 from loom.core.config import LoomConfig
 from loom.core.hitl import interaction_type_of
 from loom.provenance.artifacts import LocalStore
+from loom.server.auth import (
+    REMEMBER_COOKIE_MAX_AGE_S,
+    SESSION_LOGIN_MAX_AGE_S,
+    AuthRecord,
+    RateLimiter,
+    login_cookie_value,
+    request_is_loopback,
+    verify_login_cookie,
+    verify_password,
+)
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SESSION_STATUSES, SessionStore
 
 __all__ = [
+    "LOGIN_COOKIE",
     "SESSION_COOKIE",
     "build_private_router",
     "build_public_router",
@@ -46,6 +57,10 @@ __all__ = [
 
 #: HttpOnly cookie carrying the browser session.
 SESSION_COOKIE = "loom_session"
+
+#: HttpOnly cookie carrying the password session (kept apart from the token
+#: cookie so a deployment with both never has one overwrite the other).
+LOGIN_COOKIE = "loom_login"
 
 #: Largest integer SQLite can bind (``INTEGER`` is signed 64-bit).
 MAX_SEQ = 9_223_372_036_854_775_807
@@ -138,6 +153,14 @@ class LoginRequest(BaseModel):
     """Body of ``POST /auth/session`` (the token field may be omitted)."""
 
     token: str = ""
+
+
+class PasswordLoginRequest(BaseModel):
+    """Body of ``POST /auth/login`` (username/password, optional remember)."""
+
+    username: str = ""
+    password: str = ""
+    remember: bool = False
 
 
 class SessionSummary(BaseModel):
@@ -386,34 +409,85 @@ def _artifact_rows(
 # ---------------------------------------------------------------------------
 
 
-def build_public_router(config: LoomConfig) -> APIRouter:
+def build_public_router(config: LoomConfig, auth_record: AuthRecord | None = None) -> APIRouter:
     """Routes reachable without an established session (login/state probe).
 
     Args:
         config: Application config; ``api_token`` decides open vs token mode.
+        auth_record: Password record read from ``config.auth_file``; None means
+            no password is configured (loopback open mode and bearer only).
 
     Returns:
-        Router with ``GET /auth/me``, ``POST /auth/session``, ``POST /auth/logout``.
+        Router with ``GET /auth/me``, ``POST /auth/login``, ``POST /auth/session``,
+        ``POST /auth/logout``.
 
     """
     router = APIRouter(tags=["web"])
 
     @router.get("/auth/me")
     def auth_me(request: Request) -> dict[str, Any]:
-        """Report whether the caller is authenticated and whether a token is set."""
-        open_mode = config.api_token is None
-        authenticated = open_mode or (
-            config.api_token is not None
-            and verify_cookie(config.api_token, request.cookies.get(SESSION_COOKIE))
+        """Report whether the caller is authenticated and whether a login is needed."""
+        # Spec §3.2: the laptop itself (loopback) never needs a password; a
+        # deployment with no credential at all is the old open dev mode.
+        loopback = request_is_loopback(request)
+        open_mode = loopback or (config.api_token is None and auth_record is None)
+        login_ok = verify_login_cookie(auth_record, request.cookies.get(LOGIN_COOKIE))
+        token_ok = config.api_token is not None and verify_cookie(
+            config.api_token, request.cookies.get(SESSION_COOKIE)
         )
+        authenticated = open_mode or login_ok or token_ok
         return {
+            "ok": True,
             "authenticated": authenticated,
             "open_mode": open_mode,
+            "auth_required": not open_mode and not authenticated,
+            "username": auth_record.username if login_ok and auth_record is not None else None,
             "cookie": SESSION_COOKIE,
             # Explicit pilot contract: one trusted user, not an admin role.
             "mode": "pilot_single_user",
             "actor": config.actor,
         }
+
+    @router.post("/auth/login")
+    def auth_password_login(
+        request: Request, response: Response, payload: PasswordLoginRequest | None = None
+    ) -> dict[str, Any]:
+        """Password login: signed HttpOnly cookie, throttled per source address.
+
+        The answer for an unknown user and for a wrong password is identical
+        (status, body and headers), and an unknown user still pays for one
+        scrypt run, so the response does not reveal whether the account exists.
+        """
+        limiter: RateLimiter = request.app.state.login_limiter
+        source = request.client.host if request.client is not None else "unknown"
+        retry_after = limiter.retry_after(source)
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=429,
+                detail="too many attempts",
+                headers={"Retry-After": str(retry_after)},
+            )
+        username = payload.username if payload is not None else ""
+        password = payload.password if payload is not None else ""
+        record = auth_record
+        known = record is not None and tokens_equal(record.username, username)
+        if not verify_password(record if known else None, password) or record is None:
+            raise HTTPException(status_code=401, detail="invalid credentials")
+        limiter.reset(source)
+        remember = payload is not None and payload.remember
+        max_age = REMEMBER_COOKIE_MAX_AGE_S if remember else SESSION_LOGIN_MAX_AGE_S
+        response.set_cookie(
+            LOGIN_COOKIE,
+            login_cookie_value(record, int(time.time()) + max_age),
+            # A session cookie (no Max-Age) dies with the browser; "remember
+            # me" keeps it for 30 days (spec §3.1).
+            max_age=max_age if remember else None,
+            httponly=True,
+            samesite="lax",
+            secure=request.url.scheme == "https",
+            path="/",
+        )
+        return {"ok": True, "open_mode": False}
 
     @router.post("/auth/session")
     def auth_login(
@@ -442,8 +516,9 @@ def build_public_router(config: LoomConfig) -> APIRouter:
 
     @router.post("/auth/logout")
     def auth_logout(response: Response) -> dict[str, Any]:
-        """Drop the session cookie (idempotent)."""
+        """Drop the session cookie (idempotent); both auth cookies are cleared."""
         response.delete_cookie(SESSION_COOKIE, path="/")
+        response.delete_cookie(LOGIN_COOKIE, path="/")
         return {"ok": True}
 
     return router
