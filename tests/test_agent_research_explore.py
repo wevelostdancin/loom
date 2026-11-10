@@ -16,7 +16,14 @@ from typing import Any
 import pytest
 
 from loom.agent.budget import Budget
-from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.agent.tools.base import (
+    ToolArgs,
+    ToolDispatcher,
+    ToolEffect,
+    ToolRegistry,
+    ToolResult,
+    ToolSpec,
+)
 from loom.agent.tools.corpus import CorpusTools
 from loom.agent.tools.research import MAX_DEPTH, ResearchTools
 from loom.corpus.store import SqliteCorpusStore
@@ -176,6 +183,35 @@ def test_child_budget_counts_into_session_budget() -> None:
     assert budget.spent_usd == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("spent_usd", [1.0, 1.5])
+def test_delegation_refuses_when_parent_budget_is_spent(spent_usd: float) -> None:
+    """A spent parent refuses the child instead of handing it an open gate.
+
+    Budget reads ``max_usd == 0`` as "unlimited", so the remainder of an
+    exhausted parent must never be passed down as the child's cap: the
+    delegation is refused and no child loop starts.
+    """
+    parent = ToolRegistry()
+    _register(parent, "echo", ToolEffect.READ)
+    budget = Budget(max_usd=1.0, spent_usd=spent_usd)
+    model = _ScriptedModel([_final("synthesis")])
+    tools = ResearchTools(
+        model_factory=lambda: model,
+        registry=parent,
+        budget_source=lambda: budget,
+    )
+    tools.register(parent)
+
+    result = ToolDispatcher().run(parent.get("delegate_research"), {"task": "look"})
+
+    assert result.ok is False
+    assert result.error_code == "budget_exhausted"
+    # The child never ran: no tools were bound and the parent's counters are
+    # untouched by a delegation that would have had no cost gate.
+    assert model.bound == []
+    assert budget.steps == 0
+
+
 def test_child_attaches_corpus_before_returning_synthesis(tmp_path: Path) -> None:
     store = SessionStore(str(tmp_path / "loom.db"))
     store.create_session("s1", source="interactive")
@@ -225,5 +261,51 @@ def test_child_attaches_corpus_before_returning_synthesis(tmp_path: Path) -> Non
         assert claims[0].payload["paper_id"] == paper_id
         # The parent gets the synthesis, never the child's raw tool traffic.
         assert "attached" not in result.output
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("missing", [{"paper_id": ""}, {"locator": ""}])
+def test_corpus_add_refuses_a_claim_without_its_source(
+    tmp_path: Path, missing: dict[str, str]
+) -> None:
+    """The knowledge rule holds at the tool seam, not only inside attach_claim.
+
+    A claim always names the paper and the locator of its quote; a loosened
+    CorpusAddArgs must not be able to attach a source-less claim silently.
+    """
+    store = SessionStore(str(tmp_path / "loom.db"))
+    store.create_session("s1", source="interactive")
+    try:
+        corpus = SqliteCorpusStore(store)
+        paper_id = corpus.add_entity(
+            "paper",
+            {
+                "title": "Single-cell RNA-seq of maize roots",
+                "authors": ["Li, Q."],
+                "year": 2024,
+                "abstract": "We profile root cells across a drought time course.",
+                "pmid": "12345678",
+                "source": "pubmed",
+            },
+            session_id="s1",
+        )
+        registry = ToolRegistry()
+        CorpusTools(store=store, session_id="s1").register(registry)
+        arguments: dict[str, str] = {
+            "kind": "claim",
+            "text": "Maize roots induce suberin biosynthesis under drought",
+            "paper_id": paper_id,
+            "locator": "section:Results#p3",
+            "quote": "suberin biosynthesis genes were induced 4-fold",
+        }
+        arguments.update(missing)
+
+        result = ToolDispatcher().run(registry.get("corpus_add"), arguments)
+
+        assert result.ok is False
+        assert result.error_code == "invalid_entity"
+        # Nothing entered the corpus: the rule refuses before the transaction.
+        assert [entity for entity in corpus.by_session("s1") if entity.kind == "claim"] == []
     finally:
         store.close()

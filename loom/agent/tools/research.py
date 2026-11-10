@@ -8,7 +8,9 @@ attachment tool and (in Explore) the sandboxed ``run_python``.
 
 Nesting is allowed, with a depth counter: a research child may delegate once
 more (spec §9, depth ≤ 2), and the third level is refused with
-``error_code="max_depth"`` instead of running unbounded.
+``error_code="max_depth"`` instead of running unbounded. A delegation from a
+parent with no budget left is refused with ``error_code="budget_exhausted"``
+rather than started with an open cost gate (Budget's ``0`` means "unlimited").
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from typing import Any
 
 from pydantic import Field
 
-from loom.agent.budget import Budget
+from loom.agent.budget import Budget, BudgetExceeded
 from loom.agent.loop import run_loop
 from loom.agent.model import ChatModelDecider
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
@@ -179,11 +181,22 @@ class ResearchTools:
         The child gets its own Budget object (the loop rewrites the counters of
         the one it is given), but its limits are the parent's remainder, so a
         delegation cannot multiply the ceiling by calling itself twice.
+
+        Raises:
+            BudgetExceeded: The parent has no room left. Budget reads a zero
+                ``max_usd`` as "unlimited", so passing an exhausted remainder
+                down would hand the child an open cost gate exactly when the
+                session ran out of money; the delegation is refused instead.
+
         """
         limit = max(1, min(int(max_steps), MAX_STEPS_CAP))
         parent = self._budget_source() if self._budget_source is not None else None
         if parent is None:
             return Budget(max_steps=limit)
+        # The parent's own gate decides whether anything is left (money, steps,
+        # tool calls, wall clock). Raising here keeps the arithmetic below
+        # away from the 0.0-means-unlimited sentinel.
+        parent.check()
         if parent.max_steps > 0:
             limit = max(1, min(limit, parent.max_steps - parent.steps))
         remaining_usd = 0.0
@@ -212,7 +225,16 @@ class ResearchTools:
                 data={"depth": self._depth},
             )
         max_steps = min(int(args.get("max_steps") or self._max_steps), MAX_STEPS_CAP)
-        budget = self._child_budget(max_steps)
+        try:
+            budget = self._child_budget(max_steps)
+        except BudgetExceeded as exc:
+            # An exhausted parent refuses the delegation: the child would run
+            # with no cost gate otherwise (Budget's 0.0 is "unlimited").
+            return ToolResult(
+                ok=False,
+                error_code="budget_exhausted",
+                error=f"delegate_research refused: {exc.reason}",
+            )
         sources = args.get("sources")
         child = self._child_registry(
             list(sources) if isinstance(sources, list) else None, budget=budget
