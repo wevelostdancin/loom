@@ -70,6 +70,7 @@ from loom.agent.subagent import SubagentTool
 from loom.agent.tools.ask import AskUserTool, QuestionRequired
 from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry
 from loom.agent.tools.code import CodeTools
+from loom.agent.tools.corpus import CorpusTools
 from loom.agent.tools.design import DesignTools
 from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.knowledge import SkillTools
@@ -2586,6 +2587,15 @@ class SessionRunnerService:
         SkillTools(skills).register(registry)
         registry.register(make_skill_write_tool(self.skills_service()))
         MemoryTools(self.store).register(registry)
+        # The research memory of the session (spec §8): a claim always names its
+        # paper and locator, an algorithm its artifact sha256, a note its run.
+        # READ effect: the corpus, not the workspace, and a delegated research
+        # child inherits the tool through its read-only registry.
+        CorpusTools(
+            store=self.store,
+            session_id=session_id,
+            topic_id=lambda: (self.store.get_fact(session_id, "topic_id") or {}).get("topic_id"),
+        ).register(registry)
         AskUserTool().register(registry)
         # The shell gets the same policy the Python sandbox uses, so an enabled
         # bash is wrapped by sandbox-exec/bwrap instead of running on the host
@@ -2660,10 +2670,25 @@ class SessionRunnerService:
 
             return self._injected_llm or get_llm(config=self.config)
 
+        def research_cost(usage: Mapping[str, Any] | None) -> float:
+            """Price one research call so the child spends the session's dollars."""
+            if not usage:
+                return 0.0
+            tokens = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+            return tokens / 1000.0 * self.config.agent_price_per_1k_tokens
+
         ResearchTools(
             model_factory=research_model,
             registry=registry,
+            cost_of=research_cost,
             on_usage=research_usage,
+            # The session budget is built further down; the tool reads it
+            # lazily and charges the child's steps and dollars back into it
+            # (spec §9: a delegation cannot multiply the ceiling).
+            budget_source=lambda: session_budget.get("budget"),
+            # Explore (the free preset) hands the child the sandboxed
+            # run_python; the asking presets keep the read-only registry.
+            allow_compute=hitl.name == "free",
             # Both kinds of delegation stop with the session.
             should_stop=lambda: self._is_cancelled(session_id),
         ).register(registry)
