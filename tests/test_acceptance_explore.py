@@ -33,8 +33,8 @@ import json
 import re
 import shutil
 import subprocess
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -50,8 +50,6 @@ from loom.agent.tools.network import NetworkTools
 from loom.agent.tools.run_tool import CliTools
 from loom.agent.tools.shell import ShellTools
 from loom.core.config import LoomConfig
-from loom.corpus.models import Claim
-from loom.corpus.service import attach_claim
 from loom.corpus.store import SqliteCorpusStore
 from loom.corpus.topics import create_topic, set_session_topic, topic_corpus
 from loom.provenance.artifacts import LocalStore
@@ -155,19 +153,33 @@ class FakeTransport:
         raise RuntimeError(f"no fixture for {url}")
 
 
-class ScriptedModel:
-    """The ``bind_tools``/``invoke`` surface of a chat model with scripted replies."""
+#: The corpus entity id a ``corpus_add`` result must report for the next call
+#: (a claim cites the paper it was read from, so the model needs that id).
+ENTITY_ID = re.compile(r"\b[0-9a-f]{32}\b")
 
-    def __init__(self, replies: list[AIMessage]) -> None:
+
+class ScriptedModel:
+    """The ``bind_tools``/``invoke`` surface of a chat model with scripted replies.
+
+    A reply is either a settled message or a callable that reads the
+    conversation so far: a real model links a claim to the paper id its
+    previous ``corpus_add`` returned, and the scripted one does the same.
+    """
+
+    def __init__(self, replies: list[AIMessage | Callable[[Any], AIMessage]]) -> None:
         self._replies = list(replies)
 
     def bind_tools(self, tools: Any) -> ScriptedModel:
+        # A real model plans with the tools it is offered: without a corpus
+        # tool the scripted one does not declare calls it cannot make, and the
+        # corpus assertions (not a stalled drive) report the broken write path.
+        if "corpus_add" not in {str(tool["name"]) for tool in tools}:
+            self._replies = [reply for reply in self._replies if not _corpus_add(reply)]
         return self
 
     def invoke(self, messages: Any, **kwargs: Any) -> AIMessage:
-        if len(self._replies) > 1:
-            return self._replies.pop(0)
-        return self._replies[0]
+        reply = self._replies.pop(0) if len(self._replies) > 1 else self._replies[0]
+        return reply(messages) if callable(reply) else reply
 
 
 def _call(name: str, args: dict[str, Any], call_id: str) -> AIMessage:
@@ -175,12 +187,87 @@ def _call(name: str, args: dict[str, Any], call_id: str) -> AIMessage:
     return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
 
 
-def _research_script() -> list[AIMessage]:
-    """Read five sources, run the experiment, answer with the synthesis."""
-    replies = [
-        _call("literature", {"action": "read", "identifier": pmc, "locator": locator}, f"c{i}")
-        for i, (pmc, _pmid, locator, _quote) in enumerate(PAPERS, start=1)
-    ]
+def _paper_payload(pmc: str, pmid: str, quote: str) -> dict[str, Any]:
+    return {
+        "title": f"Drought response {pmid}",
+        "authors": ["Smith J"],
+        "year": 2024,
+        "abstract": quote,
+        "pmid": pmid,
+        "pmcid": pmc,
+        "source": "europepmc",
+    }
+
+
+def _corpus_add(reply: AIMessage | Callable[[Any], AIMessage]) -> bool:
+    """Whether one scripted reply declares the agent's corpus write."""
+    if callable(reply):
+        return bool(getattr(reply, "corpus_add", False))
+    return any(call.get("name") == "corpus_add" for call in reply.tool_calls)
+
+
+def _claim_step(index: int, locator: str, quote: str) -> Callable[[Any], AIMessage]:
+    """Attach the claim to the paper the preceding ``corpus_add`` stored."""
+
+    def reply(messages: Any) -> AIMessage:
+        text = str(getattr(messages[-1], "content", "") or "") if messages else ""
+        found = ENTITY_ID.search(text)
+        assert found is not None, (
+            "corpus_add reported no entity id, so the claim cannot cite its paper"
+            f" (is the Explore corpus_add tool registered?): {text!r}"
+        )
+        return _call(
+            "corpus_add",
+            {
+                "kind": "claim",
+                "payload": {
+                    "text": quote,
+                    "paper_id": found.group(0),
+                    "locator": locator,
+                    "quote": quote,
+                },
+            },
+            f"claim{index}",
+        )
+
+    reply.corpus_add = True  # type: ignore[attr-defined]
+    return reply
+
+
+def _research_script() -> list[AIMessage | Callable[[Any], AIMessage]]:
+    """Read five sources through the agent's corpus tool, run the experiment.
+
+    The corpus is written by the loop, not by the fixture: every ``corpus_add``
+    below is a tool call the session dispatcher executes, so a broken agent
+    write path fails the acceptance walk instead of being papered over.
+    """
+    replies: list[AIMessage | Callable[[Any], AIMessage]] = []
+    for i, (pmc, pmid, locator, quote) in enumerate(PAPERS, start=1):
+        replies.append(
+            _call("literature", {"action": "read", "identifier": pmc, "locator": locator}, f"c{i}")
+        )
+        replies.append(
+            _call(
+                "corpus_add",
+                {"kind": "paper", "payload": _paper_payload(pmc, pmid, quote)},
+                f"p{i}",
+            )
+        )
+        replies.append(_claim_step(i, locator, quote))
+    for index in range(1, 6):
+        replies.append(
+            _call(
+                "corpus_add",
+                {
+                    "kind": "hypothesis",
+                    "payload": {
+                        "text": f"H{index}: суберин корня меняет водный баланс при засухе",
+                        "status": "open",
+                    },
+                },
+                f"h{index}",
+            )
+        )
     replies += [
         _call(
             "notebook_create",
@@ -214,14 +301,12 @@ class ResearchRun:
     session_id: str
     topic_id: str
     task_prompt: str = ""
-    #: Entity payloads attached by the fixture (the corpus service seam).
-    entities: list[Any] = field(default_factory=list)
 
 
 def _make_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    script: list[AIMessage],
+    script: list[AIMessage | Callable[[Any], AIMessage]],
 ) -> ResearchRun:
     """Create the store, the service and the topic; the caller drives the loop."""
     config = LoomConfig(
@@ -260,50 +345,6 @@ def _make_run(
     )
 
 
-def _attach_research_corpus(run: ResearchRun) -> None:
-    """Record what the run read: one paper + claim per source, five hypotheses.
-
-    Inside a live session this is the ``corpus_add`` tool (Task 10); the
-    scenario writes through the same service function the tool wraps, so the
-    provenance contract (paper + locator + quote, committed with the claim) is
-    the production one.
-    """
-    corpus = SqliteCorpusStore(run.store)
-    for pmc, pmid, locator, quote in PAPERS:
-        paper_id = corpus.add_entity(
-            "paper",
-            {
-                "title": f"Drought response {pmid}",
-                "authors": ["Smith J"],
-                "year": 2024,
-                "abstract": quote,
-                "pmid": pmid,
-                "pmcid": pmc,
-                "source": "europepmc",
-            },
-            topic_id=run.topic_id,
-            session_id=run.session_id,
-        )
-        attach_claim(
-            run.store,
-            Claim(text=quote, paper_id=paper_id, locator=locator, quote=quote),
-            topic_id=run.topic_id,
-            session_id=run.session_id,
-            audit=f"read {pmc} at {locator}",
-        )
-    for index in range(1, 6):
-        corpus.add_entity(
-            "hypothesis",
-            {
-                "text": f"H{index}: суберин корня меняет водный баланс при засухе",
-                "status": "open",
-            },
-            topic_id=run.topic_id,
-            session_id=run.session_id,
-        )
-    run.entities = topic_corpus(corpus, run.store, run.topic_id)
-
-
 @pytest.fixture(scope="module")
 def research_run(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ResearchRun]:
     """One real Explore drive: five reads, a notebook experiment, a closed session.
@@ -317,7 +358,6 @@ def research_run(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ResearchR
     with pytest.MonkeyPatch.context() as monkeypatch:
         run = _make_run(tmp_path, monkeypatch, _research_script())
         run.task_prompt = _drive(run)
-        _attach_research_corpus(run)
         try:
             yield run
         finally:
@@ -409,13 +449,33 @@ def test_criterion_1_the_report_cites_five_sources_by_locator(research_run: Rese
 
 
 def test_criterion_2_every_source_and_script_is_durable(research_run: ResearchRun) -> None:
-    """The topic corpus holds the sources; the notebook is an artifact + Algorithm."""
+    """The topic corpus holds the sources; the notebook is an artifact + Algorithm.
+
+    The corpus was written by the drive, not by this module: every
+    ``corpus_add`` the scripted model declared was dispatched by the loop and
+    succeeded, and nothing here calls the corpus service.
+    """
     run = research_run
+    calls = run.store.decisions(run.session_id)
+    corpus_calls = [call for call in calls if call.get("tool") == "corpus_add"]
+    assert len(corpus_calls) == 15, [call.get("tool") for call in calls]
+    assert all(call.get("outcome") == "ok" for call in corpus_calls), corpus_calls
+
     entities = topic_corpus(SqliteCorpusStore(run.store), run.store, run.topic_id)
     papers = _kind(entities, "paper")
     claims = _kind(entities, "claim")
     algorithms = _kind(entities, "algorithm")
     notes = _kind(entities, "experiment_note")
+
+    # Each attachment carries the drive's session; the claims and the
+    # notebook run are audited by the services the tools wrap.
+    assert {entity.session_id for entity in entities} == {run.session_id}
+    audit = [
+        row
+        for row in run.store.list_audit(limit=200, session_id=run.session_id)
+        if row["action"] == "corpus.attach"
+    ]
+    assert len(audit) >= 5, audit
 
     assert len(papers) == 5
     assert len(claims) == 5
