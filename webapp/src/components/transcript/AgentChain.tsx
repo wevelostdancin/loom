@@ -1,5 +1,7 @@
-import { memo, useId, useState } from "react";
+import { memo, useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
+import { artifactPath } from "../../api/client";
 import { truncate } from "../../lib/format";
 import type { AgentItem, AgentStep } from "../../lib/transcript/group";
 import { reasoningPreview } from "../../lib/transcript/reasoningPreview";
@@ -17,6 +19,8 @@ export interface AgentChainProps {
   item: AgentItem;
   expanded: boolean;
   onToggle: (id: string) => void;
+  /** The session whose artifact route serves the figures a step produced. */
+  sessionId?: string | null;
   /** Why the live chain is waiting («ждёт прогон FASTQC»); falls back to the next step. */
   waiting?: string | null;
 }
@@ -48,9 +52,19 @@ const TOOL_ICON: Record<string, IconName> = {
   memory_add: "archive",
   todo_write: "list",
   ask_user: "clock",
+  // The research and notebook tools (spec §4.2): a run of cells is not a shell.
+  notebook_create: "report",
+  notebook_edit: "report",
+  notebook_run: "terminal",
+  notebook_verify: "check",
+  manage_goal: "list",
+  corpus_add: "archive",
+  corpus_update_hypothesis: "archive",
+  data_sources: "search",
+  enrichment: "pipelines",
 };
 
-/** The two tools whose arguments are worth a code block, not a one-line summary. */
+/** The tools whose arguments are worth a code block, not a one-line summary. */
 function ToolDetail({ step }: { step: AgentStep }) {
   const args = step.arguments ?? {};
   if (step.tool === "bash" && typeof args.command === "string") {
@@ -73,7 +87,62 @@ function ToolDetail({ step }: { step: AgentStep }) {
       </pre>
     );
   }
+  // A notebook edit is a cell write: the source is the step, not a summary.
+  if (step.tool === "notebook_edit" && typeof args.source === "string" && args.source.trim()) {
+    const lines = args.source.split("\n");
+    const shown = lines.slice(0, 12).join("\n");
+    return (
+      <pre className="tx-tool-code" aria-label="Код ячейки">
+        {shown}
+        {lines.length > 12 ? "\n…" : ""}
+      </pre>
+    );
+  }
   return null;
+}
+
+/** The figures a step produced, as a lightbox instead of a download. */
+function FigureLightbox({ src, alt, onClose }: { src: string; alt: string; onClose: () => void }) {
+  const closeRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      previous?.focus();
+    };
+  }, [onClose]);
+
+  return (
+    <div className="tx-figure-backdrop" role="presentation" onClick={onClose}>
+      <div
+        className="tx-figure-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="График шага"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <img className="tx-figure-image" src={src} alt={alt} />
+        <button
+          ref={closeRef}
+          type="button"
+          className="icon-btn tx-figure-close"
+          aria-label="Закрыть график"
+          onClick={onClose}
+        >
+          <Icon name="close" size={14} />
+        </button>
+      </div>
+    </div>
+  );
 }
 
 /**
@@ -122,9 +191,21 @@ function ReasoningRow({ text, live }: { text: string; live: boolean }) {
   );
 }
 
-function AgentStepRow({ step, state }: { step: AgentStep; state: "done" | "now" }) {
+function AgentStepRow({
+  step,
+  state,
+  sessionId,
+}: {
+  step: AgentStep;
+  state: "done" | "now";
+  sessionId?: string | null;
+}) {
   const [open, setOpen] = useState(false);
   const [thoughtOpen, setThoughtOpen] = useState(false);
+  const [lightbox, setLightbox] = useState<string | null>(null);
+  const figures = sessionId
+    ? step.artifacts.filter((key) => key.toLowerCase().endsWith(".png"))
+    : [];
   const summary = step.observation ? truncate(step.observation, 160) : "";
   // The tail is what a running step is about; the head is the settled outcome.
   const tail = step.observation ? step.observation.split("\n").slice(-4).join("\n") : "";
@@ -176,6 +257,27 @@ function AgentStepRow({ step, state }: { step: AgentStep; state: "done" | "now" 
         ) : null}
       </div>
       <ToolDetail step={step} />
+      {/* A plot is the observation of a plotting call: show it inline, with a
+          click for the full size instead of a trip to the artifacts list. */}
+      {figures.length > 0 && sessionId ? (
+        <ul className="tx-agent-figures" aria-label="Графики шага">
+          {figures.map((key) => {
+            const src = artifactPath(sessionId, key);
+            return (
+              <li key={key}>
+                <button
+                  type="button"
+                  className="tx-agent-figure"
+                  title={`Открыть график ${key}`}
+                  onClick={() => setLightbox(src)}
+                >
+                  <img src={src} alt={`График шага: ${step.label}`} loading="lazy" />
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
       {state === "done" && summary ? <p className="tx-agent-summary">{summary}</p> : null}
       {state === "now" && tail ? <pre className="tx-agent-obs">{tail}</pre> : null}
       {/* Provider-side reasoning: its own disclosure row, one click away. */}
@@ -196,6 +298,16 @@ function AgentStepRow({ step, state }: { step: AgentStep; state: "done" | "now" 
           {step.observation ? <pre className="tx-agent-obs">{step.observation}</pre> : null}
         </div>
       ) : null}
+      {lightbox
+        ? createPortal(
+            <FigureLightbox
+              src={lightbox}
+              alt={`График шага: ${step.label}`}
+              onClose={() => setLightbox(null)}
+            />,
+            document.body,
+          )
+        : null}
     </li>
   );
 }
@@ -209,6 +321,7 @@ export const AgentChain = memo(function AgentChain({
   item,
   expanded,
   onToggle,
+  sessionId,
   waiting,
 }: AgentChainProps) {
   const listId = `agent-${item.id}`;
@@ -255,6 +368,7 @@ export const AgentChain = memo(function AgentChain({
               <AgentStepRow
                 key={step.id}
                 step={step}
+                sessionId={sessionId}
                 state={item.active && index === lastIndex ? "now" : "done"}
               />
             ))

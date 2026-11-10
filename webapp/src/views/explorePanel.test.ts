@@ -62,18 +62,14 @@ describe("explore session panel", () => {
     expect(EXPLORE_TABS.map((item) => item.key)).toEqual(EXPLORE_TAB_KEYS);
   });
 
-  it("renders the chat instead of an empty panel for a tab it does not own", () => {
+  it("renders no pane for a tab it does not own", () => {
     // The cost view of a previous Auto analysis is not an Explore pane; the
-    // panel must never leave the content column blank (spec §4.2).
+    // shell keeps the transcript mounted next to the pane region (spec §4.2),
+    // so the panel itself renders nothing rather than an empty column.
     const html = renderToStaticMarkup(
-      createElement(ExploreSessionPanel, {
-        state: getState(),
-        tab: "cost",
-        chat: createElement("p", null, "transcript-marker"),
-      }),
+      createElement(ExploreSessionPanel, { state: getState(), tab: "cost" }),
     );
 
-    expect(html).toContain("transcript-marker");
-    expect(html).not.toContain("esp");
+    expect(html).toBe("");
   });
 });

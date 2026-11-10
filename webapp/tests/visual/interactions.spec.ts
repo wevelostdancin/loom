@@ -6,7 +6,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 
-import { CHAT_ID, DONE_ID, EXPLORE_ID, WAIT_ID, stubApi } from "./support/api";
+import { CHAT_ID, DONE_ID, EXPLORE_ID, EXPLORE_NO_TOPIC_ID, WAIT_ID, stubApi } from "./support/api";
 
 const HASH = `/#/s/${DONE_ID}/transcript`;
 
@@ -319,6 +319,40 @@ test("settings describe connection state in operator language", async ({ page })
   await expect(dialog.locator("dl.settings-facts")).toBeVisible();
 });
 
+test("the settings dialog keeps the provider save action in view", async ({ page }) => {
+  await page.goto(HASH);
+  await page.locator(".tx").waitFor();
+  await page.getByRole("button", { name: "Настройки" }).click();
+  const dialog = page.getByRole("dialog", { name: "Настройки" });
+
+  // The dialog is taller than its scrollport: the provider's save row sticks
+  // to the bottom while its section is being read, and a quiet inset edge says
+  // there is more below.
+  await dialog.getByLabel("Base URL").scrollIntoViewIfNeeded();
+  const save = dialog.getByRole("button", { name: "Сохранить" });
+  await expect(save).toBeVisible();
+  const geometry = await dialog.evaluate((element) => {
+    const button = Array.from(element.querySelectorAll("button")).find(
+      (item) => item.textContent?.trim() === "Сохранить",
+    );
+    const box = element.getBoundingClientRect();
+    const buttonBox = button?.getBoundingClientRect();
+    return {
+      inside: buttonBox ? buttonBox.bottom <= box.bottom + 1 : false,
+      shadow: getComputedStyle(element).boxShadow,
+    };
+  });
+  expect(geometry.inside, "save row is inside the dialog").toBe(true);
+  expect(geometry.shadow, "scroll shadow marks more content").toContain("inset");
+});
+
+test("the welcome status dot follows the data-roots warning", async ({ page }) => {
+  await page.goto("/");
+  const status = page.locator(".welcome-status");
+  await expect(status).toContainText("каталоги данных не заданы");
+  await expect(status.locator(".status-dot")).toHaveAttribute("data-tone", "wait");
+});
+
 test("welcome explains the outcome without pipeline jargon", async ({ page }) => {
   await page.goto("/");
   const sub = page.locator(".welcome-sub");
@@ -491,18 +525,53 @@ test("the hitl toggle patches the open session and stays a touch target", async 
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
 
-test("the welcome chooser opens Auto and Explore", async ({ page }) => {
+test("the welcome composer starts in Auto and the Explore preset opens the ecosystem", async ({
+  page,
+}) => {
   const { unhandled } = await stubApi(page);
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "С чего начнём?" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Что проанализируем?" })).toBeVisible();
 
-  await page.locator(".welcome").getByRole("button", { name: "Auto" }).click();
+  // Typing works with zero extra clicks: the composer is already on screen.
   await expect(page.getByRole("textbox", { name: "Текст задачи" })).toBeVisible();
+  const modes = page.getByRole("group", { name: "Режим запуска" });
+  await expect(modes.getByRole("button", { name: "Auto" })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("group", { name: "Подтверждение шагов" })).toBeVisible();
 
-  await page.reload();
-  await page.locator(".welcome").getByRole("button", { name: "Explore" }).click();
+  await page.locator(".welcome-presets").getByRole("button", { name: "Explore" }).click();
   await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("choosing Explore in the composer sends an explore session with its topic", async ({
+  page,
+}) => {
+  const { unhandled } = await stubApi(page);
+  const posted: { url: string; body: unknown }[] = [];
+  page.on("request", (request) => {
+    if (request.method() !== "POST") return;
+    const url = new URL(request.url()).pathname;
+    if (url === "/sessions" || url.endsWith("/topic")) {
+      posted.push({ url, body: request.postDataJSON() });
+    }
+  });
+  await page.goto("/");
+
+  // The mode is chosen in the composer bar; Explore swaps the HITL toggle for
+  // the topic select (spec §3.1, §4.1).
+  const modes = page.getByRole("group", { name: "Режим запуска" });
+  await modes.getByRole("button", { name: "Explore" }).click();
+  await expect(page.getByRole("group", { name: "Подтверждение шагов" })).toHaveCount(0);
+  await page.getByRole("combobox", { name: "Тема исследования" }).selectOption("topic-1");
+  await page.getByRole("textbox", { name: "Текст задачи" }).fill("Найти статьи о солевом стрессе");
+  await page.getByRole("button", { name: "Запустить" }).click();
+
+  await expect.poll(() => posted.length, { message: "session + topic" }).toBe(2);
+  expect(posted[0]?.body).toMatchObject({
+    task_text: "Найти статьи о солевом стрессе",
+    agent_mode: "explore",
+  });
+  expect(posted[1]).toEqual({ url: `/sessions/${DONE_ID}/topic`, body: { topic_id: "topic-1" } });
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
 
@@ -523,13 +592,52 @@ test("an explore session opens the research panes", async ({ page }) => {
   await expect(pane).toContainText("section:Results#p2");
   await expect(pane).toContainText("runs/demo-explore-0006/scripts/deseq_salt.py");
 
+  // Split research workbench (spec §4.2): the transcript and the composer stay
+  // mounted on the left for every pane; the pane is the right column.
+  await expect(page.locator(".workbench-research")).toBeVisible();
+  await expect(page.locator(".workbench-main .tx")).toBeVisible();
+  await expect(page.locator(".workbench-main .composer textarea")).toBeVisible();
+
   await page.getByRole("tab", { name: "Гипотезы" }).click();
   await expect(pane).toContainText("подтверждена");
   await expect(pane).toContainText("открыта");
+  // The audit trail of a claim is on its card, and the critic badge comes from
+  // the session fact (`critic_review.reviewed`).
+  await expect(pane).toContainText("test=Welch t-test");
+  await expect(pane).toContainText("padj=0.004");
+  await expect(pane).toContainText("Конфаундеры: партия, время сбора");
+  await expect(pane).toContainText("Негативный контроль");
+  await expect(pane).toContainText("проверено критиком");
+  await expect(pane).toContainText("c-claim-1");
+
+  // The research cards and the split layout must be axe-clean, not just the
+  // Auto screens the screenshot suite covers.
+  const axe = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag22aa"]).analyze();
+  expect(axe.violations).toEqual([]);
+
+  // The journal speaks operator language, never the raw SSE kind.
+  await page.getByRole("tab", { name: "Журнал" }).click();
+  await expect(pane).toContainText("Инструмент · corpus_add");
+  await expect(pane).not.toContainText("agent_step");
 
   await page.getByRole("tab", { name: "Отчёт" }).click();
   await expect(page.locator(".esp-report")).toContainText("Синтез");
   await expect(page.locator(".esp-report")).toContainText("PMID 37123456");
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("an explore session without a topic reads its own corpus", async ({ page }) => {
+  const { unhandled } = await stubApi(page, { exploreNoTopic: true });
+  await page.goto(`/#/s/${EXPLORE_NO_TOPIC_ID}/corpus`);
+  const pane = page.locator(".esp");
+  await expect(pane).toBeVisible();
+
+  // No blocking "not linked to a topic" state: the session's own corpus is
+  // shown with a quiet note (spec §4.2).
+  await expect(pane).toContainText("Сессия без темы · показан корпус текущей сессии");
+  await expect(pane).toContainText("Собственный корпус сессии без темы");
+  await expect(pane).not.toContainText("не привязана к теме");
+  await expect(page.locator(".workbench-main .tx")).toBeVisible();
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
 
@@ -557,7 +665,7 @@ test("the explore home creates a topic", async ({ page }) => {
     }
   });
   await page.goto("/");
-  await page.locator(".welcome").getByRole("button", { name: "Explore" }).click();
+  await page.locator(".welcome-presets").getByRole("button", { name: "Explore" }).click();
   await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
   await expect(page.locator(".eh")).toContainText("Соль и рис");
 
@@ -588,7 +696,7 @@ test("the explore quick start starts a session inside the topic", async ({ page 
     }
   });
   await page.goto("/");
-  await page.locator(".welcome").getByRole("button", { name: "Explore" }).click();
+  await page.locator(".welcome-presets").getByRole("button", { name: "Explore" }).click();
   await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
 
   await page.getByLabel("Запрос").fill("Найти статьи о солевом стрессе риса");

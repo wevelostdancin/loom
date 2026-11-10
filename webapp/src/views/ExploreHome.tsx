@@ -13,8 +13,8 @@ import { api } from "../api/client";
 import type { TopicSummary } from "../api/types";
 import { DataPicker } from "../components/DataPicker";
 import { Icon } from "../components/Icons";
-import { corpusLine, corpusTotals, topicLine } from "../lib/corpus";
-import { formatRelative, taskTitle } from "../lib/format";
+import { corpusTotals, topicLine } from "../lib/corpus";
+import { formatRelative, plural, taskTitle } from "../lib/format";
 import { useAppState } from "../store/appStore";
 import { Button } from "../ui/Button";
 import { EmptyState } from "../ui/EmptyState";
@@ -198,9 +198,40 @@ export function ExploreHome({
   }, [loadTopics]);
 
   const totals = useMemo(() => corpusTotals(topics ?? []), [topics]);
-  const recentSessions = state.sessions.slice(0, 5);
-  const recentTopics = (topics ?? []).slice(0, 5);
+  // A selected topic scopes the recent work to the sessions that contributed
+  // to its corpus; the home has no other topic→session relation to filter on.
+  const [topicSessionIds, setTopicSessionIds] = useState<string[] | null>(null);
+  const recentSessions = useMemo(() => {
+    const explore = state.sessions.filter((session) => session.agent_mode === "explore");
+    const scoped =
+      topicId && topicSessionIds
+        ? explore.filter((session) => topicSessionIds.includes(session.session_id))
+        : explore;
+    return scoped.slice(0, 5);
+  }, [state.sessions, topicId, topicSessionIds]);
   const start = quickStartInput(text, dataDir, topicId || null);
+
+  useEffect(() => {
+    setTopicSessionIds(null);
+    if (!topicId) return;
+    let cancelled = false;
+    void api
+      .topicEntities(topicId)
+      .then((response) => {
+        if (cancelled) return;
+        const ids = (response.entities ?? [])
+          .map((entity) => entity.session_id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0);
+        setTopicSessionIds([...new Set(ids)]);
+      })
+      .catch(() => {
+        // The filter is a convenience: a failed corpus read keeps every session.
+        if (!cancelled) setTopicSessionIds(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [topicId]);
 
   const createTopic = async (title: string, question: string) => {
     setCreating(true);
@@ -309,14 +340,16 @@ export function ExploreHome({
       <section className="eh-stats" aria-label="Накопленный корпус">
         {(
           [
-            ["papers", "статьи"],
-            ["claims", "утверждения"],
-            ["algorithms", "алгоритмы"],
+            ["papers", ["статья", "статьи", "статей"]],
+            ["claims", ["утверждение", "утверждения", "утверждений"]],
+            ["algorithms", ["алгоритм", "алгоритма", "алгоритмов"]],
           ] as const
-        ).map(([key, label]) => (
+        ).map(([key, forms]) => (
           <div key={key} className="eh-stat">
             <span className="eh-stat-value">{totals[key]}</span>
-            <span className="eh-stat-label">{label}</span>
+            <span className="eh-stat-label">
+              {plural(totals[key], forms[0], forms[1], forms[2])}
+            </span>
           </div>
         ))}
       </section>
@@ -341,24 +374,38 @@ export function ExploreHome({
             />
           ) : (
             <ul className="eh-topics">
-              {topics.map((topic) => (
-                <li key={topic.id} className="eh-topic">
-                  <span className="eh-topic-title">{topic.title}</span>
-                  {topic.question ? (
-                    <span className="eh-topic-question">{topic.question}</span>
-                  ) : null}
-                  <span className="eh-topic-counts">{topicLine(topic.counts)}</span>
-                </li>
-              ))}
+              {topics.map((topic) => {
+                const line = topicLine(topic.counts);
+                const selected = topicId === topic.id;
+                return (
+                  <li key={topic.id}>
+                    {/* The card selects the topic of the new session and scopes
+                        the recent work to it: one click, both places. */}
+                    <button
+                      type="button"
+                      className="eh-topic"
+                      aria-pressed={selected}
+                      onClick={() => setTopicId(selected ? "" : topic.id)}
+                    >
+                      <span className="eh-topic-title">{topic.title}</span>
+                      {topic.question ? (
+                        <span className="eh-topic-question">{topic.question}</span>
+                      ) : null}
+                      {line ? <span className="eh-topic-counts">{line}</span> : null}
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </section>
 
         <section className="eh-panel" aria-label="Недавние">
           <h2 className="eh-panel-title">Недавние</h2>
-          <h3 className="eh-subtitle">Сессии</h3>
           {recentSessions.length === 0 ? (
-            <p className="eh-note">Сессий пока нет.</p>
+            <p className="eh-note">
+              {topicId ? "В этой теме пока нет сессий." : "Сессий пока нет."}
+            </p>
           ) : (
             <ul className="eh-recent">
               {recentSessions.map((session) => (
@@ -375,19 +422,6 @@ export function ExploreHome({
                       {formatRelative(session.updated_at ?? session.created_at)}
                     </span>
                   </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          <h3 className="eh-subtitle">Темы</h3>
-          {recentTopics.length === 0 ? (
-            <p className="eh-note">Тем пока нет.</p>
-          ) : (
-            <ul className="eh-recent">
-              {recentTopics.map((topic) => (
-                <li key={topic.id} className="eh-recent-row">
-                  <span className="eh-recent-title">{topic.title}</span>
-                  <span className="eh-recent-meta">{corpusLine(topic.counts)}</span>
                 </li>
               ))}
             </ul>

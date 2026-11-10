@@ -2128,3 +2128,73 @@
 .tx-speaking-text {
   white-space: pre-wrap;
 }
+
+/* ---- figures produced by a step -----------------------------------------
+ * A plotting call returned the picture to the model; the transcript shows it
+ * too, as a thumbnail that opens full size instead of a download. */
+
+.tx-agent-figures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 6px 18px;
+  padding: 0;
+  list-style: none;
+}
+
+.tx-agent-figure {
+  display: block;
+  padding: 0;
+  border: var(--loom-hairline) solid var(--loom-border-2);
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l1);
+  cursor: zoom-in;
+}
+
+.tx-agent-figure:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: 2px;
+}
+
+.tx-agent-figure img {
+  display: block;
+  width: 132px;
+  height: auto;
+  max-height: 96px;
+  object-fit: contain;
+  border-radius: inherit;
+}
+
+.tx-figure-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: grid;
+  place-items: center;
+  padding: var(--loom-sp-4);
+  background: var(--loom-bg-mask);
+}
+
+.tx-figure-dialog {
+  position: relative;
+  display: flex;
+  max-width: min(1100px, 100%);
+  max-height: 90vh;
+}
+
+.tx-figure-image {
+  display: block;
+  max-width: 100%;
+  max-height: 90vh;
+  object-fit: contain;
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l1);
+}
+
+.tx-figure-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  background: var(--loom-bg-overlay);
+  color: var(--loom-label-1);
+}

@@ -7,13 +7,29 @@
 }
 
 .report-header {
+  flex-wrap: wrap;
+  align-items: flex-start;
   padding: 12px 16px;
   border-bottom: var(--loom-hairline) solid var(--loom-border-1);
+  row-gap: 8px;
+}
+
+/* In the split layout the report is narrower than the page: the header wraps
+ * as a whole instead of letting the actions push the description out, and the
+ * status phrase ("Markdown · готов") never breaks between its words. */
+.report-header .ui-page-header-text {
+  flex: 1 1 220px;
+}
+
+.report-header .ui-page-description {
+  white-space: nowrap;
 }
 
 .report-actions {
   display: flex;
+  flex: 1 1 auto;
   flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 6px;
 }
 

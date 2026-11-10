@@ -7,6 +7,7 @@ import { formatBytes } from "../lib/format";
 import { Badge } from "../ui/Badge";
 import { buttonClassName } from "../ui/Button";
 import { EmptyState } from "../ui/EmptyState";
+import { NotebookViewer } from "./NotebookViewer";
 
 import "./ArtifactsPanel.css";
 
@@ -16,13 +17,17 @@ const ARTIFACT_LABELS: Record<string, string> = {
   nextflow_trace: "Nextflow trace",
   ro_crate: "RO-Crate",
   log: "Лог",
+  notebook: "Ноутбук (.ipynb)",
 };
 
 /** Extensions the browser can render without downloading the file. */
 const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg"]);
 const TEXT_EXT = new Set(["json", "jsonld", "txt", "tsv", "csv", "log", "md", "yaml", "yml", "nf"]);
 
-function artifactLabel(kind: string): string {
+function artifactLabel(kind: string, key?: string): string {
+  // The extension is the honest label for a notebook: a server that files the
+  // file under a generic kind still gets the reader's name for it.
+  if (key && extensionOf(key) === "ipynb") return "Ноутбук (.ipynb)";
   return ARTIFACT_LABELS[kind] ?? kind;
 }
 
@@ -32,9 +37,12 @@ function extensionOf(key: string): string {
   return dot === -1 ? "" : name.slice(dot + 1).toLowerCase();
 }
 
-function previewKind(key: string): "image" | "text" | null {
+function previewKind(key: string): "image" | "text" | "notebook" | null {
   const extension = extensionOf(key);
   if (IMAGE_EXT.has(extension)) return "image";
+  // An .ipynb is JSON, but rendering it as raw JSON would hide the cells,
+  // outputs and figures that make it evidence (spec §5).
+  if (extension === "ipynb") return "notebook";
   if (TEXT_EXT.has(extension)) return "text";
   return null;
 }
@@ -57,6 +65,7 @@ function ArtifactPreview({
   onClose: () => void;
 }) {
   const kind = previewKind(item.key);
+  const readsText = kind === "text" || kind === "notebook";
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -71,7 +80,7 @@ function ArtifactPreview({
   }, []);
 
   useEffect(() => {
-    if (kind !== "text") return;
+    if (!readsText) return;
     const controller = new AbortController();
     setText(null);
     setError(null);
@@ -95,7 +104,7 @@ function ArtifactPreview({
         setError(reason instanceof Error ? reason.message : "не удалось прочитать файл");
       });
     return () => controller.abort();
-  }, [kind, url]);
+  }, [readsText, url]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -114,11 +123,11 @@ function ArtifactPreview({
         className="artifact-preview"
         role="dialog"
         aria-modal="true"
-        aria-label={`Предпросмотр: ${artifactLabel(item.kind)}`}
+        aria-label={`Предпросмотр: ${artifactLabel(item.kind, item.key)}`}
         onClick={(event) => event.stopPropagation()}
       >
         <div className="artifact-preview-head">
-          <span className="artifact-preview-title">{artifactLabel(item.kind)}</span>
+          <span className="artifact-preview-title">{artifactLabel(item.kind, item.key)}</span>
           <span className="artifact-preview-key mono">{item.key}</span>
           <button
             ref={closeRef}
@@ -132,15 +141,20 @@ function ArtifactPreview({
         </div>
         <div className="artifact-preview-body">
           {kind === "image" ? (
-            <img className="artifact-preview-image" src={url} alt={artifactLabel(item.kind)} />
+            <img
+              className="artifact-preview-image"
+              src={url}
+              alt={artifactLabel(item.kind, item.key)}
+            />
           ) : null}
-          {kind === "text" && error ? <p className="artifact-preview-error">{error}</p> : null}
-          {kind === "text" && !error && text === null ? (
+          {readsText && error ? <p className="artifact-preview-error">{error}</p> : null}
+          {readsText && !error && text === null ? (
             <p className="artifact-preview-hint">Читаю файл…</p>
           ) : null}
           {kind === "text" && text !== null ? (
             <pre className="artifact-preview-text">{text}</pre>
           ) : null}
+          {kind === "notebook" && text !== null ? <NotebookViewer source={text} /> : null}
           {kind === null ? (
             <p className="artifact-preview-hint">
               Для этого формата предпросмотра нет — скачайте файл.
@@ -191,7 +205,7 @@ export function ArtifactsPanel({
         ) : (
           <ul className="artifact-list">
             {artifacts.map((artifact) => {
-              const label = artifactLabel(artifact.kind);
+              const label = artifactLabel(artifact.kind, artifact.key);
               return (
                 <li className="artifact-item" key={`${artifact.kind}-${artifact.key}`}>
                   <div className="artifact-text">

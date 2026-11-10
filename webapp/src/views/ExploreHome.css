@@ -104,20 +104,6 @@
   line-height: var(--loom-lh-title);
 }
 
-.eh-subtitle {
-  margin: var(--loom-sp-4) 0 var(--loom-sp-2);
-  color: var(--loom-label-3);
-  font-size: var(--loom-fs-meta);
-  font-weight: 600;
-  line-height: var(--loom-lh-meta);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-}
-
-.eh-subtitle:first-of-type {
-  margin-top: 0;
-}
-
 .eh-note {
   margin: 0;
   color: var(--loom-label-3);
@@ -134,13 +120,40 @@
   list-style: none;
 }
 
+/* A topic card is a button: it selects the topic of the new session and
+   scopes the recent work, so the selected state must be visible without hue. */
 .eh-topic {
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 2px;
+  width: 100%;
+  min-height: var(--loom-touch);
   padding: 10px 12px;
+  border: var(--loom-hairline) solid transparent;
   border-radius: var(--loom-r-sm);
   background: var(--loom-bg-l2);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--loom-t-fast) var(--loom-ease),
+    border-color var(--loom-t-fast) var(--loom-ease);
+}
+
+.eh-topic:hover {
+  background: var(--loom-hover);
+}
+
+.eh-topic[aria-pressed="true"] {
+  border-color: var(--loom-accent);
+  background: var(--loom-active);
+}
+
+.eh-topic:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: 2px;
 }
 
 .eh-topic-title {
@@ -180,13 +193,6 @@
 
 .eh-recent-item:hover {
   background: var(--loom-hover);
-}
-
-.eh-recent-row {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 8px 10px;
 }
 
 .eh-recent-title {

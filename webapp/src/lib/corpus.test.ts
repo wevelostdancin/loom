@@ -7,6 +7,7 @@ import {
   corpusTotals,
   entityLocator,
   entityTitle,
+  hypothesisDetails,
   hypothesisStatus,
   topicLine,
 } from "./corpus";
@@ -52,6 +53,58 @@ describe("corpus totals", () => {
     expect(topicLine({ papers: 3, claims: 11, algorithms: 1, hypotheses: 2 })).toBe(
       "3 статьи · 11 утверждений · 1 алгоритм · 2 гипотезы",
     );
+  });
+
+  it("hides zero counters on a topic card and stays empty when all are zero", () => {
+    expect(topicLine({ papers: 2, claims: 0, algorithms: 1, hypotheses: 0 })).toBe(
+      "2 статьи · 1 алгоритм",
+    );
+    expect(topicLine({ papers: 0, claims: 0, algorithms: 0, hypotheses: 0 })).toBe("");
+  });
+});
+
+describe("hypothesis audit trail", () => {
+  it("writes the statistics trace, preferring padj over p", () => {
+    expect(
+      hypothesisDetails({
+        statistics: {
+          test: "Welch t-test",
+          n: 12,
+          padj: 0.004,
+          p_value: 0.001,
+          effect_size: "log2FC=1.4",
+          confounders_checked: ["партия", "время сбора"],
+          negative_control: "необработанные растения",
+        },
+      }),
+    ).toEqual({
+      statistics: "test=Welch t-test · n=12 · padj=0.004 · effect=log2FC=1.4",
+      confounders: "партия, время сбора",
+      negativeControl: "необработанные растения",
+      note: null,
+      evidence: [],
+    });
+
+    expect(hypothesisDetails({ statistics: { p_value: 0.02 } }).statistics).toBe("p=0.02");
+  });
+
+  it("keeps an open hypothesis honest: no statistics means no line", () => {
+    expect(hypothesisDetails({ text: "x", status: "open" })).toEqual({
+      statistics: null,
+      confounders: null,
+      negativeControl: null,
+      note: null,
+      evidence: [],
+    });
+  });
+
+  it("carries the note and the corpus ids the claim rests on", () => {
+    const details = hypothesisDetails({
+      note: "Подтверждено на двух выборках.",
+      links: ["c-claim-1", "c-paper-1"],
+    });
+    expect(details.note).toBe("Подтверждено на двух выборках.");
+    expect(details.evidence).toEqual(["c-claim-1", "c-paper-1"]);
   });
 });
 

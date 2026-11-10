@@ -1,7 +1,8 @@
 import type { CSSProperties } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import type { HitlProfile } from "./api/types";
+import { api } from "./api/client";
+import type { AgentMode, HitlProfile, TopicSummary } from "./api/types";
 import type { Command } from "./components/CommandPalette";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer, type ComposerInput } from "./components/Composer";
@@ -25,7 +26,7 @@ import { streamGlobal } from "./lib/sse";
 import { useHotkeys } from "./lib/useHotkeys";
 import { useMediaQuery } from "./lib/useMediaQuery";
 import { useResizable } from "./lib/useResizable";
-import { WELCOME_MODES, WELCOME_SUB, WELCOME_TITLE, type WelcomeMode } from "./lib/welcome";
+import { WELCOME_MODES, WELCOME_SUB, WELCOME_TITLE } from "./lib/welcome";
 import { actions, authMode, shellUnlocked, useAppState } from "./store/appStore";
 import { ArtifactsPanel } from "./views/ArtifactsPanel";
 import { BatchView } from "./views/BatchView";
@@ -91,53 +92,74 @@ function Welcome({
   /** Opens the Explore home: the research ecosystem has its own start screen. */
   onExplore: () => void;
 }) {
-  // The entry point is a chooser (spec §3.1); Auto keeps the familiar start.
-  const [entry, setEntry] = useState<WelcomeMode | null>(null);
+  // The composer is the entry point: typing works with zero extra clicks
+  // (spec §3.1). The mode is a segment in the composer bar; Auto/Explore stay
+  // as quick presets, and the Explore preset opens the research home.
+  const [agentMode, setAgentMode] = useState<AgentMode>("auto");
+  const [topics, setTopics] = useState<TopicSummary[]>([]);
+  const [topicId, setTopicId] = useState<string | null>(null);
+  // A ready system without data roots is a warning, not a green light: the dot
+  // must say what the sentence says (ui-brief §5: colour never lies alone).
+  const readyTone = ready?.ok && dataRoots > 0 ? "run" : "wait";
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .topics()
+      .then((response) => {
+        if (!cancelled) setTopics(response.topics ?? []);
+      })
+      .catch(() => {
+        // A failed topic list costs the select, not the composer: "Без темы"
+        // still starts an Explore session that keeps its own corpus.
+        if (!cancelled) setTopics([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   return (
     <div className="content welcome">
       <div className="welcome-brand">loom</div>
-      {entry === "auto" ? (
-        <>
-          <div className="welcome-head">
-            <h1 className="welcome-title">Что проанализируем?</h1>
-            <p className="welcome-sub">
-              Опишите задачу и укажите папку с данными. Loom сам проверит данные, покажет план и
-              отчёт — вы вмешиваетесь, когда посчитаете нужным.
-            </p>
-          </div>
-          <Composer
-            key={seedKey}
-            onSend={onSend}
-            busy={busy}
-            initialValue={seed}
-            autoFocus={Boolean(seed)}
-            hitlProfile={hitlProfile}
-            onHitl={onHitl}
-          />
-        </>
-      ) : (
-        <>
-          <div className="welcome-head">
-            <h1 className="welcome-title">{WELCOME_TITLE}</h1>
-            <p className="welcome-sub">{WELCOME_SUB}</p>
-          </div>
-          <div className="welcome-modes">
-            {WELCOME_MODES.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                className="welcome-mode"
-                onClick={() => (item.key === "explore" ? onExplore() : setEntry("auto"))}
-              >
-                <span className="welcome-mode-title">{item.label}</span>
-                <span className="welcome-mode-hint">{item.hint}</span>
-              </button>
-            ))}
-          </div>
-        </>
-      )}
+      <div className="welcome-head">
+        <h1 className="welcome-title">{WELCOME_TITLE}</h1>
+        <p className="welcome-sub">{WELCOME_SUB}</p>
+      </div>
+      <div className="welcome-presets" role="group" aria-label="Быстрый старт">
+        {WELCOME_MODES.map((item) => (
+          <button
+            key={item.key}
+            type="button"
+            className="welcome-preset"
+            data-active={agentMode === item.key}
+            aria-pressed={agentMode === item.key}
+            title={item.hint}
+            onClick={() => (item.key === "explore" ? onExplore() : setAgentMode("auto"))}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+      <Composer
+        key={seedKey}
+        onSend={onSend}
+        busy={busy}
+        initialValue={seed}
+        autoFocus={Boolean(seed)}
+        hitlProfile={agentMode === "auto" ? hitlProfile : null}
+        onHitl={agentMode === "auto" ? onHitl : undefined}
+        agentMode={agentMode}
+        onAgentMode={(mode) => {
+          setAgentMode(mode);
+          if (mode === "auto") setTopicId(null);
+        }}
+        topics={topics}
+        topicId={topicId}
+        onTopicId={setTopicId}
+      />
       <div className="welcome-status" aria-live="polite">
-        <span className="status-dot" data-tone={ready?.ok ? "run" : "wait"} aria-hidden="true" />
+        <span className="status-dot" data-tone={readyTone} aria-hidden="true" />
         {ready?.ok
           ? dataRoots > 0
             ? "Система готова: можно начинать"
@@ -610,22 +632,26 @@ export function App() {
     );
   }
 
-  const composer =
-    view === "sessions" && state.currentId && state.tab === "transcript" ? (
-      // A live drive (running/paused) mounts the Composer with its flow
-      // controls (spec §1.2: pause/steer/rewind while the drive is going).
-      fold.pending || status === "pending" ? (
-        <div className="composer-wrap">
-          <div className="composer-lock">
-            {fold.pending
-              ? "Примите решение по точке утверждения, чтобы продолжить"
-              : "Агент работает…"}
-          </div>
+  // The composer stays mounted on every Explore pane too: the chat is the left
+  // column of the research workbench, never replaced by a pane.
+  const composerVisible =
+    view === "sessions" && Boolean(state.currentId) && (state.tab === "transcript" || explore);
+
+  const composer = composerVisible ? (
+    // A live drive (running/paused) mounts the Composer with its flow
+    // controls (spec §1.2: pause/steer/rewind while the drive is going).
+    fold.pending || status === "pending" ? (
+      <div className="composer-wrap">
+        <div className="composer-lock">
+          {fold.pending
+            ? "Примите решение по точке утверждения, чтобы продолжить"
+            : "Агент работает…"}
         </div>
-      ) : (
-        <Composer onSend={send} busy={sending} hitlProfile={activeHitl} onHitl={changeHitl} />
-      )
-    ) : null;
+      </div>
+    ) : (
+      <Composer onSend={send} busy={sending} hitlProfile={activeHitl} onHitl={changeHitl} />
+    )
+  ) : null;
 
   const body = () => {
     if (view === "inbox")
@@ -679,24 +705,18 @@ export function App() {
     }
     if (explore)
       return (
-        <ExploreSessionPanel
-          state={state}
-          tab={state.tab}
-          chat={
-            <div className="content">
-              <Transcript
-                state={state}
-                fold={fold}
-                busy={answering}
-                onApprove={(choice, content) => void answer("approve", { choice, content })}
-                onReject={(comment) => void answer("reject", { comment })}
-                onRetry={() => void actions.retrySession()}
-                onOpenReport={() => void actions.setTab("report")}
-                jumpRef={transcriptJump}
-              />
-            </div>
-          }
-        />
+        <div className="content">
+          <Transcript
+            state={state}
+            fold={fold}
+            busy={answering}
+            onApprove={(choice, content) => void answer("approve", { choice, content })}
+            onReject={(comment) => void answer("reject", { comment })}
+            onRetry={() => void actions.retrySession()}
+            onOpenReport={() => void actions.setTab("report")}
+            jumpRef={transcriptJump}
+          />
+        </div>
       );
     switch (state.tab) {
       case "report":
@@ -835,7 +855,18 @@ export function App() {
         {state.tab === "transcript" && state.currentId ? (
           <SessionTimeline events={state.events} />
         ) : null}
-        {state.tab === "transcript" && state.currentId ? (
+        {explore && state.currentId && state.tab !== "transcript" ? (
+          // Split research workbench (spec §4.2): the transcript and the
+          // composer stay on the left for every research pane; the pane is the
+          // right column. On narrow screens the pane stacks under the chat.
+          <div className="workbench workbench-research">
+            <div className="workbench-main">
+              <div className="main-body">{body()}</div>
+              {composer}
+            </div>
+            <ExploreSessionPanel state={state} tab={state.tab} />
+          </div>
+        ) : !explore && state.tab === "transcript" && state.currentId ? (
           <div className="workbench">
             <div className="workbench-main">
               <div className="main-body">{body()}</div>

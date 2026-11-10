@@ -168,3 +168,94 @@
 .artifact-preview-error {
   color: var(--loom-error-text);
 }
+
+/* ---- notebook viewer (spec §5) ----------------------------------------
+ * Markdown cells read as prose, code cells keep their input prompt, and the
+ * outputs stay attached to the cell that produced them. */
+
+.nb {
+  display: flex;
+  flex-direction: column;
+  gap: var(--loom-sp-3);
+  max-width: var(--loom-measure-reading);
+  margin: 0 auto;
+}
+
+.nb-cell {
+  min-width: 0;
+}
+
+.nb-cell-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.nb-in {
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+}
+
+.nb-code {
+  margin: 0;
+  padding: 8px 10px;
+  overflow-x: auto;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-code-bg);
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-code);
+  line-height: var(--loom-lh-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.nb-outputs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding-left: 12px;
+  border-left: 2px solid var(--loom-border-2);
+}
+
+.nb-output {
+  margin: 0;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-code);
+  line-height: var(--loom-lh-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.nb-error {
+  margin: 0;
+  color: var(--loom-error-text);
+  font-size: var(--loom-fs-code);
+  line-height: var(--loom-lh-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.nb-figure {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l1);
+}
+
+.nb-markdown {
+  color: var(--loom-label-2);
+  font-family: var(--loom-font-ui);
+  font-size: var(--loom-fs-body);
+  line-height: var(--loom-lh-body);
+}
+
+.nb-markdown > :first-child {
+  margin-top: 0;
+}
+
+.nb-markdown > :last-child {
+  margin-bottom: 0;
+}

@@ -76,9 +76,17 @@ export function corpusLine(counts: TopicCounts): string {
   return joinCounts(counts, ["papers", "claims", "algorithms"]);
 }
 
-/** A topic card's line: the corpus plus the hypotheses it carries. */
+/**
+ * A topic card's line: the corpus plus the hypotheses it carries.
+ *
+ * Zero counters are hidden: "0 статей" on every card is noise, and an empty
+ * line is better than a line that says nothing (spec §4.1).
+ */
 export function topicLine(counts: TopicCounts): string {
-  return joinCounts(counts, ["papers", "claims", "algorithms", "hypotheses"]);
+  const keys = (["papers", "claims", "algorithms", "hypotheses"] as const).filter(
+    (key) => counts[key] > 0,
+  );
+  return keys.length > 0 ? joinCounts(counts, [...keys]) : "";
 }
 
 /** The row title: the entity's own name, never its id when a name exists. */
@@ -124,6 +132,70 @@ const HYPOTHESIS_STATUS: Record<string, { label: string; tone: HypothesisTone }>
 /** A hypothesis status is a statement about the hypothesis, not a verdict. */
 export function hypothesisStatus(value: unknown): { label: string; tone: HypothesisTone } {
   return HYPOTHESIS_STATUS[typeof value === "string" ? value : "open"] ?? OPEN_HYPOTHESIS;
+}
+
+export interface HypothesisDetails {
+  /** One-line statistics trace: test, n, padj or p, effect size. */
+  statistics: string | null;
+  confounders: string | null;
+  negativeControl: string | null;
+  note: string | null;
+  /** Corpus entity ids the hypothesis rests on. */
+  evidence: string[];
+}
+
+function scalarText(value: unknown): string | null {
+  if (typeof value === "string") return value.trim() || null;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return null;
+}
+
+/** Confounders are recorded as a list or as one string; both read as one line. */
+function listText(value: unknown): string | null {
+  if (Array.isArray(value)) {
+    const items = value
+      .map((item) => (typeof item === "string" ? item.trim() : ""))
+      .filter(Boolean);
+    return items.length > 0 ? items.join(", ") : null;
+  }
+  return scalarText(value);
+}
+
+/**
+ * The audit trail of a hypothesis (spec §8.2): what decided it, not just that
+ * it was decided. A supported/refuted status without these numbers is a guess.
+ */
+export function hypothesisDetails(
+  payload: Record<string, unknown> | null | undefined,
+): HypothesisDetails {
+  const body = payload ?? {};
+  const statistics =
+    body.statistics && typeof body.statistics === "object"
+      ? (body.statistics as Record<string, unknown>)
+      : null;
+  const parts: string[] = [];
+  if (statistics) {
+    const test = scalarText(statistics.test);
+    if (test) parts.push(`test=${test}`);
+    const n = statistics.n;
+    if (typeof n === "number" && Number.isFinite(n)) parts.push(`n=${n}`);
+    const padj = statistics.padj;
+    const p = statistics.p_value;
+    if (typeof padj === "number" && Number.isFinite(padj)) parts.push(`padj=${padj}`);
+    else if (typeof p === "number" && Number.isFinite(p)) parts.push(`p=${p}`);
+    const effect = scalarText(statistics.effect_size);
+    if (effect) parts.push(`effect=${effect}`);
+  }
+  const links = Array.isArray(body.links)
+    ? body.links.filter((item): item is string => typeof item === "string" && item.length > 0)
+    : [];
+  return {
+    statistics: parts.length > 0 ? parts.join(" · ") : null,
+    confounders: statistics ? listText(statistics.confounders_checked) : null,
+    negativeControl: statistics ? scalarText(statistics.negative_control) : null,
+    note: scalarText(body.note),
+    evidence: links,
+  };
 }
 
 /** Group entities into sections, papers first; empty kinds take no space. */

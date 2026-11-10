@@ -144,6 +144,34 @@ test.describe("responsive shell", () => {
     await expectNoPageOverflow(page);
   });
 
+  test("1200: the report header wraps inside the split column", async ({ page }) => {
+    await page.setViewportSize({ width: 1200, height: 900 });
+    await open(page, `#/s/${DONE_ID}/report`);
+    const header = page.locator(".report-header");
+    await header.waitFor();
+    const metrics = await header.evaluate((element) => {
+      const description = element.querySelector<HTMLElement>(".ui-page-description");
+      const actions = element.querySelector<HTMLElement>(".report-actions");
+      const rect = element.getBoundingClientRect();
+      const lineHeight = description
+        ? Number.parseFloat(getComputedStyle(description).lineHeight)
+        : 0;
+      return {
+        overflow: element.scrollWidth - element.clientWidth,
+        descriptionLines: description
+          ? Math.round(description.getBoundingClientRect().height / lineHeight)
+          : 0,
+        actionsInside: actions ? actions.getBoundingClientRect().right <= rect.right + 1 : false,
+      };
+    });
+    // The split layout narrows the report: the header wraps as a whole, the
+    // status phrase never breaks per word, and the actions stay inside.
+    expect(metrics.overflow, "header does not overflow").toBeLessThanOrEqual(1);
+    expect(metrics.descriptionLines, "Markdown · готов on one line").toBe(1);
+    expect(metrics.actionsInside, "actions stay inside the header").toBe(true);
+    await expectNoPageOverflow(page);
+  });
+
   test("390: the run brief is never covered by chrome", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await open(page, `#/s/${WAIT_ID}/transcript`);

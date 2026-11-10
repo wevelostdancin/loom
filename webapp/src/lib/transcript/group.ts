@@ -106,6 +106,8 @@ export interface AgentStep {
   /** The raw call arguments, for the per-tool renderers (bash, code, paths). */
   arguments: Record<string, unknown> | null;
   observation: string;
+  /** Workspace-relative files the call produced (a plot is one of them). */
+  artifacts: string[];
   status: ToolStatus;
   statusLabel: string;
 }
@@ -290,7 +292,8 @@ function clockOf(iso: string | null | undefined): string | null {
   return clock ? clock : null;
 }
 
-function stepLabel(event: SessionEvent): string | null {
+/** Human label of one journal event; exported for the Explore journal pane. */
+export function stepLabel(event: SessionEvent): string | null {
   const payload = event.payload ?? {};
   switch (event.kind) {
     case "stage":
@@ -321,6 +324,14 @@ function stepLabel(event: SessionEvent): string | null {
       return "Восстановление продолжено";
     case "recovery_hitl":
       return `Восстановление остановлено · ${str(payload.reason) ?? "?"}`;
+    case "assistant":
+      return "Ответ агента";
+    case "plan_compiled":
+      return "План собран";
+    case "done":
+      return "Завершение";
+    case "pipeline_progress":
+      return `Процесс · ${str(payload.process) ?? "?"}`;
     default:
       return null;
   }
@@ -392,6 +403,11 @@ function newAgentStep(event: SessionEvent, key: string, tool: string): AgentStep
     payload.arguments && typeof payload.arguments === "object"
       ? (payload.arguments as Record<string, unknown>)
       : null;
+  const artifacts = Array.isArray(payload.artifacts)
+    ? payload.artifacts.filter(
+        (item): item is string => typeof item === "string" && item.length > 0,
+      )
+    : [];
   const outcome = str(payload.outcome);
   const status: ToolStatus = outcome === "error" ? "error" : "done";
   return {
@@ -409,6 +425,7 @@ function newAgentStep(event: SessionEvent, key: string, tool: string): AgentStep
     args: formatArguments(args),
     arguments: args,
     observation,
+    artifacts,
     status,
     statusLabel: TOOL_STATUS_LABEL[status],
   };
