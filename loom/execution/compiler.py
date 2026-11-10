@@ -322,6 +322,7 @@ def _build_step(
     workspace: Path,
     read_roots: tuple[Path, ...],
     reference: ReferenceEntry | None,
+    env: str | None = None,
 ) -> PlanStep:
     return PlanStep(
         id=step_id,
@@ -338,6 +339,7 @@ def _build_step(
         reference_sha256=_step_reference(spec, reference),
         parent_run_id=parent_run_id,
         source=source,
+        env=env,
     )
 
 
@@ -555,6 +557,7 @@ def _build_script_step(
         source=None,
         script=script,
         script_sha256=digest,
+        env=proposed.env,
     )
 
 
@@ -602,6 +605,9 @@ def compile_agent_proposal(
                 workspace=ws,
                 read_roots=roots,
                 reference=_proposal_reference(proposed, spec, references, reference),
+                # The toolchain a step asked for is part of the compiled step:
+                # the runner resolves the name and launches in that prefix.
+                env=proposed.env,
             )
         )
     return seal_plan(
