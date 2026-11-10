@@ -11,14 +11,33 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from loom.agent.skills import Skill, SkillRegistry, _split_frontmatter
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolResult, ToolSpec
 
-__all__ = ["SkillError", "SkillsService", "make_skill_write_tool"]
+__all__ = ["SkillError", "SkillsService", "make_skill_write_tool", "overrides_from_store"]
+
+
+def overrides_from_store(store: Any, session_id: str) -> dict[str, list[str]]:
+    """This session's per-project skill overrides, from the durable fact store.
+
+    A store failure costs the overrides, never the drive: the session then runs
+    with the deployment defaults.
+    """
+    try:
+        fact = store.get_fact(session_id, "skills_policy") or {}
+    except Exception:
+        return {"on": [], "off": []}
+
+    def names(key: str) -> list[str]:
+        value = fact.get(key) if isinstance(fact, dict) else None
+        return [str(item) for item in value] if isinstance(value, list) else []
+
+    return {"on": names("on"), "off": names("off")}
+
 
 _NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _MAX_FIELD = 300
@@ -46,6 +65,7 @@ def _render(
     name: str,
     description: str,
     when: str,
+    category: str,
     pipelines: list[str],
     version: str,
     body: str,
@@ -57,6 +77,7 @@ def _render(
             f"name: {name}",
             f"description: {description}",
             f"when: {when}",
+            f"category: {category}",
             f"pipelines: [{', '.join(pipelines)}]",
             f"version: {version}",
             "---",
@@ -87,34 +108,130 @@ class SkillsService:
     def roots(self) -> dict[str, str]:
         return {"bundled": str(self.bundled_root), "user": str(self.user_root)}
 
-    def registry(self) -> SkillRegistry:
-        """The agent-facing registry: enabled skills only."""
+    def registry(self, *, overrides: Mapping[str, Sequence[str]] | None = None) -> SkillRegistry:
+        """The agent-facing registry: the effective set for one session.
+
+        `overrides` is the per-session {"on": [...], "off": [...]} from the
+        `skills_policy` fact; required skills are always on.
+        """
+        policy = self._policy()
         return SkillRegistry(
             self.bundled_root,
             pipelines=self.pipelines,
             extra_roots=(self.user_root,),
-            disabled=self._disabled(),
+            disabled=policy["disabled"],
+            required=policy["required"],
+            overrides=overrides,
         )
 
     def list_skills(self) -> list[dict[str, Any]]:
-        disabled = self._disabled()
-        return [
-            self._view(skill, enabled=skill.name not in disabled) for skill in self.registry().all()
-        ]
+        policy = self._policy()
+        return [self._view(skill, policy=policy) for skill in self.registry().all()]
 
     def detail(self, name: str) -> dict[str, Any]:
+        policy = self._policy()
         skill = self.registry().get(name, include_disabled=True)
-        return {**self._view(skill, enabled=name not in self._disabled()), "body": skill.body}
+        return {**self._view(skill, policy=policy), "body": skill.body}
 
     def set_enabled(self, name: str, enabled: bool) -> dict[str, Any]:
+        """Backward-compatible single-flag policy change."""
+        return self.set_policy(name, enabled=enabled)[0]
+
+    def set_policy(
+        self,
+        name: str,
+        *,
+        enabled: bool | None = None,
+        pinned: bool | None = None,
+        required: bool | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        """Change the global policy of one skill; returns (detail, audit action).
+
+        Required is the strong flag: it implies enabled+pinned and cannot be
+        disabled or unpinned without clearing it first.
+        """
+        policy = self._policy()
         self.registry().get(name, include_disabled=True)
-        disabled = self._disabled()
+        if enabled is None and pinned is None and required is None:
+            raise SkillError("one of enabled/pinned/required is required")
+        action = "skill.policy"
+        if required is True:
+            policy["required"].add(name)
+            policy["pinned"].add(name)
+            policy["disabled"].discard(name)
+            action = "skill.require"
+        elif required is False:
+            policy["required"].discard(name)
+            action = "skill.unrequire"
+        if pinned is True:
+            policy["pinned"].add(name)
+            policy["disabled"].discard(name)
+            action = "skill.pin"
+        elif pinned is False:
+            if name in policy["required"]:
+                raise SkillError(f"skill {name!r} is required and stays pinned", status=409)
+            policy["pinned"].discard(name)
+            action = "skill.unpin"
+        if enabled is True:
+            policy["disabled"].discard(name)
+            action = "skill.enable"
+        elif enabled is False:
+            if name in policy["required"]:
+                raise SkillError(f"skill {name!r} is required and cannot be disabled", status=409)
+            policy["disabled"].add(name)
+            policy["pinned"].discard(name)
+            action = "skill.disable"
+        self._save_policy(policy)
+        return self.detail(name), action
+
+    def list_session_skills(self, session_id: str, store: Any) -> list[dict[str, Any]]:
+        """Every skill with the effective state for one session (project toggles)."""
+        policy = self._policy()
+        overrides = overrides_from_store(store, session_id)
+        registry = self.registry(overrides=overrides)
+        rows: list[dict[str, Any]] = []
+        for skill in registry.all():
+            if skill.name in overrides["on"]:
+                override: str | None = "on"
+            elif skill.name in overrides["off"]:
+                override = "off"
+            else:
+                override = None
+            rows.append(
+                {
+                    **self._view(skill, policy=policy),
+                    "effective_enabled": registry.effective_enabled(skill.name),
+                    "session_override": override,
+                }
+            )
+        return rows
+
+    def set_session_enabled(
+        self, session_id: str, store: Any, name: str, enabled: bool
+    ) -> dict[str, Any]:
+        """Turn one skill on/off inside one session (the project toggle)."""
+        policy = self._policy()
+        self.registry().get(name, include_disabled=True)
+        if not enabled and name in policy["required"]:
+            raise SkillError(
+                f"skill {name!r} is required and cannot be disabled in a session", status=409
+            )
+        overrides = overrides_from_store(store, session_id)
+        on = set(overrides["on"])
+        off = set(overrides["off"])
         if enabled:
-            disabled.discard(name)
+            off.discard(name)
+            if name in policy["disabled"]:
+                on.add(name)
+            else:
+                on.discard(name)
         else:
-            disabled.add(name)
-        self._save_disabled(disabled)
-        return self.detail(name)
+            on.discard(name)
+            off.add(name)
+        store.set_fact(session_id, "skills_policy", {"on": sorted(on), "off": sorted(off)})
+        return next(
+            row for row in self.list_session_skills(session_id, store) if row["name"] == name
+        )
 
     def create(
         self,
@@ -122,6 +239,7 @@ class SkillsService:
         name: str,
         description: str,
         when: str = "",
+        category: str = "general",
         pipelines: list[str] | None = None,
         version: str = "1",
         body: str,
@@ -131,6 +249,7 @@ class SkillsService:
         if not description:
             raise SkillError("description is required")
         when = _one_line(when, "when")
+        category = _one_line(category or "general", "category") or "general"
         version = _one_line(version or "1", "version")
         body = body.strip()
         if not body:
@@ -147,6 +266,7 @@ class SkillsService:
                 name=name,
                 description=description,
                 when=when,
+                category=category,
                 pipelines=selected,
                 version=version,
                 body=body,
@@ -161,6 +281,7 @@ class SkillsService:
         *,
         description: str | None = None,
         when: str | None = None,
+        category: str | None = None,
         pipelines: list[str] | None = None,
         version: str | None = None,
         body: str | None = None,
@@ -179,6 +300,11 @@ class SkillsService:
                     else skill.description
                 ),
                 when=_one_line(when, "when") if when is not None else skill.when,
+                category=(
+                    _one_line(category or "general", "category")
+                    if category is not None
+                    else skill.category
+                ),
                 pipelines=selected,
                 version=_one_line(version, "version") if version is not None else skill.version,
                 body=body if body is not None else skill.body,
@@ -256,32 +382,54 @@ class SkillsService:
                 cleaned.append(text)
         return cleaned
 
-    def _disabled(self) -> set[str]:
+    def _policy(self) -> dict[str, set[str]]:
+        """The deployment policy: disabled, pinned and required skill names.
+
+        `required` is normalised to imply `pinned` and to beat `disabled`, so a
+        hand-edited state file cannot produce a required-but-off skill.
+        """
         try:
             payload = json.loads(self.state_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return set()
-        values = payload.get("disabled") if isinstance(payload, dict) else None
-        return {str(item) for item in values} if isinstance(values, list) else set()
+            payload = {}
 
-    def _save_disabled(self, disabled: set[str]) -> None:
+        def names(key: str) -> set[str]:
+            values = payload.get(key) if isinstance(payload, dict) else None
+            return {str(item) for item in values} if isinstance(values, list) else set()
+
+        required = names("required")
+        return {
+            "disabled": names("disabled") - required,
+            "pinned": names("pinned") | required,
+            "required": required,
+        }
+
+    def _save_policy(self, policy: Mapping[str, set[str]]) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"disabled": sorted(disabled)}, ensure_ascii=False, indent=2)
+        payload = json.dumps(
+            {key: sorted(policy[key]) for key in ("disabled", "pinned", "required")},
+            ensure_ascii=False,
+            indent=2,
+        )
         temporary = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
         temporary.write_text(payload + "\n", encoding="utf-8")
         temporary.replace(self.state_path)
 
     @staticmethod
-    def _view(skill: Skill, *, enabled: bool) -> dict[str, Any]:
+    def _view(skill: Skill, *, policy: Mapping[str, set[str]]) -> dict[str, Any]:
+        required = skill.name in policy["required"]
         return {
             "name": skill.name,
             "description": skill.description,
             "when": skill.when,
+            "category": skill.category,
             "pipelines": list(skill.pipelines),
             "version": skill.version,
             "source": skill.source,
             "path": str(skill.path),
-            "enabled": enabled,
+            "enabled": required or skill.name not in policy["disabled"],
+            "pinned": required or skill.name in policy["pinned"],
+            "required": required,
             "unknown_pipelines": list(skill.unknown_pipelines),
         }
 

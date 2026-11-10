@@ -11,7 +11,7 @@ file, so the agent only ever sees enabled skills.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +29,7 @@ class Skill:
     version: str
     body: str
     path: Path
+    category: str = "general"
     source: str = "bundled"
     #: Pipelines this deployment does not have: `pipelines` is only a hint,
     #: so the skill stays in the catalog marked `pipeline: unknown` and a
@@ -75,10 +76,17 @@ class SkillRegistry:
         pipelines: set[str] | frozenset[str],
         extra_roots: Sequence[str | Path] = (),
         disabled: set[str] | frozenset[str] = frozenset(),
+        required: set[str] | frozenset[str] = frozenset(),
+        overrides: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         self.root = Path(root)
         self.pipelines = frozenset(pipelines)
         self.disabled = frozenset(disabled)
+        self.required = frozenset(required)
+        self.overrides = {
+            "on": frozenset((overrides or {}).get("on") or ()),
+            "off": frozenset((overrides or {}).get("off") or ()),
+        }
         self._skills: dict[str, Skill] = {}
         roots: list[tuple[Path, str]] = [(self.root, "bundled")]
         roots.extend((Path(item), "user") for item in extra_roots)
@@ -111,6 +119,7 @@ class SkillRegistry:
             version=fields.get("version", "").strip(),
             body=body,
             path=path,
+            category=fields.get("category", "").strip() or "general",
             source=source,
             unknown_pipelines=tuple(unknown),
         )
@@ -120,9 +129,23 @@ class SkillRegistry:
             skill = self._skills[name]
         except KeyError:
             raise KeyError(f"unknown skill {name!r}: known {sorted(self._skills)}") from None
-        if not include_disabled and name in self.disabled:
-            raise KeyError(f"skill {name!r} is disabled by the operator")
+        if not include_disabled and not self.effective_enabled(name):
+            raise KeyError(f"skill {name!r} is disabled in this session")
         return skill
+
+    def effective_enabled(self, name: str) -> bool:
+        """Whether this session actually runs with the skill.
+
+        Required skills are always on; a session override beats the global
+        default; otherwise the operator's disabled set decides.
+        """
+        if name in self.required:
+            return True
+        if name in self.overrides["off"]:
+            return False
+        if name in self.overrides["on"]:
+            return True
+        return name not in self.disabled
 
     def all(self) -> list[Skill]:
         """Every loaded skill, including disabled ones (the management UI)."""
@@ -136,7 +159,7 @@ class SkillRegistry:
         """
         entries: list[dict[str, str]] = []
         for skill in self.all():
-            if skill.name in self.disabled:
+            if not self.effective_enabled(skill.name):
                 continue
             description = skill.description
             if skill.unknown_pipelines or not skill.pipelines:
