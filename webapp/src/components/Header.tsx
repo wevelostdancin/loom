@@ -7,14 +7,7 @@ import {
   formatTokens,
   taskTitle,
 } from "../lib/format";
-import {
-  AGENT_MODE_HINT,
-  AGENT_MODE_LABEL,
-  MODE_HINT,
-  MODE_LABEL,
-  agentModeOf,
-  modeOf,
-} from "../lib/mode";
+import { MODE_HINT, MODE_LABEL, agentModeOf, modeOf } from "../lib/mode";
 import { Icon } from "./Icons";
 
 export const TABS: { key: TabKey; label: string }[] = [
@@ -177,7 +170,9 @@ export function Header({
                 )
               ) : null}
               {/* The trust chip names the contract of the run in trust terms
-                  (spec §3.3): authoritative, or explicitly without a verdict. */}
+                  (spec §3.3): authoritative, or explicitly without a verdict.
+                  The ecosystem has no chip here: "Explore" names the research
+                  home and the rail, never the run header. */}
               {mode ? (
                 <span
                   className="chip chip-mode"
@@ -185,15 +180,6 @@ export function Header({
                   title={MODE_HINT[modeOf(mode)]}
                 >
                   {MODE_LABEL[modeOf(mode)]}
-                </span>
-              ) : null}
-              {agentMode ? (
-                <span
-                  className="chip chip-mode"
-                  data-mode={agentModeOf(agentMode)}
-                  title={AGENT_MODE_HINT[agentModeOf(agentMode)]}
-                >
-                  {AGENT_MODE_LABEL[agentModeOf(agentMode)]}
                 </span>
               ) : null}
               {updatedAt ? <span className="hide-sm">{formatRelative(updatedAt)}</span> : null}

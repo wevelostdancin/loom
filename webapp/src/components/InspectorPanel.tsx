@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { useMediaQuery } from "../lib/useMediaQuery";
+import { MODE_LABEL, modeOf } from "../lib/mode";
 
 import type { SessionEvent, VerdictMetric } from "../api/types";
 import type { FoldResult } from "../lib/events";
@@ -258,7 +259,7 @@ function ReportTab({ state, onOpenReport }: { state: AppState; onOpenReport: () 
       </p>
       <p className="inspector-kv">
         <span>Режим</span>
-        <b>{session?.mode === "reproduce" ? "Reproduce" : "Explore"}</b>
+        <b>{MODE_LABEL[modeOf(session?.mode)]}</b>
       </p>
       <p className="inspector-kv">
         <span>Пайплайн</span>

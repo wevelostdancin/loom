@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -16,6 +18,18 @@ import {
   isExploreSession,
 } from "./mode";
 
+/** Every line the run surfaces render as copy (spec §3.3). */
+function runCopy(): string[] {
+  return [
+    ...Object.values(MODE_LABEL),
+    ...Object.values(MODE_FULL_LABEL),
+    ...Object.values(MODE_HINT),
+    ...Object.values(HITL_LABEL),
+    ...Object.values(HITL_HINT),
+    ...Object.values(AGENT_MODE_HINT),
+  ];
+}
+
 describe("run trust labels", () => {
   it("speaks about trust, not about pipeline modes (spec §3.3)", () => {
     expect(MODE_LABEL).toEqual({ reproduce: "Авторитетно", explore: "Без вердикта" });
@@ -30,9 +44,26 @@ describe("run trust labels", () => {
   });
 
   it("never says Explore in the run copy", () => {
-    const copy = [...Object.values(MODE_LABEL), ...Object.values(MODE_FULL_LABEL)];
-    const hints = Object.values(MODE_HINT);
-    for (const line of [...copy, ...hints]) expect(line).not.toMatch(/explore/i);
+    for (const line of runCopy()) expect(line).not.toMatch(/explore/i);
+  });
+
+  it("keeps Explore only as the ecosystem's own name", () => {
+    // The label dictionary is the one run surface where the ecosystem name
+    // survives; every other value stays free of it (spec §3.3).
+    expect(AGENT_MODE_LABEL).toEqual({ auto: "Авто", explore: "Explore" });
+  });
+});
+
+describe("run copy sources", () => {
+  const FILES = ["components/Header.tsx", "components/InspectorPanel.tsx", "views/ReportView.tsx"];
+  const stripComments = (source: string): string =>
+    source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+
+  it("renders trust copy from lib/mode, never from hardcoded mode names", () => {
+    for (const file of FILES) {
+      const source = stripComments(readFileSync(new URL(`../${file}`, import.meta.url), "utf8"));
+      expect(source, file).not.toMatch(/["'`](?:Reproduce|Explore)["'`]/);
+    }
   });
 });
 
