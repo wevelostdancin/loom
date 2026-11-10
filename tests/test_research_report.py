@@ -15,7 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import loom.server.api as api_module
-from loom.agent.tools.base import ToolDispatcher, ToolRegistry
+from loom.agent.tools.base import TOOL_ERROR, ToolDispatcher, ToolRegistry
 from loom.agent.tools.cite import CiteTools
 from loom.core.config import LoomConfig
 from loom.corpus.models import CorpusEntity, canonical_payload
@@ -231,6 +231,35 @@ def test_bibtex_export_emits_valid_bib(tmp_path: Path) -> None:
     empty = ToolDispatcher().run(registry.get("bibtex_export"), {"session_id": "s-empty"})
     assert not empty.ok
     assert "no papers" in (empty.error or "")
+
+
+def test_bibtex_export_reports_a_broken_payload_instead_of_raising(tmp_path: Path) -> None:
+    """A corrupt row is a failed result, never an exception (tool contract)."""
+    store = SessionStore(str(tmp_path / "loom.db"))
+    store.create_session(_SESSION, source="interactive")
+    corpus = SqliteCorpusStore(store)
+    corpus.add_entity(
+        "paper",
+        {
+            "title": "Drought response in maize roots",
+            # Not a list: a row written before the field was typed, or by a
+            # producer that did not go through Paper.
+            "authors": 7,
+            "year": 2024,
+            "abstract": "A row whose authors field is not iterable.",
+            "pmid": "123456",
+        },
+        session_id=_SESSION,
+    )
+    registry = ToolRegistry()
+    CiteTools(corpus=corpus, session_id=_SESSION).register(registry)
+
+    result = ToolDispatcher().run(registry.get("bibtex_export"), {})
+
+    assert result.ok is False
+    assert result.error_code == TOOL_ERROR
+    assert result.error and result.error.startswith("bibtex_export:")
+    assert result.output == ""
 
 
 @pytest.fixture()

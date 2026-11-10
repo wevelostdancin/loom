@@ -117,38 +117,35 @@ class CiteTools:
 
     def export(self, args: Mapping[str, Any]) -> ToolResult:
         """Render the scope's papers as BibTeX and store the ``.bib`` artifact."""
+        try:
+            return self._export(args)
+        except Exception as exc:  # the handler never raises (tool contract)
+            logger.exception("bibtex_export: unexpected failure")
+            return ToolResult(ok=False, error_code=TOOL_ERROR, error=f"bibtex_export: {exc}")
+
+    def _export(self, args: Mapping[str, Any]) -> ToolResult:
         topic_id = args.get("topic_id") or None
         session_id = args.get("session_id") or self._session_id or None
-        try:
-            if topic_id:
-                entities = self._corpus.by_topic(topic_id, kind="paper")
-            elif session_id:
-                entities = [
-                    entity
-                    for entity in self._corpus.by_session(session_id)
-                    if entity.kind == "paper"
-                ]
-            else:
-                return ToolResult(
-                    ok=False,
-                    error="bibtex_export needs a topic_id or a session_id to export",
-                )
-        except Exception as exc:  # the tool contract: a store miss is a result
-            logger.exception("bibtex_export: corpus read failed")
-            return ToolResult(ok=False, error_code=TOOL_ERROR, error=f"bibtex_export: {exc}")
+        if topic_id:
+            entities = self._corpus.by_topic(topic_id, kind="paper")
+        elif session_id:
+            entities = [
+                entity for entity in self._corpus.by_session(session_id) if entity.kind == "paper"
+            ]
+        else:
+            return ToolResult(
+                ok=False,
+                error="bibtex_export needs a topic_id or a session_id to export",
+            )
         if not entities:
             scope = f"topic {topic_id}" if topic_id else f"session {session_id}"
             return ToolResult(ok=False, error=f"bibtex_export: no papers in {scope}")
         content = render_bibtex([entity.payload for entity in entities])
         artifact = ""
         if self._artifacts is not None and session_id:
-            try:
-                artifact = self._artifacts.put_bytes(
-                    session_id, "citations.bib", content.encode("utf-8")
-                )
-            except Exception as exc:  # a store miss costs the artifact, not the export
-                logger.exception("bibtex_export: artifact write failed")
-                return ToolResult(ok=False, error_code=TOOL_ERROR, error=f"bibtex_export: {exc}")
+            artifact = self._artifacts.put_bytes(
+                session_id, "citations.bib", content.encode("utf-8")
+            )
         return ToolResult(
             ok=True,
             output=content,
