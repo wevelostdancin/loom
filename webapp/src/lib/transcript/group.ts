@@ -309,6 +309,10 @@ function stepLabel(event: SessionEvent): string | null {
       return `Самолечение · ${str(payload.strategy) ?? str(payload.reason) ?? "зарегистрировано"}`;
     case "hitl_pending":
       return `Запрос решения · ${str(payload.type) ?? "?"}`;
+    case "corpus_summary":
+      // §8.4: the closing summary is what the session fixed in the corpus (or
+      // the explicit "не удалось зафиксировать" line).
+      return str(payload.text) ?? "сводка вложений недоступна";
     case "error":
       return `Ошибка · ${str(payload.error) ?? str(payload.exit_code) ?? "?"}`;
     case "warning":
@@ -335,6 +339,8 @@ function stepStatus(event: SessionEvent): ToolStatus {
       return "warn";
     case "hitl_pending":
       return "waiting";
+    case "corpus_summary":
+      return "info";
     case "recovery_started":
     case "recovery_adopted":
     case "recovery_resumed":
@@ -712,6 +718,17 @@ export function buildTranscript(
         }
         break;
       }
+      case "corpus_summary": {
+        // §8.4: the closing attachment summary is its own block, so the
+        // operator sees what the session fixed even when nothing else ran.
+        open = null;
+        const summary = makeGroup(`summary:${key}`, "Итог сессии", null, key);
+        summary.status = "info";
+        summary.steps.push(newStep(event, key));
+        builder.blocks.push(summary);
+        builder.points.push({ time, step: summary.steps[0] ?? null, block: summary });
+        break;
+      }
       case "profile_report": {
         open = null;
         const report = (payload.report ?? {}) as Record<string, unknown>;
@@ -837,6 +854,9 @@ export function buildTranscript(
     } else if (block.key.startsWith("intervention:") || block.key.startsWith("warning:")) {
       block.status = "warn";
     } else if (block.key.startsWith("recovery:")) {
+      block.status = "info";
+    } else if (block.key.startsWith("summary:")) {
+      // The closing summary is a statement of fact, never "running".
       block.status = "info";
     } else if (block.key.startsWith("error:")) {
       block.status = "error";

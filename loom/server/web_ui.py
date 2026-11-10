@@ -42,8 +42,8 @@ from loom.server.auth import (
     verify_login_cookie,
     verify_password,
 )
-from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SESSION_STATUSES, SessionStore
+from loom.server.runner_service import SessionRunnerService, hitl_profile_name
+from loom.server.store import AGENT_MODE_ALIASES, SESSION_STATUSES, SessionStore
 
 __all__ = [
     "LOGIN_COOKIE",
@@ -178,8 +178,11 @@ class SessionSummary(BaseModel):
     has_report: bool = False
     #: Pilot trust contract: reproduce (authoritative) or explore.
     mode: str | None = None
-    #: Run mode of the agent: auto, manual or explore (docs/agent-auto.md §4).
+    #: Run mode of the agent: auto or explore. A legacy ``manual`` row reads as
+    #: auto, with the manual preset carried by ``hitl_profile`` (spec §3.2).
     agent_mode: str | None = None
+    #: HITL preset of the run: free (Explore), smart (Auto default) or manual.
+    hitl_profile: str | None = None
     actor: str | None = None
     pipeline_name: str | None = None
     data_dir: str | None = None
@@ -332,6 +335,20 @@ def _decode_json(raw: Any) -> Any:
         return raw
 
 
+def _session_row(store: SessionStore, row: dict[str, Any]) -> dict[str, Any]:
+    """A row with the legacy mode alias and the HITL preset resolved.
+
+    ``manual`` is no longer a run mode: a stored legacy row reports auto plus
+    the manual preset (spec §3.2), so a client never has to know the alias.
+    """
+    enriched = dict(row)
+    enriched["agent_mode"] = AGENT_MODE_ALIASES.get(
+        str(row.get("agent_mode") or "").strip().lower(), row.get("agent_mode")
+    )
+    enriched["hitl_profile"] = hitl_profile_name(store, row["session_id"], row)
+    return enriched
+
+
 def _summary(row: dict[str, Any]) -> SessionSummary:
     """Project a store row onto the browser-facing summary."""
     return SessionSummary(
@@ -346,6 +363,7 @@ def _summary(row: dict[str, Any]) -> SessionSummary:
         has_report=bool(row.get("has_report")),
         mode=row.get("mode"),
         agent_mode=row.get("agent_mode"),
+        hitl_profile=row.get("hitl_profile"),
         actor=row.get("actor"),
         pipeline_name=row.get("pipeline_name"),
         data_dir=row.get("data_dir"),
@@ -562,7 +580,7 @@ def build_private_router(
             raise HTTPException(status_code=422, detail=f"unknown status: {status}")
         rows, total = store.list_sessions_page(status=status, query=q, limit=limit, offset=offset)
         return SessionListResponse(
-            items=[_summary(row) for row in rows],
+            items=[_summary(_session_row(store, row)) for row in rows],
             total=total,
             limit=limit,
             offset=offset,
@@ -577,11 +595,14 @@ def build_private_router(
         items = _artifact_rows(store, artifacts, session_id)
         return SessionDetailResponse(
             session=_summary(
-                {
-                    **row,
-                    "pending_type": pending["type"] if pending else None,
-                    "has_report": any(item.kind == "report" for item in items),
-                }
+                _session_row(
+                    store,
+                    {
+                        **row,
+                        "pending_type": pending["type"] if pending else None,
+                        "has_report": any(item.kind == "report" for item in items),
+                    },
+                )
             ),
             analysis_yaml=row.get("analysis_yaml"),
             pending=pending,

@@ -249,6 +249,8 @@ function logText(event: SessionEvent): string {
       return `ожидает подтверждения · ${str(payload.type) ?? "?"}`;
     case "profile_report":
       return "профиль данных готов";
+    case "corpus_summary":
+      return `итог сессии · ${str(payload.text) ?? "сводка вложений недоступна"}`;
     case "verdict":
       return `вердикт · ${str(payload.verdict) ?? "?"}`;
     case "error":

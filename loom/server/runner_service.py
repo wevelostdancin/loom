@@ -58,6 +58,7 @@ from loom.agent.output import (
     spill_dir,
 )
 from loom.agent.policy import (
+    HITL_PROFILES,
     ApprovalRequired,
     DiskBudget,
     PolicyDecision,
@@ -82,6 +83,7 @@ from loom.agent.tools.shell import ShellTools
 from loom.agent.tools.tasks import TaskTools
 from loom.agent.transcript import (
     ASSISTANT,
+    CORPUS_SUMMARY_PREFIX,
     TOOL,
     USER,
     MessageSink,
@@ -107,6 +109,7 @@ from loom.core.hitl import pending_payload
 from loom.core.sandbox import sandbox_policy_for
 from loom.corpus.models import payload_size
 from loom.corpus.store import SqliteCorpusStore
+from loom.corpus.topics import set_topic_summary
 from loom.decision.preflight import admission_decision
 from loom.execution.compiler import DEFAULT_MEMORY_GB
 from loom.execution.executor import StepRunner
@@ -158,12 +161,21 @@ from loom.registry.loader import SCHEMA_VERSION, AnalysisSpec, PipelineSpec
 from loom.registry.references import ReferenceEntry
 from loom.runner.stream import TraceEvent, summarize_progress, tail_trace
 from loom.server.events import EventBus
-from loom.server.store import COMPUTE_PROVIDER, SESSION_RUNTIMES, SessionStore
+from loom.server.store import (
+    AGENT_MODE_ALIASES,
+    AGENT_MODES,
+    COMPUTE_PROVIDER,
+    HITL_PROFILE_FACT,
+    MODE_HITL_PROFILES,
+    SESSION_RUNTIMES,
+    SessionStore,
+)
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "SessionRunnerService",
+    "hitl_profile_name",
 ]
 
 #: Modes of a drive (see :meth:`SessionRunnerService._execute`).
@@ -292,6 +304,11 @@ _AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универ�
   полный текст статьи читается по PMC id (literature action=fulltext);
 - ask_user(questions) — задать оператору 1-4 вопроса, если без решения нельзя
   двигаться; варианты — в options, свободный ответ — без options.
+
+Ты свободен в исследовании: обязательной последовательности «профиль → план →
+вопросы» нет — исследуй свободно, фиксируй находки в корпус, строй планы, когда
+считаешь нужным, и задавай вопросы по своей инициативе, только когда без
+решения оператора нельзя двигаться дальше.
 
 Правила:
 - перед вызовом инструмента одной короткой фразой по-русски объясни, что и
@@ -432,19 +449,46 @@ def _grant_scope(tool: str, arguments: Mapping[str, Any]) -> str:
 
 
 def _agent_mode_of(session: Mapping[str, Any] | None, default: str = "auto") -> str:
-    """Run mode of one session (docs/agent-auto.md §4), deployment default otherwise."""
+    """Run mode of one session (docs/agent-auto.md §4), deployment default otherwise.
+
+    The legacy ``manual`` value reads as ``auto``: it is no longer a mode but
+    the manual HITL preset of Auto (spec §3.2), so no stored row is migrated.
+    """
     value = str((session or {}).get("agent_mode") or "").strip().lower()
-    return value if value in {"auto", "manual", "explore"} else default
+    value = AGENT_MODE_ALIASES.get(value, value)
+    default = AGENT_MODE_ALIASES.get(str(default or "").strip().lower(), default)
+    return value if value in AGENT_MODES else default
 
 
 def _hitl_profile_of(agent_mode: str) -> str:
-    """The autonomy preset of a run mode (spec §5.4).
+    """The autonomy preset a run mode selects (spec §5.4).
 
     Explore runs free; the legacy manual mode is the manual preset; Auto is
-    smart. Task 9 moves the preset to a session fact; until then the mode
-    decides.
+    smart. The session fact wins at drive time (see :func:`hitl_profile_name`).
     """
-    return {"explore": "free", "manual": "manual"}.get(agent_mode, "smart")
+    return MODE_HITL_PROFILES.get(agent_mode, "smart")
+
+
+def hitl_profile_name(
+    store: SessionStore,
+    session_id: str,
+    session: Mapping[str, Any] | None = None,
+) -> str:
+    """The HITL preset of one drive: the session fact, else the legacy run mode.
+
+    The operator's toggle writes the ``hitl_profile`` fact mid-session and a
+    drive reads it at every step boundary, so a switch applies from the next
+    step. A row created before the fact existed keeps its meaning: the legacy
+    ``manual`` column value still selects the manual preset, without a
+    migration or a write.
+    """
+    stored = store.get_fact(session_id, HITL_PROFILE_FACT) or {}
+    name = str(stored.get("profile") or "").strip().lower()
+    if name in HITL_PROFILES:
+        return name
+    if session is None:
+        session = store.get_session(session_id)
+    return _hitl_profile_of(str((session or {}).get("agent_mode") or "").strip().lower())
 
 
 def _stored_download_bytes(stored: Mapping[str, Any]) -> int:
@@ -2398,21 +2442,15 @@ class SessionRunnerService:
                 f"{task}\n\nКаталог данных не выбран. Workspace сессии: {workspace}.\n"
                 f"{self._data_roots_summary()}"
             )
-        agent_mode = _agent_mode_of(session, self.config.agent_mode)
-        # The autonomy preset of this run (spec §5.4): the mode picks it until
-        # Task 9 stores it as a session fact.
+        # The autonomy preset of this run (spec §5.4): the session fact the
+        # operator's toggle writes, else the legacy run mode. The old "manual"
+        # mode is the manual preset, not a separate run mode.
         hitl = hitl_profile(
-            _hitl_profile_of(agent_mode),
+            hitl_profile_name(self.store, session_id, session),
             require_plan_approval=self.config.explore_requires_pipeline_approval,
             disk_budget_mb=self.config.disk_budget_mb,
             download_limit_mb=self.config.download_limit_mb,
         )
-        if agent_mode == "explore":
-            task = (
-                "Режим Explore: сначала исследуй данные и вопрос (list_dir, read_file, "
-                "run_python, публичные базы), предложи план и задай вопросы; run_plan "
-                "выполнится только после подтверждения оператора.\n\n" + task
-            )
         profile = self._profile_summary(session_id)
         if profile:
             task = f"{task}\n\nПрофиль данных (посчитан до запуска, используй в отчёте):\n{profile}"
@@ -2463,10 +2501,18 @@ class SessionRunnerService:
         root = {"ref": _plan_reference(stored.get("plan"))}
 
         def pause_before(current: LoopState) -> bool:
-            """Stop at the boundary: the operator asked to (§1.2) or manual preset."""
-            return session_id in self._pause_requested or (
-                hitl.pause_each_step and current.steps > resume_steps
-            )
+            """Stop at the boundary: the operator asked to (§1.2) or manual preset.
+
+            The preset is read from the session fact on every boundary, so the
+            mid-session HITL toggle (spec §3.2) applies from the next step
+            instead of waiting for the next drive.
+            """
+            if session_id in self._pause_requested:
+                return True
+            if current.steps <= resume_steps:
+                return False
+            preset = HITL_PROFILES[hitl_profile_name(self.store, session_id, session)]
+            return preset.pause_each_step
 
         # The plan attempts live under the Nextflow work dir, so a chained step
         # can consume the previous run's published output (read-only: writes
@@ -2705,7 +2751,7 @@ class SessionRunnerService:
             )
         except TranscriptInvalid as exc:
             self.events.publish(session_id, "error", {"code": exc.code, "error": str(exc)})
-            self.store.update_status(session_id, "failed")
+            self._stop_session(session_id, "failed")
             self._cleanup_session(session_id)
             return
         if answers:
@@ -2875,7 +2921,7 @@ class SessionRunnerService:
             self.store.set_pending(
                 session_id, "effect_approval", json.dumps(payload, ensure_ascii=False)
             )
-            self.store.update_status(session_id, "waiting_hitl")
+            self._stop_session(session_id, "waiting_hitl")
             self.events.publish(
                 session_id, "hitl_pending", pending_payload("effect_approval", payload)
             )
@@ -2944,7 +2990,7 @@ class SessionRunnerService:
             self.store.set_pending(
                 session_id, "agent_question", json.dumps(payload, ensure_ascii=False)
             )
-            self.store.update_status(session_id, "waiting_hitl")
+            self._stop_session(session_id, "waiting_hitl")
             self.events.publish(
                 session_id, "hitl_pending", pending_payload("agent_question", payload)
             )
@@ -2977,7 +3023,7 @@ class SessionRunnerService:
                 # Operator pause (spec §1.2): stopped at a step boundary with
                 # the LoopState kept; POST /resume continues the same drive.
                 self._pause_requested.discard(session_id)
-                self.store.update_status(session_id, "paused")
+                self._stop_session(session_id, "paused")
                 return
             content = {
                 "steps": result.steps,
@@ -2986,7 +3032,7 @@ class SessionRunnerService:
             self.store.set_pending(
                 session_id, "agent_step", json.dumps(content, ensure_ascii=False)
             )
-            self.store.update_status(session_id, "waiting_hitl")
+            self._stop_session(session_id, "waiting_hitl")
             self.events.publish(session_id, "hitl_pending", pending_payload("agent_step", content))
             return
         self._persist_agent_state(
@@ -3006,7 +3052,7 @@ class SessionRunnerService:
                     "analysis": attempted or plan_service.active() is not None,
                 },
             )
-            self.store.update_status(session_id, "cancelled")
+            self._stop_session(session_id, "cancelled")
             self._cleanup_session(session_id)
             return
         if result.final is None:
@@ -3082,12 +3128,17 @@ class SessionRunnerService:
         # reproducibility verdict. The answer and the tool chain are the
         # deliverable; the report belongs to a pipeline run.
         if not facts.analysis_performed:
+            # §8.4: the stop states what this session attached, so nothing it
+            # found disappears without a trace -- and it must land BEFORE the
+            # terminal frame: the SPA stops reading the stream on done, so a
+            # summary published after it is never rendered live.
+            self._record_attachment_summary(session_id)
             self.events.publish(
                 session_id,
                 "done",
                 {"status": "done", "analysis": False, "final": result.final},
             )
-            self.store.update_status(session_id, "done")
+            self._stop_session(session_id, "done")
             self._cleanup_session(session_id)
             return
         # S4: the report must exist before the terminal event — a done analysis
@@ -3104,7 +3155,7 @@ class SessionRunnerService:
                     "error": "provenance finalization failed; report unavailable",
                 },
             )
-            self.store.update_status(session_id, "failed")
+            self._stop_session(session_id, "failed")
             self._cleanup_session(session_id)
             return
         # A failed analysis is a failed session, exactly like the graph path:
@@ -3116,7 +3167,7 @@ class SessionRunnerService:
                 "error",
                 {"code": "plan_failed", "error": plan_failure},
             )
-            self.store.update_status(session_id, "failed")
+            self._stop_session(session_id, "failed")
             self._cleanup_session(session_id)
             return
         # Done is a claim about the ledger, not about the answer: every analysis
@@ -3130,14 +3181,18 @@ class SessionRunnerService:
                 "error",
                 {"code": "unverified_run", "error": unverified},
             )
-            self.store.update_status(session_id, "failed")
+            self._stop_session(session_id, "failed")
             self._cleanup_session(session_id)
             return
         self._publish_accept_warnings(session_id)
+        # §8.4: the stop states what this session attached to the corpus, and
+        # it is published before the terminal frame -- a live SSE client stops
+        # reading on done and would never render a summary sent after it.
+        self._record_attachment_summary(session_id)
         self.events.publish(
             session_id, "done", {"status": "done", "analysis": True, "final": result.final}
         )
-        self.store.update_status(session_id, "done")
+        self._stop_session(session_id, "done")
         self._cleanup_session(session_id)
 
     def _persist_plan_root(self, session_id: str, root: tuple[str, int]) -> None:
@@ -3257,6 +3312,119 @@ class SessionRunnerService:
             logger.exception("session %s: corpus disk accounting failed", session_id)
             return None
         return sum(payload_size(entity.payload) for entity in entities)
+
+    def _record_attachment_summary(self, session_id: str) -> None:
+        """Close a stop with what the session attached to the corpus (spec §8.4).
+
+        The summary is written to every home the contract names: the durable
+        ``corpus_summary`` event (the session journal the UI transcript is
+        folded from), an audit line, the provider transcript of the session and
+        the topic it belongs to. What cannot be read becomes the explicit
+        "не удалось зафиксировать" line the contract asks for, never a silent
+        gap; recording never fails the stop.
+
+        Called from :meth:`_stop_session`, so every path a drive stops on --
+        done, failed, cancelled, refused or parked for a human -- records it.
+        """
+        transcript = TranscriptStore(self.store)
+        entries = transcript.load(session_id)
+        try:
+            entities = SqliteCorpusStore(self.store).by_session(session_id)
+        except Exception as exc:  # the summary is evidence, not a gate
+            text = f"не удалось зафиксировать: сводка вложений недоступна ({exc})"
+            self._write_attachment_summary(session_id, text, [], transcript, entries)
+            logger.warning("session %s: %s", session_id, text, exc_info=True)
+            return
+        if not entities and not entries:
+            # A session that never reached its loop (a refused admission, a
+            # missing runtime, the deterministic driver) said nothing and
+            # attached nothing: there is no summary to lose, and a "вложений
+            # нет" line in a journal that has nothing else would be noise.
+            return
+        counts: dict[str, int] = {}
+        for entity in entities:
+            counts[entity.kind] = counts.get(entity.kind, 0) + 1
+        if counts:
+            detail = ", ".join(f"{kind}: {count}" for kind, count in sorted(counts.items()))
+            text = f"Итог сессии: зафиксировано вложений — {len(entities)} ({detail})."
+        else:
+            text = "Итог сессии: вложений в корпус нет."
+        topic_id = (self.store.get_fact(session_id, "topic_id") or {}).get("topic_id")
+        self._write_attachment_summary(
+            session_id,
+            text,
+            [{"id": entity.id, "kind": entity.kind} for entity in entities],
+            transcript,
+            entries,
+            topic_id=str(topic_id) if topic_id else None,
+        )
+
+    def _write_attachment_summary(
+        self,
+        session_id: str,
+        text: str,
+        entities: list[dict[str, str]],
+        transcript: TranscriptStore,
+        entries: list[TranscriptEntry],
+        *,
+        topic_id: str | None = None,
+    ) -> None:
+        """Record one summary: journal, audit, transcript row and topic (§8.4).
+
+        The journal, the audit line and the topic are written once per distinct
+        summary: a manual session stops at every step boundary, and repeating
+        the same line would fill the history with noise instead of evidence.
+        The transcript row is checked against the transcript itself, so a rewind
+        that cut the row away gets it back at the next stop.
+        """
+        try:
+            stored = self.store.get_fact(session_id, "corpus_summary") or {}
+            if stored.get("text") != text:
+                self.events.publish(
+                    session_id,
+                    "corpus_summary",
+                    {"text": text, "topic_id": topic_id, "entities": entities},
+                )
+                self.store.add_audit("agent", "corpus.summary", session_id, text)
+                self.store.set_fact(session_id, "corpus_summary", {"text": text})
+                if topic_id:
+                    set_topic_summary(self.store, topic_id, text)
+            self._append_summary_row(session_id, text, transcript, entries)
+        except Exception:  # evidence of the close, never a reason to fail it
+            logger.exception("session %s: the attachment summary was not recorded", session_id)
+
+    def _append_summary_row(
+        self,
+        session_id: str,
+        text: str,
+        transcript: TranscriptStore,
+        entries: list[TranscriptEntry],
+    ) -> None:
+        """Put the summary in the provider transcript the session already has.
+
+        A session without a transcript (the deterministic driver) has nothing
+        to append to. A transcript that still declares unanswered tool calls is
+        left alone as well: a provider requires the answers right after the
+        call, so a note between them would make the history invalid. The
+        journal and the topic keep the summary either way, and the next stop
+        appends it once the history is whole again.
+        """
+        if not entries or pending_calls(entries):
+            return
+        row = f"{CORPUS_SUMMARY_PREFIX}{text}"
+        if any(entry.content == row for entry in entries):
+            return
+        transcript.append(session_id, TranscriptEntry(role=USER, content=row))
+
+    def _stop_session(self, session_id: str, status: str) -> None:
+        """Record the §8.4 summary and write the status the drive stops at.
+
+        Every stop of a drive -- terminal (done/failed/cancelled/refused) or
+        parked for a human (waiting_hitl/paused) -- goes through here, so the
+        closing summary can never be kept by one path and lost by another.
+        """
+        self._record_attachment_summary(session_id)
+        self.store.update_status(session_id, status)
 
     def _remembered_context(self, session_id: str, task: str) -> str:
         """Memories and the topic's accumulated corpus for the prompt (spec §8.3).
@@ -3664,7 +3832,7 @@ class SessionRunnerService:
         self.store.set_pending(
             session_id, "profile_report", json.dumps(content, ensure_ascii=False)
         )
-        self.store.update_status(session_id, "waiting_hitl")
+        self._stop_session(session_id, "waiting_hitl")
         self.events.publish(session_id, "hitl_pending", pending_payload("profile_report", content))
         logger.info("session %s: profile report waits for the human", session_id)
 
@@ -3681,7 +3849,7 @@ class SessionRunnerService:
             "message": ("сессия не записала runtime: отмените её и создайте заново"),
         }
         self.store.set_pending(session_id, "manual_review", json.dumps(content, ensure_ascii=False))
-        self.store.update_status(session_id, "waiting_hitl")
+        self._stop_session(session_id, "waiting_hitl")
         self.events.publish(session_id, "hitl_pending", pending_payload("manual_review", content))
         logger.info("session %s: no runtime marker - waiting for the human", session_id)
 
@@ -3701,7 +3869,7 @@ class SessionRunnerService:
         }
         self.store.set_fact(session_id, "decision", decision.model_dump(mode="json"))
         self.store.set_pending(session_id, "admission", json.dumps(content, ensure_ascii=False))
-        self.store.update_status(session_id, "waiting_hitl")
+        self._stop_session(session_id, "waiting_hitl")
         self.events.publish(
             session_id,
             "hitl_pending",
@@ -3755,7 +3923,7 @@ class SessionRunnerService:
             return
         self.store.set_fact(session_id, "decision", decision.model_dump(mode="json"))
         self.events.publish(session_id, "done", {"status": "refused"})
-        self.store.update_status(session_id, "refused")
+        self._stop_session(session_id, "refused")
         self._cleanup_session(session_id)
         logger.info("session %s: refused (%s)", session_id, decision.blocked_on or "admission")
 
@@ -3952,11 +4120,15 @@ class SessionRunnerService:
             self._fail_session(session_id, exc)
             return
         # The run mode is a per-session decision (docs/agent-auto.md §4): the
-        # operator picks auto/manual/explore in the composer, the deployment
-        # default only fills a session that carries none.
+        # operator picks auto/explore in the composer, the deployment default
+        # only fills a session that carries none. The per-step stop is the
+        # manual HITL preset (spec §3.2), including a legacy ``manual`` row.
         session = self.store.get_session(session_id) or {}
-        agent_mode = _agent_mode_of(session, self.config.agent_mode)
-        if report is not None and mode == _MODE_START and agent_mode == "manual":
+        if (
+            report is not None
+            and mode == _MODE_START
+            and HITL_PROFILES[hitl_profile_name(self.store, session_id, session)].pause_each_step
+        ):
             self._pause_for_profile(session_id, report)
             return
         # The durable manifest decides the path, on start and on resume alike
@@ -4117,7 +4289,7 @@ class SessionRunnerService:
         """
         if session_id in self._cancelled:
             self.events.publish(session_id, "done", {"status": "cancelled"})
-            self.store.update_status(session_id, "cancelled")
+            self._stop_session(session_id, "cancelled")
             self._cleanup_session(session_id)
             return
         if isinstance(exc, SnapshotChanged):
@@ -4129,7 +4301,7 @@ class SessionRunnerService:
         # Publish BEFORE the terminal status: the SSE stream stops on the
         # status, so the terminal event must already be in the store (§8).
         self.events.publish(session_id, "error", {"error": str(exc)})
-        self.store.update_status(session_id, "failed")
+        self._stop_session(session_id, "failed")
         self._cleanup_session(session_id)
 
     def _sandbox_policy(self, session_id: str) -> Any:
@@ -4175,7 +4347,7 @@ class SessionRunnerService:
         raw_content = pending.get("content")
         content = dict(raw_content) if isinstance(raw_content, Mapping) else {}
         self.store.set_pending(session_id, hitl_type, json.dumps(content, ensure_ascii=False))
-        self.store.update_status(session_id, "waiting_hitl")
+        self._stop_session(session_id, "waiting_hitl")
         self.events.publish(session_id, "hitl_pending", pending_payload(hitl_type, content))
         logger.info("session %s: waiting for HITL approval (type=%s)", session_id, hitl_type)
 
