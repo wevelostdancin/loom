@@ -84,3 +84,38 @@
 - Каждый поток: собственный worktree от чекпоинт-коммита, свой коммит, зелёные целевые тесты.
 - Новые тесты обязательны на каждый дефект (регресс).
 - Не откатывать удаления волн 1–3 (`pilot`, `chains`, `decision`, PTC gate).
+## Статус реализации (2026-11-11, 02:20 MSK)
+
+### Волна 1 (субагенты в отдельных worktree)
+
+| Поток | Коммит | Что закрыто |
+|---|---|---|
+| S1 core-decider | `0f9acf7` | 1 (мультимодальность: `ChatModelDecider.__call__` + возврат инстанса), 2 (Research State через callable system на каждом decide), 6 (упавшая ячейка не прикрепляется), 7 (закрытие гипотезы требует чистого прогона), 8-инвалидация (закрытие сбрасывает critic_review) |
+| S2 execution-env | `1d83fb5` | 16/17 (pin_reference регистрирует новые референсы из workspace), 18 (env-шаг, локальный .nf без docker-профиля, PATH/CONDA_PREFIX), 19 (promote копирует main.nf), 32 (GET /sessions/{id}/corpus) |
+| S3 queue-jobs | `f3821ef` | 5 (running_for_session), 11 (канал ToolBridge на инструмент), 12-finalize (секции research report в report.md), 13 (очередь: только analysis против лимита + dialog headroom), 14 (log_dir у JobRegistry) |
+| S4 webapp | `63a975f` | 21–30 (Composer с режимами, split workbench, карточки гипотез, кликабельные темы/склонения/без дублей, notebook viewer и графики в ленте, шапка отчёта и счётчик артефактов, иконка/легаси-настройки) + зелёная точка-предупреждение + sticky save |
+| S6 prompt | `09802fc` | 9 (notebook_edit/notebook_verify/data_sources/enrichment/supplementary/references/critic/statistics) + трёхуровневый протокол пайплайнов |
+
+### Волна 2 (тиммейт backend-driver)
+
+| Поток | Коммит | Что закрыто |
+|---|---|---|
+| S5 agent-driver | `1bc621f` | 1/2/3 проводка (fallback_models, model_factory, config), 4 (фоновый run_plan паркует ход, не валит сессию), 8 (critic VERDICT PASS/FAIL, гейт на терминальной точке обоих веток Explore), 10 (ядра сессии живут между ходами), 12 (research report для answer-only Explore), 17/18 проводка (workspace в read_roots, env_root) |
+
+### Волна 3 (Lead)
+
+| Коммит | Что |
+|---|---|
+| `0b3733a` | чекпоинт волн 1–3 предыдущей сессии (нужен для worktree) |
+| `50de94a` | 15: дефолтная модель `claude-sonnet-4-6` (EOL 4-5 — 2026-11-30) |
+| `1894c9b` | проводка `env_root` в manifest_driver, `env` в промпте, env в plan identity только когда задан (старые планы сохраняют plan_id) |
+| `03c617c` | красный eval: PlanNotFound (тест открывал не ту БД и терял environment) |
+| `0641c9d` | бейдж Clean Run: метаданные в .ipynb + рендер во вьюере; goal-раунд не стартует при живой фоновой задаче |
+
+### Проверка «механической нарезки» монолита (запрос пользователя)
+
+AST-сравнение старого `runner_service.py` (7e2ca7e) с новыми миксинами (0b3733a):
+107 методов идентичны побайтово (AST), 9 удалены осознанно (PTC gate и admission),
+19 отличаются — и каждое отличие объясняется отдельной волной фич: удаление
+PTC/admission, Research State в промпте, host-детект nf-core, импорт провайдера.
+Нарезка логику не меняла.

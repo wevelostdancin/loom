@@ -82,6 +82,7 @@ from loom.execution.container_runtime import ContainerRuntime, detect, pipeline_
 from loom.execution.models import (
     ExecutionPlan,
     PlanStatus,
+    RunState,
 )
 from loom.execution.service import PlanService, load_reference_entries
 from loom.healing.patterns import recall_failures, record_failure
@@ -1014,7 +1015,15 @@ class AgentMixin(_RunnerBase):
         # provenance, no done gate and no terminal cleanup that would kill the
         # kernels the wake turn needs. The job's on_finished hook continues the
         # session and that turn finalizes from the ledger.
-        if self._jobs.running_for_session(session_id) or plan_service.open_runs():
+        # Only a run that is still EXECUTING parks the turn. An open record in
+        # verified_without_exit_code is waiting for a human accept, not for a
+        # background thread: the done gate must judge it now, not defer it.
+        executing = [
+            record
+            for record in plan_service.open_runs()
+            if record.state in (RunState.PRELAUNCH, RunState.RUNNING)
+        ]
+        if self._jobs.running_for_session(session_id) or executing:
             self._record_attachment_summary(session_id)
             self.events.publish(
                 session_id,
@@ -1863,30 +1872,37 @@ class AgentMixin(_RunnerBase):
         entities gets no report (an empty one would look like a finished
         literature review).
         """
-        corpus = SqliteCorpusStore(self.store).by_session(session_id)
-        if not corpus:
+        try:
+            corpus = SqliteCorpusStore(self.store).by_session(session_id)
+            if not corpus:
+                return None
+            session = self.store.get_session(session_id) or {}
+            artifacts = [
+                {
+                    "path": entity.payload.get("artifact_path"),
+                    "sha256": entity.payload.get("sha256"),
+                }
+                for entity in corpus
+                if entity.kind == "algorithm"
+            ]
+            text = render_research_report(
+                session_id=session_id,
+                question=str(session.get("task_text") or ""),
+                corpus=corpus,
+                artifacts=artifacts,
+                journal_steps=self.store.decisions(session_id),
+            )
+            key = LocalStore(self.config.artifact_root).put_bytes(
+                session_id, "report.md", text.encode("utf-8")
+            )
+            self.store.add_artifact(session_id, "report", key)
+            return key
+        except Exception:
+            # A report is a convenience of the stop, never its precondition: an
+            # unreadable corpus must not turn a finished turn into a crash. The
+            # journal already says the corpus was unreadable.
+            logger.exception("session %s: the research report was not stored", session_id)
             return None
-        session = self.store.get_session(session_id) or {}
-        artifacts = [
-            {
-                "path": entity.payload.get("artifact_path"),
-                "sha256": entity.payload.get("sha256"),
-            }
-            for entity in corpus
-            if entity.kind == "algorithm"
-        ]
-        text = render_research_report(
-            session_id=session_id,
-            question=str(session.get("task_text") or ""),
-            corpus=corpus,
-            artifacts=artifacts,
-            journal_steps=self.store.decisions(session_id),
-        )
-        key = LocalStore(self.config.artifact_root).put_bytes(
-            session_id, "report.md", text.encode("utf-8")
-        )
-        self.store.add_artifact(session_id, "report", key)
-        return key
 
     def _research_state_block(self, session_id: str) -> str:
         """The durable research state injected into this turn's prompt.
