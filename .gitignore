@@ -20,7 +20,7 @@ coverage.xml
 htmlcov/
 
 # uv's local cache (the lockfile is committed on purpose)
-.uv-cache/
+.uv-cache
 uv-cache/
 
 # ------------------------------------------------------------------ tooling
