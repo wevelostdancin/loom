@@ -549,7 +549,7 @@ class NotebookTools:
             notebook,
             # Deliberately not a jupyter_client KernelManager: this manager
             # never starts a kernel, it hands nbclient the sandbox-backed client.
-            km=_SandboxKernelManager(client),  # type: ignore[arg-type]
+            km=_SandboxKernelManager(client),
             timeout=int(timeout_s) + 5,
             allow_errors=True,
             # Timing metadata would make the same experiment byte-different
