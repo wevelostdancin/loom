@@ -26,6 +26,8 @@ from loom.agent.tools.code import CodeTools
 from loom.agent.tools.notebook import NotebookTools
 from loom.core.execution import ExecutionContext
 from loom.core.sandbox import SandboxPolicy
+from loom.provenance.artifacts import ArtifactStore, LocalStore
+from loom.server.store import SessionStore
 
 
 class EchoArgs(ToolArgs):
@@ -55,7 +57,13 @@ def make_env(
     return env_dir
 
 
-def _kernel(tmp_path: Path, *, env_root: Path | None = None):
+def _kernel(
+    tmp_path: Path,
+    *,
+    env_root: Path | None = None,
+    corpus: SessionStore | None = None,
+    artifacts: ArtifactStore | None = None,
+):
     """One run_python tool plus a notebook factory that builds a kernel per notebook."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -96,6 +104,9 @@ def _kernel(tmp_path: Path, *, env_root: Path | None = None):
         sandbox_factory=factory,
         prepare=code.prepare,
         env_root=env_root,
+        corpus=corpus,
+        artifacts=artifacts,
+        session_id="s1",
     )
     return code, notebook, contexts, calls
 
@@ -287,3 +298,32 @@ def test_a_plain_run_is_not_a_clean_run(tmp_path: Path) -> None:
 
     assert result.ok
     assert result.data["clean_run"] is False
+
+
+def test_a_run_with_a_failed_cell_attaches_no_evidence(tmp_path: Path) -> None:
+    """A cell that raised is not evidence, even when earlier output exists."""
+    store = SessionStore(str(tmp_path / "loom.db"))
+    store.create_session("s1", source="interactive")
+    _code, notebook, _contexts, _calls = _kernel(
+        tmp_path, corpus=store, artifacts=LocalStore(tmp_path / "runs")
+    )
+    try:
+        notebook.create({"path": "failed.ipynb"})
+        notebook.edit({"path": "failed.ipynb", "op": "add", "source": "print('partial')\n1/0"})
+        failed = notebook.run_notebook({"path": "failed.ipynb"})
+
+        notebook.create({"path": "clean.ipynb"})
+        notebook.edit({"path": "clean.ipynb", "op": "add", "source": "print('0.42')"})
+        clean = notebook.run_notebook({"path": "clean.ipynb"})
+    finally:
+        notebook.close()
+        store.close()
+
+    assert not failed.ok
+    assert failed.data["clean_run"] is False
+    # The tool result contract stays: the attachment fields are present and
+    # empty, not hidden behind an error.
+    assert failed.data["attached"] == []
+    assert failed.data["attach_error"] is None
+    assert clean.ok
+    assert len(clean.data["attached"]) == 2

@@ -9,7 +9,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -1565,14 +1565,17 @@ class AgentMixin(_RunnerBase):
         *,
         transcript: list[TranscriptEntry] | None = None,
         sink: MessageSink | None = None,
-        system: str | None = None,
+        system: str | Callable[[], str] | None = None,
         stream: bool = True,
     ) -> Any:
         """Bind the configured chat model to the tool schemas of this session.
 
         transcript/sink/system/stream are the delegation seam: a subagent
         needs its own history, its own prompt and no deltas in the parent UI,
-        while the parent keeps the durable transcript and the live stream.
+        while the parent keeps the durable transcript and the live stream. The
+        decider itself is returned, not its bound decide: the loop also hands
+        it the plots a tool drew, and report_images looks for remember_images
+        on that object.
         """
         from loom.agent.model import ChatModelDecider
         from loom.llm.factory import get_llm
@@ -1633,7 +1636,10 @@ class AgentMixin(_RunnerBase):
             model,
             task=task,
             tools=registry.specs(),
-            system=system or self._session_system_prompt(session_id),
+            # A callable, not the prompt of this moment: the research state
+            # moves between turns, so the adapter re-reads it before every
+            # provider call and rebuilds only the derived view.
+            system=system or (lambda: self._session_system_prompt(session_id)),
             cost_of=cost_of,
             on_usage=on_usage,
             transcript=history,
@@ -1645,7 +1651,7 @@ class AgentMixin(_RunnerBase):
             compact_tail_tokens=self.config.agent_compact_tail_tokens,
             prune_tool_chars=self.config.agent_prune_tool_chars,
             summarizer=summarize,
-        ).decide
+        )
 
     def _session_system_prompt(self, session_id: str) -> str:
         """The protocol of this session: research (Explore) or delivery (Auto).
@@ -1670,7 +1676,9 @@ class AgentMixin(_RunnerBase):
         Explore therefore requires one delegate(mode="critic") pass once a
         hypothesis is closed; the verdict is a durable fact, so a restart keeps
         the review and a delivery preset (which never writes hypotheses) is not
-        asked for one.
+        asked for one. A later closure invalidates that fact (update_hypothesis
+        stores a stale verdict), so a review cannot vouch for a hypothesis
+        closed after it.
         """
         try:
             session = self.store.get_session(session_id) or {}
@@ -1684,7 +1692,11 @@ class AgentMixin(_RunnerBase):
             ]
             if not closed:
                 return None
-            if self.store.get_fact(session_id, "critic_review"):
+            # A closure invalidates the previous verdict (update_hypothesis
+            # stores a stale one), so only a fact that still says reviewed
+            # unlocks completion: a new closure needs a fresh review.
+            review = self.store.get_fact(session_id, "critic_review")
+            if review and review.get("reviewed") is not False:
                 return None
             return (
                 "the investigation has closed hypotheses but never faced an independent "

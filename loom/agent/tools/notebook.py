@@ -832,7 +832,10 @@ class NotebookTools:
         images = self._save_figures(notebook, indexes)
         attached: tuple[str, ...] = ()
         attach_error: str | None = None
-        if stdout or results or figures or errors:
+        # Only a run that produced an observation without a failure is
+        # evidence: a cell that raised leaves a partial record whose numbers a
+        # stale kernel may have produced, so it never reaches the corpus.
+        if not errors and (stdout or results or figures):
             attached, attach_error = self._attach(
                 run_id=run_id,
                 relative=relative,

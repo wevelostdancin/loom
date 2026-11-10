@@ -82,6 +82,105 @@ def test_a_hypothesis_moves_only_with_evidence(store: SessionStore) -> None:
     assert note in stored.payload["links"]
 
 
+def _notebook_note(
+    store: SessionStore,
+    *,
+    clean: bool,
+    artifact_path: str = "",
+    run_id: str = "nb-1",
+) -> str:
+    parts = ["notebook lab.ipynb: ran 1 code cell(s)"]
+    if clean:
+        parts.append("clean run (restart & run all)")
+    parts.append("stdout: 0.42")
+    payload: dict[str, object] = {"text": "; ".join(parts), "run_id": run_id}
+    if artifact_path:
+        payload["artifact_path"] = artifact_path
+    return attach_entity(store, "experiment_note", payload, session_id="s1")
+
+
+def test_a_notebook_note_needs_a_clean_run_to_close(store: SessionStore) -> None:
+    hypothesis = _hypothesis(store)
+    stale = _notebook_note(store, clean=False)
+
+    with pytest.raises(ValidationError, match="notebook_verify"):
+        update_hypothesis(
+            store,
+            hypothesis,
+            status="supported",
+            evidence_ids=[stale],
+            statistics=_statistics(),
+            session_id="s1",
+        )
+
+    stored = SqliteCorpusStore(store).get(hypothesis)
+    assert stored is not None and stored.payload["status"] == "open"
+
+    clean = _notebook_note(store, clean=True, run_id="nb-2")
+    result = update_hypothesis(
+        store,
+        hypothesis,
+        status="supported",
+        evidence_ids=[clean],
+        statistics=_statistics(),
+        session_id="s1",
+    )
+
+    assert result["status"] == "supported"
+    # The closure invalidated the critic's verdict: a fresh review is required.
+    assert store.get_fact("s1", "critic_review") == {"reviewed": False, "verdict": "stale"}
+
+
+def test_a_notebook_algorithm_needs_its_clean_run_note(store: SessionStore) -> None:
+    hypothesis = _hypothesis(store)
+    algorithm = attach_entity(
+        store,
+        "algorithm",
+        {
+            "name": "lab",
+            "description": "notebook lab.ipynb",
+            "session_id": "s1",
+            "artifact_path": "art-1",
+            "sha256": "a" * 64,
+        },
+        session_id="s1",
+    )
+
+    with pytest.raises(ValidationError, match="notebook_verify"):
+        update_hypothesis(
+            store,
+            hypothesis,
+            status="refuted",
+            evidence_ids=[algorithm],
+            statistics=_statistics(),
+            session_id="s1",
+        )
+
+    # A clean run of ANOTHER notebook is not the proof of this artifact.
+    other = _notebook_note(store, clean=True, artifact_path="art-2", run_id="nb-2")
+    with pytest.raises(ValidationError, match="notebook_verify"):
+        update_hypothesis(
+            store,
+            hypothesis,
+            status="refuted",
+            evidence_ids=[algorithm, other],
+            statistics=_statistics(),
+            session_id="s1",
+        )
+
+    note = _notebook_note(store, clean=True, artifact_path="art-1", run_id="nb-3")
+    result = update_hypothesis(
+        store,
+        hypothesis,
+        status="refuted",
+        evidence_ids=[algorithm, note],
+        statistics=_statistics(),
+        session_id="s1",
+    )
+
+    assert result["status"] == "refuted"
+
+
 def test_supported_without_evidence_is_refused(store: SessionStore) -> None:
     hypothesis = _hypothesis(store)
 
