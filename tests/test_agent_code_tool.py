@@ -300,6 +300,33 @@ def make_ptc_tools(
     )
 
 
+def test_two_code_tools_in_one_workspace_keep_their_own_channel(tmp_path: Path) -> None:
+    """Two kernels side by side must not share the PTC request/reply FIFOs.
+
+    The channel used to be workspace/.loom-ptc for every CodeTools, so a second
+    kernel wrote into the first one's files and closing one tool deleted the
+    other's channel.
+    """
+    first = make_ptc_tools(tmp_path)
+    second = make_ptc_tools(tmp_path)
+    workspace = tmp_path / "workspace"
+    try:
+        a = first.run({"code": "print(tools.echo(text='a'))"})
+        b = second.run({"code": "print(tools.echo(text='b'))"})
+        channels = [path for path in (workspace / ".loom-ptc").iterdir() if path.is_dir()]
+        assert len(channels) == 2, "each CodeTools owns a channel directory"
+        first.close()  # removes only its own channel
+        after = second.run({"code": "print(tools.echo(text='c'))"})
+    finally:
+        second.close()
+
+    assert a.ok and "echo:a" in a.output
+    assert b.ok and "echo:b" in b.output
+    assert after.ok, after.error
+    assert "echo:c" in after.output
+    assert not any((workspace / ".loom-ptc").glob("*")), "a closed tool leaves no channel"
+
+
 def test_sandbox_code_calls_a_registered_tool(tmp_path: Path) -> None:
     tools = make_ptc_tools(tmp_path)
     try:

@@ -12,6 +12,7 @@ import socket
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 from loom.agent.jobs import JobRegistry
@@ -128,7 +129,13 @@ class SessionRunnerService(ManifestMixin, AgentMixin, OrchestrationMixin):
         # Task 6a (spec §2.5): process-local background jobs; a finished job
         # journals itself and pings the Inbox through the on_done hook, and the
         # on_finished hook wakes the owning session (async compute, no polling).
-        self._jobs = JobRegistry(on_done=self._on_job_done, on_finished=self._on_job_finished)
+        # The durable log_dir keeps every job log and the jobs.json manifest
+        # under the artifact root, so a restart can still explain the jobs.
+        self._jobs = JobRegistry(
+            on_done=self._on_job_done,
+            on_finished=self._on_job_finished,
+            log_dir=Path(self.config.artifact_root) / "jobs",
+        )
         #: Host pipeline capability, probed lazily (a prompt build must not
         #: open a socket every turn).
         self._runtime_capability: ContainerRuntime | None = None

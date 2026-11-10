@@ -43,6 +43,27 @@ def test_process_local_jobs_are_documented() -> None:
     assert "process-local" in jobs_module.__doc__
 
 
+def test_running_for_session_returns_only_live_jobs_of_that_session(tmp_path: Path) -> None:
+    """A session's in-flight jobs: never another session's, never a finished one."""
+    jobs = JobRegistry()
+    first = jobs.start(session_id="s1", command="sleep 1", cwd=tmp_path, timeout_s=30)
+    second = jobs.start(session_id="s1", command="sleep 1", cwd=tmp_path, timeout_s=30)
+    other = jobs.start(session_id="s2", command="sleep 1", cwd=tmp_path, timeout_s=30)
+
+    running = jobs.running_for_session("s1")
+    assert [job.job_id for job in running] == [first.job_id, second.job_id]
+    assert [job.job_id for job in jobs.running_for_session("s2")] == [other.job_id]
+    assert jobs.running_for_session("s3") == []
+
+    # The result is a snapshot: a caller may keep it without touching the registry.
+    running.clear()
+    assert len(jobs.running_for_session("s1")) == 2
+
+    for job in (first, second, other):
+        wait_for_status(jobs, job.job_id)
+    assert jobs.running_for_session("s1") == [], "a finished job is not running any more"
+
+
 def test_background_bash_returns_a_job_id_and_read_job_polls_it(
     tmp_path: Path,
 ) -> None:

@@ -2,11 +2,14 @@
 
 The worker drains the ``queue`` table (§11) FIFO within a priority class:
 interactive sessions (priority 0) before batch sessions (priority 10) —
-a lower number means higher priority. A session is dispatched only while
-``running_count < nextflow.max_concurrent_runs`` (LoomConfig, §9.2); the
-count is derived from the ``sessions`` table (status ``running``), so slots
-are freed as soon as the runner service flips the terminal status
-(``done``/``failed``) or the session parks in ``waiting_hitl`` (§4).
+a lower number means higher priority. A session is dispatched only while fewer
+than ``nextflow.max_concurrent_runs`` (LoomConfig, §9.2) *analysis* sessions
+run (one carrying an analysis.yaml — the compute slots) and the total number of
+running sessions stays below that limit plus the dialog headroom a conversation
+reserves. The counts are derived from the ``sessions`` table (status
+``running``), so slots are freed as soon as the runner service flips the
+terminal status (``done``/``failed``) or the session parks in
+``waiting_hitl`` (§4).
 
 HITL inside a batch session: if ``hitl.approve_*`` are all ``false`` in the
 analysis.yaml, the run is fully autonomous; otherwise the session stops in
@@ -37,7 +40,7 @@ from pydantic import ValidationError
 
 from loom.core.config import LoomConfig
 from loom.registry.loader import AnalysisSpec
-from loom.server.runner_service import SessionRunnerService
+from loom.server.runner_service import _DIALOG_HEADROOM, SessionRunnerService
 from loom.server.store import SessionStore
 
 __all__ = [
@@ -64,6 +67,19 @@ def _max_concurrent_runs(config: LoomConfig) -> int:
     return max(1, config.nextflow.max_concurrent_runs)
 
 
+def _running_sessions(store: SessionStore) -> tuple[int, int]:
+    """The (analysis, total) sessions currently ``running`` (§9.2).
+
+    Only an analysis session (a non-empty analysis.yaml) takes a compute slot:
+    a chat session runs the agent path and occupies the dialog headroom the
+    runner pool already reserves, so counting it against
+    ``max_concurrent_runs`` would let two conversations block a third.
+    """
+    running = store.list_sessions(status="running")
+    analysis = sum(1 for session in running if str(session.get("analysis_yaml") or "").strip())
+    return analysis, len(running)
+
+
 def run_once(store: SessionStore, service: SessionRunnerService, config: LoomConfig) -> bool:
     """Make one dispatch attempt: start the next queued session if a slot is free.
 
@@ -86,7 +102,9 @@ def run_once(store: SessionStore, service: SessionRunnerService, config: LoomCon
     (§9.2).
 
     """
-    if len(store.list_sessions(status="running")) >= _max_concurrent_runs(config):
+    limit = _max_concurrent_runs(config)
+    analysis_running, total_running = _running_sessions(store)
+    if analysis_running >= limit or total_running >= limit + _DIALOG_HEADROOM:
         return False
     session_id = store.dequeue()
     if session_id is None:

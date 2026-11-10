@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import base64
 import binascii
+import shutil
 import struct
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -182,17 +184,26 @@ class CodeTools:
         self._context: ExecutionContext | None = context
         self._owns_context = context is None
         self._bridge: ToolBridge | None = None
+        # The per-tool directory the PTC channel lives in (created by the
+        # bridge's start, removed by close).
+        self._channel_root: Path | None = None
         # Monotonic across run_python calls: a saved plot is a frozen artifact.
         self._plot_index = 0
         if registry is not None:
             # PTC: tools.<name>(...) inside the code goes through the same
             # registry, dispatcher and effect policy as a direct tool call.
-            channel_root = self._policy.workspace or self._workspace
+            sandbox_root = self._policy.workspace or self._workspace
             if self._policy.workspace is None:
                 # The bridge channel must live inside the sandbox write root.
-                self._policy = replace(self._policy, workspace=channel_root)
+                self._policy = replace(self._policy, workspace=sandbox_root)
+            # One channel per tool: two kernels in one workspace (a session REPL
+            # and its notebook kernels, or two sessions) would otherwise share
+            # the request/reply FIFOs and answer each other's calls. The bridge
+            # appends its own ".loom-ptc" name, so the FIFOs sit one level below
+            # this per-tool directory.
+            self._channel_root = Path(sandbox_root) / ".loom-ptc" / uuid.uuid4().hex
             self._bridge = ToolBridge(
-                directory=channel_root,
+                directory=self._channel_root,
                 registry=registry,
                 dispatcher=dispatcher,
                 effect_policy=effect_policy,
@@ -343,3 +354,7 @@ class CodeTools:
             self._context = None
         if self._bridge is not None:
             self._bridge.close()
+            # The bridge removes its own channel directory; the per-tool parent
+            # goes too, so a closed tool leaves no empty tree behind.
+            if self._channel_root is not None:
+                shutil.rmtree(self._channel_root, ignore_errors=True)
