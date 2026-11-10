@@ -9,12 +9,8 @@ const ANALYSIS_TYPES = [
   "rnaseq_de",
   "variant_calling",
   "metagenomics_16s",
-  "metagenomics_assembly",
   "qc_assessment",
   "data_retrieval",
-  "scrnaseq",
-  "epigenomics",
-  "gwas",
 ] as const;
 
 const CHECK_LABELS: Record<string, string> = {
@@ -210,7 +206,7 @@ export function PipelineRequestDialog({
                   id="pipeline-request-name"
                   value={name}
                   onChange={(event) => setName(event.target.value)}
-                  placeholder="nf-core/chipseq"
+                  placeholder="nf-core/rnaseq"
                   autoComplete="off"
                   spellCheck={false}
                   required

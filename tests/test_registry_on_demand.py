@@ -96,17 +96,17 @@ def test_draft_is_not_runnable_but_optional_approved_is(tmp_path: Path) -> None:
 
 
 def test_normalize_pipeline_name_accepts_nfcore_prefix_and_bare_slug() -> None:
-    assert normalize_pipeline_name("nf-core/chipseq") == "chipseq"
-    assert normalize_pipeline_name("chipseq") == "chipseq"
+    assert normalize_pipeline_name("nf-core/rnaseq") == "rnaseq"
+    assert normalize_pipeline_name("rnaseq") == "rnaseq"
     with pytest.raises(ValueError):
         normalize_pipeline_name("nf-core/../evil")
     with pytest.raises(ValueError):
-        normalize_pipeline_name("other/chipseq")
+        normalize_pipeline_name("other/rnaseq")
 
 
 def test_catalog_search_returns_known_pipelines_and_marks_installable_metadata() -> None:
-    matches = search_catalog("chip")
-    assert [entry.slug for entry in matches] == ["chipseq"]
+    matches = search_catalog("sarek")
+    assert [entry.slug for entry in matches] == ["sarek"]
     entry = get_catalog_entry("rnaseq")
     assert entry is not None
     assert entry.analysis_type is AnalysisType.RNASEQ_DE
@@ -116,15 +116,15 @@ def test_catalog_search_returns_known_pipelines_and_marks_installable_metadata()
 def test_request_pipeline_creates_an_optional_draft_not_visible_to_selector(
     tmp_path: Path,
 ) -> None:
-    result = request_pipeline(tmp_path, "nf-core/chipseq", requested_by="tester")
+    result = request_pipeline(tmp_path, "nf-core/rnaseq", requested_by="tester")
 
     spec = load_pipeline(result.path)
-    assert spec.name == "chipseq"
+    assert spec.name == "rnaseq"
     assert spec.tier == "optional"
     assert spec.status == "draft"
-    assert spec.nextflow.pipeline == "nf-core/chipseq"
+    assert spec.nextflow.pipeline == "nf-core/rnaseq"
     assert spec.nextflow.revision
-    assert spec.analysis_type is AnalysisType.EPIGENOMICS
+    assert spec.analysis_type is AnalysisType.RNASEQ_DE
     assert result.checks["catalog"] == "found"
     assert result.checks["revision"] == "pinned"
     assert result.checks["containers"] == "nf-core-managed"
@@ -133,7 +133,7 @@ def test_request_pipeline_creates_an_optional_draft_not_visible_to_selector(
     index = RegistryIndex(tmp_path)
     assert index.entries() == []
     with pytest.raises(ValueError, match="draft"):
-        index.require_runnable("chipseq")
+        index.require_runnable("rnaseq")
 
 
 def test_request_pipeline_requires_a_pinned_revision(tmp_path: Path) -> None:
@@ -147,14 +147,14 @@ def test_request_pipeline_requires_a_pinned_revision(tmp_path: Path) -> None:
 )
 def test_request_pipeline_rejects_a_floating_revision(tmp_path: Path, revision: str) -> None:
     with pytest.raises(ValueError, match="pinned"):
-        request_pipeline(tmp_path, "nf-core/chipseq", revision=revision)
+        request_pipeline(tmp_path, "nf-core/rnaseq", revision=revision)
 
 
 @pytest.mark.parametrize("revision", ["2.0.0", "v2.0.0", "abc1234"])
 def test_request_pipeline_accepts_a_release_tag_or_commit_sha(
     tmp_path: Path, revision: str
 ) -> None:
-    result = request_pipeline(tmp_path, "nf-core/chipseq", revision=revision)
+    result = request_pipeline(tmp_path, "nf-core/rnaseq", revision=revision)
     assert load_pipeline(result.path).nextflow.revision == revision
 
 
@@ -174,9 +174,9 @@ def test_request_pipeline_can_create_an_unverified_draft_with_explicit_metadata(
 
 
 def test_request_pipeline_refuses_duplicates_and_path_traversal(tmp_path: Path) -> None:
-    write_manifest(tmp_path, "chipseq")
+    write_manifest(tmp_path, "rnaseq")
     with pytest.raises(FileExistsError):
-        request_pipeline(tmp_path, "nf-core/chipseq")
+        request_pipeline(tmp_path, "nf-core/rnaseq")
     with pytest.raises(ValueError):
         request_pipeline(tmp_path, "../escape")
 
@@ -222,32 +222,32 @@ def test_request_pipeline_refuses_an_overlapping_organism_variant(
 def test_approve_makes_the_pipeline_explicitly_runnable_but_still_not_selectable(
     tmp_path: Path,
 ) -> None:
-    request_pipeline(tmp_path, "nf-core/chipseq")
+    request_pipeline(tmp_path, "nf-core/rnaseq")
 
-    spec = approve_pipeline(tmp_path, "chipseq", actor="tester")
+    spec = approve_pipeline(tmp_path, "rnaseq", actor="tester")
 
     assert spec.status == "approved"
     assert spec.tier == "optional"
     index = RegistryIndex(tmp_path)
     assert index.entries() == []
-    assert index.require_runnable("chipseq").name == "chipseq"
+    assert index.require_runnable("rnaseq").name == "rnaseq"
 
 
 def test_approve_revalidates_expert_edits_and_leaves_a_bad_draft_in_place(
     tmp_path: Path,
 ) -> None:
-    result = request_pipeline(tmp_path, "nf-core/chipseq")
+    result = request_pipeline(tmp_path, "nf-core/rnaseq")
     payload = yaml.safe_load(result.path.read_text(encoding="utf-8"))
     payload["thresholds"] = {"not_a_metric": 0.9}
     result.path.write_text(yaml.safe_dump(payload), encoding="utf-8")
 
     with pytest.raises(ValueError):
-        approve_pipeline(tmp_path, "chipseq")
+        approve_pipeline(tmp_path, "rnaseq")
     assert yaml.safe_load(result.path.read_text(encoding="utf-8"))["status"] == "draft"
 
 
 def test_explicit_run_refuses_a_draft_at_the_runner_boundary(tmp_path: Path) -> None:
-    request_pipeline(tmp_path, "nf-core/chipseq")
+    request_pipeline(tmp_path, "nf-core/rnaseq")
     config = LoomConfig(
         db_path=str(tmp_path / "loom.db"),
         registry_path=str(tmp_path),
@@ -260,7 +260,7 @@ def test_explicit_run_refuses_a_draft_at_the_runner_boundary(tmp_path: Path) -> 
             config,
             llm=FakeLLM([AIMessage(content="unused")]),
         )
-        analysis = AnalysisSpec(schema_version=1, pipeline="chipseq", session="draft", inputs={})
+        analysis = AnalysisSpec(schema_version=1, pipeline="rnaseq", session="draft", inputs={})
         with pytest.raises(ValueError, match="draft"):
             service._load_context("draft-session", analysis)
     finally:
@@ -269,8 +269,8 @@ def test_explicit_run_refuses_a_draft_at_the_runner_boundary(tmp_path: Path) -> 
 
 def test_runner_reloads_the_registry_on_each_context_load(tmp_path: Path) -> None:
     """A promoted pipeline is visible to a later session without a restart."""
-    request_pipeline(tmp_path, "nf-core/mag")
-    approve_pipeline(tmp_path, "mag")
+    request_pipeline(tmp_path, "nf-core/fastqc")
+    approve_pipeline(tmp_path, "fastqc")
     config = LoomConfig(
         db_path=str(tmp_path / "loom.db"),
         registry_path=str(tmp_path),
@@ -283,16 +283,16 @@ def test_runner_reloads_the_registry_on_each_context_load(tmp_path: Path) -> Non
             config,
             llm=FakeLLM([AIMessage(content="unused")]),
         )
-        analysis = AnalysisSpec(schema_version=1, pipeline="mag", session="reload", inputs={})
+        analysis = AnalysisSpec(schema_version=1, pipeline="fastqc", session="reload", inputs={})
 
         _, before, _, _ = service._load_context("reload-session", analysis)
         assert before is not None and before.selector_visible is False
 
-        promote_pipeline(tmp_path, "mag")
+        promote_pipeline(tmp_path, "fastqc")
 
         _, after, _, registry = service._load_context("reload-session", analysis)
         assert after is not None and after.selector_visible is True
-        assert registry.get("mag").tier == "core"
+        assert registry.get("fastqc").tier == "core"
     finally:
         store.close()
 
@@ -300,12 +300,12 @@ def test_runner_reloads_the_registry_on_each_context_load(tmp_path: Path) -> Non
 def test_promote_is_the_only_step_that_puts_a_pipeline_in_front_of_the_selector(
     tmp_path: Path,
 ) -> None:
-    request_pipeline(tmp_path, "nf-core/chipseq")
+    request_pipeline(tmp_path, "nf-core/rnaseq")
     with pytest.raises(ValueError, match="approved"):
-        promote_pipeline(tmp_path, "chipseq")
+        promote_pipeline(tmp_path, "rnaseq")
 
-    approve_pipeline(tmp_path, "chipseq")
-    spec = promote_pipeline(tmp_path, "chipseq")
+    approve_pipeline(tmp_path, "rnaseq")
+    spec = promote_pipeline(tmp_path, "rnaseq")
 
     assert spec.tier == "core"
-    assert RegistryIndex(tmp_path).entries()[0].name == "chipseq"
+    assert RegistryIndex(tmp_path).entries()[0].name == "rnaseq"

@@ -15,7 +15,7 @@ Rewritten from Biomni's ``agent/a1.py:1098-1143`` (tech-spec §2.3):
 
 SYSTEM_PROMPT = """You are an agro/biotech research assistant assigned with the task of problem-solving.
 You work with plant, crop and agrobiotech data and analyses: RNA-seq differential
-expression, metagenomics (16S amplicon profiling), GWAS, phenotyping, soil and
+expression, metagenomics (16S amplicon profiling), phenotyping, soil and
 pathogen assays, and similar computational biology workflows.
 To achieve this, you will be using an interactive coding environment equipped with
 a variety of tool functions, data, and software to assist you throughout the process.
@@ -80,7 +80,7 @@ at the same time. Do not respond with messages without any tags. No empty messag
 PIPELINE REGISTRY
 =================
 You have access to a registry of pre-defined analysis pipelines (for example:
-RNA-seq differential expression, 16S metagenomics profiling, GWAS). Your workflow
+RNA-seq differential expression, 16S metagenomics profiling). Your workflow
 for pipeline-based tasks:
 1. Select the pipeline that fits the task from the registry.
 2. Prepare its parameters according to the parameter descriptions in the registry.

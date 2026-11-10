@@ -17,11 +17,11 @@ SHIPPED = Path(__file__).resolve().parents[1] / "pipelines"
 
 def test_minimal_scaffold_validates_and_explains_itself(tmp_path):
     manifest = scaffold_pipeline(
-        "demo-gwas", analysis_type=AnalysisType.GWAS, pipelines_dir=tmp_path
+        "demo-rnaseq", analysis_type=AnalysisType.RNASEQ_DE, pipelines_dir=tmp_path
     )
     spec = load_pipeline(manifest)
-    assert spec.name == "demo-gwas"
-    assert spec.analysis_type is AnalysisType.GWAS
+    assert spec.name == "demo-rnaseq"
+    assert spec.analysis_type is AnalysisType.RNASEQ_DE
     # A fresh scaffold is not trusted yet: no selector visibility, no runs.
     assert spec.tier == "optional"
     assert spec.status == "draft"
@@ -49,18 +49,22 @@ def test_scaffold_inherits_the_reviewed_pin_and_thresholds(tmp_path):
 
 
 def test_scaffold_refuses_to_overwrite_without_force(tmp_path):
-    manifest = scaffold_pipeline("keep-me", analysis_type=AnalysisType.GWAS, pipelines_dir=tmp_path)
+    manifest = scaffold_pipeline(
+        "keep-me", analysis_type=AnalysisType.RNASEQ_DE, pipelines_dir=tmp_path
+    )
     with pytest.raises(FileExistsError, match="--force"):
-        scaffold_pipeline("keep-me", analysis_type=AnalysisType.GWAS, pipelines_dir=tmp_path)
+        scaffold_pipeline("keep-me", analysis_type=AnalysisType.RNASEQ_DE, pipelines_dir=tmp_path)
     scaffold_pipeline(
-        "keep-me", analysis_type=AnalysisType.GWAS, pipelines_dir=tmp_path, force=True
+        "keep-me", analysis_type=AnalysisType.RNASEQ_DE, pipelines_dir=tmp_path, force=True
     )
     assert load_pipeline(manifest).name == "keep-me"
 
 
 def test_scaffold_rejects_an_invalid_slug(tmp_path):
     with pytest.raises(ValueError):
-        scaffold_pipeline("Not A Slug", analysis_type=AnalysisType.GWAS, pipelines_dir=tmp_path)
+        scaffold_pipeline(
+            "Not A Slug", analysis_type=AnalysisType.RNASEQ_DE, pipelines_dir=tmp_path
+        )
 
 
 def test_cli_creates_the_manifest_and_reports_next_steps(tmp_path):
@@ -77,9 +81,9 @@ def test_cli_creates_the_manifest_and_reports_next_steps(tmp_path):
 
 
 def test_cli_reports_an_existing_manifest_instead_of_a_traceback(tmp_path):
-    scaffold_pipeline("taken", analysis_type=AnalysisType.GWAS, pipelines_dir=tmp_path)
+    scaffold_pipeline("taken", analysis_type=AnalysisType.RNASEQ_DE, pipelines_dir=tmp_path)
     result = CliRunner().invoke(
-        app, ["pipeline", "new", "taken", "--analysis-type", "gwas", "--dir", str(tmp_path)]
+        app, ["pipeline", "new", "taken", "--analysis-type", "rnaseq_de", "--dir", str(tmp_path)]
     )
     assert result.exit_code == 1
     assert "--force" in result.output

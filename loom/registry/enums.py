@@ -13,13 +13,9 @@ class AnalysisType(StrEnum):
 
     RNASEQ_DE = "rnaseq_de"
     METAGENOMICS_16S = "metagenomics_16s"
-    METAGENOMICS_ASSEMBLY = "metagenomics_assembly"
     VARIANT_CALLING = "variant_calling"
-    GWAS = "gwas"
     QC_ASSESSMENT = "qc_assessment"
     DATA_RETRIEVAL = "data_retrieval"
-    SCRNA_SEQ = "scrnaseq"
-    EPIGENOMICS = "epigenomics"
     #: Bacterial isolate assembly (bacass) and its functional screening
     #: (funcscan) are not metagenomics: the data is one genome, not a community.
     GENOME_ASSEMBLY = "genome_assembly"
@@ -33,4 +29,4 @@ class AnalysisType(StrEnum):
     #: funannotate, roary): метрик и порогов не заводим.
     GENOME_ANNOTATION = "genome_annotation"
     PAN_GENOME = "pan_genome"
-    # расширяется по карте разнообразия; пайплайн ссылается только на enum
+    # новый тип добавляется вместе с первым пайплайном; пайплайн ссылается только на enum

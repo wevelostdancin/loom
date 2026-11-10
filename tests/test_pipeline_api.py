@@ -32,27 +32,27 @@ def client(tmp_path: Path, registry: Path) -> TestClient:
 def test_catalog_lists_known_nfcore_pipelines_and_marks_installed(
     client: TestClient,
 ) -> None:
-    response = client.get("/pipelines/catalog", params={"q": "chip"})
+    response = client.get("/pipelines/catalog", params={"q": "sarek"})
     assert response.status_code == 200
     entries = response.json()["entries"]
-    assert [entry["slug"] for entry in entries] == ["chipseq"]
-    assert entries[0]["name"] == "nf-core/chipseq"
+    assert [entry["slug"] for entry in entries] == ["sarek"]
+    assert entries[0]["name"] == "nf-core/sarek"
     assert entries[0]["installed"] is False
 
     full = client.get("/pipelines/catalog").json()["entries"]
     by_slug = {entry["slug"]: entry for entry in full}
-    assert by_slug["chipseq"]["installed"] is False
+    assert by_slug["sarek"]["installed"] is False
 
 
 def test_request_creates_a_draft_that_is_not_selector_visible(client: TestClient) -> None:
     response = client.post(
         "/pipelines/requests",
-        json={"name": "nf-core/chipseq", "organism_scope": ["Triticum_aestivum"]},
+        json={"name": "nf-core/rnaseq", "organism_scope": ["Triticum_aestivum"]},
     )
 
     assert response.status_code == 201, response.text
     body = response.json()
-    assert body["entry"]["name"] == "chipseq"
+    assert body["entry"]["name"] == "rnaseq"
     assert body["entry"]["tier"] == "optional"
     assert body["entry"]["status"] == "draft"
     assert body["entry"]["state"] == "draft"
@@ -69,7 +69,7 @@ def test_request_creates_a_draft_that_is_not_selector_visible(client: TestClient
     assert body["warnings"]
 
     listed = client.get("/pipelines").json()["entries"]
-    assert {entry["name"]: entry for entry in listed}["chipseq"]["status"] == "draft"
+    assert {entry["name"]: entry for entry in listed}["rnaseq"]["status"] == "draft"
 
 
 def test_listing_reports_an_explicit_state_for_every_manifest(client: TestClient) -> None:
@@ -82,9 +82,9 @@ def test_listing_reports_an_explicit_state_for_every_manifest(client: TestClient
 
 
 def test_catalog_marks_a_requested_pipeline_as_installed(client: TestClient) -> None:
-    client.post("/pipelines/requests", json={"name": "nf-core/chipseq"})
+    client.post("/pipelines/requests", json={"name": "nf-core/rnaseq"})
     entries = client.get("/pipelines/catalog").json()["entries"]
-    assert {entry["slug"]: entry for entry in entries}["chipseq"]["installed"] is True
+    assert {entry["slug"]: entry for entry in entries}["rnaseq"]["installed"] is True
 
 
 def test_request_rejects_duplicates_bad_names_and_unpinned_revisions(
@@ -119,36 +119,36 @@ def test_unknown_pipeline_can_be_drafted_with_explicit_metadata(client: TestClie
 
 
 def test_approve_then_promote_is_the_selector_gate(client: TestClient) -> None:
-    client.post("/pipelines/requests", json={"name": "nf-core/chipseq"})
+    client.post("/pipelines/requests", json={"name": "nf-core/rnaseq"})
 
-    approved = client.post("/pipelines/chipseq/approve")
+    approved = client.post("/pipelines/rnaseq/approve")
     assert approved.status_code == 200, approved.text
     assert approved.json()["entry"]["status"] == "approved"
     assert approved.json()["entry"]["state"] == "executable"
     assert approved.json()["entry"]["selector_visible"] is False
 
-    promoted = client.post("/pipelines/chipseq/promote")
+    promoted = client.post("/pipelines/rnaseq/promote")
     assert promoted.status_code == 200, promoted.text
     assert promoted.json()["entry"]["tier"] == "core"
     assert promoted.json()["entry"]["selector_visible"] is True
 
     # The selector prompt is rebuilt from the registry and now contains it.
     listed = client.get("/pipelines").json()["entries"]
-    assert {entry["name"]: entry for entry in listed}["chipseq"]["selector_visible"] is True
+    assert {entry["name"]: entry for entry in listed}["rnaseq"]["selector_visible"] is True
 
     audit = client.app.state.store.list_audit(limit=20)
     actions = {(row["action"], row["detail"]) for row in audit}
-    assert ("pipeline.request", "name=chipseq revision=2.0.0") in actions
-    assert ("pipeline.approve", "name=chipseq") in actions
-    assert ("pipeline.promote", "name=chipseq") in actions
+    assert ("pipeline.request", "name=rnaseq revision=3.27.0") in actions
+    assert ("pipeline.approve", "name=rnaseq") in actions
+    assert ("pipeline.promote", "name=rnaseq") in actions
 
 
 def test_mutation_state_errors_are_explicit(client: TestClient) -> None:
     assert client.post("/pipelines/missing/approve").status_code == 404
     assert client.post("/pipelines/qc-fastq/approve").status_code == 409
 
-    client.post("/pipelines/requests", json={"name": "nf-core/chipseq"})
-    assert client.post("/pipelines/chipseq/promote").status_code == 409
+    client.post("/pipelines/requests", json={"name": "nf-core/rnaseq"})
+    assert client.post("/pipelines/rnaseq/promote").status_code == 409
 
 
 def test_registry_mutations_require_authentication(tmp_path: Path, registry: Path) -> None:
@@ -159,4 +159,4 @@ def test_registry_mutations_require_authentication(tmp_path: Path, registry: Pat
     )
     client = TestClient(create_app(config))
     assert client.get("/pipelines/catalog").status_code == 401
-    assert client.post("/pipelines/requests", json={"name": "nf-core/chipseq"}).status_code == 401
+    assert client.post("/pipelines/requests", json={"name": "nf-core/rnaseq"}).status_code == 401

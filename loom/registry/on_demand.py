@@ -33,9 +33,7 @@ from loom.registry.loader import PipelineSpec
 
 _PINNED_REVISION_RE = re.compile(r"^(?:v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?|[0-9a-f]{7,40})$")
 _FLOATING_REVISIONS = frozenset({"latest", "main", "master", "dev", "develop", "head"})
-_NO_REFERENCE_TYPES = frozenset(
-    {AnalysisType.QC_ASSESSMENT, AnalysisType.DATA_RETRIEVAL, AnalysisType.METAGENOMICS_ASSEMBLY}
-)
+_NO_REFERENCE_TYPES = frozenset({AnalysisType.QC_ASSESSMENT, AnalysisType.DATA_RETRIEVAL})
 
 
 class PipelineStateError(ValueError):
