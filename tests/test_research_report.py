@@ -158,6 +158,20 @@ def test_numbers_reference_artifact_and_journal_step() -> None:
     assert "journal step 7" in experiments
 
 
+def test_numbers_reference_run_when_note_carries_only_run_id() -> None:
+    """A note validated by run_id alone (corpus §7.1) still cites its run."""
+    note = _entity(
+        "experiment_note",
+        {"text": "mean root length 12.5 cm across 3 replicates", "run_id": "nb-7"},
+    )
+    text = _report([note])
+
+    experiments = _section(text, "## Эксперименты")
+    assert "12.5" in experiments
+    assert "run nb-7" in experiments
+    assert "not recorded" not in experiments
+
+
 def test_no_verdict_claimed() -> None:
     paper = _paper()
     text = _report(
