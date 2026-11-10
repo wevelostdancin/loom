@@ -137,6 +137,21 @@ def test_a_delegated_run_cannot_delegate_again() -> None:
     assert "memory_add" in NEVER_DELEGATED
 
 
+def test_a_research_child_cannot_queue_promotion_proposals() -> None:
+    """promote declares READ; a recon child must not queue operator decisions."""
+    from loom.agent.tools.research import NEVER_DELEGATED, ResearchTools
+
+    parent = _parent()
+    parent.register(_tool("promote", ToolEffect.READ))
+    tools = ResearchTools(model_factory=lambda: None, registry=parent)
+
+    child = tools._child_registry(None)
+
+    assert "promote" in NEVER_DELEGATED
+    assert "promote" not in child.all()
+    assert "read_file" in child.all()
+
+
 def test_the_model_cannot_ask_for_an_unbounded_run() -> None:
     import pytest as pytest_module
     from pydantic import ValidationError

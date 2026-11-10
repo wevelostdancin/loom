@@ -43,7 +43,9 @@ CHILD_COMPUTE_TOOLS = frozenset({"run_python"})
 #: child registry gets a depth-scoped instance (see ``_child_registry``) — and
 #: the rest mutate durable state (memory, skills, todos) or block on an
 #: operator nobody is waiting for while the parent believes it only read.
-NEVER_DELEGATED = frozenset({"subagent", "ask_user", "todo_write", "skill_write", "memory_add"})
+#: "promote" declares READ but records a HITL proposal: a recon child that
+#: inherited it could queue human decisions the parent never asked for.
+NEVER_DELEGATED = frozenset({"subagent", "ask_user", "todo_write", "skill_write", "memory_add", "promote"})
 #: Deepest allowed delegation: the root plus two nested research levels.
 MAX_DEPTH = 2
 #: Hard ceiling of one research run, whatever the model asked for.

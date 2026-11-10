@@ -53,6 +53,9 @@ FORBIDDEN_TOOLS = frozenset(
         # Research delegation carries a depth counter; a plain subagent's child
         # registry is built from the root registry and carries none.
         "delegate_research",
+        # corpus_add writes durable entities/audit facts: a plain subagent is a
+        # read-only recon run and must not mutate the corpus.
+        "corpus_add",
         "write_file",
         "edit_file",
     }

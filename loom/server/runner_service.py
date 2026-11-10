@@ -78,6 +78,7 @@ from loom.agent.tools.knowledge import SkillTools
 from loom.agent.tools.network import NetworkTools
 from loom.agent.tools.notebook import NotebookTools
 from loom.agent.tools.pipeline import PipelineTools
+from loom.agent.tools.promote import PromoteTools
 from loom.agent.tools.references import ReferenceTools
 from loom.agent.tools.research import ResearchTools
 from loom.agent.tools.run_tool import CliTools
@@ -2587,6 +2588,15 @@ class SessionRunnerService:
         WorkspaceFiles(workspace, read_roots=read_roots).register(registry)
         SkillTools(skills).register(registry)
         registry.register(make_skill_write_tool(self.skills_service()))
+        # Promotion is the one mandatory human decision of the research loop
+        # (spec §11): the tool records a pending proposal, the API endpoint
+        # writes the skill/manifest after a human approves it.
+        PromoteTools(
+            store=self.store,
+            session_id=session_id,
+            skills_root=self.config.skills_path,
+            registry_root=self.config.registry_path,
+        ).register(registry)
         MemoryTools(self.store).register(registry)
         # The research memory of the session (spec §8): a claim always names its
         # paper and locator, an algorithm its artifact sha256, a note its run.
