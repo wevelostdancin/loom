@@ -159,7 +159,7 @@ def pending_to_card(pending: Mapping[str, Any] | None) -> HitlCard | None:
     if hitl_type == "pipeline_choice":
         candidates = [str(c) for c in (content or {}).get("candidates") or []]
         task = (content or {}).get("task") or ""
-        body_lines = ["Уверенность selector'а ниже порога — выберите пайплайн:", ""]
+        body_lines = ["Выберите пайплайн из короткого списка:", ""]
         body_lines += [f"{index}. `{name}`" for index, name in enumerate(candidates, start=1)]
         if task:
             body_lines += ["", f"> Задача: {task}"]

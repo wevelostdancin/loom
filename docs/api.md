@@ -255,7 +255,7 @@ never makes it selectable automatically; approval and promotion are two separate
 | PATCH | `/skills/{name}` | `{"enabled": false}` — hide from the agent without deleting |
 | DELETE | `/skills/{name}` | move a user skill to `.trash` |
 
-`POST /sessions/{id}/approve` carries the gate-specific body: a selector fallback needs
+`POST /sessions/{id}/approve` carries the gate-specific body: a pipeline choice needs
 `{"pipeline": "<name>"}`, and accepting a run whose exit code was lost needs
 `{"accept_unverified_exit": true}` (the API refuses a bare approve). Approving an `interrupted_run`
 pause is refused while its launch record says the process is live or unattributable.
@@ -271,7 +271,7 @@ exactly one of:
 {"analysis_yaml": "schema_version: 1\npipeline: qc-fastq\n..."}
 ```
 
-The selector path is driven by `pipeline: null` in the manifest **plus** `task_text`; the task is not a
+The agent path is driven by `pipeline: null` in the manifest **plus** `task_text`; the task is not a
 YAML field. Invalid manifests are rejected synchronously with `422`.
 
 ### Agent run mode and the HITL preset

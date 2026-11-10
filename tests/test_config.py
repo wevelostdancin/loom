@@ -33,7 +33,6 @@ class TestLoomConfigDefaults:
             "approve_params": False,
             "approve_conclusion": False,
         }
-        assert config.selector_confidence_threshold == 0.67
 
     def test_to_dict_contains_nextflow(self):
         config = LoomConfig()
@@ -64,7 +63,6 @@ class TestLoomConfigDefaults:
 
         assert d["api_token_set"] is False
         assert d["hitl_defaults"]["approve_plan"] is False
-        assert d["selector_confidence_threshold"] == 0.67
 
 
 class TestLoomConfigEnvOverrides:

@@ -1,16 +1,14 @@
-"""Pipeline selector: LLM classification + fallback (tech-spec §7, plan §2 WP1).
+"""Pipeline selector: deterministic keyword ranking and the HITL shortlist (§7).
 
 Public API:
 
-- :func:`select_pipeline` — self-consistency LLM classification of a
-  natural-language task against the registry;
-- :class:`Selection` — its outcome (pipeline / confidence / candidates /
-  rationale);
-- :func:`build_candidates`, :func:`build_fallback` — top-3 shortlist and the
-  ``hitl_pending`` structure for the human pipeline choice.
+- :func:`build_candidates` — top-3 keyword shortlist of registry pipelines for
+  a natural-language task;
+- :func:`build_fallback` — the ``hitl_pending`` structure for the human
+  pipeline choice;
+- :func:`candidate_details` — per-candidate readiness warnings for that card.
 """
 
-from loom.selector.classifier import NUM_SAMPLES, Selection, select_pipeline
 from loom.selector.fallback import (
     FALLBACK_LIMIT,
     build_candidates,
@@ -20,10 +18,7 @@ from loom.selector.fallback import (
 
 __all__ = [
     "FALLBACK_LIMIT",
-    "NUM_SAMPLES",
-    "Selection",
     "build_candidates",
     "build_fallback",
     "candidate_details",
-    "select_pipeline",
 ]

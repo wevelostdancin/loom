@@ -98,20 +98,12 @@ class LoomConfig:
         }
     )
 
-    # Selector confidence threshold (WP1): below this → top-3 fallback for HITL.
-    selector_confidence_threshold: float = 0.67
-
     # Bounded context (plan §1.1): the generate loop prunes the message
     # history deterministically — the last ``context_recent_turns`` messages
     # stay verbatim, older messages collapse to digests bounded by
     # ``context_max_observation_chars`` (no LLM summarization call).
     context_recent_turns: int = 3
     context_max_observation_chars: int = 800
-
-    # Selector first pass (plan §1.3): 1 LLM sample by default; a valid
-    # registry name is accepted directly, only a null/invalid answer
-    # escalates to the full NUM_SAMPLES self-consistency vote.
-    selector_first_pass_samples: int = 1
 
     # Agent-only answer path (temporary TRUST/SAFETY escape hatch, §7): when
     # the selector concludes that NO pipeline fits the task (an explicit
@@ -635,8 +627,6 @@ class LoomConfig:
             "llm": self.llm,
             "temperature": self.temperature,
             "hitl_defaults": dict(self.hitl_defaults),
-            "selector_confidence_threshold": self.selector_confidence_threshold,
-            "selector_first_pass_samples": self.selector_first_pass_samples,
             "context_recent_turns": self.context_recent_turns,
             "context_max_observation_chars": self.context_max_observation_chars,
             "registry_path": self.registry_path,

@@ -1,9 +1,9 @@
-# eval_selector — offline selector accuracy benchmark (T13, WP9)
+# eval_selector — selector accuracy benchmark (T13, WP9)
 
-Measures top-1 accuracy of the OFFLINE selector path:
-[`build_candidates()`](../../loom/selector/fallback.py) — the keyword ranking
-that [`select_pipeline()`](../../loom/selector/classifier.py) returns as its
-top-3 `candidates` on low confidence. No LLM, no network.
+Measures top-1 accuracy of the selector:
+[`build_candidates()`](../../loom/selector/fallback.py) — the deterministic
+keyword ranking behind the top-3 `candidates` of the human pipeline choice.
+No LLM, no network.
 
 ## Layout
 
@@ -19,7 +19,7 @@ task: "Run differential expression analysis on my rice RNA-seq counts matrix."
 expected_pipeline: rnaseq-de-rice
 ```
 
-`expected_pipeline` is what the offline selector can actually achieve — the
+`expected_pipeline` is what the selector can actually achieve — the
 cases were verified locally (accuracy 24/24 = 1.000, threshold 0.8).
 
 ## Run

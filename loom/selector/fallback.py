@@ -1,11 +1,8 @@
-"""Top-3 candidate fallback for uncertain pipeline selection (§7, plan §2 WP1).
+"""Top-3 candidate shortlist for the human pipeline choice (§7).
 
-When the LLM classifier cannot agree on a pipeline (see
-[loom/selector/classifier.py](loom/selector/classifier.py)), the human chooses
-from a shortlist. The shortlist is ranked by a simple keyword heuristic over
-``input_types`` / ``analysis_type`` / description tokens mentioned in the
-task; ties fall back to the registry order (``RegistryIndex.entries()`` is
-sorted by name).
+The shortlist is ranked by a simple keyword heuristic over ``input_types`` /
+``analysis_type`` / description tokens mentioned in the task; ties fall back to
+the registry order (``RegistryIndex.entries()`` is sorted by name).
 
 The :func:`build_fallback` structure is what goes into
 ``AgentState.hitl_pending`` and the ``hitl_pending`` store table (§11) —

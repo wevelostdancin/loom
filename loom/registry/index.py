@@ -205,19 +205,6 @@ class RegistryIndex:
         """Selector-visible summaries filtered by the centralized enum (§6.4)."""
         return [e for e in self.entries() if e.analysis_type == analysis_type]
 
-    def summary_for_llm(self) -> str:
-        """Compact text representation of the curated core registry for the selector.
-
-        One line per pipeline: ``name + analysis_type + description +
-        input_types`` — exactly the fields the selector classifies on (§7).
-        """
-        lines = [
-            f"- {e.name} ({e.analysis_type.value}): {e.description} "
-            f"inputs: {', '.join(e.input_types)}"
-            for e in self.entries()
-        ]
-        return "\n".join(lines)
-
 
 __all__ = [
     "PIPELINE_FILENAME",

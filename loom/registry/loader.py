@@ -178,7 +178,7 @@ class PipelineSpec(BaseModel):
 
     @property
     def selector_visible(self) -> bool:
-        """Whether the LLM selector may choose this pipeline."""
+        """Whether the selector may choose this pipeline."""
         return self.tier == "core" and self.status == "approved"
 
     @property

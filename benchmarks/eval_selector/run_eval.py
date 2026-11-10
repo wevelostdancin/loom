@@ -1,11 +1,10 @@
-"""Offline selector accuracy eval (T13, WP9).
+"""Selector accuracy eval (T13, WP9).
 
-Runs the keyword-based fallback selector —
+Runs the deterministic keyword selector —
 [build_candidates](loom/selector/fallback.py) — over YAML task → pipeline
-cases and gates on top-1 accuracy. This is the OFFLINE path of the selector:
-[select_pipeline](loom/selector/classifier.py) returns exactly this ranking
-as its top-3 ``candidates`` when the LLM is not confident, so no LLM and no
-network access is involved.
+cases and gates on top-1 accuracy. It is the same ranking behind the top-3
+``candidates`` of the human pipeline choice, so no LLM and no network access
+is involved.
 
 Case format — one YAML file per case under ``benchmarks/eval_selector/cases/``:
 
@@ -102,7 +101,7 @@ def evaluate(cases: list[dict], index: RegistryIndex) -> tuple[int, list[tuple]]
 def main(argv: list[str] | None = None) -> int:
     """Run the eval gate: print per-case results and the accuracy verdict."""
     parser = argparse.ArgumentParser(
-        description="Offline selector accuracy eval (top-1 of build_candidates)."
+        description="Selector accuracy eval (top-1 of build_candidates)."
     )
     parser.add_argument("--cases-dir", type=Path, default=CASES_DIR)
     parser.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)

@@ -90,8 +90,9 @@ means adding a registry entry, not rewriting the core.
 Loom is an internal laboratory platform for running bioinformatics analyses with the same rigour every
 time. One request produces one recorded run:
 
-1. **Select** — the LLM classifier picks a pipeline from the curated registry, with a keyword fallback
-   and a human-in-the-loop (HITL) escape hatch; an explicit pipeline can bypass selection entirely.
+1. **Select** — an explicit pipeline comes from the manifest; a `pipeline: null` request becomes an
+   agent conversation that picks from the curated registry. The selector package provides a
+   deterministic keyword shortlist (top-3) for a human pipeline choice (HITL).
 2. **Plan** — the run is planned and its parameters are validated against the pipeline's declared
    schema.
 3. **Run** — the pipeline executes through Nextflow (shell-free `subprocess` with an argument list and
@@ -106,7 +107,7 @@ Two contracts keep the evidence honest:
 | Mode | Input | Guarantee |
 |---|---|---|
 | **Reproduce** | `analysis.yaml` with an explicit pipeline | authoritative verdict, RO-Crate and audit trail |
-| **Explore** | natural-language task (or a manifest) | no reproducibility verdict; the selector's choice is confirmed by a human before compute |
+| **Explore** | natural-language task (or a manifest) | no reproducibility verdict; the agent's plan is confirmed by a human before compute |
 
 Colleagues who do not need an account receive expiring read-only share links or a portable export zip.
 
@@ -142,7 +143,7 @@ was started.
 | Component | Responsibility |
 |---|---|
 | **Agent core** (`loom/agent`, `loom/core`) | Tool-calling loop, deterministic plan driver, context and observations, sandboxed code execution |
-| **Selector** (`loom/selector`) | LLM classifier, confidence escalation, keyword fallback, agent-only answer path |
+| **Selector** (`loom/selector`) | deterministic keyword ranking and the top-3 shortlist for the HITL pipeline choice |
 | **Explore** (`loom/explore`, `loom/intake`, `loom/chains`) | pilot contracts: data profile, sequence compatibility, typed chain execution |
 | **Decision** (`loom/decision`, `loom/registry/attestation.py`) | ExecutionPlan, admission gate (auto/ask/refuse), immutable capability attestation |
 | **Registry** (`loom/registry`) | pipeline and paper manifests, lifecycle tiers, reference registry, discovery catalog |
@@ -164,7 +165,7 @@ was started.
 - One durable execution core: the agent plan, explicit chains, single pipelines, QC preflight,
   healing and reproduce all compile to a typed plan and run through one write-ahead executor
   (`run_plan` / `read_run`), with restart recovery, a durable transcript and a facts-first report.
-- LLM pipeline selector with confidence escalation, keyword fallback and an agent-only answer path.
+- Deterministic keyword pipeline shortlist (top-3 candidates) for the human pipeline choice; no LLM in the selector.
 - Curated registry of five core pipelines (see [Pipeline registry](#pipeline-registry)).
 - Shell-free Nextflow runner with pydantic parameter validation.
 - Durable SQLite store (WAL), queue worker and batch API.
@@ -738,7 +739,7 @@ it is a code-level setting, not an environment variable.
 | `LOOM_SHARE_TTL_DAYS` | default read-only share link lifetime (1–30) | `7` |
 | `LOOM_HITL_REMINDER_HOURS` / `LOOM_HITL_TIMEOUT_HOURS` | HITL inbox escalation thresholds | `2` / `24` |
 | `LOOM_HITL_AUTO_CANCEL_HOURS` | cancel overdue waits in the worker (0 = off) | off |
-| `LOOM_EXPLORE_REQUIRE_APPROVAL` | explore mode always confirms the selector's pipeline | `true` |
+| `LOOM_EXPLORE_REQUIRE_APPROVAL` | explore mode always confirms the plan before compute | `true` |
 | `LOOM_DEMO_PATH` | synthetic demo fixture | `./examples/synthetic-rnaseq` |
 
 ### Sandbox and QC
@@ -807,8 +808,8 @@ The run contract is fixed at session creation:
 
 - **Reproduce** — the request carries an `analysis.yaml` with an explicit pipeline. Loom does not
   choose anything; the verdict is authoritative.
-- **Explore** — the request is a natural-language task (optionally with a manifest). The selector picks
-  a pipeline, a human confirms it before compute, and no reproducibility verdict is issued.
+- **Explore** — the request is a natural-language task (optionally with a manifest). The agent picks
+  a pipeline, a human confirms the plan before compute, and no reproducibility verdict is issued.
 
 A report always starts with a trust banner; the verdict event carries `authoritative: true|false`.
 The UI names the two contracts by what they guarantee — «Авторитетно» and «Без вердикта» — and the
@@ -863,7 +864,7 @@ Every `pipeline.yaml` carries two lifecycle fields:
 | `tier` | `core`, `optional` | `core` is eligible for the selector; `optional` is explicit-run only |
 | `status` | `approved`, `draft` | a draft is neither selectable nor runnable |
 
-Only `tier: core` **and** `status: approved` pipelines enter the selector prompt. The current core is
+Only `tier: core` **and** `status: approved` pipelines enter the selector shortlist. The current core is
 deliberately small:
 
 | Pipeline | Analysis type | Notes |
@@ -919,7 +920,7 @@ loom references
 # explicit pipeline
 loom run benchmarks/synthetic/example_analysis.yaml
 
-# selector path: analysis.yaml has `pipeline: null`, the task comes from the CLI
+# no explicit pipeline: `pipeline: null`, the task comes from the CLI
 loom run my_selector_run.yaml --task "Differential expression for rice stress RNA-seq"
 
 # scaffold a pipeline from a reviewed nf-core pin
@@ -965,7 +966,7 @@ The full endpoint reference, auth/cookie flow, SSE semantics and error codes are
 
 The schema is `AnalysisSpec` in [`loom/registry/loader.py`](loom/registry/loader.py). Required keys are
 `schema_version`, `session` and `inputs`; `pipeline`, `reference`, `parameters`, `ground_truth`, `hitl`
-and `follow_up` are optional (unknown keys are rejected by validation). The selector path is driven by
+and `follow_up` are optional (unknown keys are rejected by validation). The agent path is driven by
 `pipeline: null` **plus** a task string (`--task` on the CLI, `task_text` in the API) — the task is not
 a YAML field.
 
@@ -1000,7 +1001,7 @@ Selector path:
 ```yaml
 # analysis-selector.yaml
 schema_version: 1
-pipeline: null                    # → the LLM selector chooses the pipeline
+pipeline: null                    # → the agent picks the pipeline from the registry
 session: sess_selector_001
 inputs:
   fastq_dir: /data/lab/rice_stress/raw/
@@ -1030,7 +1031,7 @@ The graph can stop at four gates (all off by default, or as configured in `hitl`
 
 | Gate | When |
 |---|---|
-| `approve_pipeline_choice` | low-confidence selector result (top-3 fallback) |
+| `approve_pipeline_choice` | the human picks a pipeline from the top-3 keyword shortlist |
 | `approve_plan` | after the plan is produced |
 | `approve_params` | after parameter validation |
 | `approve_conclusion` | after metrics are compared with thresholds |
@@ -1384,7 +1385,7 @@ loom/                       # Python package
   queue/                    # durable worker and batch orchestration
   registry/                 # pipeline/paper/reference loaders, catalog, scaffold
   runner/                   # shell-free Nextflow runner and parameter validation
-  selector/                 # LLM selector and keyword fallback
+  selector/                 # deterministic keyword pipeline shortlist
   server/                   # FastAPI app, store, SSE, metrics, pilot routes
 webapp/                     # React SPA served by loom serve
 web/                        # legacy Gradio UI and the design-token source
@@ -1448,8 +1449,7 @@ Makefile                    # init / up / down / logs / check / open / demo / te
 - Validate the remaining core pipelines against their pinned nf-core revisions.
 - Finish the first real-provider end-to-end run and publish its evidence.
 - Fix the pruning digest for JSON observations and add a hard total context budget.
-- Add a `LOOM_PRUNING` toggle, report `json_parse_success_rate`, and extend the selector benchmark to
-  the real `select_pipeline` path.
+- Add a `LOOM_PRUNING` toggle and report `json_parse_success_rate`.
 
 **Later**
 

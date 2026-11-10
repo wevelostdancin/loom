@@ -83,13 +83,6 @@ class TestRegistryIndexOnRealPipelines:
         assert len(index.by_analysis_type(AnalysisType.RNASEQ_DE)) == 1
         assert index.by_analysis_type(AnalysisType.GWAS) == []
 
-    def test_summary_for_llm_contains_classification_fields(self, index: RegistryIndex) -> None:
-        summary = index.summary_for_llm()
-        assert "rnaseq-de-rice" in summary
-        assert "rnaseq_de" in summary
-        assert "Дифференциальная экспрессия" in summary
-        assert "fastq" in summary
-
     def test_verdict_capability_requires_thresholds_and_output_globs(
         self, index: RegistryIndex
     ) -> None:
