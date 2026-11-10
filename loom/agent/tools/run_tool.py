@@ -56,6 +56,13 @@ from loom.agent.tools.base import (
     ToolResult,
     ToolSpec,
 )
+from loom.agent.tools.environments import (
+    ENVIRONMENT_NOT_FOUND,
+    environment_bin,
+    environment_process_env,
+    list_environments,
+    resolve_env_argument,
+)
 from loom.agent.tools.shell import resolve_sandbox_mode, sandbox_launch
 from loom.core.config import DEFAULT_SANDBOX_PACKAGES
 from loom.core.sandbox import SandboxPolicy, SandboxStartError
@@ -220,6 +227,14 @@ class RunToolArgs(ToolArgs):
     timeout_s: int = DEFAULT_TIMEOUT_S
     memory_mb: int = DEFAULT_MEMORY_MB
     disk_mb: int = DEFAULT_DISK_MB
+    env: str | None = Field(
+        default=None,
+        description=(
+            "Run inside an environment created by ensure_environment (its name, "
+            "e.g. env-1a2b3c4d5e6f): its bin/ goes first on PATH. Omit to use the "
+            "base environment."
+        ),
+    )
 
 
 class EnvInfoArgs(ToolArgs):
@@ -238,8 +253,12 @@ class CliTools:
         policy: SandboxPolicy | None = None,
         sandbox_mode: str | None = None,
         version_timeout_s: float = VERSION_TIMEOUT_S,
+        env_root: str | Path | None = None,
     ) -> None:
         self._workspace = Path(workspace).resolve()
+        # Where ensure_environment puts its environments; None disables the
+        # env argument (a bare tool in a test keeps the base environment only).
+        self._env_root = Path(env_root).expanduser() if env_root is not None else None
         self._packages = tuple(packages) if packages is not None else DEFAULT_SANDBOX_PACKAGES
         self._binaries = tuple(binaries) if binaries is not None else BIO_BINARIES
         self._policy = policy
@@ -257,7 +276,8 @@ class CliTools:
                     "bounded; the full command is journaled. The binary runs under the "
                     "same platform sandbox as bash (no network, writes inside the "
                     "workspace), so no curated allowlist is needed: call env_info to see "
-                    "what is installed."
+                    "what is installed. Pass env=<name> (from ensure_environment) to run "
+                    "the binary from that environment instead of the base one."
                 ),
                 effect=ToolEffect.SHELL,
                 args_model=RunToolArgs,
@@ -313,23 +333,42 @@ class CliTools:
             "memory_mb": memory_mb,
             "disk_mb": disk_mb,
         }
+        env_dir, env_refusal = self._environment(args.get("env"), name)
+        if env_refusal is not None:
+            return env_refusal
+        if env_dir is not None:
+            data["env"] = env_dir.name
         if self._policy is not None and self._policy.backend == "container":
+            if env_dir is not None:
+                # A host environment prefix is not mounted into the sandbox
+                # image, so running "inside" it would silently use the image's
+                # binaries under an environment's name: refuse instead.
+                return ToolResult(
+                    ok=False,
+                    error_code=ENVIRONMENT_NOT_FOUND,
+                    error=(
+                        f"run_tool: env={env_dir.name!r} is not available in the container "
+                        "sandbox; create the environment inside the image or run without env"
+                    ),
+                    data={"tool": name, "env": env_dir.name},
+                )
             # The binary lives in the sandbox image: resolving it here would
             # refuse a tool only the image has and run the host copy of one the
-            # image lacks, while `bash` always uses the image's PATH.
+            # image lacks, while bash always uses the image's PATH.
             return self._run_container(
                 self._policy, name, command, timeout_s, memory_mb, disk_mb, data
             )
-        binary = shutil.which(name)
+        binary = self._resolve_binary(name, env_dir)
         if binary is None:
             return ToolResult(
                 ok=False,
                 error_code=TOOL_NOT_FOUND,
                 error=(
-                    f"run_tool: {name} is not installed in this environment; "
-                    "env_info lists what is available"
+                    f"run_tool: {name} is not installed in "
+                    + (f"environment {env_dir.name}" if env_dir is not None else "this environment")
+                    + "; env_info lists what is available"
                 ),
-                data={"tool": name},
+                data={"tool": name, **({"env": env_dir.name} if env_dir is not None else {})},
             )
         # The same platform sandbox as bash (shell.py): read roots, no network,
         # a private HOME/TMPDIR. Without a policy (a bare CliTools in a test)
@@ -347,6 +386,11 @@ class CliTools:
                 error=refusal,
                 data={**data, "exit_code": None, "timed_out": False, "sandboxed": False},
             )
+        if env_dir is not None:
+            # The environment's bin/ must win over the base PATH, and the
+            # sandbox env (when the wrapper built one) keeps its private
+            # HOME/TMPDIR: the two are merged, not replaced.
+            env = environment_process_env(env_dir, env)
         data["sandboxed"] = sandboxed
         started = time.monotonic()
         timed_out = False
@@ -411,6 +455,25 @@ class CliTools:
             summary=f"run_tool: {command} (exit 0, {elapsed:.1f}s)",
             data=data,
         )
+
+    def _environment(self, raw: object, tool: str) -> tuple[Path | None, ToolResult | None]:
+        """The environment directory an invocation names, or a refusal result."""
+        env_dir, error = resolve_env_argument(self._env_root, raw)
+        if error is not None:
+            return None, ToolResult(
+                ok=False,
+                error_code=ENVIRONMENT_NOT_FOUND,
+                error=f"run_tool: {error}",
+                data={"tool": tool, "env": str(raw or "")},
+            )
+        return env_dir, None
+
+    @staticmethod
+    def _resolve_binary(name: str, env_dir: Path | None) -> str | None:
+        """The executable path, resolved inside the environment when one is named."""
+        if env_dir is None:
+            return shutil.which(name)
+        return shutil.which(name, path=str(environment_bin(env_dir)))
 
     def _run_container(
         self,
@@ -507,6 +570,7 @@ class CliTools:
                         _binary_version(path, self._version_timeout_s) if path is not None else None
                     ),
                 }
+            environments = list_environments(self._env_root) if self._env_root is not None else []
         except Exception as exc:  # the handler never raises (tool contract)
             logger.exception("env_info: unexpected failure")
             return ToolResult(ok=False, error_code=TOOL_ERROR, error=f"env_info: {exc}")
@@ -516,6 +580,14 @@ class CliTools:
         for name, info in tools.items():
             version = info["version"] or "missing"
             lines.append(f"  {name} {version}" + (f" ({info['path']})" if info["path"] else ""))
+        if environments:
+            # What ensure_environment already built: asking for the same
+            # packages twice costs a conda solve and a second copy on disk.
+            lines.append("environments (pass env=<name> to run_tool or bash):")
+            for item in environments:
+                label = f" ({item['label']})" if item.get("label") else ""
+                packages_text = ", ".join(item["packages"]) or "no packages recorded"
+                lines.append(f"  {item['name']}{label}: {packages_text} [{item['prefix']}]")
         installed = sum(1 for info in tools.values() if info["path"] is not None)
         present = sum(1 for version in packages.values() if version != "missing")
         return ToolResult(
@@ -529,5 +601,6 @@ class CliTools:
                 "python": platform.python_version(),
                 "packages": packages,
                 "tools": tools,
+                "environments": environments,
             },
         )

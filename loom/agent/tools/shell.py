@@ -38,6 +38,7 @@ from typing import IO, Any
 from loom.agent.jobs import JobLimitError, JobRegistry
 from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.agent.tools.environments import environment_process_env, resolve_env_argument
 from loom.core.sandbox import (
     SandboxPolicy,
     SandboxStartError,
@@ -146,6 +147,9 @@ class BashArgs(ToolArgs):
     timeout: int = 120
     #: Start the command as a background job (returns job_id; poll read_job).
     background: bool = False
+    #: Run inside an environment created by ensure_environment (its name): the
+    #: environment's bin/ goes first on PATH.
+    env: str | None = None
 
 
 class ShellTools:
@@ -159,8 +163,12 @@ class ShellTools:
         session_id: str | None = None,
         jobs: JobRegistry | None = None,
         sandbox_mode: str | None = None,
+        env_root: str | Path | None = None,
     ) -> None:
         self._workspace = Path(workspace).resolve()
+        # Where ensure_environment puts its environments; None disables the
+        # env argument (a bare tool in a test keeps the base environment only).
+        self._env_root = Path(env_root).expanduser() if env_root is not None else None
         self._policy = policy
         self._sandbox_mode = resolve_sandbox_mode(sandbox_mode)
         self._session_id = session_id
@@ -175,7 +183,8 @@ class ShellTools:
                     "bounded by the tool budget and a timeout kills the command's process "
                     "group. Every command is recorded in the run journal. Set background=true "
                     "to start a long command as a job instead (returns job_id; poll it with "
-                    "read_job)."
+                    "read_job). Pass env=<name> (from ensure_environment) to run the command "
+                    "with that environment's bin/ first on PATH, e.g. its python or samtools."
                 ),
                 effect=ToolEffect.SHELL,
                 args_model=BashArgs,
@@ -193,6 +202,17 @@ class ShellTools:
             cwd = self._cwd(args.get("cwd"))
         except ValueError as exc:
             return ToolResult(ok=False, error=f"bash: {exc}")
+        env_dir, env_error = resolve_env_argument(self._env_root, args.get("env"))
+        if env_error is not None:
+            return ToolResult(
+                ok=False,
+                error=f"bash: {env_error}",
+                data={
+                    "command": command,
+                    "env": str(args.get("env") or ""),
+                    "exit_code": None,
+                },
+            )
         policy = self._policy or SandboxPolicy(workspace=self._workspace)
         if bool(args.get("background")):
             if policy.backend == "container":
@@ -203,10 +223,21 @@ class ShellTools:
                     error="bash: background=true is not supported with the container backend yet",
                     data={"command": command, "cwd": str(cwd), "exit_code": None},
                 )
-            return self._run_background(command, timeout_s, cwd, policy)
+            return self._run_background(command, timeout_s, cwd, policy, env_dir)
         if policy.backend == "container":
+            if env_dir is not None:
+                # The host environment prefix is not mounted into the image: an
+                # env=... command would silently use the image's binaries.
+                return ToolResult(
+                    ok=False,
+                    error=(
+                        f"bash: env={env_dir.name!r} is not available in the container "
+                        "sandbox; create the environment inside the image or run without env"
+                    ),
+                    data={"command": command, "env": env_dir.name, "exit_code": None},
+                )
             return self._run_container(command, timeout_s, cwd, policy)
-        argv, env, sandboxed, refusal = self._launch(command)
+        argv, env, sandboxed, refusal = self._launch(command, env_dir)
         if refusal is not None:
             return ToolResult(
                 ok=False,
@@ -281,10 +312,15 @@ class ShellTools:
         )
 
     def _run_background(
-        self, command: str, timeout_s: int, cwd: Path, policy: SandboxPolicy
+        self,
+        command: str,
+        timeout_s: int,
+        cwd: Path,
+        policy: SandboxPolicy,
+        env_dir: Path | None = None,
     ) -> ToolResult:
         """Start the command as a job; the result carries its job_id (Task 6a)."""
-        argv, env, sandboxed, refusal = self._launch(command)
+        argv, env, sandboxed, refusal = self._launch(command, env_dir)
         if refusal is not None:
             return ToolResult(
                 ok=False,
@@ -334,19 +370,26 @@ class ShellTools:
             },
         )
 
-    def _launch(self, command: str) -> tuple[list[str], dict[str, str] | None, bool, str | None]:
+    def _launch(
+        self, command: str, env_dir: Path | None = None
+    ) -> tuple[list[str], dict[str, str] | None, bool, str | None]:
         """The argv/env of one command, wrapped when the platform sandbox works.
 
         A bare ShellTools (no SandboxPolicy) keeps the legacy unwrapped
         behaviour so direct callers and tests are unchanged; the server always
-        passes a policy. See :func:`sandbox_launch`.
+        passes a policy. See :func:`sandbox_launch`. When env_dir is given its
+        bin/ is put first on PATH (the sandbox env, when one was built, is
+        merged rather than replaced).
         """
-        return sandbox_launch(
+        argv, env, sandboxed, refusal = sandbox_launch(
             ["bash", "-c", command],
             self._policy,
             sandbox_mode=self._sandbox_mode,
             workspace=self._workspace,
         )
+        if refusal is None and env_dir is not None:
+            env = environment_process_env(env_dir, env)
+        return argv, env, sandboxed, refusal
 
     def _run_container(
         self, command: str, timeout_s: int, cwd: Path, policy: SandboxPolicy

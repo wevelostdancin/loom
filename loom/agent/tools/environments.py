@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -44,6 +45,12 @@ __all__ = [
     "EnsureEnvironmentArgs",
     "EnvLockArgs",
     "EnvironmentTools",
+    "environment_bin",
+    "environment_prefix",
+    "environment_process_env",
+    "list_environments",
+    "resolve_env_argument",
+    "resolve_environment",
 ]
 
 logger = logging.getLogger(__name__)
@@ -84,6 +91,136 @@ PackageSpec = Annotated[
     str,
     Field(min_length=1, max_length=100, pattern=PACKAGE_PATTERN),
 ]
+
+
+#: Sub-directories of an environment that hold its executables, in order.
+#: conda, micromamba and mamba create a top-level bin/; pixi keeps the solved
+#: environment under .pixi/envs/<name>/ and the project manifest at the root.
+_ENV_PREFIXES = ("", ".pixi/envs/default")
+
+
+def environment_prefix(env_dir: str | Path) -> Path:
+    """The prefix directory of one environment (the parent of its bin).
+
+    Raises:
+        ValueError: The directory holds no solved environment yet.
+    """
+    root = Path(env_dir)
+    for relative in _ENV_PREFIXES:
+        candidate = root / relative if relative else root
+        if (candidate / "bin").is_dir():
+            return candidate
+    raise ValueError(
+        f"environment {root.name!r} has no bin/ yet: finish its creation with the manager"
+    )
+
+
+def environment_bin(env_dir: str | Path) -> Path:
+    """The bin directory that makes an environment executables reachable."""
+    return environment_prefix(env_dir) / "bin"
+
+
+def resolve_environment(env_root: str | Path, name: str) -> Path:
+    """One environment directory under env_root; traversal is refused.
+
+    The name is a directory name, never a path: an absolute path or one with
+    separators would let a tool argument read (and run) an arbitrary prefix on
+    the host, which is exactly the boundary the sandbox exists to keep.
+
+    Raises:
+        ValueError: The name is not a plain directory name, or no such
+            environment exists under the root.
+    """
+    root = Path(env_root).expanduser().resolve(strict=False)
+    raw = str(name or "").strip()
+    if not raw:
+        raise ValueError("an environment name is required")
+    candidate = Path(raw)
+    if candidate.is_absolute() or len(candidate.parts) != 1 or raw in {".", ".."}:
+        raise ValueError(f"{raw!r} is not an environment name")
+    target = (root / candidate).resolve(strict=False)
+    if target == root or root not in target.parents:
+        raise ValueError(f"{raw!r} is not under the environment root {root}")
+    if not target.is_dir():
+        raise ValueError(f"no environment {raw!r} under {root}")
+    return target
+
+
+def environment_process_env(
+    env_dir: str | Path, base: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """A process environment whose PATH and CONDA_PREFIX point at env_dir.
+
+    A conda prefix is not usable by activation alone when the caller is not a
+    shell: bin/ on PATH is what makes samtools resolve, and CONDA_PREFIX is
+    what lets the packaged scripts find their own libraries.
+    """
+    prefix = environment_prefix(env_dir)
+    values = dict(base if base is not None else os.environ)
+    current = values.get("PATH", "")
+    bin_dir = str(prefix / "bin")
+    values["PATH"] = f"{bin_dir}{os.pathsep}{current}" if current else bin_dir
+    values["CONDA_PREFIX"] = str(prefix)
+    return values
+
+
+def list_environments(env_root: str | Path) -> list[dict[str, Any]]:
+    """Every environment under env_root with the packages it declares.
+
+    A read-only inventory for env_info: the agent must see what it already
+    built instead of asking for a second environment with the same packages.
+    """
+    root = Path(env_root).expanduser()
+    if not root.is_dir():
+        return []
+    found: list[dict[str, Any]] = []
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        try:
+            prefix = environment_prefix(entry)
+        except ValueError:
+            continue
+        label: dict[str, Any] = {}
+        try:
+            raw = json.loads((entry / LABEL_FILE).read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                label = raw
+        except (OSError, json.JSONDecodeError):
+            label = {}
+        found.append(
+            {
+                "name": entry.name,
+                "label": label.get("name"),
+                "packages": list(label.get("packages") or []),
+                "path": str(entry),
+                "prefix": str(prefix),
+            }
+        )
+    return found
+
+
+def resolve_env_argument(
+    env_root: str | Path | None, raw: object
+) -> tuple[Path | None, str | None]:
+    """The (environment directory, error) of a tool optional env argument.
+
+    Shared by run_tool and bash so both refuse the same names for the same
+    reasons: an empty argument means "the base environment", a traversal
+    attempt or an unknown name is an actionable error, never a silent fallback
+    to the base environment.
+    """
+    name = str(raw or "").strip()
+    if not name:
+        return None, None
+    if env_root is None:
+        return None, "this session has no environment root; call ensure_environment first"
+    try:
+        env_dir = resolve_environment(env_root, name)
+        environment_prefix(env_dir)
+    except ValueError as exc:
+        return None, str(exc)
+    return env_dir, None
 
 
 class EnsureEnvironmentArgs(ToolArgs):
@@ -128,6 +265,7 @@ class EnvironmentTools:
         manager: str | None = None,
         timeout_s: int = DEFAULT_TIMEOUT_S,
         runner: Runner | None = None,
+        on_ready: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         workspace_root = Path(workspace).resolve()
         raw_root = Path(env_root)
@@ -146,6 +284,10 @@ class EnvironmentTools:
         )
         self._timeout_s = max(1, int(timeout_s))
         self._runner: Runner = runner if runner is not None else self._run_manager
+        # Provenance seam: the caller records the environment (path, packages,
+        # lock digest) as a session fact, so a report names the exact package
+        # set a run used instead of "whatever the base image had".
+        self._on_ready = on_ready
 
     def register(self, registry: ToolRegistry) -> None:
         """Publish both tools: creating an env and recording its lock file."""
@@ -341,6 +483,11 @@ class EnvironmentTools:
             "lock_sha256": digest,
             "name": label,
         }
+        if self._on_ready is not None:
+            try:
+                self._on_ready(dict(data))
+            except Exception:  # recording is best-effort, never the tool outcome
+                logger.warning("cannot record environment %s for provenance", env_dir.name)
         verb = "reused" if reused else "created"
         output = f"{verb} environment {env_dir.name} at {env_dir} (manager {self._manager})"
         if lock is not None:
