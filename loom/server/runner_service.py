@@ -72,6 +72,7 @@ from loom.agent.tools.notebook import NotebookTools
 from loom.agent.tools.pipeline import PipelineTools
 from loom.agent.tools.references import ReferenceTools
 from loom.agent.tools.research import ResearchTools
+from loom.agent.tools.run_tool import CliTools
 from loom.agent.tools.shell import ShellTools
 from loom.agent.tools.tasks import TaskTools
 from loom.agent.transcript import (
@@ -255,6 +256,12 @@ _AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универ�
 - run_python — Python в песочнице (pandas/numpy/matplotlib): таблицы, статистика,
   графики, произвольный разбор данных; переменные сохраняются между вызовами;
   сети и подпроцессов нет;
+- run_tool(tool, args) — CLI-инструмент биоинформатики из allowlist (blast+,
+  samtools, bcftools, bedtools, seqkit, minimap2, fastqc, fasterq-dump) с argv,
+  cwd=workspace и лимитами времени/памяти/диска; полная команда уходит в журнал;
+  всё, чего нет в allowlist, — только через bash по политике;
+- env_info — фактические версии Python-пакетов и CLI-инструментов окружения:
+  планируй эксперимент на реальных возможностях, а не наугад;
 - run_plan(proposal) — план анализа из зарегистрированных пайплайнов:
   {goal, steps: [{id, pipeline, inputs, params, needs, optional}]};
 - read_run(run_id) — статус, коды возврата, выходные пути и хвост лога прогона;
@@ -2476,6 +2483,13 @@ class SessionRunnerService:
             session_id=session_id,
             jobs=self._jobs,
             policy=sandbox_policy_for(workspace=workspace, read_roots=read_roots),
+        ).register(registry)
+        # The bioinformatics CLI (spec §7.3): an allowlisted binary with an argv,
+        # cwd in the workspace and timeout/memory/disk limits, plus the measured
+        # environment so a design decision rests on real versions.
+        CliTools(
+            workspace=workspace,
+            packages=self.config.sandbox_packages,
         ).register(registry)
         TaskTools(store=self.store, session_id=session_id, jobs=self._jobs).register(registry)
         NetworkTools(

@@ -25,11 +25,14 @@ from loom.agent.tools.base import ToolEffect, ToolSpec
 
 __all__ = [
     "READ_ONLY_SHELL_COMMANDS",
+    "RUN_TOOL_BINARIES",
+    "RUN_TOOL_NAME",
     "ApprovalRequired",
     "EffectPolicy",
     "PolicyAction",
     "PolicyDecision",
     "is_read_only_shell",
+    "is_read_only_tool",
 ]
 
 #: The shell gate the operator turns with one environment variable (spec §3.2):
@@ -88,6 +91,32 @@ READ_ONLY_SHELL_COMMANDS = frozenset(
         "uniq",
         "wc",
         "which",
+    }
+)
+
+#: The tool whose arguments name a binary and an argv instead of a command line.
+RUN_TOOL_NAME = "run_tool"
+
+#: Binaries the `run_tool` tool may start (spec §7.3): the bioinformatics
+#: utilities whose reading subcommands the whitelists below already classify,
+#: plus the searchers/aligners whose plain form reads data and prints to stdout.
+#: Everything else stays a `bash` call under the effect policy.
+RUN_TOOL_BINARIES = frozenset(
+    {
+        "bcftools",
+        "bedtools",
+        "blastn",
+        "blastp",
+        "blastx",
+        "fastqc",
+        "fasterq-dump",
+        "fastq-dump",
+        "makeblastdb",
+        "minimap2",
+        "samtools",
+        "seqkit",
+        "tblastn",
+        "tblastx",
     }
 )
 
@@ -272,6 +301,31 @@ _READ_ONLY_ARGS: dict[str, Callable[[Sequence[str]], bool]] = {
     "tree": _tree_args,
     "uniq": _uniq_args,
 }
+
+#: run_tool binaries whose plain form reads data and prints to stdout; an
+#: output flag turns them into a writer.
+_RUN_TOOL_PRINTS = frozenset({"blastn", "blastp", "blastx", "minimap2", "tblastn", "tblastx"})
+
+
+def is_read_only_tool(tool: str, args: Sequence[str]) -> bool:
+    """True only when one `run_tool` invocation is provably read-only.
+
+    The binary must be on the run_tool allowlist. A utility with an argument
+    whitelist reuses it; the searchers and aligners are read-only while they
+    print to stdout, and an output flag makes them writers. makeblastdb, fastqc
+    and the dump tools write by design, so they never count as reads.
+    """
+    if tool not in RUN_TOOL_BINARIES:
+        return False
+    check = _READ_ONLY_ARGS.get(tool)
+    if check is not None:
+        return check(list(args))
+    if tool not in _RUN_TOOL_PRINTS:
+        return False
+    return not any(
+        arg == "-out" or arg.startswith("-out=") or arg.startswith(_BIO_OUTPUT_FLAGS)
+        for arg in args
+    )
 
 
 def _strip_single_quoted(text: str) -> str | None:
@@ -469,7 +523,7 @@ class EffectPolicy:
         if spec.effect == ToolEffect.WRITE:
             return self._check_write(arguments)
         if spec.effect == ToolEffect.SHELL:
-            return self._check_shell(arguments)
+            return self._check_shell(arguments, tool=spec.name)
         if spec.effect == ToolEffect.NETWORK:
             return self._check_askable(spec.effect, arguments, risk="medium")
         return PolicyDecision(
@@ -530,7 +584,10 @@ class EffectPolicy:
             provenance="write inside the session workspace",
         )
 
-    def _check_shell(self, arguments: Mapping[str, Any]) -> PolicyDecision:
+    def _check_shell(self, arguments: Mapping[str, Any], *, tool: str = "") -> PolicyDecision:
+        if tool == RUN_TOOL_NAME:
+            # run_tool names a binary and an argv instead of a command line.
+            return self._check_run_tool(arguments)
         command = arguments.get("command")
         text = command if isinstance(command, str) else ""
         for pattern in HARDLINE_SHELL:
@@ -560,6 +617,55 @@ class EffectPolicy:
             action=PolicyAction.ALLOW,
             risk="medium",
             provenance=f"shell is allowlisted ({SHELL_MODE_ENV}=on)",
+        )
+
+    def _check_run_tool(self, arguments: Mapping[str, Any]) -> PolicyDecision:
+        """The run_tool gate: floors first, then the binary allowlist.
+
+        The tool itself refuses a binary outside RUN_TOOL_BINARIES with
+        error_code="tool_not_allowed", so an unknown name only needs the
+        operator when the shell effect is gated in this profile.
+        """
+        binary = arguments.get("tool")
+        name = binary if isinstance(binary, str) else ""
+        raw_args = arguments.get("args")
+        argv = [str(item) for item in raw_args] if isinstance(raw_args, (list, tuple)) else []
+        command = " ".join([name, *argv]).strip()
+        for pattern in HARDLINE_SHELL:
+            if re.search(pattern, command):
+                return PolicyDecision(
+                    action=PolicyAction.DENY,
+                    risk="high",
+                    findings=(f"command matches a hardline rule: {pattern}",),
+                    provenance="hardline floor",
+                )
+        if self.shell_mode == "off":
+            return PolicyDecision(
+                action=PolicyAction.DENY,
+                risk="high",
+                findings=(f"command execution is disabled ({SHELL_MODE_ENV}=off)",),
+                provenance=f"{SHELL_MODE_ENV}=off",
+            )
+        if is_read_only_tool(name, argv):
+            return PolicyDecision(
+                action=PolicyAction.ALLOW,
+                risk="low",
+                provenance="read-only tool invocation",
+            )
+        if ToolEffect.SHELL not in self.ask_effects:
+            # The free profile: the allowlist is the gate, and a binary outside
+            # it is refused by the tool, not approved by the operator.
+            return PolicyDecision(
+                action=PolicyAction.ALLOW,
+                risk="medium",
+                findings=(f"{name or 'run_tool'} runs under the run_tool allowlist",),
+                provenance="run_tool is not gated in this profile",
+            )
+        return self._ask(
+            RUN_TOOL_NAME,
+            arguments,
+            risk="medium",
+            findings=("run_tool invocation requires approval",),
         )
 
     def _check_askable(
