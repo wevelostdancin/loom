@@ -55,8 +55,10 @@ from loom.corpus.promote import (
     PromoteNotFound,
     PromoteStateError,
     approve_proposal,
+    get_proposal,
     list_proposals,
 )
+from loom.corpus.service import list_entities
 from loom.corpus.store import SqliteCorpusStore
 from loom.explore.models import (
     DataProfile,
@@ -765,6 +767,13 @@ class TopicEntitiesResponse(BaseModel):
     """The accumulated corpus of one topic."""
 
     topic_id: str
+    entities: list[CorpusEntityView]
+
+
+class SessionEntitiesResponse(BaseModel):
+    """The corpus one session attached: the session panel's research memory."""
+
+    session_id: str
     entities: list[CorpusEntityView]
 
 
@@ -2411,6 +2420,39 @@ def create_app(
             ],
         )
 
+    @app.get(
+        "/sessions/{session_id}/corpus",
+        response_model=SessionEntitiesResponse,
+        dependencies=secure,
+    )
+    async def list_session_corpus(
+        session_id: str, kind: str | None = None
+    ) -> SessionEntitiesResponse:
+        """The research memory of one session: what it already attached, newest last.
+
+        The Explore panel renders this instead of the topic union: a session's
+        own corpus is what its report cites (§8.1), and a kind filter is the
+        same one the topic view accepts.
+        """
+        _get_session(app, session_id)
+        if kind is not None and kind not in ENTITY_MODELS:
+            raise HTTPException(status_code=422, detail=f"unknown corpus kind: {kind}")
+        entities = list_entities(app.state.store, session_id=session_id, kind=kind)
+        return SessionEntitiesResponse(
+            session_id=session_id,
+            entities=[
+                CorpusEntityView(
+                    id=entity["id"],
+                    kind=entity["kind"],
+                    topic_id=entity["topic_id"],
+                    session_id=entity["session_id"],
+                    created_at=entity["created_at"],
+                    payload=entity["payload"],
+                )
+                for entity in entities
+            ],
+        )
+
     @app.post(
         "/sessions/{session_id}/topic",
         response_model=SessionTopicView,
@@ -2461,6 +2503,19 @@ def create_app(
         session/step and who approved it when. An unapproved algorithm is never
         removed from the corpus.
         """
+        # The promoted code may live in the artifact store or in the session's
+        # workspace; the approval may read those two roots and nothing else.
+        promotion = get_proposal(app.state.store, proposal_id)
+        workspace = (
+            Path(app.state.config.artifact_root) / promotion.session_id / "workspace"
+            if promotion is not None and promotion.session_id
+            else None
+        )
+        artifact_roots: tuple[str | Path, ...] = (
+            (app.state.config.artifact_root,)
+            if workspace is None
+            else (app.state.config.artifact_root, workspace)
+        )
         try:
             result = approve_proposal(
                 app.state.store,
@@ -2468,6 +2523,7 @@ def create_app(
                 actor=app.state.config.actor,
                 skills_root=app.state.config.skills_path,
                 registry_root=app.state.config.registry_path,
+                artifact_roots=artifact_roots,
             )
         except PromoteNotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

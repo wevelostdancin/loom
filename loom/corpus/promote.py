@@ -16,6 +16,7 @@ import os
 import re
 import tempfile
 import uuid
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,6 +54,13 @@ _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 #: An algorithm's provenance is its artifact digest: a row without a real one
 #: cannot be audited, so its promotion is refused.
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+#: The Nextflow entry point a promoted script lands as, next to pipeline.yaml.
+PIPELINE_SCRIPT = "main.nf"
+
+#: A promotion copies code, never bulk data: an artifact above this size is
+#: refused before it is read into memory.
+_MAX_SCRIPT_BYTES = 1_000_000
 
 
 class PromoteError(ValueError):
@@ -137,6 +145,168 @@ def _validated_content(target: str, content: str) -> None:
         raise PromoteError("the skill frontmatter needs a name and a description")
 
 
+def _is_nextflow_script(algorithm: Algorithm) -> bool:
+    """Whether the promoted code is a Nextflow script (it lands as main.nf)."""
+    return str(algorithm.artifact_path or "").strip().endswith(".nf")
+
+
+def _relative_script(source: str) -> bool:
+    """Whether a manifest entry names a local script the promotion owns.
+
+    An absolute path and an nf-core project name something the promotion does
+    not copy, so neither is rewritten.
+    """
+    if not source or source.startswith("nf-core/") or "://" in source:
+        return False
+    return not Path(source).is_absolute()
+
+
+def _normalized_pipeline(content: str, *, slug: str, algorithm: Algorithm) -> str:
+    """Point a promoted manifest at the script the approval copies next to it.
+
+    The agent writes the manifest before the promotion exists, so a relative
+    Nextflow entry names a file in its workspace. The approval copies the
+    artifact to ``pipelines/<slug>/main.nf`` and the registry resolves a
+    relative script from the repository root, so the manifest must name it or the
+    promoted pipeline is not runnable. Only a pipeline manifest of a
+    Nextflow-script algorithm is touched; anything else is stored verbatim.
+    """
+    if not _is_nextflow_script(algorithm):
+        return content
+    try:
+        payload = yaml.safe_load(content)
+    except yaml.YAMLError:
+        return content
+    if not isinstance(payload, dict):
+        return content
+    nextflow = payload.get("nextflow")
+    if not isinstance(nextflow, dict):
+        return content
+    source = nextflow.get("pipeline")
+    if not isinstance(source, str) or not _relative_script(source):
+        return content
+    expected = f"pipelines/{slug}/{PIPELINE_SCRIPT}"
+    if source == expected:
+        return content
+    nextflow["pipeline"] = expected
+    return yaml.safe_dump(payload, sort_keys=False, allow_unicode=True, width=4096)
+
+
+def _is_under(path: Path, base: Path) -> bool:
+    """Whether a path is the base directory or lives inside it."""
+    try:
+        path.relative_to(base)
+    except ValueError:
+        return False
+    return True
+
+
+def _resolve_artifact(algorithm: Algorithm, roots: Sequence[str | Path]) -> Path:
+    """The promoted code on disk, located under the caller's allowed roots.
+
+    The corpus stores a path, not the bytes: an algorithm attached from a
+    notebook names an artifact-store key, one attached by hand names a
+    workspace-relative path. Both resolve against the roots the caller supplies
+    (the artifact store and the session workspace) and nothing outside them: the
+    approval copies the bytes into the registry, so an arbitrary host path must
+    never be readable through a corpus payload.
+
+    Raises:
+        PromoteError: The artifact is outside every root, or it is not a file.
+    """
+    raw = str(algorithm.artifact_path or "").strip()
+    if not raw:
+        raise PromoteError("the algorithm carries no artifact_path: nothing to promote")
+    bases = [Path(root).expanduser().resolve(strict=False) for root in roots]
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        target = candidate.resolve(strict=False)
+        if not any(_is_under(target, base) for base in bases):
+            allowed = ", ".join(str(base) for base in bases) or "none given"
+            raise PromoteError(
+                f"artifact {raw!r} is outside the promotion roots ({allowed}): the "
+                "promoted code must live in the session workspace or the artifact store"
+            )
+        if not target.is_file():
+            raise PromoteError(f"artifact {raw!r} does not exist")
+        return target
+    tried: list[str] = []
+    for base in bases:
+        path = base / candidate
+        tried.append(str(path))
+        if path.is_file():
+            return path.resolve()
+    raise PromoteError(
+        f"artifact {raw!r} cannot be located under the promotion roots; tried: "
+        + (", ".join(tried) if tried else "no roots were given")
+    )
+
+
+def _verified_artifact(algorithm: Algorithm, path: Path) -> bytes:
+    """The artifact bytes, verified against the digest the corpus declared.
+
+    A human approves the code that was reviewed: the corpus row keeps the sha256
+    of the artifact when it was attached, and the file on disk may have changed
+    since (a reused workspace, a re-run notebook). Copying the new bytes would
+    ship code nobody approved under the old name, so a mismatch refuses the
+    approval.
+
+    Raises:
+        PromoteError: The artifact is too large, unreadable, or hashes differently.
+    """
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise PromoteError(f"artifact {algorithm.artifact_path!r} is unreadable: {exc}") from exc
+    if size > _MAX_SCRIPT_BYTES:
+        raise PromoteError(
+            f"artifact {algorithm.artifact_path!r} is {size} bytes; the promotion budget "
+            f"is {_MAX_SCRIPT_BYTES}"
+        )
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise PromoteError(f"artifact {algorithm.artifact_path!r} is unreadable: {exc}") from exc
+    digest = hashlib.sha256(data).hexdigest()
+    declared = str(algorithm.sha256 or "").strip().lower()
+    if digest != declared:
+        raise PromoteError(
+            f"artifact {algorithm.artifact_path!r} hashes to {digest}, not the declared "
+            f"{declared}: the code changed after it was attached to the corpus; re-attach "
+            "the algorithm and re-propose the promotion"
+        )
+    return data
+
+
+def _promoted_script(
+    store: SessionStore,
+    promotion: Promotion,
+    target: Path,
+    artifact_roots: Sequence[str | Path],
+) -> tuple[Path, bytes, Path] | None:
+    """The script bytes a pipeline approval writes next to the manifest, if any.
+
+    Returns the target file, its bytes and the artifact they came from, or None
+    when the algorithm's artifact is not a Nextflow script (a notebook, a Python
+    helper): such a promotion keeps writing only its manifest.
+
+    Raises:
+        PromoteError: The artifact is missing, outside the roots, or changed.
+        PromoteStateError: A different main.nf is already in the pipeline dir.
+    """
+    if promotion.target != "pipeline":
+        return None
+    _, _, algorithm = _algorithm(store, promotion.algorithm_id)
+    if not _is_nextflow_script(algorithm):
+        return None
+    source = _resolve_artifact(algorithm, artifact_roots)
+    data = _verified_artifact(algorithm, source)
+    script = target.parent / PIPELINE_SCRIPT
+    if script.exists() and script.read_bytes() != data:
+        raise PromoteStateError(f"target already exists: {script}")
+    return script, data, source
+
+
 def _row(row: Any) -> Promotion:
     values = dict(zip(row.keys(), row, strict=True))
     return Promotion(**{**values, "payload": json.loads(values["payload"])})
@@ -182,8 +352,11 @@ def create_proposal(
 ) -> Promotion:
     """Record a pending proposal; nothing is written outside the database.
 
-    The agent wrote the text; promote only validates it against the target
-    format and stores it verbatim, so the approval writes the reviewed bytes.
+    The agent wrote the text; promote validates it against the target format
+    and stores it, so the approval writes the reviewed bytes. The one rewrite is
+    a pipeline manifest of a Nextflow-script algorithm: a relative
+    ``nextflow.pipeline`` is pointed at the ``main.nf`` the approval copies next
+    to it, so the reviewed manifest is the one that becomes runnable.
     """
     if target not in PROMOTE_TARGETS:
         raise PromoteError(f"unknown promotion target {target!r}: expected {PROMOTE_TARGETS}")
@@ -191,6 +364,7 @@ def create_proposal(
     slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
     if not _SLUG.fullmatch(slug):
         raise PromoteError(f"{name!r} is not a target name (lowercase letters, digits, hyphens)")
+    content = _normalized_pipeline(content, slug=slug, algorithm=algorithm)
     _validated_content(target, content)
     path = _target_path(target, slug, skills_root, registry_root)
     proposal_id = uuid.uuid4().hex
@@ -222,13 +396,22 @@ def create_proposal(
     )
 
 
-def _atomic_write(target: Path, content: str) -> None:
-    """Write the reviewed text through a temp file, so a crash leaves no half file."""
+def _atomic_write(target: Path, content: str | bytes) -> None:
+    """Write the reviewed content through a temp file, so a crash leaves no half file.
+
+    A promoted script is bytes and its manifest is text: both go through the
+    same rename, so a crash leaves either the previous file or the complete new
+    one, never a truncated script next to a manifest.
+    """
     target.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(prefix=f".{target.name}-", dir=str(target.parent))
     try:
-        with os.fdopen(handle, "w", encoding="utf-8", newline="") as stream:
-            stream.write(content)
+        if isinstance(content, bytes):
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(content)
+        else:
+            with os.fdopen(handle, "w", encoding="utf-8", newline="") as stream:
+                stream.write(content)
         os.replace(temporary, target)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
@@ -241,6 +424,7 @@ def approve_proposal(
     *,
     skills_root: str | Path = "skills",
     registry_root: str | Path = "pipelines",
+    artifact_roots: Sequence[str | Path] = (),
     actor: str = "human",
 ) -> dict[str, Any]:
     """Write the approved target file and its provenance chain; one way only.
@@ -248,6 +432,13 @@ def approve_proposal(
     The row is a database record, not a trusted file: the path and the digest
     are re-verified here, so an edit made after the review cannot write bytes
     nobody approved. An existing target is never overwritten.
+
+    A pipeline promotion of a Nextflow script also copies the script: the
+    manifest alone names a file nobody wrote, so the registry would list a
+    pipeline that cannot launch. ``artifact_roots`` are the directories the
+    code may be read from (the artifact store and the session workspace); the
+    bytes are verified against the digest the corpus recorded before they land
+    as ``main.nf`` next to the manifest.
     """
     promotion = get_proposal(store, proposal_id)
     if promotion is None:
@@ -278,6 +469,15 @@ def approve_proposal(
         approved_by=approved_by,
         approved_at=approved_at,
     )
+    # The promoted code lands first: a manifest that names a script nobody
+    # wrote is a pipeline that fails on its first run.
+    script = _promoted_script(store, promotion, path, artifact_roots)
+    if script is not None:
+        script_path, script_bytes, script_source = script
+        chain["script_path"] = str(script_path)
+        chain["script_sha256"] = hashlib.sha256(script_bytes).hexdigest()
+        chain["script_source"] = str(script_source)
+        _atomic_write(script_path, script_bytes)
     _atomic_write(path, content)
     with store.write_transaction() as conn:
         updated = conn.execute(
@@ -289,10 +489,13 @@ def approve_proposal(
             raise PromoteStateError(f"proposal {proposal_id!r} is no longer pending")
         detail = json.dumps(chain, ensure_ascii=False, sort_keys=True)
         store.add_audit(approved_by, "promote.approve", promotion.session_id, detail)
-    return dict(
+    result: dict[str, Any] = dict(
         proposal_id=proposal_id,
         status="approved",
         target=promotion.target,
         target_path=str(path),
         provenance=chain,
     )
+    if script is not None:
+        result["script_path"] = str(script[0])
+    return result

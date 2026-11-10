@@ -144,6 +144,24 @@ def canonical_json(value: Any) -> str:
     )
 
 
+def _checked_environment(value: str | None) -> str | None:
+    """A conda/bioconda environment a step runs in: one directory name.
+
+    A name is not a path: a separator or ``..`` would let a plan step run
+    binaries from an arbitrary prefix on the host, which is exactly the
+    boundary the environment root exists to keep. None means "the deployment
+    environment", never an empty name.
+    """
+    if value is None:
+        return None
+    raw = value.strip()
+    if not raw:
+        raise ValueError("an environment name must not be empty")
+    if "/" in raw or "\\" in raw or ".." in raw:
+        raise ValueError(f"an environment name is a directory name, not a path: {value!r}")
+    return raw
+
+
 def step_reference(raw: str) -> tuple[str, str] | None:
     """Parse a ``$steps.<id>.<output>`` input reference.
 
@@ -283,6 +301,11 @@ class PlanStep(_Strict):
     #: sha256 of the script bytes, so a launch can refuse a file edited after
     #: the plan was compiled.
     script_sha256: str | None = Field(default=None, pattern=_SHA256_PATTERN)
+    #: The environment (a directory name under the runner's environment root)
+    #: the step's Nextflow runs in: its bin/ goes first on PATH and
+    #: CONDA_PREFIX points at it, so a pipeline can call a bioconda tool the
+    #: deployment does not ship. None runs in the deployment environment.
+    env: str | None = None
 
     @field_validator("source")
     @classmethod
@@ -316,6 +339,11 @@ class PlanStep(_Strict):
             if isinstance(item, float) and not math.isfinite(item):
                 raise ValueError(f"parameter {key!r} must be finite")
         return value
+
+    @field_validator("env")
+    @classmethod
+    def _environment_name(cls, value: str | None) -> str | None:
+        return _checked_environment(value)
 
     @field_validator("pre_commands")
     @classmethod
@@ -450,6 +478,10 @@ class ProposalStep(_Strict):
     script: str | None = None
     #: Outputs of a local script (required for a script step, refused otherwise).
     outputs: tuple[ProposalOutput, ...] = ()
+    #: The environment this step runs in, by name (one ensure_environment
+    #: created); None runs in the deployment environment. The compiler copies
+    #: it onto the built step, where the runner resolves it.
+    env: str | None = None
 
     @field_validator("params")
     @classmethod
@@ -460,6 +492,11 @@ class ProposalStep(_Strict):
             if isinstance(item, float) and not math.isfinite(item):
                 raise ValueError(f"parameter {key!r} must be finite")
         return value
+
+    @field_validator("env")
+    @classmethod
+    def _environment_name(cls, value: str | None) -> str | None:
+        return _checked_environment(value)
 
     @field_validator("script")
     @classmethod
@@ -638,6 +675,9 @@ def _step_body(step: PlanStep) -> dict[str, Any]:
         "pipeline_content_hash": step.pipeline_content_hash,
         "reference_sha256": step.reference_sha256,
         "parent_run_id": step.parent_run_id,
+        # A step that runs in another environment is another experiment: the
+        # toolchain is part of the plan's identity, not of the server's.
+        "env": step.env,
     }
 
 

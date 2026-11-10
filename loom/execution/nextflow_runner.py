@@ -21,12 +21,18 @@ import logging
 import os
 import signal
 import subprocess
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
+from loom.agent.tools.environments import (
+    environment_prefix,
+    environment_process_env,
+    resolve_environment,
+)
 from loom.core.config import NextflowConfig
 from loom.execution.compiler import DEFAULT_MEMORY_GB
 from loom.execution.executor import CancellationToken, StepExecution
@@ -448,6 +454,58 @@ def _append_pre_command_log(work_dir: Path, text: str) -> None:
             logger.warning("cannot append the pre-command log in %s", work_dir, exc_info=True)
 
 
+#: Serializes the process-environment patch of one launch. The launcher starts
+#: Nextflow with the inherited environment (it takes no env mapping), so a
+#: step's prefix is made visible for the duration of the launch call only.
+_LAUNCH_ENV_LOCK = threading.Lock()
+
+#: The process-environment keys a step's environment overrides.
+_ENV_KEYS = ("PATH", "CONDA_PREFIX")
+
+
+@contextlib.contextmanager
+def _launched_environment(env_dir: Path | None) -> Iterator[None]:
+    """Run one launch with an environment's bin/ first on PATH.
+
+    A conda prefix is not usable by activation alone when the caller is not a
+    shell: bin/ on PATH is what makes samtools resolve, and CONDA_PREFIX is
+    what lets the packaged scripts find their own libraries. The launcher takes
+    no env mapping, so the patch is applied to the process environment for the
+    duration of the launch call: the child snapshots it when it forks, and the
+    lock keeps two concurrent launches from seeing each other's prefix.
+    """
+    if env_dir is None:
+        yield
+        return
+    with _LAUNCH_ENV_LOCK:
+        patched = environment_process_env(env_dir, os.environ)
+        previous = {key: os.environ.get(key) for key in _ENV_KEYS}
+        for key in _ENV_KEYS:
+            os.environ[key] = patched[key]
+        try:
+            yield
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+
+def _script_pins_container(step: PlanStep) -> bool:
+    """Whether the step's local script names a container image for its processes.
+
+    The same directive check the capability probe applies: a script that pins
+    an image needs the deployment's container profile, one that does not would
+    make that profile demand an image the script never names.
+    """
+    try:
+        body = Path(str(step.script)).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return any(line.strip().startswith("container ") for line in body.splitlines())
+
+
 def _script_pipeline(step: PlanStep) -> PipelineSpec:
     """The executable spec of a step carrying the agent's own Nextflow script.
 
@@ -509,6 +567,10 @@ class NextflowStepRunner:
             config.run_timeout_s (which the session service fills from
             LOOM_RUN_TIMEOUT_SECONDS). A timed-out run is cancelled and reaped,
             never left owning the session's concurrency slot.
+        env_root: Root of the environments ensure_environment builds. A step
+            that names an environment runs Nextflow in that prefix; None means
+            this runner cannot honour an env step, which is a launch-time
+            refusal rather than a silent fallback to the base environment.
 
     """
 
@@ -522,6 +584,7 @@ class NextflowStepRunner:
         references: Sequence[ReferenceEntry] = (),
         references_path: str | Path | None = None,
         run_timeout_s: float | None = None,
+        env_root: str | Path | None = None,
     ) -> None:
         self._registry = registry
         self._config = config
@@ -532,6 +595,7 @@ class NextflowStepRunner:
         # pinned mid-session (the runner was built before the pin) is found.
         self._references_path = Path(references_path) if references_path is not None else None
         self._run_timeout_s = config.run_timeout_s if run_timeout_s is None else run_timeout_s
+        self._env_root = Path(env_root) if env_root is not None else None
 
     def _entries(self) -> Sequence[ReferenceEntry]:
         """The registry entries as they are NOW: a pin rewrites the file."""
@@ -695,6 +759,43 @@ class NextflowStepRunner:
             )
         return None
 
+    def _environment(self, step: PlanStep) -> Path | None:
+        """The environment directory a step names, resolved under the env root.
+
+        A step without an env runs in the deployment environment. A name this
+        runner cannot resolve is a launch-time refusal: silently falling back to
+        the base environment would run a pipeline without the tools the plan
+        asked for, and the run would fail later for a reason nobody can read.
+        """
+        name = step.env
+        if name is None:
+            return None
+        if self._env_root is None:
+            raise ValueError(
+                f"step {step.id!r} names environment {name!r}, but this runner has no "
+                "environment root"
+            )
+        env_dir = resolve_environment(self._env_root, name)
+        # A half-created environment has no bin/: fail before Nextflow starts.
+        environment_prefix(env_dir)
+        return env_dir
+
+    def _launch_config(self, spec: PipelineSpec, step: PlanStep) -> NextflowConfig:
+        """The config one launch runs with: profile precedence and local scripts.
+
+        A manifest may pin its own profile (e.g. "local" for a pipeline that
+        needs no container engine) and an explicit one always wins. A local
+        script carries no manifest and usually no container directive, so the
+        deployment's container profile would make Nextflow demand an image the
+        script never names: such a step launches without a profile (the
+        standard run) in the environment it declared.
+        """
+        if spec.nextflow.profile is not None:
+            return replace(self._config, profile=spec.nextflow.profile)
+        if step.script is not None and not _script_pins_container(step):
+            return replace(self._config, profile="")
+        return self._config
+
     def run(
         self,
         step: PlanStep,
@@ -839,21 +940,19 @@ class NextflowStepRunner:
                         else {}
                     ),
                 )
-                # A manifest may pin its own profile (e.g. "local" for a
-                # pipeline that needs no container engine); otherwise the
-                # deployment default applies.
-                run_config = (
-                    replace(self._config, profile=spec.nextflow.profile)
-                    if spec.nextflow.profile is not None
-                    else self._config
-                )
-                handle = run_pipeline(
-                    request,
-                    run_config,
-                    run_id=run_id,
-                    work_dir=work_dir,
-                    resume=resume,
-                )
+                run_config = self._launch_config(spec, step)
+                # The environment a step named is made visible to the launcher
+                # for the duration of this call: bin/ first on PATH and
+                # CONDA_PREFIX pointing at the prefix.
+                environment = self._environment(step)
+                with _launched_environment(environment):
+                    handle = run_pipeline(
+                        request,
+                        run_config,
+                        run_id=run_id,
+                        work_dir=work_dir,
+                        resume=resume,
+                    )
             except (KeyError, OSError, RuntimeError, ValueError) as exc:
                 _remove_quiet(work_dir / LAUNCH_JSON)
                 _remove_quiet(work_dir / f"{LAUNCH_JSON}.tmp")
