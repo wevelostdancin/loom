@@ -1,6 +1,7 @@
 /** Thin typed wrapper over the Loom HTTP API (same origin, cookie auth). */
 
 import type {
+  AgentMode,
   ArtifactItem,
   AssistantKind,
   AssistantOutput,
@@ -14,7 +15,6 @@ import type {
   InboxResponse,
   JournalPage,
   LlmSettingsInput,
-  LegacyAgentMode,
   LlmSettingsView,
   LoginInput,
   PipelineCatalogResponse,
@@ -157,7 +157,7 @@ export const api = {
     task_text?: string;
     analysis_yaml?: string;
     mode?: "reproduce" | "explore";
-    agent_mode?: LegacyAgentMode;
+    agent_mode?: AgentMode;
     data_dir?: string;
   }) =>
     request<{ session_id: string }>("/sessions", {
@@ -171,7 +171,7 @@ export const api = {
       task_text?: string;
       analysis_yaml?: string;
       mode?: "reproduce" | "explore";
-      agent_mode?: LegacyAgentMode;
+      agent_mode?: AgentMode;
       data_dir?: string;
     },
   ) =>

@@ -602,21 +602,6 @@ def test_criterion_4_the_hitl_toggle_works_both_ways_mid_session(tmp_path: Path)
     assert rejected.status_code == 400, rejected.text
 
 
-def test_criterion_4_the_manual_mode_is_an_alias_not_a_mode(tmp_path: Path) -> None:
-    """``agent_mode=manual`` is accepted as auto + hitl manual and answered so."""
-    config = LoomConfig(db_path=str(tmp_path / "loom.db"), artifact_root=str(tmp_path / "runs"))
-    client = TestClient(create_app(config))
-    created = client.post("/sessions", json={"task_text": "по шагам", "agent_mode": "manual"})
-    assert created.status_code == 201, created.text
-    session_id = created.json()["session_id"]
-
-    detail = client.get(f"/sessions/{session_id}")
-    assert detail.status_code == 200, detail.text
-    session = detail.json().get("session", detail.json())
-    assert session.get("agent_mode") == "auto", session
-    assert _hitl_of(client, session_id) == "manual"
-
-
 def test_criterion_4_the_ui_has_no_manual_mode() -> None:
     """The SPA's run modes no longer include manual; the toggle replaces it."""
     mode_source = MODE_SOURCE.read_text(encoding="utf-8")

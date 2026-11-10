@@ -416,8 +416,8 @@ def test_concurrent_initialization_on_an_old_database_does_not_race_migrations(
         assert {"manifest_dir", "agent_mode", "runtime", "active_plan_id"} <= columns
         assert {"active_plan_revision"} <= columns
         legacy = check.execute("SELECT runtime FROM sessions WHERE session_id='legacy'").fetchone()
-        # The removed graph runtime's stored marker is migrated to the one
-        # runtime there is (v3 migration), so no row points at a dead module.
+        # A row from before the runtime column existed takes the column
+        # default: the one runtime there is.
         assert legacy["runtime"] == "agent"
         version = check.execute("SELECT version FROM schema_version WHERE id = 1").fetchone()
         assert version["version"] >= 1

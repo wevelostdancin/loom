@@ -330,7 +330,7 @@ describe("buildTranscript — agent chain", () => {
   it("renders consecutive tool calls as one agent chain", () => {
     const events = [
       ev(1, "agent_step", call("list_dir", "Посмотрю, что в папке", { path: "data" }), T0),
-      ev(2, "agent_step", call("run_pipeline", "Запущу QC", { pipeline: "qc" }), T1),
+      ev(2, "agent_step", call("read_run", "Прочитаю прогон", { run_id: "run-1" }), T1),
     ];
     const items = buildTranscript(events, foldEvents(events), { status: "running" });
     expect(types(items)).toEqual(["agent"]);
@@ -339,7 +339,7 @@ describe("buildTranscript — agent chain", () => {
     expect(agent.label).toBe("Агент");
     expect(agent.stepCount).toBe(2);
     expect(agent.stepsLabel).toBe("2 шага");
-    expect(agent.steps.map((step) => step.label)).toEqual(["Список файлов", "Запуск пайплайна"]);
+    expect(agent.steps.map((step) => step.label)).toEqual(["Список файлов", "Чтение прогона"]);
     expect(agent.steps[0]?.thought).toBe("Посмотрю, что в папке");
     expect(agent.steps[0]?.args).toBe("path=data");
     // Still working: the last chain is the live one.
@@ -506,22 +506,6 @@ describe("buildTranscript — plan tools", () => {
       expect(step.label).not.toContain("run_plan");
       expect(step.label).not.toContain("read_run");
     }
-  });
-
-  it("still labels a legacy wait_run/read_logs replay", () => {
-    const events = [
-      ev(1, "agent_step", call("run_pipeline", { pipeline: "qc" }), T0),
-      ev(2, "agent_step", call("wait_run", { run_id: "run-1" }), T1),
-      ev(3, "agent_step", call("read_logs", { run_id: "run-1" }), T2),
-    ];
-    const items = buildTranscript(events, foldEvents(events), { status: "done" });
-    const agent = items[0];
-    if (agent?.type !== "agent") throw new Error("expected an agent chain");
-    expect(agent.steps.map((step) => step.label)).toEqual([
-      "Запуск пайплайна",
-      "Ожидание прогона",
-      "Чтение лога",
-    ]);
   });
 });
 

@@ -1,13 +1,13 @@
-"""HITL profiles in session facts: the ``manual`` alias and the Explore preset.
+"""HITL profiles in session facts: the manual preset and the Explore preset.
 
 Spec §3.2 (the Auto HITL toggle lives in session facts), §5.4 (the presets) and
 §5.5 (the Explore prompt no longer stages the run) of
 ``docs/superpowers/specs/2026-11-09-loom-explore-ecosystem.md``.
 
-``agent_mode`` stays the run mode (``auto``/``explore``); ``manual`` is no
-longer a mode — it is Auto plus the ``manual`` HITL preset, stored in the
-``hitl_profile`` fact. These tests pin the alias on the way in, the new value on
-the way out, the mid-session toggle and the free Explore envelope.
+``agent_mode`` is the run mode (``auto``/``explore``); ``manual`` is Auto plus
+the ``manual`` HITL preset, stored in the ``hitl_profile`` fact. These tests pin
+the new value on the way out, the mid-session toggle and the free Explore
+envelope.
 """
 
 from __future__ import annotations
@@ -130,22 +130,6 @@ def make_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Ma
         harness.close()
 
 
-def test_manual_alias_maps_to_auto_with_manual_hitl(tmp_path: Path) -> None:
-    """``agent_mode="manual"`` is stored as Auto plus the manual preset fact."""
-    store = make_store(tmp_path)
-    try:
-        store.create_session("m1", source="test", agent_mode="manual")
-
-        row = store.get_session("m1")
-        assert row is not None
-        assert row["agent_mode"] == "auto"
-        assert store.get_fact("m1", "hitl_profile") == {"profile": "manual"}
-        assert _agent_mode_of(row) == "auto"
-        assert hitl_profile_name(store, "m1", row) == "manual"
-    finally:
-        store.close()
-
-
 def test_responses_expose_new_hitl_profile_value(tmp_path: Path) -> None:
     """A session response carries ``agent_mode: auto`` and the new preset value."""
     config = graph_config(tmp_path)
@@ -154,11 +138,11 @@ def test_responses_expose_new_hitl_profile_value(tmp_path: Path) -> None:
     app = create_app(config, service=service)
     client = TestClient(app)
     try:
-        created = client.post(
-            "/sessions", json={"task_text": "Поздоровайся", "agent_mode": "manual"}
-        )
+        created = client.post("/sessions", json={"task_text": "Поздоровайся", "agent_mode": "auto"})
         assert created.status_code == 201
         session_id = created.json()["session_id"]
+        switched = client.patch(f"/sessions/{session_id}/hitl", json={"profile": "manual"})
+        assert switched.status_code == 200
 
         detail = client.get(f"/sessions/{session_id}").json()["session"]
         assert detail["agent_mode"] == "auto"

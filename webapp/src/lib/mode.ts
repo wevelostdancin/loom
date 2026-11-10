@@ -99,15 +99,10 @@ export function hitlOf(value: string | null | undefined): HitlProfile {
 }
 
 /**
- * Wire value for `POST /sessions` (spec §3.4): the manual profile still
- * travels as the legacy `agent_mode="manual"` alias, which the server stores
- * as auto + `hitl_profile="manual"`. An Explore session keeps its own profile.
+ * Wire value for `POST /sessions` (spec §3.4): the run mode. The HITL preset
+ * of Auto is written separately with `PATCH /sessions/{id}/hitl`, never as a
+ * mode.
  */
-export function agentModeRequest(
-  mode: AgentMode | "manual" | null | undefined,
-  hitl: HitlProfile | null | undefined,
-): AgentMode | "manual" {
-  const resolved = agentModeOf(mode);
-  if (resolved === "explore") return "explore";
-  return hitlOf(hitl) === "manual" ? "manual" : "auto";
+export function agentModeRequest(mode: AgentMode | null | undefined): AgentMode {
+  return agentModeOf(mode);
 }

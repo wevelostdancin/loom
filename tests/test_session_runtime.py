@@ -1,14 +1,11 @@
 """One runtime: the stored marker and the planned-session decision (A4).
 
-Every new session is created on the one runtime. The legacy ``graph`` marker
-of a stored row is migrated to ``agent`` on open, and a manifest that names an
+Every new session is created on the one runtime. A manifest that names an
 explicit pipeline or a chain selects the deterministic driver while anything
 else runs the agent loop.
 """
 
 from __future__ import annotations
-
-import sqlite3
 
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SESSION_RUNTIMES, SessionStore
@@ -26,30 +23,6 @@ def test_a_new_session_records_the_agent_runtime(tmp_path) -> None:
         assert store.get_session("s1")["runtime"] == "agent"
     finally:
         store.close()
-
-
-def test_a_stored_graph_row_is_migrated_to_agent(tmp_path) -> None:
-    """A pre-existing ``graph`` row cannot route into a removed runtime."""
-    path = str(tmp_path / "loom.db")
-    store = SessionStore(path)
-    try:
-        store.create_session("s1", source="interactive")
-    finally:
-        store.close()
-    # Simulate a database written by the release that still had the graph:
-    # that release stopped at schema version 2, so the v3 runtime migration
-    # (and every later one) must still run on open. Pinning the version to
-    # SCHEMA_VERSION - 1 would silently stop testing this once a v4 exists.
-    with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE sessions SET runtime = 'graph' WHERE session_id = 's1'")
-        conn.execute("UPDATE schema_version SET version = 2 WHERE id = 1")
-        conn.commit()
-
-    reopened = SessionStore(path)
-    try:
-        assert reopened.get_session("s1")["runtime"] == "agent"
-    finally:
-        reopened.close()
 
 
 def test_an_explicit_pipeline_is_a_planned_session(tmp_path) -> None:

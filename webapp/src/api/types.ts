@@ -35,14 +35,11 @@ export type RunMode = "reproduce" | "explore";
 /**
  * How the agent runs a session (spec §3.2): auto, or the Explore ecosystem.
  *
- * @deprecated "manual" is no longer a mode: the HITL toggle of Auto carries it
- * as `HitlProfile`, and the server reads the old wire value as auto + manual
- * (spec §3.4). Legacy rows still report it, so `agentModeOf` maps it to auto.
+ * "manual" is no longer a mode: the HITL toggle of Auto carries it as
+ * `HitlProfile`. Legacy rows may still report it, so `agentModeOf` maps it
+ * to auto.
  */
 export type AgentMode = "auto" | "explore";
-
-/** @deprecated Legacy wire value of `agent_mode`; see `agentModeRequest`. */
-export type LegacyAgentMode = AgentMode | "manual";
 
 /**
  * How often the agent stops for a human (spec §3.2): `smart` works alone and

@@ -941,13 +941,13 @@ export const actions = {
     analysisYaml?: string;
     mode?: RunMode;
     agentMode?: AgentMode;
-    /** HITL toggle of the new session (spec §3.2); travels as the wire alias. */
+    /** HITL toggle of the new session (spec §3.2); written with the hitl route. */
     hitlProfile?: HitlProfile;
     /** Research topic the session writes its corpus into (spec §4.1). */
     topicId?: string;
     dataDir?: string;
   }): Promise<string | null> {
-    const agentMode = agentModeRequest(input.agentMode, input.hitlProfile);
+    const agentMode = agentModeRequest(input.agentMode);
     let created: { session_id: string } | null = null;
     try {
       created = await api.createSession({
@@ -957,6 +957,9 @@ export const actions = {
         agent_mode: agentMode,
         data_dir: input.dataDir,
       });
+      if (input.hitlProfile === "manual" && agentMode === "auto") {
+        await api.setHitl(created.session_id, "manual");
+      }
       if (input.topicId) await api.attachTopic(created.session_id, input.topicId);
       await api.submitTask(created.session_id, {
         task_text: input.taskText,

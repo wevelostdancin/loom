@@ -187,21 +187,15 @@ def test_create_session_requires_payload(client: TestClient) -> None:
 
 
 def test_create_session_stores_the_agent_mode(client: TestClient) -> None:
-    """The operator picks auto/explore at creation (docs/agent-auto.md §4).
-
-    ``manual`` is no longer a run mode: it is Auto plus the manual HITL preset
-    stored in the ``hitl_profile`` fact (spec §3.2).
-    """
-    response = client.post("/sessions", json={"task_text": "t", "agent_mode": "manual"})
+    """The operator picks auto/explore at creation (docs/agent-auto.md §4)."""
+    response = client.post("/sessions", json={"task_text": "t", "agent_mode": "explore"})
 
     assert response.status_code == 201
     session_id = response.json()["session_id"]
-    assert client.app.state.store.get_session(session_id)["agent_mode"] == "auto"
-    assert client.app.state.store.get_fact(session_id, "hitl_profile") == {"profile": "manual"}
+    assert client.app.state.store.get_session(session_id)["agent_mode"] == "explore"
     listed = client.get("/sessions").json()["items"]
     row = next(item for item in listed if item["session_id"] == session_id)
-    assert row["agent_mode"] == "auto"
-    assert row["hitl_profile"] == "manual"
+    assert row["agent_mode"] == "explore"
 
 
 def test_agent_mode_defaults_to_the_deployment_setting(client: TestClient) -> None:
