@@ -837,8 +837,11 @@ Explore is built around a **topic** — a durable thread over a series of sessio
   versions.
 - **Autonomy profile `free`** — no per-action approvals inside the session: containment comes from the
   sandbox, the budgets and the hardline floors (`rm -rf /`, deny-globs and read-only data stay
-  impossible in every profile). Set `LOOM_EXPLORE_REQUIRE_APPROVAL=true` to put the `run_plan` gate
-  back. The session gets a doubled step budget and a disk counter over the corpus plus downloads.
+  impossible in every profile). The no-question shell needs that sandbox: on a host without
+  `sandbox-exec`/`bwrap` (and without the container backend) `bash` and `run_tool` fall back to the
+  operator's approval instead of running unwrapped — fail-closed, never a silent host process. Set
+  `LOOM_EXPLORE_REQUIRE_APPROVAL=true` to put the `run_plan` gate back. The session gets a doubled
+  step budget and a disk counter over the corpus plus downloads.
 - **Report with citations** — the research report renders Вопрос → Что прочитано → Синтез → Гипотезы →
   Эксперименты → Алгоритмы → Источники; synthesis statements carry `[C12]` markers that resolve to a
   paper, a locator and the quote. `bibtex_export` turns the topic's papers into a `.bib`.

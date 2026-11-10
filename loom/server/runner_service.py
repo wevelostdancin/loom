@@ -109,7 +109,7 @@ from loom.chains.registry import load_chain_by_id
 from loom.core.config import LoomConfig
 from loom.core.execution import ExecutionContext
 from loom.core.hitl import pending_payload
-from loom.core.sandbox import sandbox_policy_for
+from loom.core.sandbox import sandbox_available, sandbox_policy_for
 from loom.corpus.models import payload_size
 from loom.corpus.store import SqliteCorpusStore
 from loom.corpus.topics import set_topic_summary
@@ -2862,6 +2862,13 @@ class SessionRunnerService:
 
             risk_assessor = assess
 
+        # The free preset's no-question shell is safe only behind the wrapper
+        # the shell tools will use: probe it once and let the profile fall back
+        # to asking when the host has no sandbox-exec/bwrap (spec §5). The
+        # container backend is its own boundary, so it counts as sandboxed.
+        shell_sandbox_available = agent_sandbox.backend == "container" or sandbox_available(
+            agent_sandbox
+        )
         policy = hitl.policy(
             workspace=workspace,
             # The operator's effect list still tunes the asking presets; the
@@ -2890,6 +2897,7 @@ class SessionRunnerService:
                 in (self.store.get_fact(session_id, "approval_grants") or {})
             ),
             risk_assessor=risk_assessor,
+            sandbox_available=shell_sandbox_available,
         )
 
         # A general-purpose Python REPL inside the existing sandbox: registered
