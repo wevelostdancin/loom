@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from loom.core.config import LoomConfig
+from loom.corpus.store import SqliteCorpusStore
 from loom.execution.models import ExecutionPlan, RunState, VerificationState
 from loom.execution.plan_store import PlanNotFound, PlanStore
 from loom.llm.cost import render_usage_summary
@@ -30,6 +31,7 @@ from loom.provenance.etl import build_crate, save_crate, validate_crate
 from loom.provenance.expected import load_expected_results
 from loom.provenance.outputs import extract_metric_outputs
 from loom.provenance.report import generate_report, render_agent_report
+from loom.provenance.report_sections import render_research_report
 from loom.provenance.verdict import (
     VerdictResult,
     compute_qc_verdict,
@@ -682,6 +684,44 @@ def _record_agent_verdict(
     )
 
 
+def _research_section(
+    store: SessionStore,
+    session: Mapping[str, Any],
+    session_id: str,
+    decisions: Sequence[Mapping[str, Any]],
+) -> str | None:
+    """The Explore research sections of a session that attached a corpus, or None.
+
+    An Explore analysis that read papers and recorded claims, hypotheses and
+    experiments owes the reader that report too; the facts-first report alone
+    would describe the execution and drop the research. Only typed corpus
+    entities are rendered, so a session without one (a reproduce run, an
+    answer-only chat) gets no section at all.
+
+    Returns:
+        The Markdown research report, or None when the corpus is empty.
+
+    """
+    corpus = SqliteCorpusStore(store).by_session(session_id)
+    if not corpus:
+        return None
+    artifacts = [
+        {
+            "path": entity.payload.get("artifact_path"),
+            "sha256": entity.payload.get("sha256"),
+        }
+        for entity in corpus
+        if entity.kind == "algorithm"
+    ]
+    return render_research_report(
+        session_id=session_id,
+        question=str(session.get("task_text") or ""),
+        corpus=corpus,
+        artifacts=artifacts,
+        journal_steps=decisions,
+    )
+
+
 def finalize_agent_run(
     store: SessionStore,
     config: LoomConfig,
@@ -737,15 +777,22 @@ def finalize_agent_run(
         traces=run_traces,
     )
     crate_key = _save_crate(artifacts, store, session_id, crate, interventions=fact_interventions)
+    decisions = store.decisions(session_id)
     report_md = render_agent_report(
         session_id,
         facts,
         interpretation,
         mode=mode,
         steps=steps,
-        decisions=store.decisions(session_id),
+        decisions=decisions,
         cost=render_usage_summary(store.get_cost_summary(session_id)),
     )
+    # An Explore session that attached a corpus carries the research report as
+    # well: the facts-first report stays the head, the research sections follow
+    # in the same artifact (one report.md, not a second file).
+    research_md = _research_section(store, session, session_id, decisions)
+    if research_md:
+        report_md = report_md.rstrip("\n") + "\n\n" + research_md
     report_key = artifacts.put_bytes(session_id, "report.md", report_md.encode("utf-8"))
     store.add_artifact(session_id, "report", report_key)
     if registry is not None:

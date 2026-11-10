@@ -23,7 +23,7 @@ from loom.core.config import LoomConfig
 from loom.queue.batch import batch_summary, cancel_batch, create_batch
 from loom.queue.worker import run_once, start_worker_thread, worker_loop
 from loom.server.api import create_app
-from loom.server.runner_service import SessionRunnerService
+from loom.server.runner_service import _DIALOG_HEADROOM, SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
 from tests.support.fake_step_runner import FakeStepRunner, graph_config, make_data_dir
@@ -234,6 +234,66 @@ def test_max_concurrent_runs_limit(store: SessionStore, config: LoomConfig) -> N
     assert store.get_session(s2)["status"] == "running"
     runner.release.set()
     service.wait(s2, timeout=10.0)
+
+
+def test_a_third_interactive_session_dispatches(store: SessionStore, config: LoomConfig) -> None:
+    """Two conversations are not two compute slots: a third chat still starts.
+
+    Counting every running session against max_concurrent_runs let two chats
+    occupy the analysis limit and block the next dispatch, which made the
+    dialog headroom the pool reserves meaningless.
+    """
+    config.nextflow.max_concurrent_runs = 2
+    service = make_service(store, config, BlockingRunner())
+    for index in range(2):
+        chat = uuid.uuid4().hex
+        store.create_session(chat, source="interactive", task_text=f"chat {index}")
+        store.update_status(chat, "running")  # conversations already in flight
+    third = uuid.uuid4().hex
+    store.create_session(third, source="interactive", task_text="third chat")
+    store.enqueue(third, priority=0)
+
+    assert run_once(store, service, config) is True
+    assert store.list_queue() == [], "the third interactive session was dispatched"
+    assert store.get_session(third)["status"] != "pending"
+    service.wait(third, timeout=10.0)  # let the drive finish before the test ends
+
+
+def test_a_third_analysis_session_waits_for_a_compute_slot(
+    store: SessionStore, config: LoomConfig
+) -> None:
+    """The analysis limit still holds: a chat slot is not a compute slot."""
+    config.nextflow.max_concurrent_runs = 2
+    service = make_service(store, config, BlockingRunner())
+    for index in range(2):
+        running = uuid.uuid4().hex
+        store.create_session(running, source="batch", analysis_yaml=analysis_yaml(f"r{index}"))
+        store.update_status(running, "running")
+    third = enqueue_session(store, analysis_yaml("third"), priority=10)
+
+    assert run_once(store, service, config) is False
+    assert store.get_session(third)["status"] == "pending"
+    assert [row["session_id"] for row in store.list_queue()] == [third]
+
+
+def test_the_dialog_headroom_caps_the_total_running_sessions(
+    store: SessionStore, config: LoomConfig
+) -> None:
+    """Chats get headroom, not an unlimited number of them."""
+    config.nextflow.max_concurrent_runs = 1
+    service = make_service(store, config, BlockingRunner())
+    # No analysis session is running: the limit is one compute slot plus the
+    # dialog headroom, and the chats alone have already filled it.
+    for index in range(_DIALOG_HEADROOM + 1):
+        chat = uuid.uuid4().hex
+        store.create_session(chat, source="interactive", task_text=f"chat {index}")
+        store.update_status(chat, "running")
+    extra = uuid.uuid4().hex
+    store.create_session(extra, source="interactive", task_text="one chat too many")
+    store.enqueue(extra, priority=0)
+
+    assert run_once(store, service, config) is False
+    assert store.get_session(extra)["status"] == "pending"
 
 
 def test_worker_loop_stop_keeps_queue_intact(store: SessionStore, config: LoomConfig) -> None:

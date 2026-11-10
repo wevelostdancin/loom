@@ -246,6 +246,24 @@ class JobRegistry:
         with self._lock:
             return self._jobs.get(job_id)
 
+    def running_for_session(self, session_id: str) -> list[JobRecord]:
+        """The session's jobs that are still running, in start order.
+
+        A caller that attributes live work to a session (a restart check, a
+        status view) must not see finished records. The returned list is a
+        snapshot: appending to it never touches the registry.
+
+        Returns:
+            The running records of this session (an empty list when it has none).
+
+        """
+        with self._lock:
+            return [
+                job
+                for job in self._jobs.values()
+                if job.session_id == session_id and job.status == "running"
+            ]
+
     def status(self, job_id: str) -> dict[str, Any] | None:
         """read_job's payload, or None when the id is unknown.
 
