@@ -966,7 +966,14 @@ class NetworkTools:
             f"{source}/{urllib.parse.quote(record)}/references?format=json&pageSize=100"
         )
         parsed = json.loads(payload)
-        entries = parsed.get("referenceList", {}).get("reference", []) or []
+        if not isinstance(parsed, dict):
+            raise ValueError("cited: Europe PMC returned an unexpected payload")
+        reference_list = parsed.get("referenceList") or {}
+        if not isinstance(reference_list, dict):
+            raise ValueError("cited: Europe PMC returned an unexpected referenceList")
+        entries = reference_list.get("reference") or []
+        if not isinstance(entries, list):
+            raise ValueError("cited: Europe PMC returned an unexpected reference list")
         citations: list[dict[str, Any]] = []
         for entry in entries:
             if not isinstance(entry, dict):

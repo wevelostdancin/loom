@@ -48,6 +48,21 @@ def test_memory_add_and_search_round_trip(tmp_path: Path) -> None:
     assert "prefers uv over pip" in (found.output or "")
 
 
+def test_memory_search_keeps_the_memories_data_key(tmp_path: Path) -> None:
+    """``data["memories"]`` is the tool's contract; ``results`` stays as an alias."""
+    store = make_store(tmp_path)
+    store.add_memory("prefers uv over pip", "preference")
+    registry = ToolRegistry()
+    MemoryTools(store).register(registry)
+
+    found = ToolDispatcher().run(registry.get("memory_search"), {"query": "uv pip"})
+
+    assert found.ok
+    assert found.data["memories"] == found.data["results"]
+    assert found.data["memories"][0]["source"] == "memory"
+    assert found.data["memories"][0]["text"] == "prefers uv over pip"
+
+
 def test_memory_search_is_parallel_safe_and_add_is_not(tmp_path: Path) -> None:
     registry = ToolRegistry()
     MemoryTools(make_store(tmp_path)).register(registry)

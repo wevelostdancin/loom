@@ -17,6 +17,7 @@ from loom.agent.output import (
 )
 from loom.agent.session import run_agent_session
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.agent.tools.sources.base import wrap_source
 from loom.server.events import EventBus
 from loom.server.store import SessionStore
 
@@ -115,6 +116,25 @@ def test_the_passed_budget_caps_a_larger_per_tool_limit() -> None:
 
     assert result.full_output == "ref"
     assert "chars truncated" in result.summary
+
+
+def test_a_truncated_fenced_result_keeps_both_source_markers() -> None:
+    # A read may be larger than the tool-result budget; cutting its tail must
+    # not drop the closing marker and leave data looking like the prompt (§12.1).
+    text = wrap_source("literature", "PMC10234567", "p" * 30_000)
+
+    result = apply_output_budget(
+        ToolResult(ok=True, output=text), "literature", spill=lambda tool, body: "ref"
+    )
+
+    assert result.full_output == "ref"
+    assert result.summary.startswith("[[source: literature PMC10234567]]")
+    assert result.summary.endswith("[[/source]]")
+    assert result.summary.count("[[source:") == 1
+    assert result.summary.count("[[/source]]") == 1
+    # The cut is announced inside the fence, not by dropping the closing marker.
+    assert result.summary.index("chars truncated") < result.summary.index("[[/source]]")
+    assert len(result.summary) <= 12_000
 
 
 def test_run_loop_replaces_the_observation_with_the_preview() -> None:
