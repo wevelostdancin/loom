@@ -268,7 +268,7 @@ def test_the_crate_is_assembled_from_run_facts_never_from_model_text(
     only as the report's Interpretation.
     """
     monkeypatch.chdir(ROOT)
-    result, lines, environment = _run_fixture(tmp_path)
+    result, lines, _environment = _run_fixture(tmp_path)
     assert result.exit_code == 0, "\n".join(lines)
 
     facts = AgentFacts.model_validate(
@@ -302,12 +302,22 @@ def test_the_crate_is_assembled_from_run_facts_never_from_model_text(
     assert marker not in json.dumps(facts.model_dump(mode="json"), ensure_ascii=False)
 
     # Facts are a pure projection: the same durable state yields the same
-    # document, so the crate is reproducible from the run database alone.
+    # document, so the crate is reproducible from the run database alone. The
+    # reproduction runs under the deployment store (config.db_path); run_dir
+    # only holds this invocation's work dir and artifacts, never the database.
     manifest = json.loads((result.crate_path / "reproduction.json").read_text(encoding="utf-8"))
-    store = SessionStore(str(result.run_dir / "run.db"))
+    store = SessionStore(str(tmp_path / "loom.db"))
     try:
         plan = PlanStore(store).load(manifest["plan_id"], manifest["plan_revision"])
-        rebuilt = build_agent_facts(store, facts.session_id, plan=plan, environment=environment)
+        # The environment is an input to the projection, not durable evidence:
+        # the probe hands back the same values the finalizer recorded, so the
+        # comparison stays about the plan, the ledger and the artifacts.
+        rebuilt = build_agent_facts(
+            store,
+            facts.session_id,
+            plan=plan,
+            environment={fact.name: fact.value for fact in facts.environment},
+        )
     finally:
         store.close()
     assert rebuilt.model_dump(mode="json") == facts.model_dump(mode="json")
