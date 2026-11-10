@@ -65,7 +65,7 @@ from loom.llm.cost import detect_provider
 from loom.llm.settings import LlmSettings, load_llm_settings, mask_key, save_llm_settings
 from loom.pilot import validate_analysis_inputs, validate_data_dir
 from loom.provenance.artifacts import ArtifactStore, LocalStore
-from loom.provenance.report_sections import render_explore_report
+from loom.provenance.report_sections import render_explore_report, render_research_report
 from loom.queue.batch import (
     batch_items as list_batch_items,
 )
@@ -2500,6 +2500,38 @@ def create_app(
             reference=reference,
             chain=chain,
             verification=verification,
+        )
+        return Response(content=text, media_type="text/markdown")
+
+    @app.get("/sessions/{session_id}/report/research", dependencies=secure)
+    async def get_research_report(session_id: str) -> Response:
+        """Render the Explore research report from the session's corpus (§10).
+
+        Every statement comes from a typed corpus entity, so the report cites
+        only what the session attached. 404 until at least one entity exists:
+        an empty report would look like a finished literature review.
+        """
+        session = _get_session(app, session_id)
+        corpus = SqliteCorpusStore(app.state.store).by_session(session_id)
+        if not corpus:
+            raise HTTPException(
+                status_code=404,
+                detail="this session has no corpus entities yet",
+            )
+        artifacts = [
+            {
+                "path": entity.payload.get("artifact_path"),
+                "sha256": entity.payload.get("sha256"),
+            }
+            for entity in corpus
+            if entity.kind == "algorithm"
+        ]
+        text = render_research_report(
+            session_id=session_id,
+            question=str(session.get("task_text") or ""),
+            corpus=corpus,
+            artifacts=artifacts,
+            journal_steps=app.state.store.decisions(session_id),
         )
         return Response(content=text, media_type="text/markdown")
 

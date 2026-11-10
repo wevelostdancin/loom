@@ -68,6 +68,7 @@ from loom.agent.skills_service import SkillsService, make_skill_write_tool
 from loom.agent.subagent import SubagentTool
 from loom.agent.tools.ask import AskUserTool, QuestionRequired
 from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry
+from loom.agent.tools.cite import CiteTools
 from loom.agent.tools.code import CodeTools
 from loom.agent.tools.design import DesignTools
 from loom.agent.tools.files import WorkspaceFiles
@@ -2588,6 +2589,14 @@ class SessionRunnerService:
                 else session_references
             ),
             read_roots=read_roots,
+        ).register(registry)
+
+        # A literature review ends with a bibliography: the papers already in
+        # the corpus become a .bib artifact, and nothing is invented (spec §10).
+        CiteTools(
+            corpus=SqliteCorpusStore(self.store),
+            artifacts=LocalStore(self.config.artifact_root),
+            session_id=session_id,
         ).register(registry)
 
         # A read-only research subagent (audit A7): raw literature/database
