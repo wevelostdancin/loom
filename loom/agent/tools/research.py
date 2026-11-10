@@ -106,10 +106,11 @@ CRITIC_SYSTEM = (
     "(5) is there a negative control or null model; (6) does the code leak "
     "information across train/test or filter on the outcome. Recompute what "
     "you can with run_python: a p-value you did not check is a claim you "
-    "repeat. Answer with: VERDICT: sound | weak | unsound, then FINDINGS "
-    "(each with what is wrong and the concrete fix), then the checks you ran "
-    "and the ones you could not run. Never invent a number; say what is "
-    "missing instead."
+    "repeat. Then write FINDINGS (each with what is wrong and the concrete "
+    "fix), then the checks you ran and the ones you could not run, and end "
+    "with one final line: VERDICT: PASS when the statistics and the code "
+    "support the claim, VERDICT: FAIL when they do not. Never invent a "
+    "number; say what is missing instead."
 )
 
 RESEARCH_SYSTEM = (
