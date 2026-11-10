@@ -130,7 +130,9 @@
   width: 100%;
   min-height: var(--loom-touch);
   padding: 10px 12px;
-  border: var(--loom-hairline) solid transparent;
+  /* A resting border is the affordance: a flat tinted panel reads as text, a
+     bordered card reads as the button it is. */
+  border: var(--loom-hairline) solid var(--loom-border-1);
   border-radius: var(--loom-r-sm);
   background: var(--loom-bg-l2);
   color: inherit;

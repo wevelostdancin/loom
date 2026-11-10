@@ -472,6 +472,10 @@ body[data-resizing="true"] {
   border-radius: var(--loom-r-lg);
   background: var(--loom-bg-l1);
   box-shadow: var(--loom-elev-prominent);
+  /* macOS hides overlay scrollbars, so a long settings form looks clipped at
+     the fold with no cue that it scrolls: keep a thin visible track. */
+  scrollbar-width: thin;
+  scrollbar-color: var(--loom-border-2) transparent;
 }
 
 .dialog-head {
@@ -498,6 +502,13 @@ body[data-resizing="true"] {
   box-shadow:
     var(--loom-elev-prominent),
     inset 0 -18px 18px -18px var(--loom-border-3);
+}
+
+/* The sticky save row is in flow, but content still scrolls under it: the
+   extra bottom padding keeps the last provider field from resting exactly on
+   the footer line when the dialog is scrolled to the top. */
+.settings-dialog .dialog-body {
+  padding-bottom: var(--loom-sp-5);
 }
 
 .settings-save-row {
@@ -666,41 +677,25 @@ body[data-resizing="true"] {
   line-height: var(--loom-lh-body);
 }
 
-/* The quick presets (spec §3.1): the composer is already on screen, so these
-   are small mode chips, not a chooser that gates typing. */
-.welcome-presets {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: var(--loom-sp-4);
-}
-
-.welcome-preset {
+/* The one secondary way into the research ecosystem: the mode switch itself
+   lives in the composer bar, so the start screen must not repeat it. */
+.welcome-explore-link {
+  align-self: flex-start;
   min-height: var(--loom-touch);
-  padding: 0 var(--loom-sp-4);
-  border: var(--loom-hairline) solid var(--loom-border-2);
-  border-radius: var(--loom-r-pill);
-  background: var(--loom-bg-l1);
-  color: var(--loom-label-2);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--loom-accent-text);
   font: inherit;
   font-size: var(--loom-fs-caption);
   cursor: pointer;
-  transition:
-    background var(--loom-t-fast) var(--loom-ease),
-    color var(--loom-t-fast) var(--loom-ease);
 }
 
-.welcome-preset:hover {
-  background: var(--loom-hover);
-  color: var(--loom-label-1);
+.welcome-explore-link:hover {
+  text-decoration: underline;
 }
 
-.welcome-preset[data-active="true"] {
-  border-color: var(--loom-accent);
-  color: var(--loom-accent-text);
-}
-
-.welcome-preset:focus-visible {
+.welcome-explore-link:focus-visible {
   outline: 2px solid var(--loom-focus);
   outline-offset: 2px;
 }

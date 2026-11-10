@@ -528,6 +528,9 @@ textarea::placeholder {
   background: transparent;
   color: var(--loom-label-3);
   font-size: var(--loom-fs-micro);
+  /* "По шагам" must never wrap inside a 26px segment: the control reads as
+     two labels, not as a four-line stack. */
+  white-space: nowrap;
   cursor: pointer;
 }
 

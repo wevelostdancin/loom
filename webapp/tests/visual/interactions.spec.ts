@@ -525,7 +525,7 @@ test("the hitl toggle patches the open session and stays a touch target", async 
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
 
-test("the welcome composer starts in Auto and the Explore preset opens the ecosystem", async ({
+test("the welcome composer starts in Auto and the Explore link opens the ecosystem", async ({
   page,
 }) => {
   const { unhandled } = await stubApi(page);
@@ -538,7 +538,7 @@ test("the welcome composer starts in Auto and the Explore preset opens the ecosy
   await expect(modes.getByRole("button", { name: "Auto" })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("group", { name: "Подтверждение шагов" })).toBeVisible();
 
-  await page.locator(".welcome-presets").getByRole("button", { name: "Explore" }).click();
+  await page.locator(".welcome-explore-link").click();
   await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
@@ -665,7 +665,7 @@ test("the explore home creates a topic", async ({ page }) => {
     }
   });
   await page.goto("/");
-  await page.locator(".welcome-presets").getByRole("button", { name: "Explore" }).click();
+  await page.locator(".welcome-explore-link").click();
   await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
   await expect(page.locator(".eh")).toContainText("Соль и рис");
 
@@ -696,7 +696,7 @@ test("the explore quick start starts a session inside the topic", async ({ page 
     }
   });
   await page.goto("/");
-  await page.locator(".welcome-presets").getByRole("button", { name: "Explore" }).click();
+  await page.locator(".welcome-explore-link").click();
   await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
 
   await page.getByLabel("Запрос").fill("Найти статьи о солевом стрессе риса");

@@ -352,10 +352,12 @@ export function UploadZone({ sessionId }: { sessionId: string | null }) {
           enqueue(files);
         }}
       />
-      <span className="upload-zone-hint" id={hintId}>
-        {disabled
-          ? "Файлы загружаются в сессию: сначала создайте анализ."
-          : "или перетащите файлы в поле ввода"}
+      <span
+        className="upload-zone-hint"
+        id={hintId}
+        title={disabled ? "Файлы загружаются в сессию: сначала создайте анализ." : undefined}
+      >
+        {disabled ? "Загрузка — в сессии" : "или перетащите файлы в поле ввода"}
       </span>
       {oversized ? (
         <p className="upload-zone-warn">

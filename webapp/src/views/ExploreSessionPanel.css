@@ -30,7 +30,9 @@
   height: 100%;
   min-height: 0;
   overflow-y: auto;
-  padding-block: var(--loom-sp-4) var(--loom-sp-5);
+  /* The pane is a column of its own: without the inline padding every row and
+     every paragraph runs into the viewport edge on a wide screen. */
+  padding: var(--loom-sp-4) var(--loom-sp-4) var(--loom-sp-5);
 }
 
 .esp:focus-visible {

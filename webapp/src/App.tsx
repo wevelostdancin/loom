@@ -26,7 +26,7 @@ import { streamGlobal } from "./lib/sse";
 import { useHotkeys } from "./lib/useHotkeys";
 import { useMediaQuery } from "./lib/useMediaQuery";
 import { useResizable } from "./lib/useResizable";
-import { WELCOME_MODES, WELCOME_SUB, WELCOME_TITLE } from "./lib/welcome";
+import { WELCOME_SUB, WELCOME_TITLE } from "./lib/welcome";
 import { actions, authMode, shellUnlocked, useAppState } from "./store/appStore";
 import { ArtifactsPanel } from "./views/ArtifactsPanel";
 import { BatchView } from "./views/BatchView";
@@ -126,21 +126,6 @@ function Welcome({
         <h1 className="welcome-title">{WELCOME_TITLE}</h1>
         <p className="welcome-sub">{WELCOME_SUB}</p>
       </div>
-      <div className="welcome-presets" role="group" aria-label="Быстрый старт">
-        {WELCOME_MODES.map((item) => (
-          <button
-            key={item.key}
-            type="button"
-            className="welcome-preset"
-            data-active={agentMode === item.key}
-            aria-pressed={agentMode === item.key}
-            title={item.hint}
-            onClick={() => (item.key === "explore" ? onExplore() : setAgentMode("auto"))}
-          >
-            {item.label}
-          </button>
-        ))}
-      </div>
       <Composer
         key={seedKey}
         onSend={onSend}
@@ -158,6 +143,12 @@ function Welcome({
         topicId={topicId}
         onTopicId={setTopicId}
       />
+      {/* The rail keeps the Explore section; this link is the one discoverable
+          way there from the start screen. The mode switch itself lives in the
+          composer bar, so there is exactly one control for it. */}
+      <button type="button" className="welcome-explore-link" onClick={onExplore}>
+        Перейти в исследовательский режим Loom Explore →
+      </button>
       <div className="welcome-status" aria-live="polite">
         <span className="status-dot" data-tone={readyTone} aria-hidden="true" />
         {ready?.ok
