@@ -64,7 +64,6 @@ export interface SessionSummary {
   actor: string | null;
   pipeline_name: string | null;
   data_dir: string | null;
-  legal_hold: boolean;
 }
 
 export interface SessionListResponse {
@@ -383,7 +382,6 @@ export interface PilotStatus {
   mode: "pilot_single_user";
   actor: string;
   data_roots: DataRoot[];
-  retention_days: number;
   preflight_qc: boolean;
   sandbox: {
     enabled: boolean;
@@ -437,28 +435,6 @@ export interface PipelineEstimate {
   resources?: { cpus: number; memory_gb: number } | null;
 }
 
-export interface RetentionItem {
-  session_id: string;
-  status: SessionStatus;
-  mode: RunMode | null;
-  updated_at: string | null;
-  size_bytes: number;
-  protected: boolean;
-  reasons: string[];
-}
-
-export interface RetentionManifest {
-  dry_run: boolean;
-  older_than_days: number;
-  cutoff: string;
-  items: RetentionItem[];
-  total: number;
-  protected: number;
-  reclaimable_bytes: number;
-  protected_bytes: number;
-  deleted?: string[];
-  failed?: { session_id: string; error: string }[];
-}
 
 export interface TaskAcceptance {
   status: string;
@@ -520,11 +496,14 @@ export interface SkillItem {
   name: string;
   description: string;
   when: string;
+  category: string;
   pipelines: string[];
   version: string;
   source: "bundled" | "user";
   path: string;
   enabled: boolean;
+  pinned: boolean;
+  required: boolean;
   unknown_pipelines: string[];
 }
 
@@ -541,6 +520,7 @@ export interface SkillInput {
   name: string;
   description: string;
   when?: string;
+  category?: string;
   pipelines?: string[];
   version?: string;
   body: string;
@@ -549,9 +529,107 @@ export interface SkillInput {
 export interface SkillUpdateInput {
   description?: string;
   when?: string;
+  category?: string;
   pipelines?: string[];
   version?: string;
   body?: string;
+}
+
+/** Global policy change: enable/disable, pin or require a skill. */
+export interface SkillPolicyInput {
+  enabled?: boolean;
+  pinned?: boolean;
+  required?: boolean;
+}
+
+/** A skill as one session sees it: global row + this project's override. */
+export interface SessionSkillView extends SkillItem {
+  effective_enabled: boolean;
+  session_override: "on" | "off" | null;
+}
+
+export interface SessionSkillsResponse {
+  session_id: string;
+  skills: SessionSkillView[];
+}
+
+export type UploadKind = "table" | "vcf" | "structure" | "fasta" | "text" | "binary";
+
+export interface UploadItem {
+  name: string;
+  size: number;
+  mtime: number;
+  kind: UploadKind;
+}
+
+export interface UploadListResponse {
+  session_id: string;
+  root: string;
+  files: UploadItem[];
+}
+
+export interface UploadResult {
+  name: string;
+  path: string;
+  size: number;
+  sha256: string;
+  kind: UploadKind;
+}
+
+/** `GET /uploads/status`: how far an interrupted upload got. */
+export interface UploadStatus {
+  name: string;
+  /** Bytes the server already holds: the offset a resumed upload sends from. */
+  received: number;
+  complete: boolean;
+  size: number;
+  sha256: string | null;
+}
+
+/** `POST /uploads/promote`: the uploads became the session's data directory. */
+export interface PromoteUploadsResult {
+  session_id: string;
+  data_dir: string;
+  moved: string[];
+  files: number;
+}
+
+export interface PreviewTable {
+  columns: string[];
+  rows: string[][];
+}
+
+export interface PreviewVcf {
+  meta: string[];
+  columns: string[];
+  rows: string[][];
+}
+
+export interface PreviewStructure {
+  format: "pdb" | "mmcif";
+  atoms: number;
+  residues: number;
+  chains: string[];
+  /** Projected [x, y, z] points for the SVG viewer (server-side projection). */
+  points: number[][];
+  sequence?: string;
+}
+
+export interface PreviewFasta {
+  records: { id: string; description: string; length: number; sequence_head: string }[];
+}
+
+export interface PreviewResponse {
+  kind: UploadKind;
+  name: string;
+  size: number;
+  truncated: boolean;
+  note?: string;
+  table?: PreviewTable;
+  vcf?: PreviewVcf;
+  structure?: PreviewStructure;
+  fasta?: PreviewFasta;
+  text?: { content: string };
 }
 
 /**

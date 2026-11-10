@@ -26,7 +26,6 @@ import type {
   PauseResult,
   RewindResult,
   SteerResult,
-  RetentionManifest,
   SessionDetail,
   SessionFactsResponse,
   SessionTopicView,
@@ -36,10 +35,18 @@ import type {
   SessionState,
   SessionStatus,
   SessionSummary,
+  PreviewResponse,
+  SessionSkillsResponse,
+  SessionSkillView,
   SkillDetail,
   SkillInput,
   SkillListResponse,
+  SkillPolicyInput,
   SkillUpdateInput,
+  PromoteUploadsResult,
+  UploadListResponse,
+  UploadStatus,
+  UploadResult,
   TaskAcceptance,
   TodosResponse,
   TopicCreateInput,
@@ -223,15 +230,6 @@ export const api = {
 
   exportUrl: (id: string) => "/sessions/" + encodeURIComponent(id) + "/export",
 
-  retention: (olderThanDays = 0) =>
-    request<RetentionManifest>("/retention" + query({ older_than_days: olderThanDays })),
-
-  retentionSweep: (body: { older_than_days?: number; dry_run?: boolean; confirm?: boolean }) =>
-    request<RetentionManifest>("/retention/sweep", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
   approve: (id: string, type: string, content?: unknown) =>
     request<{ status: string }>(`/sessions/${encodeURIComponent(id)}/approve`, {
       method: "POST",
@@ -378,6 +376,126 @@ export const api = {
     }),
 
   todos: (id: string) => request<TodosResponse>(`/sessions/${encodeURIComponent(id)}/todos`),
+
+  // -- skills policy, per-session toggles (catalog §A) --------------------
+
+  setSkillPolicy: (name: string, body: SkillPolicyInput) =>
+    request<SkillDetail>("/skills/" + encodeURIComponent(name), {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+
+  sessionSkills: (id: string) =>
+    request<SessionSkillsResponse>(`/sessions/${encodeURIComponent(id)}/skills`),
+
+  setSessionSkill: (id: string, name: string, enabled: boolean) =>
+    request<SessionSkillView>(
+      `/sessions/${encodeURIComponent(id)}/skills/${encodeURIComponent(name)}`,
+      { method: "PATCH", body: JSON.stringify({ enabled }) },
+    ),
+
+  // -- uploads and previews (catalog §B) ---------------------------------
+
+  uploads: (id: string) => request<UploadListResponse>(`/uploads${query({ session_id: id })}`),
+
+  previewUpload: (id: string, name: string, limit = 200) =>
+    request<PreviewResponse>(
+      `/uploads/${encodeURIComponent(id)}/${encodeURIComponent(name)}/preview${query({ limit })}`,
+    ),
+
+  deleteUpload: (id: string, name: string) =>
+    request<{ deleted: string }>(`/uploads${query({ session_id: id, name })}`, {
+      method: "DELETE",
+    }),
+
+  /** Make the session's uploads its input directory (only before it starts). */
+  promoteUploads: (id: string, names?: string[]) =>
+    request<PromoteUploadsResult>(`/uploads/promote${query({ session_id: id })}`, {
+      method: "POST",
+      body: JSON.stringify({ names: names ?? null }),
+    }),
 };
+
+/** Same-origin URL of an uploaded file (download link, iframe, new tab). */
+export function uploadUrl(sessionId: string, name: string): string {
+  return `/uploads/${encodeURIComponent(sessionId)}/${encodeURIComponent(name)}`;
+}
+/** Bytes per request. Small enough to resume cheaply, large enough for few round trips. */
+export const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+
+/** How many times one chunk is retried before the upload gives up. */
+const UPLOAD_RETRIES = 3;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Send one file to the server in resumable chunks.
+ *
+ * A cancelled or failed transfer leaves the acknowledged bytes on the server:
+ * the next call asks /uploads/status for the offset and continues from there,
+ * so a dropped connection never restarts a multi-gigabyte FASTQ from zero.
+ * Chunk offsets are the resume protocol; a mismatch answers 409 with the
+ * offset the server actually holds, and the loop re-reads it.
+ */
+export async function uploadFile(
+  sessionId: string,
+  file: File,
+  options: {
+    onProgress?: (loaded: number, total: number) => void;
+    signal?: AbortSignal;
+    replace?: boolean;
+  } = {},
+): Promise<UploadResult> {
+  const { onProgress, signal, replace } = options;
+  const total = file.size;
+  const queryBase = { session_id: sessionId, name: file.name };
+
+  const status = await request<UploadStatus>(`/uploads/status${query(queryBase)}`);
+  if (status.complete && !replace) {
+    // Already finished: complete is idempotent and returns the same payload.
+    onProgress?.(total, total);
+    return request<UploadResult>(`/uploads/complete${query(queryBase)}`, { method: "POST" });
+  }
+  if (status.complete && replace) {
+    await request<{ deleted: string }>(`/uploads${query(queryBase)}`, { method: "DELETE" });
+  }
+
+  let offset = status.complete ? 0 : status.received;
+  onProgress?.(offset, total);
+  while (offset < total) {
+    const end = Math.min(offset + UPLOAD_CHUNK_BYTES, total);
+    const body = file.slice(offset, end);
+    let attempt = 0;
+    for (;;) {
+      try {
+        const answer = await request<{ received: number }>(
+          `/uploads/chunk${query({ ...queryBase, offset, total })}`,
+          { method: "POST", body, signal },
+        );
+        offset = answer.received;
+        break;
+      } catch (reason) {
+        if (signal?.aborted) throw reason;
+        if (reason instanceof ApiError && reason.status === 409) {
+          // Another writer or a retried chunk moved the offset: trust the server.
+          const current = await request<UploadStatus>(`/uploads/status${query(queryBase)}`);
+          offset = current.received;
+          break;
+        }
+        attempt += 1;
+        if (attempt > UPLOAD_RETRIES) throw reason;
+        await sleep(250 * attempt);
+      }
+    }
+    onProgress?.(offset, total);
+  }
+
+  return request<UploadResult>(
+    `/uploads/complete${query({ ...queryBase, total, replace: replace ? "1" : "0" })}`,
+    { method: "POST", signal },
+  );
+}
 
 export type { SessionSummary };
