@@ -27,9 +27,19 @@ READ_ONLY_EFFECTS = frozenset({ToolEffect.READ, ToolEffect.NETWORK})
 #: "subagent" and "memory_add" are here for the same reason as
 #: "delegate_research": a delegated run must not delegate again (the depth
 #: would be unbounded, every level with its own budget), and it must not write
-#: durable memories while the parent believes it only read.
+#: durable memories while the parent believes it only read. "promote" declares
+#: READ but records a proposal that waits for the operator: a recon child that
+#: inherited it could queue human decisions the parent never asked for.
 NEVER_DELEGATED = frozenset(
-    {"delegate_research", "subagent", "ask_user", "todo_write", "skill_write", "memory_add"}
+    {
+        "delegate_research",
+        "subagent",
+        "ask_user",
+        "todo_write",
+        "skill_write",
+        "memory_add",
+        "promote",
+    }
 )
 
 RESEARCH_SYSTEM = (
