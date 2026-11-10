@@ -22,6 +22,7 @@ import traceback
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 MAX_OUTPUT_CHARS = 10_000
@@ -125,6 +126,120 @@ def _system_read_roots() -> tuple[Path, ...]:
     return tuple(sorted(roots, key=str))
 
 
+#: Frame namespaces that say nothing about the importer: this worker's own
+#: code (the hook, the gate) and the import machinery. Identity, not names —
+#: user code can rebind ``__name__``, it cannot become another module's dict.
+_WORKER_GLOBALS = globals()
+_MACHINERY_GLOBALS = tuple(
+    module.__dict__
+    for name in ("importlib._bootstrap", "importlib._bootstrap_external")
+    if (module := sys.modules.get(name)) is not None
+)
+
+_TRUSTED_ROOTS: tuple[Path, ...] | None = None
+
+
+def _trusted_roots() -> tuple[Path, ...]:
+    """Interpreter/system roots that only installed code can live under.
+
+    The preloaded stack imports blocked modules lazily (``sklearn.linear_model``
+    → ``multiprocessing.connection``, ``statsmodels`` → ``urllib.error``), and
+    those imports are legitimate. Installed code is recognised by its file
+    living under the roots the worker already reads but user code cannot write.
+    """
+    global _TRUSTED_ROOTS
+    if _TRUSTED_ROOTS is None:
+        _TRUSTED_ROOTS = _system_read_roots()
+    return _TRUSTED_ROOTS
+
+
+def _is_installed_path(raw: str) -> bool:
+    if not raw or raw.startswith("<"):
+        return False
+    try:
+        path = Path(raw).resolve(strict=False)
+    except OSError:
+        return False
+    return any(path == root or root in path.parents for root in _trusted_roots())
+
+
+def _frame_is_installed(frame: FrameType) -> bool:
+    """Whether a frame belongs to a loaded module installed with the interpreter.
+
+    The globals must be the module's own dict and the module's origin must live
+    under a trusted root. That is stronger than a filename: user code cannot
+    become another module's ``__dict__`` by rebinding ``__name__`` or compiling
+    with a copied filename.
+    """
+    name = frame.f_globals.get("__name__")
+    module = sys.modules.get(name) if isinstance(name, str) else None
+    if module is None or getattr(module, "__dict__", None) is not frame.f_globals:
+        return False
+    spec = getattr(module, "__spec__", None)
+    origin = getattr(spec, "origin", None) or getattr(module, "__file__", None)
+    return isinstance(origin, str) and _is_installed_path(origin)
+
+
+def _importer_is_library() -> bool:
+    """Whether the current import was issued by installed code, not user code.
+
+    The audit hook and the import gate both need this: a blocked module may be
+    imported again by a preloaded package (whose cache entry the preload drops),
+    while user code must keep getting the module block. Frames of this worker
+    and of the import machinery are transparent; the first other frame is the
+    importer, and it is trusted only if it belongs to installed code. User code
+    runs from ``<loom-sandbox>`` (or a workspace file), so it is not.
+    """
+    frame: FrameType | None = sys._getframe(1)
+    while frame is not None:
+        if frame.f_globals is _WORKER_GLOBALS or any(
+            frame.f_globals is machinery for machinery in _MACHINERY_GLOBALS
+        ):
+            frame = frame.f_back
+            continue
+        return _frame_is_installed(frame)
+    return True
+
+
+def _purge_blocked_modules() -> None:
+    """Drop blocked modules the preload pulled in transitively.
+
+    The audit hook only fires on imports that miss the cache, so a cached
+    ``multiprocessing``/``urllib`` would make ``import multiprocessing`` succeed
+    for user code. Installed library code may re-import them lazily
+    (:func:`_importer_is_library`); user code cannot (:func:`_install_import_gate`).
+    """
+    for name in [name for name in sys.modules if name.split(".")[0] in _BLOCKED_MODULES]:
+        del sys.modules[name]
+
+
+def _install_import_gate() -> None:
+    """Keep the module block honest when a library re-imports a blocked module.
+
+    After a preloaded package lazily imports ``multiprocessing``, the module is
+    cached again and ``import multiprocessing`` would be a cache hit that never
+    reaches the audit hook. Every ``import`` statement goes through
+    ``builtins.__import__``, so the same rule is applied there as well.
+    """
+    import builtins
+
+    real_import = builtins.__import__
+
+    def gated_import(
+        name: str,
+        globals: dict[str, Any] | None = None,
+        locals: dict[str, Any] | None = None,
+        fromlist: tuple[str, ...] = (),
+        level: int = 0,
+    ) -> Any:
+        top = str(name).split(".", 1)[0]
+        if level == 0 and top in _BLOCKED_MODULES and not _importer_is_library():
+            raise PermissionError(f"sandbox: module is blocked: {top}")
+        return real_import(name, globals, locals, fromlist, level)
+
+    builtins.__import__ = gated_import  # type: ignore[assignment]
+
+
 class _Policy:
     def __init__(self, config: dict[str, Any]) -> None:
         self.read_roots = (
@@ -173,7 +288,7 @@ def _make_audit_hook(policy: _Policy) -> Callable[[str, tuple[Any, ...]], None]:
             raise PermissionError(f"sandbox: operation is blocked: {event}")
         if event == "import":
             name = str(args[0]).split(".", 1)[0]
-            if name in _BLOCKED_MODULES:
+            if name in _BLOCKED_MODULES and not _importer_is_library():
                 raise PermissionError(f"sandbox: module is blocked: {name}")
             return
         if event == "open":
@@ -277,10 +392,9 @@ def _preload_scientific_stack(packages: tuple[str, ...]) -> None:
             continue
     # Some preloaded packages pull blocked modules in transitively
     # (scikit-learn → multiprocessing/asyncio, seaborn → urllib). Dropping the
-    # cache entries keeps the module block honest for user code; the objects
-    # stay alive for the packages that already reference them.
-    for name in [name for name in sys.modules if name.split(".")[0] in _BLOCKED_MODULES]:
-        del sys.modules[name]
+    # cache entries keeps the module block honest for user code; installed
+    # library code may import them again lazily, user code may not.
+    _purge_blocked_modules()
 
 
 def main() -> None:
@@ -301,6 +415,7 @@ def main() -> None:
     # user code cannot run ahead of the environment it was promised.
     _respond(responses, {"ready": True, "pid": os.getpid()})
     _preload_scientific_stack(tuple(config.get("packages") or ()))
+    _install_import_gate()
     sys.addaudithook(_make_audit_hook(policy))
     os.chdir(policy.workspace)
     _respond(responses, {"preloaded": True})
@@ -316,6 +431,9 @@ def main() -> None:
         if message.get("shutdown"):
             break
         code = str(message.get("code") or "")
+        # Each execution starts without blocked modules in the cache, so user
+        # code never gets a cache hit for one a previous execution left behind.
+        _purge_blocked_modules()
         stdout = _CappedBuffer()
         stderr = _CappedBuffer()
         error: str | None = None
