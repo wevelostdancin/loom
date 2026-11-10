@@ -17,7 +17,13 @@ from enum import StrEnum
 from typing import Any
 
 from loom.agent.budget import Budget, BudgetExceeded
-from loom.agent.guardrails import GuardrailAction, Guardrails, GuardrailVerdict
+from loom.agent.guardrails import (
+    DEFAULT_GUARDRAILS,
+    GuardrailAction,
+    GuardrailConfig,
+    Guardrails,
+    GuardrailVerdict,
+)
 from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS, apply_output_budget
 from loom.agent.policy import ApprovalRequired, EffectPolicy, PolicyAction, PolicyDecision
 from loom.agent.tools.ask import QuestionRequired
@@ -202,6 +208,7 @@ def run_loop(
     journal: Callable[[dict[str, Any]], None] | None = None,
     max_repeats: int = 2,
     no_progress_window: int = 3,
+    guardrails: GuardrailConfig | None = None,
     skill: str | None = None,
     state: LoopState | None = None,
     pause_before: Callable[[LoopState], bool] | None = None,
@@ -226,6 +233,7 @@ def run_loop(
     (spec §1.2), so the correction is durable history the model reads next.
     ``dispatcher`` is the single tool invocation point (validated arguments in,
     structured ToolResult out); the loop never touches ``spec.run``.
+    ``guardrails`` is the profile's ladder (spec §5.4); None keeps the default.
     """
     # on_message persists a provider-visible message in the durable transcript:
     # a tool answer is written under its call id before the next model call, and
@@ -255,7 +263,20 @@ def run_loop(
     recent_hashes: deque[str] = deque(maxlen=max(2, 2 * max_repeats + 2))
     # The failure ladder of this run: warn once per class, halt at the
     # configured threshold, and re-arm the counters on a new artifact.
-    guard = Guardrails.for_run(max_repeats=max_repeats, no_progress_window=no_progress_window)
+    guard = Guardrails.for_run(
+        max_repeats=max_repeats,
+        no_progress_window=no_progress_window,
+        config=guardrails or DEFAULT_GUARDRAILS,
+    )
+    # The legacy `repeated > max_repeats` stop predates the ladder and stays the
+    # earliest stop under the default thresholds. A profile's ladder is
+    # authoritative, so its floor moves with that ladder's halt instead of
+    # cutting the profile off at the default max_repeats.
+    repeat_floor = (
+        max_repeats
+        if guardrails is None
+        else max(max_repeats, guardrails.repeated_action.halt_at - 1)
+    )
     # Set by a repeated-result halt inside a step; the loop stops at the next
     # boundary after answering every call of the batch.
     halted: GuardrailVerdict | None = None
@@ -516,7 +537,7 @@ def run_loop(
             previous_hash = action_hash
             recent_hashes.append(action_hash)
             repeated = recent_hashes.count(action_hash)
-            if repeated > max_repeats:
+            if repeated > repeat_floor:
                 # The call is declared but will never run: answer it and the rest
                 # of the batch, or the transcript ends with unmatched tool_calls
                 # and the next provider request is rejected.

@@ -57,7 +57,12 @@ from loom.agent.output import (
     output_reference,
     spill_dir,
 )
-from loom.agent.policy import ApprovalRequired, EffectPolicy, PolicyDecision
+from loom.agent.policy import (
+    ApprovalRequired,
+    DiskBudget,
+    PolicyDecision,
+    hitl_profile,
+)
 from loom.agent.session import run_agent_session
 from loom.agent.skills_service import SkillsService, make_skill_write_tool
 from loom.agent.subagent import SubagentTool
@@ -100,6 +105,8 @@ from loom.core.config import LoomConfig
 from loom.core.execution import ExecutionContext
 from loom.core.hitl import pending_payload
 from loom.core.sandbox import sandbox_policy_for
+from loom.corpus.models import payload_size
+from loom.corpus.store import SqliteCorpusStore
 from loom.decision.preflight import admission_decision
 from loom.execution.compiler import DEFAULT_MEMORY_GB
 from loom.execution.executor import StepRunner
@@ -428,6 +435,16 @@ def _agent_mode_of(session: Mapping[str, Any] | None, default: str = "auto") -> 
     """Run mode of one session (docs/agent-auto.md §4), deployment default otherwise."""
     value = str((session or {}).get("agent_mode") or "").strip().lower()
     return value if value in {"auto", "manual", "explore"} else default
+
+
+def _hitl_profile_of(agent_mode: str) -> str:
+    """The autonomy preset of a run mode (spec §5.4).
+
+    Explore runs free; the legacy manual mode is the manual preset; Auto is
+    smart. Task 9 moves the preset to a session fact; until then the mode
+    decides.
+    """
+    return {"explore": "free", "manual": "manual"}.get(agent_mode, "smart")
 
 
 def _runtime_of(session: Mapping[str, Any] | None) -> str | None:
@@ -2358,6 +2375,25 @@ class SessionRunnerService:
                 f"{self._data_roots_summary()}"
             )
         agent_mode = _agent_mode_of(session, self.config.agent_mode)
+        # The autonomy preset of this run (spec §5.4): the mode picks it until
+        # Task 9 stores it as a session fact.
+        hitl = hitl_profile(
+            _hitl_profile_of(agent_mode),
+            require_plan_approval=self.config.explore_requires_pipeline_approval,
+            disk_budget_mb=self.config.disk_budget_mb,
+            download_limit_mb=self.config.download_limit_mb,
+        )
+        # The free profile's disk counter: corpus bytes are the durable total,
+        # downloads are charged by the download tool as they are written. The
+        # asking presets cap nothing, so they get no counter at all.
+        disk_budget = (
+            DiskBudget(
+                disk_budget_mb=hitl.disk_budget_mb,
+                download_limit_mb=hitl.download_limit_mb,
+            )
+            if hitl.disk_budget_mb or hitl.download_limit_mb
+            else None
+        )
         if agent_mode == "explore":
             task = (
                 "Режим Explore: сначала исследуй данные и вопрос (list_dir, read_file, "
@@ -2397,9 +2433,9 @@ class SessionRunnerService:
         root = {"ref": _plan_reference(stored.get("plan"))}
 
         def pause_before(current: LoopState) -> bool:
-            """Stop at the boundary: the operator asked to (§1.2) or manual mode."""
+            """Stop at the boundary: the operator asked to (§1.2) or manual preset."""
             return session_id in self._pause_requested or (
-                agent_mode == "manual" and current.steps > resume_steps
+                hitl.pause_each_step and current.steps > resume_steps
             )
 
         # The plan attempts live under the Nextflow work dir, so a chained step
@@ -2506,6 +2542,7 @@ class SessionRunnerService:
             ncbi_email=self.config.ncbi_email,
             workspace=workspace,
             timeout_s=self.config.network_timeout_s,
+            disk_budget=disk_budget,
         ).register(registry)
         # The reference a plan needs may still be a PLACEHOLDER; the agent can
         # pin it (from a local file or the registry locator) as one approved
@@ -2655,6 +2692,12 @@ class SessionRunnerService:
         def persist_state(current: LoopState) -> None:
             """Counters, deadline, cursor and plan reference after a boundary."""
             root["ref"] = plan_service.root_reference or root["ref"]
+            # The corpus half of the disk budget is durable state: refresh it at
+            # every boundary so a resumed drive counts what an earlier one wrote.
+            if disk_budget is not None:
+                corpus_bytes = self._corpus_disk_bytes(session_id)
+                if corpus_bytes is not None:
+                    disk_budget.set_corpus_bytes(corpus_bytes)
             self._persist_agent_state(
                 session_id,
                 current,
@@ -2698,16 +2741,19 @@ class SessionRunnerService:
 
             risk_assessor = assess
 
-        policy = EffectPolicy(
+        policy = hitl.policy(
             workspace=workspace,
-            ask_effects=frozenset(
-                ToolEffect(value.strip())
-                for value in self.config.agent_ask_effects.split(",")
-                if value.strip()
+            # The operator's effect list still tunes the asking presets; the
+            # free preset never asks, so it keeps its empty set.
+            ask_effects=(
+                None
+                if hitl.name == "free"
+                else frozenset(
+                    ToolEffect(value.strip())
+                    for value in self.config.agent_ask_effects.split(",")
+                    if value.strip()
+                )
             ),
-            # Explore reads and queries freely but never spends compute on a
-            # pipeline without the operator seeing the plan first.
-            ask_tools=frozenset({"run_plan"}) if agent_mode == "explore" else frozenset(),
             deny_globs=tuple(
                 item.strip() for item in self.config.agent_deny_globs.split(",") if item.strip()
             ),
@@ -2829,7 +2875,8 @@ class SessionRunnerService:
                     "budget",
                     Budget(
                         max_usd=self.config.agent_max_usd,
-                        max_steps=self.config.agent_max_steps,
+                        # Explore gets the wider default step budget (spec §5.2).
+                        max_steps=hitl.step_budget(self.config.agent_max_steps),
                         max_wall_minutes=self.config.agent_max_minutes,
                         absolute_deadline_epoch=state.absolute_deadline_epoch,
                     ),
@@ -2844,6 +2891,7 @@ class SessionRunnerService:
                 on_state=persist_state,
                 before_tool=before_tool,
                 tool_result_chars=self._tool_result_chars(),
+                guardrails=hitl.guardrails,
                 policy=policy,
                 on_approval=request_approval,
                 estimate_cost=estimate_cost,
@@ -3156,6 +3204,19 @@ class SessionRunnerService:
         for line in report.get("summary") or []:
             lines.append(str(line))
         return "\n".join(lines)
+
+    def _corpus_disk_bytes(self, session_id: str) -> int | None:
+        """Bytes the session's corpus holds, or None when the store failed.
+
+        Best-effort accounting: a failure keeps the last known total and never
+        costs the drive.
+        """
+        try:
+            entities = SqliteCorpusStore(self.store).by_session(session_id)
+        except Exception:  # the counter is accounting, not a gate
+            logger.exception("session %s: corpus disk accounting failed", session_id)
+            return None
+        return sum(payload_size(entity.payload) for entity in entities)
 
     def _remembered_context(self, session_id: str, task: str) -> str:
         """Memories and the topic's accumulated corpus for the prompt (spec §8.3).

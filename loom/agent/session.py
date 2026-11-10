@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from loom.agent.budget import Budget
+from loom.agent.guardrails import GuardrailConfig
 from loom.agent.loop import AgentRun, LoopState, ModelDecision, run_loop
 from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS, output_reference, spill_dir
 from loom.agent.policy import EffectPolicy, PolicyDecision
@@ -75,6 +76,7 @@ def run_agent_session(
     on_state: Callable[[LoopState], None] | None = None,
     before_tool: Callable[[ModelDecision], None] | None = None,
     tool_result_chars: int = DEFAULT_TOOL_OUTPUT_CHARS,
+    guardrails: GuardrailConfig | None = None,
     policy: EffectPolicy | None = None,
     on_approval: Callable[[ModelDecision, PolicyDecision], dict[str, Any] | None] | None = None,
     estimate_cost: Callable[[], float] | None = None,
@@ -168,6 +170,7 @@ def run_agent_session(
         before_tool=before_tool,
         spill=spill,
         tool_result_chars=tool_result_chars,
+        guardrails=guardrails,
         policy=policy,
         on_approval=on_approval,
         estimate_cost=estimate_cost,
