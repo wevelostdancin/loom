@@ -530,6 +530,24 @@ CREATE TABLE IF NOT EXISTS corpus_topics (
   question TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
+
+-- Promotion proposals (spec §11): the agent proposes an algorithm promotion,
+-- a human approves it, and only then does the target file appear. A pending
+-- row never touches the filesystem, and the algorithm stays in
+-- corpus_entities either way (nothing is deleted by a promotion).
+CREATE TABLE IF NOT EXISTS corpus_promotions (
+  id TEXT PRIMARY KEY,
+  algorithm_id TEXT NOT NULL,
+  session_id TEXT,
+  target TEXT NOT NULL,           -- skill | pipeline | chain_step
+  status TEXT NOT NULL,           -- pending | approved
+  slug TEXT NOT NULL,
+  payload TEXT NOT NULL,          -- JSON proposal (target_path, sha256, ...)
+  created_at TEXT NOT NULL,
+  approved_at TEXT,
+  approved_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_corpus_promotions_algorithm ON corpus_promotions (algorithm_id);
 """
 
 

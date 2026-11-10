@@ -53,6 +53,12 @@ from loom.core.config import LoomConfig
 from loom.core.hitl import interaction_type_of
 from loom.corpus import topics as corpus_topics
 from loom.corpus.models import ENTITY_MODELS
+from loom.corpus.promote import (
+    PromoteError,
+    PromoteNotFound,
+    PromoteStateError,
+    approve_proposal,
+)
 from loom.corpus.store import SqliteCorpusStore
 from loom.explore.models import (
     ChainSpec,
@@ -855,6 +861,16 @@ class TopicEntitiesResponse(BaseModel):
 
     topic_id: str
     entities: list[CorpusEntityView]
+
+
+class PromoteApproveResponse(BaseModel):
+    """The file a human approval created, and the chain it certifies (spec §11)."""
+
+    proposal_id: str
+    status: str
+    target: str
+    target_path: str
+    provenance: dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
@@ -2587,6 +2603,42 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return SessionTopicView(session_id=session_id, topic_id=request.topic_id)
+
+    # -- promotion: the one mandatory human decision of the loop (§11) --------
+
+    @app.post(
+        "/corpus/promote/{proposal_id}/approve",
+        response_model=PromoteApproveResponse,
+        dependencies=secure,
+    )
+    async def approve_corpus_promotion(proposal_id: str) -> PromoteApproveResponse:
+        """Approve a pending promotion: write the skill/manifest and its provenance.
+
+        The agent's ``promote`` tool only proposes. This endpoint is the human
+        gate: it writes the target file and one ``promote.approve`` audit event
+        naming the algorithm, its sha256, the experiment notes it produced, the
+        session/step and who approved it when. An unapproved algorithm is never
+        removed from the corpus.
+        """
+        try:
+            result = approve_proposal(
+                app.state.store,
+                proposal_id,
+                actor=app.state.config.actor,
+                skills_root=app.state.config.skills_path,
+                registry_root=app.state.config.registry_path,
+            )
+        except PromoteNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PromoteStateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PromoteError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=503, detail=f"promotion target is not writable: {exc}"
+            ) from exc
+        return PromoteApproveResponse(**result)
 
     # Registered last: the SPA fallback must only see paths the API did not
     # claim, otherwise an unknown /sessions/... would answer HTML.

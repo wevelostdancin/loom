@@ -53,6 +53,9 @@ FORBIDDEN_TOOLS = frozenset(
         "memory_add",
         "todo_write",
         "skill_write",
+        # A promotion proposal is the HITL surface of the main loop; a
+        # delegated recon run must not queue decisions for the operator.
+        "promote",
         "write_file",
         "edit_file",
     }
