@@ -136,6 +136,11 @@ _MACHINERY_GLOBALS = tuple(
     if (module := sys.modules.get(name)) is not None
 )
 
+#: Module objects the import system loaded, keyed by ``id(module.__dict__)``.
+#: Trust is object identity, never a string: a module user code plants in
+#: ``sys.modules`` with a copied ``__spec__.origin`` is not one of these.
+_TRUSTED_MODULES: dict[int, Any] = {}
+
 _TRUSTED_ROOTS: tuple[Path, ...] | None = None
 
 
@@ -163,21 +168,75 @@ def _is_installed_path(raw: str) -> bool:
     return any(path == root or root in path.parents for root in _trusted_roots())
 
 
-def _frame_is_installed(frame: FrameType) -> bool:
-    """Whether a frame belongs to a loaded module installed with the interpreter.
+def _remember_module(module: Any) -> None:
+    namespace = getattr(module, "__dict__", None)
+    if isinstance(namespace, dict):
+        _TRUSTED_MODULES[id(namespace)] = module
 
-    The globals must be the module's own dict and the module's origin must live
-    under a trusted root. That is stronger than a filename: user code cannot
-    become another module's ``__dict__`` by rebinding ``__name__`` or compiling
-    with a copied filename.
+
+def _remember_bootstrap_modules() -> None:
+    """Record the module objects the preload loaded, before any user code runs.
+
+    The import gate must not consult ``__spec__.origin``: user code can plant a
+    module in ``sys.modules`` whose origin is an installed path that never
+    existed. Membership in this snapshot cannot be forged — it is the identity
+    of the module objects the import system itself loaded.
     """
-    name = frame.f_globals.get("__name__")
-    module = sys.modules.get(name) if isinstance(name, str) else None
-    if module is None or getattr(module, "__dict__", None) is not frame.f_globals:
+    for module in list(sys.modules.values()):
+        if module is not None:
+            _remember_module(module)
+
+
+def _loaded_module(namespace: dict[str, Any]) -> Any | None:
+    """The installed module that owns ``namespace``, remembered on first use.
+
+    The snapshot only covers the bootstrap preload; a library that imports a
+    submodule lazily later (``sklearn.linear_model`` → ``multiprocessing``)
+    brings in modules the import system loaded after it. Those are recognised
+    by their real ``__file__`` and remembered, so their later frames are
+    trusted by identity alone.
+    """
+    for module in tuple(sys.modules.values()):
+        if module is None or getattr(module, "__dict__", None) is not namespace:
+            continue
+        raw = getattr(module, "__file__", None)
+        if isinstance(raw, str) and _is_installed_path(raw):
+            _remember_module(module)
+            return module
+        return None
+    return None
+
+
+def _frame_is_installed(frame: FrameType) -> bool:
+    """Whether a frame runs installed code, not user code.
+
+    Three things must hold: the frame's globals are the ``__dict__`` of a module
+    the import system loaded, that module still owns the dict, and the frame's
+    code was compiled from the module's own file. A real module dict borrowed
+    by ``exec(code, numpy.__dict__)`` fails the last check (its code comes from
+    ``<loom-sandbox>``), and a module planted in ``sys.modules`` fails the first.
+    """
+    namespace = frame.f_globals
+    module = _TRUSTED_MODULES.get(id(namespace))
+    if module is None:
+        module = _loaded_module(namespace)
+        if module is None:
+            return False
+    if getattr(module, "__dict__", None) is not namespace:
         return False
-    spec = getattr(module, "__spec__", None)
-    origin = getattr(spec, "origin", None) or getattr(module, "__file__", None)
-    return isinstance(origin, str) and _is_installed_path(origin)
+    return _frame_code_is_module_file(frame.f_code.co_filename, module)
+
+
+def _frame_code_is_module_file(raw: str, module: Any) -> bool:
+    raw_file = getattr(module, "__file__", None)
+    if not raw or raw.startswith("<") or not isinstance(raw_file, str):
+        return False
+    try:
+        code_path = Path(raw).resolve(strict=False)
+        module_path = Path(raw_file).resolve(strict=False)
+    except OSError:
+        return False
+    return code_path == module_path and module_path.exists() and _is_installed_path(raw_file)
 
 
 def _importer_is_library() -> bool:
@@ -415,6 +474,7 @@ def main() -> None:
     # user code cannot run ahead of the environment it was promised.
     _respond(responses, {"ready": True, "pid": os.getpid()})
     _preload_scientific_stack(tuple(config.get("packages") or ()))
+    _remember_bootstrap_modules()
     _install_import_gate()
     sys.addaudithook(_make_audit_hook(policy))
     os.chdir(policy.workspace)
