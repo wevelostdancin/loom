@@ -1351,12 +1351,11 @@ the sync check fails on drift.
 | `quality` | Python 3.11 and 3.12: `uv lock --check`, frozen sync, ruff check + format, mypy, pytest with an 82% coverage gate |
 | `webapp` | token sync, biome format, `tsc --noEmit`, vitest, WCAG-AA token contrast, production build |
 | `webapp-visual` | Playwright smoke with axe WCAG A/AA assertions (snapshots ignored on Linux) |
-| `guards` | forbidden dependencies/imports (`biomni`, `nest_asyncio`), MCP isolation |
+| `guards` | forbidden dependencies/imports (`biomni`, `nest_asyncio`) |
 | `eval-selector` | offline selector accuracy ≥ 0.8 |
 | `docker` | image build from the frozen lock, `loom --version`, and the synthetic pipeline through real Nextflow inside the image |
 
-The guard scripts are also runnable locally: `python ci/check_forbidden_deps.py` and
-`python ci/check_mcp_isolation.py`.
+The guard script is also runnable locally: `python ci/check_forbidden_deps.py`.
 
 ### Repository layout
 
@@ -1368,7 +1367,6 @@ loom/                       # Python package
   core/                     # execution core, context, prompts, sandbox
   healing/                  # self-healing strategies and orchestration
   llm/                      # provider detection and cost accounting
-  mcp/                      # isolated MCP client (not wired into the agent loop)
   pilot/                    # share, export, retention, HITL inbox, data picker
   provenance/               # verdicts, RO-Crate, report, artifact store
   queue/                    # durable worker and batch orchestration
@@ -1423,7 +1421,7 @@ Makefile                    # init / up / down / logs / check / open / demo / te
   from an older release is migrated to `agent` on open.
 - **Not implemented** — pipeline chaining (`follow_up` must be `null`), a real-paper tool-defaults
   registry, an embedding-retrieval selector, OAuth, DOI minting, diagnostic reports, threshold
-  calibration, an R SDK, Postgres-backed workflows, MCP wired into the graph, and cloud executors
+  calibration, an R SDK, Postgres-backed workflows, and cloud executors
   with a cloud work dir (AWS Batch/S3 — Slurm on a shared FS works, see the
   [nf-core runbook](docs/nf-core-runbook.md)).
 
@@ -1471,7 +1469,6 @@ Makefile                    # init / up / down / logs / check / open / demo / te
   benchmark (case format, gate, run instructions).
 - [`pipelines/qc-fastq/README.md`](pipelines/qc-fastq/README.md) and
   [`pipelines/rnaseq-de-rice/README.md`](pipelines/rnaseq-de-rice/README.md) — pipeline entries.
-- [`loom/mcp/README.md`](loom/mcp/README.md) — why the MCP client is isolated from the graph.
 
 ---
 
