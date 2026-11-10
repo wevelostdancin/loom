@@ -5,6 +5,10 @@
 # A clean check is a stat+sha sweep: no model load, no writes, ~0.1 s. A failed
 # build degrades to a stale-flagged search instead of a dead end, and `stats`
 # stays untouched so it can still report the real drift count.
+#
+# Model: the embedding snapshot lives in .loom-index/.hf-hub (pinned cache,
+# see below). One-shot online fetch: `loom-search fetch-model`; afterwards
+# everything runs offline from that cache.
 set -uo pipefail
 
 BASE="${LOOM_IDX_BASE:-/Users/vitalypesnev/Documents/deepseek-harness/default-workspace}"
@@ -16,9 +20,19 @@ if [[ ! -x "$PY" ]]; then
     echo "loom-search: no python at $PY (set LOOM_IDX_BASE)" >&2
     exit 1
 fi
+# Pin the HF cache next to the index itself (.loom-index is gitignored):
+# ~/.cache sweeps must not delete the embedding snapshot, and HF_HUB_OFFLINE=1
+# stays meaningful because the snapshot is always on hand.
+export HF_HUB_CACHE="${LOOM_HF_CACHE:-$HERE/../../.loom-index/.hf-hub}"
 export HF_HUB_OFFLINE=1
 
 case "${1:-}" in
+    fetch-model)
+        # The only online command: pull the embedding snapshot into the pinned
+        # cache (resumes a partial download); everything else stays offline.
+        export HF_HUB_OFFLINE=0
+        exec "$PY" -c "import os; from huggingface_hub import snapshot_download; print('CACHED', snapshot_download(os.environ.get('LOOM_EMBED_MODEL', 'mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ')))"
+        ;;
     build|stats|show) exec "$PY" "$TOOL" "$@" ;;   # build is explicit; stats must see real drift
     search) exec "$PY" "$TOOL" search --refresh "${@:2}" ;;
 esac
