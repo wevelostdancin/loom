@@ -9,17 +9,27 @@ proposal into an automatic write — only the human approval endpoint writes.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
 from pydantic import Field
 
-from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.agent.tools.base import (
+    TOOL_ERROR,
+    ToolArgs,
+    ToolEffect,
+    ToolRegistry,
+    ToolResult,
+    ToolSpec,
+)
 from loom.corpus.promote import PromoteError, PromoteNotFound, create_proposal
 from loom.server.store import SessionStore
 
 __all__ = ["PROMOTION_REFUSED", "UNKNOWN_ALGORITHM", "PromoteArgs", "PromoteTools"]
+
+logger = logging.getLogger(__name__)
 
 #: No corpus algorithm with this id (the model must search the corpus first).
 UNKNOWN_ALGORITHM = "unknown_algorithm"
@@ -108,6 +118,11 @@ class PromoteTools:
             return ToolResult(ok=False, error_code=UNKNOWN_ALGORITHM, error=str(exc))
         except PromoteError as exc:
             return ToolResult(ok=False, error_code=PROMOTION_REFUSED, error=str(exc))
+        except Exception as exc:  # the handler never raises (tool contract)
+            # A broken corpus payload, an unreachable root or a store failure is
+            # a result the model can act on, not a crash out of the tool loop.
+            logger.exception("promote: unexpected failure")
+            return ToolResult(ok=False, error_code=TOOL_ERROR, error=f"promote: {exc}")
         summary = (
             f"promotion proposed: {proposal['name']} -> {proposal['target']}"
             " (waiting for human approval)"

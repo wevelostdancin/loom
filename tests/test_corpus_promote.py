@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 
 import loom.server.api as api_module
 from loom.agent.skills import SkillRegistry
-from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry
+from loom.agent.tools.base import TOOL_ERROR, ToolDispatcher, ToolEffect, ToolRegistry
 from loom.agent.tools.promote import PROMOTION_REFUSED, PromoteTools
 from loom.core.config import LoomConfig
 from loom.corpus.models import Algorithm, ExperimentNote
@@ -385,6 +385,57 @@ def test_the_promote_tool_refuses_a_pipeline_without_a_registry_identity(
     assert result.ok is False
     assert result.error_code == PROMOTION_REFUSED
     assert "analysis_type" in (result.error or "")
+
+
+def test_the_promote_tool_answers_a_broken_payload_with_a_result(
+    store: SessionStore, algorithm: str, roots: tuple[Path, Path]
+) -> None:
+    registry = ToolRegistry()
+    PromoteTools(
+        store=store,
+        session_id="s1",
+        skills_root=roots[0],
+        registry_root=roots[1],
+    ).register(registry)
+    # A payload that is no longer JSON: json.loads fails inside the corpus
+    # store, which is neither PromoteNotFound nor PromoteError.
+    with store.write_transaction() as conn:
+        conn.execute("UPDATE corpus_entities SET payload = ? WHERE id = ?", ("{broken", algorithm))
+
+    result = ToolDispatcher().run(
+        registry.get("promote"), {"algorithm_id": algorithm, "target": "skill"}
+    )
+
+    assert result.ok is False
+    assert result.error_code == TOOL_ERROR
+    assert (result.error or "").startswith("promote: ")
+
+
+def test_the_promote_tool_answers_an_unreachable_root_with_a_result(
+    store: SessionStore, algorithm: str, roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ToolRegistry()
+    PromoteTools(
+        store=store,
+        session_id="s1",
+        skills_root=roots[0],
+        registry_root=roots[1],
+    ).register(registry)
+
+    def _unreachable(self: Path, *_args: object, **_kwargs: object) -> bool:
+        raise OSError("read-only file system")
+
+    # The corpus layer hitting the filesystem: the target check raises an
+    # OSError the handler must turn into a result, never re-raise.
+    monkeypatch.setattr(Path, "exists", _unreachable)
+
+    result = ToolDispatcher().run(
+        registry.get("promote"), {"algorithm_id": algorithm, "target": "skill"}
+    )
+
+    assert result.ok is False
+    assert result.error_code == TOOL_ERROR
+    assert "read-only file system" in (result.error or "")
 
 
 def test_unknown_algorithm_and_double_approval_are_refused(
