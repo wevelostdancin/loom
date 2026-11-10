@@ -830,3 +830,47 @@ def test_the_legacy_repeat_stop_fires_at_the_configured_threshold(tmp_path: Path
     assert run.stop is AgentStop.LOOP
     assert run.steps == 5
     assert run.reason == "the same action was repeated 5 times"
+
+
+def test_the_default_profiles_keep_the_legacy_repeat_threshold(tmp_path: Path) -> None:
+    """smart/manual still stop at the third repeat, not at the ladder's fourth.
+
+    The ladder's repeated-action halt is 4 for the default profiles; letting it
+    raise the legacy stop moved the stop to the fourth repeat. Only a profile
+    that tolerates more repeats than the legacy stop (free warns at 6) may move
+    it.
+    """
+    from loom.agent.policy import HITL_PROFILES
+    from loom.agent.tools.base import ToolResult
+
+    def run_profile(name: str):
+        counter = {"n": 0}
+
+        def tick(arguments):
+            counter["n"] += 1
+            return ToolResult(ok=True, output=f"tick {counter['n']}")
+
+        registry = ToolRegistry()
+        registry.register(
+            ToolSpec(
+                name="tick",
+                description="counts",
+                effect=ToolEffect.READ,
+                args_model=ToolArgs,
+                run=tick,
+            )
+        )
+        return run_loop(
+            decide=scripted([ModelDecision(thought="again", tool="tick", arguments={})]),
+            registry=registry,
+            budget=Budget(max_steps=20),
+            max_repeats=2,
+            guardrails=HITL_PROFILES[name].guardrails,
+        )
+
+    for name in ("smart", "manual"):
+        run = run_profile(name)
+
+        assert run.stop is AgentStop.LOOP, name
+        assert run.steps == 3, name
+        assert run.reason == "the same action was repeated 3 times", name

@@ -269,12 +269,14 @@ def run_loop(
         config=guardrails or DEFAULT_GUARDRAILS,
     )
     # The legacy `repeated > max_repeats` stop predates the ladder and stays the
-    # earliest stop under the default thresholds. A profile's ladder is
-    # authoritative, so its floor moves with that ladder's halt instead of
-    # cutting the profile off at the default max_repeats.
+    # earliest stop under the default thresholds. A profile whose ladder warns
+    # later than that stop explicitly tolerates more repeats (free warns at 6),
+    # so its floor moves with the ladder's halt instead of cutting the profile
+    # off at the default max_repeats. A ladder that warns at the legacy stop
+    # (smart/manual: warn_at == max_repeats) keeps the legacy threshold.
     repeat_floor = (
         max_repeats
-        if guardrails is None
+        if guardrails is None or guardrails.repeated_action.warn_at <= max_repeats
         else max(max_repeats, guardrails.repeated_action.halt_at - 1)
     )
     # Set by a repeated-result halt inside a step; the loop stops at the next
