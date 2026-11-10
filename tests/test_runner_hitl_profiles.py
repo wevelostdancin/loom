@@ -22,8 +22,15 @@ from fastapi.testclient import TestClient
 
 from loom.agent.guardrails import FREE_GUARDRAILS
 from loom.agent.loop import AgentRun, AgentStop, LoopState
+from loom.agent.transcript import (
+    CORPUS_SUMMARY_PREFIX,
+    TranscriptEntry,
+    TranscriptStore,
+    validate,
+)
 from loom.corpus.models import Algorithm
 from loom.corpus.service import attach_algorithm
+from loom.corpus.topics import create_topic, get_topic, list_topics, set_session_topic
 from loom.server import runner_service
 from loom.server.api import create_app
 from loom.server.runner_service import (
@@ -71,8 +78,12 @@ class Harness:
         )
         return session_id
 
-    def drive(self, session_id: str) -> dict[str, Any]:
-        """Run one real drive with the loop replaced by a scripted final answer."""
+    def drive(self, session_id: str, *, stop: AgentStop = AgentStop.FINAL) -> dict[str, Any]:
+        """Run one real drive with the loop replaced by a scripted final answer.
+
+        ``stop`` selects how the scripted loop ends: the default closes the
+        session, ``PAUSED`` parks it for the human like a per-step preset.
+        """
         captured = self.captured
 
         def build_decider(target: str, task: str, registry: Any, **kwargs: Any) -> Any:
@@ -82,10 +93,10 @@ class Harness:
         def fake_run_agent_session(**kwargs: Any) -> AgentRun:
             captured.update(kwargs)
             return AgentRun(
-                stop=AgentStop.FINAL,
-                reason="final",
+                stop=stop,
+                reason=stop.value,
                 steps=1,
-                final="ok",
+                final="ok" if stop is AgentStop.FINAL else None,
                 state=LoopState(steps=1),
             )
 
@@ -255,16 +266,12 @@ def test_legacy_manual_session_reads_without_migration(tmp_path: Path) -> None:
         store.close()
 
 
-def test_session_close_records_the_attachment_summary(
-    make_harness: MakeHarness,
-) -> None:
-    """§8.4: the closing summary names what the session attached to the corpus."""
-    harness = make_harness()
-    session_id = harness.session("summary", agent_mode="auto")
+def _attach_script(harness: Harness, session_id: str, name: str = "qc_script") -> None:
+    """Attach one Algorithm to the session, as a research step would."""
     attach_algorithm(
         harness.store,
         Algorithm(
-            name="qc_script",
+            name=name,
             description="Adapter trimming with the measured thresholds.",
             session_id=session_id,
             artifact_path="runs/qc.py",
@@ -273,11 +280,40 @@ def test_session_close_records_the_attachment_summary(
         session_id=session_id,
     )
 
-    harness.drive(session_id)
 
-    summaries = [
+def _seed_transcript(harness: Harness, session_id: str) -> None:
+    """Give the session the provider transcript a real drive would have."""
+    TranscriptStore(harness.store).append(
+        session_id, TranscriptEntry(role="user", content="Поздоровайся")
+    )
+
+
+def _summaries(harness: Harness, session_id: str) -> list[dict[str, Any]]:
+    return [
         event for event in harness.store.get_events(session_id) if event["kind"] == "corpus_summary"
     ]
+
+
+def _audits(harness: Harness, session_id: str) -> list[dict[str, Any]]:
+    return [
+        row
+        for row in harness.store.list_audit(session_id=session_id)
+        if row["action"] == "corpus.summary"
+    ]
+
+
+def test_session_close_records_the_attachment_summary(
+    make_harness: MakeHarness,
+) -> None:
+    """§8.4: the closing summary names what the session attached to the corpus."""
+    harness = make_harness()
+    session_id = harness.session("summary", agent_mode="auto")
+    _attach_script(harness, session_id)
+    _seed_transcript(harness, session_id)
+
+    harness.drive(session_id)
+
+    summaries = _summaries(harness, session_id)
     assert summaries, "the close did not record the attachment summary"
     payload = json.loads(summaries[-1]["payload"])
     text = payload["text"]
@@ -285,12 +321,113 @@ def test_session_close_records_the_attachment_summary(
     assert "algorithm: 1" in text
     assert payload["entities"][0]["kind"] == "algorithm"
 
-    audits = [
-        row
-        for row in harness.store.list_audit(session_id=session_id)
-        if row["action"] == "corpus.summary"
-    ]
+    audits = _audits(harness, session_id)
     assert audits and "algorithm: 1" in audits[0]["detail"]
+
+    # "в transcript": the provider transcript ends with the summary, so the
+    # model resuming this session reads what was fixed.
+    rows = TranscriptStore(harness.store).load(session_id)
+    assert rows[-1].content == f"{CORPUS_SUMMARY_PREFIX}{text}"
+
+
+def test_the_summary_is_written_to_the_topic(make_harness: MakeHarness) -> None:
+    """§8.4: the summary lands in the topic, not only in the session journal."""
+    harness = make_harness()
+    session_id = harness.session("summary-topic", agent_mode="auto")
+    topic = create_topic(harness.store, "Адаптеры", "Какие адаптеры оставить?")
+    set_session_topic(harness.store, session_id, topic.id)
+    _attach_script(harness, session_id)
+    _seed_transcript(harness, session_id)
+
+    harness.drive(session_id)
+
+    text = json.loads(_summaries(harness, session_id)[-1]["payload"])["text"]
+    assert get_topic(harness.store, topic.id).summary == text
+    assert [item["summary"] for item in list_topics(harness.store)] == [text]
+
+
+def test_a_parked_stop_records_the_summary_once(make_harness: MakeHarness) -> None:
+    """The waiting_hitl stop keeps the summary too, and does not repeat it."""
+    harness = make_harness()
+    session_id = harness.session("summary-parked", agent_mode="auto")
+    _attach_script(harness, session_id)
+    _seed_transcript(harness, session_id)
+
+    harness.drive(session_id, stop=AgentStop.PAUSED)
+
+    assert harness.store.get_session(session_id)["status"] == "waiting_hitl"
+    text = json.loads(_summaries(harness, session_id)[-1]["payload"])["text"]
+    assert "algorithm: 1" in text
+    rows = TranscriptStore(harness.store).load(session_id)
+    assert rows[-1].content == f"{CORPUS_SUMMARY_PREFIX}{text}"
+
+    # A second stop at the same corpus state adds neither a journal line nor a
+    # second transcript row: the summary is evidence, not per-step noise.
+    harness.drive(session_id, stop=AgentStop.PAUSED)
+    assert len(_summaries(harness, session_id)) == 1
+    contents = [row.content for row in TranscriptStore(harness.store).load(session_id)]
+    assert contents.count(f"{CORPUS_SUMMARY_PREFIX}{text}") == 1
+
+
+def test_a_failed_close_records_the_attachment_summary(make_harness: MakeHarness) -> None:
+    """§8.4: a failed drive closes with its summary, not without one."""
+    harness = make_harness()
+    session_id = harness.session("summary-failed-close", agent_mode="auto")
+    _attach_script(harness, session_id)
+    _seed_transcript(harness, session_id)
+    harness.store.update_status(session_id, "running")
+
+    harness.service._fail_session(session_id, RuntimeError("the sandbox died"))
+
+    assert harness.store.get_session(session_id)["status"] == "failed"
+    text = json.loads(_summaries(harness, session_id)[-1]["payload"])["text"]
+    assert "algorithm: 1" in text
+    assert _audits(harness, session_id)
+    rows = TranscriptStore(harness.store).load(session_id)
+    assert rows[-1].content == f"{CORPUS_SUMMARY_PREFIX}{text}"
+
+
+def test_a_cancelled_close_records_the_attachment_summary(make_harness: MakeHarness) -> None:
+    """The cancelled branch of the same terminal keeps the summary as well."""
+    harness = make_harness()
+    session_id = harness.session("summary-cancelled", agent_mode="auto")
+    _attach_script(harness, session_id)
+    _seed_transcript(harness, session_id)
+    harness.service._cancelled.add(session_id)
+
+    harness.service._fail_session(session_id, RuntimeError("cancelled by the operator"))
+
+    assert harness.store.get_session(session_id)["status"] == "cancelled"
+    text = json.loads(_summaries(harness, session_id)[-1]["payload"])["text"]
+    assert "algorithm: 1" in text
+    assert TranscriptStore(harness.store).load(session_id)[-1].content == (
+        f"{CORPUS_SUMMARY_PREFIX}{text}"
+    )
+
+
+def test_a_summary_never_breaks_an_unanswered_transcript(make_harness: MakeHarness) -> None:
+    """The note waits for the answer: a provider rejects a turn inside a call."""
+    harness = make_harness()
+    session_id = harness.session("summary-pending", agent_mode="auto")
+    _attach_script(harness, session_id)
+    transcript = TranscriptStore(harness.store)
+    transcript.append(session_id, TranscriptEntry(role="user", content="Поздоровайся"))
+    transcript.append(
+        session_id,
+        TranscriptEntry(
+            role="assistant",
+            tool_calls=({"id": "call_1", "name": "read_file", "args": {}},),
+        ),
+    )
+
+    harness.service._fail_session(session_id, RuntimeError("the provider died mid-call"))
+
+    # The journal and the audit keep the summary; the transcript stays valid.
+    assert _summaries(harness, session_id)
+    rows = TranscriptStore(harness.store).load(session_id)
+    assert rows[-1].role == "assistant"
+    assert not any(row.content.startswith(CORPUS_SUMMARY_PREFIX) for row in rows)
+    validate(rows, allow_pending=True)
 
 
 def test_an_unreadable_corpus_is_an_explicit_journal_line(
@@ -299,6 +436,7 @@ def test_an_unreadable_corpus_is_an_explicit_journal_line(
     """§8.4: what cannot be recorded says so instead of disappearing."""
     harness = make_harness()
     session_id = harness.session("summary-failed", agent_mode="auto")
+    _seed_transcript(harness, session_id)
 
     class BrokenCorpus:
         def __init__(self, store: Any) -> None:
@@ -311,13 +449,10 @@ def test_an_unreadable_corpus_is_an_explicit_journal_line(
 
     harness.drive(session_id)
 
-    summaries = [
-        event for event in harness.store.get_events(session_id) if event["kind"] == "corpus_summary"
-    ]
-    assert summaries and "не удалось зафиксировать" in json.loads(summaries[-1]["payload"])["text"]
-    audits = [
-        row
-        for row in harness.store.list_audit(session_id=session_id)
-        if row["action"] == "corpus.summary"
-    ]
-    assert audits and "не удалось зафиксировать" in audits[0]["detail"]
+    text = json.loads(_summaries(harness, session_id)[-1]["payload"])["text"]
+    assert "не удалось зафиксировать" in text
+    assert _audits(harness, session_id)
+    # The explicit line reaches the transcript too: a resumed model reads it.
+    assert TranscriptStore(harness.store).load(session_id)[-1].content == (
+        f"{CORPUS_SUMMARY_PREFIX}{text}"
+    )

@@ -83,6 +83,7 @@ from loom.agent.tools.shell import ShellTools
 from loom.agent.tools.tasks import TaskTools
 from loom.agent.transcript import (
     ASSISTANT,
+    CORPUS_SUMMARY_PREFIX,
     TOOL,
     USER,
     MessageSink,
@@ -108,6 +109,7 @@ from loom.core.hitl import pending_payload
 from loom.core.sandbox import sandbox_policy_for
 from loom.corpus.models import payload_size
 from loom.corpus.store import SqliteCorpusStore
+from loom.corpus.topics import set_topic_summary
 from loom.decision.preflight import admission_decision
 from loom.execution.compiler import DEFAULT_MEMORY_GB
 from loom.execution.executor import StepRunner
@@ -2749,7 +2751,7 @@ class SessionRunnerService:
             )
         except TranscriptInvalid as exc:
             self.events.publish(session_id, "error", {"code": exc.code, "error": str(exc)})
-            self.store.update_status(session_id, "failed")
+            self._stop_session(session_id, "failed")
             self._cleanup_session(session_id)
             return
         if answers:
@@ -2919,7 +2921,7 @@ class SessionRunnerService:
             self.store.set_pending(
                 session_id, "effect_approval", json.dumps(payload, ensure_ascii=False)
             )
-            self.store.update_status(session_id, "waiting_hitl")
+            self._stop_session(session_id, "waiting_hitl")
             self.events.publish(
                 session_id, "hitl_pending", pending_payload("effect_approval", payload)
             )
@@ -2988,7 +2990,7 @@ class SessionRunnerService:
             self.store.set_pending(
                 session_id, "agent_question", json.dumps(payload, ensure_ascii=False)
             )
-            self.store.update_status(session_id, "waiting_hitl")
+            self._stop_session(session_id, "waiting_hitl")
             self.events.publish(
                 session_id, "hitl_pending", pending_payload("agent_question", payload)
             )
@@ -3021,7 +3023,7 @@ class SessionRunnerService:
                 # Operator pause (spec §1.2): stopped at a step boundary with
                 # the LoopState kept; POST /resume continues the same drive.
                 self._pause_requested.discard(session_id)
-                self.store.update_status(session_id, "paused")
+                self._stop_session(session_id, "paused")
                 return
             content = {
                 "steps": result.steps,
@@ -3030,7 +3032,7 @@ class SessionRunnerService:
             self.store.set_pending(
                 session_id, "agent_step", json.dumps(content, ensure_ascii=False)
             )
-            self.store.update_status(session_id, "waiting_hitl")
+            self._stop_session(session_id, "waiting_hitl")
             self.events.publish(session_id, "hitl_pending", pending_payload("agent_step", content))
             return
         self._persist_agent_state(
@@ -3050,7 +3052,7 @@ class SessionRunnerService:
                     "analysis": attempted or plan_service.active() is not None,
                 },
             )
-            self.store.update_status(session_id, "cancelled")
+            self._stop_session(session_id, "cancelled")
             self._cleanup_session(session_id)
             return
         if result.final is None:
@@ -3126,15 +3128,14 @@ class SessionRunnerService:
         # reproducibility verdict. The answer and the tool chain are the
         # deliverable; the report belongs to a pipeline run.
         if not facts.analysis_performed:
-            # §8.4: the close states what this session attached, so nothing it
-            # found disappears without a trace.
-            self._record_attachment_summary(session_id)
             self.events.publish(
                 session_id,
                 "done",
                 {"status": "done", "analysis": False, "final": result.final},
             )
-            self.store.update_status(session_id, "done")
+            # §8.4: the stop states what this session attached, so nothing it
+            # found disappears without a trace.
+            self._stop_session(session_id, "done")
             self._cleanup_session(session_id)
             return
         # S4: the report must exist before the terminal event — a done analysis
@@ -3151,7 +3152,7 @@ class SessionRunnerService:
                     "error": "provenance finalization failed; report unavailable",
                 },
             )
-            self.store.update_status(session_id, "failed")
+            self._stop_session(session_id, "failed")
             self._cleanup_session(session_id)
             return
         # A failed analysis is a failed session, exactly like the graph path:
@@ -3163,7 +3164,7 @@ class SessionRunnerService:
                 "error",
                 {"code": "plan_failed", "error": plan_failure},
             )
-            self.store.update_status(session_id, "failed")
+            self._stop_session(session_id, "failed")
             self._cleanup_session(session_id)
             return
         # Done is a claim about the ledger, not about the answer: every analysis
@@ -3177,16 +3178,15 @@ class SessionRunnerService:
                 "error",
                 {"code": "unverified_run", "error": unverified},
             )
-            self.store.update_status(session_id, "failed")
+            self._stop_session(session_id, "failed")
             self._cleanup_session(session_id)
             return
         self._publish_accept_warnings(session_id)
-        # §8.4: the close states what this session attached to the corpus.
-        self._record_attachment_summary(session_id)
         self.events.publish(
             session_id, "done", {"status": "done", "analysis": True, "final": result.final}
         )
-        self.store.update_status(session_id, "done")
+        # §8.4: the stop states what this session attached to the corpus.
+        self._stop_session(session_id, "done")
         self._cleanup_session(session_id)
 
     def _persist_plan_root(self, session_id: str, root: tuple[str, int]) -> None:
@@ -3308,21 +3308,32 @@ class SessionRunnerService:
         return sum(payload_size(entity.payload) for entity in entities)
 
     def _record_attachment_summary(self, session_id: str) -> None:
-        """Close the session with what it attached to the corpus (spec §8.4).
+        """Close a stop with what the session attached to the corpus (spec §8.4).
 
-        The summary is a durable ``corpus_summary`` event (the session journal
-        the UI transcript is folded from) plus an audit line, so a session that
-        attached nothing says so instead of losing the count. What cannot be
-        read becomes the explicit "не удалось зафиксировать" line the contract
-        asks for, never a silent gap; the close itself never fails.
+        The summary is written to every home the contract names: the durable
+        ``corpus_summary`` event (the session journal the UI transcript is
+        folded from), an audit line, the provider transcript of the session and
+        the topic it belongs to. What cannot be read becomes the explicit
+        "не удалось зафиксировать" line the contract asks for, never a silent
+        gap; recording never fails the stop.
+
+        Called from :meth:`_stop_session`, so every path a drive stops on --
+        done, failed, cancelled, refused or parked for a human -- records it.
         """
+        transcript = TranscriptStore(self.store)
+        entries = transcript.load(session_id)
         try:
             entities = SqliteCorpusStore(self.store).by_session(session_id)
         except Exception as exc:  # the summary is evidence, not a gate
             text = f"не удалось зафиксировать: сводка вложений недоступна ({exc})"
-            self.events.publish(session_id, "corpus_summary", {"text": text, "entities": []})
-            self.store.add_audit("agent", "corpus.summary", session_id, text)
+            self._write_attachment_summary(session_id, text, [], transcript, entries)
             logger.warning("session %s: %s", session_id, text, exc_info=True)
+            return
+        if not entities and not entries:
+            # A session that never reached its loop (a refused admission, a
+            # missing runtime, the deterministic driver) said nothing and
+            # attached nothing: there is no summary to lose, and a "вложений
+            # нет" line in a journal that has nothing else would be noise.
             return
         counts: dict[str, int] = {}
         for entity in entities:
@@ -3333,16 +3344,81 @@ class SessionRunnerService:
         else:
             text = "Итог сессии: вложений в корпус нет."
         topic_id = (self.store.get_fact(session_id, "topic_id") or {}).get("topic_id")
-        self.events.publish(
+        self._write_attachment_summary(
             session_id,
-            "corpus_summary",
-            {
-                "text": text,
-                "topic_id": topic_id,
-                "entities": [{"id": entity.id, "kind": entity.kind} for entity in entities],
-            },
+            text,
+            [{"id": entity.id, "kind": entity.kind} for entity in entities],
+            transcript,
+            entries,
+            topic_id=str(topic_id) if topic_id else None,
         )
-        self.store.add_audit("agent", "corpus.summary", session_id, text)
+
+    def _write_attachment_summary(
+        self,
+        session_id: str,
+        text: str,
+        entities: list[dict[str, str]],
+        transcript: TranscriptStore,
+        entries: list[TranscriptEntry],
+        *,
+        topic_id: str | None = None,
+    ) -> None:
+        """Record one summary: journal, audit, transcript row and topic (§8.4).
+
+        The journal, the audit line and the topic are written once per distinct
+        summary: a manual session stops at every step boundary, and repeating
+        the same line would fill the history with noise instead of evidence.
+        The transcript row is checked against the transcript itself, so a rewind
+        that cut the row away gets it back at the next stop.
+        """
+        try:
+            stored = self.store.get_fact(session_id, "corpus_summary") or {}
+            if stored.get("text") != text:
+                self.events.publish(
+                    session_id,
+                    "corpus_summary",
+                    {"text": text, "topic_id": topic_id, "entities": entities},
+                )
+                self.store.add_audit("agent", "corpus.summary", session_id, text)
+                self.store.set_fact(session_id, "corpus_summary", {"text": text})
+                if topic_id:
+                    set_topic_summary(self.store, topic_id, text)
+            self._append_summary_row(session_id, text, transcript, entries)
+        except Exception:  # evidence of the close, never a reason to fail it
+            logger.exception("session %s: the attachment summary was not recorded", session_id)
+
+    def _append_summary_row(
+        self,
+        session_id: str,
+        text: str,
+        transcript: TranscriptStore,
+        entries: list[TranscriptEntry],
+    ) -> None:
+        """Put the summary in the provider transcript the session already has.
+
+        A session without a transcript (the deterministic driver) has nothing
+        to append to. A transcript that still declares unanswered tool calls is
+        left alone as well: a provider requires the answers right after the
+        call, so a note between them would make the history invalid. The
+        journal and the topic keep the summary either way, and the next stop
+        appends it once the history is whole again.
+        """
+        if not entries or pending_calls(entries):
+            return
+        row = f"{CORPUS_SUMMARY_PREFIX}{text}"
+        if any(entry.content == row for entry in entries):
+            return
+        transcript.append(session_id, TranscriptEntry(role=USER, content=row))
+
+    def _stop_session(self, session_id: str, status: str) -> None:
+        """Record the §8.4 summary and write the status the drive stops at.
+
+        Every stop of a drive -- terminal (done/failed/cancelled/refused) or
+        parked for a human (waiting_hitl/paused) -- goes through here, so the
+        closing summary can never be kept by one path and lost by another.
+        """
+        self._record_attachment_summary(session_id)
+        self.store.update_status(session_id, status)
 
     def _remembered_context(self, session_id: str, task: str) -> str:
         """Memories and the topic's accumulated corpus for the prompt (spec §8.3).
@@ -3750,7 +3826,7 @@ class SessionRunnerService:
         self.store.set_pending(
             session_id, "profile_report", json.dumps(content, ensure_ascii=False)
         )
-        self.store.update_status(session_id, "waiting_hitl")
+        self._stop_session(session_id, "waiting_hitl")
         self.events.publish(session_id, "hitl_pending", pending_payload("profile_report", content))
         logger.info("session %s: profile report waits for the human", session_id)
 
@@ -3767,7 +3843,7 @@ class SessionRunnerService:
             "message": ("сессия не записала runtime: отмените её и создайте заново"),
         }
         self.store.set_pending(session_id, "manual_review", json.dumps(content, ensure_ascii=False))
-        self.store.update_status(session_id, "waiting_hitl")
+        self._stop_session(session_id, "waiting_hitl")
         self.events.publish(session_id, "hitl_pending", pending_payload("manual_review", content))
         logger.info("session %s: no runtime marker - waiting for the human", session_id)
 
@@ -3787,7 +3863,7 @@ class SessionRunnerService:
         }
         self.store.set_fact(session_id, "decision", decision.model_dump(mode="json"))
         self.store.set_pending(session_id, "admission", json.dumps(content, ensure_ascii=False))
-        self.store.update_status(session_id, "waiting_hitl")
+        self._stop_session(session_id, "waiting_hitl")
         self.events.publish(
             session_id,
             "hitl_pending",
@@ -3841,7 +3917,7 @@ class SessionRunnerService:
             return
         self.store.set_fact(session_id, "decision", decision.model_dump(mode="json"))
         self.events.publish(session_id, "done", {"status": "refused"})
-        self.store.update_status(session_id, "refused")
+        self._stop_session(session_id, "refused")
         self._cleanup_session(session_id)
         logger.info("session %s: refused (%s)", session_id, decision.blocked_on or "admission")
 
@@ -4207,7 +4283,7 @@ class SessionRunnerService:
         """
         if session_id in self._cancelled:
             self.events.publish(session_id, "done", {"status": "cancelled"})
-            self.store.update_status(session_id, "cancelled")
+            self._stop_session(session_id, "cancelled")
             self._cleanup_session(session_id)
             return
         if isinstance(exc, SnapshotChanged):
@@ -4219,7 +4295,7 @@ class SessionRunnerService:
         # Publish BEFORE the terminal status: the SSE stream stops on the
         # status, so the terminal event must already be in the store (§8).
         self.events.publish(session_id, "error", {"error": str(exc)})
-        self.store.update_status(session_id, "failed")
+        self._stop_session(session_id, "failed")
         self._cleanup_session(session_id)
 
     def _sandbox_policy(self, session_id: str) -> Any:
@@ -4265,7 +4341,7 @@ class SessionRunnerService:
         raw_content = pending.get("content")
         content = dict(raw_content) if isinstance(raw_content, Mapping) else {}
         self.store.set_pending(session_id, hitl_type, json.dumps(content, ensure_ascii=False))
-        self.store.update_status(session_id, "waiting_hitl")
+        self._stop_session(session_id, "waiting_hitl")
         self.events.publish(session_id, "hitl_pending", pending_payload(hitl_type, content))
         logger.info("session %s: waiting for HITL approval (type=%s)", session_id, hitl_type)
 

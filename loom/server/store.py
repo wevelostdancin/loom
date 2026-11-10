@@ -112,7 +112,7 @@ _SEQUENCE_TABLES: dict[SequenceTable, str] = {
 }
 
 #: Current shape of the durable store. Bump it when adding a migration below.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 #: Upper bound on read-only connections kept open (one per thread that reads).
 _MAX_READERS = 8
@@ -204,6 +204,9 @@ FACT_KINDS = frozenset(
         # Task 9: the HITL preset of the run (spec §3.2). The old "manual" run
         # mode is stored here, so the mode column stays auto.
         "hitl_profile",
+        # The last attachment summary a session recorded (spec §8.4): a stop
+        # re-reads it to keep an unchanged summary from being written twice.
+        "corpus_summary",
     }
 )
 
@@ -546,7 +549,10 @@ CREATE TABLE IF NOT EXISTS corpus_topics (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
   question TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  -- The last attachment summary of a session in this topic (spec §8.4): the
+  -- topic keeps what its sessions fixed instead of only their entity counts.
+  summary TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -685,6 +691,13 @@ def _migrate_verdicts_add_metrics(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE verdicts ADD COLUMN metrics TEXT")
 
 
+def _migrate_corpus_topics_add_summary(conn: sqlite3.Connection) -> None:
+    """Add corpus_topics.summary (the closing attachment summary, spec §8.4)."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(corpus_topics)")}
+    if "summary" not in columns:
+        conn.execute("ALTER TABLE corpus_topics ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
+
+
 #: Ordered, idempotent schema upgrades. A database without a schema_version row
 #: is version 0 and runs them all; each function checks its own columns, so the
 #: list is safe to re-run after a crash between the ALTER and the commit.
@@ -702,6 +715,8 @@ _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (3, _migrate_runtime_marker_to_agent),
     # v4: per-metric verdict evidence, drawn as bullet charts in the inspector.
     (4, _migrate_verdicts_add_metrics),
+    # v5: the topic keeps the closing attachment summary of its sessions (§8.4).
+    (5, _migrate_corpus_topics_add_summary),
 )
 
 

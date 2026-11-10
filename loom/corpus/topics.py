@@ -31,6 +31,7 @@ __all__ = [
     "get_topic",
     "list_topics",
     "set_session_topic",
+    "set_topic_summary",
     "topic_corpus",
 ]
 
@@ -54,6 +55,9 @@ class Topic:
     title: str
     question: str
     created_at: str
+    #: The last attachment summary a session of this topic recorded (spec §8.4);
+    #: empty until a session in the topic closes.
+    summary: str = ""
 
 
 def _now() -> str:
@@ -131,7 +135,7 @@ def get_topic(store: SessionStore, topic_id: str) -> Topic | None:
     """One topic by id, or None when it was never created."""
     with store.locked() as conn:
         row = conn.execute(
-            "SELECT id, title, question, created_at FROM corpus_topics WHERE id = ?",
+            "SELECT id, title, question, created_at, summary FROM corpus_topics WHERE id = ?",
             (topic_id,),
         ).fetchone()
     if row is None:
@@ -141,7 +145,22 @@ def get_topic(store: SessionStore, topic_id: str) -> Topic | None:
         title=row["title"],
         question=row["question"],
         created_at=row["created_at"],
+        summary=str(row["summary"] or ""),
     )
+
+
+def set_topic_summary(store: SessionStore, topic_id: str, summary: str) -> None:
+    """Store the closing attachment summary of one of the topic's sessions (§8.4).
+
+    The topic keeps the latest summary its sessions recorded: the corpus is
+    already the union of their entities, so the summary is the readable half of
+    "nothing is lost" rather than a second copy of the attachments.
+    """
+    with store.write_transaction() as conn:
+        conn.execute(
+            "UPDATE corpus_topics SET summary = ? WHERE id = ?",
+            (summary, topic_id),
+        )
 
 
 def set_session_topic(store: SessionStore, session_id: str, topic_id: str) -> None:
@@ -178,7 +197,7 @@ def list_topics(store: SessionStore) -> list[dict[str, Any]]:
     """Every topic, oldest first, with the entity counts of its corpus by kind."""
     with store.locked() as conn:
         rows = conn.execute(
-            "SELECT id, title, question, created_at FROM corpus_topics ORDER BY rowid"
+            "SELECT id, title, question, created_at, summary FROM corpus_topics ORDER BY rowid"
         ).fetchall()
         return [
             {
@@ -186,6 +205,7 @@ def list_topics(store: SessionStore) -> list[dict[str, Any]]:
                 "title": row["title"],
                 "question": row["question"],
                 "created_at": row["created_at"],
+                "summary": str(row["summary"] or ""),
                 "counts": _topic_counts(conn, row["id"]),
             }
             for row in rows

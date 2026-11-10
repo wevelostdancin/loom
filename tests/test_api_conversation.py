@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 import loom.server.api as api_module
 from loom.agent.loop import ModelDecision
-from loom.agent.transcript import TranscriptStore
+from loom.agent.transcript import CORPUS_SUMMARY_PREFIX, TranscriptStore
 from loom.core.config import LoomConfig
 from loom.server.api import create_app
 
@@ -105,8 +105,12 @@ def test_a_message_during_the_drive_is_queued_and_delivered_at_the_next_step(
     assert store.get_session("s2")["status"] == "done"
 
     entries = TranscriptStore(store).load("s2")
-    assert [(entry.role, entry.content) for entry in entries] == [
-        ("user", "считай только R1"),
-    ]
+    assert [
+        (entry.role, entry.content)
+        for entry in entries
+        if not entry.content.startswith(CORPUS_SUMMARY_PREFIX)
+    ] == [("user", "считай только R1")]
+    # §8.4: the close appended what the session attached as the last row.
+    assert entries[-1].content.startswith(CORPUS_SUMMARY_PREFIX)
     # The queue drained at the step boundary: nothing waits for the next one.
     assert store.get_fact("s2", "steer_queue")["messages"] == []
