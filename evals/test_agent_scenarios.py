@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from loom.agent.budget import Budget, BudgetExceeded
-from loom.agent.compaction import compact, provider_view
+from loom.agent.compaction import SUMMARY_PREFIX, compact, provider_view
 from loom.agent.policy import EffectPolicy, PolicyAction
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolResult, ToolSpec
 from loom.agent.transcript import (
@@ -56,7 +56,10 @@ def test_compaction_keeps_a_provider_valid_history() -> None:
     view = provider_view(entries, prune_chars=100)
 
     assert view[0].role == "system"
-    assert "summary" in view[0].content
+    # The summary rides in its own user turn: compaction.py keeps the system
+    # prompt byte-identical so the provider prefix cache survives.
+    assert view[0].content == "system"
+    assert any(SUMMARY_PREFIX in entry.content for entry in view)
     assert view[-1].role == "assistant"
 
 

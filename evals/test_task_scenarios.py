@@ -34,7 +34,7 @@ from loom.provenance.report import generate_report, render_agent_report
 from loom.provenance.verdict import Verdict, compute_qc_verdict
 from loom.registry.loader import load_pipeline
 from loom.reproduce.run import reproduce
-from loom.server.runner_service import SessionRunnerService, session_runtime
+from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -337,7 +337,6 @@ def test_an_answer_only_session_is_never_dressed_up_as_an_analysis(
         db_path=str(tmp_path / "loom.db"),
         artifact_root=str(tmp_path / "runs"),
         agent_profiling=True,
-        agent_loop=True,
         agent_mode="auto",
         agent_max_steps=5,
     )
@@ -353,7 +352,7 @@ def test_an_answer_only_session_is_never_dressed_up_as_an_analysis(
         data_dir=str(data),
         mode="explore",
         agent_mode="auto",
-        runtime=session_runtime(config, agent_mode="auto", chain=None),
+        runtime="agent",
     )
     service = SessionRunnerService(store, config)
     decisions = iter([ModelDecision(thought="just an answer", final="the reads look clean")])
