@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -95,6 +96,7 @@ from loom.provenance.finalize import (
     ProvenanceResult,
     finalize_agent_run,
 )
+from loom.provenance.report_sections import render_research_report
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import PipelineSpec
 from loom.server.runner_common import (
@@ -112,6 +114,58 @@ from loom.server.runner_common import (
     plan_compiled_payload,
     progress_payload,
 )
+
+#: The verdict line the critic prompt demands: ``VERDICT: PASS`` or
+#: ``VERDICT: FAIL``. The legacy words sound/weak/unsound are still accepted.
+_VERDICT_MARKER = re.compile(r"VERDICT\s*:\s*([A-Za-z_-]+)", re.IGNORECASE)
+_PASS_VERDICTS = frozenset({"pass", "sound"})
+
+
+def critic_verdict(text: str) -> dict[str, Any]:
+    """Parse the critic's marker into the durable review fact (spec §2.3).
+
+    Only an explicit PASS/sound unlocks goal completion: a FAIL, a legacy
+    weak/unsound and an answer with no marker at all are all recorded as not
+    reviewed. The gate must never treat "the model forgot the marker" as a
+    passing review, so the absence of evidence is a failure, not a pass; an
+    answer that states both verdicts is a failure too, because a review that
+    cannot decide did not approve anything.
+    """
+    words = [match.group(1).strip().lower() for match in _VERDICT_MARKER.finditer(str(text))]
+    if not words:
+        return {"reviewed": False, "verdict": "no-verdict"}
+    if all(word in _PASS_VERDICTS for word in words):
+        return {"reviewed": True, "verdict": "pass"}
+    return {"reviewed": False, "verdict": "fail"}
+
+
+class _SessionKernels:
+    """The Python kernels a session keeps between turns.
+
+    ``run_python`` owns one kernel and every notebook owns its own; both are
+    expensive to start and, more importantly, hold the dataframes and variables
+    the agent loaded. They are closed only when the session reaches a terminal
+    status (``_cleanup_session``), not at the end of every drive: an ask_user
+    pause, a background wait or a new goal round continues the same session and
+    must see what the previous turn defined.
+    """
+
+    def __init__(self) -> None:
+        self.compute: ExecutionContext | None = None
+        self.notebooks: dict[Path, ExecutionContext] = {}
+
+    def close(self) -> None:
+        """Stop every kernel of the session (the terminal point)."""
+        contexts = [self.compute, *self.notebooks.values()]
+        self.compute = None
+        self.notebooks.clear()
+        for context in contexts:
+            if context is None:
+                continue
+            try:
+                context.close()
+            except Exception:  # a dead worker must not block the cleanup
+                logger.debug("session kernel did not close", exc_info=True)
 
 
 class AgentMixin(_RunnerBase):
@@ -472,7 +526,11 @@ class AgentMixin(_RunnerBase):
                 if session_references.is_dir()
                 else session_references
             ),
-            read_roots=read_roots,
+            # The session workspace is the agent's own directory: a reference it
+            # just wrote or downloaded lives there, so it must be readable even
+            # though writes stay in the workspace.
+            read_roots=(workspace, *read_roots),
+            workspace=workspace,
         ).register(registry)
 
         # A literature review ends with a bibliography: the papers already in
@@ -551,10 +609,16 @@ class AgentMixin(_RunnerBase):
         # sweeps literature and databases. Both keep their raw traffic out of
         # this transcript and charge the child's usage to the session budget.
         def record_review(text: str) -> None:
-            """Persist the critic's verdict: it is what unlocks goal completion."""
+            """Persist the critic's verdict: it is what unlocks goal completion.
+
+            The verdict is parsed from the marker the critic prompt demands; a
+            review that fails or never states one is stored as not reviewed, so
+            the gate cannot mistake a weak answer for an approval.
+            """
             try:
+                raw = str(text)
                 self.store.set_fact(
-                    session_id, "critic_review", {"text": str(text)[:8_000], "reviewed": True}
+                    session_id, "critic_review", {"text": raw[:8_000], **critic_verdict(raw)}
                 )
             except Exception:
                 logger.exception("session %s: critic review was not recorded", session_id)
@@ -741,7 +805,19 @@ class AgentMixin(_RunnerBase):
         # hypothesis-1 experiment had mutated, and made a top-to-bottom rerun
         # depend on state no cell declares. The tools.* bootstrap is installed
         # per kernel by CodeTools.prepare.
-        compute_context = ExecutionContext(compute_policy)
+        # The kernels belong to the SESSION, not to this drive: ask_user, a
+        # background wait and a new goal round continue the same conversation,
+        # so the dataframes a turn loaded must still be there. They are closed
+        # by _cleanup_session at the terminal status; a new drive adopts the
+        # existing ones instead of starting from an empty namespace.
+        kernels: Any = self._exec_contexts.get(session_id)
+        if not isinstance(kernels, _SessionKernels):
+            kernels = _SessionKernels()
+            self._exec_contexts[session_id] = kernels
+        compute_context = kernels.compute
+        if compute_context is None:
+            compute_context = ExecutionContext(compute_policy)
+            kernels.compute = compute_context
         code_tools = CodeTools(
             policy=compute_policy,
             workspace=workspace,
@@ -769,6 +845,8 @@ class AgentMixin(_RunnerBase):
             # The shared kernel bootstrap: a cell must be able to call
             # tools.<name>() even when run_python never ran before it.
             prepare=code_tools.prepare,
+            # The same per-notebook kernels on the next drive of this session.
+            contexts=kernels.notebooks,
             env_root=env_root,
             artifacts=LocalStore(self.config.artifact_root),
             corpus=self.store,
@@ -879,11 +957,11 @@ class AgentMixin(_RunnerBase):
             # Publish the tail of the answer before cleanup can fail: a sandbox
             # shutdown must never swallow text the model already produced.
             self._flush_deltas(session_id)
+            # Only the tool wrappers die with the drive (their PTC channels are
+            # per drive); the kernels themselves stay with the session until
+            # _cleanup_session, so the next turn still has its variables.
             code_tools.close()
             notebook_tools.close()
-            # The shared kernel is owned by the session: the tools do not close
-            # it (the notebook would lose its namespace to a run_python close).
-            compute_context.close()
         if result.stop.value == "paused":
             self._persist_agent_state(
                 session_id,
@@ -931,6 +1009,35 @@ class AgentMixin(_RunnerBase):
             return
         if result.final is None:
             raise RuntimeError(f"agent stopped: {result.reason}")
+        # Background compute is a WAIT, not a completion (§2.5): the run is
+        # still in flight, so nothing may claim the session finished -- no
+        # provenance, no done gate and no terminal cleanup that would kill the
+        # kernels the wake turn needs. The job's on_finished hook continues the
+        # session and that turn finalizes from the ledger.
+        if self._jobs.running_for_session(session_id) or plan_service.open_runs():
+            self._record_attachment_summary(session_id)
+            self.events.publish(
+                session_id,
+                "done",
+                {
+                    "status": "done",
+                    "analysis": False,
+                    "final": result.final,
+                    "background_running": True,
+                },
+            )
+            self._stop_session(session_id, "done")
+            return
+        # The author is the worst auditor of their own analysis: an Explore
+        # session that closed hypotheses must have faced the cold-context critic
+        # before it may call itself done (spec §2.3). This is the terminal
+        # enforcement of the same gate manage_goal(complete) consults.
+        critic = self._critic_gate(session_id)
+        if critic is not None:
+            self.events.publish(session_id, "error", {"code": "critic_required", "error": critic})
+            self._stop_session(session_id, "failed")
+            self._cleanup_session(session_id)
+            return
         # The provenance is built from plans and runs, never from the answer:
         # the facts carry the root revision's plan body, every RunRecord, the
         # frozen hashes, the traces and the audit trail.
@@ -1008,13 +1115,18 @@ class AgentMixin(_RunnerBase):
             # terminal frame: the SPA stops reading the stream on done, so a
             # summary published after it is never rendered live.
             self._record_attachment_summary(session_id)
+            # An answer-only Explore session still owes the reader its research
+            # report: it read papers and recorded claims, so the corpus IS the
+            # report even though no pipeline ran (spec §10).
+            self._store_research_report(session_id)
             self.events.publish(
                 session_id,
                 "done",
                 {"status": "done", "analysis": False, "final": result.final},
             )
             self._stop_session(session_id, "done")
-            self._cleanup_session(session_id)
+            if not self._continues_after_done(session_id):
+                self._cleanup_session(session_id)
             return
         # S4: the report must exist before the terminal event — a done analysis
         # whose report 404s is not a finished session (§3.2, §14). A missing
@@ -1068,7 +1180,8 @@ class AgentMixin(_RunnerBase):
             session_id, "done", {"status": "done", "analysis": True, "final": result.final}
         )
         self._stop_session(session_id, "done")
-        self._cleanup_session(session_id)
+        if not self._continues_after_done(session_id):
+            self._cleanup_session(session_id)
 
     def _persist_agent_state(
         self,
@@ -1651,6 +1764,14 @@ class AgentMixin(_RunnerBase):
             compact_tail_tokens=self.config.agent_compact_tail_tokens,
             prune_tool_chars=self.config.agent_prune_tool_chars,
             summarizer=summarize,
+            # The fallback chain (spec §2.3) and the provider window the
+            # compaction trigger is derived from are deployment settings: the
+            # decider must receive them instead of keeping its own defaults.
+            fallback_models=tuple(
+                item.strip() for item in self.config.agent_model_fallback.split(",") if item.strip()
+            ),
+            model_factory=lambda name: get_llm(model=name, config=self.config),
+            config=self.config,
         )
 
     def _session_system_prompt(self, session_id: str) -> str:
@@ -1696,8 +1817,17 @@ class AgentMixin(_RunnerBase):
             # stores a stale one), so only a fact that still says reviewed
             # unlocks completion: a new closure needs a fresh review.
             review = self.store.get_fact(session_id, "critic_review")
-            if review and review.get("reviewed") is not False:
-                return None
+            if review:
+                # A rejected analysis is not a missing review: the agent must
+                # fix what the critic found, not simply ask again.
+                if str(review.get("verdict") or "") == "fail":
+                    return (
+                        "the independent review rejected this analysis (VERDICT: FAIL); "
+                        "fix the statistical flaws it named, then re-run "
+                        'delegate(mode="critic", task=...) over the corrected evidence'
+                    )
+                if review.get("reviewed") is not False:
+                    return None
             return (
                 "the investigation has closed hypotheses but never faced an independent "
                 'review; run delegate(mode="critic", task=...) over the hypothesis, its '
@@ -1707,6 +1837,56 @@ class AgentMixin(_RunnerBase):
             # A gate that cannot read the corpus must not trap the session.
             logger.debug("session %s: critic gate unavailable", session_id, exc_info=True)
             return None
+
+    def _continues_after_done(self, session_id: str) -> bool:
+        """Whether another turn of this session starts at the terminal point.
+
+        A parked background wake or an active goal round continues the session
+        right after this drive; the kernels it loaded must survive that
+        boundary, so the terminal cleanup is deferred to the last turn.
+        """
+        stored = self.store.get_fact(session_id, "job_wake") or {}
+        if [item for item in stored.get("pending") or [] if str(item).strip()]:
+            return True
+        goal = self.store.get_fact(session_id, "goal_state") or {}
+        return goal.get("phase") == "active" and int(goal.get("rounds") or 0) < int(
+            goal.get("max_rounds") or 0
+        )
+
+    def _store_research_report(self, session_id: str) -> str | None:
+        """Store the Explore research report of an answer-only session (spec 10).
+
+        A session that only read papers and recorded claims is still a research
+        session: the report is rendered from the typed corpus, never from the
+        answer, and stored as the session's "report" artifact so the report
+        view has something to show after done. A session without corpus
+        entities gets no report (an empty one would look like a finished
+        literature review).
+        """
+        corpus = SqliteCorpusStore(self.store).by_session(session_id)
+        if not corpus:
+            return None
+        session = self.store.get_session(session_id) or {}
+        artifacts = [
+            {
+                "path": entity.payload.get("artifact_path"),
+                "sha256": entity.payload.get("sha256"),
+            }
+            for entity in corpus
+            if entity.kind == "algorithm"
+        ]
+        text = render_research_report(
+            session_id=session_id,
+            question=str(session.get("task_text") or ""),
+            corpus=corpus,
+            artifacts=artifacts,
+            journal_steps=self.store.decisions(session_id),
+        )
+        key = LocalStore(self.config.artifact_root).put_bytes(
+            session_id, "report.md", text.encode("utf-8")
+        )
+        self.store.add_artifact(session_id, "report", key)
+        return key
 
     def _research_state_block(self, session_id: str) -> str:
         """The durable research state injected into this turn's prompt.

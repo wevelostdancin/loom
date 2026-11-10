@@ -9,6 +9,7 @@ session is cancelled (never woken).
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -163,3 +164,80 @@ def test_a_detached_job_never_wakes_anyone(tmp_path: Path) -> None:
         service.shutdown()
 
     assert wakes(store) == []
+
+
+def wait_for(predicate, *, timeout_s: float = 20) -> None:
+    """Wait until a condition holds; the job thread and the wake are async."""
+    limit = time.time() + timeout_s
+    while time.time() < limit:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("condition was not met in time")
+
+
+def test_a_background_plan_parks_the_turn_and_the_wake_finalizes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A detached run is a WAIT: the turn stops without failing or finalizing.
+
+    The plan is blocked inside its step runner, so it is still running when the
+    loop reaches its answer. The drive must park (done with background_running,
+    no provenance, no report) instead of claiming a finished analysis; the
+    job's completion hook then wakes the session and that turn finalizes from
+    the ledger with a real report.
+    """
+    import threading
+
+    from tests.support.fake_step_runner import FakeStepRunner
+    from tests.test_plan_wiring import write_registry
+    from tests.test_runner_agent import seed
+
+    registry = write_registry(tmp_path / "pipelines")
+    gate = threading.Event()
+    runner = FakeStepRunner(block=gate, trace=True)
+    config, store, service = make_service(
+        tmp_path, step_runner=runner, registry_path=str(registry.path)
+    )
+    seed(config, store, tmp_path)
+    proposal = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
+    script = [
+        ModelDecision(
+            thought="запущу в фоне",
+            tool="run_plan",
+            arguments={"proposal": proposal, "background": True},
+        )
+    ]
+
+    def decide(observations):
+        if script:
+            return script.pop(0)
+        return ModelDecision(thought="готово", final="план завершён, отчёт готов")
+
+    monkeypatch.setattr(service, "_build_decider", lambda *args, **kwargs: decide)
+    try:
+        service._execute_inner("s1", "start")
+
+        # The turn parked: the session is done but the analysis is still running.
+        session = store.get_session("s1")
+        assert session is not None and session["status"] == "done"
+        events = [event for event in store.get_events("s1") if event["kind"] == "done"]
+        assert events and json.loads(events[-1]["payload"])["background_running"] is True
+        assert not [event for event in store.get_events("s1") if event["kind"] == "error"]
+        assert [row for row in store.get_artifacts("s1") if row["kind"] == "report"] == []
+
+        gate.set()
+        wait_for(
+            lambda: (
+                bool([row for row in store.get_artifacts("s1") if row["kind"] == "report"])
+                and not service._futures
+            )
+        )
+    finally:
+        gate.set()
+        service.shutdown()
+
+    # The wake turn finalized from the ledger: a real analysis with a report.
+    events = [event for event in store.get_events("s1") if event["kind"] == "done"]
+    assert json.loads(events[-1]["payload"])["analysis"] is True
+    assert [row for row in store.get_artifacts("s1") if row["kind"] == "report"]

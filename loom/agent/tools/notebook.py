@@ -500,6 +500,8 @@ class NotebookTools:
         sandbox_factory: Builds the :class:`ExecutionContext` a notebook runs
             in. One context per notebook keeps its namespace, exactly as a
             JupyterLab session would.
+        contexts: An existing per-notebook kernel map to adopt (a session keeps
+            its kernels between turns); omitted means this tool owns them.
         artifacts: Artifact store the executed ``.ipynb`` is copied into.
         corpus: Store the run's Algorithm/ExperimentNote attachments land in.
         session_id: Session the artifacts and corpus entities belong to.
@@ -522,6 +524,7 @@ class NotebookTools:
         timeout_s: float = DEFAULT_CELL_TIMEOUT_S,
         prepare: Callable[[ExecutionContext], str | None] | None = None,
         env_root: str | Path | None = None,
+        contexts: dict[Path, ExecutionContext] | None = None,
     ) -> None:
         self._workspace = Path(workspace).resolve()
         self._sandbox_factory = sandbox_factory
@@ -541,7 +544,10 @@ class NotebookTools:
         self._session_id = session_id
         self._budget = budget
         self._timeout_s = max(1.0, float(timeout_s))
-        self._contexts: dict[Path, ExecutionContext] = {}
+        # A map handed in by the session keeps its kernels across drives; this
+        # wrapper then only borrows them and never closes them on its own.
+        self._owns_contexts = contexts is None
+        self._contexts: dict[Path, ExecutionContext] = {} if contexts is None else contexts
         # Monotonic across runs: a saved figure is a frozen artifact too.
         self._figure_index = 0
         if registry is not None:
@@ -639,7 +645,14 @@ class NotebookTools:
         return self._guard(self._run, forced)
 
     def close(self) -> None:
-        """Stop the sandbox workers the notebooks kept alive."""
+        """Stop the sandbox workers the notebooks kept alive.
+
+        A context map owned by the session is not closed here: the session
+        closes it at its terminal status, so a resumed turn still finds the
+        variables its previous cells defined.
+        """
+        if not self._owns_contexts:
+            return
         for context in self._contexts.values():
             context.close()
         self._contexts.clear()
@@ -978,8 +991,9 @@ class NotebookTools:
                 if created:
                     self._contexts.pop(path, None)
                 raise _NotebookError(f"notebook_run: {conflict}", code=ENVIRONMENT_KERNEL_CONFLICT)
-        if created:
-            self._ensure_prepared(path, context)
+        # Also for an adopted kernel: a new drive installs a new PTC bridge,
+        # and the bootstrap it left in the kernel points at the old channel.
+        self._ensure_prepared(path, context)
         if self._prepare_error is not None:
             raise _NotebookError(
                 f"the tool bridge is unavailable in the notebook kernel: {self._prepare_error}"
