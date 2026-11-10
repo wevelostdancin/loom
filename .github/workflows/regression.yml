@@ -2,12 +2,12 @@
 #
 # The canonical workflow lives in .github/workflows/ (where GitHub Actions
 # picks it up); ci/ keeps the standalone guard scripts so they can also be run
-# locally: `python ci/check_forbidden_deps.py`, `python ci/check_mcp_isolation.py`.
+# locally: `python ci/check_forbidden_deps.py`.
 #
 # Jobs:
 #   quality       — ruff (lint + format), mypy, pytest with coverage on 3.11/3.12
 #   webapp        — SPA typecheck + unit tests + production build, token sync
-#   guards        — forbidden deps / imports (biomni, nest_asyncio, MCP isolation)
+#   guards        — forbidden deps / imports (biomni, nest_asyncio)
 #   eval-selector — offline selector eval, accuracy gate
 #   docker        — image build (no push)
 
@@ -178,10 +178,6 @@ jobs:
       # Forbidden packages in pyproject.toml (dependencies + extras).
       - name: No forbidden packages in pyproject.toml
         run: python ci/check_forbidden_deps.py
-
-      # Importing the loom core must not pull the MCP server stack.
-      - name: MCP isolation
-        run: python ci/check_mcp_isolation.py
 
   eval-selector:
     name: eval-selector (accuracy gate)

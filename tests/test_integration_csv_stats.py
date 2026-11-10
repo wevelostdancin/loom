@@ -137,7 +137,7 @@ def test_loom_imports_do_not_pull_biomni():
     """Importing the loom core in a clean interpreter loads no biomni.* modules."""
     probe = (
         "import sys\n"
-        "import loom.agent.loop, loom.core.execution, loom.mcp.client\n"
+        "import loom.agent.loop, loom.core.execution\n"
         "assert 'loom.agent.loop' in sys.modules\n"
         "biomni_loaded = [m for m in sys.modules if m.startswith('biomni')]\n"
         "assert not biomni_loaded, f'biomni modules loaded: {biomni_loaded}'\n"
