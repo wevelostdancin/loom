@@ -2478,18 +2478,22 @@ class SessionRunnerService:
         # The shell gets the same policy the Python sandbox uses, so an enabled
         # bash is wrapped by sandbox-exec/bwrap instead of running on the host
         # (LOOM_SHELL_SANDBOX=auto|require|off, see ShellTools._launch).
+        agent_sandbox = sandbox_policy_for(workspace=workspace, read_roots=read_roots)
         ShellTools(
             workspace=workspace,
             session_id=session_id,
             jobs=self._jobs,
-            policy=sandbox_policy_for(workspace=workspace, read_roots=read_roots),
+            policy=agent_sandbox,
         ).register(registry)
         # The bioinformatics CLI (spec §7.3): an allowlisted binary with an argv,
         # cwd in the workspace and timeout/memory/disk limits, plus the measured
-        # environment so a design decision rests on real versions.
+        # environment so a design decision rests on real versions. It runs under
+        # the SAME sandbox policy as bash: the allowlist must not be a way around
+        # the shell boundary.
         CliTools(
             workspace=workspace,
             packages=self.config.sandbox_packages,
+            policy=agent_sandbox,
         ).register(registry)
         TaskTools(store=self.store, session_id=session_id, jobs=self._jobs).register(registry)
         NetworkTools(

@@ -8,6 +8,11 @@ cwd inside the session workspace, and timeout/memory/disk limits. Anything
 outside the allowlist is a structured refusal with ``error_code="tool_not_allowed"``;
 everything else stays a `bash` call under the effect policy.
 
+The binary runs under the same platform sandbox as bash (the shell.py seam:
+sandbox-exec/bwrap over the session's read roots and no network, or the docker
+backend), so the allowlist is not a way around the shell boundary: an
+allowlisted binary reads no more and reaches no further than `bash -c` would.
+
 The full command line reaches the run journal (the shell.py contract: the call
 arguments carry it, and the durable journal renders them as a ``command:`` line).
 
@@ -45,7 +50,10 @@ from loom.agent.tools.base import (
     ToolResult,
     ToolSpec,
 )
+from loom.agent.tools.shell import resolve_sandbox_mode, sandbox_launch
 from loom.core.config import DEFAULT_SANDBOX_PACKAGES
+from loom.core.sandbox import SandboxPolicy, SandboxStartError
+from loom.core.sandbox_container import DockerExecutor
 
 try:  # POSIX rlimits; Windows has none, where the timeout is the only bound
     import resource as _resource
@@ -194,6 +202,8 @@ class CliTools:
         workspace: str | Path,
         packages: Sequence[str] | None = None,
         binaries: Sequence[str] | None = None,
+        policy: SandboxPolicy | None = None,
+        sandbox_mode: str | None = None,
         version_timeout_s: float = VERSION_TIMEOUT_S,
     ) -> None:
         self._workspace = Path(workspace).resolve()
@@ -201,6 +211,8 @@ class CliTools:
         self._binaries = (
             tuple(binaries) if binaries is not None else tuple(sorted(RUN_TOOL_BINARIES))
         )
+        self._policy = policy
+        self._sandbox_mode = resolve_sandbox_mode(sandbox_mode)
         self._version_timeout_s = float(version_timeout_s)
 
     def register(self, registry: ToolRegistry) -> None:
@@ -280,6 +292,25 @@ class CliTools:
             "memory_mb": memory_mb,
             "disk_mb": disk_mb,
         }
+        if self._policy is not None and self._policy.backend == "container":
+            return self._run_container(self._policy, command, timeout_s, data)
+        # The same platform sandbox as bash (shell.py): read roots, no network,
+        # a private HOME/TMPDIR. Without a policy (a bare CliTools in a test)
+        # the legacy unwrapped launch is kept.
+        launch_argv, env, sandboxed, refusal = sandbox_launch(
+            [binary, *argv],
+            self._policy,
+            sandbox_mode=self._sandbox_mode,
+            workspace=self._workspace,
+            label=RUN_TOOL_NAME,
+        )
+        if refusal is not None:
+            return ToolResult(
+                ok=False,
+                error=refusal,
+                data={**data, "exit_code": None, "timed_out": False, "sandboxed": False},
+            )
+        data["sandboxed"] = sandboxed
         started = time.monotonic()
         timed_out = False
         # Streams land in files, never in pipes the parent buffers whole: one
@@ -290,10 +321,11 @@ class CliTools:
         ):
             try:
                 process = subprocess.Popen(
-                    [binary, *argv],
+                    launch_argv,
                     cwd=str(self._workspace),
                     stdout=stdout_file,
                     stderr=stderr_file,
+                    env=env,
                     start_new_session=True,
                     preexec_fn=_limits_preexec(memory_mb, disk_mb),
                 )
@@ -341,6 +373,57 @@ class CliTools:
             output=text,
             summary=f"run_tool: {command} (exit 0, {elapsed:.1f}s)",
             data=data,
+        )
+
+    def _run_container(
+        self, policy: SandboxPolicy, command: str, timeout_s: int, data: dict[str, Any]
+    ) -> ToolResult:
+        """Run the invocation inside the docker sandbox (the bash backend contract).
+
+        The argv is shell-quoted by :func:`shlex.join` before it reaches the
+        container's `bash -c`, so an argument stays one literal argument; the
+        container itself carries the boundary (--network none, the workspace
+        mount, read-only roots). A missing docker is a failure, never a host
+        fallback -- the same rule as `bash`.
+        """
+        started = time.monotonic()
+        payload = {**data, "sandboxed": True}
+        try:
+            response = DockerExecutor(policy).run_command(
+                command, timeout_s=timeout_s, cwd=self._workspace
+            )
+        except SandboxStartError as exc:
+            return ToolResult(
+                ok=False,
+                error=f"run_tool: {exc}",
+                data={**payload, "exit_code": None, "timed_out": False},
+            )
+        elapsed = time.monotonic() - started
+        payload["exit_code"] = response.exit_code
+        payload["timed_out"] = response.timed_out
+        text = response.output
+        if response.timed_out:
+            return ToolResult(
+                ok=False,
+                summary=f"run_tool: {command} (timed out after {timeout_s}s)",
+                error=(
+                    f"run_tool: timed out after {timeout_s}s; the container was killed\n{text}"
+                ).rstrip(),
+                data=payload,
+            )
+        if response.exit_code != 0:
+            return ToolResult(
+                ok=False,
+                output=text,
+                summary=f"run_tool: {command} (exit {response.exit_code}, {elapsed:.1f}s)",
+                error=f"run_tool: exit code {response.exit_code}\n{text}".rstrip(),
+                data=payload,
+            )
+        return ToolResult(
+            ok=True,
+            output=text,
+            summary=f"run_tool: {command} (exit 0, {elapsed:.1f}s)",
+            data=payload,
         )
 
     def env_info(self, args: Mapping[str, Any]) -> ToolResult:

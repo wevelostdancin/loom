@@ -99,8 +99,9 @@ RUN_TOOL_NAME = "run_tool"
 
 #: Binaries the `run_tool` tool may start (spec §7.3): the bioinformatics
 #: utilities whose reading subcommands the whitelists below already classify,
-#: plus the searchers/aligners whose plain form reads data and prints to stdout.
-#: Everything else stays a `bash` call under the effect policy.
+#: plus the searchers/aligners. The searchers are allowlisted but never count as
+#: provable reads (see :func:`is_read_only_tool`): they stay a `bash` call under
+#: the effect policy for anything not provably read-only.
 RUN_TOOL_BINARIES = frozenset(
     {
         "bcftools",
@@ -302,30 +303,21 @@ _READ_ONLY_ARGS: dict[str, Callable[[Sequence[str]], bool]] = {
     "uniq": _uniq_args,
 }
 
-#: run_tool binaries whose plain form reads data and prints to stdout; an
-#: output flag turns them into a writer.
-_RUN_TOOL_PRINTS = frozenset({"blastn", "blastp", "blastx", "minimap2", "tblastn", "tblastx"})
-
 
 def is_read_only_tool(tool: str, args: Sequence[str]) -> bool:
     """True only when one `run_tool` invocation is provably read-only.
 
-    The binary must be on the run_tool allowlist. A utility with an argument
-    whitelist reuses it; the searchers and aligners are read-only while they
-    print to stdout, and an output flag makes them writers. makeblastdb, fastqc
-    and the dump tools write by design, so they never count as reads.
+    The proof is the shell classifier's: the binary must be on the run_tool
+    allowlist *and* on READ_ONLY_SHELL_COMMANDS, where an argument whitelist
+    decides. The searchers and aligners are deliberately absent from that set --
+    `blastn -remote` sends the query to NCBI, `-query`/`-db` name any path, and
+    `minimap2 -d` writes an index -- so an output-flag check cannot prove them
+    read-only. run_tool therefore asks for exactly what bash asks for and never
+    grants a read the shell gate refuses.
     """
-    if tool not in RUN_TOOL_BINARIES:
+    if tool not in RUN_TOOL_BINARIES or tool not in READ_ONLY_SHELL_COMMANDS:
         return False
-    check = _READ_ONLY_ARGS.get(tool)
-    if check is not None:
-        return check(list(args))
-    if tool not in _RUN_TOOL_PRINTS:
-        return False
-    return not any(
-        arg == "-out" or arg.startswith("-out=") or arg.startswith(_BIO_OUTPUT_FLAGS)
-        for arg in args
-    )
+    return _READ_ONLY_ARGS.get(tool, _plain_args)(list(args))
 
 
 def _strip_single_quoted(text: str) -> str | None:
@@ -620,8 +612,11 @@ class EffectPolicy:
         )
 
     def _check_run_tool(self, arguments: Mapping[str, Any]) -> PolicyDecision:
-        """The run_tool gate: floors first, then the binary allowlist.
+        """The run_tool gate: the same order as the bash gate, over an argv.
 
+        Floors first, then LOOM_AGENT_SHELL (off denies, on allows -- the
+        operator's switch lifts both gates on the same operation), then a
+        provable read, then the free profile where the allowlist is the gate.
         The tool itself refuses a binary outside RUN_TOOL_BINARIES with
         error_code="tool_not_allowed", so an unknown name only needs the
         operator when the shell effect is gated in this profile.
@@ -651,6 +646,12 @@ class EffectPolicy:
                 action=PolicyAction.ALLOW,
                 risk="low",
                 provenance="read-only tool invocation",
+            )
+        if self.shell_mode == "on":
+            return PolicyDecision(
+                action=PolicyAction.ALLOW,
+                risk="medium",
+                provenance=f"shell is allowlisted ({SHELL_MODE_ENV}=on)",
             )
         if ToolEffect.SHELL not in self.ask_effects:
             # The free profile: the allowlist is the gate, and a binary outside

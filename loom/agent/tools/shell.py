@@ -17,6 +17,10 @@ wrapped by sandbox-exec/bwrap, controlled by LOOM_SHELL_SANDBOX: "auto" (the
 default) wraps when the host supports it and otherwise leaves the effect
 policy as the only gate, "require" fails closed, "off" never wraps. A wrapped
 command gets a private HOME and TMPDIR inside the session workspace.
+
+The same seam wraps every host process the agent starts: `run_tool` (see
+:mod:`loom.agent.tools.run_tool`) calls :func:`sandbox_launch` with its own
+argv, so an allowlisted binary cannot read more or reach further than bash.
 """
 
 from __future__ import annotations
@@ -42,7 +46,15 @@ from loom.core.sandbox import (
 )
 from loom.core.sandbox_container import DockerExecutor
 
-__all__ = ["SHELL_SANDBOX_ENV", "SHELL_SANDBOX_MODES", "BashArgs", "ShellTools"]
+__all__ = [
+    "SHELL_SANDBOX_ENV",
+    "SHELL_SANDBOX_MODES",
+    "BashArgs",
+    "ShellTools",
+    "resolve_sandbox_mode",
+    "sandbox_env",
+    "sandbox_launch",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +76,68 @@ def _tail(handle: IO[bytes], limit: int = DEFAULT_TOOL_OUTPUT_CHARS) -> str:
     size = handle.tell()
     handle.seek(max(0, size - limit))
     return handle.read().decode("utf-8", "replace").strip()
+
+
+def resolve_sandbox_mode(raw: str | None = None) -> str:
+    """The validated LOOM_SHELL_SANDBOX mode: an explicit value, else the env, else "auto"."""
+    mode = (raw or os.environ.get(SHELL_SANDBOX_ENV, "") or "auto").strip().lower()
+    if mode not in SHELL_SANDBOX_MODES:
+        raise ValueError(
+            f"{SHELL_SANDBOX_ENV} must be one of {'/'.join(SHELL_SANDBOX_MODES)}, got {mode!r}"
+        )
+    return mode
+
+
+def sandbox_env(workspace: Path) -> dict[str, str]:
+    """Environment of a sandboxed command: private HOME and temp inside the workspace."""
+    tmp = workspace / "tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.update(
+        {
+            "HOME": str(workspace),
+            "TMPDIR": str(tmp),
+            "MPLCONFIGDIR": str(workspace / ".mpl"),
+        }
+    )
+    return env
+
+
+def sandbox_launch(
+    argv: list[str],
+    policy: SandboxPolicy | None,
+    *,
+    sandbox_mode: str,
+    workspace: Path,
+    label: str = "bash",
+) -> tuple[list[str], dict[str, str] | None, bool, str | None]:
+    """The argv/env of one host process, wrapped when the platform sandbox works.
+
+    Returns (argv, env, sandboxed, refusal). A refusal is an actionable error
+    the caller returns as a failed ToolResult. No policy (a bare tool in a
+    test) or mode "off" keeps the legacy unwrapped behaviour; "auto" falls back
+    to the effect policy with a warning when the host has no wrapper, and
+    "require" fails closed. Every host process the agent starts goes through
+    here, so `bash` and `run_tool` share one boundary.
+    """
+    if policy is None or sandbox_mode == "off":
+        return argv, None, False, None
+    wrapped = sandboxed_command(argv, policy)
+    if wrapped is not None and sandbox_available(policy):
+        return wrapped, sandbox_env(workspace), True, None
+    if sandbox_mode == "require":
+        return (
+            argv,
+            None,
+            False,
+            (
+                f"{label}: no platform sandbox (sandbox-exec/bwrap) is available; refusing to run "
+                "outside it. Install bubblewrap, or set LOOM_SHELL_SANDBOX=auto to accept the "
+                "effect policy as the only gate."
+            ),
+        )
+    logger.warning("%s: platform sandbox unavailable; the effect policy is the only gate", label)
+    return argv, None, False, None
 
 
 class BashArgs(ToolArgs):
@@ -88,12 +162,7 @@ class ShellTools:
     ) -> None:
         self._workspace = Path(workspace).resolve()
         self._policy = policy
-        mode = (sandbox_mode or os.environ.get(SHELL_SANDBOX_ENV, "") or "auto").strip().lower()
-        if mode not in SHELL_SANDBOX_MODES:
-            raise ValueError(
-                f"{SHELL_SANDBOX_ENV} must be one of {'/'.join(SHELL_SANDBOX_MODES)}, got {mode!r}"
-            )
-        self._sandbox_mode = mode
+        self._sandbox_mode = resolve_sandbox_mode(sandbox_mode)
         self._session_id = session_id
         self._jobs = jobs if jobs is not None else JobRegistry()
 
@@ -137,7 +206,7 @@ class ShellTools:
             return self._run_background(command, timeout_s, cwd, policy)
         if policy.backend == "container":
             return self._run_container(command, timeout_s, cwd, policy)
-        argv, env, sandboxed, refusal = self._launch(command, policy)
+        argv, env, sandboxed, refusal = self._launch(command)
         if refusal is not None:
             return ToolResult(
                 ok=False,
@@ -215,7 +284,7 @@ class ShellTools:
         self, command: str, timeout_s: int, cwd: Path, policy: SandboxPolicy
     ) -> ToolResult:
         """Start the command as a job; the result carries its job_id (Task 6a)."""
-        argv, env, sandboxed, refusal = self._launch(command, policy)
+        argv, env, sandboxed, refusal = self._launch(command)
         if refusal is not None:
             return ToolResult(
                 ok=False,
@@ -265,49 +334,19 @@ class ShellTools:
             },
         )
 
-    def _launch(
-        self, command: str, policy: SandboxPolicy
-    ) -> tuple[list[str], dict[str, str] | None, bool, str | None]:
+    def _launch(self, command: str) -> tuple[list[str], dict[str, str] | None, bool, str | None]:
         """The argv/env of one command, wrapped when the platform sandbox works.
 
-        Returns (argv, env, sandboxed, refusal). A refusal is an actionable
-        error the caller returns as a failed ToolResult. A bare ShellTools
-        (no SandboxPolicy) keeps the legacy unwrapped behaviour so direct
-        callers and tests are unchanged; the server always passes a policy.
+        A bare ShellTools (no SandboxPolicy) keeps the legacy unwrapped
+        behaviour so direct callers and tests are unchanged; the server always
+        passes a policy. See :func:`sandbox_launch`.
         """
-        base = ["bash", "-c", command]
-        if self._policy is None or self._sandbox_mode == "off":
-            return base, None, False, None
-        wrapped = sandboxed_command(base, policy)
-        if wrapped is not None and sandbox_available(policy):
-            return wrapped, self._sandbox_env(), True, None
-        if self._sandbox_mode == "require":
-            return (
-                base,
-                None,
-                False,
-                (
-                    "bash: no platform sandbox (sandbox-exec/bwrap) is available; refusing to run "
-                    "outside it. Install bubblewrap, or set LOOM_SHELL_SANDBOX=auto to accept the "
-                    "effect policy as the only gate."
-                ),
-            )
-        logger.warning("bash: platform sandbox unavailable; the effect policy is the only gate")
-        return base, None, False, None
-
-    def _sandbox_env(self) -> dict[str, str]:
-        """Environment of a sandboxed command: private HOME and temp inside the workspace."""
-        tmp = self._workspace / "tmp"
-        tmp.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ)
-        env.update(
-            {
-                "HOME": str(self._workspace),
-                "TMPDIR": str(tmp),
-                "MPLCONFIGDIR": str(self._workspace / ".mpl"),
-            }
+        return sandbox_launch(
+            ["bash", "-c", command],
+            self._policy,
+            sandbox_mode=self._sandbox_mode,
+            workspace=self._workspace,
         )
-        return env
 
     def _run_container(
         self, command: str, timeout_s: int, cwd: Path, policy: SandboxPolicy
