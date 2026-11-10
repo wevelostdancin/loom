@@ -315,15 +315,25 @@ def _number_reference(
     digests: Mapping[str, str],
     steps: Mapping[str, int],
 ) -> str:
-    """The artifact + sha256 + journal step a note's numbers came from."""
+    """The run + artifact + sha256 + journal step a note's numbers came from.
+
+    A note may be attached with a run id alone (``corpus.service`` accepts it):
+    that run is the provenance of its numbers, so the reference never reports
+    it as unrecorded.
+    """
+    raw_run = payload.get("run_id")
+    run = str(raw_run) if raw_run else ""
     raw_path = payload.get("artifact_path")
     path = str(raw_path) if raw_path else ""
     sha = digests.get(path) if path else ""
     step = steps.get(path) if path else None
-    return (
-        f"[artifact {path or 'not recorded'} sha256 {sha or 'not recorded'};"
-        f" journal step {step if step is not None else 'not recorded'}]"
-    )
+    parts = [f"run {run}"] if run else []
+    if path:
+        parts.append(f"artifact {path} sha256 {sha or 'not recorded'}")
+        parts.append(f"journal step {step if step is not None else 'not recorded'}")
+    if not parts:
+        return "[run not recorded; artifact not recorded; journal step not recorded]"
+    return "[" + "; ".join(parts) + "]"
 
 
 def _algorithm_line(payload: Mapping[str, Any], digests: Mapping[str, str]) -> str:
