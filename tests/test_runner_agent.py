@@ -366,8 +366,13 @@ def test_manual_mode_pauses_after_each_agent_step(tmp_path: Path, monkeypatch) -
 
 def test_explore_mode_runs_the_agent_and_gates_run_plan(tmp_path: Path, monkeypatch) -> None:
     """Explore is the agent's research mode, not the legacy graph: it reads and
-    asks, and run_plan stops for the operator before compute is spent."""
-    config, store, service = make_service(tmp_path)
+    asks, and run_plan stops for the operator before compute is spent.
+
+    Explore asks nothing by default (spec §5.2); the operator restores the
+    run_plan gate with LOOM_EXPLORE_REQUIRE_APPROVAL=true, which is what this
+    test pins.
+    """
+    config, store, service = make_service(tmp_path, explore_requires_pipeline_approval=True)
     seed(config, store, tmp_path, agent_mode="explore")
     decisions = iter(
         [
