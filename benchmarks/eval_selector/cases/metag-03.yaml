@@ -1,2 +1,0 @@
-task: "Metagenomics profiling of 16S rRNA amplicons from soil samples with an abundance table."
-expected_pipeline: ampliseq-16s-soil

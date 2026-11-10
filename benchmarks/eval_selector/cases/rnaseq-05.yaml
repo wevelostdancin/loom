@@ -1,2 +1,0 @@
-task: "Quality-control my rice RNA-seq dataset and produce a MultiQC report with a counts matrix."
-expected_pipeline: rnaseq-de-rice

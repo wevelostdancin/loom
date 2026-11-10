@@ -8,7 +8,6 @@
 #   quality       — ruff (lint + format), mypy, pytest with coverage on 3.11/3.12
 #   webapp        — SPA typecheck + unit tests + production build, token sync
 #   guards        — forbidden deps / imports (biomni, nest_asyncio)
-#   eval-selector — offline selector eval, accuracy gate
 #   docker        — image build (no push)
 
 name: regression
@@ -178,26 +177,6 @@ jobs:
       # Forbidden packages in pyproject.toml (dependencies + extras).
       - name: No forbidden packages in pyproject.toml
         run: python ci/check_forbidden_deps.py
-
-  eval-selector:
-    name: eval-selector (accuracy gate)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          version: ${{ env.UV_VERSION }}
-          enable-cache: true
-
-      - name: Install loom
-        run: uv sync --frozen --python 3.11 ${{ env.SYNC_EXTRAS }}
-
-      # Offline deterministic eval: the keyword/heuristic fallback must hit the
-      # labelled pipelines on the curated case set.
-      - name: Selector accuracy >= 0.8
-        run: uv run --frozen python benchmarks/eval_selector/run_eval.py --threshold 0.8
 
   eval-agent:
     name: eval-agent (hardening scenarios)

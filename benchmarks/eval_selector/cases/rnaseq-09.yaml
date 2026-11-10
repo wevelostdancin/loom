@@ -1,2 +1,0 @@
-task: "My rice RNA-seq experiment needs a log2 fold-change table and GSEA pathways."
-expected_pipeline: rnaseq-de-rice

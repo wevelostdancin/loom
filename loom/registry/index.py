@@ -1,13 +1,11 @@
-"""Registry index for the pipeline selector (tech-spec §7).
+"""Registry index over the curated core registry (tech-spec §7).
 
-The selector classifies a task against the curated **core** registry using
-``name + description + analysis_type + input_types``. :class:`RegistryIndex`
-scans the pipelines directory, validates every ``pipeline.yaml`` via
-:func:`loom.registry.loader.load_pipeline`, and exposes compact summaries
-for the LLM prompt plus full specs for execution.
+:class:`RegistryIndex` scans the pipelines directory, validates every
+``pipeline.yaml`` via :func:`loom.registry.loader.load_pipeline`, and
+exposes compact summaries plus full specs for execution.
 
 Only pipelines with ``tier: core`` **and** ``status: approved`` are visible
-to the selector. Optional pipelines can be run explicitly from
+to the agent. Optional pipelines can be run explicitly from
 ``analysis.yaml``; drafts cannot run at all. The full catalog stays available
 through :meth:`all_entries` for the management UI.
 
@@ -204,19 +202,6 @@ class RegistryIndex:
     def by_analysis_type(self, analysis_type: AnalysisType) -> list[PipelineSummary]:
         """Selector-visible summaries filtered by the centralized enum (§6.4)."""
         return [e for e in self.entries() if e.analysis_type == analysis_type]
-
-    def summary_for_llm(self) -> str:
-        """Compact text representation of the curated core registry for the selector.
-
-        One line per pipeline: ``name + analysis_type + description +
-        input_types`` — exactly the fields the selector classifies on (§7).
-        """
-        lines = [
-            f"- {e.name} ({e.analysis_type.value}): {e.description} "
-            f"inputs: {', '.join(e.input_types)}"
-            for e in self.entries()
-        ]
-        return "\n".join(lines)
 
 
 __all__ = [

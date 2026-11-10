@@ -172,7 +172,7 @@ def run(
         None,
         "--task",
         help=(
-            "Natural-language task for the selector (WP1) — required when "
+            "Natural-language task for the agent — required when "
             "analysis.yaml has `pipeline: null`."
         ),
     ),
@@ -217,10 +217,10 @@ def run(
             f"(source: {pipeline.nextflow.pipeline}@{pipeline.nextflow.revision})"
         )
     elif not task:
-        # Selector path (WP1): no bespoke branch — the same graph select node
-        # runs, but it needs a natural-language task to classify.
+        # Agent path: no explicit pipeline — the agent conversation needs a
+        # natural-language task to work from.
         typer.echo(
-            "no explicit pipeline in analysis.yaml: the selector (WP1) "
+            "no explicit pipeline in analysis.yaml: the agent "
             "requires --task (a natural-language task description)",
             err=True,
         )
@@ -349,7 +349,7 @@ def _resolve_hitl_interactively(store: Any, service: Any, session_id: str) -> No
     Approve resumes the graph via :meth:`SessionRunnerService.approve`;
     reject writes the comment via :meth:`SessionRunnerService.reject` (the
     approve node turns it into a HumanMessage and the flow returns to the
-    previous stage). A selector ``pipeline_choice`` fallback (WP1) prompts
+    previous stage). A ``pipeline_choice`` HITL card prompts
     for the human's choice — the service requires it in ``content``.
     """
     pending = store.get_pending(session_id) or {}

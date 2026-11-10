@@ -1,2 +1,0 @@
-task: "Run DADA2 ASV inference and taxonomy assignment on 16S soil metagenomics data."
-expected_pipeline: ampliseq-16s-soil

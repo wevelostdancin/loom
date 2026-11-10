@@ -109,7 +109,7 @@ A='Authorization: Bearer <token>'        # omit on loopback (or in open mode)
 SID=$(curl -s -X POST $BASE/sessions -H "$H" -H "$A" -d '{}' \
       | python -c 'import sys,json; print(json.load(sys.stdin)["session_id"])')
 
-# 2. submit a selector task, or an analysis.yaml payload
+# 2. submit a task, or an analysis.yaml payload
 curl -s -X POST $BASE/sessions/$SID/task -H "$H" -H "$A" \
   -d '{"task_text":"Differential expression for rice stress RNA-seq"}'
 
@@ -216,10 +216,10 @@ unnecessary for password logins.
 | GET | `/pipelines/catalog?q=` | curated nf-core discovery: known release, analysis type, installed flag; never selects |
 | POST | `/pipelines/requests` | request an nf-core pipeline → draft with `tier: optional`, `status: draft` (`201`) |
 | POST | `/pipelines/{name}/approve` | approve a reviewed draft; it stays optional |
-| POST | `/pipelines/{name}/promote` | add an approved optional pipeline to the selector core |
+| POST | `/pipelines/{name}/promote` | add an approved optional pipeline to the core tier |
 | GET | `/pipelines/{name}/estimate` | historical runtime estimate for an installed pipeline |
 
-A pipeline is selector-visible only when `tier: core` **and** `status: approved`. Requesting a pipeline
+A pipeline is visible to the agent only when `tier: core` **and** `status: approved`. Requesting a pipeline
 never makes it selectable automatically; approval and promotion are two separate human decisions.
 
 ---
@@ -255,12 +255,12 @@ never makes it selectable automatically; approval and promotion are two separate
 | PATCH | `/skills/{name}` | `{"enabled": false}` — hide from the agent without deleting |
 | DELETE | `/skills/{name}` | move a user skill to `.trash` |
 
-`POST /sessions/{id}/approve` carries the gate-specific body: a selector fallback needs
+`POST /sessions/{id}/approve` carries the gate-specific body: a pipeline choice needs
 `{"pipeline": "<name>"}`, and accepting a run whose exit code was lost needs
 `{"accept_unverified_exit": true}` (the API refuses a bare approve). Approving an `interrupted_run`
 pause is refused while its launch record says the process is live or unattributable.
 
-`POST /sessions` accepts an optional body; `{}` is enough for the selector flow. `POST /task` accepts
+`POST /sessions` accepts an optional body; `{}` is enough for an agent session. `POST /task` accepts
 exactly one of:
 
 ```json
@@ -271,7 +271,7 @@ exactly one of:
 {"analysis_yaml": "schema_version: 1\npipeline: qc-fastq\n..."}
 ```
 
-The selector path is driven by `pipeline: null` in the manifest **plus** `task_text`; the task is not a
+The agent path is driven by `pipeline: null` in the manifest **plus** `task_text`; the task is not a
 YAML field. Invalid manifests are rejected synchronously with `422`.
 
 ### Agent run mode and the HITL preset

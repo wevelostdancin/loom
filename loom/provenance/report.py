@@ -67,7 +67,7 @@ def mode_notice(mode: str | None) -> str:
     if mode == "explore":
         return (
             "> **Exploratory run — no reproducibility verdict.** The pipeline "
-            "may have been proposed by the selector; treat the findings as an "
+            "may have been proposed by the agent; treat the findings as an "
             "investigation, not as evidence that a published result was reproduced."
         )
     return ""

@@ -22,8 +22,7 @@ npm run typecheck && npm test && npm run format:check && npm run check:contrast 
 npx playwright test --ignore-snapshots
 ```
 
-CI: `.github/workflows/regression.yml` — джобы `quality`, `guards`, `webapp`, `webapp-visual`,
-`eval-selector`, `docker`. Локальные проверки выше должны совпадать с CI.
+CI: `.github/workflows/regression.yml` — джобы `quality`, `guards`, `webapp`, `webapp-visual`, `docker`. Локальные проверки выше должны совпадать с CI.
 
 ## Правила
 

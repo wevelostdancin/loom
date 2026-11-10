@@ -117,8 +117,8 @@ def run_once(store: SessionStore, service: SessionRunnerService, config: LoomCon
     stored_yaml = session.get("analysis_yaml")
     if not stored_yaml:
         # T11.6: a text-only session (task_text, no analysis.yaml) runs the
-        # selector path (WP1) — start_session resolves the minimal spec and
-        # the select node picks the pipeline from the registry. Without
+        # agent path — start_session resolves the minimal spec and the
+        # agent picks the pipeline from the registry. Without
         # task_text there is nothing to run.
         if not session.get("task_text"):
             logger.error(
@@ -143,7 +143,7 @@ def run_once(store: SessionStore, service: SessionRunnerService, config: LoomCon
         service.start_session(session_id, analysis)
     except (ValueError, KeyError) as exc:
         # Fail fast (§2.5): pipeline/reference missing from the registries
-        # (ValueError / KeyError), selector path without task_text — the
+        # (ValueError / KeyError), agent path without task_text — the
         # single automatic retry already happened inside the run (WP4
         # self-healing), so no re-enqueue (§9.2).
         logger.error("queue: cannot start session %s: %s", session_id, exc)

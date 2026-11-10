@@ -1,2 +1,0 @@
-task: "Amplicon sequencing of the 16S rRNA gene in soil: QC, denoising, taxonomic classification."
-expected_pipeline: ampliseq-16s-soil

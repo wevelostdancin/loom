@@ -1,2 +1,0 @@
-task: "Quality-filter 16S amplicon reads from soil and build an ASV abundance table with DADA2."
-expected_pipeline: ampliseq-16s-soil

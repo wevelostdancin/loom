@@ -231,7 +231,7 @@ def request_pipeline(
         [
             f"pipelines/{slug}/pipeline.yaml - on-demand draft.",
             f"Requested by {requested_by}; upstream nf-core/{slug}@{pinned_revision}.",
-            "status: draft - not selector-visible, not runnable.",
+            "status: draft - not visible to the agent, not runnable.",
             f"Approve after review: POST /pipelines/{slug}/approve",
             f"Promote to core only after approval: POST /pipelines/{slug}/promote",
         ],
@@ -261,7 +261,7 @@ def approve_pipeline(registry_path: str | Path, name: str, *, actor: str = "pilo
         spec,
         [
             f"pipelines/{slug}/pipeline.yaml - approved on-demand pipeline.",
-            f"Approved by {actor}; still optional, not selector-visible.",
+            f"Approved by {actor}; still optional, not visible to the agent.",
             f"Promote to core: POST /pipelines/{slug}/promote",
         ],
     )
@@ -285,7 +285,7 @@ def promote_pipeline(registry_path: str | Path, name: str, *, actor: str = "pilo
         spec,
         [
             f"pipelines/{slug}/pipeline.yaml - curated core pipeline.",
-            f"Promoted by {actor}; the selector can now choose it.",
+            f"Promoted by {actor}; the agent can now choose it.",
         ],
     )
     return spec

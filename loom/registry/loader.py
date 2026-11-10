@@ -30,7 +30,7 @@ from loom.registry.enums import AnalysisType
 
 SCHEMA_VERSION = 1
 
-#: Whether the selector may consider a pipeline at all.
+#: Whether the agent may consider a pipeline at all.
 PipelineTier = Literal["core", "optional"]
 
 #: Lifecycle of an on-demand pipeline: drafts are refused at execution time.
@@ -160,7 +160,7 @@ class PipelineSpec(BaseModel):
     organism_scope: list[str]
     input_types: list[str]
     reference_required: bool
-    #: Curated core pipelines are visible to the selector; optional ones are
+    #: Curated core pipelines are visible to the agent; optional ones are
     #: runnable only from an explicit analysis.yaml.
     tier: PipelineTier = "core"
     #: A draft was requested on demand and is not runnable until approved.
@@ -178,7 +178,7 @@ class PipelineSpec(BaseModel):
 
     @property
     def selector_visible(self) -> bool:
-        """Whether the LLM selector may choose this pipeline."""
+        """Whether the agent may choose this pipeline."""
         return self.tier == "core" and self.status == "approved"
 
     @property
