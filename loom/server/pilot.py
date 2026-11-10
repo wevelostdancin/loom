@@ -1,4 +1,4 @@
-"""Pilot HTTP surface: modes, data roots, inbox, export, retention.
+"""Pilot HTTP surface: modes, data roots, inbox, export, audit, demo.
 
 All routes are additive to the JSON API. The private router is mounted behind
 the same bearer/cookie dependency as the rest of the browser API.
@@ -11,17 +11,14 @@ from typing import Any
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field
 
 from loom.core.config import LoomConfig
 from loom.pilot import (
     browse,
     build_export,
-    build_manifest,
     configured_roots,
     estimate_pipeline,
     inbox_items,
-    sweep,
 )
 from loom.provenance.artifacts import LocalStore
 from loom.registry.index import RegistryIndex
@@ -46,20 +43,6 @@ def _session_or_404(store: SessionStore, session_id: str) -> dict:
     return session
 
 
-class RetentionRequest(BaseModel):
-    """Body of POST /retention/sweep."""
-
-    older_than_days: int = Field(default=0, ge=0, le=3650)
-    dry_run: bool = True
-    confirm: bool = False
-
-
-class HoldRequest(BaseModel):
-    """Body of POST /sessions/{id}/hold."""
-
-    held: bool
-
-
 def build_pilot_router(
     config: LoomConfig,
     store: SessionStore,
@@ -78,7 +61,6 @@ def build_pilot_router(
             "actor": _actor(config),
             "api_token_set": config.api_token is not None,
             "data_roots": [entry.as_dict() for entry in configured_roots(config)],
-            "retention_days": config.retention_days,
             "explore_requires_pipeline_approval": config.explore_requires_pipeline_approval,
             "sandbox": {
                 "enabled": config.sandbox_enabled,
@@ -190,55 +172,6 @@ def build_pilot_router(
                 "Cache-Control": "no-store",
             },
         )
-
-    @router.post("/sessions/{session_id}/hold")
-    def set_hold(session_id: str, payload: HoldRequest, request: Request) -> dict:
-        """Pin or unpin a run against retention deletion."""
-        _session_or_404(store, session_id)
-        store.set_legal_hold(session_id, payload.held)
-        store.add_audit(
-            _actor(config),
-            "session.hold",
-            session_id,
-            "held=true" if payload.held else "held=false",
-        )
-        return {"session_id": session_id, "legal_hold": payload.held}
-
-    @router.get("/retention")
-    def retention_manifest(
-        request: Request,
-        older_than_days: int = Query(default=0, ge=0, le=3650),
-    ) -> dict:
-        """Dry-run manifest: what would be deleted, and what is protected."""
-        days = older_than_days or config.retention_days
-        try:
-            return build_manifest(store, config, older_than_days=days)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    @router.post("/retention/sweep")
-    def retention_sweep(payload: RetentionRequest, request: Request) -> dict:
-        """Apply the policy only with confirm=true and dry_run=false."""
-        days = payload.older_than_days or config.retention_days
-        try:
-            result = sweep(
-                store,
-                config,
-                actor=_actor(config),
-                older_than_days=days,
-                confirm=payload.confirm,
-                dry_run=payload.dry_run,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        store.add_audit(
-            _actor(config),
-            "retention.sweep",
-            None,
-            f"deleted={len(result.get('deleted', []))}"
-            f" failed={len(result.get('failed', []))} dry_run={result.get('dry_run')}",
-        )
-        return result
 
     @router.get("/audit")
     def audit_log(

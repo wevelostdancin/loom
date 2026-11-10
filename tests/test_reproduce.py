@@ -28,6 +28,10 @@ FAKE_NEXTFLOW = textwrap.dedent(
     fi
     if [ -n "$FAKE_ARGS_FILE" ]; then printf '%s\\n' "$@" > "$FAKE_ARGS_FILE"; fi
     mkdir -p results/differential
+    # Real Nextflow writes its trace into the work dir; the done gate requires
+    # that evidence, so the stand-in writes the same minimal file.
+    printf 'task_id\\tprocess\\tstatus\\n' > trace.txt
+    printf '1\\tPIPELINE\\tCOMPLETED\\n' >> trace.txt
     printf 'gene\\tlog2fc\\n' > results/differential/de.tsv
     if [ -n "$FAKE_GENE_A" ]; then printf '%s\\t2.0\\n' "$FAKE_GENE_A" >> results/differential/de.tsv; fi
     if [ -n "$FAKE_GENE_B" ]; then printf '%s\\t-1.0\\n' "$FAKE_GENE_B" >> results/differential/de.tsv; fi
@@ -135,7 +139,12 @@ def make_workspace(
 
 
 def make_config(tmp_path: Path, nextflow: Path) -> LoomConfig:
-    config = LoomConfig()
+    # The reproduction runs on the deployment store and artifact root, so both
+    # are redirected into the test's tmp_path instead of the checkout defaults.
+    config = LoomConfig(
+        db_path=str(tmp_path / "loom.db"),
+        artifact_root=str(tmp_path / "artifacts"),
+    )
     config.registry_path = str(tmp_path / "pipelines")
     config.references_path = str(tmp_path / "references")
     config.reference_cache_dir = str(tmp_path / "cache")
@@ -571,21 +580,34 @@ def test_reproduce_executes_a_one_step_plan_through_the_executor(
     monkeypatch.setenv("FAKE_GENE_A", "Os01g0100100")
     monkeypatch.setenv("FAKE_GENE_B", "Os01g0100200")
     paper, _ = make_workspace(tmp_path)
-    result = reproduce(paper, config=make_config(tmp_path, fake_nextflow), echo=lambda _: None)
+    config = make_config(tmp_path, fake_nextflow)
+    result = reproduce(paper, config=config, echo=lambda _: None)
 
     assert result.exit_code == 0
     work_dir = Path(result.work_dir)
-    # The attempt lives in the executor layout: base/agent/session/plan/step/attempt-N.
+    # The attempt lives in the executor layout: base/session/plan/step/attempt-N.
     assert work_dir.name == "attempt-1"
     assert work_dir.parent.name == "paper-pipeline"
     assert (work_dir / "params.yaml").is_file()
-    # The reproduction left a durable plan revision and a verified RunRecord.
-    store = SessionStore(str(Path(result.run_dir) / "run.db"))
-    with store.locked() as conn:
-        plans = conn.execute("SELECT body_json FROM plans").fetchall()
-        runs = conn.execute("SELECT * FROM runs").fetchall()
+    # The reproduction left a durable plan revision and a verified RunRecord in
+    # the deployment store -- the same session the server would have driven.
+    store = SessionStore(config.db_path)
+    try:
+        with store.locked() as conn:
+            plans = conn.execute("SELECT body_json FROM plans").fetchall()
+            runs = conn.execute("SELECT * FROM runs").fetchall()
+            session_ids = [
+                row["session_id"] for row in conn.execute("SELECT session_id FROM sessions")
+            ]
+        sessions = [store.get_session(session_id) for session_id in session_ids]
+    finally:
+        store.close()
+    assert len(sessions) == 1
+    assert sessions[0] is not None
+    assert sessions[0]["mode"] == "reproduce"
+    assert sessions[0]["source"] == "reproduce"
     assert len(plans) == 1
-    assert json.loads(plans[0]["body_json"])["created_by"] == "explicit"
+    assert json.loads(plans[0]["body_json"])["created_by"] == "single"
     assert len(runs) == 1
     assert runs[0]["state"] == "succeeded"
     assert runs[0]["verification_state"] == "verified"

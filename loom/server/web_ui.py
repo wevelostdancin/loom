@@ -87,7 +87,6 @@ _API_PREFIXES = (
     "openapi.json",
     "inbox",
     "data",
-    "retention",
     "audit",
     "demo",
     "pilot",
@@ -186,7 +185,6 @@ class SessionSummary(BaseModel):
     actor: str | None = None
     pipeline_name: str | None = None
     data_dir: str | None = None
-    legal_hold: bool = False
 
 
 class SessionListResponse(BaseModel):
@@ -367,7 +365,6 @@ def _summary(row: dict[str, Any]) -> SessionSummary:
         actor=row.get("actor"),
         pipeline_name=row.get("pipeline_name"),
         data_dir=row.get("data_dir"),
-        legal_hold=bool(row.get("legal_hold")),
     )
 
 

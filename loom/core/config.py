@@ -87,16 +87,11 @@ class LoomConfig:
     llm: str = "claude-sonnet-4-5"
     temperature: float = 0.7
 
-    # HITL defaults (§4): used when analysis.yaml has no hitl section.
-    # Keys: approve_pipeline_choice | approve_plan | approve_params | approve_conclusion
-    hitl_defaults: dict[str, bool] = field(
-        default_factory=lambda: {
-            "approve_pipeline_choice": False,
-            "approve_plan": False,
-            "approve_params": False,
-            "approve_conclusion": False,
-        }
-    )
+    # HITL is no longer configured per manifest: the runtime gates are the
+    # agent's own question, an effect approval, a run recovery and the
+    # promotion decision. The dict stays empty so old configs load and
+    # /config keeps a stable shape.
+    hitl_defaults: dict[str, bool] = field(default_factory=dict)
 
     # Bounded context (plan §1.1): the generate loop prunes the message
     # history deterministically — the last ``context_recent_turns`` messages
@@ -179,9 +174,13 @@ class LoomConfig:
     #: (when the roots are explicitly configured) to absolute analysis inputs.
     data_roots: list[str] = field(default_factory=list)
 
-    #: Retention policy for terminal sessions (days). Deletion always runs as
-    #: a dry-run manifest first; shared/held runs are never candidates.
-    retention_days: int = 30
+    #: Browser uploads (spec §B): every session owns a directory under this
+    #: root. Empty means the first data root plus ``/uploads`` when data roots
+    #: are configured, otherwise ``~/.loom/uploads`` (resolved in
+    #: ``__post_init__``).
+    upload_root: str = ""
+    #: Hard cap of one uploaded file, in megabytes; a larger body is a 413.
+    upload_max_mb: int = 2048
 
     #: Explore's opt-in gate for ``run_plan`` (spec §5.2): off by default, so
     #: the free profile runs a plan without a forced question; ``true`` restores
@@ -411,9 +410,21 @@ class LoomConfig:
                 for part in env_roots.replace(os.pathsep, ",").split(",")
                 if part.strip()
             ]
-        env_retention = os.getenv("LOOM_RETENTION_DAYS")
-        if env_retention:
-            self.retention_days = int(env_retention)
+        # -- browser uploads (spec §B) -----------------------------------------
+        env_upload_root = os.getenv("LOOM_UPLOAD_ROOT")
+        if env_upload_root:
+            self.upload_root = env_upload_root
+        env_upload_max_mb = os.getenv("LOOM_UPLOAD_MAX_MB")
+        if env_upload_max_mb:
+            self.upload_max_mb = int(env_upload_max_mb)
+        if self.upload_max_mb < 1:
+            raise ValueError(f"LOOM_UPLOAD_MAX_MB must be at least 1, got {self.upload_max_mb}")
+        if not self.upload_root:
+            # Uploads belong to the deployment's data volume when there is one:
+            # a container restart must not lose the files a session references.
+            self.upload_root = (
+                str(Path(self.data_roots[0]) / "uploads") if self.data_roots else "~/.loom/uploads"
+            )
         env_explore_approval = os.getenv("LOOM_EXPLORE_REQUIRE_APPROVAL")
         if env_explore_approval is not None:
             self.explore_requires_pipeline_approval = env_explore_approval.strip().lower() in {
@@ -623,7 +634,8 @@ class LoomConfig:
             "source": self.source,
             "actor": self.actor,
             "data_roots": list(self.data_roots),
-            "retention_days": self.retention_days,
+            "upload_root": self.upload_root,
+            "upload_max_mb": self.upload_max_mb,
             "explore_requires_pipeline_approval": self.explore_requires_pipeline_approval,
             "disk_budget_mb": self.disk_budget_mb,
             "download_limit_mb": self.download_limit_mb,

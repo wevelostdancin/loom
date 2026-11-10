@@ -93,7 +93,6 @@ def build_export(
                 "task_text",
                 "created_at",
                 "updated_at",
-                "legal_hold",
                 "manifest_dir",
             )
         }

@@ -1,4 +1,4 @@
-"""Pilot-mode contracts: data roots, modes, inbox, retention, export, demo."""
+"""Pilot-mode contracts: data roots, modes, inbox, export, demo."""
 
 from __future__ import annotations
 
@@ -20,12 +20,10 @@ from loom.pilot import (
     validate_analysis_inputs,
     validate_data_dir,
 )
-from loom.pilot.retention import build_manifest, sweep
 from loom.provenance.report import mode_notice
 from loom.queue.worker import run_once
 from loom.server.api import create_app
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
 from tests.support.fake_step_runner import (
     FakeStepRunner,
@@ -67,17 +65,6 @@ def pilot_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     )
     yield app, data_root
     app.state.store.close()
-
-
-def _age_session(app, session_id: str, *, status: str | None = None) -> None:
-    old = (datetime.now(UTC) - timedelta(days=5)).isoformat()
-    if status is not None:
-        app.state.store.update_status(session_id, status)
-    with app.state.store._lock:
-        app.state.store._conn.execute(
-            "UPDATE sessions SET updated_at = ? WHERE session_id = ?", (old, session_id)
-        )
-        app.state.store._conn.commit()
 
 
 def test_report_mode_notice_is_explicit() -> None:
@@ -200,32 +187,6 @@ follow_up: null
     assert "expected_results.de_genes" in rejected.json()["detail"]
 
 
-def test_retention_manifest_protects_held_runs(pilot_app) -> None:
-    app, _ = pilot_app
-    client = TestClient(app)
-    session_id = client.post("/sessions", json={"task_text": "old run"}).json()["session_id"]
-    app.state.artifacts.put_bytes(session_id, "report.md", b"# old")
-    _age_session(app, session_id, status="done")
-
-    client.post(f"/sessions/{session_id}/hold", json={"held": True})
-    manifest = client.get("/retention?older_than_days=1").json()
-    item = next(row for row in manifest["items"] if row["session_id"] == session_id)
-    assert item["reasons"] == ["legal_hold"]
-
-    client.post(f"/sessions/{session_id}/hold", json={"held": False})
-    dry = client.post(
-        "/retention/sweep", json={"older_than_days": 1, "dry_run": True, "confirm": True}
-    ).json()
-    assert dry["deleted"] == []
-    assert client.get(f"/sessions/{session_id}").status_code == 200
-
-    applied = client.post(
-        "/retention/sweep", json={"older_than_days": 1, "dry_run": False, "confirm": True}
-    ).json()
-    assert applied["deleted"] == [session_id]
-    assert client.get(f"/sessions/{session_id}").status_code == 404
-
-
 def test_inbox_reports_the_waiting_age(pilot_app) -> None:
     app, _ = pilot_app
     client = TestClient(app)
@@ -345,247 +306,3 @@ def test_the_demo_runs_to_done_with_its_report_and_crate(pilot_app) -> None:
         assert "synthetic-rnaseq" in report.text
     finally:
         service.shutdown()
-
-
-def test_retention_sweep_records_a_session_the_store_refuses_to_delete(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = SessionStore(str(tmp_path / "retention.db"))
-    config = LoomConfig(
-        db_path=str(tmp_path / "retention.db"),
-        artifact_root=str(tmp_path / "runs"),
-        actor="pilot-tester",
-    )
-    try:
-        store.create_session("s1", source="cli")
-        store.update_status("s1", "done")
-        old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
-        with store._lock:
-            store._conn.execute(
-                "UPDATE sessions SET updated_at = ? WHERE session_id = 's1'", (old,)
-            )
-            store._conn.commit()
-        assert store.claim_execution("s1", "owner-a", "boot-a", 3600) is True
-        artifact = Path(config.artifact_root) / "runs" / "s1" / "result.txt"
-        artifact.parent.mkdir(parents=True)
-        artifact.write_text("keep me", encoding="utf-8")
-        # The race the ordering must survive: the manifest snapshot predates the
-        # lease claim, so the sweep reaches delete_session before believing the
-        # session is protected.
-        monkeypatch.setattr(store, "deletion_blockers", lambda session_id: [])
-
-        manifest = sweep(
-            store, config, actor="pilot-tester", older_than_days=1, confirm=True, dry_run=False
-        )
-
-        assert manifest["deleted"] == []
-        assert [item["session_id"] for item in manifest["failed"]] == ["s1"]
-        assert "lease" in manifest["failed"][0]["error"]
-        assert store.get_session("s1") is not None
-        # A refused deletion must not have touched the results it refused to lose.
-        assert artifact.exists()
-    finally:
-        store.close()
-
-
-def test_retention_manifest_protects_a_session_with_a_live_lease(tmp_path: Path) -> None:
-    store = SessionStore(str(tmp_path / "retention.db"))
-    config = LoomConfig(
-        db_path=str(tmp_path / "retention.db"),
-        artifact_root=str(tmp_path / "runs"),
-        actor="pilot-tester",
-    )
-    try:
-        store.create_session("s1", source="cli")
-        store.update_status("s1", "done")
-        old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
-        with store._lock:
-            store._conn.execute(
-                "UPDATE sessions SET updated_at = ? WHERE session_id = 's1'", (old,)
-            )
-            store._conn.commit()
-        assert store.claim_execution("s1", "owner-a", "boot-a", 3600) is True
-        artifact = Path(config.artifact_root) / "runs" / "s1" / "result.txt"
-        artifact.parent.mkdir(parents=True)
-        artifact.write_text("keep me", encoding="utf-8")
-
-        manifest = build_manifest(store, config, older_than_days=1)
-
-        item = next(row for row in manifest["items"] if row["session_id"] == "s1")
-        assert item["protected"] is True
-        assert item["reasons"] == ["live_lease"]
-        # The protected bytes are real, so the split is not vacuously true.
-        assert item["size_bytes"] > 0
-        assert manifest["protected_bytes"] == item["size_bytes"]
-        assert manifest["reclaimable_bytes"] == 0
-
-        applied = sweep(
-            store, config, actor="pilot-tester", older_than_days=1, confirm=True, dry_run=False
-        )
-        assert applied["deleted"] == []
-        assert applied["failed"] == []
-        assert store.get_session("s1") is not None
-    finally:
-        store.close()
-
-
-def test_retention_reports_artifacts_left_behind_by_a_failed_removal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = SessionStore(str(tmp_path / "retention.db"))
-    config = LoomConfig(
-        db_path=str(tmp_path / "retention.db"),
-        artifact_root=str(tmp_path / "runs"),
-        actor="pilot-tester",
-    )
-    try:
-        store.create_session("s1", source="cli")
-        store.update_status("s1", "done")
-        old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
-        with store._lock:
-            store._conn.execute(
-                "UPDATE sessions SET updated_at = ? WHERE session_id = 's1'", (old,)
-            )
-            store._conn.commit()
-        artifact = Path(config.artifact_root) / "runs" / "s1" / "result.txt"
-        artifact.parent.mkdir(parents=True)
-        artifact.write_text("keep me", encoding="utf-8")
-
-        def boom(path: Path) -> None:
-            raise OSError("disk busy")
-
-        monkeypatch.setattr("loom.pilot.retention.shutil.rmtree", boom)
-
-        manifest = sweep(
-            store, config, actor="pilot-tester", older_than_days=1, confirm=True, dry_run=False
-        )
-
-        # The row is gone, but leftover bytes are reported instead of a silent pass.
-        assert manifest["deleted"] == []
-        assert manifest["failed"][0]["session_id"] == "s1"
-        assert "artifacts remain" in manifest["failed"][0]["error"]
-        assert store.get_session("s1") is None
-        assert artifact.exists()
-        # The destructive row deletion stays auditable even though the purge of
-        # the bytes failed, and the leftover is attributed separately.
-        actions = [row["action"] for row in store.list_audit(session_id="s1")]
-        assert "retention.delete" in actions
-        assert "retention.artifacts_left" in actions
-    finally:
-        store.close()
-
-
-def test_retention_reclaims_the_agent_workspace_and_the_sandbox(tmp_path: Path) -> None:
-    """The sweep used to reclaim runs/<id> only, leaving the workspaces behind.
-
-    A session also owns artifact_root/<id>/workspace (plots, spilled tool
-    output) and artifact_root/sandbox/<id> (the code executor). Neither was
-    counted or deleted, so the installation grew forever.
-    """
-    store = SessionStore(str(tmp_path / "retention.db"))
-    config = LoomConfig(
-        db_path=str(tmp_path / "retention.db"),
-        artifact_root=str(tmp_path / "artifacts"),
-        actor="pilot-tester",
-    )
-    try:
-        store.create_session("s1", source="cli")
-        store.update_status("s1", "done")
-        old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
-        with store._lock:
-            store._conn.execute(
-                "UPDATE sessions SET updated_at = ? WHERE session_id = 's1'", (old,)
-            )
-            store._conn.commit()
-        root = Path(config.artifact_root)
-        files = [
-            root / "runs" / "s1" / "report.md",
-            root / "s1" / "workspace" / "plots" / "qc.png",
-            root / "sandbox" / "s1" / "scratch.txt",
-        ]
-        for path in files:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("x" * 100, encoding="utf-8")
-
-        manifest = build_manifest(store, config, older_than_days=1)
-        item = next(row for row in manifest["items"] if row["session_id"] == "s1")
-        assert item["size_bytes"] == 300
-
-        applied = sweep(
-            store, config, actor="pilot-tester", older_than_days=1, confirm=True, dry_run=False
-        )
-
-        assert applied["deleted"] == ["s1"]
-        assert not any(path.exists() for path in files)
-    finally:
-        store.close()
-
-
-def test_a_symlink_inside_the_root_is_never_followed(tmp_path: Path) -> None:
-    """A symlink that points INSIDE the root passes the escape check.
-
-    rmtree would then delete its target: another session, or the shared runs/
-    directory. The path must be reported unsafe and the target left alone.
-    """
-    store = SessionStore(str(tmp_path / "retention.db"))
-    config = LoomConfig(
-        db_path=str(tmp_path / "retention.db"),
-        artifact_root=str(tmp_path / "artifacts"),
-        actor="pilot-tester",
-    )
-    try:
-        store.create_session("s1", source="cli")
-        store.update_status("s1", "done")
-        old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
-        with store._lock:
-            store._conn.execute(
-                "UPDATE sessions SET updated_at = ? WHERE session_id = 's1'", (old,)
-            )
-            store._conn.commit()
-        root = Path(config.artifact_root)
-        other = root / "sandbox" / "s2"
-        other.mkdir(parents=True)
-        (other / "precious.txt").write_text("keep", encoding="utf-8")
-        (root / "sandbox" / "s1").symlink_to(other, target_is_directory=True)
-
-        manifest = build_manifest(store, config, older_than_days=1)
-        item = next(row for row in manifest["items"] if row["session_id"] == "s1")
-
-        assert item["protected"] is True
-        assert "unsafe_path" in item["reasons"]
-
-        applied = sweep(
-            store, config, actor="pilot-tester", older_than_days=1, confirm=True, dry_run=False
-        )
-
-        assert applied["deleted"] == []
-        assert (other / "precious.txt").exists()
-    finally:
-        store.close()
-
-
-def test_a_reserved_session_id_is_refused(tmp_path: Path) -> None:
-    """The id names ONE directory under the root; "runs" would name the shared one."""
-    store = SessionStore(str(tmp_path / "retention.db"))
-    config = LoomConfig(
-        db_path=str(tmp_path / "retention.db"),
-        artifact_root=str(tmp_path / "artifacts"),
-        actor="pilot-tester",
-    )
-    try:
-        store.create_session("runs", source="cli")
-        store.update_status("runs", "done")
-        old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
-        with store._lock:
-            store._conn.execute(
-                "UPDATE sessions SET updated_at = ? WHERE session_id = 'runs'", (old,)
-            )
-            store._conn.commit()
-
-        manifest = build_manifest(store, config, older_than_days=1)
-        item = next(row for row in manifest["items"] if row["session_id"] == "runs")
-
-        assert item["protected"] is True
-        assert "unsafe_path" in item["reasons"]
-    finally:
-        store.close()

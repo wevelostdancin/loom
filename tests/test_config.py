@@ -27,12 +27,9 @@ class TestLoomConfigDefaults:
     def test_wp2_fields(self):
         config = LoomConfig()
 
-        assert config.hitl_defaults == {
-            "approve_pipeline_choice": False,
-            "approve_plan": False,
-            "approve_params": False,
-            "approve_conclusion": False,
-        }
+        # HITL is no longer a per-manifest configuration: the runtime gates
+        # are the agent's question, an effect approval and a run recovery.
+        assert config.hitl_defaults == {}
 
     def test_to_dict_contains_nextflow(self):
         config = LoomConfig()
@@ -62,7 +59,7 @@ class TestLoomConfigDefaults:
         d = LoomConfig().to_dict()
 
         assert d["api_token_set"] is False
-        assert d["hitl_defaults"]["approve_plan"] is False
+        assert d["hitl_defaults"] == {}
 
 
 class TestLoomConfigEnvOverrides:

@@ -213,6 +213,9 @@ FACT_KINDS = frozenset(
         # A hypothesis moved to supported/refuted with the evidence that
         # decided it (loom.corpus.service.update_hypothesis).
         "corpus_hypothesis",
+        # The per-session skill overrides ("on"/"off" names) written by the
+        # project toggles in the skills catalog (docs/skills-uploads-spec.md §A).
+        "skills_policy",
     }
 )
 
@@ -617,7 +620,6 @@ _PILOT_COLUMNS: dict[str, str] = {
     "data_dir": "TEXT",
     "actor": "TEXT",
     "pipeline_name": "TEXT",
-    "legal_hold": "INTEGER NOT NULL DEFAULT 0",
     # docs/agent-auto.md §4: how the agent runs this session — auto (runs to
     # the end), manual (pauses after every step) or explore (no agent loop:
     # the human confirms the selector's pipeline before compute).
@@ -1967,7 +1969,7 @@ class SessionStore:
             ).fetchone()["n"]
         return [dict(row) for row in rows], int(total)
 
-    # -- pilot: modes, sharing, retention, audit ---------------------------------
+    # -- pilot: modes, sharing, audit -------------------------------------------
 
     @_rollback_on_error
     def set_manifest_dir(self, session_id: str, manifest_dir: str | None) -> None:
@@ -2024,22 +2026,6 @@ class SessionStore:
                 (pipeline_name, _now(), session_id),
             )
             self._commit()
-
-    @_rollback_on_error
-    def set_legal_hold(self, session_id: str, held: bool) -> None:
-        """Pin a session against retention deletion.
-
-        Deliberately does not bump updated_at: pinning a run is a policy
-        action, not run activity, and must not reset its retention age.
-        """
-        with self._lock:
-            cursor = self._conn.execute(
-                "UPDATE sessions SET legal_hold = ? WHERE session_id = ?",
-                (1 if held else 0, session_id),
-            )
-            self._commit()
-        if cursor.rowcount == 0:
-            raise ValueError(f"unknown session: {session_id}")
 
     @_rollback_on_error
     def add_notification(
@@ -2239,25 +2225,6 @@ class SessionStore:
             rows = self._conn.execute(query, (*params, limit)).fetchall()
         return [dict(row) for row in rows]
 
-    def list_retention_candidates(self, *, before_iso: str, now_iso: str) -> list[dict]:
-        """Terminal sessions whose last update is older than the cutoff.
-
-        Each row carries active_shares: the retention service refuses to
-        delete a run that someone can still open through a live link.
-        """
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT s.*,"
-                " (SELECT COUNT(*) FROM share_links l WHERE l.session_id = s.session_id"
-                "   AND l.expires_at > ?) AS active_shares"
-                " FROM sessions s"
-                " WHERE s.status IN ('done', 'failed', 'cancelled')"
-                "   AND s.updated_at < ?"
-                " ORDER BY s.updated_at ASC",
-                (now_iso, before_iso),
-            ).fetchall()
-        return [dict(row) for row in rows]
-
     @_rollback_on_error
     def delete_session(self, session_id: str, *, force: bool = False) -> bool:
         """Delete every row of a session (artifacts are removed by the caller).
@@ -2303,9 +2270,9 @@ class SessionStore:
     def deletion_blockers(self, session_id: str) -> list[str]:
         """Reasons delete_session would refuse this session right now.
 
-        Codes, not prose, so retention can mark a session with a live side
-        effect as protected in its dry-run manifest instead of advertising it
-        as reclaimable and discovering the refusal only while deleting.
+        Codes, not prose, so a caller can report why a session cannot be
+        deleted before offering the deletion, instead of advertising it as
+        reclaimable and discovering the refusal only while deleting.
         """
         with self._lock:
             open_runs, live_lease = self._deletion_state(session_id)
@@ -2560,7 +2527,8 @@ class SessionStore:
 
         Args:
             session_id: Session identifier.
-            type: HITL type (``pipeline_choice|plan|params|conclusion``).
+            type: HITL type (agent_question, effect_approval, admission, or a
+                run-recovery type such as manual_review).
             content_json: JSON-encoded content of what is being approved.
 
         """
