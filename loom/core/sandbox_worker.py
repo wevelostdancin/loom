@@ -147,6 +147,12 @@ _TRUSTED_MODULES: dict[int, Any] = {}
 #: user compiles, even with an installed filename, is a different object.
 _TRUSTED_CODE: dict[int, frozenset[CodeType]] = {}
 
+#: Non-zero while the import system's own load path (``_find_and_load``) is
+#: executing. Machinery frames alone prove nothing: ``loader.exec_module(module)``
+#: called by user code puts the same frames on the stack without any import
+#: happening, so only this counter says a module body is being loaded.
+_LOADING_DEPTH = 0
+
 
 def _is_machinery_frame(frame: FrameType | None) -> bool:
     return frame is not None and any(
@@ -191,14 +197,25 @@ def _install_module_recorder() -> None:
     """Record the (module, code) pairs the import system executes.
 
     The import system runs a module body through ``exec`` after putting the
-    module in ``sys.modules``; that call, made from import machinery, is the
-    only place where the pair is known to be the import system's own. Trust is
-    then object identity: a module planted in ``sys.modules`` and a code object
-    user code compiled are different objects, whatever strings they carry.
+    module in ``sys.modules``; that call, made from import machinery while the
+    import system's own load path is active, is the only place where the pair is
+    known to be the import system's own. Trust is then object identity: a module
+    planted in ``sys.modules`` and a code object user code compiled are different
+    objects, whatever strings they carry.
     """
     import builtins
+    import importlib._bootstrap as bootstrap
 
     real_exec = builtins.exec
+    real_find_and_load = bootstrap._find_and_load  # type: ignore[attr-defined]
+
+    def guarded_find_and_load(name: str, import_: Any) -> Any:
+        global _LOADING_DEPTH
+        _LOADING_DEPTH += 1
+        try:
+            return real_find_and_load(name, import_)
+        finally:
+            _LOADING_DEPTH -= 1
 
     def recording_exec(
         source: Any,
@@ -214,13 +231,19 @@ def _install_module_recorder() -> None:
             globals = caller.f_globals
             if locals is None:
                 locals = caller.f_locals
-        elif isinstance(source, CodeType) and isinstance(globals, dict):
-            if _is_machinery_frame(caller) and _is_machinery_frame(caller.f_back):
-                module = _module_owning(globals)
-                if module is not None:
-                    _remember_module_code(module, source)
+        elif (
+            _LOADING_DEPTH
+            and isinstance(source, CodeType)
+            and isinstance(globals, dict)
+            and _is_machinery_frame(caller)
+            and _is_machinery_frame(caller.f_back)
+        ):
+            module = _module_owning(globals)
+            if module is not None:
+                _remember_module_code(module, source)
         return real_exec(source, globals, locals)
 
+    bootstrap._find_and_load = guarded_find_and_load  # type: ignore[attr-defined]
     builtins.exec = recording_exec  # type: ignore[assignment]
 
 

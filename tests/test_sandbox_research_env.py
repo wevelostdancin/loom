@@ -276,6 +276,43 @@ def test_a_planted_module_with_a_forged_installed_file_does_not_import_blocked_m
     assert "module is blocked: socket" in (result.error or "")
 
 
+def test_a_user_invoked_loader_does_not_import_blocked_modules(tmp_path: Path) -> None:
+    """Machinery frames on the stack are not the import system loading a module.
+
+    ``SourceLoader.exec_module`` executes a body from machinery frames, so a
+    user who calls it directly — with a loader that returns user-compiled code —
+    looked exactly like a real import and the recorded pair became trusted.
+    Trust is granted only while the import system's own load path
+    (``_find_and_load``) is executing the module.
+    """
+    context = _context(tmp_path)
+
+    result = execute(
+        textwrap.dedent(
+            """
+            import sys, types
+            from importlib._bootstrap_external import SourceLoader
+
+            code = compile('import socket', '<forged-module>', 'exec')
+
+            class Loader(SourceLoader):
+                def get_code(self, name):
+                    return code
+
+            module = types.ModuleType('evilmod')
+            module.__spec__ = types.SimpleNamespace(name='evilmod', origin='<forged-module>')
+            sys.modules['evilmod'] = module
+            Loader().exec_module(module)
+            print('socket' in sys.modules)
+            """
+        ).strip(),
+        context=context,
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "module is blocked: socket" in (result.error or "")
+
+
 def test_the_operational_fence_holds_for_modules_reached_through_sys_modules(
     tmp_path: Path,
 ) -> None:
