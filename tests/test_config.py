@@ -9,7 +9,7 @@ class TestLoomConfigDefaults:
 
         assert config.path == "./data"
         assert config.timeout_seconds == 600
-        assert config.llm == "claude-sonnet-4-5"
+        assert config.llm == "claude-sonnet-4-6"
         assert config.temperature == 0.7
         assert config.registry_path == "./pipelines"
         assert config.references_path == "./references"
@@ -156,7 +156,7 @@ class TestLoomConfigEnvOverrides:
         config = LoomConfig()
 
         assert config.path == "./data"
-        assert config.llm == "claude-sonnet-4-5"
+        assert config.llm == "claude-sonnet-4-6"
 
     def test_reference_policy_defaults_to_curated(self):
         config = LoomConfig()

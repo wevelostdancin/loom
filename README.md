@@ -285,7 +285,7 @@ make init                   # creates .env with a random LOOM_API_TOKEN and ./da
 Edit the generated `.env` and set, at minimum, the model and its provider key:
 
 ```dotenv
-LOOM_LLM_MODEL=claude-sonnet-4-5
+LOOM_LLM_MODEL=claude-sonnet-4-6
 ANTHROPIC_API_KEY=<your-key>          # or OPENAI_API_KEY / GEMINI_API_KEY / ...
 ```
 
@@ -690,7 +690,7 @@ list is in [`loom/core/config.py`](loom/core/config.py).
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `LOOM_LLM_MODEL` / `LOOM_LLM` | model used for planning, selection and interpretation | `claude-sonnet-4-5` |
+| `LOOM_LLM_MODEL` / `LOOM_LLM` | model used for planning, selection and interpretation | `claude-sonnet-4-6` |
 | `LOOM_SOURCE` | force the provider (`OpenAI`, `AzureOpenAI`, `Anthropic`, `Ollama`, `Gemini`, `Bedrock`, `Groq`, `Custom`) | detected from the model name |
 | `LOOM_CUSTOM_BASE_URL` | base URL for the `Custom` OpenAI-compatible provider | — |
 | `LOOM_CUSTOM_API_KEY` | API key for the `Custom` provider | — |
@@ -764,7 +764,7 @@ Example `.env` (all values are placeholders):
 
 ```dotenv
 # --- LLM ---
-LOOM_LLM_MODEL=claude-sonnet-4-5
+LOOM_LLM_MODEL=claude-sonnet-4-6
 ANTHROPIC_API_KEY=<your-key>
 
 # --- API ---

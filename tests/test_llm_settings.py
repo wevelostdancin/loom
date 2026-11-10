@@ -88,7 +88,7 @@ def client(tmp_path) -> TestClient:
 def test_get_settings_returns_the_effective_provider(client: TestClient) -> None:
     body = client.get("/settings/llm").json()
 
-    assert body["model"] == "claude-sonnet-4-5"  # deployment default
+    assert body["model"] == "claude-sonnet-4-6"  # deployment default
     assert body["source"] == ""
     assert body["api_key_set"] is False
     assert body["api_key_hint"] == ""

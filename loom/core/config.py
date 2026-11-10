@@ -84,7 +84,7 @@ class LoomConfig:
     run_timeout_seconds: float | None = None
 
     # LLM settings (API keys still from environment)
-    llm: str = "claude-sonnet-4-5"
+    llm: str = "claude-sonnet-4-6"
     temperature: float = 0.7
 
     # HITL is no longer configured per manifest: the runtime gates are the
