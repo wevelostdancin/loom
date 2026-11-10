@@ -806,6 +806,9 @@ class NotebookTools:
         # that phrase (or returning it in a value) must not become an error.
         # A real failure leads with the sandbox's own error line.
         if result.error is not None and not result.output.lstrip().startswith(_FAILURE_PREFIXES):
+            # The core set the poison from that same substring; a cell that did
+            # not time out keeps its namespace, so the next cell must not reset.
+            context.poisoned = False
             result = replace(result, exit_code=0, error=None)
         if result.error is not None:
             return _CellRun(result)

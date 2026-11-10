@@ -471,6 +471,26 @@ def test_a_value_that_mentions_a_timeout_is_not_an_error(
     )
 
 
+def test_a_printed_timeout_phrase_keeps_the_namespace(tmp_path: Path, store: SessionStore) -> None:
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "value = 41"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "print('the job timed out')"})
+    assert tools.run_notebook({"path": "lab.ipynb", "cell_index": 0}).ok
+
+    mentioned = tools.run_notebook({"path": "lab.ipynb", "cell_index": 1})
+
+    assert mentioned.ok, mentioned.error
+    # Clearing the false verdict must clear the poison the core set from the
+    # same substring: the next cell still sees the notebook's namespace
+    # instead of a silently reset one.
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "print(value + 1)"})
+    kept = tools.run_notebook({"path": "lab.ipynb", "cell_index": 2})
+
+    assert kept.ok, kept.error
+    assert "42" in kept.output
+
+
 def test_a_real_timeout_is_still_a_timeout(tmp_path: Path, store: SessionStore) -> None:
     tools = make_tools(tmp_path, store=store, timeout_s=1)
     tools.create({"path": "lab.ipynb"})
