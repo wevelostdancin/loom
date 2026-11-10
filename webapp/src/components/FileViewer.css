@@ -1,0 +1,300 @@
+/* File viewer modal: one uploaded file, rendered per preview kind (spec §B).
+ * Tables scroll under a sticky header; the structure is a dependency-free SVG.
+ */
+
+.viewer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: var(--loom-sp-4);
+  background: var(--loom-bg-mask);
+}
+
+.viewer {
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 980px);
+  max-height: min(88vh, 900px);
+  overflow: hidden;
+  border-radius: var(--loom-r-lg);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-prominent);
+}
+
+.viewer:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: 2px;
+}
+
+.viewer-head {
+  display: flex;
+  align-items: center;
+  gap: var(--loom-sp-2);
+  flex: none;
+  padding: 12px 16px;
+  border-bottom: var(--loom-hairline) solid var(--loom-border-1);
+}
+
+.viewer-title {
+  min-width: 0;
+  margin: 0 auto 0 0;
+  overflow: hidden;
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-title);
+  line-height: var(--loom-lh-title);
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.viewer-scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 12px 16px 16px;
+  overflow: auto;
+}
+
+.viewer-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 0 0 10px;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+}
+
+.viewer-note {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-warn-weak);
+  color: var(--loom-warn-text);
+  font-size: var(--loom-fs-caption);
+}
+
+/* ---- tables (TSV/CSV and VCF) ----------------------------------------- */
+
+.viewer-table-wrap {
+  max-height: min(62vh, 640px);
+  overflow: auto;
+  border-radius: var(--loom-r-sm);
+  box-shadow: var(--loom-elev-stroke);
+}
+
+.viewer-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--loom-fs-code);
+  line-height: var(--loom-lh-code);
+}
+
+.viewer-table th,
+.viewer-table td {
+  padding: 4px 8px;
+  border-bottom: var(--loom-hairline) solid var(--loom-border-1);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.viewer-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--loom-bg-l2);
+  color: var(--loom-label-2);
+  font-weight: 600;
+}
+
+.viewer-table tbody td {
+  color: var(--loom-label-1);
+}
+
+.viewer-table tbody tr:hover {
+  background: var(--loom-hover);
+}
+
+.viewer-vcf-meta {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  overflow: auto;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-code-bg);
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-code);
+  line-height: var(--loom-lh-code);
+  white-space: pre;
+}
+
+/* ---- structure (PDB / mmCIF) ------------------------------------------ */
+
+.viewer-structure-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 0 0 10px;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+}
+
+.viewer-structure-svg {
+  display: block;
+  width: min(100%, 560px);
+  height: auto;
+  margin: 0 auto 10px;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-code-bg);
+  box-shadow: var(--loom-elev-stroke);
+}
+
+.viewer-structure-svg path {
+  stroke: var(--loom-accent);
+  stroke-linejoin: round;
+}
+
+.viewer-structure-svg circle {
+  fill: var(--loom-label-3);
+}
+
+/* ---- text, FASTA, binary ---------------------------------------------- */
+
+.viewer-text {
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-code-bg);
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-code);
+  line-height: var(--loom-lh-code);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.viewer-fasta {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.viewer-fasta-record {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l2);
+}
+
+.viewer-fasta-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.viewer-fasta-id {
+  overflow: hidden;
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-caption);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.viewer-fasta-length {
+  flex: none;
+  margin-left: auto;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+}
+
+.viewer-fasta-desc {
+  margin: 0;
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-micro);
+}
+
+.viewer-fasta-seq {
+  margin: 0;
+  overflow: auto;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-code);
+  line-height: var(--loom-lh-code);
+  white-space: pre;
+}
+
+.viewer-binary {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+/* ---- loading / error / empty ------------------------------------------ */
+
+.viewer-state {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+}
+
+.viewer-state[data-tone="error"] {
+  color: var(--loom-error-text);
+}
+
+.viewer-state-title {
+  margin: 0 0 4px;
+  font-weight: 600;
+}
+
+.viewer-state-text {
+  margin: 0 0 10px;
+  color: var(--loom-label-2);
+}
+
+.viewer-empty {
+  margin: 0;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-caption);
+}
+
+.viewer-spinner {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  border: 2px solid var(--loom-border-3);
+  border-top-color: var(--loom-accent);
+  border-radius: 50%;
+  animation: viewer-spin 0.9s linear infinite;
+}
+
+@keyframes viewer-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 719.98px) {
+  .viewer-backdrop {
+    padding: 0;
+  }
+
+  .viewer {
+    width: 100%;
+    height: 100%;
+    max-height: 100%;
+    border-radius: 0;
+  }
+
+  .viewer-table-wrap {
+    max-height: none;
+  }
+}
