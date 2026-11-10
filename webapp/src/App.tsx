@@ -558,9 +558,12 @@ export function App() {
     }
     // A conversation has no report: the command would open an empty inspector
     // (and ask the server for a 404). Tokens stay — they exist for a chat too.
-    // An Explore session always has its research report, so the command stays.
+    // An Explore session always has its research report, so the command stays;
+    // it has no cost view (spec §4.2), so its tokens command would be a dead end.
     const noReport = fold.analysis === false && !isExploreSession(state.current?.session);
-    return noReport ? list.filter((command) => command.id !== "report") : list;
+    return list.filter(
+      (command) => !(noReport && command.id === "report") && !(explore && command.id === "cost"),
+    );
   }, [status, theme, fold.analysis, explore, navigate, stop, openSettings, openShortcuts]);
 
   useHotkeys(

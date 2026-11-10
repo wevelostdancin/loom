@@ -1,9 +1,13 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import type { CorpusEntity } from "../api/types";
 import { EXPLORE_TABS } from "../components/Header";
 import { corpusSections } from "../lib/corpus";
-import { RESEARCH_REPORT_EMPTY } from "./ExploreSessionPanel";
+import { EXPLORE_TAB_KEYS } from "../lib/mode";
+import { getState } from "../store/appStore";
+import { ExploreSessionPanel, RESEARCH_REPORT_EMPTY } from "./ExploreSessionPanel";
 
 function entity(kind: string, payload: Record<string, unknown>): CorpusEntity {
   return {
@@ -52,5 +56,24 @@ describe("explore session panel", () => {
 
   it("says why the report is empty instead of rendering a blank page", () => {
     expect(RESEARCH_REPORT_EMPTY).toMatch(/корпус/i);
+  });
+
+  it("keeps the store's Explore pane list in sync with the header tabs", () => {
+    expect(EXPLORE_TABS.map((item) => item.key)).toEqual(EXPLORE_TAB_KEYS);
+  });
+
+  it("renders the chat instead of an empty panel for a tab it does not own", () => {
+    // The cost view of a previous Auto analysis is not an Explore pane; the
+    // panel must never leave the content column blank (spec §4.2).
+    const html = renderToStaticMarkup(
+      createElement(ExploreSessionPanel, {
+        state: getState(),
+        tab: "cost",
+        chat: createElement("p", null, "transcript-marker"),
+      }),
+    );
+
+    expect(html).toContain("transcript-marker");
+    expect(html).not.toContain("esp");
   });
 });

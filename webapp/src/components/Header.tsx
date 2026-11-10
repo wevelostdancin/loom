@@ -99,10 +99,10 @@ export function Header({
   const chipText = pending ? "ждёт вас" : status ? STATUS_LABEL[status] : "";
   const phaseText = canStop && phase ? phase : null;
   // A conversation has no report. Tokens are real for any
-  // session (the strip above shows the live count), so the cost view stays
-  // reachable from the header instead of being a palette dead end.
-  // An Explore session owns the research panes; a conversation keeps the
-  // transcript and its tokens, and an analysis keeps the run report.
+  // session (the strip above shows the live count), so an Auto session keeps
+  // the cost view in the header instead of it being a palette dead end.
+  // An Explore session owns the research panes instead: its token count stays
+  // in the strip, and its run panes give way to the research report.
   const explore = agentModeOf(agentMode) === "explore";
   const tabs = explore
     ? EXPLORE_TABS
