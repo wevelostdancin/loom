@@ -13,7 +13,6 @@ reference below is grouped by resource. All examples assume the default local de
 - [Sessions](#sessions)
 - [Research corpus and topics](#research-corpus-and-topics)
 - [Session evidence](#session-evidence)
-- [Assistant](#assistant)
 - [Batches](#batches)
 - [Pilot operations](#pilot-operations)
 - [Server-sent events](#server-sent-events)
@@ -32,9 +31,9 @@ Three transports are accepted, with identical permissions:
 | Launch-link session | `loom_session=<opaque>` (HttpOnly, SameSite=Strict) | a `/#token=…` launch link, exchanged once via `POST /auth/session` |
 
 `GET /health` and `GET /ready` are always open, and so are the login routes (`/auth/me`,
-`/auth/login`, `/auth/session`, `/auth/logout`), the read-only share pages (`/share/*`) and — in a
-password-only deployment, i.e. without `LOOM_API_TOKEN` — the interactive docs (`/docs`, `/redoc`,
-`/openapi.json`). Every other API route requires one of the transports when a credential is configured
+`/auth/login`, `/auth/session`, `/auth/logout`) and — in a password-only deployment, i.e. without
+`LOOM_API_TOKEN` — the interactive docs (`/docs`, `/redoc`, `/openapi.json`). Every other API route
+requires one of the transports when a credential is configured
 (`LOOM_API_TOKEN` and/or `~/.loom/auth.json`); a missing or wrong credential returns `401` — unless the
 caller is loopback, which never needs one (next paragraph). The static shell of the web UI is served
 open as well, so a browser can load the login form; it carries no data.
@@ -87,8 +86,8 @@ loopback bind; a non-loopback bind fails at startup unless a bearer token or a p
 
 ## Conventions
 
-- Request and response bodies are JSON (`Content-Type: application/json`), except reports, artifacts,
-  export zips and the share pages.
+- Request and response bodies are JSON (`Content-Type: application/json`), except reports, artifacts
+  and export zips.
 - Every response carries `X-Request-ID`; the id is attached to the JSON logs emitted while the request
   is processed.
 - Timestamps are ISO-8601 UTC strings.
@@ -138,9 +137,7 @@ curl -s $BASE/sessions/$SID/export -H "$A" -o loom-$SID.zip
 | GET | `/ready` | readiness: Nextflow version, LLM credential, writable SQLite; `503` on failure, open |
 | GET | `/metrics` | Prometheus text exposition computed from the durable store |
 | GET | `/system/version` | `{version, commit, started_at, deploy}`: what this process runs |
-| GET | `/system/update-check` | `{update_available, behind_count, remote_commit, local_commit, remote_date, checked_at, ui_update_supported}`: is `origin/main` ahead |
 | POST | `/system/drain` | `{draining, active_sessions}`: maintenance on, wait for active runs |
-| POST | `/system/update` | `{ok, steps, error}`: snapshot, fast-forward, sync, then exit for the wrapper |
 
 `/ready` returns `{"status":"ok","nextflow":"24.10.0","llm":"ok","sqlite":"ok"}` on success. A `503`
 names the failing dependency in `detail`.
@@ -154,35 +151,24 @@ loom_run_duration_seconds_count
 loom_session_errors_total
 ```
 
-### Updates
+### Version and updates
 
 `GET /system/version` reports the running version, the checkout's commit (`null` outside a git
 checkout), the process start time and the deployment shape (`native`, or `docker` when
-`LOOM_DEPLOY=docker`). No secrets are included.
+`LOOM_DEPLOY=docker`). No secrets are included. It is the only system endpoint about updates: there is
+no update-check route and no HTTP update route, because the server never updates itself.
 
-`GET /system/update-check` never touches the working tree: it compares `git ls-remote origin main` with
-`HEAD` and, on a hash mismatch, lazily runs `git fetch origin main` (metadata only — no merge, no
-checkout) to read the commit count and date. The probe is cached for `LOOM_UPDATE_CHECK_INTERVAL_S`
-(default 6 h; `0` probes on every request). `update_available` means the remote has commits this
-checkout lacks; a checkout merely ahead of origin is not reported as behind. `behind_count` is `null`
-when the remote commit stayed unreadable after the fetch — never `0`, which would contradict the
-banner. `ui_update_supported` is `false` when the deployment reports `LOOM_DEPLOY=docker`: the shipped
-image sets it, `docker-compose.yml` passes it to every service, and any other container has to set it
-itself. The UI then shows the host command instead of the button.
+Updating is a host-side operation: `loom update` (a thin wrapper) or `bash scripts/update.sh`. It
+drains through `POST /system/drain`, snapshots the SQLite database (rotation keeps five), runs
+`git pull --ff-only` and `uv sync --frozen`, then `npm ci` + `npm run build` for the SPA (reported as
+`::step webapp` and `::step webapp-dist`). The restart is a separate step — `scripts/loom-serve.sh` or
+systemd — and the `commit` above changes only after it. In a `docker` deployment `loom update` refuses
+and asks for `docker compose build && docker compose up -d` on the host.
 
 `POST /system/drain` turns maintenance on (new sessions get `503` until the process restarts) and waits
 up to `LOOM_DRAIN_TIMEOUT_S` (default 300 s) for active runs; runs still going at the deadline are
 stopped through the normal cancel path and `active_sessions` reports how many. Durable recovery
-re-drives them after the restart.
-
-`POST /system/update` drains in-process, then runs `scripts/update.sh --skip-drain`: preflight →
-SQLite snapshot (rotation keeps five) → `git pull --ff-only` → `uv sync --frozen`. Each step is
-reported as `{name, ok, log}`. On success the response is sent and the process exits so
-`scripts/loom-serve.sh` or systemd starts the new code — poll `GET /health` until it answers. A refusal
-(dirty tree, diverged branch, missing `origin`, no database) or a failing step returns `ok: false` with
-the failing step's last log line in `error`, lifts maintenance and keeps the server running. The
-endpoint answers `409` in a `docker` deployment (rebuild on the host) and while an update is already
-running.
+re-drives them after the restart. The flag stays on: the caller is expected to update and restart next.
 
 ---
 
@@ -320,13 +306,16 @@ sessions' corpora plus the entities attached to the topic directly.
 | GET | `/corpus/topics/{id}/entities` | the topic corpus, optionally filtered by `kind` |
 | POST | `/sessions/{id}/topic` | link a session to a topic: `{"topic_id": "..."}` |
 | GET | `/sessions/{id}/report/research` | the research report (Markdown; `404` without corpus entities) |
-| POST | `/corpus/promote/{proposal_id}/approve` | approve a `promote` proposal: the algorithm becomes a skill, pipeline or chain step |
+| GET | `/corpus/promotions` | the approval queue: proposals of one session (`session_id`, `status=pending` by default) |
+| POST | `/corpus/promote/{proposal_id}/approve` | approve a `promote` proposal: the algorithm becomes a skill, pipeline or chain step; a pipeline promotion also copies the script next to the manifest after verifying its `sha256` |
 
 The research report is a projection of the corpus and the ledger, never of the model's text: sections
 are Вопрос → Что прочитано → Синтез → Гипотезы → Эксперименты → Алгоритмы → Источники, synthesis
 statements carry `[C12]` markers and the Источники section maps each marker to its paper, locator and
 quote. Promotion is the one mandatory human decision of the loop: an unapproved proposal changes
-nothing and the algorithm stays in the corpus.
+nothing and the algorithm stays in the corpus. A `pipeline` promotion refuses before a human is asked
+when the recorded artifact is unreadable or its `sha256` no longer matches, and on approval writes the
+manifest plus the script itself beside it in the registry.
 
 ---
 
@@ -344,25 +333,7 @@ nothing and the algorithm stays in the corpus.
 
 Artifacts are written under `LOOM_ARTIFACT_ROOT` with keys `runs/<session_id>/<name>`:
 `report.md`, `ro-crate-metadata.json`, `verdict.jsonld`, `interventions.jsonld`, Nextflow trace and
-declared outputs. `report.md` is plain Markdown and is also what the share page renders.
-
----
-
-## Assistant
-
-| Method | Path | Description |
-|---|---|---|
-| POST | `/assistant/design` | design an experiment without a session (Welcome button) (`201`) |
-| POST | `/sessions/{id}/assistant/design` | design or refine the experiment of a session (`201`) |
-| POST | `/sessions/{id}/assistant/biology` | interpret completed results; `409` without a report (`201` otherwise) |
-| GET | `/sessions/{id}/assistant` | assistant outputs of a session, newest first |
-| GET | `/sessions/{id}/assistant/{kind}` | latest output of one kind (`design`, `biology`) |
-| GET | `/assistant/{output_id}` | retrieve any saved output by id |
-
-Both actions are LLM calls, never compute: **design** returns a structured draft (hypothesis, groups,
-contrasts, controls, sample size, confounders, risks) and **biology** separates observations from
-hypotheses, citing metric evidence. Outputs are stored, attributed in the audit trail, exported with the
-package and labelled as drafts in the UI.
+declared outputs. `report.md` is plain Markdown; the export zip is the portable copy of it.
 
 ---
 
@@ -384,29 +355,26 @@ Batch items run at lower priority than interactive sessions in the queue worker.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/pilot` | pilot contract: actor, mode, data roots, retention/share/HITL/sandbox settings |
-| GET | `/inbox` | runs waiting for a human, oldest first, with age and escalation state |
+| GET | `/pilot` | pilot contract: actor, mode, data roots, retention, sandbox and preflight-QC settings |
+| GET | `/inbox` | runs waiting for a human, oldest first, with their age |
 | GET | `/audit` | attributed human actions, newest first (`session_id`, `limit`) |
 | GET | `/data/roots` | configured mounted roots and their contents |
 | GET | `/data/browse?root=&path=` | directory listing inside a configured root (containment enforced) |
 | POST | `/demo` | create the bundled synthetic reproduce run (`201`) |
-| POST | `/sessions/{id}/share` | create an expiring read-only link (`201`); the raw token is returned once |
-| GET | `/sessions/{id}/shares` | active links (never the raw tokens) |
-| DELETE | `/sessions/{id}/shares` | revoke every link of a run |
 | GET | `/retention?older_than_days=` | dry-run manifest: candidates, sizes, protected reasons |
 | POST | `/retention/sweep` | apply retention; requires `confirm=true` and `dry_run=false` |
-| GET | `/share/{token}` | read-only HTML report (open, no API access, `noindex`) |
-| GET | `/share/{token}/report.md` | the same report as Markdown |
 
 `POST /demo` reads `LOOM_DEMO_PATH` (default `examples/synthetic-rnaseq`) and enqueues one authoritative
 reproduce run. It returns `503` if the fixture is missing or invalid.
 
-Share links live 1–30 days (`ttl_days`, default `LOOM_SHARE_TTL_DAYS=7`). Only a hash of the token is
-stored; the page sets `Cache-Control: no-store`, `X-Robots-Tag: noindex` and `Referrer-Policy:
-no-referrer`, and grants no API access.
+There are no public share links: `GET /sessions/{id}/export` is the portable, account-free way to hand
+a run to someone else.
 
-`POST /hold` sets a legal hold that exempts a run from retention. `POST /retention/sweep` refuses to
-delete a run with an active share link or a legal hold.
+`POST /sessions/{id}/hold` sets a legal hold that exempts a run from retention. `POST /retention/sweep`
+refuses to delete a run under a legal hold, and a sweep covers session artifacts and database rows
+only: the Nextflow work directories of finished runs are reclaimed separately by `loom gc` (`--apply`;
+a dry run by default), which never touches the session, its report, the RO-Crate, the corpus, the
+notebooks or the transcript.
 
 ---
 
@@ -452,8 +420,8 @@ The SPA uses `GET /journal` for the initial replay and then the SSE stream for l
 |---|---|
 | `401` | missing or invalid credential |
 | `403` | cross-site request on the cookie auth path |
-| `404` | unknown session, artifact, share token or assistant output |
-| `409` | HITL mismatch, nothing pending, batch/pipeline state conflict, assistant biology without results |
+| `404` | unknown session, artifact or corpus entity |
+| `409` | HITL mismatch, nothing pending, batch/pipeline state conflict, promotion state conflict |
 | `422` | invalid body, unknown status filter, invalid manifest or retention parameters |
 | `503` | registry unavailable, Nextflow/LLM/SQLite not ready, fixture missing |
 

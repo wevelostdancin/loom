@@ -44,7 +44,7 @@ means adding a registry entry, not rewriting the core.
 - [Native deployment](#native-deployment)
   - [Install and start](#install-and-start)
   - [Password login](#password-login)
-  - [Updates: button and CLI](#updates-button-and-cli)
+  - [Updates: CLI](#updates-cli)
   - [Windows](#windows)
 - [Day-2 container operations](#day-2-container-operations)
 - [Compose reference](#compose-reference)
@@ -62,8 +62,7 @@ means adding a registry entry, not rewriting the core.
   - [Data input](#data-input)
   - [Human-in-the-loop](#human-in-the-loop)
   - [Results and provenance](#results-and-provenance)
-  - [Share, export and retention](#share-export-and-retention)
-  - [Assistant](#assistant)
+  - [Export and retention](#export-and-retention)
   - [Code sandbox and QC](#code-sandbox-and-qc)
 - [Pipelines and references](#pipelines-and-references)
 - [Reproducing a published paper](#reproducing-a-published-paper)
@@ -108,7 +107,7 @@ Two contracts keep the evidence honest:
 | **Reproduce** | `analysis.yaml` with an explicit pipeline | authoritative verdict, RO-Crate and audit trail |
 | **Explore** | natural-language task (or a manifest) | no reproducibility verdict; the agent's plan is confirmed by a human before compute |
 
-Colleagues who do not need an account receive expiring read-only share links or a portable export zip.
+Colleagues who do not need an account receive a portable export zip.
 
 ---
 
@@ -117,7 +116,7 @@ Colleagues who do not need an account receive expiring read-only share links or 
 ```text
                      ┌──────────────────────────────┐
  Browser (React SPA) │  loom serve  — FastAPI + SSE │
- ──────────────────► │  /  (SPA)  /api  /share/{t}  │
+ ──────────────────► │  /  (SPA)  /api              │
                      └──────────────┬───────────────┘
                                     │ enqueue
                                     ▼
@@ -150,7 +149,7 @@ was started.
 | **Provenance** (`loom/provenance`) | verdicts, RO-Crate ETL, Markdown report, local artifact store |
 | **Server** (`loom/server`) | FastAPI app, SQLite store, SSE events, metrics, queue integration, pilot routes |
 | **Queue** (`loom/queue`) | durable worker loop and batch orchestration |
-| **Pilot** (`loom/pilot`) | share links, export, retention, data picker, HITL inbox, runtime estimates |
+| **Pilot** (`loom/pilot`) | export, retention, data picker, HITL inbox, runtime estimates |
 
 ---
 
@@ -174,9 +173,13 @@ was started.
   identity (`reference {organism, assembly}`), resolved against the live registry, so
   `pin_reference` followed by `run_plan` works without an `analysis.yaml`. A manifest session
   keeps its pinned reference: a pipeline choice cannot silently replace the human's choice.
-- Experiment design on the agent's own surface: `profile_data` measures a folder before compute,
-  `design_experiment` drafts groups, depth and risks, and `interpret_results` separates
-  observations from hypotheses.
+- The research loop closes in the corpus: `corpus_update_hypothesis` moves a hypothesis to
+  `supported`/`refuted` only with evidence (an experiment note, a claim, an algorithm or a run id of the
+  session), and `corpus_list` shows the inventory the agent plans from. Pending promotions are listed in
+  the session panel (`GET /corpus/promotions`) and approved there with one click.
+- Experiment design on the agent's own surface: `profile_data` measures a folder before compute, and
+  the agent drafts groups, depth, confounders and risks itself from that profile and the literature it
+  read — there is no one-shot design or interpretation tool to call.
 - `literature action=fulltext` reads the Europe PMC JATS and returns METHODS/RESULTS, so a design
   can cite sequencing depth and library preparation instead of an abstract.
 - Cross-session memory with FTS5 search; `domain_insight` / `dataset_lesson` memories keep the
@@ -191,8 +194,9 @@ was started.
 - Reproduce/explore modes with explicit trust contracts.
 - Verdict categories for reproducibility and data quality, plus RO-Crate 1.1 provenance.
 - Markdown report with metrics vs thresholds, interventions and cost.
-- Attributed audit trail for every approve/reject/cancel/share/export/retention action.
-- Expiring read-only share links, portable export zip, retention dry-run with legal-hold protection.
+- Attributed audit trail for every approve/reject/cancel/export/retention action.
+- Portable export zip, retention dry-run with legal-hold protection, and `loom gc` to reclaim the
+  Nextflow work directories of finished runs.
 
 **User interface and operations**
 
@@ -200,7 +204,6 @@ was started.
   inspector, composer), HITL cards, report, cost, batches, pipelines, history, inbox and data picker.
 - The report opens with a provenance passport (mode, pipeline, RO-Crate, trace) and the session has
   an overview timeline.
-- Optional on-demand assistant for experiment design and biological interpretation.
 - Projection of historical runtime ranges per pipeline.
 - JSON logging, request ids and a Prometheus `/metrics` endpoint.
 - One-click synthetic demo that proves the whole path without external data.
@@ -359,7 +362,7 @@ and known expected DE genes — and exercises:
 1. registry → planning → Nextflow execution (real Nextflow, local executor, no Docker socket needed);
 2. QC/verdict computation against the fixture's expected results;
 3. the report, the RO-Crate and the artifact list;
-4. share link and export zip.
+4. the export zip.
 
 A successful demo is the fastest end-to-end proof that the deployment is healthy.
 
@@ -368,8 +371,8 @@ A successful demo is the fastest end-to-end proof that the deployment is healthy
 ## Native deployment
 
 The pilot also runs as a Python tool on the operator's own machine, without a container. This is the
-path where the update button works end to end: the process owns a git checkout, so it can snapshot its
-database, fast-forward the checkout and exit for the restart wrapper.
+path where `loom update` works end to end: the process owns a git checkout, so the update script can
+snapshot its database, fast-forward the checkout and rebuild the web UI.
 
 ### Install and start
 
@@ -389,11 +392,10 @@ subcommands. For a server deployment keep the browser closed:
 loom serve --host 0.0.0.0 --port 8000 --no-open    # or LOOM_OPEN_BROWSER=0
 ```
 
-**The update button needs a restart wrapper.** A successful `POST /system/update` pulls the new code
-and then stops the process; it never starts a replacement itself. Started as a bare `loom` or
-`loom serve`, the server stays down after the button succeeds and you have to start it again by hand.
-Run it under `scripts/loom-serve.sh` or a systemd unit with `Restart=always` (both recipes are in
-[Updates: button and CLI](#updates-button-and-cli)) when the button should finish the job.
+**The update needs a restart wrapper.** `loom update` replaces the code on disk but never restarts
+the process: the running server keeps the old code until it is restarted. Started as a bare `loom` or
+`loom serve`, that restart is yours to make. Run it under `scripts/loom-serve.sh` or a systemd unit
+with `Restart=always` (both recipes are in [Updates: CLI](#updates-cli)) so the restart is one command.
 
 `loom serve` serves a built SPA from `webapp/dist`; build it once with
 `npm --prefix webapp ci && npm --prefix webapp run build`. Without it the API still works and `/`
@@ -401,9 +403,10 @@ returns a `503` that names the build command. `loom doctor` reports whether the 
 the platform sandbox is available, whether the checkout has an `origin` to update from, and whether a
 login is configured.
 
-**Updatable server.** The update pipeline pulls the checkout and runs `uv sync --frozen` in it, then
-exits so the restart wrapper starts the new code. Run the server from the checkout's own virtualenv so
-the restarted process is the new code, and put that virtualenv first on `PATH` for the wrapper:
+**Updatable server.** The update pipeline pulls the checkout, runs `uv sync --frozen` in it and
+rebuilds the SPA; the restart wrapper then starts the new code. Run the server from the checkout's own
+virtualenv so the restarted process is the new code, and put that virtualenv first on `PATH` for the
+wrapper:
 
 ```bash
 uv sync --frozen --extra dev --extra llm-openai --extra llm-anthropic --extra provenance
@@ -436,30 +439,35 @@ Machines keep the token: `curl -H "Authorization: Bearer $LOOM_API_TOKEN" …` w
 token into the login form is gone; a `/#token=…` launch link still authenticates a browser in a
 token-only deployment. Full contract: [`docs/api.md`](docs/api.md#authentication).
 
-### Updates: button and CLI
+### Updates: CLI
 
-When `origin/main` moves ahead of the checkout, the SPA shows a banner — "Доступно обновление: N
-коммитов от <дата>" — with an **Обновить и перезапустить** button. The button and `loom update` run
-the same `scripts/update.sh`:
+Updates are a host-side operation, never an HTTP one: there is no update button and the server does
+not update itself. `loom update` is a thin wrapper over `scripts/update.sh`, which runs from the
+checkout the CLI belongs to and prints every step:
 
 1. **preflight** — the checkout has an `origin`, `HEAD` is on a branch, the working tree is clean and
    the branch can fast-forward;
 2. **backup** — a consistent SQLite snapshot (SQLite backup API) plus its `schema_version` in
    `<artifact_root>/backups`, keeping the last five;
-3. **drain** — new sessions are refused, active runs are waited for and cancelled through the normal
-   path at the timeout (`LOOM_DRAIN_TIMEOUT_S`, default 300 s; durable recovery re-drives them);
+3. **drain** — `POST /system/drain` on the running server: new sessions are refused, active runs are
+   waited for and cancelled through the normal path at the timeout (`LOOM_DRAIN_TIMEOUT_S`, default
+   300 s; durable recovery re-drives them). `--skip-drain` skips this step when the server is already
+   drained or stopped;
 4. **pull** — `git pull --ff-only`, never a merge;
 5. **sync** — `uv sync --frozen` for the new code. This installs the base dependency set, so a
    deployment that needs a provider extra re-adds it after the update:
-   `uv sync --frozen --extra llm-anthropic`.
+   `uv sync --frozen --extra llm-anthropic`;
+6. **webapp** — `npm ci` and `npm run build` in `webapp/`, so the served SPA matches the new backend.
+   The script reports these as `::step webapp` and `::step webapp-dist` (the last one verifies that
+   `webapp/dist/index.html` exists).
 
-Then the server stops and the wrapper starts the new code. The banner also updates: `/system/version`
-reports the new `commit`. Without such a wrapper the update still succeeds, but the process stays down
-until it is started again by hand (see the warning in
-[Install and start](#install-and-start)).
+**The restart is a separate step.** The update replaces the code on disk; the running process keeps
+serving the old code until it is restarted, and `/system/version` reports the new `commit` only after
+that. `loom update [--skip-drain]` and `bash scripts/update.sh` are the same script — the first passes
+the paths this deployment actually uses (`LOOM_DB_PATH`, `LOOM_BACKUPS_DIR`, `LOOM_ARTIFACT_ROOT`,
+`LOOM_PYTHON`) and refuses to run on native Windows or in a container deployment.
 
-`loom update [--skip-drain]` does the same from a terminal and must be run from the checkout
-(`scripts/update.sh` is resolved relative to the working directory). The restart is the wrapper's job:
+Restart under the wrapper:
 
 ```bash
 PATH="$PWD/.venv/bin:$PATH" scripts/loom-serve.sh --host 0.0.0.0 --no-open
@@ -486,11 +494,11 @@ WantedBy=default.target
 
 A dirty working tree or a branch that has diverged from `origin/main` is refused with an instruction
 to update manually: nothing is merged, pulled or backed up in that case, and the server keeps serving.
-Updates never run on their own — only the button or `loom update` starts them.
+Updates never run on their own — only `loom update` (or `scripts/update.sh`) starts one.
 
 Container deployments do not update themselves: the shipped image sets `LOOM_DEPLOY=docker` (so does
-`docker-compose.yml`, for every service), and the banner shows the host command instead —
-`docker compose build --pull && docker compose up -d`.
+`docker-compose.yml`, for every service) and ships no `scripts/update.sh`, so `loom update` refuses
+with the host command instead — `docker compose build --pull && docker compose up -d`.
 
 ### Windows
 
@@ -643,9 +651,9 @@ that directory while diagnosing. `docker compose restart worker` re-claims queue
 **Permission denied on a bind mount.** The container user is UID `10001`. Use named volumes (the
 default) or adjust ownership on the host directory.
 
-**The update button refuses: "uncommitted changes" / "diverged".** That is the fail-closed preflight.
-Commit or stash local edits (or reconcile the branch against `origin/main` by hand) and press the
-button again; nothing was pulled and nothing was backed up in the refusal.
+**`loom update` refuses: "uncommitted changes" / "diverged".** That is the fail-closed preflight.
+Commit or stash local edits (or reconcile the branch against `origin/main` by hand) and run the
+command again; nothing was pulled and nothing was backed up in the refusal.
 
 **Login returns `429` with `Retry-After`.** Five failed attempts from one address in a minute are
 throttled; wait for the number of seconds in `Retry-After` (it doubles per extra attempt, up to 300 s).
@@ -653,10 +661,10 @@ throttled; wait for the number of seconds in `Retry-After` (it doubles per extra
 **`loom` prints the WSL2 instruction on Windows.** Native Windows is unsupported by design; run the
 stack in WSL2 or Docker Desktop, see [Windows](#windows).
 
-**The update button is replaced by a `docker compose build --pull` hint.** The deployment reports
-`LOOM_DEPLOY=docker` — the shipped image sets it and compose passes it to every service — so it cannot
-rebuild itself; update from the host. A container started from a differently built image has to set
-`LOOM_DEPLOY=docker` itself.
+**`loom update` refuses with a `docker compose build --pull` hint.** The deployment reports
+`LOOM_DEPLOY=docker` — the shipped image sets it and compose passes it to every service — and the
+image ships no `scripts/update.sh`, so it cannot rebuild itself; update from the host. A container
+started from a differently built image has to set `LOOM_DEPLOY=docker` itself.
 
 ---
 
@@ -690,8 +698,7 @@ list is in [`loom/core/config.py`](loom/core/config.py).
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `LOOM_DEPLOY` | deployment shape reported by `/system/version`: `native` (the button updates it) or `docker` (the banner shows the host command); the image and compose set `docker` | `native` |
-| `LOOM_UPDATE_CHECK_INTERVAL_S` | how long `/system/update-check` caches its `git ls-remote` probe; `0` probes on every request | `21600` (6 h) |
+| `LOOM_DEPLOY` | deployment shape reported by `/system/version`: `native` (a git checkout `loom update` can update) or `docker` (`loom update` refuses and asks for a host rebuild); the image and compose set `docker` | `native` |
 | `LOOM_DRAIN_TIMEOUT_S` | how long `POST /system/drain` waits for active runs before cancelling them through the normal path | `300` |
 | `LOOM_BACKUPS_DIR` | where `scripts/update.sh` keeps SQLite snapshots before a pull | `<artifact_root>/backups` |
 | `LOOM_PYTHON` | interpreter the update script uses for its inline preflight/backup helpers (read by the script, not by `LoomConfig`) | the checkout's `.venv`, else `python3` |
@@ -728,9 +735,6 @@ it is a code-level setting, not an environment variable.
 | `LOOM_ACTOR` | audit/session attribution (not authentication) | OS user or `pilot` |
 | `LOOM_DATA_ROOTS` | comma-separated roots the browser may browse | empty (picker disabled) |
 | `LOOM_RETENTION_DAYS` | retention window for terminal runs | `30` |
-| `LOOM_SHARE_TTL_DAYS` | default read-only share link lifetime (1–30) | `7` |
-| `LOOM_HITL_REMINDER_HOURS` / `LOOM_HITL_TIMEOUT_HOURS` | HITL inbox escalation thresholds | `2` / `24` |
-| `LOOM_HITL_AUTO_CANCEL_HOURS` | cancel overdue waits in the worker (0 = off) | off |
 | `LOOM_EXPLORE_REQUIRE_APPROVAL` | explore mode always confirms the plan before compute | `true` |
 | `LOOM_DEMO_PATH` | synthetic demo fixture | `./examples/synthetic-rnaseq` |
 
@@ -776,17 +780,16 @@ LOOM_ACTOR=pilot
 | Screen | Purpose |
 |---|---|
 | **Сессии** | session list and transcript with live SSE, HITL cards, composer with reproduce/explore modes and the mounted-root data picker |
-| **Ждут меня** | HITL inbox: every waiting run, oldest first, with age and escalation state |
+| **Ждут меня** | HITL inbox: every waiting run, oldest first, with its age |
 | **Граф** | live node statuses derived from the event journal |
-| **Отчёт** | Markdown report, verdict, share link, export zip |
+| **Отчёт** | Markdown report, verdict, export zip |
 | **Токены** | token and compute spend |
 | **Партии** | create/list batches, cancel, drill down into items |
 | **Пайплайны** | registry with loader errors, tiers, statuses and historical runtime ranges |
 | **История** | finished runs |
 
-The Welcome screen carries the first-run checklist and the one-click synthetic demo. When an update is
-available the header shows a banner with the one-button update (see
-[Updates](#updates-button-and-cli)).
+The Welcome screen carries the first-run checklist and the one-click synthetic demo. The SPA does not
+update the deployment: updates run from the host (`loom update`, see [Updates: CLI](#updates-cli)).
 
 Auth: the laptop (loopback) needs no login. From another machine the SPA shows the username/password
 form ("Запомнить меня" keeps the session for 30 days); the password is set with `loom set-password`. A
@@ -827,7 +830,9 @@ Explore is built around a **topic** — a durable thread over a series of sessio
   back into a standard `.ipynb` that opens in JupyterLab.
 - **Research tools** — `run_tool` starts an allowlisted bioinformatics binary (blast+, samtools,
   bcftools, seqkit, minimap2, fastqc, …) with bounded timeout/memory/disk; `env_info` reports the real
-  versions.
+  versions and lists the environments already built. `ensure_environment` builds an isolated
+  pixi/conda environment and `env_lock` records its lock file with a `sha256` in provenance; `run_tool`
+  and `bash` then take `env=<name>` to run inside that environment instead of the base one.
 - **Autonomy profile `free`** — no per-action approvals inside the session: containment comes from the
   sandbox, the budgets and the hardline floors (`rm -rf /`, deny-globs and read-only data stay
   impossible in every profile). The no-question shell needs that sandbox: on a host without
@@ -893,9 +898,10 @@ release and whether one is installed, and never selects one automatically.
 | `loom pipeline new <slug> --analysis-type T [--organism O] [--dir D] [--force]` | scaffold a validated pipeline manifest |
 | `loom doctor [--json] [--papers DIR]` | check that this machine can run a real paper test, and the launcher probes (SPA build, sandbox, updatable checkout, login) |
 | `loom provenance verify <path> [--json]` | check an exported RO-Crate: descriptor, root dataset, every declared part |
-| `loom cleanup [--days N] [--confirm] [--json]` | retention sweep: dry run unless `--confirm`; legal hold and shares are never deleted |
+| `loom cleanup [--days N] [--confirm] [--json]` | retention sweep: deletes expired sessions and their artifacts; dry run unless `--confirm`; a legal hold is never deleted |
+| `loom gc [--days N] [--apply] [--json]` | reclaim disk: deletes only the Nextflow work directories of finished runs older than `--days` (default 7); dry run unless `--apply`; the session, report, RO-Crate, corpus, notebooks and transcript are never touched |
 | `loom serve [--host] [--port] [--registry-path P] [--no-worker] [--open/--no-open]` | FastAPI + queue worker |
-| `loom update [--skip-drain]` | pull, back up and sync this checkout from `origin` (see [Updates](#updates-button-and-cli)) |
+| `loom update [--skip-drain]` | back up, drain, pull, sync and rebuild the web UI of this checkout via `scripts/update.sh`; the restart is separate (see [Updates: CLI](#updates-cli)) |
 | `loom set-password [--username]` | set the single-user web password (`~/.loom/auth.json`) |
 | `loom worker [--interval-s 1.0]` | queue worker loop without the HTTP API |
 
@@ -1026,9 +1032,9 @@ The graph can stop at four gates (all off by default, or as configured in `hitl`
 | `approve_conclusion` | after metrics are compared with thresholds |
 
 A rejected gate returns the flow to the previous stage with the reviewer's comment. A paused run cannot
-be forgotten: **Ждут меня** lists every `waiting_hitl` run oldest-first with its age and escalation
-state (reminder after 2 h, overdue after 24 h by default). `LOOM_HITL_AUTO_CANCEL_HOURS` optionally
-cancels overdue runs in the worker. Every approve/reject/cancel is attributed in the audit trail.
+be forgotten: **Ждут меня** lists every `waiting_hitl` run oldest-first with its age (`GET /inbox`
+answers the same list). There is no timer-driven escalation and no auto-cancel: a waiting run stays
+waiting until a human decides. Every approve/reject/cancel is attributed in the audit trail.
 
 An open run has its own two pauses (not graph gates). The same decisions are also explicit
 operator routes — `POST /sessions/{id}/runs/{run_id}/cancel` and `.../accept`, both audited:
@@ -1050,32 +1056,20 @@ Nextflow work directories live under `./loom_work/` (`trace.txt`, `params.yaml`,
 `runner.log`). Artifacts are also registered in the SQLite `artifacts` table with kinds
 `report | ro_crate | trace | outputs`. Object storage (MinIO/S3) is not implemented.
 
-### Share, export and retention
+### Export and retention
 
-- **Share** creates a read-only page for one report with an unguessable token and an expiry
-  (1–30 days, default 7). Only the token hash is stored; the page grants no API access and is
-  `noindex`.
 - **Export** builds a zip with `report.md`, `verdict.json`, `session.json`, `analysis.yaml`,
   `audit.json`, the RO-Crate, the trace, `README.txt` and a SHA-256 `manifest.json` — portable
-  evidence, not a link.
+  evidence, not a link. There are no public share links: the export zip is the only way to hand a run
+  to someone who has no account.
 - **Retention** always starts with a dry-run manifest: candidates, sizes and protected reasons. Runs
-  with an active share link or `legal_hold` are never deleted. Apply only with `confirm=true` **and**
-  `dry_run=false` (**Настройки → Хранение** or `POST /retention/sweep`). The sweep covers session
-  artifacts and database rows; Nextflow work directories remain the operator's responsibility
-  (`nextflow clean` or the cluster's cleanup policy).
-
-### Assistant
-
-Two bounded LLM actions are available on demand:
-
-- **Design experiment** — returns a structured draft (hypothesis, groups/replicates, contrasts,
-  controls, sample-size assumptions, sequencing depth, randomization, confounders, risks). It never
-  runs a pipeline.
-- **Biological interpretation** — available after results exist; separates observations from
-  hypotheses, cites metric evidence, and refuses to invent pathway enrichment that was not measured.
-
-Both are stored in `assistant_outputs`, written as session artifacts when a session is involved,
-attributed in the audit trail and included in the export package. The UI labels them as drafts.
+  under a `legal_hold` are never deleted. Apply only with `confirm=true` **and** `dry_run=false`
+  (**Настройки → Хранение**, `POST /retention/sweep` or `loom cleanup --confirm`). The sweep covers
+  session artifacts and database rows.
+- **Disk** is reclaimed separately by `loom gc [--days N] [--apply]` — a dry run unless `--apply`
+  (`--days` defaults to 7). It deletes only the Nextflow work directories of finished runs and records
+  the fact as `workdir_pruned`; the session, its report, the RO-Crate, the corpus, the notebooks and
+  the transcript are never touched.
 
 ### Code sandbox and QC
 
@@ -1222,6 +1216,9 @@ docker compose start api worker
 The volume name is `<compose-project>_loom-data`; with the default project name from a checkout
 directory called `loom` it is `loom_loom-data`. Restore into the same volume, then start the stack.
 Nextflow work directories are large and reproducible — back them up only if a resumed run matters.
+They are also the part that grows without bound: `loom gc` reclaims the work dirs of finished runs
+(dry run by default, `--apply` to delete, `--days` to change the 7-day floor) without touching the
+session, its report, the RO-Crate, the corpus, the notebooks or the transcript.
 
 **Native updates snapshot automatically.** Before every pull `scripts/update.sh` writes a consistent
 SQLite copy (SQLite backup API, safe while the server is writing) plus a `.meta` file carrying its
@@ -1253,13 +1250,13 @@ artifact tree.
   source address (5/min, then an exponentially growing `Retry-After`), and a wrong password and an
   unknown user are indistinguishable.
 - **Single trusted operator** — no roles or RBAC. `LOOM_ACTOR` is attribution, not authentication;
-  colleagues get expiring read-only links or export packages.
+  colleagues get an export package, not a login.
 - **Sandbox** — generated code runs in a separate process with resource and filesystem limits, but it
   shares the kernel. Keep the API behind a credential and on a trusted network until a
   container-per-run executor exists.
-- **Updates are explicit** — nothing updates on its own; the button or `loom update` runs a
-  fail-closed pipeline that refuses a dirty tree or a diverged branch, snapshots the database first and
-  never merges.
+- **Updates are explicit** — nothing updates on its own; `loom update` (a host-side wrapper over
+  `scripts/update.sh`) runs a fail-closed pipeline that refuses a dirty tree or a diverged branch,
+  snapshots the database first and never merges. The server never updates itself over HTTP.
 - **Never commit secrets** — `.env` is gitignored; `.env.example` contains placeholders only.
 
 ---
@@ -1356,12 +1353,11 @@ The guard script is also runnable locally: `python ci/check_forbidden_deps.py`.
 ```text
 loom/                       # Python package
   app/                      # deterministic plan driver, reference/runner adapters
-  assistant/                # experiment design and interpretation service
   cli/                      # Typer entry point (loom/cli/main.py)
   core/                     # execution core, context, prompts, sandbox
   healing/                  # self-healing strategies and orchestration
   llm/                      # provider detection and cost accounting
-  pilot/                    # share, export, retention, HITL inbox, data picker
+  pilot/                    # export, retention, HITL inbox, data picker
   provenance/               # verdicts, RO-Crate, report, artifact store
   queue/                    # durable worker and batch orchestration
   registry/                 # pipeline/paper/reference loaders, catalog, scaffold
