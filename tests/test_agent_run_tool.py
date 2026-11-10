@@ -288,10 +288,129 @@ def test_run_tool_runs_inside_the_container_backend(
     assert result.ok
     assert result.data["sandboxed"] is True
     # One shell-quoted line for the container's bash -c: the metacharacter stays literal.
-    assert seen["command"] == "seqkit stats 'reads fq; echo x'"
+    assert str(seen["command"]).endswith("exec seqkit stats 'reads fq; echo x'")
     assert seen["cwd"] == workspace.resolve()
     assert seen["timeout_s"] == 30
     assert result.output == "container output"
+    # The journal names the tool invocation, not the container's limit wrapper.
+    assert result.data["command"] == "seqkit stats 'reads fq; echo x'"
+
+
+def test_run_tool_resolves_the_binary_inside_the_container(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 2: the image's PATH decides, not the host's.
+
+    `shutil.which` used to run before the backend branch, so a binary that only
+    LOOM_SANDBOX_IMAGE carries was refused with `tool_not_found` and never
+    reached the container, while a host-only binary ran the image's (absent)
+    copy -- unlike `bash`, which always uses whatever the image has.
+    """
+    seen: dict[str, object] = {}
+
+    class _Executor:
+        def __init__(self, policy: SandboxPolicy) -> None:
+            self.policy = policy
+
+        def run_command(
+            self, command: str, timeout_s: float = 120, *, cwd: Path | None = None
+        ) -> SandboxResponse:
+            seen.update({"command": command})
+            return SandboxResponse(output="blastp from the image", exit_code=0)
+
+    monkeypatch.setattr("loom.agent.tools.run_tool.DockerExecutor", _Executor)
+    # The host has neither the binary nor a PATH entry for it.
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    lookups: list[str] = []
+    monkeypatch.setattr(
+        "loom.agent.tools.run_tool.shutil.which",
+        lambda name, *args, **kwargs: lookups.append(name) or None,
+    )
+    cli = CliTools(
+        workspace=workspace,
+        policy=SandboxPolicy(workspace=workspace, read_roots=(workspace,), backend="container"),
+    )
+
+    result = cli.run_tool({"tool": "blastp", "args": ["-query", "reads.fa"]})
+
+    assert result.ok, result.error
+    assert result.error_code is None
+    assert result.output == "blastp from the image"
+    assert lookups == []  # no host resolution at all
+    assert str(seen["command"]).endswith("exec blastp -query reads.fa")
+
+
+def test_run_tool_applies_the_call_limits_in_the_container(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 2: memory_mb/disk_mb are the container's caps, not a claim.
+
+    The container run used to take only `policy.memory_mb` (4096 by default)
+    and had no file cap at all, while the result still reported the caller's
+    numbers as if they had bounded the run.
+    """
+    seen: dict[str, object] = {}
+
+    class _Executor:
+        def __init__(self, policy: SandboxPolicy) -> None:
+            self.policy = policy
+
+        def run_command(
+            self, command: str, timeout_s: float = 120, *, cwd: Path | None = None
+        ) -> SandboxResponse:
+            seen.update({"command": command, "memory_mb": self.policy.memory_mb})
+            return SandboxResponse(output="ok", exit_code=0)
+
+    monkeypatch.setattr("loom.agent.tools.run_tool.DockerExecutor", _Executor)
+    cli = CliTools(
+        workspace=workspace,
+        policy=SandboxPolicy(workspace=workspace, read_roots=(workspace,), backend="container"),
+    )
+
+    result = cli.run_tool(
+        {"tool": "seqkit", "args": ["stats", "reads.fq"], "memory_mb": 512, "disk_mb": 7}
+    )
+
+    assert result.ok, result.error
+    # docker run --memory 512m, not the policy default 4096.
+    assert seen["memory_mb"] == 512
+    # RLIMIT_FSIZE inside the container's bash: 7 MiB in 1024-byte blocks.
+    assert str(seen["command"]).startswith("ulimit -f 7168 ")
+    assert str(seen["command"]).endswith("exec seqkit stats reads.fq")
+    # The journal keeps the bare command, not the limit wrapper.
+    assert result.data["command"] == "seqkit stats reads.fq"
+    assert result.data["memory_mb"] == 512
+    assert result.data["disk_mb"] == 7
+
+
+def test_run_tool_reports_a_missing_binary_from_the_container(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A binary the image lacks is the same structured refusal as on the host."""
+
+    class _Executor:
+        def __init__(self, policy: SandboxPolicy) -> None:
+            self.policy = policy
+
+        def run_command(
+            self, command: str, timeout_s: float = 120, *, cwd: Path | None = None
+        ) -> SandboxResponse:
+            return SandboxResponse(output="bash: line 1: blastp: command not found", exit_code=127)
+
+    monkeypatch.setattr("loom.agent.tools.run_tool.DockerExecutor", _Executor)
+    cli = CliTools(
+        workspace=workspace,
+        policy=SandboxPolicy(workspace=workspace, read_roots=(workspace,), backend="container"),
+    )
+
+    result = cli.run_tool({"tool": "blastp", "args": ["-query", "reads.fa"]})
+
+    assert result.ok is False
+    assert result.error_code == "tool_not_found"
+    assert "sandbox image" in (result.error or "")
+    assert result.data["exit_code"] == 127
 
 
 def _call_name(node: ast.Call) -> str:

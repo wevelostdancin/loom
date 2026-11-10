@@ -12,6 +12,9 @@ The binary runs under the same platform sandbox as bash (the shell.py seam:
 sandbox-exec/bwrap over the session's read roots and no network, or the docker
 backend), so the allowlist is not a way around the shell boundary: an
 allowlisted binary reads no more and reaches no further than `bash -c` would.
+The container backend also resolves the binary in the image (never on the host)
+and carries the call's memory/disk caps into the container, so the two backends
+honour one contract.
 
 The full command line reaches the run journal (the shell.py contract: the call
 arguments carry it, and the durable journal renders them as a ``command:`` line).
@@ -35,6 +38,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import IO, Any
 
@@ -269,17 +273,6 @@ class CliTools:
                 ),
                 data={"tool": name},
             )
-        binary = shutil.which(name)
-        if binary is None:
-            return ToolResult(
-                ok=False,
-                error_code=TOOL_NOT_FOUND,
-                error=(
-                    f"run_tool: {name} is not installed in this environment; "
-                    "env_info lists what is available"
-                ),
-                data={"tool": name},
-            )
         timeout_s = _bounded(args.get("timeout_s"), DEFAULT_TIMEOUT_S, 1, MAX_TIMEOUT_S)
         memory_mb = _bounded(args.get("memory_mb"), DEFAULT_MEMORY_MB, 64, MAX_MEMORY_MB)
         disk_mb = _bounded(args.get("disk_mb"), DEFAULT_DISK_MB, 1, MAX_DISK_MB)
@@ -293,7 +286,23 @@ class CliTools:
             "disk_mb": disk_mb,
         }
         if self._policy is not None and self._policy.backend == "container":
-            return self._run_container(self._policy, command, timeout_s, data)
+            # The binary lives in the sandbox image: resolving it here would
+            # refuse a tool only the image has and run the host copy of one the
+            # image lacks, while `bash` always uses the image's PATH.
+            return self._run_container(
+                self._policy, name, command, timeout_s, memory_mb, disk_mb, data
+            )
+        binary = shutil.which(name)
+        if binary is None:
+            return ToolResult(
+                ok=False,
+                error_code=TOOL_NOT_FOUND,
+                error=(
+                    f"run_tool: {name} is not installed in this environment; "
+                    "env_info lists what is available"
+                ),
+                data={"tool": name},
+            )
         # The same platform sandbox as bash (shell.py): read roots, no network,
         # a private HOME/TMPDIR. Without a policy (a bare CliTools in a test)
         # the legacy unwrapped launch is kept.
@@ -376,21 +385,41 @@ class CliTools:
         )
 
     def _run_container(
-        self, policy: SandboxPolicy, command: str, timeout_s: int, data: dict[str, Any]
+        self,
+        policy: SandboxPolicy,
+        name: str,
+        command: str,
+        timeout_s: int,
+        memory_mb: int,
+        disk_mb: int,
+        data: dict[str, Any],
     ) -> ToolResult:
         """Run the invocation inside the docker sandbox (the bash backend contract).
 
         The argv is shell-quoted by :func:`shlex.join` before it reaches the
         container's `bash -c`, so an argument stays one literal argument; the
         container itself carries the boundary (--network none, the workspace
-        mount, read-only roots). A missing docker is a failure, never a host
-        fallback -- the same rule as `bash`.
+        mount, read-only roots). The binary is whatever the image has: it is
+        never resolved on this host, exactly like `bash`.
+
+        The call's own caps reach the container too: `memory_mb` through the
+        policy the executor reads (`docker run --memory`), `disk_mb` as
+        RLIMIT_FSIZE in the container's bash -- the same limit the host path
+        sets, and the only file cap `run_command` can carry. A missing docker is
+        a failure, never a host fallback -- the same rule as `bash`.
         """
         started = time.monotonic()
         payload = {**data, "sandboxed": True}
+        # bash counts ulimit -f in 1024-byte blocks; a refused ulimit must fail
+        # the run instead of executing the tool unbounded.
+        docker_command = (
+            f"ulimit -f {disk_mb * 1024} || "
+            f"{{ echo 'run_tool: cannot apply disk_mb={disk_mb}' >&2; exit 1; }}; "
+            f"exec {command}"
+        )
         try:
-            response = DockerExecutor(policy).run_command(
-                command, timeout_s=timeout_s, cwd=self._workspace
+            response = DockerExecutor(replace(policy, memory_mb=memory_mb)).run_command(
+                docker_command, timeout_s=timeout_s, cwd=self._workspace
             )
         except SandboxStartError as exc:
             return ToolResult(
@@ -412,12 +441,23 @@ class CliTools:
                 data=payload,
             )
         if response.exit_code != 0:
+            error_code = None
+            error = f"run_tool: exit code {response.exit_code}\n{text}".rstrip()
+            if response.exit_code == 127:
+                # bash's "command not found": the image, not the host, is the
+                # environment, so say so instead of leaving a bare 127.
+                error_code = TOOL_NOT_FOUND
+                error = (
+                    f"run_tool: {name} is not installed in the sandbox image "
+                    f"(LOOM_SANDBOX_IMAGE); the image's PATH decides\n{text}"
+                ).rstrip()
             return ToolResult(
                 ok=False,
                 output=text,
                 summary=f"run_tool: {command} (exit {response.exit_code}, {elapsed:.1f}s)",
-                error=f"run_tool: exit code {response.exit_code}\n{text}".rstrip(),
+                error=error,
                 data=payload,
+                error_code=error_code,
             )
         return ToolResult(
             ok=True,
