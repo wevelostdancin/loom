@@ -64,6 +64,10 @@ EXCLUDE_DIRS = {
     ".uv-cache",
     "uv-cache",
     ".loom-index",
+    ".worktrees",
+    ".superpowers",
+    "playwright-report",
+    "test-results",
     ".DS_Store",
 }
 EXTS = {".py", ".ts", ".tsx", ".js", ".jsx", ".md", ".sql", ".yml", ".yaml", ".toml"}
