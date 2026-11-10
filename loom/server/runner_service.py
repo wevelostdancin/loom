@@ -3128,13 +3128,16 @@ class SessionRunnerService:
         # reproducibility verdict. The answer and the tool chain are the
         # deliverable; the report belongs to a pipeline run.
         if not facts.analysis_performed:
+            # §8.4: the stop states what this session attached, so nothing it
+            # found disappears without a trace -- and it must land BEFORE the
+            # terminal frame: the SPA stops reading the stream on done, so a
+            # summary published after it is never rendered live.
+            self._record_attachment_summary(session_id)
             self.events.publish(
                 session_id,
                 "done",
                 {"status": "done", "analysis": False, "final": result.final},
             )
-            # §8.4: the stop states what this session attached, so nothing it
-            # found disappears without a trace.
             self._stop_session(session_id, "done")
             self._cleanup_session(session_id)
             return
@@ -3182,10 +3185,13 @@ class SessionRunnerService:
             self._cleanup_session(session_id)
             return
         self._publish_accept_warnings(session_id)
+        # §8.4: the stop states what this session attached to the corpus, and
+        # it is published before the terminal frame -- a live SSE client stops
+        # reading on done and would never render a summary sent after it.
+        self._record_attachment_summary(session_id)
         self.events.publish(
             session_id, "done", {"status": "done", "analysis": True, "final": result.final}
         )
-        # §8.4: the stop states what this session attached to the corpus.
         self._stop_session(session_id, "done")
         self._cleanup_session(session_id)
 

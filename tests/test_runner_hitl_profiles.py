@@ -330,6 +330,44 @@ def test_session_close_records_the_attachment_summary(
     assert rows[-1].content == f"{CORPUS_SUMMARY_PREFIX}{text}"
 
 
+def test_the_summary_reaches_a_live_stream_before_done(
+    make_harness: MakeHarness,
+) -> None:
+    """§8.4: the summary is published BEFORE the terminal frame, not after it.
+
+    The SPA stops reading the SSE stream on ``done`` (``webapp/src/lib/sse.ts``
+    finishes the connection there and the journal is not refetched), so a
+    summary published after the terminal frame reaches only a client that
+    reopens the session: the live one never renders it. The live queue below
+    is exactly what the SSE generator reads, and the HTTP stream is the same
+    journal in seq order.
+    """
+    harness = make_harness()
+    session_id = harness.session("summary-live", agent_mode="auto")
+    _attach_script(harness, session_id)
+    _seed_transcript(harness, session_id)
+    live = harness.service.events.subscribe(session_id)
+    try:
+        harness.drive(session_id)
+    finally:
+        harness.service.events.unsubscribe(session_id, live)
+
+    live_kinds: list[str] = []
+    while not live.empty():
+        live_kinds.append(live.get_nowait().kind)
+    assert "corpus_summary" in live_kinds, "the live stream never carried the summary"
+    assert "done" in live_kinds
+    assert live_kinds.index("corpus_summary") < live_kinds.index("done")
+
+    # The endpoint replays the same order: the seq is assigned on publish.
+    body = harness.client.get(f"/sessions/{session_id}/events").text
+    stream_kinds = [
+        line.removeprefix("event: ") for line in body.splitlines() if line.startswith("event: ")
+    ]
+    assert stream_kinds.count("corpus_summary") == 1
+    assert stream_kinds.index("corpus_summary") < stream_kinds.index("done")
+
+
 def test_the_summary_is_written_to_the_topic(make_harness: MakeHarness) -> None:
     """§8.4: the summary lands in the topic, not only in the session journal."""
     harness = make_harness()
