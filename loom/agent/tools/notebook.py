@@ -15,14 +15,17 @@ deterministic, spec §7.2) and ``%sh``/``!`` would leave the contour.
 
 from __future__ import annotations
 
+import ast
 import atexit
 import hashlib
 import logging
+import math
 import re
 import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from queue import Empty
 from typing import Any, Literal
@@ -56,6 +59,16 @@ MAX_SOURCE_CHARS = 4_000
 
 #: How much stdout notebook_run echoes into its own answer (the artifact has it all).
 MAX_OUTPUT_CHARS = 4_000
+
+#: Overall cap on what one notebook_read echoes back, like files.read's 20k:
+#: clipping each cell alone still pours N cells into the model's context.
+MAX_READ_CHARS = 20_000
+
+#: How much of a cell's last expression value the notebook keeps.
+MAX_RESULT_CHARS = 8_000
+
+#: Prefix the sandbox echoes before the repr of a cell's last expression.
+_DISPLAY_MARKER = "__loom_execute_result_9f2c__:"
 
 #: Kernel magic or shell escape at the start of a line (``%pip``, ``%%bash``, ``!ls``).
 _MAGIC = re.compile(r"^\s*(%{1,2}[\w.]+|!\S+)", re.MULTILINE)
@@ -140,6 +153,69 @@ def _budget_seconds(budget: Budget) -> float | None:
     return None
 
 
+@dataclass(frozen=True)
+class _CellRun:
+    """One cell's sandbox result and the value its last expression produced."""
+
+    result: ExecutionResult
+    execute_result: str | None = None
+
+
+def _wrap_for_display(code: str) -> str:
+    """Hand the sandbox a cell whose last expression's value comes back.
+
+    The worker exec()s what it is given, and exec() discards the value of an
+    expression statement: ``df.head()`` on the last line would vanish from the
+    record. This wrapper splits the cell the way IPython does — the statements
+    run with exec(), the final expression with eval() — and echoes its repr
+    behind a marker the tool turns into an ``execute_result`` output. Both
+    compiled units keep the cell's own line numbers, so a traceback still
+    points at the line the user wrote. A cell that is not plain Python is sent
+    unchanged and fails exactly as before.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code
+    if not tree.body or not isinstance(tree.body[-1], ast.Expr):
+        return code
+    return (
+        "\n".join(
+            (
+                "import ast as __loom_ast",
+                f"__loom_source = {code!r}",
+                "__loom_tree = __loom_ast.parse(__loom_source)",
+                "__loom_last = __loom_tree.body.pop()",
+                "exec(compile(__loom_tree, '<cell>', 'exec'), globals())",
+                "__loom_value = eval(",
+                "    compile(__loom_ast.Expression(__loom_last.value), '<cell>', 'eval'), globals()",
+                ")",
+                "__loom_text = None if __loom_value is None else repr(__loom_value)",
+                f"__loom_limit = {MAX_RESULT_CHARS}",
+                "if __loom_text is not None and len(__loom_text) > __loom_limit:",
+                "    __loom_text = (",
+                "        __loom_text[:__loom_limit]",
+                "        + f'\\n[... {len(__loom_text) - __loom_limit} more characters]'",
+                "    )",
+                "del __loom_value, __loom_last, __loom_tree, __loom_source, __loom_ast, __loom_limit",
+                "if __loom_text is not None:",
+                f"    print({_DISPLAY_MARKER!r} + __loom_text)",
+                "del __loom_text",
+            )
+        )
+        + "\n"
+    )
+
+
+def _split_display(output: str) -> tuple[str, str | None]:
+    """Take the display marker's payload out of the sandbox stdout."""
+    index = output.rfind(_DISPLAY_MARKER)
+    if index < 0:
+        return output, None
+    display = output[index + len(_DISPLAY_MARKER) :].strip("\n")
+    return output[:index].rstrip("\n"), display or None
+
+
 class _Channel:
     """A message queue shaped like a jupyter_client channel.
 
@@ -172,7 +248,7 @@ class _SandboxKernelClient:
 
     allow_stdin = False
 
-    def __init__(self, run: Callable[[str], ExecutionResult]) -> None:
+    def __init__(self, run: Callable[[str], _CellRun]) -> None:
         self._run = run
         self.shell_channel = _Channel()
         self.iopub_channel = _Channel()
@@ -225,7 +301,8 @@ class _SandboxKernelClient:
         self.iopub_channel.put(
             _message("execute_input", msg_id, {"code": code, "execution_count": count})
         )
-        result = self._result(code)
+        cell = self._result(code)
+        result = cell.result
         if result.output:
             self.iopub_channel.put(
                 _message("stream", msg_id, {"name": "stdout", "text": result.output})
@@ -236,6 +313,18 @@ class _SandboxKernelClient:
                     "display_data",
                     msg_id,
                     {"data": {"image/png": _png_payload(plot)}, "metadata": {}, "transient": {}},
+                )
+            )
+        if cell.execute_result is not None:
+            self.iopub_channel.put(
+                _message(
+                    "execute_result",
+                    msg_id,
+                    {
+                        "data": {"text/plain": cell.execute_result},
+                        "metadata": {},
+                        "execution_count": count,
+                    },
                 )
             )
         reply: dict[str, Any]
@@ -264,13 +353,13 @@ class _SandboxKernelClient:
         self.shell_channel.put(_message("execute_reply", msg_id, reply))
         return msg_id
 
-    def _result(self, code: str) -> ExecutionResult:
+    def _result(self, code: str) -> _CellRun:
         """One cell's execution; a sandbox seam bug is a cell error, not a crash."""
         try:
             return self._run(code)
         except Exception as exc:  # the tool contract: never raise
             logger.exception("notebook cell execution failed")
-            return ExecutionResult(output="", exit_code=1, error=f"Error: {exc}")
+            return _CellRun(ExecutionResult(output="", exit_code=1, error=f"Error: {exc}"))
 
 
 class _SandboxKernelManager:
@@ -467,9 +556,27 @@ class NotebookTools:
                     f"cell {indexes[0]} is out of range (0..{len(notebook.cells) - 1})"
                 )
         relative = self._relative(path)
-        lines = [f"{relative}: {len(notebook.cells)} cell(s), nbformat {notebook.nbformat}"]
-        for index in indexes:
-            lines.extend(self._render_cell(index, notebook.cells[index]))
+        header = f"{relative}: {len(notebook.cells)} cell(s), nbformat {notebook.nbformat}"
+        lines = [header]
+        used = len(header)
+        shown = 0
+        for position, index in enumerate(indexes):
+            block = self._render_cell(index, notebook.cells[index])
+            text = "\n".join(block)
+            if used + 1 + len(text) > MAX_READ_CHARS:
+                if position == 0:
+                    # One huge cell still needs an answer: clip it and say so.
+                    lines.append(_clip(text, max(1, MAX_READ_CHARS - used - 1)))
+                    shown = 1
+                break
+            lines.extend(block)
+            used += 1 + len(text)
+            shown += 1
+        if shown < len(indexes):
+            lines.append(
+                f"... {len(indexes) - shown} more cell(s) not shown (a notebook_read is "
+                f"capped at {MAX_READ_CHARS} characters; read one cell with cell=<index>)"
+            )
         return ToolResult(
             ok=True,
             output="\n".join(lines),
@@ -544,7 +651,10 @@ class NotebookTools:
 
         context = self._context(path)
         timeout_s = self._timeout()
-        client = _SandboxKernelClient(lambda code: self._execute_cell(context, code, timeout_s))
+        # One run, one deadline: every cell gets what is left of it, so a
+        # notebook of N cells cannot burn N times the session's wall clock.
+        deadline = time.monotonic() + timeout_s
+        client = _SandboxKernelClient(lambda code: self._execute_cell(context, code, deadline))
         notebook_client = NotebookClient(
             notebook,
             # Deliberately not a jupyter_client KernelManager: this manager
@@ -573,23 +683,31 @@ class NotebookTools:
         stdout = "\n".join(
             str(output.get("text") or "") for output in self._outputs(notebook, indexes, "stream")
         ).strip()
+        results = len(self._outputs(notebook, indexes, "execute_result"))
         figures = len(self._outputs(notebook, indexes, "display_data"))
         attached: tuple[str, ...] = ()
-        if stdout or figures or errors:
-            attached = self._attach(
+        attach_error: str | None = None
+        if stdout or results or figures or errors:
+            attached, attach_error = self._attach(
                 run_id=run_id,
                 relative=relative,
                 artifact_key=artifact_key,
                 digest=digest,
-                text=self._note_text(relative, indexes, stdout, figures, errors),
+                text=self._note_text(relative, indexes, stdout, results, figures, errors),
             )
         lines = [f"ran {len(indexes)} code cell(s) of {relative} (run {run_id})"]
         if stdout:
             lines.append(_clip(stdout, MAX_OUTPUT_CHARS))
+        if results:
+            lines.append(f"{results} cell result(s) written into the notebook")
         if figures:
             lines.append(f"{figures} figure(s) written into the notebook")
         if errors:
             lines.append(f"{len(errors)} cell(s) failed")
+        if attach_error:
+            # §8.4: a run whose record could not reach the corpus says so
+            # instead of looking like a run that had nothing to attach.
+            lines.append(f"corpus attachment failed: {attach_error}")
         first_error = str(errors[0].get("evalue") or "") if errors else None
         return ToolResult(
             ok=not errors,
@@ -599,6 +717,7 @@ class NotebookTools:
             summary=(
                 f"notebook_run: {relative}, {len(indexes)} cell(s),"
                 f" {len(attached)} corpus attachment(s)"
+                + ("; corpus attachment failed" if attach_error else "")
             ),
             data={
                 "path": relative,
@@ -607,6 +726,7 @@ class NotebookTools:
                 "artifact": artifact_key,
                 "sha256": digest,
                 "attached": list(attached),
+                "attach_error": attach_error,
             },
             artifacts=(artifact_key,),
             run_id=run_id,
@@ -614,13 +734,35 @@ class NotebookTools:
 
     # -- execution -------------------------------------------------------------
 
-    def _execute_cell(
-        self, context: ExecutionContext, code: str, timeout_s: float
-    ) -> ExecutionResult:
-        """One cell in the notebook's persistent sandbox namespace."""
+    def _execute_cell(self, context: ExecutionContext, code: str, deadline: float) -> _CellRun:
+        """One cell in the notebook's persistent sandbox namespace.
+
+        The cell is granted the run's remaining wall clock, never the whole cap
+        again; past the deadline it does not start at all and the notebook
+        records why.
+        """
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _CellRun(
+                ExecutionResult(
+                    output="",
+                    exit_code=1,
+                    error=(
+                        "Error: the notebook run timed out before this cell could start "
+                        "(the run deadline was reached)"
+                    ),
+                )
+            )
+        timeout_s = math.ceil(max(1.0, min(self._timeout_s, remaining)))
         # Figures belong to the cell that drew them, not to the next one.
         context.plots.clear()
-        return execute(code, timeout_s=int(timeout_s), context=context)
+        result = execute(_wrap_for_display(code), timeout_s=timeout_s, context=context)
+        if result.error is not None:
+            return _CellRun(result)
+        output, display = _split_display(result.output)
+        if display is not None:
+            result = replace(result, output=output)
+        return _CellRun(result, display)
 
     def _context(self, path: Path) -> ExecutionContext:
         context = self._contexts.get(path)
@@ -664,6 +806,7 @@ class NotebookTools:
         relative: str,
         indexes: list[int],
         stdout: str,
+        results: int,
         figures: int,
         errors: list[Any],
     ) -> str:
@@ -671,6 +814,8 @@ class NotebookTools:
         parts = [f"notebook {relative}: ran {len(indexes)} code cell(s)"]
         if stdout:
             parts.append(f"stdout: {_clip(stdout, 1_200)}")
+        if results:
+            parts.append(f"{results} cell result(s)")
         if figures:
             parts.append(f"{figures} figure(s)")
         if errors:
@@ -685,12 +830,12 @@ class NotebookTools:
         artifact_key: str,
         digest: str,
         text: str,
-    ) -> tuple[str, ...]:
-        """Attach Algorithm + ExperimentNote; without a store the run stands alone."""
+    ) -> tuple[tuple[str, ...], str | None]:
+        """Attach Algorithm + ExperimentNote; report a miss instead of hiding it."""
         if self._corpus is None or self._artifacts is None:
-            return ()
+            return (), None
         try:
-            return attach_notebook_run(
+            attached = attach_notebook_run(
                 self._corpus,
                 session_id=self._session_id,
                 notebook=relative,
@@ -699,9 +844,10 @@ class NotebookTools:
                 run_id=run_id,
                 text=text,
             )
-        except Exception:  # a corpus miss costs the attachment, not the run
+        except Exception as exc:  # a corpus miss costs the attachment, not the run
             logger.exception("notebook run %s: corpus attachment failed", run_id)
-            return ()
+            return (), _clip(f"{type(exc).__name__}: {exc}", 300)
+        return attached, None
 
     # -- files -----------------------------------------------------------------
 
