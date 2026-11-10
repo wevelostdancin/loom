@@ -13,6 +13,7 @@ import os
 import select
 import subprocess
 import sys
+import textwrap
 import time
 from pathlib import Path
 from typing import Any
@@ -107,6 +108,100 @@ def test_pip_and_sh_magics_still_blocked(tmp_path: Path) -> None:
     spawn = execute("import subprocess\nsubprocess.run(['ls'])", context=context)
     assert spawn.exit_code == 1
     assert "operation is blocked" in (spawn.error or "")
+
+
+def test_preloaded_packages_work_after_the_blocked_module_purge(tmp_path: Path) -> None:
+    """The preload drops blocked modules from the cache; the stack must still work.
+
+    The purge exists so user code cannot import ``multiprocessing``/``urllib``
+    just because scikit-learn pulled them in transitively. Installed library
+    code keeps importing them lazily, so every configured package has to stay
+    fully usable *after* the purge — this is the regression the unit-level
+    ``'duckdb' in sys.modules`` assertions cannot see.
+    """
+    context = _context(tmp_path)
+
+    result = execute(
+        textwrap.dedent(
+            """
+            import duckdb
+            assert duckdb.connect().execute("select 40 + 2").fetchone() == (42,)
+
+            import numpy as np
+            import pandas as pd
+            frame = pd.DataFrame({"group": [1, 1, 2], "value": [1, 2, 3]})
+            assert frame.groupby("group")["value"].sum().to_dict() == {1: 3, 2: 3}
+
+            from scipy import stats
+            assert float(stats.norm.cdf(0.0)) == 0.5
+            assert abs(float(stats.ttest_ind([1, 2, 3], [4, 5, 6]).statistic) + 3.674) < 1e-2
+
+            from sklearn.linear_model import LogisticRegression
+            features = np.array([[0.0], [1.0], [2.0], [3.0]])
+            labels = np.array([0, 0, 1, 1])
+            model = LogisticRegression().fit(features, labels)
+            assert model.predict([[0.5], [2.5]]).tolist() == [0, 1]
+
+            import statsmodels.api as sm
+            design = sm.add_constant(np.arange(10.0))
+            fit = sm.OLS(np.arange(10.0) * 2, design).fit()
+            assert abs(float(fit.params[1]) - 2.0) < 1e-9
+
+            print("stack-ok")
+            """
+        ).strip(),
+        context=context,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "stack-ok" in result.output
+
+
+def test_user_code_cannot_import_blocked_modules(tmp_path: Path) -> None:
+    """The preload must not widen the importable surface for user code."""
+    context = _context(tmp_path)
+
+    for name in ("asyncio", "multiprocessing", "socket", "urllib"):
+        result = execute(f"import {name}", context=context)
+        assert result.exit_code == 1, name
+        assert f"module is blocked: {name}" in (result.error or ""), name
+
+
+def test_a_library_lazy_import_does_not_reopen_the_block(tmp_path: Path) -> None:
+    """A cache entry a package leaves behind must not become user code's entry.
+
+    ``sklearn.linear_model`` imports ``multiprocessing.connection`` lazily, which
+    the purge removed from the cache. That import is allowed (library code), but
+    the resulting cache hit must not make ``import multiprocessing`` work for the
+    user code that triggered the package.
+    """
+    context = _context(tmp_path)
+
+    blocked = execute("import sklearn.linear_model\nimport multiprocessing", context=context)
+    assert blocked.exit_code == 1
+    assert "module is blocked: multiprocessing" in (blocked.error or "")
+
+    # The package itself is unaffected by the rejected user import.
+    usable = execute("import sklearn.linear_model\nprint('sklearn-ok')", context=context)
+    assert usable.exit_code == 0, usable.output
+    assert "sklearn-ok" in usable.output
+
+
+def test_each_execution_starts_without_blocked_modules_cached(tmp_path: Path) -> None:
+    """Blocked modules a previous execution cached are gone before the next one."""
+    context = _context(tmp_path)
+
+    first = execute("import sklearn.linear_model\nprint('loaded')", context=context)
+    assert first.exit_code == 0, first.output
+
+    second = execute(
+        "import sys\n"
+        "names = ('asyncio', 'multiprocessing', 'socket', 'urllib')\n"
+        "print(sorted(name for name in names if name in sys.modules))",
+        context=context,
+    )
+    assert second.exit_code == 0, second.output
+    assert second.output.strip() == "[]"
 
 
 def test_sandbox_packages_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
