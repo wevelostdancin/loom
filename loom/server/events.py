@@ -54,6 +54,9 @@ EVENT_KINDS = (
     "recovery_adopted",
     "recovery_resumed",
     "recovery_hitl",
+    # The closing attachment summary of an agent session (spec §8.4): what it
+    # fixed in the corpus, or the explicit "не удалось зафиксировать" line.
+    "corpus_summary",
 )
 
 #: Seconds between store polls for subscribers without a live queue.

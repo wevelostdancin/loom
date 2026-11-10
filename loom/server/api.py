@@ -98,7 +98,7 @@ from loom.server.auth import (
 from loom.server.events import format_sse
 from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
 from loom.server.pilot import build_pilot_public_router, build_pilot_router
-from loom.server.runner_service import STEERABLE_STATUSES, SessionRunnerService
+from loom.server.runner_service import STEERABLE_STATUSES, SessionRunnerService, _agent_mode_of
 from loom.server.store import SessionStore
 from loom.server.update import (
     UpdateCheck,
@@ -529,6 +529,22 @@ class SteerResponse(BaseModel):
     """The message is queued: it becomes a user turn at the next step."""
 
     queued: bool = True
+
+
+class HitlToggleRequest(BaseModel):
+    """Mid-session HITL preset switch (spec §3.2): ask per step or not."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    profile: Literal["smart", "manual"]
+
+
+class HitlToggleResponse(BaseModel):
+    """The session after the switch: the run mode plus its HITL preset."""
+
+    session_id: str
+    agent_mode: str
+    hitl_profile: str
 
 
 class RewindResponse(BaseModel):
@@ -2024,6 +2040,42 @@ def create_app(
             "rewound to the last user turn",
         )
         return RewindResponse(status=status)
+
+    @app.patch(
+        "/sessions/{session_id}/hitl",
+        response_model=HitlToggleResponse,
+        dependencies=secure,
+    )
+    async def set_hitl_profile(session_id: str, request: HitlToggleRequest) -> HitlToggleResponse:
+        """Switch the HITL preset of an Auto session (spec §3.2).
+
+        The fact is written immediately and a running drive reads it at every
+        step boundary, so the switch applies from the next step. Explore runs
+        the free preset by definition: there is nothing to toggle, so the call
+        is refused instead of silently ignored.
+        """
+        session = _get_session(app, session_id)
+        agent_mode = _agent_mode_of(session)
+        if agent_mode == "explore":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "explore sessions run the free HITL profile; "
+                    "the toggle applies to Auto sessions"
+                ),
+            )
+        app.state.store.set_fact(session_id, "hitl_profile", {"profile": request.profile})
+        app.state.store.add_audit(
+            app.state.config.actor,
+            "session.hitl",
+            session_id,
+            f"profile={request.profile}",
+        )
+        return HitlToggleResponse(
+            session_id=session_id,
+            agent_mode=agent_mode,
+            hitl_profile=request.profile,
+        )
 
     # -- goals / todos / schedules (Task 6a, spec §2.4) -----------------------
 

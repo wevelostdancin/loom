@@ -44,7 +44,10 @@ from typing import Any, Concatenate, ParamSpec, TypeVar
 
 __all__ = [
     "AGENT_MODES",
+    "AGENT_MODE_ALIASES",
     "FACT_KINDS",
+    "HITL_PROFILE_FACT",
+    "MODE_HITL_PROFILES",
     "SCHEMA_VERSION",
     "SESSION_RUNTIMES",
     "SESSION_STATUSES",
@@ -115,9 +118,21 @@ SCHEMA_VERSION = 4
 _MAX_READERS = 8
 
 #: Run modes the operator can pick for a session (docs/agent-auto.md §4, §10):
-#: auto walks the whole task, manual stops after every step, explore is the
-#: gated path where the human confirms the pipeline before compute.
-AGENT_MODES = frozenset({"auto", "manual", "explore"})
+#: auto walks the whole task, explore is the research path. The old "manual"
+#: mode is no longer a mode: it is Auto plus the manual HITL preset (spec §3.2).
+AGENT_MODES = frozenset({"auto", "explore"})
+
+#: Legacy mode values and the mode they now read as. A row that still carries
+#: one is never rewritten: reading it through :func:`_agent_mode_of` aliases it.
+AGENT_MODE_ALIASES = {"manual": "auto"}
+
+#: Session fact kind carrying the HITL preset of a run (spec §3.2, §5.4). The
+#: operator's toggle writes it mid-session; a drive reads it at every step.
+HITL_PROFILE_FACT = "hitl_profile"
+
+#: The HITL preset each run mode selects (spec §5.4). ``auto`` is the smart
+#: default, ``manual`` the legacy per-step mode, ``explore`` runs free.
+MODE_HITL_PROFILES = {"auto": "smart", "manual": "manual", "explore": "free"}
 
 #: Memory kinds (spec §1.3 + scientific memory): what the agent keeps between sessions.
 MEMORY_KINDS = frozenset(
@@ -186,6 +201,9 @@ FACT_KINDS = frozenset(
         # Task 2: the research topic a session belongs to (spec §4.1). Append-
         # only, so moving a session keeps the previous link readable.
         "topic_id",
+        # Task 9: the HITL preset of the run (spec §3.2). The old "manual" run
+        # mode is stored here, so the mode column stays auto.
+        "hitl_profile",
     }
 )
 
@@ -1080,6 +1098,11 @@ class SessionStore:
             raise ValueError(
                 f"invalid runtime {runtime!r}: expected one of {sorted(SESSION_RUNTIMES)}"
             )
+        # The legacy "manual" mode is Auto plus the manual preset: the column
+        # stays auto and the preset is a fact (spec §3.2), so a response can
+        # report {agent_mode: "auto", hitl_profile: "manual"}.
+        requested_mode = str(agent_mode or "").strip().lower()
+        run_mode = AGENT_MODE_ALIASES.get(requested_mode, requested_mode)
         now = _now()
         with self._lock:
             self._conn.execute(
@@ -1101,11 +1124,15 @@ class SessionStore:
                     data_dir,
                     actor,
                     pipeline_name,
-                    agent_mode,
+                    run_mode,
                     runtime,
                 ),
             )
             self._commit()
+        if requested_mode in AGENT_MODE_ALIASES:
+            self.set_fact(
+                session_id, HITL_PROFILE_FACT, {"profile": MODE_HITL_PROFILES[requested_mode]}
+            )
 
     def get_session(self, session_id: str) -> dict | None:
         """Return the session row as a dict, or ``None`` if unknown."""
@@ -1910,19 +1937,28 @@ class SessionStore:
 
     @_rollback_on_error
     def set_agent_mode(self, session_id: str, agent_mode: str) -> None:
-        """Fix the run mode of a still-pending session (docs/agent-auto.md §4)."""
-        if agent_mode not in AGENT_MODES:
+        """Fix the run mode of a still-pending session (docs/agent-auto.md §4).
+
+        The legacy ``manual`` mode is accepted as an alias: it is written as
+        Auto plus the manual HITL preset fact (spec §3.2), never as a mode. An
+        explicit mode also refreshes the preset fact, so re-picking Auto after
+        a manual run does not leave the per-step pause behind.
+        """
+        requested = str(agent_mode or "").strip().lower()
+        run_mode = AGENT_MODE_ALIASES.get(requested, requested)
+        if run_mode not in AGENT_MODES:
             raise ValueError(
                 f"invalid agent mode {agent_mode!r}: expected one of {sorted(AGENT_MODES)}"
             )
         with self._lock:
             cursor = self._conn.execute(
                 "UPDATE sessions SET agent_mode = ?, updated_at = ? WHERE session_id = ?",
-                (agent_mode, _now(), session_id),
+                (run_mode, _now(), session_id),
             )
             self._commit()
         if cursor.rowcount == 0:
             raise ValueError(f"unknown session: {session_id}")
+        self.set_fact(session_id, HITL_PROFILE_FACT, {"profile": MODE_HITL_PROFILES[requested]})
 
     @_rollback_on_error
     def set_pipeline_name(self, session_id: str, pipeline_name: str) -> None:

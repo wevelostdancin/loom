@@ -230,6 +230,7 @@ never makes it selectable automatically; approval and promotion are two separate
 | POST | `/sessions` | create a session → `{"session_id"}` (`201`) |
 | POST | `/sessions/{id}/task` | submit `task_text` or `analysis_yaml`; enqueues the session |
 | POST | `/sessions/{id}/messages` | follow-up turn of a finished agent session: `{"task_text": "..."}` |
+| PATCH | `/sessions/{id}/hitl` | switch the HITL preset mid-session: `{"profile": "smart"\|"manual"}` |
 | GET | `/sessions` | session browser: `status`, `q`, `limit`, `offset` → `items` + `total` |
 | GET | `/sessions/{id}` | session header in one call: pending, verdict, cost, artifacts, `last_seq` |
 | GET | `/sessions/{id}/state` | cheap status + `last_seq` poll (reconnect cursor) |
@@ -271,6 +272,20 @@ exactly one of:
 
 The selector path is driven by `pipeline: null` in the manifest **plus** `task_text`; the task is not a
 YAML field. Invalid manifests are rejected synchronously with `422`.
+
+### Agent run mode and the HITL preset
+
+`agent_mode` is the run mode: `auto` (the agent works on its own) or `explore` (the research path).
+The old `manual` mode is no longer a mode — it is Auto plus the `manual` HITL preset, so an
+`agent_mode: "manual"` input is stored as Auto with the preset in the `hitl_profile` session fact.
+Session responses carry both values (`{"agent_mode": "auto", "hitl_profile": "manual"}`), and a legacy
+row whose `agent_mode` column still says `manual` reads the same way without a migration.
+
+`PATCH /sessions/{id}/hitl` switches the preset of an Auto session while it runs: the fact is written
+immediately and a drive reads it at every step boundary, so the change applies from the next step.
+`smart` (the default) asks only when the agent is genuinely blocked; `manual` stops after every step.
+Explore sessions run the `free` preset (no forced questions inside the workspace) and the route
+answers `400` for them.
 
 Session statuses: `pending`, `running`, `waiting_hitl`, `done`, `failed`, `cancelled`.
 

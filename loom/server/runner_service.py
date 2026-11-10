@@ -58,6 +58,7 @@ from loom.agent.output import (
     spill_dir,
 )
 from loom.agent.policy import (
+    HITL_PROFILES,
     ApprovalRequired,
     DiskBudget,
     PolicyDecision,
@@ -158,12 +159,21 @@ from loom.registry.loader import SCHEMA_VERSION, AnalysisSpec, PipelineSpec
 from loom.registry.references import ReferenceEntry
 from loom.runner.stream import TraceEvent, summarize_progress, tail_trace
 from loom.server.events import EventBus
-from loom.server.store import COMPUTE_PROVIDER, SESSION_RUNTIMES, SessionStore
+from loom.server.store import (
+    AGENT_MODE_ALIASES,
+    AGENT_MODES,
+    COMPUTE_PROVIDER,
+    HITL_PROFILE_FACT,
+    MODE_HITL_PROFILES,
+    SESSION_RUNTIMES,
+    SessionStore,
+)
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "SessionRunnerService",
+    "hitl_profile_name",
 ]
 
 #: Modes of a drive (see :meth:`SessionRunnerService._execute`).
@@ -292,6 +302,11 @@ _AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универ�
   полный текст статьи читается по PMC id (literature action=fulltext);
 - ask_user(questions) — задать оператору 1-4 вопроса, если без решения нельзя
   двигаться; варианты — в options, свободный ответ — без options.
+
+Ты свободен в исследовании: обязательной последовательности «профиль → план →
+вопросы» нет — исследуй свободно, фиксируй находки в корпус, строй планы, когда
+считаешь нужным, и задавай вопросы по своей инициативе, только когда без
+решения оператора нельзя двигаться дальше.
 
 Правила:
 - перед вызовом инструмента одной короткой фразой по-русски объясни, что и
@@ -432,19 +447,46 @@ def _grant_scope(tool: str, arguments: Mapping[str, Any]) -> str:
 
 
 def _agent_mode_of(session: Mapping[str, Any] | None, default: str = "auto") -> str:
-    """Run mode of one session (docs/agent-auto.md §4), deployment default otherwise."""
+    """Run mode of one session (docs/agent-auto.md §4), deployment default otherwise.
+
+    The legacy ``manual`` value reads as ``auto``: it is no longer a mode but
+    the manual HITL preset of Auto (spec §3.2), so no stored row is migrated.
+    """
     value = str((session or {}).get("agent_mode") or "").strip().lower()
-    return value if value in {"auto", "manual", "explore"} else default
+    value = AGENT_MODE_ALIASES.get(value, value)
+    default = AGENT_MODE_ALIASES.get(str(default or "").strip().lower(), default)
+    return value if value in AGENT_MODES else default
 
 
 def _hitl_profile_of(agent_mode: str) -> str:
-    """The autonomy preset of a run mode (spec §5.4).
+    """The autonomy preset a run mode selects (spec §5.4).
 
     Explore runs free; the legacy manual mode is the manual preset; Auto is
-    smart. Task 9 moves the preset to a session fact; until then the mode
-    decides.
+    smart. The session fact wins at drive time (see :func:`hitl_profile_name`).
     """
-    return {"explore": "free", "manual": "manual"}.get(agent_mode, "smart")
+    return MODE_HITL_PROFILES.get(agent_mode, "smart")
+
+
+def hitl_profile_name(
+    store: SessionStore,
+    session_id: str,
+    session: Mapping[str, Any] | None = None,
+) -> str:
+    """The HITL preset of one drive: the session fact, else the legacy run mode.
+
+    The operator's toggle writes the ``hitl_profile`` fact mid-session and a
+    drive reads it at every step boundary, so a switch applies from the next
+    step. A row created before the fact existed keeps its meaning: the legacy
+    ``manual`` column value still selects the manual preset, without a
+    migration or a write.
+    """
+    stored = store.get_fact(session_id, HITL_PROFILE_FACT) or {}
+    name = str(stored.get("profile") or "").strip().lower()
+    if name in HITL_PROFILES:
+        return name
+    if session is None:
+        session = store.get_session(session_id)
+    return _hitl_profile_of(str((session or {}).get("agent_mode") or "").strip().lower())
 
 
 def _stored_download_bytes(stored: Mapping[str, Any]) -> int:
@@ -2398,21 +2440,15 @@ class SessionRunnerService:
                 f"{task}\n\nКаталог данных не выбран. Workspace сессии: {workspace}.\n"
                 f"{self._data_roots_summary()}"
             )
-        agent_mode = _agent_mode_of(session, self.config.agent_mode)
-        # The autonomy preset of this run (spec §5.4): the mode picks it until
-        # Task 9 stores it as a session fact.
+        # The autonomy preset of this run (spec §5.4): the session fact the
+        # operator's toggle writes, else the legacy run mode. The old "manual"
+        # mode is the manual preset, not a separate run mode.
         hitl = hitl_profile(
-            _hitl_profile_of(agent_mode),
+            hitl_profile_name(self.store, session_id, session),
             require_plan_approval=self.config.explore_requires_pipeline_approval,
             disk_budget_mb=self.config.disk_budget_mb,
             download_limit_mb=self.config.download_limit_mb,
         )
-        if agent_mode == "explore":
-            task = (
-                "Режим Explore: сначала исследуй данные и вопрос (list_dir, read_file, "
-                "run_python, публичные базы), предложи план и задай вопросы; run_plan "
-                "выполнится только после подтверждения оператора.\n\n" + task
-            )
         profile = self._profile_summary(session_id)
         if profile:
             task = f"{task}\n\nПрофиль данных (посчитан до запуска, используй в отчёте):\n{profile}"
@@ -2463,10 +2499,18 @@ class SessionRunnerService:
         root = {"ref": _plan_reference(stored.get("plan"))}
 
         def pause_before(current: LoopState) -> bool:
-            """Stop at the boundary: the operator asked to (§1.2) or manual preset."""
-            return session_id in self._pause_requested or (
-                hitl.pause_each_step and current.steps > resume_steps
-            )
+            """Stop at the boundary: the operator asked to (§1.2) or manual preset.
+
+            The preset is read from the session fact on every boundary, so the
+            mid-session HITL toggle (spec §3.2) applies from the next step
+            instead of waiting for the next drive.
+            """
+            if session_id in self._pause_requested:
+                return True
+            if current.steps <= resume_steps:
+                return False
+            preset = HITL_PROFILES[hitl_profile_name(self.store, session_id, session)]
+            return preset.pause_each_step
 
         # The plan attempts live under the Nextflow work dir, so a chained step
         # can consume the previous run's published output (read-only: writes
@@ -3082,6 +3126,9 @@ class SessionRunnerService:
         # reproducibility verdict. The answer and the tool chain are the
         # deliverable; the report belongs to a pipeline run.
         if not facts.analysis_performed:
+            # §8.4: the close states what this session attached, so nothing it
+            # found disappears without a trace.
+            self._record_attachment_summary(session_id)
             self.events.publish(
                 session_id,
                 "done",
@@ -3134,6 +3181,8 @@ class SessionRunnerService:
             self._cleanup_session(session_id)
             return
         self._publish_accept_warnings(session_id)
+        # §8.4: the close states what this session attached to the corpus.
+        self._record_attachment_summary(session_id)
         self.events.publish(
             session_id, "done", {"status": "done", "analysis": True, "final": result.final}
         )
@@ -3257,6 +3306,43 @@ class SessionRunnerService:
             logger.exception("session %s: corpus disk accounting failed", session_id)
             return None
         return sum(payload_size(entity.payload) for entity in entities)
+
+    def _record_attachment_summary(self, session_id: str) -> None:
+        """Close the session with what it attached to the corpus (spec §8.4).
+
+        The summary is a durable ``corpus_summary`` event (the session journal
+        the UI transcript is folded from) plus an audit line, so a session that
+        attached nothing says so instead of losing the count. What cannot be
+        read becomes the explicit "не удалось зафиксировать" line the contract
+        asks for, never a silent gap; the close itself never fails.
+        """
+        try:
+            entities = SqliteCorpusStore(self.store).by_session(session_id)
+        except Exception as exc:  # the summary is evidence, not a gate
+            text = f"не удалось зафиксировать: сводка вложений недоступна ({exc})"
+            self.events.publish(session_id, "corpus_summary", {"text": text, "entities": []})
+            self.store.add_audit("agent", "corpus.summary", session_id, text)
+            logger.warning("session %s: %s", session_id, text, exc_info=True)
+            return
+        counts: dict[str, int] = {}
+        for entity in entities:
+            counts[entity.kind] = counts.get(entity.kind, 0) + 1
+        if counts:
+            detail = ", ".join(f"{kind}: {count}" for kind, count in sorted(counts.items()))
+            text = f"Итог сессии: зафиксировано вложений — {len(entities)} ({detail})."
+        else:
+            text = "Итог сессии: вложений в корпус нет."
+        topic_id = (self.store.get_fact(session_id, "topic_id") or {}).get("topic_id")
+        self.events.publish(
+            session_id,
+            "corpus_summary",
+            {
+                "text": text,
+                "topic_id": topic_id,
+                "entities": [{"id": entity.id, "kind": entity.kind} for entity in entities],
+            },
+        )
+        self.store.add_audit("agent", "corpus.summary", session_id, text)
 
     def _remembered_context(self, session_id: str, task: str) -> str:
         """Memories and the topic's accumulated corpus for the prompt (spec §8.3).
@@ -3952,11 +4038,15 @@ class SessionRunnerService:
             self._fail_session(session_id, exc)
             return
         # The run mode is a per-session decision (docs/agent-auto.md §4): the
-        # operator picks auto/manual/explore in the composer, the deployment
-        # default only fills a session that carries none.
+        # operator picks auto/explore in the composer, the deployment default
+        # only fills a session that carries none. The per-step stop is the
+        # manual HITL preset (spec §3.2), including a legacy ``manual`` row.
         session = self.store.get_session(session_id) or {}
-        agent_mode = _agent_mode_of(session, self.config.agent_mode)
-        if report is not None and mode == _MODE_START and agent_mode == "manual":
+        if (
+            report is not None
+            and mode == _MODE_START
+            and HITL_PROFILES[hitl_profile_name(self.store, session_id, session)].pause_each_step
+        ):
             self._pause_for_profile(session_id, report)
             return
         # The durable manifest decides the path, on start and on resume alike
