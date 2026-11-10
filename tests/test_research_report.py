@@ -30,13 +30,13 @@ _ARTIFACT = f"runs/{_SESSION}/notebooks/experiment.ipynb"
 _SHA = "a" * 64
 
 _HEADINGS = (
-    "## Question",
-    "## What was read",
-    "## Synthesis",
-    "## Hypotheses",
-    "## Experiments",
-    "## Algorithms",
-    "## Sources",
+    "## Вопрос",
+    "## Что прочитано",
+    "## Синтез",
+    "## Гипотезы",
+    "## Эксперименты",
+    "## Алгоритмы",
+    "## Источники",
 )
 
 
@@ -121,15 +121,15 @@ def test_report_sections_order_and_markers() -> None:
 
     positions = [text.index(heading) for heading in _HEADINGS]
     assert positions == sorted(positions)
-    assert "[C1]" in _section(text, "## Synthesis")
-    assert "[C12]" in _section(text, "## Synthesis")
+    assert "[C1]" in _section(text, "## Синтез")
+    assert "[C12]" in _section(text, "## Синтез")
 
 
 def test_sources_section_maps_marker_to_paper_locator_quote() -> None:
     paper = _paper(pmcid=None, doi=None)
     text = _report([paper, _claim(paper)])
 
-    sources = _section(text, "## Sources")
+    sources = _section(text, "## Источники")
     assert 'C1 → Paper "Drought response in maize roots" (PMID 123456)' in sources
     assert 'locator "section:Methods#p3"' in sources
     assert 'quote "suberin biosynthesis genes were induced 4-fold"' in sources
@@ -151,7 +151,7 @@ def test_numbers_reference_artifact_and_journal_step() -> None:
         journal_steps=[{"seq": 7, "tool": "notebook_run", "artifacts": [_ARTIFACT]}],
     )
 
-    experiments = _section(text, "## Experiments")
+    experiments = _section(text, "## Эксперименты")
     assert "12.5" in experiments
     assert _ARTIFACT in experiments
     assert _SHA in experiments
@@ -172,7 +172,7 @@ def test_no_verdict_claimed() -> None:
     assert "not a reproducibility verdict" in lower
     assert "reproduced" not in lower
     assert lower.count("verdict") == 1
-    hypotheses = _section(text, "## Hypotheses")
+    hypotheses = _section(text, "## Гипотезы")
     assert "[supported]" in hypotheses
 
 

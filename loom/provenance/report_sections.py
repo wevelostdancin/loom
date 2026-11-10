@@ -378,18 +378,18 @@ def render_research_report(
         f"- session: {session_id}",
         "- trust label: research notes only · not a reproducibility verdict",
         "",
-        "## Question",
+        "## Вопрос",
         "",
         question.strip() or "No question was recorded for this session.",
         "",
-        "## What was read",
+        "## Что прочитано",
         "",
     ]
     if papers:
         lines.extend(_read_paper_line(paper) for paper in papers)
     else:
         lines.append("No papers were read in this session.")
-    lines.extend(["", "## Synthesis", ""])
+    lines.extend(["", "## Синтез", ""])
     if claims:
         lines.extend(
             f"- [C{index}] {entity.payload.get('text') or '(no claim text)'}"
@@ -397,7 +397,7 @@ def render_research_report(
         )
     else:
         lines.append("No claims are attached to this session yet.")
-    lines.extend(["", "## Hypotheses", ""])
+    lines.extend(["", "## Гипотезы", ""])
     if hypotheses:
         lines.extend(
             f"- [{entity.payload.get('status') or 'open'}]"
@@ -406,7 +406,7 @@ def render_research_report(
         )
     else:
         lines.append("No hypotheses were recorded.")
-    lines.extend(["", "## Experiments", ""])
+    lines.extend(["", "## Эксперименты", ""])
     if experiments:
         lines.extend(
             f"- {entity.payload.get('text') or '(no observation text)'}"
@@ -415,12 +415,12 @@ def render_research_report(
         )
     else:
         lines.append("No experiments were run.")
-    lines.extend(["", "## Algorithms", ""])
+    lines.extend(["", "## Алгоритмы", ""])
     if algorithms:
         lines.extend(_algorithm_line(entity.payload, digests) for entity in algorithms)
     else:
         lines.append("No algorithms were written.")
-    lines.extend(["", "## Sources", ""])
+    lines.extend(["", "## Источники", ""])
     if claims:
         for index, claim in enumerate(claims, start=1):
             payload = claim.payload
