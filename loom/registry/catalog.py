@@ -34,7 +34,7 @@ class CatalogEntry:
 
     @property
     def name(self) -> str:
-        """Upstream project name, e.g. nf-core/chipseq."""
+        """Upstream project name, e.g. nf-core/rnaseq."""
         return f"nf-core/{self.slug}"
 
 
@@ -84,46 +84,6 @@ CATALOG: tuple[CatalogEntry, ...] = (
         "16S/ITS ампликонный анализ микробиома (DADA2, таксономия).",
         "2.12.0",
         AnalysisType.METAGENOMICS_16S,
-        ("fastq",),
-        True,
-    ),
-    CatalogEntry(
-        "mag",
-        "Сборка и биннинг полных метагеномов.",
-        "3.0.0",
-        AnalysisType.METAGENOMICS_ASSEMBLY,
-        ("fastq",),
-        False,
-    ),
-    CatalogEntry(
-        "scrnaseq",
-        "Single-cell RNA-seq: выравнивание, подсчёт, базовая аннотация.",
-        "4.0.0",
-        AnalysisType.SCRNA_SEQ,
-        ("fastq", "counts_matrix"),
-        True,
-    ),
-    CatalogEntry(
-        "chipseq",
-        "ChIP-seq: выравнивание, peak calling, аннотация и QC.",
-        "2.0.0",
-        AnalysisType.EPIGENOMICS,
-        ("fastq",),
-        True,
-    ),
-    CatalogEntry(
-        "atacseq",
-        "ATAC-seq: выравнивание, peak calling, differential accessibility.",
-        "2.1.0",
-        AnalysisType.EPIGENOMICS,
-        ("fastq",),
-        True,
-    ),
-    CatalogEntry(
-        "methylseq",
-        "Бисульфитное секвенирование: выравнивание и метилирование CpG.",
-        "2.6.0",
-        AnalysisType.EPIGENOMICS,
         ("fastq",),
         True,
     ),
