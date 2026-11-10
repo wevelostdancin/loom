@@ -11,6 +11,7 @@ reference below is grouped by resource. All examples assume the default local de
 - [Authentication endpoints](#authentication-endpoints)
 - [Pipeline registry](#pipeline-registry)
 - [Sessions](#sessions)
+- [Research corpus and topics](#research-corpus-and-topics)
 - [Session evidence](#session-evidence)
 - [Assistant](#assistant)
 - [Batches](#batches)
@@ -230,6 +231,7 @@ never makes it selectable automatically; approval and promotion are two separate
 | POST | `/sessions` | create a session → `{"session_id"}` (`201`) |
 | POST | `/sessions/{id}/task` | submit `task_text` or `analysis_yaml`; enqueues the session |
 | POST | `/sessions/{id}/messages` | follow-up turn of a finished agent session: `{"task_text": "..."}` |
+| PATCH | `/sessions/{id}/hitl` | HITL toggle mid-session: `{"profile": "smart"\|"manual"}`; `400` for an Explore session (its profile is `free`) |
 | GET | `/sessions` | session browser: `status`, `q`, `limit`, `offset` → `items` + `total` |
 | GET | `/sessions/{id}` | session header in one call: pending, verdict, cost, artifacts, `last_seq` |
 | GET | `/sessions/{id}/state` | cheap status + `last_seq` poll (reconnect cursor) |
@@ -273,6 +275,48 @@ The selector path is driven by `pipeline: null` in the manifest **plus** `task_t
 YAML field. Invalid manifests are rejected synchronously with `422`.
 
 Session statuses: `pending`, `running`, `waiting_hitl`, `done`, `failed`, `cancelled`.
+
+### Run mode and the HITL toggle
+
+`POST /sessions` and `POST /sessions/{id}/task` take `agent_mode`:
+
+| Value | Meaning |
+|---|---|
+| `auto` | the agent works on its own; the HITL toggle says how much it asks |
+| `explore` | a Loom Explore research session (autonomy profile `free`) |
+| `manual` | **deprecated alias**: stored and answered as `auto` plus `hitl_profile: "manual"` |
+
+`manual` used to be a separate mode ("По шагам"). It is now a preset of Auto, so no client needs a
+third mode: send `agent_mode: "auto"` and toggle the profile instead. Session payloads expose the
+current preset as `hitl_profile` (`smart` by default, `manual` after the operator turns the toggle on);
+`PATCH /sessions/{id}/hitl` writes the new preset as a session fact, effective from the next step.
+An Explore session runs the `free` profile and refuses the toggle with `400`. Sessions stored before
+this change still carry `agent_mode: "manual"` and read back unchanged — no data migration.
+
+---
+
+## Research corpus and topics
+
+The research corpus is the durable knowledge layer of Loom Explore: typed entities (papers, claims,
+datasets, methods, algorithms, hypotheses, experiment notes) with the provenance each kind requires. A
+claim names the paper it came from and the locator it was read at; an algorithm names the artifact and
+its `sha256`. A topic is the stable thread over a series of sessions; its corpus is the union of its
+sessions' corpora plus the entities attached to the topic directly.
+
+| Method | Path | Description |
+|---|---|---|
+| POST | `/corpus/topics` | create a topic: `{"title": "...", "question": "..."}` (`201`) |
+| GET | `/corpus/topics` | topics with counters `counts.{papers,claims,algorithms,hypotheses}` |
+| GET | `/corpus/topics/{id}/entities` | the topic corpus, optionally filtered by `kind` |
+| POST | `/sessions/{id}/topic` | link a session to a topic: `{"topic_id": "..."}` |
+| GET | `/sessions/{id}/report/research` | the research report (Markdown; `404` without corpus entities) |
+| POST | `/corpus/promote/{proposal_id}/approve` | approve a `promote` proposal: the algorithm becomes a skill, pipeline or chain step |
+
+The research report is a projection of the corpus and the ledger, never of the model's text: sections
+are Вопрос → Что прочитано → Синтез → Гипотезы → Эксперименты → Алгоритмы → Источники, synthesis
+statements carry `[C12]` markers and the Источники section maps each marker to its paper, locator and
+quote. Promotion is the one mandatory human decision of the loop: an unapproved proposal changes
+nothing and the algorithm stays in the corpus.
 
 ---
 
