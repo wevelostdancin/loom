@@ -237,9 +237,13 @@ def _env_args(args: Sequence[str]) -> bool:
     return all(arg in _ENV_READ_ARGS for arg in args)
 
 
-#: Flags of the bio utilities that name an output file: a command that writes
-#: is not a read, whatever its subcommand.
-_BIO_OUTPUT_FLAGS = ("-o", "--output", "--out-file", "--outdir", "-fo")
+#: Short flags of the bio utilities that name an output file. They match only as
+#: a whole token (`-o out`, `-out out`, `-out=out`): a prefix match turned
+#: blastn's `-outfmt 6` into an output file and a plain search into a writer.
+_BIO_OUTPUT_FLAGS = frozenset({"-o", "-out"})
+
+#: Long flags (and their value-carrying spellings) that name an output file.
+_BIO_OUTPUT_PREFIXES = ("-out=", "--output", "--out-file", "--outdir", "-fo")
 
 #: Subcommands of the bio utilities that only read (they print to stdout).
 _SAMTOOLS_READ = frozenset(
@@ -285,7 +289,9 @@ def _bio_args(allowed: frozenset[str]) -> Callable[[Sequence[str]], bool]:
             return True
         if not args or args[0] not in allowed:
             return False
-        return not any(arg.startswith(_BIO_OUTPUT_FLAGS) for arg in args)
+        return not any(
+            arg in _BIO_OUTPUT_FLAGS or arg.startswith(_BIO_OUTPUT_PREFIXES) for arg in args
+        )
 
     return check
 

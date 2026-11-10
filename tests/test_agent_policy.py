@@ -634,3 +634,15 @@ def test_the_tool_allowlist_classifies_what_it_can_prove() -> None:
     assert not is_read_only_tool("fastqc", ["reads.fq"])
     assert not is_read_only_tool("curl", ["https://example.org"])
     assert "samtools" in RUN_TOOL_BINARIES
+
+
+def test_an_output_flag_must_be_the_whole_token() -> None:
+    """`-outfmt 6` (blastn's standard form) is not `-out`: it prints to stdout."""
+    # A prefix match made every `-out...` flag an output file, so a plain
+    # search was classified as a writer. Only the exact token names a file;
+    # `-out=path` is the same flag with its value attached.
+    assert is_read_only_tool("samtools", ["view", "-outfmt", "6", "reads.bam"])
+    assert is_read_only_tool("samtools", ["view", "-outfmt=6", "reads.bam"])
+    assert not is_read_only_tool("samtools", ["view", "-out", "hits.tsv", "reads.bam"])
+    assert not is_read_only_tool("samtools", ["view", "-out=hits.tsv", "reads.bam"])
+    assert not is_read_only_tool("samtools", ["view", "-o", "out.bam", "reads.bam"])
