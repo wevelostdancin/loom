@@ -8,6 +8,26 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+#: Modules the sandbox preloads before the audit hook is installed (spec §7.2).
+#: C extensions legitimately call ``ctypes.dlopen``, so importing them inside
+#: the sandbox would be indistinguishable from an escape. The set is
+#: configuration (``LOOM_SANDBOX_PACKAGES``), not a guess by the model, and it
+#: is recorded in provenance: an experiment must name its real environment.
+DEFAULT_SANDBOX_PACKAGES: tuple[str, ...] = (
+    "numpy",
+    "pandas",
+    "matplotlib",
+    "matplotlib.pyplot",
+    "scipy",
+    "statsmodels",
+    "sklearn",
+    "seaborn",
+    "networkx",
+    "Bio",
+    "pysam",
+    "duckdb",
+)
+
 
 @dataclass
 class NextflowConfig:
@@ -180,10 +200,15 @@ class LoomConfig:
     #: Auto-cancel a waiting run after N hours (0/None disables). Off by
     #: default: dropping a run is a human decision unless explicitly configured.
     hitl_auto_cancel_hours: float | None = None
-    #: In Explore mode the selector's pipeline is always confirmed by a human
-    #: before compute is spent (spec: exploratory runs have no verdict, so the
-    #: choice must be explicit).
-    explore_requires_pipeline_approval: bool = True
+    #: Explore's opt-in gate for ``run_plan`` (spec §5.2): off by default, so
+    #: the free profile runs a plan without a forced question; ``true`` restores
+    #: the operator gate for conservative deployments.
+    explore_requires_pipeline_approval: bool = False
+
+    #: Session disk caps of the free (Explore) profile: the corpus plus
+    #: downloads together, and downloads alone. 0 disables a cap.
+    disk_budget_mb: int = 2048
+    download_limit_mb: int = 500
 
     #: Pilot admission (docs/pilot.md D1): build a DatasetSnapshot before any
     #: compute and refuse a folder that has nothing to analyse. Off by default:
@@ -274,6 +299,9 @@ class LoomConfig:
     #: through the platform sandbox (sandbox-exec/bwrap) or fails closed.
     sandbox_allow_shell: bool = False
     sandbox_memory_mb: int = 4096
+    #: Modules preloaded in the sandbox before the audit hook (spec §7.2);
+    #: comma-separated in ``LOOM_SANDBOX_PACKAGES``, which replaces the default.
+    sandbox_packages: tuple[str, ...] = DEFAULT_SANDBOX_PACKAGES
 
     #: Optional pre-flight QC gate before the main pipeline (off by default:
     #: it adds a QC run and a human decision for borderline data).
@@ -424,6 +452,12 @@ class LoomConfig:
                 "yes",
                 "on",
             }
+        env_disk_budget = os.getenv("LOOM_AGENT_DISK_BUDGET_MB")
+        if env_disk_budget:
+            self.disk_budget_mb = max(0, int(env_disk_budget))
+        env_download_limit = os.getenv("LOOM_AGENT_DOWNLOAD_LIMIT_MB")
+        if env_download_limit:
+            self.download_limit_mb = max(0, int(env_download_limit))
         env_reference_policy = os.getenv("LOOM_REFERENCE_POLICY")
         if env_reference_policy:
             policy = env_reference_policy.strip().lower()
@@ -545,6 +579,11 @@ class LoomConfig:
         env_sandbox_mem = os.getenv("LOOM_SANDBOX_MEMORY_MB")
         if env_sandbox_mem:
             self.sandbox_memory_mb = int(env_sandbox_mem)
+        env_sandbox_packages = os.getenv("LOOM_SANDBOX_PACKAGES")
+        if env_sandbox_packages is not None:
+            self.sandbox_packages = tuple(
+                item.strip() for item in env_sandbox_packages.split(",") if item.strip()
+            )
         env_preflight_qc = os.getenv("LOOM_PREFLIGHT_QC")
         if env_preflight_qc is not None:
             self.preflight_qc = env_preflight_qc.strip().lower() in {
@@ -625,6 +664,8 @@ class LoomConfig:
             "hitl_timeout_hours": self.hitl_timeout_hours,
             "hitl_auto_cancel_hours": self.hitl_auto_cancel_hours,
             "explore_requires_pipeline_approval": self.explore_requires_pipeline_approval,
+            "disk_budget_mb": self.disk_budget_mb,
+            "download_limit_mb": self.download_limit_mb,
             "pilot_admission": self.pilot_admission,
             "agent_profiling": self.agent_profiling,
             "agent_max_steps": self.agent_max_steps,
@@ -647,5 +688,6 @@ class LoomConfig:
             "sandbox_enabled": self.sandbox_enabled,
             "sandbox_allow_shell": self.sandbox_allow_shell,
             "sandbox_memory_mb": self.sandbox_memory_mb,
+            "sandbox_packages": list(self.sandbox_packages),
             "preflight_qc": self.preflight_qc,
         }

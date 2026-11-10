@@ -8,7 +8,14 @@ import pytest
 
 from loom.agent.budget import Budget
 from loom.agent.loop import ModelDecision, run_loop
-from loom.agent.policy import ApprovalRequired, EffectPolicy, PolicyAction, is_read_only_shell
+from loom.agent.policy import (
+    RUN_TOOL_BINARIES,
+    ApprovalRequired,
+    EffectPolicy,
+    PolicyAction,
+    is_read_only_shell,
+    is_read_only_tool,
+)
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 
 
@@ -515,3 +522,115 @@ def test_the_loop_raises_approval_required_for_an_ask(tmp_path: Path) -> None:
     assert raised.value.payload["tool"] == "write_file"
     assert seen == [{"tool": "write_file", "risk": "medium"}]
     assert ran == []
+
+
+# -- run_tool: the binary allowlist is the policy's (spec §7.3) ---------------
+
+
+def _run_tool(tool: str, args: list[str]) -> dict:
+    return {"tool": tool, "args": args, "timeout_s": 60, "memory_mb": 4096, "disk_mb": 1024}
+
+
+def test_a_read_only_tool_invocation_needs_no_approval(tmp_path: Path) -> None:
+    policy = EffectPolicy(workspace=tmp_path, shell_mode="ask")
+
+    for tool, args in (
+        ("samtools", ["view", "reads.bam"]),
+        ("bcftools", ["view", "variants.vcf"]),
+        ("bedtools", ["intersect", "-a", "a.bed", "-b", "b.bed"]),
+        ("seqkit", ["stats", "reads.fq.gz"]),
+    ):
+        decision = policy.check(_spec(ToolEffect.SHELL, name="run_tool"), _run_tool(tool, args))
+        assert decision.action is PolicyAction.ALLOW, (tool, args)
+        assert "read-only" in decision.provenance, (tool, args)
+
+
+def test_a_writing_tool_form_keeps_asking(tmp_path: Path) -> None:
+    policy = EffectPolicy(workspace=tmp_path, shell_mode="ask")
+
+    for tool, args in (
+        ("samtools", ["sort", "-o", "out.bam", "in.bam"]),
+        ("blastp", ["-query", "reads.fa", "-out", "hits.tsv"]),
+        ("fastqc", ["reads.fq"]),
+        ("makeblastdb", ["-in", "ref.fa", "-dbtype", "nucl"]),
+    ):
+        decision = policy.check(_spec(ToolEffect.SHELL, name="run_tool"), _run_tool(tool, args))
+        assert decision.action is PolicyAction.ASK, (tool, args)
+
+
+def test_a_searcher_is_never_a_silent_read(tmp_path: Path) -> None:
+    """A searcher can egress or write outside an output flag: it asks like bash.
+
+    Review round 1: `blastn -remote` sends the query to NCBI, `-query`/`-db`
+    name any path and `minimap2 -d` writes an index, so an output-flag check
+    cannot prove a read. The shell classifier already refuses these binaries;
+    run_tool must not grant a privilege bash withholds for the same operation.
+    """
+    policy = EffectPolicy(workspace=tmp_path, shell_mode="ask")
+
+    for tool, args in (
+        ("blastn", ["-remote", "-query", "reads.fa", "-db", "nt"]),
+        ("blastp", ["-query", "reads.fa", "-db", "nt"]),
+        ("minimap2", ["-a", "ref.fa", "reads.fq"]),
+        ("minimap2", ["-d", "ref.mmi", "ref.fa"]),
+    ):
+        decision = policy.check(_spec(ToolEffect.SHELL, name="run_tool"), _run_tool(tool, args))
+        assert decision.action is PolicyAction.ASK, (tool, args)
+
+    bash = policy.check(
+        _spec(ToolEffect.SHELL, name="bash"),
+        {"command": "blastn -remote -query reads.fa -db nt"},
+    )
+    assert bash.action is PolicyAction.ASK
+
+
+def test_shell_on_lifts_the_tool_gate_too(tmp_path: Path) -> None:
+    """LOOM_AGENT_SHELL=on means one thing for both gates (review round 1)."""
+    policy = EffectPolicy(workspace=tmp_path, shell_mode="on")
+
+    for tool, args in (
+        ("fastqc", ["reads.fq"]),
+        ("samtools", ["sort", "-o", "out.bam", "in.bam"]),
+        ("makeblastdb", ["-in", "ref.fa", "-dbtype", "nucl"]),
+    ):
+        decision = policy.check(_spec(ToolEffect.SHELL, name="run_tool"), _run_tool(tool, args))
+        assert decision.action is PolicyAction.ALLOW, (tool, args)
+        assert "on" in decision.provenance, (tool, args)
+
+    bash = policy.check(_spec(ToolEffect.SHELL, name="bash"), {"command": "fastqc reads.fq"})
+    assert bash.action is PolicyAction.ALLOW
+
+
+def test_a_hardline_floor_denies_a_tool_invocation(tmp_path: Path) -> None:
+    policy = EffectPolicy(workspace=tmp_path, shell_mode="on")
+
+    decision = policy.check(
+        _spec(ToolEffect.SHELL, name="run_tool"),
+        _run_tool("samtools", ["view", "reads.bam; rm -rf /"]),
+    )
+
+    assert decision.action is PolicyAction.DENY
+    assert "hardline" in decision.provenance
+
+
+def test_shell_off_denies_a_tool_invocation_too(tmp_path: Path) -> None:
+    policy = EffectPolicy(workspace=tmp_path, shell_mode="off")
+
+    decision = policy.check(
+        _spec(ToolEffect.SHELL, name="run_tool"), _run_tool("seqkit", ["stats", "reads.fq"])
+    )
+
+    assert decision.action is PolicyAction.DENY
+
+
+def test_the_tool_allowlist_classifies_what_it_can_prove() -> None:
+    assert is_read_only_tool("samtools", ["view", "reads.bam"])
+    # The searchers are allowlisted but never provable reads (review round 1):
+    # -remote egresses, -query/-db name any path, minimap2 -d writes an index.
+    assert not is_read_only_tool("blastp", ["-query", "reads.fa"])
+    assert not is_read_only_tool("blastn", ["-remote", "-query", "reads.fa"])
+    assert not is_read_only_tool("minimap2", ["-d", "ref.mmi", "ref.fa"])
+    assert not is_read_only_tool("blastp", ["-query", "reads.fa", "-out", "hits.tsv"])
+    assert not is_read_only_tool("fastqc", ["reads.fq"])
+    assert not is_read_only_tool("curl", ["https://example.org"])
+    assert "samtools" in RUN_TOOL_BINARIES

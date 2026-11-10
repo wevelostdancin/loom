@@ -1,0 +1,787 @@
+"""Jupyter notebooks as the experiment journal (spec §7.1).
+
+A notebook is the durable record of one experiment: the code that ran, what it
+printed and the figures it drew, in the standard ``.ipynb`` a human opens in
+JupyterLab and continues by hand. That is the "nothing is lost" contract for
+compute (spec §8.4) — ``run_python`` stays for quick probes, a run worth
+reporting belongs in a notebook.
+
+Execution goes through nbclient, but its kernel is the Loom sandbox
+(:mod:`loom.core.execution`): no network, no subprocesses, read-only data
+roots, and a timeout that kills the process group. Kernel magics are refused
+outright — ``%pip`` would install mid-session (the environment is
+deterministic, spec §7.2) and ``%sh``/``!`` would leave the contour.
+"""
+
+from __future__ import annotations
+
+import atexit
+import hashlib
+import logging
+import re
+import time
+import uuid
+from collections import deque
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from queue import Empty
+from typing import Any, Literal
+
+import nbformat
+from nbclient import NotebookClient
+
+from loom.agent.budget import Budget
+from loom.agent.tools.base import (
+    TOOL_ERROR,
+    ToolArgs,
+    ToolEffect,
+    ToolRegistry,
+    ToolResult,
+    ToolSpec,
+)
+from loom.core.execution import ExecutionContext, ExecutionResult, execute
+from loom.corpus.service import attach_notebook_run
+from loom.provenance.artifacts import ArtifactStore
+from loom.server.store import SessionStore
+
+__all__ = ["DEFAULT_CELL_TIMEOUT_S", "NotebookTools"]
+
+logger = logging.getLogger(__name__)
+
+#: Wall-clock cap of one notebook run (one cell or the whole notebook).
+DEFAULT_CELL_TIMEOUT_S = 300.0
+
+#: How much of a cell's source notebook_read echoes back.
+MAX_SOURCE_CHARS = 4_000
+
+#: How much stdout notebook_run echoes into its own answer (the artifact has it all).
+MAX_OUTPUT_CHARS = 4_000
+
+#: Kernel magic or shell escape at the start of a line (``%pip``, ``%%bash``, ``!ls``).
+_MAGIC = re.compile(r"^\s*(%{1,2}[\w.]+|!\S+)", re.MULTILINE)
+
+
+class _NotebookError(ValueError):
+    """A notebook operation the tool answers as a result, never as a raise."""
+
+
+class NotebookCreateArgs(ToolArgs):
+    """Create one notebook in the workspace."""
+
+    path: str
+    title: str | None = None
+
+
+class NotebookReadArgs(ToolArgs):
+    """Read a notebook, or one of its cells."""
+
+    path: str
+    cell: int | None = None
+
+
+class NotebookEditArgs(ToolArgs):
+    """One cell-level edit."""
+
+    path: str
+    op: Literal["add", "replace", "delete"]
+    cell_index: int | None = None
+    source: str = ""
+    cell_type: Literal["code", "markdown"] | None = None
+
+
+class NotebookRunArgs(ToolArgs):
+    """Execute one code cell or every code cell of a notebook."""
+
+    path: str
+    cell_index: int | None = None
+
+
+def _clip(text: str, limit: int) -> str:
+    """Shorten ``text`` for a prompt-facing answer, saying so when it was cut."""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n[... {len(text) - limit} more characters]"
+
+
+def _message(msg_type: str, parent: str, content: Mapping[str, Any]) -> dict[str, Any]:
+    """One IOPub/shell message in the shape nbclient and nbformat read."""
+    return {
+        "header": {"msg_type": msg_type, "msg_id": uuid.uuid4().hex},
+        "msg_type": msg_type,
+        "parent_header": {"msg_id": parent},
+        "metadata": {},
+        "content": dict(content),
+        "buffers": [],
+    }
+
+
+def _png_payload(plot: str) -> str:
+    """The base64 body of a captured ``data:image/png;base64,`` plot."""
+    return plot.split(",", 1)[1] if plot.startswith("data:") and "," in plot else plot
+
+
+def _error_fields(text: str) -> tuple[str, str, list[str]]:
+    """Split a sandbox error into the (ename, evalue, traceback) nbformat wants."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    first = lines[0] if lines else "Error"
+    if "timed out" in text:
+        return "TimeoutError", first, lines
+    body = first.removeprefix("Error: ").removeprefix("ERROR: ")
+    name, _, value = body.partition(":")
+    return (name.strip() or "Error"), (value.strip() or body), lines
+
+
+def _budget_seconds(budget: Budget) -> float | None:
+    """Seconds left on the session wall clock, or None when it is unlimited."""
+    if budget.absolute_deadline_epoch is not None:
+        return budget.absolute_deadline_epoch - time.time()
+    if budget.max_wall_minutes > 0:
+        return budget.max_wall_minutes * 60 - (time.monotonic() - budget.started_at)
+    return None
+
+
+class _Channel:
+    """A message queue shaped like a jupyter_client channel.
+
+    nbclient only ever asks a channel for the next message (``get_msg``) and
+    treats an empty queue as "nothing yet"; the sandbox has already finished
+    the cell by then, so the queue is always filled before it is polled.
+    """
+
+    def __init__(self) -> None:
+        self._messages: deque[dict[str, Any]] = deque()
+
+    def put(self, message: Mapping[str, Any]) -> None:
+        self._messages.append(dict(message))
+
+    def get_msg(self, timeout: float | None = None) -> dict[str, Any]:
+        """Return the next queued message (``queue.Empty`` when there is none)."""
+        if not self._messages:
+            raise Empty
+        return self._messages.popleft()
+
+
+class _SandboxKernelClient:
+    """A kernel client whose kernel is the sandbox, not a subprocess.
+
+    nbclient owns the notebook protocol (cell order, outputs, execution
+    counts, error tolerance); this client only turns one cell into a sandbox
+    execution and its result into the messages nbclient expects. No kernel
+    process is ever started, so the sandbox contour holds for every cell.
+    """
+
+    allow_stdin = False
+
+    def __init__(self, run: Callable[[str], ExecutionResult]) -> None:
+        self._run = run
+        self.shell_channel = _Channel()
+        self.iopub_channel = _Channel()
+        self._executions = 0
+        self._closed = False
+
+    # -- the jupyter_client surface nbclient uses ------------------------------
+
+    def start_channels(self) -> None:
+        """Nothing to connect: the messages are in-process queues."""
+
+    def stop_channels(self) -> None:
+        """Nothing to disconnect."""
+
+    def wait_for_ready(self, timeout: float | None = None) -> None:
+        """The sandbox is started lazily by the first cell, so it is "ready"."""
+
+    def is_alive(self) -> bool:
+        return not self._closed
+
+    def stop(self) -> None:
+        self._closed = True
+
+    def kernel_info(self) -> str:
+        """Answer the language question nbclient asks before the first cell."""
+        msg_id = uuid.uuid4().hex
+        self.shell_channel.put(
+            _message(
+                "kernel_info_reply",
+                msg_id,
+                {"status": "ok", "language_info": {"name": "python"}},
+            )
+        )
+        return msg_id
+
+    def execute(
+        self,
+        code: str,
+        *,
+        store_history: bool = True,
+        stop_on_error: bool = True,
+        allow_stdin: bool = False,
+        user_expressions: Mapping[str, Any] | None = None,
+        silent: bool = False,
+    ) -> str:
+        """Run one cell in the sandbox; queue its outputs and the reply."""
+        msg_id = uuid.uuid4().hex
+        self._executions += 1
+        count = self._executions
+        self.iopub_channel.put(
+            _message("execute_input", msg_id, {"code": code, "execution_count": count})
+        )
+        result = self._result(code)
+        if result.output:
+            self.iopub_channel.put(
+                _message("stream", msg_id, {"name": "stdout", "text": result.output})
+            )
+        for plot in result.plots:
+            self.iopub_channel.put(
+                _message(
+                    "display_data",
+                    msg_id,
+                    {"data": {"image/png": _png_payload(plot)}, "metadata": {}, "transient": {}},
+                )
+            )
+        reply: dict[str, Any]
+        if result.error is not None:
+            ename, evalue, traceback = _error_fields(result.error)
+            self.iopub_channel.put(
+                _message(
+                    "error", msg_id, {"ename": ename, "evalue": evalue, "traceback": traceback}
+                )
+            )
+            reply = {
+                "status": "error",
+                "ename": ename,
+                "evalue": evalue,
+                "traceback": traceback,
+                "execution_count": count,
+            }
+        else:
+            reply = {
+                "status": "ok",
+                "execution_count": count,
+                "user_expressions": {},
+                "payload": [],
+            }
+        self.iopub_channel.put(_message("status", msg_id, {"execution_state": "idle"}))
+        self.shell_channel.put(_message("execute_reply", msg_id, reply))
+        return msg_id
+
+    def _result(self, code: str) -> ExecutionResult:
+        """One cell's execution; a sandbox seam bug is a cell error, not a crash."""
+        try:
+            return self._run(code)
+        except Exception as exc:  # the tool contract: never raise
+            logger.exception("notebook cell execution failed")
+            return ExecutionResult(output="", exit_code=1, error=f"Error: {exc}")
+
+
+class _SandboxKernelManager:
+    """The kernel manager nbclient needs: the kernel is the client above."""
+
+    def __init__(self, client: _SandboxKernelClient) -> None:
+        self._client = client
+
+    @property
+    def has_kernel(self) -> bool:
+        return True
+
+    def client(self) -> _SandboxKernelClient:
+        return self._client
+
+    def start_kernel(self, **kwargs: Any) -> None:
+        """Nothing to start: the sandbox starts with the first cell."""
+
+    def is_alive(self) -> bool:
+        return self._client.is_alive()
+
+    def shutdown_kernel(self, now: bool = False, restart: bool = False) -> None:
+        self._client.stop()
+
+    def interrupt_kernel(self) -> None:
+        self._client.stop()
+
+    def cleanup_resources(self, restart: bool = False) -> None:
+        """Nothing to release beyond the sandbox the tool owns."""
+
+
+class NotebookTools:
+    """notebook_create/edit/run/read bound to one session workspace.
+
+    Args:
+        registry: Registry to register the four tools into (a tool instance
+            without a registry is usable directly, as the tests do).
+        workspace: Session workspace; every notebook path resolves inside it.
+        sandbox_factory: Builds the :class:`ExecutionContext` a notebook runs
+            in. One context per notebook keeps its namespace, exactly as a
+            JupyterLab session would.
+        artifacts: Artifact store the executed ``.ipynb`` is copied into.
+        corpus: Store the run's Algorithm/ExperimentNote attachments land in.
+        session_id: Session the artifacts and corpus entities belong to.
+        budget: Session budget (or a callable returning it, because the budget
+            is built after the registry); it shortens the per-run timeout.
+        timeout_s: Wall-clock cap of one notebook run.
+
+    """
+
+    def __init__(
+        self,
+        registry: ToolRegistry | None = None,
+        *,
+        workspace: str | Path,
+        sandbox_factory: Callable[[], ExecutionContext],
+        artifacts: ArtifactStore | None = None,
+        corpus: SessionStore | None = None,
+        session_id: str = "",
+        budget: Budget | Callable[[], Budget | None] | None = None,
+        timeout_s: float = DEFAULT_CELL_TIMEOUT_S,
+    ) -> None:
+        self._workspace = Path(workspace).resolve()
+        self._sandbox_factory = sandbox_factory
+        self._artifacts = artifacts
+        self._corpus = corpus
+        self._session_id = session_id
+        self._budget = budget
+        self._timeout_s = max(1.0, float(timeout_s))
+        self._contexts: dict[Path, ExecutionContext] = {}
+        if registry is not None:
+            self.register(registry)
+
+    def register(self, registry: ToolRegistry) -> None:
+        """Register the four notebook tools as COMPUTE (never policy-gated, §5.2)."""
+        registry.register(
+            ToolSpec(
+                name="notebook_create",
+                description=(
+                    "Create a Jupyter notebook (.ipynb, nbformat 4) in the session workspace. "
+                    "One experiment = one notebook: keep the code, its outputs and your notes "
+                    "there instead of scattered run_python calls."
+                ),
+                effect=ToolEffect.COMPUTE,
+                args_model=NotebookCreateArgs,
+                run=self.create,
+            )
+        )
+        registry.register(
+            ToolSpec(
+                name="notebook_read",
+                description=(
+                    "Read a notebook: every cell with its outputs, or one cell by index. "
+                    "Use it to recall what an experiment did before continuing it."
+                ),
+                effect=ToolEffect.COMPUTE,
+                args_model=NotebookReadArgs,
+                run=self.read,
+            )
+        )
+        registry.register(
+            ToolSpec(
+                name="notebook_edit",
+                description=(
+                    "Edit a notebook cell by cell: op add (at cell_index, else append), "
+                    "replace or delete (both need cell_index). cell_index is the 0-based "
+                    "position shown by notebook_read."
+                ),
+                effect=ToolEffect.COMPUTE,
+                args_model=NotebookEditArgs,
+                run=self.edit,
+            )
+        )
+        registry.register(
+            ToolSpec(
+                name="notebook_run",
+                description=(
+                    "Execute one code cell (cell_index) or the whole notebook in the sandbox "
+                    "and write stdout, tables and figures back into the .ipynb; the executed "
+                    "notebook is stored as an artifact and attached to the corpus. Kernel "
+                    "magics (%pip, %sh, !cmd) are disabled."
+                ),
+                effect=ToolEffect.COMPUTE,
+                args_model=NotebookRunArgs,
+                run=self.run_notebook,
+            )
+        )
+
+    # -- handlers --------------------------------------------------------------
+
+    def create(self, args: Mapping[str, Any]) -> ToolResult:
+        return self._guard(self._create, args)
+
+    def read(self, args: Mapping[str, Any]) -> ToolResult:
+        return self._guard(self._read, args)
+
+    def edit(self, args: Mapping[str, Any]) -> ToolResult:
+        return self._guard(self._edit, args)
+
+    def run_notebook(self, args: Mapping[str, Any]) -> ToolResult:
+        return self._guard(self._run, args)
+
+    def close(self) -> None:
+        """Stop the sandbox workers the notebooks kept alive."""
+        for context in self._contexts.values():
+            context.close()
+        self._contexts.clear()
+
+    def _guard(
+        self, handler: Callable[[Mapping[str, Any]], ToolResult], args: Mapping[str, Any]
+    ) -> ToolResult:
+        """Run one handler; a tool answers a failure as a result, never as a raise."""
+        try:
+            return handler(args)
+        except _NotebookError as exc:
+            return ToolResult(ok=False, error=str(exc), error_code=TOOL_ERROR)
+        except Exception as exc:  # the tool contract: never raise
+            logger.exception("notebook tool failed")
+            return ToolResult(ok=False, error=f"notebook tool failed: {exc}", error_code=TOOL_ERROR)
+
+    def _create(self, args: Mapping[str, Any]) -> ToolResult:
+        path = self._notebook_path(str(args.get("path") or ""))
+        if path.exists():
+            raise _NotebookError(f"{self._relative(path)} already exists; edit it instead")
+        title = str(args.get("title") or "").strip()
+        notebook = nbformat.v4.new_notebook()
+        notebook.metadata["kernelspec"] = {
+            "name": "python3",
+            "display_name": "Python 3",
+            "language": "python",
+        }
+        notebook.metadata["language_info"] = {"name": "python"}
+        if title:
+            notebook.cells.append(nbformat.v4.new_markdown_cell(f"# {title}"))
+        self._write(path, notebook)
+        relative = self._relative(path)
+        return ToolResult(
+            ok=True,
+            output=f"created {relative} with {len(notebook.cells)} cell(s)",
+            summary=f"notebook_create: {relative}",
+            data={"path": relative, "cells": len(notebook.cells)},
+        )
+
+    def _read(self, args: Mapping[str, Any]) -> ToolResult:
+        path = self._notebook_path(str(args.get("path") or ""))
+        notebook = self._read_notebook(path)
+        selected = args.get("cell")
+        if selected is None:
+            indexes = list(range(len(notebook.cells)))
+        else:
+            indexes = [int(selected)]
+            if not 0 <= indexes[0] < len(notebook.cells):
+                raise _NotebookError(
+                    f"cell {indexes[0]} is out of range (0..{len(notebook.cells) - 1})"
+                )
+        relative = self._relative(path)
+        lines = [f"{relative}: {len(notebook.cells)} cell(s), nbformat {notebook.nbformat}"]
+        for index in indexes:
+            lines.extend(self._render_cell(index, notebook.cells[index]))
+        return ToolResult(
+            ok=True,
+            output="\n".join(lines),
+            summary=f"notebook_read: {relative}, {len(indexes)} cell(s)",
+            data={"path": relative, "cells": len(notebook.cells)},
+        )
+
+    def _edit(self, args: Mapping[str, Any]) -> ToolResult:
+        path = self._notebook_path(str(args.get("path") or ""))
+        notebook = self._read_notebook(path)
+        op = str(args.get("op") or "")
+        source = str(args.get("source") or "")
+        cell_type = args.get("cell_type")
+        index = args.get("cell_index")
+        if op == "add":
+            position = len(notebook.cells) if index is None else int(index)
+            if not 0 <= position <= len(notebook.cells):
+                raise _NotebookError(
+                    f"cell_index {position} is out of range (0..{len(notebook.cells)})"
+                )
+            notebook.cells.insert(position, self._new_cell(str(cell_type or "code"), source))
+        elif op in {"replace", "delete"}:
+            if index is None:
+                raise _NotebookError(f"op {op!r} needs cell_index")
+            position = int(index)
+            if not 0 <= position < len(notebook.cells):
+                raise _NotebookError(
+                    f"cell_index {position} is out of range (0..{len(notebook.cells) - 1})"
+                )
+            if op == "replace":
+                current = str(notebook.cells[position].cell_type)
+                notebook.cells[position] = self._new_cell(str(cell_type or current), source)
+            else:
+                del notebook.cells[position]
+        else:
+            raise _NotebookError(f"unknown op {op!r}: expected add, replace or delete")
+        self._write(path, notebook)
+        relative = self._relative(path)
+        return ToolResult(
+            ok=True,
+            output=f"{op} → {relative} has {len(notebook.cells)} cell(s)",
+            summary=f"notebook_edit: {op} {relative}",
+            data={"path": relative, "cells": len(notebook.cells)},
+        )
+
+    def _run(self, args: Mapping[str, Any]) -> ToolResult:
+        path = self._notebook_path(str(args.get("path") or ""))
+        notebook = self._read_notebook(path)
+        selected = args.get("cell_index")
+        if selected is None:
+            indexes = [
+                index for index, cell in enumerate(notebook.cells) if cell.cell_type == "code"
+            ]
+        else:
+            position = int(selected)
+            if not 0 <= position < len(notebook.cells):
+                raise _NotebookError(
+                    f"cell_index {position} is out of range (0..{len(notebook.cells) - 1})"
+                )
+            if notebook.cells[position].cell_type != "code":
+                raise _NotebookError(f"cell {position} is markdown; only code cells execute")
+            indexes = [position]
+        relative = self._relative(path)
+        if not indexes:
+            return ToolResult(
+                ok=True,
+                output=f"{relative} has no code cells to run",
+                summary=f"notebook_run: {relative}, nothing to run",
+                data={"path": relative, "cells": 0},
+            )
+        self._reject_magics(notebook, indexes)
+
+        context = self._context(path)
+        timeout_s = self._timeout()
+        client = _SandboxKernelClient(lambda code: self._execute_cell(context, code, timeout_s))
+        notebook_client = NotebookClient(
+            notebook,
+            # Deliberately not a jupyter_client KernelManager: this manager
+            # never starts a kernel, it hands nbclient the sandbox-backed client.
+            km=_SandboxKernelManager(client),  # type: ignore[arg-type]
+            timeout=int(timeout_s) + 5,
+            allow_errors=True,
+            # Timing metadata would make the same experiment byte-different
+            # on every run; the notebook is a record, not a stopwatch.
+            record_timing=False,
+        )
+        try:
+            with notebook_client.setup_kernel():
+                for index in indexes:
+                    notebook_client.execute_cell(notebook.cells[index], index)
+        finally:
+            # nbclient registers the cleanup for interpreter exit; this drive
+            # owns the sandbox, and a stale registration would run at shutdown.
+            atexit.unregister(notebook_client._cleanup_kernel)
+            client.stop()
+
+        self._write(path, notebook)
+        artifact_key, digest = self._store_artifact(path)
+        run_id = f"nb-{uuid.uuid4().hex[:12]}"
+        errors = self._outputs(notebook, indexes, "error")
+        stdout = "\n".join(
+            str(output.get("text") or "") for output in self._outputs(notebook, indexes, "stream")
+        ).strip()
+        figures = len(self._outputs(notebook, indexes, "display_data"))
+        attached: tuple[str, ...] = ()
+        if stdout or figures or errors:
+            attached = self._attach(
+                run_id=run_id,
+                relative=relative,
+                artifact_key=artifact_key,
+                digest=digest,
+                text=self._note_text(relative, indexes, stdout, figures, errors),
+            )
+        lines = [f"ran {len(indexes)} code cell(s) of {relative} (run {run_id})"]
+        if stdout:
+            lines.append(_clip(stdout, MAX_OUTPUT_CHARS))
+        if figures:
+            lines.append(f"{figures} figure(s) written into the notebook")
+        if errors:
+            lines.append(f"{len(errors)} cell(s) failed")
+        first_error = str(errors[0].get("evalue") or "") if errors else None
+        return ToolResult(
+            ok=not errors,
+            output="\n".join(lines),
+            error=first_error,
+            error_code=TOOL_ERROR if errors else None,
+            summary=(
+                f"notebook_run: {relative}, {len(indexes)} cell(s),"
+                f" {len(attached)} corpus attachment(s)"
+            ),
+            data={
+                "path": relative,
+                "run_id": run_id,
+                "cells": len(indexes),
+                "artifact": artifact_key,
+                "sha256": digest,
+                "attached": list(attached),
+            },
+            artifacts=(artifact_key,),
+            run_id=run_id,
+        )
+
+    # -- execution -------------------------------------------------------------
+
+    def _execute_cell(
+        self, context: ExecutionContext, code: str, timeout_s: float
+    ) -> ExecutionResult:
+        """One cell in the notebook's persistent sandbox namespace."""
+        # Figures belong to the cell that drew them, not to the next one.
+        context.plots.clear()
+        return execute(code, timeout_s=int(timeout_s), context=context)
+
+    def _context(self, path: Path) -> ExecutionContext:
+        context = self._contexts.get(path)
+        if context is None:
+            context = self._sandbox_factory()
+            self._contexts[path] = context
+        return context
+
+    def _timeout(self) -> float:
+        """The configured cap, shortened to what is left of the session budget."""
+        budget = self._budget() if callable(self._budget) else self._budget
+        timeout = self._timeout_s
+        if budget is not None:
+            remaining = _budget_seconds(budget)
+            if remaining is not None:
+                timeout = min(timeout, remaining)
+        return max(1.0, timeout)
+
+    def _reject_magics(self, notebook: Any, indexes: list[int]) -> None:
+        """Refuse kernel magics before anything runs (no %pip, no %sh/!)."""
+        for index in indexes:
+            match = _MAGIC.search(str(notebook.cells[index].source))
+            if match:
+                raise _NotebookError(
+                    f"notebook cell {index} uses the kernel magic {match.group(1)!r}: magics "
+                    "are disabled in the sandboxed notebook (no %pip installs, no %sh or "
+                    "! shell escapes); write plain Python instead"
+                )
+
+    def _outputs(self, notebook: Any, indexes: list[int], kind: str) -> list[Any]:
+        """Outputs of one type across the cells this run executed."""
+        return [
+            output
+            for index in indexes
+            for output in notebook.cells[index].get("outputs") or ()
+            if output.get("output_type") == kind
+        ]
+
+    def _note_text(
+        self,
+        relative: str,
+        indexes: list[int],
+        stdout: str,
+        figures: int,
+        errors: list[Any],
+    ) -> str:
+        """What the run observed, as the experiment note's text."""
+        parts = [f"notebook {relative}: ran {len(indexes)} code cell(s)"]
+        if stdout:
+            parts.append(f"stdout: {_clip(stdout, 1_200)}")
+        if figures:
+            parts.append(f"{figures} figure(s)")
+        if errors:
+            parts.append(f"errors: {_clip(str(errors[0].get('evalue') or ''), 300)}")
+        return "; ".join(parts)
+
+    def _attach(
+        self,
+        *,
+        run_id: str,
+        relative: str,
+        artifact_key: str,
+        digest: str,
+        text: str,
+    ) -> tuple[str, ...]:
+        """Attach Algorithm + ExperimentNote; without a store the run stands alone."""
+        if self._corpus is None or self._artifacts is None:
+            return ()
+        try:
+            return attach_notebook_run(
+                self._corpus,
+                session_id=self._session_id,
+                notebook=relative,
+                artifact_path=artifact_key,
+                sha256=digest,
+                run_id=run_id,
+                text=text,
+            )
+        except Exception:  # a corpus miss costs the attachment, not the run
+            logger.exception("notebook run %s: corpus attachment failed", run_id)
+            return ()
+
+    # -- files -----------------------------------------------------------------
+
+    def _notebook_path(self, raw: str) -> Path:
+        """Resolve a workspace-relative notebook path (``.ipynb`` appended)."""
+        if not raw.strip():
+            raise _NotebookError("path is required")
+        candidate = Path(raw.strip())
+        if not candidate.suffix:
+            candidate = candidate.with_suffix(".ipynb")
+        if candidate.suffix != ".ipynb":
+            raise _NotebookError(f"notebook path must end with .ipynb, got {raw!r}")
+        if candidate.is_absolute() or ".." in candidate.parts:
+            raise _NotebookError(f"notebook path must stay inside the workspace: {raw!r}")
+        path = (self._workspace / candidate).resolve()
+        if not path.is_relative_to(self._workspace):
+            raise _NotebookError(f"notebook path escapes the workspace: {raw!r}")
+        return path
+
+    def _relative(self, path: Path) -> str:
+        try:
+            return path.relative_to(self._workspace).as_posix()
+        except ValueError:
+            return path.as_posix()
+
+    def _read_notebook(self, path: Path) -> Any:
+        if not path.is_file():
+            raise _NotebookError(f"{self._relative(path)} does not exist")
+        try:
+            return nbformat.read(path, as_version=4)
+        except Exception as exc:  # a bad file is a result, not a crash
+            raise _NotebookError(f"{self._relative(path)} is not a valid .ipynb: {exc}") from exc
+
+    def _write(self, path: Path, notebook: Any) -> None:
+        nbformat.validate(notebook)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(nbformat.writes(notebook, version=4), encoding="utf-8")
+
+    def _store_artifact(self, path: Path) -> tuple[str, str]:
+        """Copy the executed notebook into the artifacts; return (key, sha256)."""
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if self._artifacts is None:
+            return path.as_posix(), digest
+        key = self._artifacts.put_bytes(self._session_id, f"notebooks/{self._relative(path)}", data)
+        return key, digest
+
+    @staticmethod
+    def _new_cell(cell_type: str, source: str) -> Any:
+        if cell_type == "markdown":
+            return nbformat.v4.new_markdown_cell(source)
+        if cell_type == "code":
+            return nbformat.v4.new_code_cell(source)
+        raise _NotebookError(f"unknown cell_type {cell_type!r}: expected code or markdown")
+
+    def _render_cell(self, index: int, cell: Any) -> list[str]:
+        """One cell as prompt-facing text: source, then its outputs."""
+        header = f"[{index}] {cell.cell_type}"
+        if cell.cell_type == "code" and cell.get("execution_count") is not None:
+            header += f" (execution {cell.execution_count})"
+        source = _clip(str(cell.source), MAX_SOURCE_CHARS)
+        lines = [header + ":"]
+        lines.extend(f"    {line}" for line in (source.splitlines() or [""]))
+        for output in cell.get("outputs") or ():
+            lines.extend(self._render_output(output))
+        return lines
+
+    @staticmethod
+    def _render_output(output: Mapping[str, Any]) -> list[str]:
+        kind = output.get("output_type")
+        if kind == "stream":
+            text = _clip(str(output.get("text") or ""), MAX_OUTPUT_CHARS)
+            return [f"  out: {line}" for line in (text.splitlines() or [""])]
+        if kind in {"display_data", "execute_result"}:
+            data = output.get("data") or {}
+            if "image/png" in data:
+                return [f"  image/png ({len(str(data['image/png']))} base64 chars)"]
+            mime = next(iter(data), "output")
+            text = str(data.get("text/plain") or "")
+            return [f"  {mime}: {_clip(text, MAX_OUTPUT_CHARS)}"] if text else [f"  {mime}"]
+        if kind == "error":
+            return [f"  error: {output.get('ename')}: {output.get('evalue')}"]
+        return [f"  {kind}"]

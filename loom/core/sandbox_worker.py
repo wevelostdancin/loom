@@ -261,20 +261,26 @@ def _respond(stream: Any, payload: dict[str, Any]) -> None:
     stream.flush()
 
 
-def _preload_scientific_stack() -> None:
+def _preload_scientific_stack(packages: tuple[str, ...]) -> None:
     """Import C-extension libraries before the audit hook is installed.
 
     Their extension modules legitimately call ctypes.dlopen; importing them
-    inside the sandbox would be indistinguishable from an escape. The worker is
-    per-session, so the cost is paid once.
+    inside the sandbox would be indistinguishable from an escape. The set comes
+    from config (spec §7.2). The worker is per-session, so the cost is paid once.
     """
     import importlib
 
-    for name in ("numpy", "pandas", "matplotlib", "matplotlib.pyplot", "scipy"):
+    for name in packages:
         try:
             importlib.import_module(name)
         except Exception:
             continue
+    # Some preloaded packages pull blocked modules in transitively
+    # (scikit-learn → multiprocessing/asyncio, seaborn → urllib). Dropping the
+    # cache entries keeps the module block honest for user code; the objects
+    # stay alive for the packages that already reference them.
+    for name in [name for name in sys.modules if name.split(".")[0] in _BLOCKED_MODULES]:
+        del sys.modules[name]
 
 
 def main() -> None:
@@ -283,16 +289,21 @@ def main() -> None:
     config = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     _limit_resources(config)
     policy = _Policy(config)
-    _preload_scientific_stack()
-    sys.addaudithook(_make_audit_hook(policy))
-    os.chdir(policy.workspace)
 
     command_fd = int(config["command_fd"])
     response_fd = int(config["response_fd"])
     commands = os.fdopen(command_fd, "r", encoding="utf-8")
     responses = os.fdopen(response_fd, "w", encoding="utf-8")
     namespace: dict[str, Any] = {"__name__": "__loom_sandbox__", "__builtins__": __builtins__}
+    # Ready is the cheap handshake, so the parent's short ready window cannot
+    # expire while a cold install verifies the extension modules below. No
+    # command is read before the preload returns (the loop starts after it), so
+    # user code cannot run ahead of the environment it was promised.
     _respond(responses, {"ready": True, "pid": os.getpid()})
+    _preload_scientific_stack(tuple(config.get("packages") or ()))
+    sys.addaudithook(_make_audit_hook(policy))
+    os.chdir(policy.workspace)
+    _respond(responses, {"preloaded": True})
 
     for line in commands:
         try:

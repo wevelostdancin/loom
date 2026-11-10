@@ -1,0 +1,271 @@
+"""Jupyter notebooks as the experiment journal (spec §7.1).
+
+A notebook is the durable record of one experiment: the code that ran, what it
+printed and the figures it drew, in the standard ``.ipynb`` a human opens in
+JupyterLab. Execution goes through the Loom sandbox, so a notebook never gains
+a kernel process, a network or a writable path outside the session workspace.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable, Generator
+from pathlib import Path
+
+import nbformat
+import pytest
+
+from loom.agent.budget import Budget
+from loom.agent.tools.base import ToolRegistry
+from loom.agent.tools.notebook import NotebookTools
+from loom.core.execution import ExecutionContext
+from loom.core.sandbox import SandboxPolicy
+from loom.corpus.store import SqliteCorpusStore
+from loom.provenance.artifacts import LocalStore
+from loom.server.store import SessionStore
+
+
+@pytest.fixture()
+def store(tmp_path: Path) -> Generator[SessionStore, None, None]:
+    session_store = SessionStore(str(tmp_path / "loom.db"))
+    session_store.create_session("s1", source="interactive")
+    yield session_store
+    session_store.close()
+
+
+def make_tools(
+    tmp_path: Path,
+    *,
+    store: SessionStore | None = None,
+    timeout_s: float = 60,
+    factory: Callable[[], ExecutionContext] | None = None,
+) -> NotebookTools:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+
+    def default_factory() -> ExecutionContext:
+        return ExecutionContext(SandboxPolicy(read_roots=(tmp_path,), workspace=workspace))
+
+    registry = ToolRegistry()
+    tools = NotebookTools(
+        registry,
+        workspace=workspace,
+        sandbox_factory=factory or default_factory,
+        artifacts=LocalStore(tmp_path / "runs"),
+        corpus=store,
+        session_id="s1",
+        budget=Budget(max_wall_minutes=10),
+        timeout_s=timeout_s,
+    )
+    assert {name: registry.get(name).effect.value for name in registry.all()} == {
+        "notebook_create": "compute",
+        "notebook_read": "compute",
+        "notebook_edit": "compute",
+        "notebook_run": "compute",
+    }
+    return tools
+
+
+def notebook_path(tmp_path: Path) -> Path:
+    return tmp_path / "workspace" / "lab.ipynb"
+
+
+def test_create_and_read_notebook_is_valid_ipynb(tmp_path: Path, store: SessionStore) -> None:
+    tools = make_tools(tmp_path, store=store)
+
+    created = tools.create({"path": "lab.ipynb", "title": "Drought experiment"})
+
+    assert created.ok, created.error
+    # nbformat.read parses the file or raises: this is the JupyterLab contract.
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    nbformat.validate(nb)
+    assert nb.nbformat == 4
+    assert nb.cells[0].cell_type == "markdown"
+    assert "Drought experiment" in nb.cells[0].source
+    assert nb.metadata["kernelspec"]["name"] == "python3"
+
+    read = tools.read({"path": "lab.ipynb"})
+    assert read.ok, read.error
+    assert "Drought experiment" in read.output
+    assert "markdown" in read.output
+
+    one_cell = tools.read({"path": "lab.ipynb", "cell": 0})
+    assert one_cell.ok, one_cell.error
+    assert "[0] markdown" in one_cell.output
+    assert not tools.read({"path": "lab.ipynb", "cell": 5}).ok
+
+
+def test_edit_cell_operations(tmp_path: Path, store: SessionStore) -> None:
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+
+    added = tools.edit(
+        {"path": "lab.ipynb", "op": "add", "source": "print('hello')", "cell_type": "code"}
+    )
+    assert added.ok, added.error
+    assert tools.edit({"path": "lab.ipynb", "op": "add", "cell_index": 0, "source": "# intro"}).ok
+    replaced = tools.edit(
+        {"path": "lab.ipynb", "op": "replace", "cell_index": 1, "source": "print('bye')"}
+    )
+    assert replaced.ok, replaced.error
+    deleted = tools.edit({"path": "lab.ipynb", "op": "delete", "cell_index": 0})
+    assert deleted.ok, deleted.error
+
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    assert [cell.source for cell in nb.cells] == ["print('bye')"]
+
+    # An edit that cannot be placed is a result, never a traceback.
+    assert not tools.edit({"path": "lab.ipynb", "op": "replace"}).ok
+    assert not tools.edit({"path": "lab.ipynb", "op": "delete", "cell_index": 9}).ok
+    assert not tools.edit({"path": "missing.ipynb", "op": "add", "source": "x"}).ok
+
+
+def test_paths_never_escape_the_workspace(tmp_path: Path, store: SessionStore) -> None:
+    tools = make_tools(tmp_path, store=store)
+
+    escape = tools.create({"path": "../escape.ipynb"})
+    absolute = tools.create({"path": str(tmp_path / "absolute.ipynb")})
+
+    assert not escape.ok
+    assert not absolute.ok
+    assert not (tmp_path / "escape.ipynb").exists()
+    assert not (tmp_path / "absolute.ipynb").exists()
+
+
+def test_run_executes_cells_and_stores_outputs(tmp_path: Path, store: SessionStore) -> None:
+    artifacts = LocalStore(tmp_path / "runs")
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "print('value', 2 + 2)"})
+
+    result = tools.run_notebook({"path": "lab.ipynb"})
+
+    assert result.ok, result.error
+    assert result.run_id
+    assert result.artifacts
+    assert "value 4" in result.output
+
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    outputs = nb.cells[0].outputs
+    assert any(output.output_type == "stream" and "value 4" in output.text for output in outputs)
+    assert nb.cells[0].execution_count == 1
+
+    # The executed notebook is the artifact: the same bytes a human opens.
+    stored = artifacts.read_bytes(result.artifacts[0])
+    assert b"value 4" in stored
+    assert hashlib.sha256(stored).hexdigest() == result.data["sha256"]
+
+
+def test_run_timeout_kills_process_group(tmp_path: Path, store: SessionStore) -> None:
+    contexts: list[ExecutionContext] = []
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+
+    def factory() -> ExecutionContext:
+        context = ExecutionContext(SandboxPolicy(read_roots=(tmp_path,), workspace=workspace))
+        contexts.append(context)
+        return context
+
+    tools = make_tools(tmp_path, store=store, timeout_s=1, factory=factory)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "import time\ntime.sleep(30)"})
+
+    result = tools.run_notebook({"path": "lab.ipynb"})
+
+    assert not result.ok
+    assert "timed out" in (result.error or "").lower()
+    # The sandbox worker was killed, not left spinning: the context is
+    # poisoned so the next execution starts a fresh worker.
+    assert contexts and contexts[0].poisoned
+
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    assert any(output.output_type == "error" for output in nb.cells[0].outputs)
+
+
+def test_run_attaches_algorithm_and_experiment_note(tmp_path: Path, store: SessionStore) -> None:
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "print('corr', 0.42)"})
+
+    result = tools.run_notebook({"path": "lab.ipynb"})
+
+    assert result.ok, result.error
+    corpus = SqliteCorpusStore(store)
+    entities = corpus.by_session("s1")
+    kinds = [entity.kind for entity in entities]
+    assert "algorithm" in kinds
+    assert "experiment_note" in kinds
+
+    algorithm = next(entity for entity in entities if entity.kind == "algorithm")
+    assert algorithm.payload["artifact_path"] == result.artifacts[0]
+    assert algorithm.payload["sha256"] == result.data["sha256"]
+    assert algorithm.payload["session_id"] == "s1"
+
+    note = next(entity for entity in entities if entity.kind == "experiment_note")
+    assert note.payload["run_id"] == result.run_id
+    assert note.payload["artifact_path"] == result.artifacts[0]
+
+
+def test_run_single_cell_keeps_the_namespace(tmp_path: Path, store: SessionStore) -> None:
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "value = 40"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "print(value + 2)"})
+
+    assert tools.run_notebook({"path": "lab.ipynb", "cell_index": 0}).ok
+    second = tools.run_notebook({"path": "lab.ipynb", "cell_index": 1})
+
+    assert second.ok, second.error
+    assert "42" in second.output
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    assert nb.cells[0].outputs == []
+    assert any(
+        output.output_type == "stream" and "42" in output.text for output in nb.cells[1].outputs
+    )
+
+
+def test_run_saves_figures_as_display_data(tmp_path: Path, store: SessionStore) -> None:
+    pytest.importorskip("matplotlib")
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit(
+        {
+            "path": "lab.ipynb",
+            "op": "add",
+            "source": (
+                "import matplotlib\nmatplotlib.use('Agg')\n"
+                "import matplotlib.pyplot as plt\n"
+                "plt.plot([1, 2], [1, 4])\nplt.show()"
+            ),
+        }
+    )
+
+    result = tools.run_notebook({"path": "lab.ipynb"})
+
+    assert result.ok, result.error
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    images = [
+        output
+        for output in nb.cells[0].outputs
+        if output.output_type == "display_data" and "image/png" in output.data
+    ]
+    assert images
+    read = tools.read({"path": "lab.ipynb"})
+    assert "image/png" in read.output
+
+
+def test_magics_sh_and_pip_disabled(tmp_path: Path, store: SessionStore) -> None:
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "%pip install pandas"})
+
+    for source in ("%pip install pandas", "%%bash\necho escape", "!ls /"):
+        tools.edit({"path": "lab.ipynb", "op": "replace", "cell_index": 0, "source": source})
+        result = tools.run_notebook({"path": "lab.ipynb"})
+        assert not result.ok
+        assert "magic" in (result.error or "").lower()
+        assert source.split()[0] in (result.error or "")
+
+    # Nothing ran: the notebook still carries no outputs.
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    assert all(not cell.get("outputs") for cell in nb.cells)

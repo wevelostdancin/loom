@@ -16,20 +16,29 @@ import os
 import re
 import shlex
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from loom.agent.guardrails import DEFAULT_GUARDRAILS, FREE_GUARDRAILS, GuardrailConfig
 from loom.agent.tools.base import ToolEffect, ToolSpec
 
 __all__ = [
+    "HARDLINE_SHELL",
+    "HITL_PROFILES",
     "READ_ONLY_SHELL_COMMANDS",
+    "RUN_TOOL_BINARIES",
+    "RUN_TOOL_NAME",
     "ApprovalRequired",
+    "DiskBudget",
     "EffectPolicy",
+    "HitlProfile",
     "PolicyAction",
     "PolicyDecision",
+    "hitl_profile",
     "is_read_only_shell",
+    "is_read_only_tool",
 ]
 
 #: The shell gate the operator turns with one environment variable (spec §3.2):
@@ -88,6 +97,33 @@ READ_ONLY_SHELL_COMMANDS = frozenset(
         "uniq",
         "wc",
         "which",
+    }
+)
+
+#: The tool whose arguments name a binary and an argv instead of a command line.
+RUN_TOOL_NAME = "run_tool"
+
+#: Binaries the `run_tool` tool may start (spec §7.3): the bioinformatics
+#: utilities whose reading subcommands the whitelists below already classify,
+#: plus the searchers/aligners. The searchers are allowlisted but never count as
+#: provable reads (see :func:`is_read_only_tool`): they stay a `bash` call under
+#: the effect policy for anything not provably read-only.
+RUN_TOOL_BINARIES = frozenset(
+    {
+        "bcftools",
+        "bedtools",
+        "blastn",
+        "blastp",
+        "blastx",
+        "fastqc",
+        "fasterq-dump",
+        "fastq-dump",
+        "makeblastdb",
+        "minimap2",
+        "samtools",
+        "seqkit",
+        "tblastn",
+        "tblastx",
     }
 )
 
@@ -272,6 +308,22 @@ _READ_ONLY_ARGS: dict[str, Callable[[Sequence[str]], bool]] = {
     "tree": _tree_args,
     "uniq": _uniq_args,
 }
+
+
+def is_read_only_tool(tool: str, args: Sequence[str]) -> bool:
+    """True only when one `run_tool` invocation is provably read-only.
+
+    The proof is the shell classifier's: the binary must be on the run_tool
+    allowlist *and* on READ_ONLY_SHELL_COMMANDS, where an argument whitelist
+    decides. The searchers and aligners are deliberately absent from that set --
+    `blastn -remote` sends the query to NCBI, `-query`/`-db` name any path, and
+    `minimap2 -d` writes an index -- so an output-flag check cannot prove them
+    read-only. run_tool therefore asks for exactly what bash asks for and never
+    grants a read the shell gate refuses.
+    """
+    if tool not in RUN_TOOL_BINARIES or tool not in READ_ONLY_SHELL_COMMANDS:
+        return False
+    return _READ_ONLY_ARGS.get(tool, _plain_args)(list(args))
 
 
 def _strip_single_quoted(text: str) -> str | None:
@@ -469,7 +521,7 @@ class EffectPolicy:
         if spec.effect == ToolEffect.WRITE:
             return self._check_write(arguments)
         if spec.effect == ToolEffect.SHELL:
-            return self._check_shell(arguments)
+            return self._check_shell(arguments, tool=spec.name)
         if spec.effect == ToolEffect.NETWORK:
             return self._check_askable(spec.effect, arguments, risk="medium")
         return PolicyDecision(
@@ -530,7 +582,10 @@ class EffectPolicy:
             provenance="write inside the session workspace",
         )
 
-    def _check_shell(self, arguments: Mapping[str, Any]) -> PolicyDecision:
+    def _check_shell(self, arguments: Mapping[str, Any], *, tool: str = "") -> PolicyDecision:
+        if tool == RUN_TOOL_NAME:
+            # run_tool names a binary and an argv instead of a command line.
+            return self._check_run_tool(arguments)
         command = arguments.get("command")
         text = command if isinstance(command, str) else ""
         for pattern in HARDLINE_SHELL:
@@ -560,6 +615,64 @@ class EffectPolicy:
             action=PolicyAction.ALLOW,
             risk="medium",
             provenance=f"shell is allowlisted ({SHELL_MODE_ENV}=on)",
+        )
+
+    def _check_run_tool(self, arguments: Mapping[str, Any]) -> PolicyDecision:
+        """The run_tool gate: the same order as the bash gate, over an argv.
+
+        Floors first, then LOOM_AGENT_SHELL (off denies, on allows -- the
+        operator's switch lifts both gates on the same operation), then a
+        provable read, then the free profile where the allowlist is the gate.
+        The tool itself refuses a binary outside RUN_TOOL_BINARIES with
+        error_code="tool_not_allowed", so an unknown name only needs the
+        operator when the shell effect is gated in this profile.
+        """
+        binary = arguments.get("tool")
+        name = binary if isinstance(binary, str) else ""
+        raw_args = arguments.get("args")
+        argv = [str(item) for item in raw_args] if isinstance(raw_args, (list, tuple)) else []
+        command = " ".join([name, *argv]).strip()
+        for pattern in HARDLINE_SHELL:
+            if re.search(pattern, command):
+                return PolicyDecision(
+                    action=PolicyAction.DENY,
+                    risk="high",
+                    findings=(f"command matches a hardline rule: {pattern}",),
+                    provenance="hardline floor",
+                )
+        if self.shell_mode == "off":
+            return PolicyDecision(
+                action=PolicyAction.DENY,
+                risk="high",
+                findings=(f"command execution is disabled ({SHELL_MODE_ENV}=off)",),
+                provenance=f"{SHELL_MODE_ENV}=off",
+            )
+        if is_read_only_tool(name, argv):
+            return PolicyDecision(
+                action=PolicyAction.ALLOW,
+                risk="low",
+                provenance="read-only tool invocation",
+            )
+        if self.shell_mode == "on":
+            return PolicyDecision(
+                action=PolicyAction.ALLOW,
+                risk="medium",
+                provenance=f"shell is allowlisted ({SHELL_MODE_ENV}=on)",
+            )
+        if ToolEffect.SHELL not in self.ask_effects:
+            # The free profile: the allowlist is the gate, and a binary outside
+            # it is refused by the tool, not approved by the operator.
+            return PolicyDecision(
+                action=PolicyAction.ALLOW,
+                risk="medium",
+                findings=(f"{name or 'run_tool'} runs under the run_tool allowlist",),
+                provenance="run_tool is not gated in this profile",
+            )
+        return self._ask(
+            RUN_TOOL_NAME,
+            arguments,
+            risk="medium",
+            findings=("run_tool invocation requires approval",),
         )
 
     def _check_askable(
@@ -604,3 +717,202 @@ class EffectPolicy:
             findings=(*findings, *extra),
             provenance="operator approval required",
         )
+
+
+@dataclass(frozen=True)
+class HitlProfile:
+    """One autonomy preset: what asks, what stops, what the budgets are.
+
+    The profiles replace the per-effect knobs the operator used to tune by
+    hand (spec §5.4). Floors are deliberately absent: ``HARDLINE_SHELL`` and
+    the deny-globs run before every profile's gate, so no preset can widen
+    them.
+
+    Args:
+        name: The preset name (``free``/``smart``/``manual``).
+        ask_effects: Effects that still need an operator approval.
+        ask_tools: Tool names that ask regardless of their effect (Explore
+            gates ``run_plan`` only when the operator asks for the gate).
+        guardrails: The failure ladder of a run under this profile.
+        require_plan_approval: True when ``run_plan`` is gated.
+        pause_each_step: Stop at every step boundary (the manual preset).
+        shell_mode: The ``LOOM_AGENT_SHELL`` value the preset defaults to. An
+            explicit environment value stays the final word: ``off`` is the
+            operator's kill switch and no profile overrides it.
+        step_budget_multiplier: Factor applied to the configured step budget.
+        disk_budget_mb: Session cap on corpus plus downloads; 0 disables it.
+        download_limit_mb: Session cap on downloads alone; 0 disables it.
+    """
+
+    name: str
+    ask_effects: frozenset[ToolEffect]
+    ask_tools: frozenset[str]
+    guardrails: GuardrailConfig
+    require_plan_approval: bool = False
+    pause_each_step: bool = False
+    shell_mode: str = "ask"
+    step_budget_multiplier: int = 1
+    disk_budget_mb: int = 0
+    download_limit_mb: int = 0
+
+    def policy(
+        self,
+        *,
+        workspace: Path,
+        ask_effects: frozenset[ToolEffect] | None = None,
+        deny_globs: tuple[str, ...] = (),
+        allow_globs: tuple[str, ...] = (),
+        grants: Callable[[str, Mapping[str, Any]], bool] | None = None,
+        risk_assessor: Callable[[str, Mapping[str, Any]], str] | None = None,
+    ) -> EffectPolicy:
+        """The session policy of this profile.
+
+        ``ask_effects`` overrides the preset (the operator's
+        ``LOOM_AGENT_ASK_EFFECTS`` for the asking profiles); the free preset
+        never asks, so it keeps its own empty set.
+        """
+        return EffectPolicy(
+            workspace=workspace,
+            ask_effects=self.ask_effects if ask_effects is None else ask_effects,
+            ask_tools=self.ask_tools,
+            deny_globs=deny_globs,
+            allow_globs=allow_globs,
+            grants=grants,
+            risk_assessor=risk_assessor,
+            shell_mode=os.environ.get(SHELL_MODE_ENV) or self.shell_mode,
+        )
+
+    def step_budget(self, max_steps: int) -> int:
+        """The session step budget under this profile (0 stays unlimited)."""
+        return 0 if max_steps <= 0 else max_steps * self.step_budget_multiplier
+
+
+HITL_PROFILES: dict[str, HitlProfile] = {
+    # Auto's default: the agent works on its own and the operator is asked for
+    # the two effects with external reach (shell and network).
+    "smart": HitlProfile(
+        name="smart",
+        ask_effects=frozenset({ToolEffect.SHELL, ToolEffect.NETWORK}),
+        ask_tools=frozenset(),
+        guardrails=DEFAULT_GUARDRAILS,
+    ),
+    # The old "step by step" mode, now a preset of Auto: same gates as smart,
+    # but the drive pauses at every step boundary.
+    "manual": HitlProfile(
+        name="manual",
+        ask_effects=frozenset({ToolEffect.SHELL, ToolEffect.NETWORK}),
+        ask_tools=frozenset(),
+        guardrails=DEFAULT_GUARDRAILS,
+        pause_each_step=True,
+    ),
+    # Explore's default (spec §5.2): no forced questions inside the workspace
+    # and the session budgets; the floors and the disk caps do the containment.
+    "free": HitlProfile(
+        name="free",
+        ask_effects=frozenset(),
+        ask_tools=frozenset(),
+        guardrails=FREE_GUARDRAILS,
+        shell_mode="on",
+        step_budget_multiplier=2,
+    ),
+}
+
+
+def hitl_profile(
+    name: str,
+    *,
+    require_plan_approval: bool | None = None,
+    disk_budget_mb: int | None = None,
+    download_limit_mb: int | None = None,
+) -> HitlProfile:
+    """The named preset with the operator's Explore overrides applied.
+
+    The approval flag and the disk caps describe the Explore (free) envelope;
+    the other presets keep their own gates and ignore them.
+    """
+    try:
+        profile = HITL_PROFILES[name]
+    except KeyError:
+        raise ValueError(
+            f"unknown HITL profile {name!r}: expected one of {sorted(HITL_PROFILES)}"
+        ) from None
+    if profile.name != "free":
+        return profile
+    changes: dict[str, Any] = {}
+    if require_plan_approval is not None:
+        changes["require_plan_approval"] = require_plan_approval
+        if require_plan_approval:
+            changes["ask_tools"] = profile.ask_tools | {"run_plan"}
+    if disk_budget_mb is not None:
+        changes["disk_budget_mb"] = max(0, int(disk_budget_mb))
+    if download_limit_mb is not None:
+        changes["download_limit_mb"] = max(0, int(download_limit_mb))
+    return replace(profile, **changes) if changes else profile
+
+
+_MB = 1024 * 1024
+
+
+@dataclass
+class DiskBudget:
+    """Session disk accounting for the free profile (spec §5.2).
+
+    The corpus lives in the shared SQLite and downloads land in the workspace:
+    both are session disk, so both count against ``disk_budget_mb``.
+    ``download_limit_mb`` is the separate, smaller cap of downloads alone — a
+    single raw dump must not be able to spend the whole session budget. 0 means
+    "no cap" for either.
+
+    ``corpus_bytes`` is a durable total (refreshed from the corpus store), while
+    ``download_bytes`` accumulates one tool call at a time; a refused download
+    is never counted.
+    """
+
+    disk_budget_mb: int = 0
+    download_limit_mb: int = 0
+    corpus_bytes: int = 0
+    download_bytes: int = 0
+
+    def __post_init__(self) -> None:
+        self.disk_budget_mb = max(0, int(self.disk_budget_mb))
+        self.download_limit_mb = max(0, int(self.download_limit_mb))
+        self.corpus_bytes = max(0, int(self.corpus_bytes))
+        self.download_bytes = max(0, int(self.download_bytes))
+
+    @property
+    def used_bytes(self) -> int:
+        """Corpus plus downloads, the two halves of the session disk."""
+        return self.corpus_bytes + self.download_bytes
+
+    def set_corpus_bytes(self, size: int) -> None:
+        """Replace the corpus half with the durable total (resume-safe)."""
+        self.corpus_bytes = max(0, int(size))
+
+    def add_download(self, size: int) -> None:
+        """Count one written download; refuse it first with :meth:`refuse`."""
+        self.download_bytes += max(0, int(size))
+
+    def refuse(self, kind: str, size: int) -> str | None:
+        """The refusal for charging ``size`` bytes of ``kind``, or None.
+
+        The caller charges only after the refusal is None, so a refused
+        operation never moves the counter.
+        """
+        if kind not in {"corpus", "download"}:
+            raise ValueError(f"unknown disk kind {kind!r}: expected corpus or download")
+        size = max(0, int(size))
+        if (
+            kind == "download"
+            and self.download_limit_mb
+            and self.download_bytes + size > self.download_limit_mb * _MB
+        ):
+            return (
+                "the session download budget is spent "
+                f"({self.download_bytes // _MB} of {self.download_limit_mb} MB used)"
+            )
+        if self.disk_budget_mb and self.used_bytes + size > self.disk_budget_mb * _MB:
+            return (
+                "the session disk budget is spent "
+                f"({self.used_bytes // _MB} of {self.disk_budget_mb} MB used)"
+            )
+        return None

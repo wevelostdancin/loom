@@ -310,3 +310,32 @@ def test_cache_puts_on_one_key_never_share_a_temporary_file(
     assert len(temporary_names) == 2
     assert len(set(temporary_names)) == 2, temporary_names
     assert cache.get(key) == b"two"
+
+
+def test_a_download_over_the_session_budget_is_refused(tmp_path: Path) -> None:
+    from loom.agent.policy import DiskBudget
+
+    transport = FakeTransport(
+        {
+            "example.org/big": b"x" * (2 * 1024 * 1024),
+            "example.org/small": b"ACGT",
+        }
+    )
+    budget = DiskBudget(download_limit_mb=1)
+    tools = NetworkTools(
+        transport=transport,
+        cache_dir=tmp_path / "cache",
+        workspace=tmp_path / "workspace",
+        min_interval_s=0,
+        disk_budget=budget,
+    )
+
+    refused = tools.download({"url": "https://example.org/big", "path": "big.bin"})
+    assert not refused.ok
+    assert "download budget" in (refused.error or "")
+    assert not (tmp_path / "workspace" / "big.bin").exists()
+    assert budget.download_bytes == 0
+
+    accepted = tools.download({"url": "https://example.org/small", "path": "small.bin"})
+    assert accepted.ok
+    assert budget.download_bytes == 4

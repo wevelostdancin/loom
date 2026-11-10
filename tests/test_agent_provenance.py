@@ -9,6 +9,7 @@ evidence: it can only appear under the report's Interpretation section.
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -454,6 +455,44 @@ def test_the_facts_carry_the_durable_audit_trail(env: Env) -> None:
     assert "alice" in report
     assert "increase_memory" in report
     assert "not applied" in report
+
+
+def test_an_agent_loop_session_names_the_sandbox_in_its_crate(env: Env) -> None:
+    """The loop's run_python sessions must name the sandbox they ran in (§7.2).
+
+    The composition reached the crate only on the planned path, which never
+    runs run_python; the loop built its facts from a provenance environment
+    that named just the nextflow seam, so a session that executed code recorded
+    no sandbox_packages/versions at all.
+    """
+    service = _service(env)
+    try:
+        environment = service._provenance_environment()
+    finally:
+        service.shutdown()
+    facts = build_agent_facts(env.store, env.session_id, environment=environment)
+
+    finalize_agent_run(
+        env.store,
+        env.config,
+        env.session_id,
+        facts=facts,
+        interpretation="done",
+        steps=1,
+    )
+
+    crate = json.loads(
+        (
+            Path(env.config.artifact_root) / "runs" / env.session_id / "ro-crate-metadata.json"
+        ).read_text(encoding="utf-8")
+    )
+    graph = graph_of(crate)
+    assert graph["#environment-sandbox_packages"]["value"] == json.dumps(
+        list(env.config.sandbox_packages)
+    )
+    versions = json.loads(graph["#environment-versions"]["value"])
+    assert versions["numpy"] == importlib.metadata.version("numpy")
+    assert versions["sklearn"] == importlib.metadata.version("scikit-learn")
 
 
 def test_plan_store_lists_every_stored_revision(env: Env) -> None:

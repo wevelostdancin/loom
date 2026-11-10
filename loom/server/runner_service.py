@@ -57,7 +57,12 @@ from loom.agent.output import (
     output_reference,
     spill_dir,
 )
-from loom.agent.policy import ApprovalRequired, EffectPolicy, PolicyDecision
+from loom.agent.policy import (
+    ApprovalRequired,
+    DiskBudget,
+    PolicyDecision,
+    hitl_profile,
+)
 from loom.agent.session import run_agent_session
 from loom.agent.skills_service import SkillsService, make_skill_write_tool
 from loom.agent.subagent import SubagentTool
@@ -68,9 +73,11 @@ from loom.agent.tools.design import DesignTools
 from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.knowledge import SkillTools
 from loom.agent.tools.network import NetworkTools
+from loom.agent.tools.notebook import NotebookTools
 from loom.agent.tools.pipeline import PipelineTools
 from loom.agent.tools.references import ReferenceTools
 from loom.agent.tools.research import ResearchTools
+from loom.agent.tools.run_tool import CliTools
 from loom.agent.tools.shell import ShellTools
 from loom.agent.tools.tasks import TaskTools
 from loom.agent.transcript import (
@@ -98,6 +105,8 @@ from loom.core.config import LoomConfig
 from loom.core.execution import ExecutionContext
 from loom.core.hitl import pending_payload
 from loom.core.sandbox import sandbox_policy_for
+from loom.corpus.models import payload_size
+from loom.corpus.store import SqliteCorpusStore
 from loom.decision.preflight import admission_decision
 from loom.execution.compiler import DEFAULT_MEMORY_GB
 from loom.execution.executor import StepRunner
@@ -138,6 +147,7 @@ from loom.llm.cost import (
 )
 from loom.provenance.agent_facts import AgentFacts, build_agent_facts
 from loom.provenance.artifacts import LocalStore
+from loom.provenance.environment import environment_facts
 from loom.provenance.finalize import (
     ProvenanceResult,
     finalize_agent_run,
@@ -253,6 +263,12 @@ _AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универ�
 - run_python — Python в песочнице (pandas/numpy/matplotlib): таблицы, статистика,
   графики, произвольный разбор данных; переменные сохраняются между вызовами;
   сети и подпроцессов нет;
+- run_tool(tool, args) — CLI-инструмент биоинформатики из allowlist (blast+,
+  samtools, bcftools, bedtools, seqkit, minimap2, fastqc, fasterq-dump) с argv,
+  cwd=workspace и лимитами времени/памяти/диска; полная команда уходит в журнал;
+  всё, чего нет в allowlist, — только через bash по политике;
+- env_info — фактические версии Python-пакетов и CLI-инструментов окружения:
+  планируй эксперимент на реальных возможностях, а не наугад;
 - run_plan(proposal) — план анализа из зарегистрированных пайплайнов:
   {goal, steps: [{id, pipeline, inputs, params, needs, optional}]};
 - read_run(run_id) — статус, коды возврата, выходные пути и хвост лога прогона;
@@ -419,6 +435,32 @@ def _agent_mode_of(session: Mapping[str, Any] | None, default: str = "auto") -> 
     """Run mode of one session (docs/agent-auto.md §4), deployment default otherwise."""
     value = str((session or {}).get("agent_mode") or "").strip().lower()
     return value if value in {"auto", "manual", "explore"} else default
+
+
+def _hitl_profile_of(agent_mode: str) -> str:
+    """The autonomy preset of a run mode (spec §5.4).
+
+    Explore runs free; the legacy manual mode is the manual preset; Auto is
+    smart. Task 9 moves the preset to a session fact; until then the mode
+    decides.
+    """
+    return {"explore": "free", "manual": "manual"}.get(agent_mode, "smart")
+
+
+def _stored_download_bytes(stored: Mapping[str, Any]) -> int:
+    """The session's durable download total from ``agent_state``.
+
+    The counter is rebuilt on every drive, so the half the download tool
+    charges must be read back from the durable state; a missing or malformed
+    record means "nothing downloaded yet", never a failed resume.
+    """
+    disk = stored.get("disk")
+    if not isinstance(disk, Mapping):
+        return 0
+    try:
+        return max(0, int(disk.get("download_bytes") or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _runtime_of(session: Mapping[str, Any] | None) -> str | None:
@@ -924,6 +966,10 @@ class SessionRunnerService:
             }
             if stored.get("plan") is not None:
                 payload["plan"] = stored["plan"]
+            # The disk counter is per session, not per turn: a follow-up or a
+            # rewind must not hand the session a fresh download allowance.
+            if stored.get("disk") is not None:
+                payload["disk"] = stored["disk"]
             self.store.set_fact(session_id, "agent_state", payload)
             self.store.update_status(session_id, "running")
             self._cancelled.discard(session_id)
@@ -1366,6 +1412,10 @@ class SessionRunnerService:
         }
         if stored.get("plan") is not None:
             payload["plan"] = stored["plan"]
+        # The disk counter is per session, not per turn: a follow-up or a
+        # rewind must not hand the session a fresh download allowance.
+        if stored.get("disk") is not None:
+            payload["disk"] = stored["disk"]
         self.store.set_fact(session_id, "agent_state", payload)
         self.store.clear_pending(session_id)
         self._cancelled.discard(session_id)
@@ -1384,17 +1434,16 @@ class SessionRunnerService:
         )
 
     def _provenance_environment(self) -> dict[str, str]:
-        """Environment facts the provenance records (profile and binary name).
+        """Environment facts the provenance records.
 
         A nextflow -version probe would spawn a process during finalization, so
         the version is recorded only when a session fact already carries it
         (build_agent_facts merges that fact); the profile and the binary are
-        always known here.
+        always known here. The sandbox composition (spec §7.2) is part of the
+        same builder: this is the path that runs run_python, so the loop's
+        crates must name the packages they actually had.
         """
-        return {
-            "nextflow_profile": self.config.nextflow.profile,
-            "nextflow_binary": self.config.nextflow.nextflow_path or "nextflow",
-        }
+        return environment_facts(self.config)
 
     def _hitl_run_id(
         self, pending: Mapping[str, Any] | None, content: Mapping[str, Any] | None
@@ -2350,6 +2399,14 @@ class SessionRunnerService:
                 f"{self._data_roots_summary()}"
             )
         agent_mode = _agent_mode_of(session, self.config.agent_mode)
+        # The autonomy preset of this run (spec §5.4): the mode picks it until
+        # Task 9 stores it as a session fact.
+        hitl = hitl_profile(
+            _hitl_profile_of(agent_mode),
+            require_plan_approval=self.config.explore_requires_pipeline_approval,
+            disk_budget_mb=self.config.disk_budget_mb,
+            download_limit_mb=self.config.download_limit_mb,
+        )
         if agent_mode == "explore":
             task = (
                 "Режим Explore: сначала исследуй данные и вопрос (list_dir, read_file, "
@@ -2382,6 +2439,23 @@ class SessionRunnerService:
         stored = self.store.get_fact(session_id, "agent_state") or {}
         state = LoopState.from_payload(stored.get("state"))
         resume_steps = state.steps
+        # The free profile's disk counter: corpus bytes are the durable total,
+        # downloads are charged by the download tool as they are written. The
+        # asking presets cap nothing, so they get no counter at all.
+        # The download half is a session counter, not a per-drive one: a
+        # resumed drive (question, approval, follow-up, restart) continues from
+        # what earlier drives downloaded instead of getting a fresh
+        # download_limit_mb. The corpus half is refreshed at every boundary
+        # from the corpus store (see persist_state).
+        disk_budget = (
+            DiskBudget(
+                disk_budget_mb=hitl.disk_budget_mb,
+                download_limit_mb=hitl.download_limit_mb,
+                download_bytes=_stored_download_bytes(stored),
+            )
+            if hitl.disk_budget_mb or hitl.download_limit_mb
+            else None
+        )
         # The ROOT revision the previous drive executed. A resumed drive has no
         # in-memory projection, and the root is not the active plan: a second
         # plan of the session sits at a later session revision (no revision-1
@@ -2389,9 +2463,9 @@ class SessionRunnerService:
         root = {"ref": _plan_reference(stored.get("plan"))}
 
         def pause_before(current: LoopState) -> bool:
-            """Stop at the boundary: the operator asked to (§1.2) or manual mode."""
+            """Stop at the boundary: the operator asked to (§1.2) or manual preset."""
             return session_id in self._pause_requested or (
-                agent_mode == "manual" and current.steps > resume_steps
+                hitl.pause_each_step and current.steps > resume_steps
             )
 
         # The plan attempts live under the Nextflow work dir, so a chained step
@@ -2470,11 +2544,22 @@ class SessionRunnerService:
         # The shell gets the same policy the Python sandbox uses, so an enabled
         # bash is wrapped by sandbox-exec/bwrap instead of running on the host
         # (LOOM_SHELL_SANDBOX=auto|require|off, see ShellTools._launch).
+        agent_sandbox = sandbox_policy_for(workspace=workspace, read_roots=read_roots)
         ShellTools(
             workspace=workspace,
             session_id=session_id,
             jobs=self._jobs,
-            policy=sandbox_policy_for(workspace=workspace, read_roots=read_roots),
+            policy=agent_sandbox,
+        ).register(registry)
+        # The bioinformatics CLI (spec §7.3): an allowlisted binary with an argv,
+        # cwd in the workspace and timeout/memory/disk limits, plus the measured
+        # environment so a design decision rests on real versions. It runs under
+        # the SAME sandbox policy as bash: the allowlist must not be a way around
+        # the shell boundary.
+        CliTools(
+            workspace=workspace,
+            packages=self.config.sandbox_packages,
+            policy=agent_sandbox,
         ).register(registry)
         TaskTools(store=self.store, session_id=session_id, jobs=self._jobs).register(registry)
         NetworkTools(
@@ -2487,6 +2572,7 @@ class SessionRunnerService:
             ncbi_email=self.config.ncbi_email,
             workspace=workspace,
             timeout_s=self.config.network_timeout_s,
+            disk_budget=disk_budget,
         ).register(registry)
         # The reference a plan needs may still be a PLACEHOLDER; the agent can
         # pin it (from a local file or the registry locator) as one approved
@@ -2636,12 +2722,19 @@ class SessionRunnerService:
         def persist_state(current: LoopState) -> None:
             """Counters, deadline, cursor and plan reference after a boundary."""
             root["ref"] = plan_service.root_reference or root["ref"]
+            # The corpus half of the disk budget is durable state: refresh it at
+            # every boundary so a resumed drive counts what an earlier one wrote.
+            if disk_budget is not None:
+                corpus_bytes = self._corpus_disk_bytes(session_id)
+                if corpus_bytes is not None:
+                    disk_budget.set_corpus_bytes(corpus_bytes)
             self._persist_agent_state(
                 session_id,
                 current,
                 paused=False,
                 transcript_seq=cursor["seq"],
                 plan=root["ref"],
+                disk=disk_budget,
             )
 
         if state.absolute_deadline_epoch is None and self.config.agent_max_minutes > 0:
@@ -2679,16 +2772,19 @@ class SessionRunnerService:
 
             risk_assessor = assess
 
-        policy = EffectPolicy(
+        policy = hitl.policy(
             workspace=workspace,
-            ask_effects=frozenset(
-                ToolEffect(value.strip())
-                for value in self.config.agent_ask_effects.split(",")
-                if value.strip()
+            # The operator's effect list still tunes the asking presets; the
+            # free preset never asks, so it keeps its empty set.
+            ask_effects=(
+                None
+                if hitl.name == "free"
+                else frozenset(
+                    ToolEffect(value.strip())
+                    for value in self.config.agent_ask_effects.split(",")
+                    if value.strip()
+                )
             ),
-            # Explore reads and queries freely but never spends compute on a
-            # pipeline without the operator seeing the plan first.
-            ask_tools=frozenset({"run_plan"}) if agent_mode == "explore" else frozenset(),
             deny_globs=tuple(
                 item.strip() for item in self.config.agent_deny_globs.split(",") if item.strip()
             ),
@@ -2724,18 +2820,23 @@ class SessionRunnerService:
                 outcome="ok" if ok else "error",
             )
 
+        # The same sandbox policy the Python REPL uses: a notebook must not
+        # gain a capability a run_python cell does not have (no network, no
+        # subprocesses, read-only data roots, writes inside the workspace).
+        compute_policy = sandbox_policy_for(
+            read_roots=read_roots,
+            workspace=workspace,
+            allow_shell=False,
+            memory_mb=self.config.sandbox_memory_mb,
+            packages=self.config.sandbox_packages,
+            enabled=self.config.sandbox_enabled,
+        )
         code_tools = CodeTools(
             # A tools.* call from inside run_python that the policy answers
             # ASK pauses the sandbox until the operator decides; the hook
             # blocks the bridge thread and returns the answer.
             on_approval=self._ptc_approval_hook(session_id),
-            policy=sandbox_policy_for(
-                read_roots=read_roots,
-                workspace=workspace,
-                allow_shell=False,
-                memory_mb=self.config.sandbox_memory_mb,
-                enabled=self.config.sandbox_enabled,
-            ),
+            policy=compute_policy,
             workspace=workspace,
             registry=registry,
             dispatcher=ToolDispatcher(),
@@ -2743,6 +2844,20 @@ class SessionRunnerService:
             on_tool_call=journal_ptc,
         )
         code_tools.register(registry)
+
+        # The experiment journal (spec §7.1): a notebook is the durable record
+        # of a run -- code, outputs and figures in the .ipynb a human opens in
+        # JupyterLab. COMPUTE, so the effect policy never gates it; the budget
+        # is read lazily because it is built after the registry.
+        notebook_tools = NotebookTools(
+            registry,
+            workspace=workspace,
+            sandbox_factory=lambda: ExecutionContext(compute_policy),
+            artifacts=LocalStore(self.config.artifact_root),
+            corpus=self.store,
+            session_id=session_id,
+            budget=lambda: session_budget.get("budget"),
+        )
 
         def request_approval(decision: ModelDecision, verdict: PolicyDecision) -> dict[str, object]:
             """Persist the pending gate; the loop then raises ApprovalRequired."""
@@ -2791,7 +2906,8 @@ class SessionRunnerService:
                     "budget",
                     Budget(
                         max_usd=self.config.agent_max_usd,
-                        max_steps=self.config.agent_max_steps,
+                        # Explore gets the wider default step budget (spec §5.2).
+                        max_steps=hitl.step_budget(self.config.agent_max_steps),
                         max_wall_minutes=self.config.agent_max_minutes,
                         absolute_deadline_epoch=state.absolute_deadline_epoch,
                     ),
@@ -2806,6 +2922,7 @@ class SessionRunnerService:
                 on_state=persist_state,
                 before_tool=before_tool,
                 tool_result_chars=self._tool_result_chars(),
+                guardrails=hitl.guardrails,
                 policy=policy,
                 on_approval=request_approval,
                 estimate_cost=estimate_cost,
@@ -2819,6 +2936,7 @@ class SessionRunnerService:
                 paused=True,
                 transcript_seq=cursor["seq"],
                 plan=root["ref"],
+                disk=disk_budget,
             )
             return
         except QuestionRequired as question:
@@ -2836,6 +2954,7 @@ class SessionRunnerService:
                 paused=True,
                 transcript_seq=cursor["seq"],
                 plan=root["ref"],
+                disk=disk_budget,
             )
             logger.info("session %s: the agent waits for an answer", session_id)
             return
@@ -2844,6 +2963,7 @@ class SessionRunnerService:
             # shutdown must never swallow text the model already produced.
             self._flush_deltas(session_id)
             code_tools.close()
+            notebook_tools.close()
         if result.stop.value == "paused":
             self._persist_agent_state(
                 session_id,
@@ -2851,6 +2971,7 @@ class SessionRunnerService:
                 paused=True,
                 transcript_seq=cursor["seq"],
                 plan=root["ref"],
+                disk=disk_budget,
             )
             if session_id in self._pause_requested:
                 # Operator pause (spec §1.2): stopped at a step boundary with
@@ -2874,6 +2995,7 @@ class SessionRunnerService:
             paused=False,
             transcript_seq=cursor["seq"],
             plan=root["ref"],
+            disk=disk_budget,
         )
         if result.stop.value == "cancelled":
             self.events.publish(
@@ -3037,6 +3159,7 @@ class SessionRunnerService:
         paused: bool,
         transcript_seq: int,
         plan: tuple[str, int] | None,
+        disk: DiskBudget | None = None,
     ) -> None:
         """Record the counters a restart continues from (spec section 4).
 
@@ -3045,7 +3168,9 @@ class SessionRunnerService:
         provider history and replaying one would answer a turn twice. The plan
         reference is the ROOT revision of the last executed lineage, not the
         active plan: a repair revision is a different plan_id and a second plan
-        sits at a later session revision, so neither identifies the root.
+        sits at a later session revision, so neither identifies the root. The
+        disk counter's download half is durable for the same reason as the
+        other counters: a resumed drive must not get a fresh allowance.
         """
         payload: dict[str, Any] = {
             "paused": paused,
@@ -3054,6 +3179,8 @@ class SessionRunnerService:
         }
         if plan is not None:
             payload["plan"] = {"plan_id": plan[0], "revision": plan[1]}
+        if disk is not None:
+            payload["disk"] = {"download_bytes": disk.download_bytes}
         self.store.set_fact(session_id, "agent_state", payload)
 
     @staticmethod
@@ -3117,6 +3244,19 @@ class SessionRunnerService:
         for line in report.get("summary") or []:
             lines.append(str(line))
         return "\n".join(lines)
+
+    def _corpus_disk_bytes(self, session_id: str) -> int | None:
+        """Bytes the session's corpus holds, or None when the store failed.
+
+        Best-effort accounting: a failure keeps the last known total and never
+        costs the drive.
+        """
+        try:
+            entities = SqliteCorpusStore(self.store).by_session(session_id)
+        except Exception:  # the counter is accounting, not a gate
+            logger.exception("session %s: corpus disk accounting failed", session_id)
+            return None
+        return sum(payload_size(entity.payload) for entity in entities)
 
     def _remembered_context(self, session_id: str, task: str) -> str:
         """Memories and the topic's accumulated corpus for the prompt (spec §8.3).
@@ -4015,6 +4155,7 @@ class SessionRunnerService:
             workspace=workspace,
             allow_shell=self.config.sandbox_allow_shell,
             memory_mb=self.config.sandbox_memory_mb,
+            packages=self.config.sandbox_packages,
             enabled=self.config.sandbox_enabled,
         )
 

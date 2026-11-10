@@ -109,7 +109,8 @@ def test_run_timeout_kills_the_container(tmp_path: Path, monkeypatch: pytest.Mon
 
     def fake_popen(argv: list[str], **kwargs: object) -> _FakeProcess:
         ready = json.dumps({"ready": True, "pid": 1}) + "\n"
-        process = _FakeProcess(argv, _WedgedStream([ready]))
+        preloaded = json.dumps({"preloaded": True}) + "\n"
+        process = _FakeProcess(argv, _WedgedStream([ready, preloaded]))
         started["process"] = process
         return process
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 from loom.corpus.models import (
@@ -29,6 +30,7 @@ __all__ = [
     "attach_algorithm",
     "attach_claim",
     "attach_experiment_note",
+    "attach_notebook_run",
 ]
 
 #: Link relation of a claim to the paper it was read from.
@@ -168,3 +170,63 @@ def attach_experiment_note(
         step_id=step_id,
         audit=audit,
     )
+
+
+def attach_notebook_run(
+    store: SessionStore,
+    *,
+    session_id: str,
+    notebook: str,
+    artifact_path: str,
+    sha256: str,
+    run_id: str,
+    text: str,
+    name: str = "",
+    topic_id: str | None = None,
+    step_id: str | None = None,
+) -> tuple[str, str]:
+    """Attach the algorithm and the experiment note of one notebook run.
+
+    A notebook is the record of one experiment (spec §7.1): the code that ran
+    and the numbers it produced are one fact, so both entities commit in one
+    transaction — a reader never sees the algorithm without its observation.
+    The note carries the run id and the artifact, so its numbers point at what
+    produced them.
+
+    Args:
+        store: Durable store owning the corpus tables.
+        session_id: Session the run belongs to.
+        notebook: Notebook path relative to the workspace (for the description).
+        artifact_path: Artifact key of the executed ``.ipynb``.
+        sha256: Digest of that artifact's bytes.
+        run_id: Identifier of the run that produced the outputs.
+        text: What the run observed (already clipped by the caller).
+        name: Algorithm name; the notebook stem when empty.
+        topic_id: Topic the run contributes to, when one is active.
+        step_id: Plan step that ran the notebook, when there is one.
+
+    Returns:
+        ``(algorithm_id, experiment_note_id)``.
+
+    Raises:
+        ValidationError: The algorithm has no artifact sha256, or the note's
+            numbers point at neither a run nor an artifact.
+
+    """
+    algorithm = Algorithm(
+        name=name or Path(notebook).stem,
+        description=f"notebook {notebook}",
+        session_id=session_id,
+        artifact_path=artifact_path,
+        sha256=sha256,
+    )
+    note = ExperimentNote(text=text, run_id=run_id, artifact_path=artifact_path)
+    audit = f"notebook run {run_id}: {notebook}"
+    with store.write_transaction():
+        algorithm_id = attach_algorithm(
+            store, algorithm, session_id=session_id, topic_id=topic_id, step_id=step_id, audit=audit
+        )
+        note_id = attach_experiment_note(
+            store, note, session_id=session_id, topic_id=topic_id, step_id=step_id, audit=audit
+        )
+    return algorithm_id, note_id

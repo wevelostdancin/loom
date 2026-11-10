@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 from xml.etree import ElementTree
 
+from loom.agent.policy import DiskBudget
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.agent.tools.sources import MethodSource, register_source_tools
 from loom.agent.tools.sources.base import DEFAULT_READ_LIMIT, source_chunk, wrap_source
@@ -476,6 +477,7 @@ class NetworkTools:
         min_interval_s: float = NCBI_MIN_INTERVAL_S,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        disk_budget: DiskBudget | None = None,
     ) -> None:
         self._transport = transport or UrllibTransport(timeout_s=timeout_s)
         # Downloads may be far larger than a search response; the same injected
@@ -490,6 +492,9 @@ class NetworkTools:
         self._min_interval_s = max(0.0, min_interval_s)
         self._sleep = sleep
         self._clock = clock
+        # The free profile's session disk counter (spec §5.2): a download that
+        # would spend the session's download or disk budget is refused.
+        self._disk_budget = disk_budget
         # One request slot per host: a throttled host never blocks another one.
         self._host_lock = threading.Lock()
         self._host_last: dict[str, float] = {}
@@ -1087,6 +1092,13 @@ class NetworkTools:
         target = (self._workspace / path).resolve()
         if target != self._workspace and self._workspace not in target.parents:
             return ToolResult(ok=False, error="download: path escapes the workspace")
+        refusal = (
+            self._disk_budget.refuse("download", len(payload))
+            if self._disk_budget is not None
+            else None
+        )
+        if refusal is not None:
+            return ToolResult(ok=False, error=f"download: {refusal}")
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             temporary = target.with_suffix(target.suffix + ".tmp")
@@ -1094,6 +1106,8 @@ class NetworkTools:
             temporary.replace(target)
         except OSError as exc:
             return ToolResult(ok=False, error=f"download: cannot write {raw_path}: {exc}")
+        if self._disk_budget is not None:
+            self._disk_budget.add_download(len(payload))
         digest = hashlib.sha256(payload).hexdigest()
         return ToolResult(
             ok=True,

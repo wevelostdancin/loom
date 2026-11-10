@@ -174,6 +174,7 @@ class DockerExecutor:
                     "write_roots": [str(self.workspace)],
                     "memory_mb": self.policy.memory_mb,
                     "file_size_mb": self.policy.file_size_mb,
+                    "packages": list(self.policy.packages),
                 }
             ),
             encoding="utf-8",
@@ -218,10 +219,37 @@ class DockerExecutor:
             detail = self._stderr_text()
             self.close()
             raise _unavailable(f"docker run failed (exit {code}): {detail}".rstrip())
+        self._await_preload()
         # The worker has consumed its config; do not leave it behind.
         with contextlib.suppress(OSError):
             config_path.unlink(missing_ok=True)
             worker_path.unlink(missing_ok=True)
+
+    def _await_preload(self) -> None:
+        """Wait for the research stack the worker imports after the handshake.
+
+        Same contract as the process backend: the worker answers ready before
+        the preload, and the preload gets its own budget so a cold image (or a
+        slow import) is not mistaken for an unstartable container. No command is
+        read before it finishes, so user code cannot run ahead of it.
+        """
+        try:
+            raw = self._read_line(timeout_s=_START_TIMEOUT_S)
+        except TimeoutError:
+            self._kill(self._name)
+            self.close()
+            raise _unavailable("the container worker did not finish preloading in time") from None
+        if raw is None:
+            detail = self._stderr_text()
+            self.close()
+            raise _unavailable(f"the container worker exited during the preload: {detail}".rstrip())
+        try:
+            message = json.loads(raw)
+        except json.JSONDecodeError:
+            message = None
+        if not isinstance(message, dict) or not message.get("preloaded"):
+            self.close()
+            raise _unavailable("the container worker sent an unexpected message before the preload")
 
     def _read_loop(self, stream: IO[str]) -> None:
         try:

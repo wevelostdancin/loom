@@ -15,6 +15,7 @@ from enum import StrEnum
 
 __all__ = [
     "DEFAULT_GUARDRAILS",
+    "FREE_GUARDRAILS",
     "GuardrailAction",
     "GuardrailConfig",
     "GuardrailKind",
@@ -82,6 +83,12 @@ class GuardrailConfig:
 
 
 DEFAULT_GUARDRAILS = GuardrailConfig()
+
+#: The Explore (free) ladder (spec §5.2): loop protection stays, but a research
+#: drive may legitimately repeat an action for a while, so the repeated-action
+#: warn/halt pair is set directly to 6/12. The loop's legacy ``max_repeats``
+#: stop is a floor under the ladder, never above it.
+FREE_GUARDRAILS = replace(DEFAULT_GUARDRAILS, repeated_action=_thresholds(6, 12))
 
 
 @dataclass(frozen=True)
