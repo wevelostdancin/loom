@@ -447,6 +447,22 @@ def _hitl_profile_of(agent_mode: str) -> str:
     return {"explore": "free", "manual": "manual"}.get(agent_mode, "smart")
 
 
+def _stored_download_bytes(stored: Mapping[str, Any]) -> int:
+    """The session's durable download total from ``agent_state``.
+
+    The counter is rebuilt on every drive, so the half the download tool
+    charges must be read back from the durable state; a missing or malformed
+    record means "nothing downloaded yet", never a failed resume.
+    """
+    disk = stored.get("disk")
+    if not isinstance(disk, Mapping):
+        return 0
+    try:
+        return max(0, int(disk.get("download_bytes") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _runtime_of(session: Mapping[str, Any] | None) -> str | None:
     """The recorded runtime of a session, or None when it was never declared."""
     value = str((session or {}).get("runtime") or "").strip().lower()
@@ -950,6 +966,10 @@ class SessionRunnerService:
             }
             if stored.get("plan") is not None:
                 payload["plan"] = stored["plan"]
+            # The disk counter is per session, not per turn: a follow-up or a
+            # rewind must not hand the session a fresh download allowance.
+            if stored.get("disk") is not None:
+                payload["disk"] = stored["disk"]
             self.store.set_fact(session_id, "agent_state", payload)
             self.store.update_status(session_id, "running")
             self._cancelled.discard(session_id)
@@ -1392,6 +1412,10 @@ class SessionRunnerService:
         }
         if stored.get("plan") is not None:
             payload["plan"] = stored["plan"]
+        # The disk counter is per session, not per turn: a follow-up or a
+        # rewind must not hand the session a fresh download allowance.
+        if stored.get("disk") is not None:
+            payload["disk"] = stored["disk"]
         self.store.set_fact(session_id, "agent_state", payload)
         self.store.clear_pending(session_id)
         self._cancelled.discard(session_id)
@@ -2383,17 +2407,6 @@ class SessionRunnerService:
             disk_budget_mb=self.config.disk_budget_mb,
             download_limit_mb=self.config.download_limit_mb,
         )
-        # The free profile's disk counter: corpus bytes are the durable total,
-        # downloads are charged by the download tool as they are written. The
-        # asking presets cap nothing, so they get no counter at all.
-        disk_budget = (
-            DiskBudget(
-                disk_budget_mb=hitl.disk_budget_mb,
-                download_limit_mb=hitl.download_limit_mb,
-            )
-            if hitl.disk_budget_mb or hitl.download_limit_mb
-            else None
-        )
         if agent_mode == "explore":
             task = (
                 "Режим Explore: сначала исследуй данные и вопрос (list_dir, read_file, "
@@ -2426,6 +2439,23 @@ class SessionRunnerService:
         stored = self.store.get_fact(session_id, "agent_state") or {}
         state = LoopState.from_payload(stored.get("state"))
         resume_steps = state.steps
+        # The free profile's disk counter: corpus bytes are the durable total,
+        # downloads are charged by the download tool as they are written. The
+        # asking presets cap nothing, so they get no counter at all.
+        # The download half is a session counter, not a per-drive one: a
+        # resumed drive (question, approval, follow-up, restart) continues from
+        # what earlier drives downloaded instead of getting a fresh
+        # download_limit_mb. The corpus half is refreshed at every boundary
+        # from the corpus store (see persist_state).
+        disk_budget = (
+            DiskBudget(
+                disk_budget_mb=hitl.disk_budget_mb,
+                download_limit_mb=hitl.download_limit_mb,
+                download_bytes=_stored_download_bytes(stored),
+            )
+            if hitl.disk_budget_mb or hitl.download_limit_mb
+            else None
+        )
         # The ROOT revision the previous drive executed. A resumed drive has no
         # in-memory projection, and the root is not the active plan: a second
         # plan of the session sits at a later session revision (no revision-1
@@ -2704,6 +2734,7 @@ class SessionRunnerService:
                 paused=False,
                 transcript_seq=cursor["seq"],
                 plan=root["ref"],
+                disk=disk_budget,
             )
 
         if state.absolute_deadline_epoch is None and self.config.agent_max_minutes > 0:
@@ -2905,6 +2936,7 @@ class SessionRunnerService:
                 paused=True,
                 transcript_seq=cursor["seq"],
                 plan=root["ref"],
+                disk=disk_budget,
             )
             return
         except QuestionRequired as question:
@@ -2922,6 +2954,7 @@ class SessionRunnerService:
                 paused=True,
                 transcript_seq=cursor["seq"],
                 plan=root["ref"],
+                disk=disk_budget,
             )
             logger.info("session %s: the agent waits for an answer", session_id)
             return
@@ -2938,6 +2971,7 @@ class SessionRunnerService:
                 paused=True,
                 transcript_seq=cursor["seq"],
                 plan=root["ref"],
+                disk=disk_budget,
             )
             if session_id in self._pause_requested:
                 # Operator pause (spec §1.2): stopped at a step boundary with
@@ -2961,6 +2995,7 @@ class SessionRunnerService:
             paused=False,
             transcript_seq=cursor["seq"],
             plan=root["ref"],
+            disk=disk_budget,
         )
         if result.stop.value == "cancelled":
             self.events.publish(
@@ -3124,6 +3159,7 @@ class SessionRunnerService:
         paused: bool,
         transcript_seq: int,
         plan: tuple[str, int] | None,
+        disk: DiskBudget | None = None,
     ) -> None:
         """Record the counters a restart continues from (spec section 4).
 
@@ -3132,7 +3168,9 @@ class SessionRunnerService:
         provider history and replaying one would answer a turn twice. The plan
         reference is the ROOT revision of the last executed lineage, not the
         active plan: a repair revision is a different plan_id and a second plan
-        sits at a later session revision, so neither identifies the root.
+        sits at a later session revision, so neither identifies the root. The
+        disk counter's download half is durable for the same reason as the
+        other counters: a resumed drive must not get a fresh allowance.
         """
         payload: dict[str, Any] = {
             "paused": paused,
@@ -3141,6 +3179,8 @@ class SessionRunnerService:
         }
         if plan is not None:
             payload["plan"] = {"plan_id": plan[0], "revision": plan[1]}
+        if disk is not None:
+            payload["disk"] = {"download_bytes": disk.download_bytes}
         self.store.set_fact(session_id, "agent_state", payload)
 
     @staticmethod
