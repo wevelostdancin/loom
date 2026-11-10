@@ -40,6 +40,7 @@ from loom.server.store import SessionStore
 __all__ = [
     "AgentFacts",
     "ApprovalFacts",
+    "ArtifactFacts",
     "EnvironmentFact",
     "InputFacts",
     "InterventionFacts",
@@ -196,6 +197,20 @@ class TranscriptFacts(_Frozen):
     last_seq: int
 
 
+class ArtifactFacts(_Frozen):
+    """One durable artifact an analysis produced outside a Nextflow plan.
+
+    A notebook run or a CLI chain is a real analysis: it consumed inputs, ran
+    code and produced outputs. Its evidence is the artifact and its digest,
+    not a plan revision the registry never compiled.
+    """
+
+    kind: str
+    key: str
+    sha256: str
+    size: int
+
+
 class AgentFacts(_Frozen):
     """The deterministic evidence document of one session.
 
@@ -217,6 +232,9 @@ class AgentFacts(_Frozen):
     approvals: tuple[ApprovalFacts, ...] = ()
     transcript: TranscriptFacts | None = None
     plan_status: str | None = None
+    #: Artifacts of an analysis that ran without a compiled plan (notebook,
+    #: CLI chain). They are the evidence a plan body would otherwise carry.
+    artifacts: tuple[ArtifactFacts, ...] = ()
 
     def missing_evidence(self) -> list[str]:
         """Evidence a provenance artifact cannot be built without.
@@ -227,7 +245,9 @@ class AgentFacts(_Frozen):
         if not self.analysis_performed:
             return []
         missing: list[str] = []
-        if self.plan is None or not self.plan.body:
+        # An artifact-only analysis has no plan to cite: its artifacts with
+        # their digests are the evidence, and an empty list is not one.
+        if (self.plan is None or not self.plan.body) and not self.artifacts:
             missing.append("the analysis plan body")
         for run in self.runs:
             if not run.work_dir:
@@ -242,7 +262,7 @@ class AgentFacts(_Frozen):
         """Why done cannot be claimed from these facts, or None."""
         if not self.analysis_performed:
             return None
-        if self.plan is None or not self.plan.body:
+        if (self.plan is None or not self.plan.body) and not self.artifacts:
             return "the analysis plan body is not available"
         # A stored plan with no RunRecord is not decided here: the transcript's
         # run_plan call is what proves an attempt (Task 7/8), and that path
@@ -604,6 +624,7 @@ def build_agent_facts(
     *,
     environment: Mapping[str, Any] | None = None,
     interventions: Sequence[Mapping[str, Any]] | None = None,
+    artifacts: Sequence[ArtifactFacts] = (),
 ) -> AgentFacts:
     """Project the durable state of one session into frozen, deterministic facts.
 
@@ -657,7 +678,7 @@ def build_agent_facts(
         session_id=session_id,
         runtime=str(session["runtime"]) if session.get("runtime") else None,
         mode=str(session["mode"]) if session.get("mode") else None,
-        analysis_performed=bool(plans) or bool(run_facts),
+        analysis_performed=bool(plans) or bool(run_facts) or bool(artifacts),
         plan=plan_facts[(root.plan_id, root.revision)] if root is not None else None,
         plans=tuple(plan_facts[key] for key in sorted(plan_facts)),
         runs=run_facts,
@@ -666,4 +687,5 @@ def build_agent_facts(
         approvals=_approval_facts(store, session_id),
         transcript=_transcript_facts(store, session_id),
         plan_status=_plan_status(root, plans, run_facts),
+        artifacts=tuple(artifacts),
     )

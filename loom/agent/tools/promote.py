@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -80,6 +80,57 @@ class PromoteArgs(ToolArgs):
             "tag or a commit SHA; a floating name such as 'latest' is refused)."
         ),
     )
+    parameters: list[dict[str, Any]] | None = Field(
+        default=None,
+        description=(
+            "For target 'pipeline': parameter declarations as "
+            "{'name', 'type' (int/float/str/bool), 'description', 'required', "
+            "'default'}. They are validated against the registry schema and written "
+            "into the manifest, so the pipeline runs with a declared interface "
+            "instead of passthrough defaults."
+        ),
+    )
+    expected_outputs: list[dict[str, Any]] | None = Field(
+        default=None,
+        description=(
+            "For target 'pipeline': artefacts the pipeline produces as "
+            "{'name', 'path', 'kind' ('file'/'dir'), 'format'}. A NON-EMPTY list is "
+            "what makes the promoted manifest runnable: without it the manifest is a "
+            "draft and the execution compiler has nothing to verify."
+        ),
+    )
+    thresholds: dict[str, float] | None = Field(
+        default=None,
+        description=(
+            "For target 'pipeline': verdict thresholds (metric -> value, e.g. "
+            "{'overlap_de_genes': 0.8}); keys must be metrics of the analysis type. "
+            "Without them a run yields execution provenance but no verdict."
+        ),
+    )
+    resources: dict[str, int] | None = Field(
+        default=None,
+        description=(
+            "For target 'pipeline': {'cpus': int, 'memory_gb': int} the pipeline "
+            "requests; the healing loop scales memory from this baseline."
+        ),
+    )
+    input_types: list[str] | None = Field(
+        default=None,
+        description="For target 'pipeline': input kinds consumed (e.g. ['fastq']).",
+    )
+    organism_scope: list[str] | None = Field(
+        default=None,
+        description="For target 'pipeline': organisms the pipeline applies to.",
+    )
+    script: str | None = Field(
+        default=None,
+        description=(
+            "For target 'pipeline': relative path of the .nf/.py file that carries "
+            "the promoted code inside pipelines/<name>/ (e.g. 'main.nf'); it is "
+            "recorded in the proposal and the manifest header, while the approval "
+            "writes the manifest only."
+        ),
+    )
 
 
 class PromoteTools:
@@ -100,6 +151,14 @@ class PromoteTools:
 
     def promote(self, args: Mapping[str, object]) -> ToolResult:
         """Record a pending proposal; the target file waits for a human."""
+        # The schema validated the shapes; the mapping is still ``object``, so
+        # every collection is narrowed before it reaches the corpus layer.
+        parameters = args.get("parameters")
+        expected_outputs = args.get("expected_outputs")
+        thresholds = args.get("thresholds")
+        resources = args.get("resources")
+        input_types = args.get("input_types")
+        organism_scope = args.get("organism_scope")
         try:
             proposal = create_proposal(
                 self._store,
@@ -111,6 +170,13 @@ class PromoteTools:
                 analysis_type=str(args["analysis_type"]) if args.get("analysis_type") else None,
                 nextflow=str(args["nextflow"]) if args.get("nextflow") else None,
                 revision=str(args["revision"]) if args.get("revision") else None,
+                parameters=parameters if isinstance(parameters, list) else None,
+                expected_outputs=expected_outputs if isinstance(expected_outputs, list) else None,
+                thresholds=thresholds if isinstance(thresholds, dict) else None,
+                resources=resources if isinstance(resources, dict) else None,
+                input_types=input_types if isinstance(input_types, list) else None,
+                organism_scope=organism_scope if isinstance(organism_scope, list) else None,
+                script=str(args["script"]) if args.get("script") else None,
                 skills_root=self._skills_root,
                 registry_root=self._registry_root,
             )
@@ -123,16 +189,23 @@ class PromoteTools:
             # a result the model can act on, not a crash out of the tool loop.
             logger.exception("promote: unexpected failure")
             return ToolResult(ok=False, error_code=TOOL_ERROR, error=f"promote: {exc}")
+        manifest = proposal.get("manifest")
+        runnable = isinstance(manifest, dict) and manifest.get("status") == "approved"
+        state = "runnable" if runnable else "draft"
         summary = (
             f"promotion proposed: {proposal['name']} -> {proposal['target']}"
-            " (waiting for human approval)"
+            f" ({state}, waiting for human approval)"
         )
+        warnings = [str(item) for item in proposal.get("warnings") or []]
+        output = (
+            f"{summary}; approve with POST {proposal['approval_endpoint']}."
+            " The algorithm stays in the corpus either way."
+        )
+        if warnings:
+            output = f"{output} Before approving: {'; '.join(warnings)}."
         return ToolResult(
             ok=True,
-            output=(
-                f"{summary}; approve with POST {proposal['approval_endpoint']}."
-                " The algorithm stays in the corpus either way."
-            ),
+            output=output,
             summary=summary,
             data={"approval_required": True, "proposal": proposal},
         )
@@ -143,12 +216,15 @@ class PromoteTools:
                 name="promote",
                 description=(
                     "Propose turning a corpus algorithm into a reusable artifact: a "
-                    "skill, a registry pipeline draft or a chain step. It only records "
-                    "a proposal (approval_required) — a human approves it before any "
+                    "skill, a registry pipeline or a chain step. It only records a "
+                    "proposal (approval_required) — a human approves it before any "
                     "file is written, and the algorithm stays in the corpus. A "
-                    "pipeline proposal must also name analysis_type, nextflow and a "
-                    "pinned revision, because a registry manifest without them cannot "
-                    "be used."
+                    "pipeline proposal must name analysis_type, nextflow and a pinned "
+                    "revision, and passing parameters, expected_outputs, thresholds "
+                    "and resources makes the promoted manifest runnable: with "
+                    "non-empty expected_outputs it is approved (runnable as is), "
+                    "without them it stays a draft with a warning naming what is "
+                    "missing."
                 ),
                 effect=ToolEffect.READ,
                 args_model=PromoteArgs,

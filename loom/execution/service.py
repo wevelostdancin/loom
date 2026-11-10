@@ -921,7 +921,7 @@ class PlanService:
             strategy = self._matched_strategy(step_run)
             if strategy is None:
                 return step.resources
-            _before, after = self._intended_change(step, strategy)
+            _before, after = self._intended_change(step, strategy, self._failure_for(step_run))
             requested = (after.get("resources") or {}).get("memory_gb")
         except Exception:
             # The resource hint is an optimisation of the repair, not its
@@ -936,12 +936,20 @@ class PlanService:
             return step.resources
         return ResourceRequest(memory_gb=capped, measured=False)
 
+    def _failure_for(self, step_run: StepRun | None) -> Any:
+        """The failure context of one failed step run, or None without a work dir.
+
+        The strategies read the log tail from here: without it a strategy can
+        only publish a marker, and the repair carries no executable plan.
+        """
+        if step_run is None or not step_run.work_dir:
+            return None
+        return build_failure_context(Path(step_run.work_dir), step_run.exit_code)
+
     def _matched_strategy(self, step_run: StepRun) -> Any:
         """The healing strategy recognising this failed run, if any."""
-        if not step_run.work_dir:
-            return None
-        failure = build_failure_context(Path(step_run.work_dir), step_run.exit_code)
-        return match_strategy(failure)
+        failure = self._failure_for(step_run)
+        return None if failure is None else match_strategy(failure)
 
     def _intervention_records(
         self, plan: ExecutionPlan, run: PlanRun, repair: ExecutionPlan
@@ -966,7 +974,7 @@ class PlanService:
             strategy = self._matched_strategy(step_run)
             if strategy is None:
                 continue
-            before, after = self._intended_change(step, strategy)
+            before, after = self._intended_change(step, strategy, self._failure_for(step_run))
             # Provisional: the caller sets it once the repair actually runs.
             applied = False
             record = Intervention(
@@ -1021,7 +1029,7 @@ class PlanService:
         )
 
     def _intended_change(
-        self, step: PlanStep, strategy: Any
+        self, step: PlanStep, strategy: Any, failure: Any = None
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """The before/after descriptors of the change the strategy intends."""
         fallback = {
@@ -1038,7 +1046,7 @@ class PlanService:
             )
         except (KeyError, OSError, ValueError):
             return dict(fallback), dict(fallback)
-        return intended_request_change(strategy, spec, step.params)
+        return intended_request_change(strategy, spec, step.params, failure)
 
 
 def _record_step_run_plain(record: RunRecord, optional: bool) -> StepRun:

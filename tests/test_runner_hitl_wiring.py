@@ -221,8 +221,13 @@ def test_auto_reaches_the_loop_as_the_smart_profile(make_harness: MakeHarness) -
     assert loop["policy"].check(registry.get("bash"), {"command": "python train.py"}).action is (
         PolicyAction.ASK
     )
+    # A download into the workspace is contained by the disk budget and the
+    # sandbox, so Auto does not stop for it either.
     assert loop["policy"].check(registry.get("download"), {"path": "in/x.fa"}).action is (
-        PolicyAction.ASK
+        PolicyAction.ALLOW
+    )
+    assert loop["policy"].check(registry.get("bash"), {"command": "rm -rf /"}).action is (
+        PolicyAction.DENY
     )
 
 

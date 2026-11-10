@@ -5,7 +5,6 @@ import remarkGfm from "remark-gfm";
 import { api, artifactPath } from "../api/client";
 import type { ArtifactItem, SessionSummary, Verdict } from "../api/types";
 import { MODE_FULL_LABEL, modeOf } from "../lib/mode";
-import { AssistantDialog } from "../components/AssistantDialog";
 import { Icon } from "../components/Icons";
 import { ShareDialog } from "../components/ShareDialog";
 import type { AppState } from "../store/appStore";
@@ -31,7 +30,6 @@ export function ReportView({ state, onReload }: { state: AppState; onReload: () 
   const [copyState, setCopyState] = useState<CopyState>("idle");
   const [sectionCopy, setSectionCopy] = useState<{ id: string; ok: boolean } | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
-  const [assistantKind, setAssistantKind] = useState<"design" | "biology" | null>(null);
   const report = state.report;
   const sessionId = state.current?.session.session_id ?? null;
   const hasReport = state.current?.session.has_report ?? false;
@@ -163,24 +161,7 @@ export function ReportView({ state, onReload }: { state: AppState; onReload: () 
                 Экспорт
               </a>
             ) : null}
-            {sessionId ? (
-              <Button variant="ghost" size="sm" onClick={() => setAssistantKind("design")}>
-                <Icon name="list" size={14} />
-                Дизайн
-              </Button>
-            ) : null}
-            {sessionId ? (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setAssistantKind("biology")}
-                disabled={!hasReport}
-                title={hasReport ? "Биологическая интерпретация" : "Сначала нужен отчёт"}
-              >
-                <Icon name="report" size={14} />
-                Биология
-              </Button>
-            ) : null}
+
             {sessionId ? (
               <Button variant="ghost" size="sm" onClick={() => setShareOpen(true)}>
                 <Icon name="share" size={14} />
@@ -292,16 +273,6 @@ export function ReportView({ state, onReload }: { state: AppState; onReload: () 
       </div>
       {shareOpen && sessionId ? (
         <ShareDialog sessionId={sessionId} onClose={() => setShareOpen(false)} />
-      ) : null}
-      {assistantKind && sessionId ? (
-        <AssistantDialog
-          sessionId={sessionId}
-          initialKind={assistantKind}
-          taskText={state.current?.session.task_text ?? null}
-          analysisYaml={state.current?.analysis_yaml ?? null}
-          dataDir={state.current?.session.data_dir ?? null}
-          onClose={() => setAssistantKind(null)}
-        />
       ) : null}
     </section>
   );

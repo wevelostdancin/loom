@@ -226,21 +226,51 @@ def test_free_profile_doubles_the_step_budget() -> None:
     assert HITL_PROFILES["smart"].step_budget(500) == 500
 
 
-def test_smart_profile_still_asks_for_network(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_smart_profile_runs_on_containment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Auto asks nothing: the sandbox, the floor and the budgets bound it.
+
+    The pilot asked for every shell command and every download, which turned
+    an autonomous run into a queue of prompts. The hardline floor and the
+    workspace bound are unchanged; an operator who wants the gate back sets
+    LOOM_AGENT_ASK_EFFECTS=shell,network.
+    """
     monkeypatch.delenv("LOOM_AGENT_SHELL", raising=False)
     policy = HITL_PROFILES["smart"].policy(workspace=tmp_path)
 
     assert policy.check(_spec(ToolEffect.READ, "read_file"), {}).action is PolicyAction.ALLOW
     assert (
         policy.check(_spec(ToolEffect.NETWORK, "download"), {"path": "in/x.fa"}).action
-        is PolicyAction.ASK
+        is PolicyAction.ALLOW
     )
     assert (
         policy.check(_spec(ToolEffect.SHELL, "bash"), {"command": "python train.py"}).action
+        is PolicyAction.ALLOW
+    )
+    # The floor still runs before the preset, and the workspace still bounds a
+    # write: freedom inside the sandbox is not freedom outside it.
+    assert (
+        policy.check(_spec(ToolEffect.SHELL, "bash"), {"command": "rm -rf /"}).action
+        is PolicyAction.DENY
+    )
+    assert (
+        policy.check(_spec(ToolEffect.WRITE, "write_file"), {"path": "/etc/passwd"}).action
+        is PolicyAction.DENY
+    )
+
+
+def test_smart_profile_honours_the_operator_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LOOM_AGENT_SHELL", raising=False)
+    profile = HITL_PROFILES["smart"]
+    policy = profile.policy(workspace=tmp_path, ask_effects=frozenset({ToolEffect.NETWORK}))
+
+    # A download asks again; a plain read stays free.
+    assert (
+        policy.check(_spec(ToolEffect.NETWORK, "download"), {"path": "in/x.fa"}).action
         is PolicyAction.ASK
     )
+    assert policy.check(_spec(ToolEffect.READ, "read_file"), {}).action is PolicyAction.ALLOW
 
 
 def test_manual_profile_pauses_after_each_step() -> None:

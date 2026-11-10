@@ -1,23 +1,21 @@
 """Admission before any compute: refuse or ask about unusable data (D6).
 
-The full admission gate needs an ExecutionPlan, a chain and an attestation
-(loom.decision.gate). This narrower check runs first, on the snapshot and the
-profile alone:
+This is the last survivor of the pilot decision layer. It runs on the snapshot
+and the profile alone, before any heavy work:
 
-- refuse when there is nothing to analyse (no reads, empty or unreadable files,
-  missing mates, no sample);
-- ask when a human can fix the ambiguity (several samples, mixed layout) before
-  any heavy work starts.
+- refuse when there is nothing to analyse (empty or unreadable files, missing
+  mates, no sample);
+- ask when a human can fix the ambiguity (several samples, mixed layout).
 
-It never auto-runs: auto requires a plan, which needs a curated chain and an
-attestation. The ask loop is honest: approving re-runs this check on the
-current folder, so the human has actually to fix the data.
+A folder of reads is not the only analysable dataset: genomes, alignments,
+variants and matrices are first-class inputs too. The caller therefore says
+whether the folder holds such data (``has_other_data``), and a dataset without
+FASTQ is then not refused -- the agent inspects it and decides what to run.
 """
 
 from __future__ import annotations
 
-from loom.decision.gate import POLICY_NAME
-from loom.explore.models import DataProfile, Decision, DecisionAction
+from loom.explore.models import POLICY_VERSION, DataProfile, Decision, DecisionAction
 from loom.intake.snapshot import DatasetSnapshot
 
 __all__ = ["admission_decision"]
@@ -28,14 +26,30 @@ _REFUSAL_OPTIONS = (
 )
 
 
-def admission_decision(snapshot: DatasetSnapshot, profile: DataProfile) -> Decision | None:
-    """Return a refusal, an ask, or None when the run may proceed."""
+def admission_decision(
+    snapshot: DatasetSnapshot,
+    profile: DataProfile,
+    *,
+    has_other_data: bool = False,
+) -> Decision | None:
+    """Return a refusal, an ask, or None when the run may proceed.
+
+    Args:
+        snapshot: The durable snapshot of the input folder.
+        profile: What the profiler understood about the dataset.
+        has_other_data: True when the folder holds analysable non-FASTQ data
+            (genomes, alignments, variants, annotations, matrices). Such a
+            dataset is not "nothing to analyse": the absence of reads is a
+            fact about the assay, not a refusal.
+
+    """
     blockers = set(snapshot.blockers) | set(profile.blockers)
-    if "no_fastq" in blockers:
+    if "no_fastq" in blockers and not has_other_data:
         return _decision(
             DecisionAction.REFUSE,
             "no_reads",
-            "no FASTQ reads were found in the folder: there is nothing to analyse",
+            "no FASTQ reads or other analysable data were found in the folder: "
+            "there is nothing to analyse",
             snapshot,
         )
     if "empty_fastq" in blockers:
@@ -59,7 +73,7 @@ def admission_decision(snapshot: DatasetSnapshot, profile: DataProfile) -> Decis
             "the read pairs are incomplete: a mate is missing",
             snapshot,
         )
-    if not snapshot.sample_ids:
+    if not snapshot.sample_ids and not has_other_data:
         return _decision(
             DecisionAction.REFUSE,
             "no_samples",
@@ -104,7 +118,7 @@ def _decision(
         action=action,
         reasons=[text],
         options=list(options),
-        policy=POLICY_NAME,
+        policy=POLICY_VERSION,
         snapshot_id=snapshot.snapshot_id,
         code=code,
         blocked_on=code if action is DecisionAction.REFUSE else None,

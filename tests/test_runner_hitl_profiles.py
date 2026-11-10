@@ -245,12 +245,17 @@ def test_explore_prompt_has_no_stage_directives(make_harness: MakeHarness) -> No
     assert "предложи план и задай вопросы" not in task
     assert "run_plan выполнится только после подтверждения оператора" not in task
 
-    assert "исследуй свободно" in runner_service._AGENT_SYSTEM_PROMPT
-    assert "фиксируй находки в корпус" in runner_service._AGENT_SYSTEM_PROMPT
-    assert "строй планы" in runner_service._AGENT_SYSTEM_PROMPT
-    # The research tools stay declared while the block is rewritten.
+    # Containment, not permission: the prompt says the sandbox is the boundary.
+    assert "не спрашивай разрешения на обычную работу" in runner_service._AGENT_SYSTEM_PROMPT
+    # Parallel tool calls are advertised: the loop runs them as a batch.
+    assert "НЕСКОЛЬКО независимых инструментов" in runner_service._AGENT_SYSTEM_PROMPT
+    # The research tools stay declared.
     assert "run_tool" in runner_service._AGENT_SYSTEM_PROMPT
     assert "env_info" in runner_service._AGENT_SYSTEM_PROMPT
+    assert "corpus_add" in runner_service._AGENT_SYSTEM_PROMPT
+    # Explore adds the research cycle on top of the same tool protocol.
+    assert "Режим исследования" in runner_service._EXPLORE_SYSTEM_PROMPT
+    assert "гипотез" in runner_service._EXPLORE_SYSTEM_PROMPT
 
 
 def test_legacy_manual_session_reads_without_migration(tmp_path: Path) -> None:

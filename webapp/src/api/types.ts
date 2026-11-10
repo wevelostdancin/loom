@@ -376,55 +376,6 @@ export interface PilotStatus {
   };
 }
 
-export type AssistantKind = "design" | "biology";
-
-export interface AssistantGroup {
-  name: string;
-  role: string;
-  n: number | null;
-  notes: string;
-}
-
-export interface AssistantFinding {
-  finding: string;
-  evidence: string;
-  confidence: string;
-}
-
-export interface ExperimentDesign {
-  summary: string;
-  hypothesis: string;
-  design_type: string;
-  groups: AssistantGroup[];
-  contrasts: string[];
-  controls: string[];
-  sample_size_rationale: string;
-  sequencing_depth: string;
-  randomization: string;
-  confounders: string[];
-  pipeline: string | null;
-  parameters: Record<string, string>;
-  risks: string[];
-  caveats: string[];
-}
-
-export interface BiologicalInterpretation {
-  summary: string;
-  key_findings: AssistantFinding[];
-  biological_mechanisms: string[];
-  pathways: string[];
-  caveats: string[];
-  next_experiments: string[];
-}
-
-export interface AssistantOutput {
-  id: string;
-  session_id: string | null;
-  kind: AssistantKind;
-  content: ExperimentDesign | BiologicalInterpretation;
-  created_at: string | null;
-}
-
 export interface InboxItem {
   session_id: string;
   status: SessionStatus;
@@ -646,8 +597,7 @@ export interface UpdateResult {
 }
 
 /**
- * Server-published session kinds (`EVENT_KINDS` in `events.py`) plus the
- * assistant-endpoint kind, which is not a session journal event.
+ * Server-published session kinds (`EVENT_KINDS` in `events.py`).
  */
 export const EVENT_KINDS = [
   "stage",

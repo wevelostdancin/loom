@@ -65,7 +65,7 @@ def scripted(decisions: list[ModelDecision]):
     return decide
 
 
-def test_run_tool_allowlisted_binary_executes(cli: CliTools, workspace: Path) -> None:
+def test_run_tool_passes_an_argv_without_a_shell(cli: CliTools, workspace: Path) -> None:
     result = cli.run_tool(
         {
             "tool": "blastn",
@@ -83,14 +83,15 @@ def test_run_tool_allowlisted_binary_executes(cli: CliTools, workspace: Path) ->
     assert "blastn" in result.summary
 
 
-def test_run_tool_rejects_non_allowlisted(cli: CliTools) -> None:
-    outside = cli.run_tool({"tool": "curl", "args": ["https://example.org"]})
+def test_run_tool_refuses_a_path_and_reports_a_missing_binary(cli: CliTools) -> None:
+    """No allowlist: a name is resolved on PATH, a path is never a tool."""
     path_attempt = cli.run_tool({"tool": "/bin/sh", "args": ["-c", "id"]})
+    missing = cli.run_tool({"tool": "no-such-bio-tool-xyz", "args": []})
 
-    assert outside.ok is False
-    assert outside.error_code == "tool_not_allowed"
-    assert "curl" in (outside.error or "")
+    assert path_attempt.ok is False
     assert path_attempt.error_code == "tool_not_allowed"
+    assert missing.ok is False
+    assert missing.error_code == "tool_not_found"
 
 
 def test_run_tool_respects_timeout_and_logs_full_command(

@@ -3,7 +3,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { HitlProfile } from "./api/types";
 import type { Command } from "./components/CommandPalette";
-import { AssistantDialog } from "./components/AssistantDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer, type ComposerInput } from "./components/Composer";
 import { ConfirmDialog } from "./components/ConfirmDialog";
@@ -176,7 +175,6 @@ export function App() {
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [shortcuts, setShortcuts] = useState(false);
   const [sending, setSending] = useState(false);
-  const [assistantOpen, setAssistantOpen] = useState(false);
   const [answering, setAnswering] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
@@ -524,13 +522,7 @@ export function App() {
         icon: "clock",
         run: () => setScheduleOpen(true),
       },
-      {
-        id: "assistant",
-        group: "Действия",
-        label: "Ассистент: дизайн эксперимента",
-        icon: "list",
-        run: () => setAssistantOpen(true),
-      },
+
       {
         id: "settings",
         group: "Настройки",
@@ -908,9 +900,7 @@ export function App() {
         commands={commands}
       />
       <ShortcutsDialog open={shortcuts} onClose={() => setShortcuts(false)} />
-      {assistantOpen ? (
-        <AssistantDialog taskText={seed || null} onClose={() => setAssistantOpen(false)} />
-      ) : null}
+
       {scheduleOpen ? <ScheduleDialog open onClose={() => setScheduleOpen(false)} /> : null}
       {updateOpen ? (
         <UpdateDialog update={state.update} onClose={() => setUpdateOpen(false)} />

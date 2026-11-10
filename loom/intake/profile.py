@@ -8,6 +8,7 @@ import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from loom.explore.models import (
     DataKind,
@@ -18,12 +19,30 @@ from loom.explore.models import (
     ReadLayout,
 )
 from loom.intake.discover import DatasetFiles, discover_dataset, sample_stem
+from loom.intake.formats import FormatSummary, summarize_file
 from loom.intake.probe import probe_fastq
 
-__all__ = ["build_profile"]
+__all__ = ["build_profile", "build_universal_profile"]
 
 _MAX_PROBED_FILES = 10
 _FASTQ_COLUMNS = ("fastq_1", "fastq_2", "fastq")
+
+#: Universal profiling groups, keyed by the summary group the caller sees.
+#: The order is the order of the returned mapping.
+_FORMAT_GROUPS: dict[str, tuple[str, ...]] = {
+    "reads": ("fastq",),
+    "genomes": ("fasta",),
+    "alignments": ("bam", "cram"),
+    "variants": ("vcf", "bcf"),
+    "annotations": ("gff", "gtf"),
+    "tables": ("csv", "tsv", "parquet", "table"),
+    "other": ("unknown",),
+}
+_FORMAT_CATEGORY: dict[str, str] = {
+    fmt: category for category, formats in _FORMAT_GROUPS.items() for fmt in formats
+}
+#: Errors caused by the environment, not by the file: never a dataset blocker.
+_ENVIRONMENT_ERRORS = frozenset({"pysam unavailable", "duckdb unavailable"})
 
 #: Header spellings real samplesheets use for the columns the profiler reads.
 #: Folded to the canonical names, so a sheet that calls the sample column
@@ -380,3 +399,58 @@ def build_profile(
         evidence=evidence,
         blockers=blockers,
     )
+
+
+def _all_dataset_files(files: DatasetFiles) -> list[Path]:
+    """Every discovered file exactly once, in a stable discovery order.
+
+    tables overlaps samplesheets (a CSV is both the legacy samplesheet view
+    and a table), so duplicates are dropped by path.
+    """
+    paths = [
+        *files.fastqs,
+        *files.genomes,
+        *files.alignments,
+        *files.variants,
+        *files.annotations,
+        *files.samplesheets,
+        *files.tables,
+        *files.others,
+    ]
+    return list(dict.fromkeys(paths))
+
+
+def build_universal_profile(data_dir: str | Path, task_text: str | None = None) -> dict[str, Any]:
+    """Profile any folder: formats, per-group summaries, samplesheet, blockers.
+
+    Unlike build_profile this does not require FASTQ or a samplesheet: FASTA,
+    BAM, VCF, GFF and tables are first-class datasets. A file blocks only when
+    it cannot be read at all (empty, unreadable, malformed); an unavailable
+    optional reader (pysam/duckdb) is reported inside the summary, because the
+    file itself may be perfectly fine.
+
+    task_text is accepted for symmetry with build_profile; format detection is
+    deterministic and metadata-only, so the text cannot change it.
+    """
+    root = Path(data_dir)
+    files = discover_dataset(root)
+    summaries = [summarize_file(path) for path in _all_dataset_files(files)]
+
+    formats: dict[str, int] = {}
+    grouped: dict[str, list[FormatSummary]] = {category: [] for category in _FORMAT_GROUPS}
+    for summary in summaries:
+        formats[summary.fmt] = formats.get(summary.fmt, 0) + 1
+        grouped[_FORMAT_CATEGORY.get(summary.fmt, "other")].append(summary)
+
+    sheet = find_samplesheet(files.samplesheets)
+    blockers = [
+        f"{summary.path.name}: {summary.error}"
+        for summary in summaries
+        if not summary.ok and summary.error is not None and summary.error not in _ENVIRONMENT_ERRORS
+    ]
+    return {
+        "formats": formats,
+        "files": grouped,
+        "samplesheet": str(sheet.path) if sheet is not None else None,
+        "blockers": blockers,
+    }

@@ -1,21 +1,22 @@
-"""Assistant contracts: schema normalization and HTTP persistence."""
+"""The bounded design/interpretation calls the agent tools reuse.
+
+The HTTP surface these calls used to have was removed: the agent already
+reaches them through design_experiment / interpret_results, and a second entry
+point without the transcript, the corpus or the budget was a way to produce an
+unattributed answer. What is tested here is the library contract the tools rely
+on: strict JSON in, a stable shape out.
+"""
 
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
-import loom.server.api as api_module
 from loom.assistant import AssistantError, design_experiment, normalize_design
 from loom.assistant.service import interpret_biology
-from loom.server.api import create_app
-from loom.server.runner_service import SessionRunnerService
 from tests.conftest import FakeLLM
-from tests.support.fake_step_runner import FakeStepRunner, graph_config
 
 DESIGN = {
     "summary": "Compare salt-stressed and control rice with three biological replicates.",
@@ -53,24 +54,6 @@ BIOLOGY = {
 }
 
 
-@pytest.fixture()
-def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> TestClient:
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("LOOM_SOURCE", "OpenAI")
-    monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)
-    config = graph_config(tmp_path)
-    app = create_app(config)
-    app.state.service = SessionRunnerService(
-        app.state.store,
-        config,
-        llm=FakeLLM([AIMessage(content="<solution>ok</solution>")]),
-        step_runner=FakeStepRunner(trace=True),
-    )
-    test_client = TestClient(app)
-    yield test_client
-    app.state.store.close()
-
-
 def test_normalize_design_coerces_llm_shapes() -> None:
     result = normalize_design(DESIGN)
     assert result["groups"][0]["n"] == 3
@@ -97,50 +80,3 @@ def test_invalid_llm_output_raises() -> None:
     llm = FakeLLM([AIMessage(content="not json")])
     with pytest.raises(AssistantError):
         design_experiment(llm, task="Design")
-
-
-def test_standalone_design_is_persisted(client: TestClient) -> None:
-    app = client.app
-    app.state.assistant_llm = FakeLLM([AIMessage(content=json.dumps(DESIGN))])
-
-    response = client.post("/assistant/design", json={"task_text": "Design a salt experiment"})
-    assert response.status_code == 201
-    body = response.json()
-    assert body["kind"] == "design"
-    assert body["content"]["hypothesis"] == DESIGN["hypothesis"]
-    assert body["session_id"] is None
-
-    fetched = client.get(f"/assistant/{body['id']}")
-    assert fetched.status_code == 200
-    assert fetched.json()["content"]["pipeline"] == "rnaseq-de-rice"
-    assert any(row["action"] == "assistant.design" for row in app.state.store.list_audit(limit=10))
-
-
-def test_session_biology_uses_report_and_attaches_artifact(client: TestClient) -> None:
-    app = client.app
-    session_id = client.post("/sessions", json={"task_text": "Interpret rice RNA-seq"}).json()[
-        "session_id"
-    ]
-    report = app.state.artifacts.put_bytes(session_id, "report.md", b"# Report\n")
-    app.state.store.add_artifact(session_id, "report", report)
-    app.state.store.save_verdict(session_id, "reproduced", "{}", 0)
-    app.state.assistant_llm = FakeLLM([AIMessage(content=json.dumps(BIOLOGY))])
-
-    response = client.post(
-        f"/sessions/{session_id}/assistant/biology", json={"question": "What does this mean?"}
-    )
-    assert response.status_code == 201
-    body = response.json()
-    assert body["kind"] == "biology"
-    assert body["session_id"] == session_id
-    assert body["content"]["caveats"] == ["pathway enrichment was not measured"]
-
-    listing = client.get(f"/sessions/{session_id}/assistant").json()
-    assert listing["items"][0]["kind"] == "biology"
-    assert any(row["kind"] == "biology" for row in app.state.store.get_artifacts(session_id))
-
-
-def test_biology_requires_a_report(client: TestClient) -> None:
-    session_id = client.post("/sessions", json={"task_text": "too early"}).json()["session_id"]
-    response = client.post(f"/sessions/{session_id}/assistant/biology", json={})
-    assert response.status_code == 409

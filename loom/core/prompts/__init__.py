@@ -1,11 +1,9 @@
-"""Prompts for the Loom agent (tech-spec §2.3)."""
+"""Prompt templates that are still part of the agent.
 
-from loom.core.prompts.system import SYSTEM_PROMPT
-from loom.core.prompts.templates import INTERPRET_TEMPLATE, PARAMS_TEMPLATE, PLAN_TEMPLATE
-
-__all__ = [
-    "INTERPRET_TEMPLATE",
-    "PARAMS_TEMPLATE",
-    "PLAN_TEMPLATE",
-    "SYSTEM_PROMPT",
-]
+The staged Biomni graph (its <execute>/<solution> system prompt and the
+plan/params/interpret templates) was removed together with the graph itself:
+the agent loop drives tools through JSON schemas, so a prompt that speaks in
+tags would only teach the model a protocol nothing parses. What remains here is
+loom.core.prompts.assistant — the bounded design/interpretation prompts the
+agent's own tools call.
+"""

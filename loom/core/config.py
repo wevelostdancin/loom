@@ -247,13 +247,15 @@ class LoomConfig:
     #: by agent_tool_result_chars.
     agent_context_tokens: int = 0
     #: Comma-separated tool effects that need an operator approval before they
-    #: run. Default asks for shell and network: a database search is read-only,
-    #: while download (a network effect) always waits for the operator. Set
-    #: "write,shell,network" to gate file writes too. A shell command that is
-    #: provably read-only (ls, grep, samtools flagstat, seqkit stats, ...) never
-    #: asks, and the "allow for the session" choice grants a scope (a database,
-    #: the workspace) instead of one exact call.
-    agent_ask_effects: str = "shell,network"
+    #: run. Empty by default: containment (the platform sandbox, the hardline
+    #: floor, the disk and step budgets) bounds an autonomous run, and an effect
+    #: gate would only interrupt work the human already asked for. Set
+    #: "shell,network" to ask about every command and download, or
+    #: "write,shell,network" to gate file writes too. A shell command that is a
+    #: plain read (ls, grep, samtools flagstat, ...) never asks even then, and the
+    #: "allow for the session" choice grants a scope (a database, the workspace)
+    #: instead of one exact call.
+    agent_ask_effects: str = ""
     #: Comma-separated path globs always refused (e.g. "*.env,.git/*").
     agent_deny_globs: str = ""
     #: Comma-separated path globs that skip an otherwise-required approval.

@@ -1,17 +1,19 @@
-"""run_tool and env_info: allowlisted CLI binaries and the measured environment.
+"""run_tool and env_info: any CLI binary, and the measured environment.
 
-Spec §7.3: a bioinformatics run needs blast+, samtools, bcftools, fastqc,
-minimap2, seqkit, fasterq-dump -- and it needs them bounded. `run_tool` starts
-one binary from the policy allowlist (:data:`loom.agent.policy.RUN_TOOL_BINARIES`)
-with an argv (never a shell line, so an argument stays one literal argument),
-cwd inside the session workspace, and timeout/memory/disk limits. Anything
-outside the allowlist is a structured refusal with ``error_code="tool_not_allowed"``;
-everything else stays a `bash` call under the effect policy.
+A bioinformatics run needs blast+, samtools, bcftools, fastqc, minimap2, seqkit,
+fasterq-dump -- and, more often than any curated list predicts, a tool nobody
+thought of: mafft, iqtree2, diamond, prodigal, hmmer, spades. `run_tool` starts
+any binary by name with an argv (never a shell line, so an argument stays one
+literal argument), cwd inside the session workspace, and timeout/memory/disk
+limits. The pilot kept a 14-name allowlist here; it turned every unlisted tool
+into a dead end. What bounds the call instead is the same platform sandbox as
+`bash`: no network, writes inside the workspace only, and a process group the
+timeout can kill.
 
 The binary runs under the same platform sandbox as bash (the shell.py seam:
 sandbox-exec/bwrap over the session's read roots and no network, or the docker
 backend), so the allowlist is not a way around the shell boundary: an
-allowlisted binary reads no more and reaches no further than `bash -c` would.
+binary reads no more and reaches no further than `bash -c` would.
 The container backend also resolves the binary in the image (never on the host)
 and carries the call's memory/disk caps into the container, so the two backends
 honour one contract.
@@ -20,7 +22,7 @@ The full command line reaches the run journal (the shell.py contract: the call
 arguments carry it, and the durable journal renders them as a ``command:`` line).
 
 `env_info` answers "what does this environment actually have": Python package
-versions from importlib.metadata and, for every allowlisted CLI binary, its path
+versions from importlib.metadata and, for the known CLI binaries, its path
 and the first line of ``--version``. The agent plans an experiment on measured
 capabilities instead of guessing (spec §7.2/§7.3).
 """
@@ -45,7 +47,7 @@ from typing import IO, Any
 from pydantic import Field
 
 from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS
-from loom.agent.policy import RUN_TOOL_BINARIES, RUN_TOOL_NAME
+from loom.agent.policy import RUN_TOOL_NAME
 from loom.agent.tools.base import (
     TOOL_ERROR,
     ToolArgs,
@@ -93,10 +95,37 @@ MAX_VERSION_CHARS = 200
 
 ENV_INFO_NAME = "env_info"
 
-#: The binary is not on the run_tool allowlist: no approval can widen it.
+#: The name is a path, not a binary name: a tool never names its own location.
 TOOL_NOT_ALLOWED = "tool_not_allowed"
-#: The binary is allowlisted but not installed in this environment.
+#: The binary is not installed in this environment.
 TOOL_NOT_FOUND = "tool_not_found"
+#: Binaries `env_info` probes for its capability report. Not a gate: `run_tool`
+#: starts any binary by name, because a curated list only ever tells the agent
+#: what it cannot do. This set is what a bioinformatics run typically needs, so
+#: the report answers "is mafft here?" without walking all of PATH.
+BIO_BINARIES = (
+    "bcftools",
+    "bedtools",
+    "blastn",
+    "blastp",
+    "bwa",
+    "fastp",
+    "fastqc",
+    "fasterq-dump",
+    "featureCounts",
+    "hisat2",
+    "iqtree2",
+    "mafft",
+    "makeblastdb",
+    "minimap2",
+    "multiqc",
+    "prodigal",
+    "salmon",
+    "samtools",
+    "seqkit",
+    "spades.py",
+    "star",
+)
 
 #: Distribution names that differ from the import name the sandbox preloads.
 _DISTRIBUTIONS = {
@@ -184,7 +213,7 @@ def _binary_version(path: str, timeout_s: float = VERSION_TIMEOUT_S) -> str | No
 
 
 class RunToolArgs(ToolArgs):
-    """One allowlisted CLI invocation: a binary name and its argv."""
+    """One CLI invocation: a binary name and its argv."""
 
     tool: str
     args: list[str] = Field(default_factory=list)
@@ -212,9 +241,7 @@ class CliTools:
     ) -> None:
         self._workspace = Path(workspace).resolve()
         self._packages = tuple(packages) if packages is not None else DEFAULT_SANDBOX_PACKAGES
-        self._binaries = (
-            tuple(binaries) if binaries is not None else tuple(sorted(RUN_TOOL_BINARIES))
-        )
+        self._binaries = tuple(binaries) if binaries is not None else BIO_BINARIES
         self._policy = policy
         self._sandbox_mode = resolve_sandbox_mode(sandbox_mode)
         self._version_timeout_s = float(version_timeout_s)
@@ -224,12 +251,13 @@ class CliTools:
             ToolSpec(
                 name=RUN_TOOL_NAME,
                 description=(
-                    "Run one allowlisted bioinformatics CLI tool (blast+/makeblastdb, "
-                    "samtools, bcftools, bedtools, seqkit, minimap2, fastqc, fasterq-dump) "
-                    "with argv arguments, cwd inside the session workspace and timeout/"
-                    "memory/disk limits. Output is bounded; the full command is journaled. "
-                    "A binary outside the allowlist is refused -- use bash under the effect "
-                    "policy for anything else."
+                    "Run any CLI binary (blast+, samtools, bcftools, seqkit, minimap2, "
+                    "mafft, iqtree2, fastp, spades, ...) with argv arguments, cwd inside "
+                    "the session workspace and timeout/memory/disk limits. Output is "
+                    "bounded; the full command is journaled. The binary runs under the "
+                    "same platform sandbox as bash (no network, writes inside the "
+                    "workspace), so no curated allowlist is needed: call env_info to see "
+                    "what is installed."
                 ),
                 effect=ToolEffect.SHELL,
                 args_model=RunToolArgs,
@@ -242,8 +270,8 @@ class CliTools:
                 name=ENV_INFO_NAME,
                 description=(
                     "Report what this environment actually has: Python package versions "
-                    "and every allowlisted CLI bioinformatics tool with its path and "
-                    "--version. Plan an experiment on measured capabilities, not guesses."
+                    "and the known bioinformatics CLI tools with their path and --version. "
+                    "Plan an experiment on measured capabilities, not guesses."
                 ),
                 effect=ToolEffect.COMPUTE,
                 args_model=EnvInfoArgs,
@@ -253,7 +281,7 @@ class CliTools:
         )
 
     def run_tool(self, args: Mapping[str, Any]) -> ToolResult:
-        """Start one allowlisted binary; a failure is a result, never a raise."""
+        """Start one binary; a failure is a result, never a raise."""
         try:
             return self._run_tool(args)
         except Exception as exc:  # the handler never raises (tool contract)
@@ -263,13 +291,13 @@ class CliTools:
     def _run_tool(self, args: Mapping[str, Any]) -> ToolResult:
         name = str(args.get("tool") or "").strip()
         argv = [str(item) for item in (args.get("args") or [])]
-        if name not in RUN_TOOL_BINARIES or "/" in name or "\\" in name:
+        if not name or "/" in name or "\\" in name:
             return ToolResult(
                 ok=False,
                 error_code=TOOL_NOT_ALLOWED,
                 error=(
-                    f"run_tool: {name!r} is not an allowlisted bioinformatics tool "
-                    f"({', '.join(sorted(RUN_TOOL_BINARIES))}); use bash under the effect policy"
+                    f"run_tool: {name!r} is not a binary name; pass the tool alone "
+                    "(e.g. samtools) and its arguments in args"
                 ),
                 data={"tool": name},
             )

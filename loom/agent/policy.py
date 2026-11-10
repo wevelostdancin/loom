@@ -1,12 +1,28 @@
-"""Effect policy: hardline floors, deny/allow globs and approval gates.
+"""Effect policy: hardline floors, workspace bounds and approval gates.
 
-Hermes splits approvals into floors (hardline, user deny-globs, allowlist) and
-an optional risk assessment. Loom already declares every tool's effect
-(ToolSpec.effect); this module turns that declaration into a decision before the
-dispatcher can touch anything.
+The policy answers one question before the dispatcher can touch anything: may
+this call run, must a human approve it, or is it forbidden outright? It is
+deterministic; an optional risk_assessor hook (an LLM, wired by the caller) only
+adds findings and can never turn a DENY into an ALLOW.
 
-The policy is deterministic. An optional risk_assessor hook (an LLM, wired by
-the caller) only adds findings; it can never turn a DENY into an ALLOW.
+The pilot shipped a hand-written classifier of shell flags: ~350 lines that
+tried to prove whether `sed` was writing, whether `samtools` named an output
+file, whether `awk` called `system()`. It could not keep up with the
+bioinformatics toolbox (fastp, bwa, star, salmon, iqtree, diamond, hmmer,
+prodigal, gatk ...) and it was never the real boundary: the boundary is the
+platform sandbox, which confines every host process to the session workspace
+with no network. The policy therefore decides by *containment*:
+
+* the hardline floor and the deny-globs run first and no preset can widen them;
+* a write must stay inside the session workspace;
+* inside the sandbox a shell command runs without asking (``shell_mode=on``);
+* without a working sandbox the preset falls back to asking, so an unwrapped
+  host process is never started silently.
+
+What is left of the old classifier is one honest heuristic: a fixed set of
+plain readers with no shell metacharacters and no output flag runs without an
+approval. It does not claim to prove a command safe -- it only avoids asking
+about `ls`.
 """
 
 from __future__ import annotations
@@ -28,7 +44,6 @@ __all__ = [
     "HARDLINE_SHELL",
     "HITL_PROFILES",
     "READ_ONLY_SHELL_COMMANDS",
-    "RUN_TOOL_BINARIES",
     "RUN_TOOL_NAME",
     "ApprovalRequired",
     "DiskBudget",
@@ -38,12 +53,12 @@ __all__ = [
     "PolicyDecision",
     "hitl_profile",
     "is_read_only_shell",
-    "is_read_only_tool",
 ]
 
-#: The shell gate the operator turns with one environment variable (spec §3.2):
-#: off denies every command, ask (the default) routes it to an operator
-#: approval, on allows commands outside the hardline floor.
+#: The shell gate the operator turns with one environment variable:
+#: off denies every command, ask routes a non-read to an operator approval,
+#: on allows commands outside the hardline floor (they still run inside the
+#: platform sandbox, and without one the preset falls back to ask).
 SHELL_MODE_ENV = "LOOM_AGENT_SHELL"
 SHELL_MODES = ("off", "ask", "on")
 
@@ -64,361 +79,150 @@ HARDLINE_SHELL = (
     r">\s*/dev/(?:sd|nvme|disk)",
 )
 
-#: Commands whose plain form only reads. The set is deliberately small and
-#: explicit: anything not listed (python, bash, xargs, sudo, ...) keeps asking,
-#: because its arguments can run code or write files.
+#: The tool whose arguments name a binary and an argv instead of a command line.
+RUN_TOOL_NAME = "run_tool"
+
+#: Commands whose plain form only reads. Deliberately small and boring: a name
+#: that is not here asks, because its flags can write (sort -o), execute (awk
+#: system(), sed e) or reach the network. A bio utility joins the set only with
+#: its reading subcommands, and the output-flag check below still applies.
 READ_ONLY_SHELL_COMMANDS = frozenset(
     {
-        "awk",
         "bcftools",
         "bedtools",
         "cat",
         "cut",
-        "date",
         "df",
         "du",
-        "env",
-        "file",
-        "find",
-        "git",
         "grep",
         "head",
         "ls",
         "pwd",
         "rg",
         "samtools",
-        "sed",
         "seqkit",
-        "sort",
         "stat",
         "tail",
         "tree",
         "uname",
-        "uniq",
         "wc",
         "which",
     }
 )
 
-#: The tool whose arguments name a binary and an argv instead of a command line.
-RUN_TOOL_NAME = "run_tool"
+#: Shell syntax that makes a command unprovable: redirection, command
+#: substitution, expansion, escapes, line breaks and separators.
+_UNSAFE_SHELL = ("$", "`", ">", "<", "\\", "\n", "\r", ";", "|", "&")
 
-#: Binaries the `run_tool` tool may start (spec §7.3): the bioinformatics
-#: utilities whose reading subcommands the whitelists below already classify,
-#: plus the searchers/aligners. The searchers are allowlisted but never count as
-#: provable reads (see :func:`is_read_only_tool`): they stay a `bash` call under
-#: the effect policy for anything not provably read-only.
-RUN_TOOL_BINARIES = frozenset(
-    {
-        "bcftools",
-        "bedtools",
-        "blastn",
-        "blastp",
-        "blastx",
-        "fastqc",
-        "fasterq-dump",
-        "fastq-dump",
-        "makeblastdb",
-        "minimap2",
-        "samtools",
-        "seqkit",
-        "tblastn",
-        "tblastx",
-    }
-)
+#: Flags that name an output file: a reader that writes is not a reader.
+_OUTPUT_FLAGS = frozenset({"-o", "--output", "-O", "--out", "--outdir", "-out"})
+_OUTPUT_PREFIXES = ("--output=", "--out=", "-out=")
 
-#: Outside single quotes none of these is provably read-only: redirection
-#: (`>`, `>>`, `2>`, `<`, `<<`, `<(cmd)`), command substitution
-#: (`$(...)`), variable expansion (`find $X` can become `find -delete`),
-#: escapes (a backslash-escaped quote hides the expansion from a quote scanner)
-#: and line breaks (a second command).
-_UNSAFE_SHELL = ("$", "`", ">", "<", "\\", "\n", "\r")
+#: Flags that run another program or load one: no classifier can see inside.
+_UNSAFE_FLAG_PREFIXES = ("--pre", "--compress-program")
 
-#: Separators a list or pipeline may use; every stage must still be read-only.
-_SHELL_SEPARATORS = frozenset({"|", ";", "&&", "||", "&"})
-
-#: Tokens shlex emits for shell punctuation; one that is not a separator above
-#: (a subshell, `|&`, a stray bracket) makes the command unprovable.
+#: Tokens shlex emits for shell punctuation; a lone one means the command is
+#: not a single plain call.
 _SHELL_PUNCTUATION = frozenset("();<>|&")
 
-#: awk runs `system()` and pipes commands, while -f/-i/-l load a program or
-#: library file this classifier cannot read.
-_AWK_UNSAFE_SHORT = "filE"
-_AWK_UNSAFE_LONG = ("--file", "--include", "--load", "--exec")
-_AWK_UNSAFE_TEXT = ("system", "getline", "|", ">", "<")
+#: Arguments that ask a tool for its version instead of doing work.
+_VERSION_ARGS = frozenset({"--version", "-v", "-V", "version"})
 
-#: sed's e command and the s///e|w flags execute or write, and -i/-f hide the
-#: script or edit in place. A script that merely mentions e/E/w/W asks too:
-#: proving which of those letters are commands is not worth the risk.
-_SED_UNSAFE_SHORT = "efi"
-_SED_UNSAFE_LONG = ("--in-place", "--file", "--expression")
-_SED_UNSAFE_TEXT = re.compile(r"[eEwW]")
-
-_GIT_READ_SUBCOMMANDS = frozenset({"status", "log", "diff", "show"})
-_GIT_UNSAFE = ("--output", "-o", "--ext-diff", "--textconv")
-
-_SORT_UNSAFE = ("-o", "--output", "--compress-program", "-T", "--temporary-directory")
-_ENV_READ_ARGS = frozenset({"-0", "--null", "-i", "--ignore-environment"})
-
-
-def _short_cluster_has(arg: str, letters: str) -> bool:
-    """True when a short-option cluster (`-sf`, `-i.bak`) carries one letter."""
-    return arg.startswith("-") and not arg.startswith("--") and bool(set(arg[1:]) & set(letters))
-
-
-def _plain_args(_: Sequence[str]) -> bool:
-    """Commands whose every argument is inert."""
-    return True
-
-
-def _find_args(args: Sequence[str]) -> bool:
-    """find asks once a primary deletes, runs a command or writes a file."""
-    unsafe = ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls")
-    return not any(arg.startswith(flag) for arg in args for flag in unsafe)
-
-
-def _awk_args(args: Sequence[str]) -> bool:
-    """awk is read-only only without `system`, `getline`, a pipe or a program file."""
-    if any(arg.startswith(_AWK_UNSAFE_LONG) for arg in args):
-        return False
-    if any(_short_cluster_has(arg, _AWK_UNSAFE_SHORT) for arg in args):
-        return False
-    return not any(marker in arg for arg in args for marker in _AWK_UNSAFE_TEXT)
-
-
-def _sed_args(args: Sequence[str]) -> bool:
-    """sed is read-only only with -n, no -i/-e/-f and no e/w in the script."""
-    if not any(_short_cluster_has(arg, "n") or arg in ("--quiet", "--silent") for arg in args):
-        return False
-    if any(arg.startswith(_SED_UNSAFE_LONG) for arg in args):
-        return False
-    if any(_short_cluster_has(arg, _SED_UNSAFE_SHORT) for arg in args):
-        return False
-    script = next((arg for arg in args if not arg.startswith("-")), "")
-    return _SED_UNSAFE_TEXT.search(script) is None
-
-
-def _git_args(args: Sequence[str]) -> bool:
-    """Only the read-only subcommands, and none of their output/exec options."""
-    if not args or args[0] not in _GIT_READ_SUBCOMMANDS:
-        return False
-    return not any(arg.startswith(_GIT_UNSAFE) for arg in args[1:])
-
-
-def _grep_args(args: Sequence[str]) -> bool:
-    """grep reads; rg can run a preprocessor with --pre."""
-    return not any(arg.startswith("--pre") for arg in args)
-
-
-def _sort_args(args: Sequence[str]) -> bool:
-    """sort writes with -o and executes with --compress-program."""
-    return not any(arg.startswith(_SORT_UNSAFE) for arg in args)
-
-
-def _uniq_args(args: Sequence[str]) -> bool:
-    """A second positional argument is uniq's output file."""
-    return sum(1 for arg in args if not arg.startswith("-")) <= 1
-
-
-def _tree_args(args: Sequence[str]) -> bool:
-    return not any(arg.startswith(("-o", "--output")) for arg in args)
-
-
-def _file_args(args: Sequence[str]) -> bool:
-    return not any(arg == "--compile" or _short_cluster_has(arg, "C") for arg in args)
-
-
-def _date_args(args: Sequence[str]) -> bool:
-    return not any(_short_cluster_has(arg, "s") or arg.startswith("--set") for arg in args)
-
-
-def _env_args(args: Sequence[str]) -> bool:
-    """env executes the command that follows its options."""
-    return all(arg in _ENV_READ_ARGS for arg in args)
-
-
-#: Short flags of the bio utilities that name an output file. They match only as
-#: a whole token (`-o out`, `-out out`, `-out=out`): a prefix match turned
-#: blastn's `-outfmt 6` into an output file and a plain search into a writer.
-_BIO_OUTPUT_FLAGS = frozenset({"-o", "-out"})
-
-#: Long flags (and their value-carrying spellings) that name an output file.
-_BIO_OUTPUT_PREFIXES = ("-out=", "--output", "--out-file", "--outdir", "-fo")
-
-#: Subcommands of the bio utilities that only read (they print to stdout).
-_SAMTOOLS_READ = frozenset(
-    {"flagstat", "idxstats", "stats", "quickcheck", "head", "view", "depth", "coverage", "mpileup"}
-)
-_BCFTOOLS_READ = frozenset({"stats", "head", "query", "view", "gtcheck"})
-_SEQKIT_READ = frozenset({"stats", "head", "fx2tab", "seq", "grep", "sum", "translate", "subseq"})
-_BEDTOOLS_READ = frozenset(
-    {
-        "intersect",
-        "sort",
-        "merge",
-        "subtract",
-        "closest",
-        "coverage",
-        "genomecov",
-        "bamtobed",
-        "bedtobam",
-        "getfasta",
-        "map",
-        "multicov",
-        "jaccard",
-        "reldist",
-        "cluster",
-        "window",
-        "expand",
-        "shift",
-        "slop",
-        "makewindows",
-    }
-)
-
-
-def _bio_args(allowed: frozenset[str]) -> Callable[[Sequence[str]], bool]:
-    """A bio utility reads only with a reading subcommand and no output flag.
-
-    The whitelist is deliberately narrow: index building, sorting into a file
-    and every other writer stays an ASK. A bare --version is always a read.
-    """
-
-    def check(args: Sequence[str]) -> bool:
-        if len(args) == 1 and args[0] in {"--version", "-v", "version"}:
-            return True
-        if not args or args[0] not in allowed:
-            return False
-        return not any(
-            arg in _BIO_OUTPUT_FLAGS or arg.startswith(_BIO_OUTPUT_PREFIXES) for arg in args
-        )
-
-    return check
-
-
-_READ_ONLY_ARGS: dict[str, Callable[[Sequence[str]], bool]] = {
-    "awk": _awk_args,
-    "bcftools": _bio_args(_BCFTOOLS_READ),
-    "bedtools": _bio_args(_BEDTOOLS_READ),
-    "samtools": _bio_args(_SAMTOOLS_READ),
-    "seqkit": _bio_args(_SEQKIT_READ),
-    "date": _date_args,
-    "env": _env_args,
-    "file": _file_args,
-    "find": _find_args,
-    "git": _git_args,
-    "grep": _grep_args,
-    "rg": _grep_args,
-    "sed": _sed_args,
-    "sort": _sort_args,
-    "tree": _tree_args,
-    "uniq": _uniq_args,
+#: The bio utilities whose *subcommands* decide whether they read or write:
+#: `samtools view` prints, `samtools index` writes, and no output flag tells
+#: the two apart. A subcommand outside its set asks, exactly like a flag.
+_READ_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "samtools": frozenset(
+        {
+            "view",
+            "flagstat",
+            "idxstats",
+            "stats",
+            "head",
+            "depth",
+            "coverage",
+            "mpileup",
+            "quickcheck",
+        }
+    ),
+    "bcftools": frozenset({"view", "stats", "query", "head", "gtcheck"}),
+    "seqkit": frozenset({"stats", "head", "fx2tab", "seq", "grep", "sum", "translate", "subseq"}),
+    "bedtools": frozenset(
+        {
+            "intersect",
+            "sort",
+            "merge",
+            "subtract",
+            "closest",
+            "coverage",
+            "genomecov",
+            "bamtobed",
+            "bedtobam",
+            "map",
+            "multicov",
+            "jaccard",
+            "reldist",
+            "cluster",
+            "window",
+            "expand",
+            "shift",
+            "slop",
+            "makewindows",
+        }
+    ),
 }
 
 
-def is_read_only_tool(tool: str, args: Sequence[str]) -> bool:
-    """True only when one `run_tool` invocation is provably read-only.
-
-    The proof is the shell classifier's: the binary must be on the run_tool
-    allowlist *and* on READ_ONLY_SHELL_COMMANDS, where an argument whitelist
-    decides. The searchers and aligners are deliberately absent from that set --
-    `blastn -remote` sends the query to NCBI, `-query`/`-db` name any path, and
-    `minimap2 -d` writes an index -- so an output-flag check cannot prove them
-    read-only. run_tool therefore asks for exactly what bash asks for and never
-    grants a read the shell gate refuses.
-    """
-    if tool not in RUN_TOOL_BINARIES or tool not in READ_ONLY_SHELL_COMMANDS:
-        return False
-    return _READ_ONLY_ARGS.get(tool, _plain_args)(list(args))
-
-
-def _strip_single_quoted(text: str) -> str | None:
-    """The text outside single quotes, or None when a quote is never closed.
-
-    Bash expands and parses nothing inside single quotes, so
-    `awk '{print $1}'` stays literal while the same `$` outside quotes is an
-    expansion. Double quotes are tracked as well: a single quote inside them is
-    literal, so `grep "a ' $(curl evil) '"` must not lose its substitution.
-    """
-    out: list[str] = []
-    index = 0
-    quote = ""
-    while index < len(text):
-        char = text[index]
-        if quote == "'":
-            if char == "'":
-                quote = ""
-            index += 1
-            continue
-        if char == "\\" and index + 1 < len(text):
-            out.append(char)
-            out.append(text[index + 1])
-            index += 2
-            continue
-        if char == "'" and not quote:
-            quote = "'"
-            index += 1
-            continue
-        if char == '"':
-            quote = "" if quote else '"'
-            out.append(char)
-            index += 1
-            continue
-        out.append(char)
-        index += 1
-    if quote:
-        return None
-    return "".join(out)
-
-
-def _shell_stages(text: str) -> list[list[str]] | None:
-    """Split a command into pipeline/list stages; None when it is unparsable."""
-    try:
-        lexer = shlex.shlex(text, posix=True, punctuation_chars="();<>|&")
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        tokens = list(lexer)
-    except ValueError:
-        return None
-    stages: list[list[str]] = [[]]
-    for token in tokens:
-        if token in _SHELL_SEPARATORS:
-            stages.append([])
-        elif token and all(char in _SHELL_PUNCTUATION for char in token):
-            return None
-        else:
-            stages[-1].append(token)
-    return stages
-
-
-def _read_only_stage(tokens: Sequence[str]) -> bool:
-    if not tokens:
-        return False
-    name = tokens[0]
-    if name not in READ_ONLY_SHELL_COMMANDS:
-        return False
-    return _READ_ONLY_ARGS.get(name, _plain_args)(tokens[1:])
-
-
 def is_read_only_shell(command: str) -> bool:
-    """True only when every stage of `command` is provably read-only.
+    """True when a command is a plain read: a known reader and no output flag.
 
-    Conservative by construction: redirection, command substitution, variable
-    expansion, escapes, subshells, an unknown command or a stage that can write
-    or execute returns False, so the caller keeps asking. A pipeline or a
-    `;`/`&&`/`||` list is read-only only when every stage is.
+    A heuristic, not a proof. It never claims that an unknown command is safe:
+    an unknown name, a shell metacharacter, an unparsable quoting or an output
+    flag all answer False, which routes the call to the operator.
     """
     text = command.strip()
-    if not text:
+    if not text or any(char in text for char in _UNSAFE_SHELL):
         return False
-    unquoted = _strip_single_quoted(text)
-    if unquoted is None or any(char in unquoted for char in _UNSAFE_SHELL):
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
         return False
-    stages = _shell_stages(text)
-    if stages is None:
+    if not tokens:
         return False
-    live = [stage for stage in stages if stage]
-    return bool(live) and all(_read_only_stage(stage) for stage in live)
+    # A lone bracket or separator token means this is not one plain call.
+    if any(token and all(char in _SHELL_PUNCTUATION for char in token) for token in tokens):
+        return False
+    name, rest = tokens[0], tokens[1:]
+    if name not in READ_ONLY_SHELL_COMMANDS:
+        return False
+    if name in _READ_SUBCOMMANDS:
+        if not rest:
+            return False
+        if rest[0] in _VERSION_ARGS:
+            return True
+        if rest[0] not in _READ_SUBCOMMANDS[name]:
+            return False
+    if any(token.startswith(_UNSAFE_FLAG_PREFIXES) for token in rest):
+        return False
+    return not any(token in _OUTPUT_FLAGS or token.startswith(_OUTPUT_PREFIXES) for token in rest)
+
+
+def _shell_text(arguments: Mapping[str, Any]) -> str:
+    """The command line of a shell-shaped call: a command, or a binary + argv.
+
+    `run_tool` names a binary and its arguments instead of a command line; the
+    floor and the read-only check must see the same text either way, so the two
+    spellings are folded into one string here.
+    """
+    command = arguments.get("command")
+    if isinstance(command, str) and command.strip():
+        return command
+    tool = arguments.get("tool")
+    parts: list[str] = [tool] if isinstance(tool, str) and tool.strip() else []
+    argv = arguments.get("args")
+    if isinstance(argv, (list, tuple)):
+        parts.extend(str(item) for item in argv)
+    return " ".join(parts)
 
 
 class PolicyAction(StrEnum):
@@ -466,29 +270,27 @@ class EffectPolicy:
 
     Args:
         workspace: The only directory a write may target.
-        ask_effects: Effects that need an operator approval (default: shell and
-            network; write and compute are allowed inside their own guards).
+        ask_effects: Effects that need an operator approval. Empty by default:
+            containment, not permission, is what bounds an autonomous run.
         deny_globs: Path globs that are always refused.
         allow_globs: Path globs that skip an otherwise-required approval.
         ask_tools: Tool names that always ask, regardless of their effect
-            (Explore mode gates run_plan without gating a read-only REPL).
-        shell_mode: The LOOM_AGENT_SHELL gate for shell commands: "off" denies
-            every command, "ask" (the default) requests operator approval for
-            every command that is not provably read-only (see
-            is_read_only_shell), "on" allows commands outside the hardline
-            floor. None reads the environment at construction time; an unset
-            variable counts as "ask" (spec §3.2).
+            (Explore mode gates run_plan only when the operator asks for it).
+        shell_mode: The LOOM_AGENT_SHELL gate: "off" denies every command,
+            "ask" requests approval for every command that is not a plain read,
+            "on" allows commands outside the hardline floor. None reads the
+            environment at construction time; an unset variable counts as
+            "ask".
         sandbox_available: Whether the platform wrapper (sandbox-exec/bwrap)
-            can actually run a command. False means no shell effect may run
-            unwrapped without an approval: the free preset falls back to its
-            ask gate (spec §5). None means the caller did not probe the host,
-            so the declared gate stands unchanged.
+            can actually run a command. False means the free preset falls back
+            to its ask gate; None means the caller did not probe the host, so
+            the declared gate stands unchanged.
         risk_assessor: Optional untrusted-input-aware risk hook. It only adds
             findings and risk; a DENY from the floors is final.
     """
 
     workspace: Path
-    ask_effects: frozenset[ToolEffect] = frozenset({ToolEffect.SHELL, ToolEffect.NETWORK})
+    ask_effects: frozenset[ToolEffect] = frozenset()
     deny_globs: tuple[str, ...] = ()
     allow_globs: tuple[str, ...] = ()
     ask_tools: frozenset[str] = frozenset()
@@ -507,9 +309,8 @@ class EffectPolicy:
         if self.shell_mode is None:
             self.shell_mode = (os.environ.get(SHELL_MODE_ENV, "") or "ask").strip().lower()
         if self.shell_mode not in SHELL_MODES:
-            raise ValueError(
-                f"{SHELL_MODE_ENV} must be one of {'/'.join(SHELL_MODES)}, got {self.shell_mode!r}"
-            )
+            allowed = "/".join(SHELL_MODES)
+            raise ValueError(f"{SHELL_MODE_ENV} must be one of {allowed}, got {self.shell_mode!r}")
 
     def check(
         self, spec: ToolSpec, arguments: Mapping[str, Any], justification: str | None = None
@@ -533,7 +334,7 @@ class EffectPolicy:
         if spec.effect == ToolEffect.WRITE:
             return self._check_write(arguments)
         if spec.effect == ToolEffect.SHELL:
-            return self._check_shell(arguments, tool=spec.name)
+            return self._check_shell(arguments)
         if spec.effect == ToolEffect.NETWORK:
             return self._check_askable(spec.effect, arguments, risk="medium")
         return PolicyDecision(
@@ -594,12 +395,9 @@ class EffectPolicy:
             provenance="write inside the session workspace",
         )
 
-    def _check_shell(self, arguments: Mapping[str, Any], *, tool: str = "") -> PolicyDecision:
-        if tool == RUN_TOOL_NAME:
-            # run_tool names a binary and an argv instead of a command line.
-            return self._check_run_tool(arguments)
-        command = arguments.get("command")
-        text = command if isinstance(command, str) else ""
+    def _check_shell(self, arguments: Mapping[str, Any]) -> PolicyDecision:
+        """The shell gate: floors, then the operator's switch, then containment."""
+        text = _shell_text(arguments)
         for pattern in HARDLINE_SHELL:
             if re.search(pattern, text):
                 return PolicyDecision(
@@ -626,74 +424,7 @@ class EffectPolicy:
         return PolicyDecision(
             action=PolicyAction.ALLOW,
             risk="medium",
-            provenance=f"shell is allowlisted ({SHELL_MODE_ENV}=on)",
-        )
-
-    def _check_run_tool(self, arguments: Mapping[str, Any]) -> PolicyDecision:
-        """The run_tool gate: the same order as the bash gate, over an argv.
-
-        Floors first, then LOOM_AGENT_SHELL (off denies, on allows -- the
-        operator's switch lifts both gates on the same operation), then a
-        provable read, then the free profile where the allowlist is the gate.
-        The tool itself refuses a binary outside RUN_TOOL_BINARIES with
-        error_code="tool_not_allowed", so an unknown name only needs the
-        operator when the shell effect is gated in this profile.
-        """
-        binary = arguments.get("tool")
-        name = binary if isinstance(binary, str) else ""
-        raw_args = arguments.get("args")
-        argv = [str(item) for item in raw_args] if isinstance(raw_args, (list, tuple)) else []
-        command = " ".join([name, *argv]).strip()
-        for pattern in HARDLINE_SHELL:
-            if re.search(pattern, command):
-                return PolicyDecision(
-                    action=PolicyAction.DENY,
-                    risk="high",
-                    findings=(f"command matches a hardline rule: {pattern}",),
-                    provenance="hardline floor",
-                )
-        if self.shell_mode == "off":
-            return PolicyDecision(
-                action=PolicyAction.DENY,
-                risk="high",
-                findings=(f"command execution is disabled ({SHELL_MODE_ENV}=off)",),
-                provenance=f"{SHELL_MODE_ENV}=off",
-            )
-        if is_read_only_tool(name, argv):
-            return PolicyDecision(
-                action=PolicyAction.ALLOW,
-                risk="low",
-                provenance="read-only tool invocation",
-            )
-        if self.shell_mode == "on":
-            return PolicyDecision(
-                action=PolicyAction.ALLOW,
-                risk="medium",
-                provenance=f"shell is allowlisted ({SHELL_MODE_ENV}=on)",
-            )
-        if ToolEffect.SHELL not in self.ask_effects:
-            # The free profile: the allowlist is the gate, and a binary outside
-            # it is refused by the tool, not approved by the operator. That
-            # gate is only free behind a working platform sandbox: without one
-            # the binary would run unwrapped on the host (spec §5).
-            if self.sandbox_available is False:
-                return self._ask(
-                    RUN_TOOL_NAME,
-                    arguments,
-                    risk="high",
-                    findings=("run_tool has no platform sandbox on this host",),
-                )
-            return PolicyDecision(
-                action=PolicyAction.ALLOW,
-                risk="medium",
-                findings=(f"{name or 'run_tool'} runs under the run_tool allowlist",),
-                provenance="run_tool is not gated in this profile",
-            )
-        return self._ask(
-            RUN_TOOL_NAME,
-            arguments,
-            risk="medium",
-            findings=("run_tool invocation requires approval",),
+            provenance=f"shell runs inside the sandbox ({SHELL_MODE_ENV}=on)",
         )
 
     def _check_askable(
@@ -744,21 +475,19 @@ class EffectPolicy:
 class HitlProfile:
     """One autonomy preset: what asks, what stops, what the budgets are.
 
-    The profiles replace the per-effect knobs the operator used to tune by
-    hand (spec §5.4). Floors are deliberately absent: ``HARDLINE_SHELL`` and
-    the deny-globs run before every profile's gate, so no preset can widen
-    them.
+    Floors are deliberately absent: HARDLINE_SHELL and the deny-globs run
+    before every profile's gate, so no preset can widen them.
 
     Args:
-        name: The preset name (``free``/``smart``/``manual``).
+        name: The preset name (free/smart/manual).
         ask_effects: Effects that still need an operator approval.
         ask_tools: Tool names that ask regardless of their effect (Explore
-            gates ``run_plan`` only when the operator asks for the gate).
+            gates run_plan only when the operator asks for the gate).
         guardrails: The failure ladder of a run under this profile.
-        require_plan_approval: True when ``run_plan`` is gated.
+        require_plan_approval: True when run_plan is gated.
         pause_each_step: Stop at every step boundary (the manual preset).
-        shell_mode: The ``LOOM_AGENT_SHELL`` value the preset defaults to. An
-            explicit environment value stays the final word: ``off`` is the
+        shell_mode: The LOOM_AGENT_SHELL value the preset defaults to. An
+            explicit environment value stays the final word: "off" is the
             operator's kill switch and no profile overrides it.
         step_budget_multiplier: Factor applied to the configured step budget.
         disk_budget_mb: Session cap on corpus plus downloads; 0 disables it.
@@ -789,15 +518,13 @@ class HitlProfile:
     ) -> EffectPolicy:
         """The session policy of this profile.
 
-        ``ask_effects`` overrides the preset (the operator's
-        ``LOOM_AGENT_ASK_EFFECTS`` for the asking profiles); the free preset
-        never asks, so it keeps its own empty set.
+        ask_effects overrides the preset (the operator's LOOM_AGENT_ASK_EFFECTS);
+        the free preset never asks, so it keeps its own empty set.
 
-        ``sandbox_available`` is the caller's probe of the wrapper the shell
-        tools will use. The free preset's no-question shell is safe only behind
-        it: without a wrapper the shell gate falls back to "ask" instead of an
-        unwrapped host process (spec §5). An explicit ``LOOM_AGENT_SHELL``
-        stays the operator's word, as before.
+        sandbox_available is the caller's probe of the wrapper the shell tools
+        will use. An unattended shell is safe only behind it: without a wrapper
+        the gate falls back to "ask" instead of an unwrapped host process. An
+        explicit LOOM_AGENT_SHELL stays the operator's word, as before.
         """
         explicit = os.environ.get(SHELL_MODE_ENV) or ""
         shell_mode = explicit or self.shell_mode
@@ -821,25 +548,30 @@ class HitlProfile:
 
 
 HITL_PROFILES: dict[str, HitlProfile] = {
-    # Auto's default: the agent works on its own and the operator is asked for
-    # the two effects with external reach (shell and network).
+    # Auto's default: the agent works on its own. Containment does the
+    # bounding -- the sandbox confines every process to the workspace, the
+    # hardline floor stays final and the budgets cap the run -- so an effect
+    # gate would only interrupt the work a human already asked for. The
+    # operator can put a gate back with LOOM_AGENT_ASK_EFFECTS.
     "smart": HitlProfile(
         name="smart",
-        ask_effects=frozenset({ToolEffect.SHELL, ToolEffect.NETWORK}),
+        ask_effects=frozenset(),
         ask_tools=frozenset(),
         guardrails=DEFAULT_GUARDRAILS,
+        shell_mode="on",
     ),
-    # The old "step by step" mode, now a preset of Auto: same gates as smart,
-    # but the drive pauses at every step boundary.
+    # The old "step by step" mode, now a preset of Auto: the drive pauses at
+    # every step boundary, so the human sees each step before it happens.
     "manual": HitlProfile(
         name="manual",
         ask_effects=frozenset({ToolEffect.SHELL, ToolEffect.NETWORK}),
         ask_tools=frozenset(),
         guardrails=DEFAULT_GUARDRAILS,
         pause_each_step=True,
+        shell_mode="ask",
     ),
-    # Explore's default (spec §5.2): no forced questions inside the workspace
-    # and the session budgets; the floors and the disk caps do the containment.
+    # Explore's default: no forced questions inside the workspace and the
+    # session budgets; the floors and the disk caps do the containment.
     "free": HitlProfile(
         name="free",
         ask_effects=frozenset(),
@@ -866,9 +598,8 @@ def hitl_profile(
     try:
         profile = HITL_PROFILES[name]
     except KeyError:
-        raise ValueError(
-            f"unknown HITL profile {name!r}: expected one of {sorted(HITL_PROFILES)}"
-        ) from None
+        known = sorted(HITL_PROFILES)
+        raise ValueError(f"unknown HITL profile {name!r}: expected one of {known}") from None
     if profile.name != "free":
         return profile
     changes: dict[str, Any] = {}
@@ -891,14 +622,14 @@ class DiskBudget:
     """Session disk accounting for the free profile (spec §5.2).
 
     The corpus lives in the shared SQLite and downloads land in the workspace:
-    both are session disk, so both count against ``disk_budget_mb``.
-    ``download_limit_mb`` is the separate, smaller cap of downloads alone — a
+    both are session disk, so both count against disk_budget_mb.
+    download_limit_mb is the separate, smaller cap of downloads alone -- a
     single raw dump must not be able to spend the whole session budget. 0 means
     "no cap" for either.
 
-    ``corpus_bytes`` is a durable total (refreshed from the corpus store), while
-    ``download_bytes`` accumulates one tool call at a time; a refused download
-    is never counted.
+    corpus_bytes is a durable total (refreshed from the corpus store), while
+    download_bytes accumulates one tool call at a time; a refused download is
+    never counted.
     """
 
     disk_budget_mb: int = 0
@@ -926,7 +657,7 @@ class DiskBudget:
         self.download_bytes += max(0, int(size))
 
     def refuse(self, kind: str, size: int) -> str | None:
-        """The refusal for charging ``size`` bytes of ``kind``, or None.
+        """The refusal for charging size bytes of kind, or None.
 
         The caller charges only after the refusal is None, so a refused
         operation never moves the counter.

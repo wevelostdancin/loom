@@ -11,6 +11,13 @@ entity, the sha256 of its artifact, the experiment notes whose numbers the same
 artifact produced, the session/step, and who approved it when. The chain is
 also written as one ``promote.approve`` audit event, so the decision is
 attributable long after the file is edited.
+
+A pipeline proposal that states its full specification — parameters, expected
+outputs, thresholds, resources — produces a manifest the registry can launch
+(``status: approved``); an incomplete one stays a draft, and the proposal's
+``warnings`` say exactly what is missing. The manifest is validated before the
+proposal exists and re-validated at approval, so a human is never asked to
+approve a file ``loom.registry`` would reject.
 """
 
 from __future__ import annotations
@@ -18,6 +25,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -49,6 +57,9 @@ PROMOTE_TARGETS = ("skill", "pipeline", "chain_step")
 
 #: Target names are file/directory names: the same shape skills already accept.
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+#: Code files a promoted pipeline may name next to its manifest.
+_SCRIPT_SUFFIXES = (".nf", ".py")
 
 
 class PromoteError(ValueError):
@@ -207,10 +218,25 @@ def create_proposal(
     analysis_type: str | None = None,
     nextflow: str | None = None,
     revision: str | None = None,
+    parameters: Sequence[Mapping[str, Any]] | None = None,
+    expected_outputs: Sequence[Mapping[str, Any]] | None = None,
+    thresholds: Mapping[str, float] | None = None,
+    resources: Mapping[str, int] | None = None,
+    input_types: Sequence[str] | None = None,
+    organism_scope: Sequence[str] | None = None,
+    script: str | None = None,
     skills_root: str | Path = "skills",
     registry_root: str | Path = "pipelines",
 ) -> dict[str, Any]:
     """Record a pending proposal; nothing is written outside the database.
+
+    A pipeline proposal that states its full specification produces a manifest
+    the registry can launch: the parameters, expected outputs, thresholds and
+    resources are validated against ``loom.registry`` here, before a human is
+    asked to approve them, and the manifest is ``approved`` (runnable) only when
+    it declares expected outputs. Everything stays optional so the old call —
+    identity only — keeps producing an honest draft with a warning that names
+    what is missing.
 
     Args:
         store: Durable store owning the corpus tables.
@@ -224,6 +250,18 @@ def create_proposal(
         nextflow: Nextflow project or repo-local ``.nf`` script; required for
             ``pipeline``.
         revision: Pinned upstream revision; required for ``pipeline``.
+        parameters: Parameter declarations (``name/type/description/required/
+            default``) written into the manifest.
+        expected_outputs: Artefacts the pipeline produces (``name/path/kind/
+            format``); a non-empty list is what makes the manifest runnable.
+        thresholds: Metric thresholds of the verdict; keys must be metrics of
+            the declared analysis type.
+        resources: ``{"cpus": int, "memory_gb": int}`` for the manifest.
+        input_types: Input kinds the pipeline consumes (e.g. ``["fastq"]``).
+        organism_scope: Organisms the pipeline applies to.
+        script: Relative path of the ``.nf``/``.py`` file that carries the promoted
+            code inside the future ``pipelines/<name>/`` directory; recorded in
+            the proposal and the manifest header, never written by the approval.
         skills_root: Skills directory that would receive the skill.
         registry_root: Pipeline registry that would receive the manifest.
 
@@ -246,15 +284,32 @@ def create_proposal(
     path = _target_path(target, slug, skills_root, registry_root)
     if path.exists():
         raise PromoteStateError(f"target already exists: {path}")
+    code_file = _script_file(script)
     identity = (
         _pipeline_identity(analysis_type=analysis_type, nextflow=nextflow, revision=revision)
         if target == "pipeline"
         else None
     )
+    summary = _one_line(description or algorithm.description) or slug
+    manifest: dict[str, Any] | None = None
+    warnings: list[str] = []
     if identity is not None:
+        manifest = _pipeline_manifest(
+            slug=slug,
+            algorithm=algorithm,
+            identity=identity,
+            description=summary,
+            parameters=parameters,
+            expected_outputs=expected_outputs,
+            thresholds=thresholds,
+            resources=resources,
+            input_types=input_types,
+            organism_scope=organism_scope,
+        )
         # Validate the entry before the human is asked to approve it: a proposal
         # must never promise a file loom.registry would reject.
-        _validated_pipeline(_pipeline_payload(slug=slug, algorithm=algorithm, identity=identity))
+        _validated_pipeline(manifest)
+        warnings = _pipeline_warnings(manifest, script=code_file)
 
     proposal_id = uuid.uuid4().hex
     created_at = _now()
@@ -264,7 +319,7 @@ def create_proposal(
         "target": target,
         "status": "pending",
         "name": slug,
-        "description": _one_line(description or algorithm.description) or slug,
+        "description": summary,
         "target_path": str(path),
         "sha256": algorithm.sha256,
         "artifact_path": algorithm.artifact_path,
@@ -272,8 +327,12 @@ def create_proposal(
         "created_at": created_at,
         "approval_endpoint": f"/corpus/promote/{proposal_id}/approve",
     }
-    if identity is not None:
+    if identity is not None and manifest is not None:
         proposal["pipeline"] = identity
+        proposal["manifest"] = manifest
+        proposal["warnings"] = warnings
+        if code_file is not None:
+            proposal["script"] = code_file
     with store.write_transaction() as conn:
         conn.execute(
             "INSERT INTO corpus_promotions"
@@ -387,32 +446,115 @@ def _render_skill(*, slug: str, algorithm: Algorithm, chain: dict[str, Any]) -> 
     )
 
 
-def _pipeline_payload(
-    *, slug: str, algorithm: Algorithm, identity: dict[str, str]
+def _pipeline_manifest(
+    *,
+    slug: str,
+    algorithm: Algorithm,
+    identity: dict[str, str],
+    description: str | None = None,
+    parameters: Sequence[Mapping[str, Any]] | None = None,
+    expected_outputs: Sequence[Mapping[str, Any]] | None = None,
+    thresholds: Mapping[str, float] | None = None,
+    resources: Mapping[str, int] | None = None,
+    input_types: Sequence[str] | None = None,
+    organism_scope: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """The registry manifest a promoted algorithm becomes.
 
-    It carries only what the promotion actually knows: the algorithm's name and
-    description, the identity the proposer named, and an empty parameter set.
-    Thresholds and expected outputs stay empty rather than invented — the
-    manifest is a draft the domain expert fills before the registry approves it.
+    The manifest carries the specification the proposer stated — parameters,
+    expected outputs, thresholds, resources, inputs and organism scope — and
+    nothing invented. ``status`` is ``approved`` (the registry's runnable value)
+    only when the manifest declares expected outputs: without them
+    ``loom.execution.compiler`` has nothing to verify, so the manifest stays a
+    draft until a human fills them in.
     """
-    return {
+    outputs = _mappings(expected_outputs, "expected_outputs")
+    manifest: dict[str, Any] = {
         "schema_version": 1,
         "name": slug,
         "version": "0.1.0",
-        "description": _one_line(algorithm.description) or slug,
+        "description": _one_line(description or algorithm.description) or slug,
         "analysis_type": identity["analysis_type"],
-        "organism_scope": [],
-        "input_types": [],
+        "organism_scope": _string_list(organism_scope, "organism_scope"),
+        "input_types": _string_list(input_types, "input_types"),
         "reference_required": True,
         "tier": "optional",
-        "status": "draft",
+        "status": "approved" if outputs else "draft",
         "nextflow": {"pipeline": identity["nextflow"], "revision": identity["revision"]},
-        "parameters": [],
-        "thresholds": {},
-        "expected_outputs": [],
+        "parameters": _mappings(parameters, "parameters"),
+        "thresholds": dict(thresholds or {}),
+        "expected_outputs": outputs,
     }
+    if resources is not None:
+        # Omitted rather than null: a manifest that declares no resources keeps
+        # the runner's deployment default instead of an explicit empty block.
+        manifest["resources"] = dict(resources)
+    return manifest
+
+
+def _mappings(items: Sequence[Mapping[str, Any]] | None, field: str) -> list[dict[str, Any]]:
+    """The entries as plain dicts; a non-mapping entry is a promotion error."""
+    result: list[dict[str, Any]] = []
+    for item in items or ():
+        if not isinstance(item, Mapping):
+            raise PromoteError(f"{field} entries must be mappings, got {type(item).__name__}")
+        result.append(dict(item))
+    return result
+
+
+def _string_list(value: Sequence[str] | None, field: str) -> list[str]:
+    """The value as a list of strings.
+
+    A bare string is refused: it would be iterated into single characters and
+    the manifest would silently declare one organism per letter.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        raise PromoteError(f"{field} must be a list of strings")
+    return [str(item) for item in value]
+
+
+def _script_file(script: str | None) -> str | None:
+    """The code file the promoted pipeline keeps next to its manifest.
+
+    Only a relative path inside the future pipeline directory is accepted: the
+    approval writes ``pipelines/<slug>/``, and a path escaping it (absolute or
+    with ``..``) would name a file the promotion never owns.
+    """
+    if script is None:
+        return None
+    text = str(script).strip()
+    if not text:
+        return None
+    candidate = Path(text)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise PromoteError(f"script {script!r} must be a relative path inside pipelines/<name>/")
+    if candidate.suffix not in _SCRIPT_SUFFIXES:
+        raise PromoteError(f"script {script!r} must be a Nextflow (.nf) or Python (.py) file")
+    return candidate.as_posix()
+
+
+def _pipeline_warnings(manifest: Mapping[str, Any], *, script: str | None) -> list[str]:
+    """What a human must know before approving this manifest."""
+    warnings: list[str] = []
+    if manifest.get("status") != "approved":
+        warnings.append(
+            "the manifest is a draft: without expected_outputs the registry refuses to"
+            " run it and the compiler has no artefact to verify; re-propose it with"
+            " expected_outputs to make it runnable"
+        )
+    if not manifest.get("thresholds"):
+        warnings.append(
+            "thresholds are empty: the run yields execution provenance but no"
+            " reproducibility verdict"
+        )
+    if script is not None and Path(script).suffix == ".py":
+        warnings.append(
+            f"script {script!r} is Python: the registry launches Nextflow only, so a"
+            " wrapper .nf has to call it"
+        )
+    return warnings
 
 
 def _validated_pipeline(payload: dict[str, Any]) -> PipelineSpec:
@@ -425,22 +567,60 @@ def _validated_pipeline(payload: dict[str, Any]) -> PipelineSpec:
         ) from exc
 
 
+def _approved_manifest(
+    promotion: Promotion, *, algorithm: Algorithm, identity: dict[str, str]
+) -> dict[str, Any]:
+    """The manifest the proposal stored, re-validated before it is written.
+
+    The row could have changed after the human saw the proposal, so the identity
+    comes from the re-validated ``pipeline`` block and the runnable status is
+    recomputed from the declared outputs: a row edited to ``approved`` without
+    outputs must not produce a manifest the compiler cannot use. A proposal made
+    before the specification existed rebuilds the v0 draft.
+    """
+    stored = promotion.payload.get("manifest")
+    if not isinstance(stored, Mapping):
+        return _pipeline_manifest(slug=promotion.slug, algorithm=algorithm, identity=identity)
+    manifest = dict(stored)
+    manifest["name"] = promotion.slug
+    manifest["analysis_type"] = identity["analysis_type"]
+    manifest["nextflow"] = {"pipeline": identity["nextflow"], "revision": identity["revision"]}
+    manifest["status"] = "approved" if manifest.get("expected_outputs") else "draft"
+    return manifest
+
+
 def _render_pipeline(
     *,
     slug: str,
     algorithm: Algorithm,
     chain: dict[str, Any],
-    identity: dict[str, str],
+    manifest: dict[str, Any],
+    script: str | None = None,
 ) -> str:
-    spec = _validated_pipeline(_pipeline_payload(slug=slug, algorithm=algorithm, identity=identity))
+    """The approved pipeline.yaml: the manifest plus the header that explains it."""
+    spec = _validated_pipeline(manifest)
     header = [
-        f"pipelines/{slug}/pipeline.yaml - draft promoted from corpus algorithm"
-        f" {chain['algorithm_id']}.",
+        f"pipelines/{slug}/pipeline.yaml - "
+        f"{'runnable' if spec.runnable else 'draft'} pipeline promoted from corpus"
+        f" algorithm {chain['algorithm_id']}.",
         f"Approved by {chain['approved_by']} at {chain['approved_at']};"
         f" artifact {algorithm.artifact_path} sha256 {algorithm.sha256}.",
-        "status: draft - fill the parameters, thresholds and expected outputs, then"
-        f" approve the manifest with POST /pipelines/{slug}/approve",
     ]
+    if script is not None:
+        header.append(
+            f"script: pipelines/{slug}/{script} - the promoted code lives next to this"
+            " manifest; the approval writes the manifest only"
+        )
+    if spec.runnable:
+        header.append(
+            "status: approved - runnable as is; the manifest declares its outputs,"
+            " parameters and thresholds"
+        )
+    else:
+        header.append(
+            "status: draft - fill the parameters, thresholds and expected outputs, then"
+            f" approve the manifest with POST /pipelines/{slug}/approve"
+        )
     return (
         "\n".join(f"# {line}" for line in header)
         + "\n"
@@ -476,17 +656,24 @@ def _render(
     slug: str,
     algorithm: Algorithm,
     chain: dict[str, Any],
-    identity: dict[str, str] | None = None,
+    manifest: dict[str, Any] | None = None,
+    script: str | None = None,
 ) -> str:
     if target == "skill":
         return _render_skill(slug=slug, algorithm=algorithm, chain=chain)
     if target == "pipeline":
-        if identity is None:
+        if manifest is None:
             raise PromoteError(
                 "a pipeline promotion needs its analysis type, Nextflow project and"
                 " pinned revision; re-propose it with those fields"
             )
-        return _render_pipeline(slug=slug, algorithm=algorithm, chain=chain, identity=identity)
+        return _render_pipeline(
+            slug=slug,
+            algorithm=algorithm,
+            chain=chain,
+            manifest=manifest,
+            script=script,
+        )
     return _render_chain(slug=slug, algorithm=algorithm, chain=chain)
 
 
@@ -553,7 +740,8 @@ def approve_proposal(
     # Re-read and re-validate the registry identity stored at proposal time: an
     # entry the registry would reject must not be written even if the proposal
     # row was changed after the human saw it.
-    identity: dict[str, str] | None = None
+    manifest: dict[str, Any] | None = None
+    script: str | None = None
     if promotion.target == "pipeline":
         stored = promotion.payload.get("pipeline")
         if not isinstance(stored, dict):
@@ -566,12 +754,16 @@ def approve_proposal(
             nextflow=stored.get("nextflow"),
             revision=stored.get("revision"),
         )
+        manifest = _approved_manifest(promotion, algorithm=algorithm, identity=identity)
+        raw_script = promotion.payload.get("script")
+        script = _script_file(str(raw_script)) if raw_script else None
     content = _render(
         promotion.target,
         slug=promotion.slug,
         algorithm=algorithm,
         chain=chain,
-        identity=identity,
+        manifest=manifest,
+        script=script,
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")

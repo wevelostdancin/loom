@@ -22,9 +22,11 @@ from loom.core.config import NextflowConfig
 from loom.healing.interventions import Intervention, InterventionType
 from loom.healing.strategies import (
     DEFAULT_STRATEGIES,
+    ChromosomeNamingStrategy,
     FailureContext,
     MissingIndexStrategy,
     OOMStrategy,
+    ParameterAdjustmentStrategy,
     VersionMismatchStrategy,
     build_failure_context,
     build_failure_observation,
@@ -145,6 +147,8 @@ class TestStrategySelection:
         assert [type(s) for s in DEFAULT_STRATEGIES] == [
             OOMStrategy,
             MissingIndexStrategy,
+            ChromosomeNamingStrategy,
+            ParameterAdjustmentStrategy,
             VersionMismatchStrategy,
         ]
 
@@ -194,9 +198,13 @@ class TestInterventionClassification:
         assert InterventionType.PARAMETRIC.value == "parametric"
         assert InterventionType.STRUCTURAL.value == "structural"
 
-    def test_builtin_strategies_are_infrastructural(self) -> None:
-        for strategy in DEFAULT_STRATEGIES:
-            assert strategy.intervention_type is InterventionType.INFRASTRUCTURAL
+    def test_builtin_strategy_classification(self) -> None:
+        # §2.6: only a parametric change lowers the verdict; the rest are
+        # infrastructural and leave it untouched.
+        types = {strategy.name: strategy.intervention_type for strategy in DEFAULT_STRATEGIES}
+        assert types["parameter_adjustment"] is InterventionType.PARAMETRIC
+        for name in ("oom", "missing_index", "chromosome_naming", "version_mismatch"):
+            assert types[name] is InterventionType.INFRASTRUCTURAL
 
     def test_intervention_as_dict(self) -> None:
         record = Intervention(

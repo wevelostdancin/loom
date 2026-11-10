@@ -3,8 +3,6 @@
 import type {
   AgentMode,
   ArtifactItem,
-  AssistantKind,
-  AssistantOutput,
   AuthMe,
   BatchItem,
   BatchSummary,
@@ -251,32 +249,6 @@ export const api = {
     }),
 
   exportUrl: (id: string) => "/sessions/" + encodeURIComponent(id) + "/export",
-
-  assistantDesign: (body: {
-    task_text?: string;
-    analysis_yaml?: string;
-    data_dir?: string;
-    question?: string;
-  }) =>
-    request<AssistantOutput>("/assistant/design", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  sessionAssistant: (
-    id: string,
-    kind: AssistantKind,
-    body: { task_text?: string; analysis_yaml?: string; data_dir?: string; question?: string },
-  ) =>
-    request<AssistantOutput>("/sessions/" + encodeURIComponent(id) + "/assistant/" + kind, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  assistantOutputs: (id: string) =>
-    request<{ items: AssistantOutput[] }>("/sessions/" + encodeURIComponent(id) + "/assistant"),
-
-  assistantOutput: (id: string) => request<AssistantOutput>("/assistant/" + encodeURIComponent(id)),
 
   retention: (olderThanDays = 0) =>
     request<RetentionManifest>("/retention" + query({ older_than_days: olderThanDays })),

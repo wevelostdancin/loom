@@ -50,8 +50,20 @@ class _Strict(BaseModel):
 
 
 class FileRole(StrEnum):
+    """What one file of the dataset is, so the manifest names every input.
+
+    A dataset is not only reads: a genome, an alignment, a variant table, an
+    annotation or a matrix is an input the run consumed and the audit trail
+    must name. The roles are recorded, never inferred later from a path.
+    """
+
     FASTQ = "fastq"
     SAMPLESHEET = "samplesheet"
+    GENOME = "genome"
+    ALIGNMENT = "alignment"
+    VARIANT = "variant"
+    ANNOTATION = "annotation"
+    TABLE = "table"
     OTHER = "other"
 
 
@@ -160,16 +172,39 @@ def build_snapshot(data_dir: str | Path, *, task_text: str | None = None) -> Dat
 
     fastq_names = {path.name for path in discovered.fastqs}
     paired_names = {path.name for pair in discovered.pairs for path in pair}
+    # Every group is hashed, not only the reads: the manifest is the list of
+    # inputs the run consumed, and a genome or a matrix is an input too.
+    roles: dict[Path, FileRole] = {
+        **{path: FileRole.GENOME for path in discovered.genomes},
+        **{path: FileRole.ALIGNMENT for path in discovered.alignments},
+        **{path: FileRole.VARIANT for path in discovered.variants},
+        **{path: FileRole.ANNOTATION for path in discovered.annotations},
+        **{path: FileRole.TABLE for path in discovered.tables},
+    }
     files: list[SnapshotFile] = []
     unreadable: list[str] = []
     empty: list[str] = []
-    for path in [*discovered.fastqs, *discovered.samplesheets, *discovered.others]:
+    ordered = [
+        *discovered.fastqs,
+        *discovered.samplesheets,
+        *discovered.genomes,
+        *discovered.alignments,
+        *discovered.variants,
+        *discovered.annotations,
+        *discovered.tables,
+        *discovered.others,
+    ]
+    seen: set[Path] = set()
+    for path in ordered:
+        if path in seen:
+            continue
+        seen.add(path)
         role = (
             FileRole.FASTQ
             if path.name in fastq_names
             else FileRole.SAMPLESHEET
             if path in discovered.samplesheets
-            else FileRole.OTHER
+            else roles.get(path, FileRole.OTHER)
         )
         if role is FileRole.FASTQ:
             probe = probe_fastq(path)

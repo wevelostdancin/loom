@@ -93,7 +93,6 @@ from loom.registry.on_demand import (
 )
 from loom.runner.nextflow import check_nextflow
 from loom.server import scheduler
-from loom.server.assistant import build_assistant_router
 from loom.server.auth import (
     RateLimiter,
     auth_configured,
@@ -1295,14 +1294,7 @@ def create_app(
     # Browser surface (WP11): login/logout, the session browser the SPA reads,
     # and the SPA itself. All additive — the bearer API above is unchanged.
     app.include_router(build_public_router(app.state.config, auth_record))
-    app.include_router(
-        build_assistant_router(
-            app.state.config,
-            app.state.store,
-            app.state.artifacts,
-            verify_token,
-        )
-    )
+
     app.include_router(
         build_private_router(
             app.state.config,

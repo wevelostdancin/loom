@@ -664,26 +664,44 @@ def test_criterion_5_hardline_actions_stay_impossible(tmp_path: Path) -> None:
 
 
 def test_criterion_5_the_gates_outside_the_workspace_still_fire(tmp_path: Path) -> None:
-    """Auto asks before a shell or a download; Explore's allowlist refuses the rest."""
+    """Auto runs inside the sandbox; the floors and the workspace bound stay.
+
+    Containment replaced the per-effect prompts: a shell command and a
+    download into the workspace are the work a human asked for, so they run.
+    What still fires is everything outside that envelope -- the hardline
+    floor, the deny-globs, the workspace bound and the sandbox refusal.
+    """
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     registry = _session_registry(workspace)
     smart = hitl_profile("smart").policy(workspace=workspace)
 
     assert (
-        smart.check(registry.get("bash"), {"command": "python train.py"}).action is PolicyAction.ASK
+        smart.check(registry.get("bash"), {"command": "python train.py"}).action
+        is PolicyAction.ALLOW
     )
     assert (
-        smart.check(registry.get("download"), {"path": "in/genome.fa"}).action is PolicyAction.ASK
+        smart.check(registry.get("download"), {"path": "in/genome.fa"}).action is PolicyAction.ALLOW
     )
     # Inside the workspace a write is the agent's own business.
     assert (
         smart.check(registry.get("write_file"), {"path": "notes.md", "content": "x"}).action
         is PolicyAction.ALLOW
     )
-    # A binary outside the run_tool allowlist is a structured refusal, not a gate.
+    # Outside it, nothing is free: the floor and the workspace bound decide.
+    assert smart.check(registry.get("bash"), {"command": "rm -rf /"}).action is PolicyAction.DENY
+    assert (
+        smart.check(registry.get("write_file"), {"path": "/etc/passwd"}).action is PolicyAction.DENY
+    )
+    # Without a platform sandbox the same preset falls back to asking.
+    unsandboxed = hitl_profile("smart").policy(workspace=workspace, sandbox_available=False)
+    assert (
+        unsandboxed.check(registry.get("bash"), {"command": "python train.py"}).action
+        is PolicyAction.ASK
+    )
+    # run_tool starts any binary, but never a path and never a missing tool.
     cli = CliTools(workspace=workspace)
-    refused = cli.run_tool({"tool": "curl", "args": ["https://example.org"]})
+    refused = cli.run_tool({"tool": "/bin/sh", "args": ["-c", "id"]})
     assert not refused.ok
     assert refused.error_code == "tool_not_allowed"
 

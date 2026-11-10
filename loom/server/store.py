@@ -111,7 +111,7 @@ _SEQUENCE_TABLES: dict[SequenceTable, str] = {
 }
 
 #: Current shape of the durable store. Bump it when adding a migration below.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 #: Upper bound on read-only connections kept open (one per thread that reads).
 _MAX_READERS = 8
@@ -704,6 +704,44 @@ def _migrate_corpus_topics_add_summary(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE corpus_topics ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
 
 
+#: FTS5 index over the corpus payloads (spec §8.2). corpus_entities.id is a
+#: TEXT uuid, while an external-content FTS5 table keys on an INTEGER rowid:
+#: the index follows the implicit rowid of the table instead. The unicode61
+#: tokenizer folds case for every script, which SQLite lower() does not.
+_CORPUS_ENTITIES_FTS_DDL: tuple[str, ...] = (
+    """CREATE VIRTUAL TABLE IF NOT EXISTS corpus_entities_fts USING fts5(
+  payload,
+  content='corpus_entities',
+  content_rowid='rowid',
+  tokenize="unicode61 remove_diacritics 2"
+)""",
+    """CREATE TRIGGER IF NOT EXISTS corpus_entities_ai AFTER INSERT ON corpus_entities BEGIN
+  INSERT INTO corpus_entities_fts(rowid, payload) VALUES (new.rowid, new.payload);
+END""",
+    """CREATE TRIGGER IF NOT EXISTS corpus_entities_ad AFTER DELETE ON corpus_entities BEGIN
+  INSERT INTO corpus_entities_fts(corpus_entities_fts, rowid, payload)
+  VALUES('delete', old.rowid, old.payload);
+END""",
+    """CREATE TRIGGER IF NOT EXISTS corpus_entities_au AFTER UPDATE ON corpus_entities BEGIN
+  INSERT INTO corpus_entities_fts(corpus_entities_fts, rowid, payload)
+  VALUES('delete', old.rowid, old.payload);
+  INSERT INTO corpus_entities_fts(rowid, payload) VALUES (new.rowid, new.payload);
+END""",
+)
+
+
+def _migrate_corpus_entities_fts(conn: sqlite3.Connection) -> None:
+    """Add the corpus FTS5 index and index the rows already stored.
+
+    The index is external-content, so it starts empty on an older database:
+    the rebuild belongs to the upgrade, otherwise search would keep falling
+    back to the substring scan this index replaces.
+    """
+    for statement in _CORPUS_ENTITIES_FTS_DDL:
+        conn.execute(statement)
+    conn.execute("INSERT INTO corpus_entities_fts(corpus_entities_fts) VALUES('rebuild')")
+
+
 #: Ordered, idempotent schema upgrades. A database without a schema_version row
 #: is version 0 and runs them all; each function checks its own columns, so the
 #: list is safe to re-run after a crash between the ALTER and the commit.
@@ -721,6 +759,8 @@ _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (4, _migrate_verdicts_add_metrics),
     # v5: the topic keeps the closing attachment summary of its sessions (§8.4).
     (5, _migrate_corpus_topics_add_summary),
+    # v6: corpus search folds non-ASCII case and ranks by bm25 (FTS5 index).
+    (6, _migrate_corpus_entities_fts),
 )
 
 

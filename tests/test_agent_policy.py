@@ -9,12 +9,10 @@ import pytest
 from loom.agent.budget import Budget
 from loom.agent.loop import ModelDecision, run_loop
 from loom.agent.policy import (
-    RUN_TOOL_BINARIES,
     ApprovalRequired,
     EffectPolicy,
     PolicyAction,
     is_read_only_shell,
-    is_read_only_tool,
 )
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 
@@ -76,7 +74,14 @@ def test_a_deny_glob_wins_over_an_allow_glob(tmp_path: Path) -> None:
     assert allowed.action is PolicyAction.ALLOW
 
 
-def test_a_database_search_is_free_but_a_download_asks(tmp_path: Path) -> None:
+def test_a_database_search_and_a_download_are_both_free(tmp_path: Path) -> None:
+    """Containment bounds the network, not a prompt per file.
+
+    A search and a download into the workspace differ in nothing the policy
+    can bound: the download lands inside the session workspace and is charged
+    to the disk budget, and the sandbox has no way out. Asking a human for
+    every reference file turned an autonomous run into a queue of prompts.
+    """
     from loom.agent.tools.network import NetworkTools
 
     registry = ToolRegistry()
@@ -90,6 +95,22 @@ def test_a_database_search_is_free_but_a_download_asks(tmp_path: Path) -> None:
     )
 
     assert search.action is PolicyAction.ALLOW
+    assert download.action is PolicyAction.ALLOW
+
+
+def test_an_operator_can_put_the_network_gate_back(tmp_path: Path) -> None:
+    """LOOM_AGENT_ASK_EFFECTS=network still asks: the preset is a default."""
+    from loom.agent.tools.network import NetworkTools
+
+    registry = ToolRegistry()
+    NetworkTools(workspace=tmp_path).register(registry)
+    policy = EffectPolicy(workspace=tmp_path, ask_effects=frozenset({ToolEffect.NETWORK}))
+
+    download = policy.check(
+        registry.get("download"),
+        {"source": "uniprot", "identifier": "P38398", "path": "brca1.fa"},
+    )
+
     assert download.action is PolicyAction.ASK
     assert "network" in download.findings[0]
 
@@ -174,8 +195,9 @@ def test_a_mutating_shell_command_asks(tmp_path: Path) -> None:
     assert decision.risk == "high"
 
 
-#: Commands the classifier can prove read-only: no redirection, substitution,
-#: mutating stage or state-changing option.
+#: Commands the classifier allows without an approval: a plain reader with no
+#: shell metacharacter and no output flag. The set is deliberately small -- it
+#: avoids asking about `ls`, it does not claim to prove anything else.
 READ_ONLY_SHELL_COMMANDS = (
     "ls",
     "ls -la",
@@ -187,35 +209,15 @@ READ_ONLY_SHELL_COMMANDS = (
     "du -sh .",
     "df -h",
     "stat notes.md",
-    "file notes.md",
-    "find . -name '*.py'",
     "grep -n TODO loom/agent/policy.py",
-    "rg 'read-only' loom",
     "which python",
-    "env",
     "uname -a",
-    "date -u",
     "tree -L 2",
-    "sort data.tsv",
-    "sort -u data.tsv",
-    "uniq -c data.tsv",
     "cut -f 1 data.tsv",
-    "awk '{print $1}' data.tsv",
-    "awk -F, '{print $2}' data.tsv",
-    "sed -n '1,5p' data.tsv",
-    "sed -nE 's/foo/bar/p' data.tsv",
-    "git status",
-    "git status --short",
-    "git log --oneline -5",
-    "git diff --stat",
-    "git show HEAD:README.md",
-    "ls | wc -l",
-    "cat data.tsv | sort | uniq -c | head",
-    "ls && pwd",
-    "ls; pwd",
-    "git status; git log -1",
+    "samtools view reads.bam",
+    "bcftools stats calls.vcf",
+    "seqkit stats reads.fq",
 )
-
 #: Commands the classifier must keep asking about: each one can write, execute
 #: or hide a command behind an expansion or an option.
 SHELL_COMMANDS_THAT_MUST_ASK = (
@@ -275,6 +277,12 @@ SHELL_COMMANDS_THAT_MUST_ASK = (
     "tree -o out.txt",
     "file -C",
     "date -s '2020-01-01'",
+    # A pipeline or a list is not one reader: every stage would have to be
+    # proven, and this classifier deliberately does not try.
+    "ls | wc -l",
+    "cat data.tsv | sort | uniq -c | head",
+    "ls && pwd",
+    "ls; pwd",
     # Unknown command.
     "echo hi",
     "some-unknown-binary --flag",
@@ -623,26 +631,14 @@ def test_shell_off_denies_a_tool_invocation_too(tmp_path: Path) -> None:
     assert decision.action is PolicyAction.DENY
 
 
-def test_the_tool_allowlist_classifies_what_it_can_prove() -> None:
-    assert is_read_only_tool("samtools", ["view", "reads.bam"])
-    # The searchers are allowlisted but never provable reads (review round 1):
-    # -remote egresses, -query/-db name any path, minimap2 -d writes an index.
-    assert not is_read_only_tool("blastp", ["-query", "reads.fa"])
-    assert not is_read_only_tool("blastn", ["-remote", "-query", "reads.fa"])
-    assert not is_read_only_tool("minimap2", ["-d", "ref.mmi", "ref.fa"])
-    assert not is_read_only_tool("blastp", ["-query", "reads.fa", "-out", "hits.tsv"])
-    assert not is_read_only_tool("fastqc", ["reads.fq"])
-    assert not is_read_only_tool("curl", ["https://example.org"])
-    assert "samtools" in RUN_TOOL_BINARIES
-
-
-def test_an_output_flag_must_be_the_whole_token() -> None:
-    """`-outfmt 6` (blastn's standard form) is not `-out`: it prints to stdout."""
-    # A prefix match made every `-out...` flag an output file, so a plain
-    # search was classified as a writer. Only the exact token names a file;
-    # `-out=path` is the same flag with its value attached.
-    assert is_read_only_tool("samtools", ["view", "-outfmt", "6", "reads.bam"])
-    assert is_read_only_tool("samtools", ["view", "-outfmt=6", "reads.bam"])
-    assert not is_read_only_tool("samtools", ["view", "-out", "hits.tsv", "reads.bam"])
-    assert not is_read_only_tool("samtools", ["view", "-out=hits.tsv", "reads.bam"])
-    assert not is_read_only_tool("samtools", ["view", "-o", "out.bam", "reads.bam"])
+def test_a_read_only_command_with_an_output_flag_is_not_a_read() -> None:
+    """`-outfmt 6` prints to stdout; `-o`/`--output` name a file and ask."""
+    assert is_read_only_shell("samtools view -outfmt 6 reads.bam")
+    assert is_read_only_shell("samtools view reads.bam")
+    assert not is_read_only_shell("samtools view -o out.bam reads.bam")
+    assert not is_read_only_shell("samtools view --output=out.bam reads.bam")
+    # A preprocessor is a command this classifier cannot see.
+    assert not is_read_only_shell("rg --pre sh pattern .")
+    # An unknown name is never assumed safe.
+    assert not is_read_only_shell("curl https://example.org")
+    assert not is_read_only_shell("fastqc reads.fq")

@@ -9,9 +9,10 @@ a future backend must not touch calling code.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 
@@ -58,7 +59,7 @@ class CorpusStore(Protocol):
         topic_id: str | None = None,
         limit: int = 20,
     ) -> list[CorpusEntity]:
-        """Entities whose payload contains ``query``, newest first."""
+        """Entities matching ``query``, best match first; empty query: newest first."""
         ...  # pragma: no cover
 
     def by_topic(self, topic_id: str, *, kind: str | None = None) -> list[CorpusEntity]:
@@ -79,6 +80,33 @@ def _entity(row: sqlite3.Row) -> CorpusEntity:
         created_at=row["created_at"],
         payload=json.loads(row["payload"]),
     )
+
+
+#: Words of a user query: every script's letters and digits, nothing else.
+_FTS_TOKEN_RE = re.compile(r"\w+")
+
+
+def _fts_tokens(query: str) -> list[str]:
+    """Word tokens of a user query, lowercased to match the unicode61 index."""
+    return _FTS_TOKEN_RE.findall(query.lower())
+
+
+def _fts_match(tokens: Sequence[str], operator: str) -> str:
+    """Quote every token and join them, so user punctuation stays plain text."""
+    return f" {operator} ".join(f'"{token}"' for token in tokens)
+
+
+def _filter_clauses(kind: str | None, topic_id: str | None) -> tuple[list[str], list[Any]]:
+    """WHERE fragments and their parameters narrowing a query to kind and topic."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if kind is not None:
+        clauses.append("e.kind = ?")
+        params.append(kind)
+    if topic_id is not None:
+        clauses.append("e.topic_id = ?")
+        params.append(topic_id)
+    return clauses, params
 
 
 class SqliteCorpusStore:
@@ -152,30 +180,99 @@ class SqliteCorpusStore:
         topic_id: str | None = None,
         limit: int = 20,
     ) -> list[CorpusEntity]:
-        """Entities whose payload contains ``query``, newest first.
+        """Entities matching ``query``, best match first; empty query: newest first.
 
-        The match is a case-insensitive substring for ASCII (SQLite ``lower``
-        does not fold Cyrillic); an empty query matches every entity.
+        FTS5 does the matching: the unicode61 tokenizer folds case for every
+        script (SQLite ``lower`` folds ASCII only, so Cyrillic used to miss)
+        and bm25 ranks the rows. A database whose FTS index is missing still
+        answers through the old substring scan instead of failing.
         """
-        clauses: list[str] = []
-        params: list[Any] = []
-        if query.strip():
-            clauses.append("instr(lower(payload), lower(?)) > 0")
-            params.append(query.strip())
-        if kind is not None:
-            clauses.append("kind = ?")
-            params.append(kind)
-        if topic_id is not None:
-            clauses.append("topic_id = ?")
-            params.append(topic_id)
-        sql = "SELECT * FROM corpus_entities"
+        needle = query.strip()
+        if not needle:
+            return [_entity(row) for row in self._newest(kind=kind, topic_id=topic_id, limit=limit)]
+        tokens = _fts_tokens(needle)
+        if not tokens:
+            # Punctuation only: a token index cannot match it, and handing it
+            # to the FTS5 parser would only risk a syntax error.
+            return []
+        rows = self._ranked(needle, tokens, kind=kind, topic_id=topic_id, limit=limit)
+        return [_entity(row) for row in rows]
+
+    def _newest(self, *, kind: str | None, topic_id: str | None, limit: int) -> list[sqlite3.Row]:
+        """Every entity, newest first — the behaviour of a blank query."""
+        clauses, params = _filter_clauses(kind, topic_id)
+        sql = "SELECT e.* FROM corpus_entities e"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY rowid DESC LIMIT ?"
+        sql += " ORDER BY e.rowid DESC LIMIT ?"
         params.append(max(0, int(limit)))
         with self._store.locked() as conn:
-            rows = conn.execute(sql, params).fetchall()
-        return [_entity(row) for row in rows]
+            return conn.execute(sql, params).fetchall()
+
+    def _ranked(
+        self,
+        needle: str,
+        tokens: Sequence[str],
+        *,
+        kind: str | None,
+        topic_id: str | None,
+        limit: int,
+    ) -> list[sqlite3.Row]:
+        """AND the tokens, retry with OR when nothing matches, else scan.
+
+        The substring scan is the fallback for a database whose FTS table is
+        absent (written before the index existed, or an SQLite without FTS5):
+        search degrades to its old behaviour rather than raising.
+        """
+        try:
+            rows = self._search_fts(tokens, "AND", kind=kind, topic_id=topic_id, limit=limit)
+            if not rows and len(tokens) > 1:
+                rows = self._search_fts(tokens, "OR", kind=kind, topic_id=topic_id, limit=limit)
+        except sqlite3.OperationalError:
+            return self._search_substring(needle, kind=kind, topic_id=topic_id, limit=limit)
+        return rows
+
+    def _search_fts(
+        self,
+        tokens: Sequence[str],
+        operator: str,
+        *,
+        kind: str | None,
+        topic_id: str | None,
+        limit: int,
+    ) -> list[sqlite3.Row]:
+        """One FTS5 MATCH query: bm25 ascending, ties to the newest rowid."""
+        clauses, params = _filter_clauses(kind, topic_id)
+        params.insert(0, _fts_match(tokens, operator))
+        sql = (
+            "SELECT e.* FROM corpus_entities_fts"
+            " JOIN corpus_entities e ON e.rowid = corpus_entities_fts.rowid"
+            " WHERE corpus_entities_fts MATCH ?"
+        )
+        if clauses:
+            sql += " AND " + " AND ".join(clauses)
+        sql += " ORDER BY bm25(corpus_entities_fts), e.rowid DESC LIMIT ?"
+        params.append(max(0, int(limit)))
+        with self._store.locked() as conn:
+            return conn.execute(sql, params).fetchall()
+
+    def _search_substring(
+        self,
+        needle: str,
+        *,
+        kind: str | None,
+        topic_id: str | None,
+        limit: int,
+    ) -> list[sqlite3.Row]:
+        """Legacy instr() scan: works without FTS5, but folds ASCII case only."""
+        clauses, params = _filter_clauses(kind, topic_id)
+        clauses.insert(0, "instr(lower(e.payload), lower(?)) > 0")
+        params.insert(0, needle)
+        sql = "SELECT e.* FROM corpus_entities e WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY e.rowid DESC LIMIT ?"
+        params.append(max(0, int(limit)))
+        with self._store.locked() as conn:
+            return conn.execute(sql, params).fetchall()
 
     def by_topic(self, topic_id: str, *, kind: str | None = None) -> list[CorpusEntity]:
         """Entities attached to one topic, in insertion order."""

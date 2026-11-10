@@ -1,0 +1,36 @@
+# Line endings are normalised on commit and checkout: the repo is developed on
+# macOS and CI runs on Linux, and a CRLF file would fail the byte-for-byte token
+# check (web/design/tokens.css -> webapp/src/styles/tokens.css).
+* text=auto eol=lf
+
+# Fixtures are data, not source: they keep their exact bytes (two of them carry
+# CRLF on purpose, so the samplesheet reader is exercised on Windows input).
+examples/** -text
+
+# Binary formats git must never try to diff or merge.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.pdf binary
+*.gz binary
+*.zip binary
+*.bam binary
+*.cram binary
+*.bcf binary
+*.parquet binary
+
+# Notebooks carry base64 outputs: a textual diff is noise, the file still merges
+# as JSON when someone needs to read it.
+*.ipynb -diff
+
+# Generated artefacts: out of diffs and out of language statistics.
+uv.lock linguist-generated=true
+webapp/package-lock.json linguist-generated=true
+webapp/src/styles/tokens.css linguist-generated=true
+
+# Vendored data used by tests and examples is not project source.
+tests/fixtures/** linguist-vendored
+examples/**/data/** linguist-vendored
