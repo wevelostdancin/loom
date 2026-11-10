@@ -596,6 +596,21 @@ test("an explore session opens the research panes", async ({ page }) => {
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
 
+test("an explore session opened on the tokens view shows the chat, not a blank panel", async ({
+  page,
+}) => {
+  const { unhandled } = await stubApi(page, { explore: true });
+  await page.goto(`/#/s/${EXPLORE_ID}/cost`);
+
+  // The cost view is an Auto-session pane (spec §4.2): a deep link or a tab
+  // carried over from an analysis must fall back to the transcript instead of
+  // leaving the content column empty with no active chip.
+  await expect(page.locator(".tx")).toBeVisible();
+  await expect(page.getByRole("tab", { name: "Ход" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: "Токены" })).toHaveCount(0);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
 test("the explore home creates a topic", async ({ page }) => {
   const { unhandled } = await stubApi(page);
   const posted: unknown[] = [];

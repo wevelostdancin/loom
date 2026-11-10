@@ -1,4 +1,4 @@
-import type { AgentMode, HitlProfile, RunMode } from "../api/types";
+import type { AgentMode, HitlProfile, RunMode, TabKey } from "../api/types";
 
 /**
  * Run trust labels (spec §3.3). `mode` stays the internal trust contract of a
@@ -52,6 +52,33 @@ export function isExploreSession(
   session: { agent_mode?: string | null } | null | undefined,
 ): boolean {
   return agentModeOf(session?.agent_mode) === "explore";
+}
+
+/**
+ * The panes an Explore session renders (spec §4.2): the chat plus the research
+ * views. The cost view is an Auto-session pane, so it is absent here — an
+ * Explore session keeps its token count in the mission strip instead.
+ */
+export const EXPLORE_TAB_KEYS: TabKey[] = [
+  "transcript",
+  "corpus",
+  "hypotheses",
+  "artifacts",
+  "journal",
+  "report",
+];
+
+/**
+ * The tab an open session may actually render. A foreign tab (the cost view
+ * carried over from an Auto analysis, a pasted deep link) would leave the
+ * Explore panel blank, so it falls back to the transcript.
+ */
+export function tabForSession(
+  tab: TabKey,
+  session: { agent_mode?: string | null } | null | undefined,
+): TabKey {
+  if (!isExploreSession(session)) return tab;
+  return EXPLORE_TAB_KEYS.includes(tab) ? tab : "transcript";
 }
 
 /** The HITL toggle of Auto (spec §3.2): work alone, or stop at every step. */

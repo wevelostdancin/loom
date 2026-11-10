@@ -34,7 +34,7 @@ import type {
   UpdateStep,
 } from "../api/types";
 import { appendDraft, resetDraft } from "../lib/draft";
-import { agentModeRequest } from "../lib/mode";
+import { agentModeRequest, tabForSession } from "../lib/mode";
 import { foldEvents, type FoldResult } from "../lib/events";
 import { streamSession } from "../lib/sse";
 
@@ -737,6 +737,11 @@ export const actions = {
       }
       if (stale()) return;
       const fold = foldEvents(events, detail.pending);
+      // The session decides which panes exist (spec §4.2): a tab carried over
+      // from the previous session — the cost view of an Auto analysis, say —
+      // would leave the Explore panel blank, so it falls back to the chat.
+      const tab = tabForSession(getState().tab, detail.session);
+      if (tab !== getState().tab) writeHash(sessionId, tab);
       set({
         current: detail,
         events,
@@ -746,6 +751,7 @@ export const actions = {
         artifacts: detail.artifacts,
         cost: detail.cost,
         steerQueued: 0,
+        tab,
       });
       // A journal that ends mid-answer keeps the draft the fold recovered, so a
       // reload during streaming does not lose the text already sent.
@@ -882,15 +888,18 @@ export const actions = {
   async setTab(tab: TabKey): Promise<void> {
     const sessionId = getState().currentId;
     const generation = openGeneration;
-    set({ tab });
-    writeHash(sessionId, tab);
-    if (tab === "report" && !getState().report) {
+    // A palette command or a pasted hash can ask for an Auto pane inside an
+    // Explore session; the panel would render nothing for it (spec §4.2).
+    const resolved = tabForSession(tab, getState().current?.session);
+    set({ tab: resolved });
+    writeHash(sessionId, resolved);
+    if (resolved === "report" && !getState().report) {
       // Only ask the server when a report can exist: a conversation has none,
       // and a 404 per click surfaces as a console error for no reason.
       const current = getState().current;
       if (current?.session.has_report) await actions.loadReport();
     }
-    if (tab === "cost" && !getState().cost && sessionId) {
+    if (resolved === "cost" && !getState().cost && sessionId) {
       try {
         const cost = await api.cost(sessionId);
         if (generation === openGeneration && getState().currentId === sessionId) set({ cost });

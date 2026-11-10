@@ -1,10 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SessionDetail } from "../api/types";
+import { EXPLORE_TAB_KEYS } from "../lib/mode";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function detail(id: string, status = "done"): SessionDetail {
+function detail(
+  id: string,
+  status = "done",
+  agentMode: SessionDetail["session"]["agent_mode"] = "auto",
+): SessionDetail {
   return {
     session: {
       session_id: id,
@@ -17,7 +22,7 @@ function detail(id: string, status = "done"): SessionDetail {
       pending_type: null,
       has_report: false,
       mode: "explore",
-      agent_mode: "auto",
+      agent_mode: agentMode,
       actor: "tester",
       pipeline_name: null,
       data_dir: null,
@@ -1546,5 +1551,87 @@ describe("explore routing and topics (spec §4.1)", () => {
 
     const attach = posted.find((call) => call.url === "/sessions/EX2/topic");
     expect(attach?.body).toEqual({ topic_id: "topic-1" });
+  });
+});
+
+describe("explore session panes (spec §4.2)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  /** Answer everything openSession touches for one terminal Explore session. */
+  function exploreStubs(id: string) {
+    return vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url.includes(`/sessions/${id}/journal`))
+        return json({ events: [], last_seq: 0, has_more: false });
+      if (url.endsWith(`/sessions/${id}/goal`)) return json(null);
+      if (url.endsWith(`/sessions/${id}/todos`)) return json({ items: [] });
+      if (url.endsWith(`/sessions/${id}`)) return json(detail(id, "done", "explore"));
+      return json({ items: [], total: 0, limit: 60, offset: 0 });
+    });
+  }
+
+  it("opens the transcript when the carried tab is not an Explore pane", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal("fetch", exploreStubs("EX10"));
+    // The user left an Auto analysis on its tokens view; an Explore session has
+    // no such pane, so the carried tab must not open an empty panel.
+    await actions.setTab("cost");
+    expect(getState().tab).toBe("cost");
+
+    await actions.openSession("EX10");
+
+    expect(getState().tab).toBe("transcript");
+    expect(getState().current?.session.agent_mode).toBe("explore");
+  });
+
+  it("keeps every pane the Explore session offers", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal("fetch", exploreStubs("EX11"));
+
+    for (const tab of EXPLORE_TAB_KEYS) {
+      await actions.openSession("EX11", { tab });
+      expect(getState().tab).toBe(tab);
+    }
+  });
+
+  it("keeps the tokens view for an Auto session", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/sessions/EX12")) return json(detail("EX12"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.openSession("EX12", { tab: "cost" });
+
+    expect(getState().tab).toBe("cost");
+  });
+
+  it("maps a foreign tab requested while the Explore session is open", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal("fetch", exploreStubs("EX13"));
+    await actions.openSession("EX13", { tab: "corpus" });
+
+    // The palette and a pasted hash can still ask for the Auto cost view.
+    await actions.setTab("cost");
+
+    expect(getState().tab).toBe("transcript");
   });
 });

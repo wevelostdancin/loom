@@ -28,6 +28,9 @@ export const RESEARCH_REPORT_EMPTY =
 
 type PaneState = "loading" | "ready" | "error";
 
+/** The research panes this component owns; any other tab is the chat. */
+const PANES = new Set<TabKey>(["corpus", "hypotheses", "artifacts", "journal", "report"]);
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -235,7 +238,9 @@ export function ExploreSessionPanel({
     };
   }, [sessionId, topicId, readsCorpus, wantedKind]);
 
-  if (tab === "transcript") return <>{chat}</>;
+  // A tab this panel does not own (the cost view carried over from an Auto
+  // analysis, a stale deep link) still has to render something: the chat.
+  if (!PANES.has(tab)) return <>{chat}</>;
 
   const needsTopic = readsCorpus && !topicLoading && !topicId;
 
