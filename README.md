@@ -54,6 +54,7 @@ means adding a registry entry, not rewriting the core.
 - [Using the platform](#using-the-platform)
   - [Web UI](#web-ui)
   - [Run modes](#run-modes)
+  - [Loom Explore](#loom-explore)
   - [Pipeline registry](#pipeline-registry)
   - [CLI](#cli)
   - [HTTP API](#http-api)
@@ -802,7 +803,7 @@ requests and `auth_required: true` for an unauthenticated network client.
 
 ### Run modes
 
-The mode is chosen in the composer and fixed at session creation:
+The run contract is fixed at session creation:
 
 - **Reproduce** — the request carries an `analysis.yaml` with an explicit pipeline. Loom does not
   choose anything; the verdict is authoritative.
@@ -810,7 +811,45 @@ The mode is chosen in the composer and fixed at session creation:
   a pipeline, a human confirms it before compute, and no reproducibility verdict is issued.
 
 A report always starts with a trust banner; the verdict event carries `authoritative: true|false`.
+The UI names the two contracts by what they guarantee — «Авторитетно» and «Без вердикта» — and the
+word «Explore» is reserved for the research ecosystem below.
 Runs created before modes existed are treated as `explore`.
+
+### Loom Explore
+
+The welcome screen offers two entry points: **Auto** (a chat session where the agent carries the task
+out on its own) and **Loom Explore** (the research ecosystem). Both use the same execution core,
+workspace and budgets; data stays read-only.
+
+Explore is built around a **topic** — a durable thread over a series of sessions:
+
+- **Corpus** — typed knowledge with provenance: papers, claims (each with the paper and the locator it
+  was read at), datasets, methods, algorithms (each with its artifact and `sha256`), hypotheses and
+  experiment notes. Nothing enters the corpus without the evidence it came from; a number in a note
+  always points at the run or artifact that produced it.
+- **Deep reading** — `literature read` returns one citable chunk of a full text with a stable locator
+  (`section:Methods#p3`); fetched text is fenced as source data, never as instructions.
+- **Notebooks as the lab journal** — `notebook_create/edit/run/read` executes cells in the same sandbox
+  as `run_python` (no network, no subprocesses, magics disabled) and writes code, stdout and figures
+  back into a standard `.ipynb` that opens in JupyterLab.
+- **Research tools** — `run_tool` starts an allowlisted bioinformatics binary (blast+, samtools,
+  bcftools, seqkit, minimap2, fastqc, …) with bounded timeout/memory/disk; `env_info` reports the real
+  versions.
+- **Autonomy profile `free`** — no per-action approvals inside the session: containment comes from the
+  sandbox, the budgets and the hardline floors (`rm -rf /`, deny-globs and read-only data stay
+  impossible in every profile). Set `LOOM_EXPLORE_REQUIRE_APPROVAL=true` to put the `run_plan` gate
+  back. The session gets a doubled step budget and a disk counter over the corpus plus downloads.
+- **Report with citations** — the research report renders Вопрос → Что прочитано → Синтез → Гипотезы →
+  Эксперименты → Алгоритмы → Источники; synthesis statements carry `[C12]` markers that resolve to a
+  paper, a locator and the quote. `bibtex_export` turns the topic's papers into a `.bib`.
+- **Promote** — turning an algorithm into a skill, pipeline or chain step is the one human decision of
+  the loop: the proposal waits for approval, and an unapproved algorithm simply stays in the corpus.
+
+In Auto, the HITL toggle under the composer chooses how the agent works: **Сам** (`smart`, the
+default — it asks only when genuinely blocked) or **По шагам** (`manual` — it stops after every step).
+The toggle can be switched mid-session and is stored as a session fact. The old `agent_mode: "manual"`
+input is kept as a deprecated alias (`auto` + `hitl_profile: "manual"`); `docs/api.md` documents the
+migration.
 
 ### Pipeline registry
 
