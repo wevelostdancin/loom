@@ -5,7 +5,7 @@ import { expect, test } from "@playwright/test";
 import { DONE_ID, WAIT_ID, stubApi } from "./support/api";
 
 const cases = [
-  { name: "welcome", hash: "", wait: "С чего начнём?" },
+  { name: "welcome", hash: "", wait: "Что проанализируем?" },
   { name: "transcript", hash: `#/s/${DONE_ID}/transcript`, wait: ".tx" },
   { name: "hitl", hash: `#/s/${WAIT_ID}/transcript`, wait: ".tx-hitl" },
   { name: "report", hash: `#/s/${DONE_ID}/report`, wait: "Значимых генов" },

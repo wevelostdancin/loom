@@ -76,7 +76,9 @@ export function CostView({ cost }: { cost: CostSummary | null }) {
       <dl className="cost-kpis">
         <div className="cost-kpi">
           <dt className="cost-kpi-label">
-            <Icon name="cost" size={14} />
+            {/* Tokens are compute, not money: the page states that no USD is
+                calculated, so the card must not carry a currency glyph. */}
+            <Icon name="cpu" size={14} />
             Всего токенов
           </dt>
           <dd className="cost-kpi-value">

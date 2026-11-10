@@ -159,6 +159,15 @@ export interface TopicEntitiesResponse {
   entities: CorpusEntity[];
 }
 
+/**
+ * `GET /sessions/{id}/corpus`: the corpus a session wrote, for a session that
+ * has no topic yet. The shape mirrors the topic response with the session id.
+ */
+export interface SessionEntitiesResponse {
+  session_id: string;
+  entities: CorpusEntity[];
+}
+
 /** One promotion proposal waiting for a human decision (corpus §11). */
 export interface PromotionView {
   proposal_id: string;

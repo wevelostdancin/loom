@@ -151,7 +151,7 @@ export function SettingsDialog({
     >
       <div
         ref={panelRef}
-        className="dialog"
+        className="dialog settings-dialog"
         role="dialog"
         aria-modal="true"
         aria-label="Настройки"
@@ -198,10 +198,6 @@ export function SettingsDialog({
                 <dd>{state.auth?.open_mode ? "без входа" : "по паролю"}</dd>
               </div>
               <div>
-                <dt>Режим</dt>
-                <dd>pilot single-user</dd>
-              </div>
-              <div>
                 <dt>Актор аудита</dt>
                 <dd className="mono">{state.pilot?.actor ?? state.auth?.username ?? "—"}</dd>
               </div>
@@ -218,10 +214,6 @@ export function SettingsDialog({
                       : "включён · shell запрещён"
                     : "выключен (небезопасно)"}
                 </dd>
-              </div>
-              <div>
-                <dt>Pre-flight QC</dt>
-                <dd>{state.pilot?.preflight_qc ? "включён" : "выключен"}</dd>
               </div>
               <div>
                 <dt>Анализов</dt>
@@ -316,7 +308,10 @@ export function SettingsDialog({
                 onChange={(event) => setApiKey(event.target.value)}
               />
             </div>
-            <div className="settings-row">
+            {/* The provider form is taller than the dialog: the save row
+                sticks to the bottom of the scrollport while the section is in
+                view, so the action is never below the fold. */}
+            <div className="settings-row settings-save-row">
               <button
                 type="button"
                 className="btn btn-sm"

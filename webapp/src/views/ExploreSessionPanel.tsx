@@ -1,20 +1,21 @@
 /**
- * Explore session panel (spec §4.2) — the chat plus the research panes.
+ * Explore session panes (spec §4.2) — the research views next to the chat.
  *
- * The chat is the transcript the shell already renders; this component adds the
- * panes only an Explore session has: the corpus of its topic, its hypotheses,
- * the artifacts, the journal and the research report. Everything is read from
- * the API on demand — a pane is one request, not a page load.
+ * The chat is the shell's left column; this component owns the right column:
+ * the corpus of the session's topic (or of the session itself when it has no
+ * topic), its hypotheses, the artifacts, the journal and the research report.
+ * Everything is read from the API on demand — a pane is one request.
  */
 
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import { ApiError, api } from "../api/client";
 import type { CorpusEntity, PromotionView, TabKey } from "../api/types";
 import { formatClock } from "../lib/format";
-import { CORPUS_FILTERS, corpusSections, hypothesisStatus } from "../lib/corpus";
+import { CORPUS_FILTERS, corpusSections, hypothesisDetails, hypothesisStatus } from "../lib/corpus";
+import { stepLabel } from "../lib/transcript/group";
 import type { AppState } from "../store/appStore";
 import { ArtifactsPanel } from "./ArtifactsPanel";
 import { Badge } from "../ui/Badge";
@@ -27,23 +28,42 @@ import "./ExploreSessionPanel.css";
 export const RESEARCH_REPORT_EMPTY =
   "Отчёт появится, когда в корпус темы попадут статьи, утверждения и алгоритмы.";
 
+/** A session without a topic is legal: its own corpus is what the panes show. */
+export const SESSION_CORPUS_NOTE = "Сессия без темы · показан корпус текущей сессии";
+
 type PaneState = "loading" | "ready" | "error";
 
-/** The research panes this component owns; any other tab is the chat. */
+/** The research panes this component owns. */
 const PANES = new Set<TabKey>(["corpus", "hypotheses", "artifacts", "journal", "report"]);
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** The topic a session writes its corpus into (`POST /sessions/{id}/topic`). */
-function useSessionTopic(sessionId: string | null): { topicId: string | null; loading: boolean } {
+/**
+ * The session facts the panes need: the topic it writes its corpus into
+ * (`POST /sessions/{id}/topic`) and whether the critic reviewed the work.
+ */
+function useSessionFacts(sessionId: string | null): {
+  /** The session these facts belong to; a mismatch means "not loaded yet". */
+  forSession: string | null;
+  topicId: string | null;
+  criticReviewed: boolean;
+  loading: boolean;
+} {
+  const [forSession, setForSession] = useState<string | null>(null);
   const [topicId, setTopicId] = useState<string | null>(null);
+  const [criticReviewed, setCriticReviewed] = useState(false);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     if (!sessionId) return;
     let cancelled = false;
+    // The previous session's facts must not leak into the new one while the
+    // request is in flight (the corpus would be the old topic's).
+    setForSession(sessionId);
+    setTopicId(null);
+    setCriticReviewed(false);
     setLoading(true);
     void api
       .sessionFacts(sessionId)
@@ -51,10 +71,21 @@ function useSessionTopic(sessionId: string | null): { topicId: string | null; lo
         if (cancelled) return;
         const value = response.facts?.topic_id;
         setTopicId(typeof value === "string" && value ? value : null);
+        const critic = response.facts?.critic_review;
+        setCriticReviewed(
+          Boolean(
+            critic &&
+              typeof critic === "object" &&
+              (critic as Record<string, unknown>).reviewed === true,
+          ),
+        );
       })
       .catch(() => {
         // A session without a topic is legal: the panes then say so.
-        if (!cancelled) setTopicId(null);
+        if (!cancelled) {
+          setTopicId(null);
+          setCriticReviewed(false);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -64,7 +95,7 @@ function useSessionTopic(sessionId: string | null): { topicId: string | null; lo
     };
   }, [sessionId]);
 
-  return { topicId, loading };
+  return { forSession, topicId, criticReviewed, loading };
 }
 
 function CorpusPane({ entities, state }: { entities: CorpusEntity[]; state: PaneState }) {
@@ -98,7 +129,65 @@ function CorpusPane({ entities, state }: { entities: CorpusEntity[]; state: Pane
   );
 }
 
-function HypothesesPane({ entities, state }: { entities: CorpusEntity[]; state: PaneState }) {
+/**
+ * One hypothesis as the evidence card it should be: the status, the numbers
+ * that decided it, the confounders that were checked, the negative control,
+ * the note and the corpus rows it rests on (spec §8.2).
+ */
+export function HypothesisCard({
+  entity,
+  criticReviewed,
+}: {
+  entity: CorpusEntity;
+  criticReviewed: boolean;
+}) {
+  const payload = entity.payload ?? {};
+  const status = hypothesisStatus(payload.status);
+  const details = hypothesisDetails(payload);
+  const text = typeof payload.text === "string" && payload.text ? payload.text : entity.id;
+  return (
+    <li className="esp-row esp-hypothesis">
+      <div className="esp-hypothesis-head">
+        <span className="esp-row-title">{text}</span>
+        <Badge tone={status.tone}>{status.label}</Badge>
+        {criticReviewed ? (
+          <Badge tone="ok" title="Работу проверил критик сессии">
+            проверено критиком
+          </Badge>
+        ) : null}
+      </div>
+      {details.statistics ? (
+        <p className="esp-hypothesis-stats mono">{details.statistics}</p>
+      ) : null}
+      {details.confounders ? (
+        <p className="esp-hypothesis-meta">Конфаундеры: {details.confounders}</p>
+      ) : null}
+      {details.negativeControl ? (
+        <p className="esp-hypothesis-meta">Негативный контроль: {details.negativeControl}</p>
+      ) : null}
+      {details.note ? <p className="esp-row-note">{details.note}</p> : null}
+      {details.evidence.length > 0 ? (
+        <ul className="esp-evidence" aria-label="Доказательства гипотезы">
+          {details.evidence.map((id) => (
+            <li key={id}>
+              <span className="esp-evidence-chip mono">{id}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </li>
+  );
+}
+
+export function HypothesesPane({
+  entities,
+  state,
+  criticReviewed = false,
+}: {
+  entities: CorpusEntity[];
+  state: PaneState;
+  criticReviewed?: boolean;
+}) {
   if (state === "loading") return <p className="esp-note">Загружаю гипотезы…</p>;
   if (entities.length === 0)
     return (
@@ -110,21 +199,14 @@ function HypothesesPane({ entities, state }: { entities: CorpusEntity[]; state: 
     );
   return (
     <ul className="esp-rows">
-      {entities.map((entity) => {
-        const status = hypothesisStatus(entity.payload?.status);
-        return (
-          <li key={entity.id} className="esp-row">
-            <span className="esp-row-title">
-              {typeof entity.payload?.text === "string" ? entity.payload.text : entity.id}
-            </span>
-            <Badge tone={status.tone}>{status.label}</Badge>
-          </li>
-        );
-      })}
+      {entities.map((entity) => (
+        <HypothesisCard key={entity.id} entity={entity} criticReviewed={criticReviewed} />
+      ))}
     </ul>
   );
 }
 
+/** The journal in operator language: a label and a clock, never a raw SSE kind. */
 function JournalPane({ state }: { state: AppState }) {
   if (state.events.length === 0) return <p className="esp-note">Журнал пока пуст.</p>;
   return (
@@ -142,7 +224,7 @@ function JournalPane({ state }: { state: AppState }) {
         return (
           <li key={event.seq} className="esp-journal-row">
             <span className="esp-journal-seq mono">#{event.seq}</span>
-            <span className="esp-journal-kind">{event.kind}</span>
+            <span className="esp-journal-kind">{stepLabel(event) ?? "Событие"}</span>
             {detail ? <span className="esp-journal-detail mono">{detail}</span> : null}
             <span className="esp-journal-time">{formatClock(event.created_at)}</span>
           </li>
@@ -252,18 +334,16 @@ function PromotionsSection({ sessionId }: { sessionId: string }) {
   );
 }
 
-export function ExploreSessionPanel({
-  state,
-  tab,
-  chat,
-}: {
-  state: AppState;
-  tab: TabKey;
-  /** The transcript pane, rendered by the shell with its own handlers. */
-  chat: ReactNode;
-}) {
+export function ExploreSessionPanel({ state, tab }: { state: AppState; tab: TabKey }) {
   const sessionId = state.current?.session.session_id ?? null;
-  const { topicId, loading: topicLoading } = useSessionTopic(sessionId);
+  const {
+    forSession: factsSession,
+    topicId,
+    criticReviewed,
+    loading: factsLoading,
+  } = useSessionFacts(sessionId);
+  // Facts of another session (or none yet) are not facts about this one.
+  const factsReady = !factsLoading && factsSession === sessionId;
   const [kind, setKind] = useState<(typeof CORPUS_FILTERS)[number]["kind"]>("all");
   const [entities, setEntities] = useState<CorpusEntity[]>([]);
   const [paneState, setPaneState] = useState<PaneState>("loading");
@@ -272,13 +352,18 @@ export function ExploreSessionPanel({
   const wantedKind = tab === "hypotheses" ? "hypothesis" : kind === "all" ? undefined : kind;
   const readsCorpus = tab === "corpus" || tab === "hypotheses";
 
+  // A session without a topic still has a corpus: its own. The topic is the
+  // union of its sessions, so the panes fall back to the session view instead
+  // of blocking on "not linked to a topic" (spec §4.2).
   useEffect(() => {
-    if (!sessionId || !topicId || !readsCorpus) return;
+    if (!sessionId || !readsCorpus || !factsReady) return;
     let cancelled = false;
     setPaneState("loading");
     setPaneError(null);
-    void api
-      .topicEntities(topicId, wantedKind)
+    const request = topicId
+      ? api.topicEntities(topicId, wantedKind)
+      : api.sessionEntities(sessionId, wantedKind);
+    void request
       .then((response) => {
         if (cancelled) return;
         setEntities(response.entities ?? []);
@@ -292,29 +377,22 @@ export function ExploreSessionPanel({
     return () => {
       cancelled = true;
     };
-  }, [sessionId, topicId, readsCorpus, wantedKind]);
+  }, [sessionId, topicId, readsCorpus, wantedKind, factsReady]);
 
-  // A tab this panel does not own (the cost view carried over from an Auto
-  // analysis, a stale deep link) still has to render something: the chat.
-  if (!PANES.has(tab)) return <>{chat}</>;
-
-  const needsTopic = readsCorpus && !topicLoading && !topicId;
+  // The shell mounts this panel only for a research pane; a stale tab (the
+  // cost view carried over from an Auto analysis) has no pane to render.
+  if (!PANES.has(tab)) return null;
 
   return (
     // The pane owns its scroll: a long research report must not turn the
     // shell's content column into an unfocusable scroll region (axe
     // "scrollable-region-focusable"), and the report itself is long by nature.
-    <div className="content-wide esp" tabIndex={0} aria-label="Панель исследования">
-      {needsTopic ? (
-        <EmptyState
-          title="Сессия не привязана к теме"
-          description="Корпус и гипотезы живут в теме. Начните сессию из темы на Loom Explore — и она будет пополнять её корпус."
-        />
+    <aside className="esp" tabIndex={0} aria-label="Панель исследования">
+      {readsCorpus && factsReady && !topicId ? (
+        <p className="esp-note">{SESSION_CORPUS_NOTE}</p>
       ) : null}
-      {sessionId && (tab === "corpus" || tab === "hypotheses") ? (
-        <PromotionsSection sessionId={sessionId} />
-      ) : null}
-      {readsCorpus && topicId ? (
+      {sessionId && readsCorpus ? <PromotionsSection sessionId={sessionId} /> : null}
+      {readsCorpus ? (
         paneError ? (
           <EmptyState compact tone="error" title="Корпус не загрузился" description={paneError} />
         ) : (
@@ -338,7 +416,11 @@ export function ExploreSessionPanel({
             {tab === "corpus" ? (
               <CorpusPane entities={entities} state={paneState} />
             ) : (
-              <HypothesesPane entities={entities} state={paneState} />
+              <HypothesesPane
+                entities={entities}
+                state={paneState}
+                criticReviewed={criticReviewed}
+              />
             )}
           </>
         )
@@ -348,6 +430,6 @@ export function ExploreSessionPanel({
       ) : null}
       {tab === "journal" ? <JournalPane state={state} /> : null}
       {tab === "report" ? <ReportPane sessionId={sessionId} tab={tab} /> : null}
-    </div>
+    </aside>
   );
 }

@@ -33,6 +33,8 @@ export const WAIT_ID = "demo-wait-0002";
 export const CHAT_ID = "demo-chat-0005";
 /** An Explore session (research panes, research report) — opt-in like the chat. */
 export const EXPLORE_ID = "demo-explore-0006";
+/** An Explore session without a topic: its panes read the session's own corpus. */
+export const EXPLORE_NO_TOPIC_ID = "demo-explore-0007";
 
 const CONVERSATION: SessionSummary = {
   session_id: CHAT_ID,
@@ -68,6 +70,24 @@ const EXPLORE_SESSION: SessionSummary = {
   actor: "pilot",
   pipeline_name: null,
   data_dir: "/data/rice",
+};
+
+const EXPLORE_NO_TOPIC: SessionSummary = {
+  session_id: EXPLORE_NO_TOPIC_ID,
+  status: "done",
+  source: "interactive",
+  batch_id: null,
+  task_text: "Проверить гипотезу без темы",
+  created_at: "2026-10-18T09:30:00Z",
+  updated_at: "2026-10-18T10:10:00Z",
+  pending_type: null,
+  has_report: false,
+  mode: "explore",
+  agent_mode: "explore",
+  hitl_profile: "smart",
+  actor: "pilot",
+  pipeline_name: null,
+  data_dir: null,
 };
 
 const read = (name: string): string =>
@@ -280,12 +300,15 @@ export async function stubApi(
     conversation?: boolean;
     /** Adds a finished Explore session (research panes) to the fixtures. */
     explore?: boolean;
+    /** Adds an Explore session without a topic (session corpus fallback). */
+    exploreNoTopic?: boolean;
   } = {},
 ): Promise<Stub> {
   const unhandled: string[] = [];
   const extra = [
     ...(options.conversation ? [CONVERSATION] : []),
     ...(options.explore ? [EXPLORE_SESSION] : []),
+    ...(options.exploreNoTopic ? [EXPLORE_NO_TOPIC] : []),
   ];
   const json = (route: Route, body: unknown, status = 200): Promise<void> =>
     route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
@@ -513,13 +536,29 @@ export async function stubApi(
           return json(route, { queued: true });
         case "rewind":
           return json(route, { status: "running" });
+        case "corpus": {
+          // A session without a topic reads its own corpus (spec §4.2). The
+          // fixtures only hold topic corpora, so the session view flattens them
+          // and keeps the rows this session wrote.
+          const kind = new URL(route.request().url()).searchParams.get("kind");
+          const entities = Object.values(data.corpus)
+            .flat()
+            .filter((entity) => entity.session_id === sessionId && (!kind || entity.kind === kind));
+          return json(route, { session_id: sessionId, entities });
+        }
         case "facts":
           return json(route, {
             session_id: sessionId,
             facts:
               sessionId === EXPLORE_ID
-                ? { topic_id: "topic-1", hitl_profile: "smart" }
+                ? {
+                    topic_id: "topic-1",
+                    hitl_profile: "smart",
+                    critic_review: { reviewed: true },
+                  }
                 : { hitl_profile: "smart" },
+            // EXPLORE_NO_TOPIC_ID intentionally has no topic_id: its panes must
+            // fall back to GET /sessions/{id}/corpus.
           });
         case "topic": {
           const body = (route.request().postDataJSON() ?? {}) as { topic_id?: string };

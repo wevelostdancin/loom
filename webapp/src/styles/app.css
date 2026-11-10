@@ -548,6 +548,35 @@ textarea::placeholder {
   inset: -9px 0;
 }
 
+/* The run-mode toggle of a new session (spec §3.1): same recipe, same hit zone. */
+.composer-mode button {
+  position: relative;
+}
+
+.composer-mode button::after {
+  content: "";
+  position: absolute;
+  inset: -9px 0;
+}
+
+.composer-topic select {
+  height: 26px;
+  max-width: 240px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l1);
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-micro);
+  box-shadow: var(--loom-elev-stroke);
+  cursor: pointer;
+}
+
+.composer-topic select:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: 2px;
+}
+
 /* ------------------------------------------------------------- status */
 
 .conn {

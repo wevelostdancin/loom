@@ -491,6 +491,25 @@ body[data-resizing="true"] {
   padding: 16px;
 }
 
+/* The settings dialog is taller than its 86vh scrollport: a quiet inset edge
+ * says "there is more below", and the provider's save row sticks to the bottom
+ * while its section is in view instead of disappearing under the fold. */
+.settings-dialog {
+  box-shadow:
+    var(--loom-elev-prominent),
+    inset 0 -18px 18px -18px var(--loom-border-3);
+}
+
+.settings-save-row {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  margin-inline: calc(-1 * var(--loom-sp-4));
+  padding: 10px var(--loom-sp-4);
+  border-top: var(--loom-hairline) solid var(--loom-border-1);
+  background: var(--loom-bg-l1);
+}
+
 .settings-section {
   display: grid;
   gap: 8px;
@@ -647,59 +666,43 @@ body[data-resizing="true"] {
   line-height: var(--loom-lh-body);
 }
 
-/* The mode chooser (spec §3.1): two cards, each a touch target in its own
-   right. The card is the whole button, so the 44px contract is met by the
-   layout rather than by a hit-zone pseudo-element. */
-.welcome-modes {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--loom-sp-3);
-  margin-top: var(--loom-sp-5);
-}
-
-.welcome-mode {
+/* The quick presets (spec §3.1): the composer is already on screen, so these
+   are small mode chips, not a chooser that gates typing. */
+.welcome-presets {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
+  flex-wrap: wrap;
   gap: 6px;
-  min-height: calc(var(--loom-touch) + 32px);
-  padding: var(--loom-sp-4);
-  border: 0;
-  border-radius: var(--loom-r-md);
+  margin-top: var(--loom-sp-4);
+}
+
+.welcome-preset {
+  min-height: var(--loom-touch);
+  padding: 0 var(--loom-sp-4);
+  border: var(--loom-hairline) solid var(--loom-border-2);
+  border-radius: var(--loom-r-pill);
   background: var(--loom-bg-l1);
-  box-shadow: var(--loom-elev-stroke);
-  color: var(--loom-label-1);
+  color: var(--loom-label-2);
   font: inherit;
-  text-align: left;
+  font-size: var(--loom-fs-caption);
   cursor: pointer;
-  transition: background var(--loom-t-fast) var(--loom-ease);
+  transition:
+    background var(--loom-t-fast) var(--loom-ease),
+    color var(--loom-t-fast) var(--loom-ease);
 }
 
-.welcome-mode:hover {
-  background: var(--loom-bg-l2);
+.welcome-preset:hover {
+  background: var(--loom-hover);
+  color: var(--loom-label-1);
 }
 
-.welcome-mode:focus-visible {
+.welcome-preset[data-active="true"] {
+  border-color: var(--loom-accent);
+  color: var(--loom-accent-text);
+}
+
+.welcome-preset:focus-visible {
   outline: 2px solid var(--loom-focus);
   outline-offset: 2px;
-}
-
-.welcome-mode-title {
-  font-size: var(--loom-fs-title);
-  font-weight: 650;
-  line-height: var(--loom-lh-title);
-}
-
-.welcome-mode-hint {
-  color: var(--loom-label-3);
-  font-size: var(--loom-fs-caption);
-  line-height: var(--loom-lh-caption);
-}
-
-@media (max-width: 719.98px) {
-  .welcome-modes {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 .welcome .composer-wrap {

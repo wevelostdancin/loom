@@ -27,6 +27,7 @@ import type {
   RewindResult,
   SteerResult,
   SessionDetail,
+  SessionEntitiesResponse,
   SessionFactsResponse,
   SessionTopicView,
   DataListing,
@@ -333,6 +334,15 @@ export const api = {
   topicEntities: (id: string, kind?: string) =>
     request<TopicEntitiesResponse>(
       `/corpus/topics/${encodeURIComponent(id)}/entities${query({ kind })}`,
+    ),
+
+  /**
+   * The corpus a session wrote, for a session that has no topic: the Explore
+   * panes show it instead of an empty "not linked to a topic" state.
+   */
+  sessionEntities: (id: string, kind?: string) =>
+    request<SessionEntitiesResponse>(
+      `/sessions/${encodeURIComponent(id)}/corpus${query({ kind })}`,
     ),
 
   /** Point a session at a research topic (an append-only session fact). */

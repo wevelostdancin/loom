@@ -286,6 +286,7 @@ export function Transcript({
               item={item}
               expanded={isExpanded(item)}
               onToggle={toggle}
+              sessionId={state.currentId}
               waiting={waiting}
             />
           );
@@ -326,6 +327,7 @@ export function Transcript({
       onOpenReport,
       onReject,
       onRetry,
+      state.currentId,
       tokens,
       toggle,
       waiting,

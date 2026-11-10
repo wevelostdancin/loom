@@ -25,6 +25,15 @@ const COPY_LABEL: Record<CopyState, string> = {
 
 type HeadingProps = ComponentProps<"h2"> & ExtraProps;
 
+/**
+ * The artifact count the passport and the artifacts panel both show: the
+ * present count alone when everything exists, "present / total" when the
+ * panel lists missing rows too — one number, two screens.
+ */
+export function artifactCountLabel(present: number, total: number): string {
+  return present === total ? String(present) : `${present} / ${total}`;
+}
+
 export function ReportView({ state, onReload }: { state: AppState; onReload: () => void }) {
   const [copyState, setCopyState] = useState<CopyState>("idle");
   const [sectionCopy, setSectionCopy] = useState<{ id: string; ok: boolean } | null>(null);
@@ -286,6 +295,7 @@ function ProvenancePassport({
       (artifact.kind === "trace" || artifact.kind === "nextflow_trace") && artifact.exists,
   );
   const present = artifacts.filter((artifact) => artifact.exists).length;
+  const total = artifacts.length;
   return (
     <section className="passport" aria-labelledby="passport-title">
       <div className="passport-head">
@@ -315,7 +325,7 @@ function ProvenancePassport({
         </div>
         <div>
           <dt>Артефакты</dt>
-          <dd>{present}</dd>
+          <dd>{artifactCountLabel(present, total)}</dd>
         </div>
       </dl>
       {sessionId && crate ? (
