@@ -21,10 +21,11 @@ from fastapi.testclient import TestClient
 import loom.server.api as api_module
 from loom.agent.skills import SkillRegistry
 from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry
-from loom.agent.tools.promote import PromoteTools
+from loom.agent.tools.promote import PROMOTION_REFUSED, PromoteTools
 from loom.core.config import LoomConfig
 from loom.corpus.models import Algorithm, ExperimentNote
 from loom.corpus.promote import (
+    PromoteError,
     PromoteNotFound,
     PromoteStateError,
     approve_proposal,
@@ -33,11 +34,21 @@ from loom.corpus.promote import (
 )
 from loom.corpus.service import attach_algorithm, attach_experiment_note
 from loom.corpus.store import SqliteCorpusStore
+from loom.registry.enums import AnalysisType
+from loom.registry.index import RegistryIndex
+from loom.registry.loader import load_pipeline
+from loom.registry.on_demand import approve_pipeline
 from loom.server.api import create_app
 from loom.server.store import SessionStore
 
 SHA = "a" * 64
 ARTIFACT = "artifacts/maize_drought_score.py"
+#: The registry identity a pipeline promotion must name (an Algorithm carries none).
+PIPELINE_IDENTITY = {
+    "analysis_type": "rnaseq_de",
+    "nextflow": "nf-core/rnaseq",
+    "revision": "3.14.0",
+}
 
 
 @pytest.fixture()
@@ -84,6 +95,7 @@ def _propose(
     algorithm_id: str,
     roots: tuple[Path, Path],
     target: str = "skill",
+    **identity: str,
 ) -> dict[str, object]:
     skills, pipelines = roots
     return create_proposal(
@@ -93,6 +105,7 @@ def _propose(
         session_id="s1",
         skills_root=skills,
         registry_root=pipelines,
+        **identity,
     )
 
 
@@ -248,12 +261,13 @@ def test_promote_requires_human_approval_even_in_free_profile(
     assert pending.status == "pending"
 
 
-def test_approve_writes_pipeline_and_chain_step_manifests(
+def test_approve_writes_a_registry_valid_pipeline_manifest(
     store: SessionStore, algorithm: str, roots: tuple[Path, Path]
 ) -> None:
     _, pipelines = roots
 
-    pipeline = _propose(store, algorithm, roots, target="pipeline")
+    pipeline = _propose(store, algorithm, roots, target="pipeline", **PIPELINE_IDENTITY)
+    assert pipeline["pipeline"] == PIPELINE_IDENTITY
     pipeline_result = approve_proposal(
         store,
         str(pipeline["proposal_id"]),
@@ -262,10 +276,33 @@ def test_approve_writes_pipeline_and_chain_step_manifests(
     )
     pipeline_path = Path(pipeline_result["target_path"])
     assert pipeline_path == pipelines / "maize-drought-score" / "pipeline.yaml"
-    manifest = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    assert manifest["name"] == "maize-drought-score"
-    assert manifest["status"] == "draft"
     assert SHA in pipeline_path.read_text(encoding="utf-8")
+
+    # loom.registry accepts the approved file: no placeholder analysis_type, a
+    # pinned Nextflow entry, and the index lists it as a draft (not runnable
+    # until the registry's own review gate approves it).
+    spec = load_pipeline(pipeline_path)
+    assert spec.name == "maize-drought-score"
+    assert spec.analysis_type is AnalysisType.RNASEQ_DE
+    assert (spec.nextflow.pipeline, spec.nextflow.revision) == ("nf-core/rnaseq", "3.14.0")
+    assert spec.status == "draft"
+    assert spec.runnable is False
+    index = RegistryIndex(pipelines)
+    assert index.errors() == []
+    assert {entry.name: entry.state for entry in index.all_entries()} == {
+        "maize-drought-score": "draft"
+    }
+
+    # The promoted entry is usable: the registry's review gate can approve it.
+    approved = approve_pipeline(pipelines, "maize-drought-score")
+    assert approved.runnable is True
+    assert RegistryIndex(pipelines).errors() == []
+
+
+def test_approve_writes_a_chain_step_manifest(
+    store: SessionStore, algorithm: str, roots: tuple[Path, Path]
+) -> None:
+    _, pipelines = roots
 
     chain = _propose(store, algorithm, roots, target="chain_step")
     chain_result = approve_proposal(
@@ -279,6 +316,75 @@ def test_approve_writes_pipeline_and_chain_step_manifests(
     spec = yaml.safe_load(chain_path.read_text(encoding="utf-8"))
     assert spec["id"] == "maize-drought-score"
     assert [step["pipeline"] for step in spec["steps"]] == ["maize-drought-score"]
+
+
+def test_a_pipeline_proposal_the_registry_cannot_use_is_refused(
+    store: SessionStore, algorithm: str, roots: tuple[Path, Path]
+) -> None:
+    for identity in (
+        {},
+        {"analysis_type": "rnaseq_de"},
+        {"analysis_type": "TODO", "nextflow": "nf-core/rnaseq", "revision": "3.14.0"},
+        {"analysis_type": "rnaseq_de", "nextflow": "nf-core/rnaseq", "revision": "latest"},
+    ):
+        with pytest.raises(PromoteError):
+            _propose(store, algorithm, roots, target="pipeline", **identity)
+
+    # Refused before the proposal exists: nothing recorded, nothing written.
+    with store.locked() as conn:
+        rows = conn.execute("SELECT COUNT(*) AS n FROM corpus_promotions").fetchone()
+    assert rows["n"] == 0
+    assert not (roots[1] / "maize-drought-score").exists()
+
+
+def test_approval_refuses_a_pipeline_identity_the_registry_would_reject(
+    store: SessionStore, algorithm: str, roots: tuple[Path, Path]
+) -> None:
+    _, pipelines = roots
+    proposal = _propose(store, algorithm, roots, target="pipeline", **PIPELINE_IDENTITY)
+    stored = get_proposal(store, str(proposal["proposal_id"]))
+    assert stored is not None
+    payload = dict(stored.payload)
+    payload["pipeline"] = {**payload["pipeline"], "analysis_type": "TODO"}
+    # The row changed after the human saw the proposal: approval re-validates.
+    with store.write_transaction() as conn:
+        conn.execute(
+            "UPDATE corpus_promotions SET payload = ? WHERE id = ?",
+            (json.dumps(payload), stored.id),
+        )
+
+    with pytest.raises(PromoteError):
+        approve_proposal(
+            store,
+            str(proposal["proposal_id"]),
+            skills_root=roots[0],
+            registry_root=pipelines,
+        )
+
+    assert not (pipelines / "maize-drought-score" / "pipeline.yaml").exists()
+    pending = get_proposal(store, str(proposal["proposal_id"]))
+    assert pending is not None
+    assert pending.status == "pending"
+
+
+def test_the_promote_tool_refuses_a_pipeline_without_a_registry_identity(
+    store: SessionStore, algorithm: str, roots: tuple[Path, Path]
+) -> None:
+    registry = ToolRegistry()
+    PromoteTools(
+        store=store,
+        session_id="s1",
+        skills_root=roots[0],
+        registry_root=roots[1],
+    ).register(registry)
+
+    result = ToolDispatcher().run(
+        registry.get("promote"), {"algorithm_id": algorithm, "target": "pipeline"}
+    )
+
+    assert result.ok is False
+    assert result.error_code == PROMOTION_REFUSED
+    assert "analysis_type" in (result.error or "")
 
 
 def test_unknown_algorithm_and_double_approval_are_refused(

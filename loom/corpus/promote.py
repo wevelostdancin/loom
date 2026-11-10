@@ -24,9 +24,13 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from pydantic import ValidationError
 
 from loom.corpus.models import Algorithm
 from loom.corpus.store import SqliteCorpusStore
+from loom.registry.enums import AnalysisType
+from loom.registry.loader import PipelineSpec
+from loom.registry.on_demand import validate_revision
 from loom.server.store import SessionStore
 
 __all__ = [
@@ -100,6 +104,50 @@ def _slug(value: str) -> str:
     return text
 
 
+def _pipeline_identity(
+    *, analysis_type: str | None, nextflow: str | None, revision: str | None
+) -> dict[str, str]:
+    """The registry identity a pipeline manifest cannot be written without.
+
+    ``analysis_type`` is an enum and the Nextflow project/revision is a fact
+    about the upstream pipeline: neither can be derived from an ``Algorithm``
+    (code + sha256). The proposer names them, the human approves that statement,
+    and a missing field is refused *before* a proposal exists — a manifest the
+    registry would collect into ``errors()`` is a decision nobody can act on.
+    """
+    missing = [
+        name
+        for name, value in (
+            ("analysis_type", analysis_type),
+            ("nextflow", nextflow),
+            ("revision", revision),
+        )
+        if not (value or "").strip()
+    ]
+    if missing:
+        raise PromoteError(
+            "target 'pipeline' writes a loom.registry pipeline.yaml, which needs "
+            "its analysis type, Nextflow project and pinned revision; missing: "
+            f"{', '.join(missing)}"
+        )
+    try:
+        resolved_type = AnalysisType(str(analysis_type).strip())
+    except ValueError as exc:
+        raise PromoteError(
+            f"unknown analysis_type {analysis_type!r}: expected one of "
+            f"{', '.join(item.value for item in AnalysisType)}"
+        ) from exc
+    try:
+        pinned = validate_revision(str(revision))
+    except ValueError as exc:
+        raise PromoteError(str(exc)) from exc
+    return {
+        "analysis_type": resolved_type.value,
+        "nextflow": str(nextflow).strip(),
+        "revision": pinned,
+    }
+
+
 def _algorithm(store: SessionStore, algorithm_id: str) -> tuple[str, str | None, Algorithm]:
     """The stored algorithm entity as a typed payload, or PromoteNotFound."""
     entity = SqliteCorpusStore(store).get(algorithm_id)
@@ -156,6 +204,9 @@ def create_proposal(
     session_id: str | None = None,
     name: str | None = None,
     description: str | None = None,
+    analysis_type: str | None = None,
+    nextflow: str | None = None,
+    revision: str | None = None,
     skills_root: str | Path = "skills",
     registry_root: str | Path = "pipelines",
 ) -> dict[str, Any]:
@@ -169,6 +220,10 @@ def create_proposal(
             algorithm's session).
         name: Target name; the algorithm name when omitted.
         description: One-line description; the algorithm's when omitted.
+        analysis_type: Registry analysis type; required for ``pipeline``.
+        nextflow: Nextflow project or repo-local ``.nf`` script; required for
+            ``pipeline``.
+        revision: Pinned upstream revision; required for ``pipeline``.
         skills_root: Skills directory that would receive the skill.
         registry_root: Pipeline registry that would receive the manifest.
 
@@ -178,7 +233,8 @@ def create_proposal(
     Raises:
         PromoteNotFound: No algorithm with this id.
         PromoteStateError: The target file already exists.
-        PromoteError: Unknown target, invalid name or a malformed algorithm.
+        PromoteError: Unknown target, invalid name, a malformed algorithm, or a
+            pipeline identity the registry cannot accept.
 
     """
     if target not in PROMOTE_TARGETS:
@@ -190,6 +246,15 @@ def create_proposal(
     path = _target_path(target, slug, skills_root, registry_root)
     if path.exists():
         raise PromoteStateError(f"target already exists: {path}")
+    identity = (
+        _pipeline_identity(analysis_type=analysis_type, nextflow=nextflow, revision=revision)
+        if target == "pipeline"
+        else None
+    )
+    if identity is not None:
+        # Validate the entry before the human is asked to approve it: a proposal
+        # must never promise a file loom.registry would reject.
+        _validated_pipeline(_pipeline_payload(slug=slug, algorithm=algorithm, identity=identity))
 
     proposal_id = uuid.uuid4().hex
     created_at = _now()
@@ -207,6 +272,8 @@ def create_proposal(
         "created_at": created_at,
         "approval_endpoint": f"/corpus/promote/{proposal_id}/approve",
     }
+    if identity is not None:
+        proposal["pipeline"] = identity
     with store.write_transaction() as conn:
         conn.execute(
             "INSERT INTO corpus_promotions"
@@ -320,35 +387,64 @@ def _render_skill(*, slug: str, algorithm: Algorithm, chain: dict[str, Any]) -> 
     )
 
 
-def _render_pipeline(*, slug: str, algorithm: Algorithm, chain: dict[str, Any]) -> str:
-    header = [
-        f"pipelines/{slug}/pipeline.yaml - draft promoted from corpus algorithm"
-        f" {chain['algorithm_id']}.",
-        f"Approved by {chain['approved_by']} at {chain['approved_at']};"
-        f" artifact {algorithm.artifact_path} sha256 {algorithm.sha256}.",
-        "TODO: fill analysis_type, nextflow.pipeline/revision, parameters and thresholds,",
-        "then validate and approve this manifest before it can run (status: draft).",
-    ]
-    payload = {
+def _pipeline_payload(
+    *, slug: str, algorithm: Algorithm, identity: dict[str, str]
+) -> dict[str, Any]:
+    """The registry manifest a promoted algorithm becomes.
+
+    It carries only what the promotion actually knows: the algorithm's name and
+    description, the identity the proposer named, and an empty parameter set.
+    Thresholds and expected outputs stay empty rather than invented — the
+    manifest is a draft the domain expert fills before the registry approves it.
+    """
+    return {
         "schema_version": 1,
         "name": slug,
         "version": "0.1.0",
         "description": _one_line(algorithm.description) or slug,
-        "analysis_type": "TODO",
+        "analysis_type": identity["analysis_type"],
         "organism_scope": [],
         "input_types": [],
         "reference_required": True,
         "tier": "optional",
         "status": "draft",
-        "nextflow": {"pipeline": f"TODO/{slug}", "revision": "TODO"},
+        "nextflow": {"pipeline": identity["nextflow"], "revision": identity["revision"]},
         "parameters": [],
         "thresholds": {},
-        "expected_outputs": [{"name": "primary_output", "path": "results/**", "format": "any"}],
+        "expected_outputs": [],
     }
+
+
+def _validated_pipeline(payload: dict[str, Any]) -> PipelineSpec:
+    """The manifest as ``loom.registry`` reads it; a rejected one is never written."""
+    try:
+        return PipelineSpec.model_validate(payload)
+    except ValidationError as exc:
+        raise PromoteError(
+            f"the pipeline manifest does not validate against loom.registry: {exc}"
+        ) from exc
+
+
+def _render_pipeline(
+    *,
+    slug: str,
+    algorithm: Algorithm,
+    chain: dict[str, Any],
+    identity: dict[str, str],
+) -> str:
+    spec = _validated_pipeline(_pipeline_payload(slug=slug, algorithm=algorithm, identity=identity))
+    header = [
+        f"pipelines/{slug}/pipeline.yaml - draft promoted from corpus algorithm"
+        f" {chain['algorithm_id']}.",
+        f"Approved by {chain['approved_by']} at {chain['approved_at']};"
+        f" artifact {algorithm.artifact_path} sha256 {algorithm.sha256}.",
+        "status: draft - fill the parameters, thresholds and expected outputs, then"
+        f" approve the manifest with POST /pipelines/{slug}/approve",
+    ]
     return (
         "\n".join(f"# {line}" for line in header)
         + "\n"
-        + yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
+        + yaml.safe_dump(spec.model_dump(mode="json"), sort_keys=False, allow_unicode=True)
     )
 
 
@@ -374,11 +470,23 @@ def _render_chain(*, slug: str, algorithm: Algorithm, chain: dict[str, Any]) -> 
     )
 
 
-def _render(target: str, *, slug: str, algorithm: Algorithm, chain: dict[str, Any]) -> str:
+def _render(
+    target: str,
+    *,
+    slug: str,
+    algorithm: Algorithm,
+    chain: dict[str, Any],
+    identity: dict[str, str] | None = None,
+) -> str:
     if target == "skill":
         return _render_skill(slug=slug, algorithm=algorithm, chain=chain)
     if target == "pipeline":
-        return _render_pipeline(slug=slug, algorithm=algorithm, chain=chain)
+        if identity is None:
+            raise PromoteError(
+                "a pipeline promotion needs its analysis type, Nextflow project and"
+                " pinned revision; re-propose it with those fields"
+            )
+        return _render_pipeline(slug=slug, algorithm=algorithm, chain=chain, identity=identity)
     return _render_chain(slug=slug, algorithm=algorithm, chain=chain)
 
 
@@ -442,7 +550,29 @@ def approve_proposal(
         approved_by=approved_by,
         approved_at=approved_at,
     )
-    content = _render(promotion.target, slug=promotion.slug, algorithm=algorithm, chain=chain)
+    # Re-read and re-validate the registry identity stored at proposal time: an
+    # entry the registry would reject must not be written even if the proposal
+    # row was changed after the human saw it.
+    identity: dict[str, str] | None = None
+    if promotion.target == "pipeline":
+        stored = promotion.payload.get("pipeline")
+        if not isinstance(stored, dict):
+            raise PromoteError(
+                f"proposal {proposal_id!r} carries no registry identity;"
+                " re-propose the promotion with analysis_type, nextflow and revision"
+            )
+        identity = _pipeline_identity(
+            analysis_type=stored.get("analysis_type"),
+            nextflow=stored.get("nextflow"),
+            revision=stored.get("revision"),
+        )
+    content = _render(
+        promotion.target,
+        slug=promotion.slug,
+        algorithm=algorithm,
+        chain=chain,
+        identity=identity,
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     with store.write_transaction() as conn:

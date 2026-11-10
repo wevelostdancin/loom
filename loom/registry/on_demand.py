@@ -60,7 +60,7 @@ def _manifest_path(registry_path: str | Path, name: str) -> tuple[Path, str]:
     return root / slug / "pipeline.yaml", slug
 
 
-def _validate_revision(revision: str | None) -> str:
+def validate_revision(revision: str | None) -> str:
     if not revision or not revision.strip():
         raise ValueError(
             "revision is required: pin the nf-core release (not 'latest') before "
@@ -152,7 +152,7 @@ def request_pipeline(
             )
 
     entry: CatalogEntry | None = get_catalog_entry(slug)
-    pinned_revision = _validate_revision(revision or (entry.latest_version if entry else None))
+    pinned_revision = validate_revision(revision or (entry.latest_version if entry else None))
     resolved_type = analysis_type or (entry.analysis_type if entry else None)
     if resolved_type is None:
         raise ValueError(
@@ -297,4 +297,5 @@ __all__ = [
     "approve_pipeline",
     "promote_pipeline",
     "request_pipeline",
+    "validate_revision",
 ]

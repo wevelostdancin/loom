@@ -47,7 +47,28 @@ class PromoteArgs(ToolArgs):
     )
     description: str | None = Field(
         default=None,
-        description="One-line description override; the algorithm's description by default.",
+        description=("One-line description override; the algorithm's description by default."),
+    )
+    analysis_type: str | None = Field(
+        default=None,
+        description=(
+            "Required for target 'pipeline': the loom analysis type the registry "
+            "manifest declares (e.g. 'rnaseq_de', 'preprocessing')."
+        ),
+    )
+    nextflow: str | None = Field(
+        default=None,
+        description=(
+            "Required for target 'pipeline': the Nextflow project that implements "
+            "the pipeline (e.g. 'nf-core/rnaseq') or a repo-local .nf script."
+        ),
+    )
+    revision: str | None = Field(
+        default=None,
+        description=(
+            "Required for target 'pipeline': the pinned upstream revision (a release "
+            "tag or a commit SHA; a floating name such as 'latest' is refused)."
+        ),
     )
 
 
@@ -77,6 +98,9 @@ class PromoteTools:
                 session_id=self._session_id,
                 name=str(args["name"]) if args.get("name") else None,
                 description=str(args["description"]) if args.get("description") else None,
+                analysis_type=str(args["analysis_type"]) if args.get("analysis_type") else None,
+                nextflow=str(args["nextflow"]) if args.get("nextflow") else None,
+                revision=str(args["revision"]) if args.get("revision") else None,
                 skills_root=self._skills_root,
                 registry_root=self._registry_root,
             )
@@ -106,7 +130,10 @@ class PromoteTools:
                     "Propose turning a corpus algorithm into a reusable artifact: a "
                     "skill, a registry pipeline draft or a chain step. It only records "
                     "a proposal (approval_required) — a human approves it before any "
-                    "file is written, and the algorithm stays in the corpus."
+                    "file is written, and the algorithm stays in the corpus. A "
+                    "pipeline proposal must also name analysis_type, nextflow and a "
+                    "pinned revision, because a registry manifest without them cannot "
+                    "be used."
                 ),
                 effect=ToolEffect.READ,
                 args_model=PromoteArgs,
