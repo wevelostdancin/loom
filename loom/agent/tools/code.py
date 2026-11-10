@@ -63,10 +63,15 @@ class CodeTools:
         on_approval: (
             Callable[[str, Mapping[str, Any], str | None, PolicyDecision], bool] | None
         ) = None,
+        context: ExecutionContext | None = None,
     ) -> None:
         self._policy = policy
         self._workspace = Path(workspace).resolve()
-        self._context: ExecutionContext | None = None
+        # A shared context is the session kernel: run_python and the notebook
+        # cells then see one namespace, and the notebook can call tools.<name>()
+        # installed by the bridge. Without one, this tool owns its REPL.
+        self._context: ExecutionContext | None = context
+        self._owns_context = context is None
         self._bridge: ToolBridge | None = None
         # Monotonic across run_python calls: a saved plot is a frozen artifact.
         self._plot_index = 0
@@ -94,7 +99,9 @@ class CodeTools:
             ToolSpec(
                 name="run_python",
                 description=(
-                    "Run Python in an isolated sandbox (pandas/numpy/matplotlib available). "
+                    "Run Python in the session sandbox (pandas/numpy/matplotlib available; "
+                    "this REPL runs on the base environment - to use a package set from "
+                    "ensure_environment, run its python through bash with env=<name>). "
                     "Read the selected data and mounted roots; write only inside the session "
                     "workspace; no network, no subprocesses. Variables persist between calls."
                     + (
@@ -115,6 +122,28 @@ class CodeTools:
             self._context = ExecutionContext(self._policy)
         return self._context
 
+    def execution_context(self) -> ExecutionContext:
+        """The namespace this tool runs in (shared with the notebook kernel)."""
+        return self._repl()
+
+    def prepare(self) -> str | None:
+        """Start the tool bridge and install tools.* into the namespace.
+
+        Returns the sandbox error, or None when the namespace is ready. The
+        notebook kernel calls this before its first cell: a cell must be able
+        to call tools.<name>() even when no run_python happened before it.
+        """
+        if self._bridge is None:
+            return None
+        self._bridge.start()
+        self._bridge.begin_run()
+        # The PTC bootstrap runs as its own execution so user code keeps exact
+        # traceback line numbers; it is idempotent per worker.
+        output = run_python_repl(self._bridge.preamble(), context=self._repl(), timeout_s=30)
+        if output.startswith(("Error:", "ERROR:")):
+            return output
+        return None
+
     def run(self, args: Mapping[str, Any]) -> ToolResult:
         code = str(args.get("code") or "")
         if not code.strip():
@@ -123,14 +152,9 @@ class CodeTools:
             return ToolResult(ok=False, error=f"code is longer than {_MAX_CODE_CHARS} characters")
         timeout_s = max(5, min(int(args.get("timeout_s") or 120), 600))
         context = self._repl()
-        if self._bridge is not None:
-            self._bridge.start()
-            self._bridge.begin_run()
-            # The PTC bootstrap runs as its own execution so user code keeps
-            # exact traceback line numbers; it is idempotent per worker.
-            output = run_python_repl(self._bridge.preamble(), context=context, timeout_s=30)
-            if output.startswith(("Error:", "ERROR:")):
-                return ToolResult(ok=False, error=f"tool bridge unavailable: {output}")
+        bridge_error = self.prepare()
+        if bridge_error is not None:
+            return ToolResult(ok=False, error=f"tool bridge unavailable: {bridge_error}")
         output = run_python_repl(code, context=context, timeout_s=timeout_s)
         artifacts = self._save_plots(context)
         failed = output.startswith(("Error:", "ERROR:"))
@@ -171,8 +195,12 @@ class CodeTools:
         return saved
 
     def close(self) -> None:
-        """Stop the sandbox worker at the end of the drive."""
-        if self._context is not None:
+        """Stop the sandbox worker at the end of the drive.
+
+        A shared context belongs to the session, not to this tool: the caller
+        that created it closes it after every consumer is done.
+        """
+        if self._context is not None and self._owns_context:
             self._context.close()
             self._context = None
         if self._bridge is not None:

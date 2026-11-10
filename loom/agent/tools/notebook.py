@@ -465,9 +465,16 @@ class NotebookTools:
         session_id: str = "",
         budget: Budget | Callable[[], Budget | None] | None = None,
         timeout_s: float = DEFAULT_CELL_TIMEOUT_S,
+        prepare: Callable[[], str | None] | None = None,
     ) -> None:
         self._workspace = Path(workspace).resolve()
         self._sandbox_factory = sandbox_factory
+        # The session kernel's bootstrap (the PTC tools.* namespace). It runs
+        # once, before the first cell, so a notebook can call tools.<name>()
+        # without a run_python happening first.
+        self._prepare = prepare
+        self._prepared = False
+        self._prepare_error: str | None = None
         self._artifacts = artifacts
         self._corpus = corpus
         self._session_id = session_id
@@ -822,7 +829,19 @@ class NotebookTools:
         if context is None:
             context = self._sandbox_factory()
             self._contexts[path] = context
+            self._ensure_prepared()
+        if self._prepare_error is not None:
+            raise _NotebookError(
+                f"the tool bridge is unavailable in the notebook kernel: {self._prepare_error}"
+            )
         return context
+
+    def _ensure_prepared(self) -> None:
+        """Install the shared kernel bootstrap once, before the first cell."""
+        if self._prepared or self._prepare is None:
+            return
+        self._prepared = True
+        self._prepare_error = self._prepare()
 
     def _timeout(self) -> float:
         """The configured cap, shortened to what is left of the session budget."""
