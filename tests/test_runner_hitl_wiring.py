@@ -170,7 +170,12 @@ def test_the_run_mode_selects_the_preset() -> None:
     assert _hitl_profile_of("") == "smart"
 
 
-def test_explore_reaches_the_loop_as_the_free_profile(make_harness: MakeHarness) -> None:
+def test_explore_reaches_the_loop_as_the_free_profile(
+    make_harness: MakeHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The free shell is free only behind a working platform sandbox (spec §5);
+    # the fallback without one is pinned in test_runner_hitl_profiles.
+    monkeypatch.setattr(runner_service, "sandbox_available", lambda policy: True)
     harness = make_harness(agent_max_steps=10)
     session_id = harness.session("sess-wire-free", agent_mode="explore")
 

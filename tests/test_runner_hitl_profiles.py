@@ -225,6 +225,30 @@ def test_explore_session_uses_free_profile_and_rejects_toggle(
     assert harness.store.get_fact(session_id, "hitl_profile") is None
 
 
+def test_explore_probes_the_platform_sandbox_before_free_shell(
+    make_harness: MakeHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec §5: without sandbox-exec/bwrap Explore does not run shell unattended.
+
+    The runner probes the wrapper the shell tools will use and hands the verdict
+    to the profile; the free preset then drops ``shell_mode="on"`` for the
+    operator's approval instead of an unwrapped host process.
+    """
+    harness = make_harness()
+    monkeypatch.setattr(runner_service, "sandbox_available", lambda policy: False)
+    no_sandbox = harness.drive(harness.session("no-sandbox", agent_mode="explore"))["policy"]
+
+    assert no_sandbox.shell_mode == "ask"
+    assert no_sandbox.sandbox_available is False
+    assert no_sandbox.ask_effects == frozenset()
+
+    monkeypatch.setattr(runner_service, "sandbox_available", lambda policy: True)
+    sandboxed = harness.drive(harness.session("sandboxed", agent_mode="explore"))["policy"]
+
+    assert sandboxed.shell_mode == "on"
+    assert sandboxed.sandbox_available is True
+
+
 def test_explore_prompt_has_no_stage_directives(make_harness: MakeHarness) -> None:
     """§5.5: the assembled task no longer stages Explore; the system prompt frees it."""
     harness = make_harness()

@@ -478,6 +478,11 @@ class EffectPolicy:
             is_read_only_shell), "on" allows commands outside the hardline
             floor. None reads the environment at construction time; an unset
             variable counts as "ask" (spec §3.2).
+        sandbox_available: Whether the platform wrapper (sandbox-exec/bwrap)
+            can actually run a command. False means no shell effect may run
+            unwrapped without an approval: the free preset falls back to its
+            ask gate (spec §5). None means the caller did not probe the host,
+            so the declared gate stands unchanged.
         risk_assessor: Optional untrusted-input-aware risk hook. It only adds
             findings and risk; a DENY from the floors is final.
     """
@@ -493,6 +498,7 @@ class EffectPolicy:
     grants: Callable[[str, Mapping[str, Any]], bool] | None = field(default=None)
     risk_assessor: Callable[[str, Mapping[str, Any]], str] | None = field(default=None)
     shell_mode: str | None = None
+    sandbox_available: bool | None = None
 
     def __post_init__(self) -> None:
         self.workspace = Path(self.workspace).resolve()
@@ -667,7 +673,16 @@ class EffectPolicy:
             )
         if ToolEffect.SHELL not in self.ask_effects:
             # The free profile: the allowlist is the gate, and a binary outside
-            # it is refused by the tool, not approved by the operator.
+            # it is refused by the tool, not approved by the operator. That
+            # gate is only free behind a working platform sandbox: without one
+            # the binary would run unwrapped on the host (spec §5).
+            if self.sandbox_available is False:
+                return self._ask(
+                    RUN_TOOL_NAME,
+                    arguments,
+                    risk="high",
+                    findings=("run_tool has no platform sandbox on this host",),
+                )
             return PolicyDecision(
                 action=PolicyAction.ALLOW,
                 risk="medium",
@@ -770,13 +785,24 @@ class HitlProfile:
         allow_globs: tuple[str, ...] = (),
         grants: Callable[[str, Mapping[str, Any]], bool] | None = None,
         risk_assessor: Callable[[str, Mapping[str, Any]], str] | None = None,
+        sandbox_available: bool | None = None,
     ) -> EffectPolicy:
         """The session policy of this profile.
 
         ``ask_effects`` overrides the preset (the operator's
         ``LOOM_AGENT_ASK_EFFECTS`` for the asking profiles); the free preset
         never asks, so it keeps its own empty set.
+
+        ``sandbox_available`` is the caller's probe of the wrapper the shell
+        tools will use. The free preset's no-question shell is safe only behind
+        it: without a wrapper the shell gate falls back to "ask" instead of an
+        unwrapped host process (spec §5). An explicit ``LOOM_AGENT_SHELL``
+        stays the operator's word, as before.
         """
+        explicit = os.environ.get(SHELL_MODE_ENV) or ""
+        shell_mode = explicit or self.shell_mode
+        if shell_mode == "on" and sandbox_available is False and not explicit:
+            shell_mode = "ask"
         return EffectPolicy(
             workspace=workspace,
             ask_effects=self.ask_effects if ask_effects is None else ask_effects,
@@ -785,7 +811,8 @@ class HitlProfile:
             allow_globs=allow_globs,
             grants=grants,
             risk_assessor=risk_assessor,
-            shell_mode=os.environ.get(SHELL_MODE_ENV) or self.shell_mode,
+            shell_mode=shell_mode,
+            sandbox_available=sandbox_available,
         )
 
     def step_budget(self, max_steps: int) -> int:

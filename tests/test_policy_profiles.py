@@ -81,6 +81,58 @@ def test_free_profile_still_stops_hardline(tmp_path: Path, monkeypatch: pytest.M
     assert denied_path.provenance == "user deny-glob"
 
 
+def test_free_profile_gates_shell_without_a_platform_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec §5: the free shell is free only behind a working platform sandbox.
+
+    Without sandbox-exec/bwrap the preset must not keep ``shell_mode="on"``:
+    an arbitrary command goes back to the operator's approval instead of
+    running unwrapped on the host. The hardline floor and the provable reads
+    are unaffected.
+    """
+    monkeypatch.delenv("LOOM_AGENT_SHELL", raising=False)
+    policy = hitl_profile("free").policy(workspace=tmp_path, sandbox_available=False)
+
+    assert policy.shell_mode == "ask"
+    shell = policy.check(_spec(ToolEffect.SHELL, "bash"), {"command": "rm -rf ~"})
+    assert shell.action is PolicyAction.ASK
+    # run_tool is the same shell boundary: an allowlisted binary must not run
+    # unwrapped either.
+    tool = policy.check(
+        _spec(ToolEffect.SHELL, "run_tool"),
+        {"tool": "blastn", "args": ["-query", "reads.fa"]},
+    )
+    assert tool.action is PolicyAction.ASK
+    # A provable read stays free: the wrapper is not what makes `ls` safe.
+    assert (
+        policy.check(_spec(ToolEffect.SHELL, "bash"), {"command": "ls"}).action
+        is PolicyAction.ALLOW
+    )
+    # The hardline floor runs before any profile gate.
+    hardline = policy.check(_spec(ToolEffect.SHELL, "bash"), {"command": "rm -rf /"})
+    assert hardline.action is PolicyAction.DENY
+
+
+def test_free_profile_keeps_unattended_shell_behind_the_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where sandbox-exec/bwrap works the preset keeps its no-question shell."""
+    monkeypatch.delenv("LOOM_AGENT_SHELL", raising=False)
+    policy = hitl_profile("free").policy(workspace=tmp_path, sandbox_available=True)
+
+    assert policy.shell_mode == "on"
+    assert (
+        policy.check(_spec(ToolEffect.SHELL, "bash"), {"command": "rm -rf ~"}).action
+        is PolicyAction.ALLOW
+    )
+    tool = policy.check(
+        _spec(ToolEffect.SHELL, "run_tool"),
+        {"tool": "blastn", "args": ["-query", "reads.fa"]},
+    )
+    assert tool.action is PolicyAction.ALLOW
+
+
 def test_require_approval_flag_restores_run_plan_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
