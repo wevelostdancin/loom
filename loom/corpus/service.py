@@ -29,6 +29,7 @@ __all__ = [
     "REL_CLAIM_PAPER",
     "attach_algorithm",
     "attach_claim",
+    "attach_entity",
     "attach_experiment_note",
     "attach_notebook_run",
 ]
@@ -77,6 +78,39 @@ def _attach(
             },
         )
     return entity_id
+
+
+def attach_entity(
+    store: SessionStore,
+    kind: EntityKind,
+    payload: Mapping[str, Any],
+    *,
+    session_id: str,
+    topic_id: str | None = None,
+    step_id: str | None = None,
+    audit: str = "",
+) -> str:
+    """Attach a paper, dataset, method or hypothesis (spec §8.1).
+
+    These kinds carry no rule beyond their typed payload: the dataclass of the
+    kind is the validator, so a payload that does not fit it never reaches the
+    store. The kinds with a provenance rule of their own (claim, algorithm,
+    experiment_note) have dedicated helpers above.
+
+    Raises:
+        ValidationError: The payload does not match the model of ``kind`` or
+            exceeds the corpus budget.
+
+    """
+    return _attach(
+        store,
+        kind,
+        canonical_payload(kind, payload),
+        session_id=session_id,
+        topic_id=topic_id,
+        step_id=step_id,
+        audit=audit,
+    )
 
 
 def attach_claim(
