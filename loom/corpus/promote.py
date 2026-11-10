@@ -22,8 +22,11 @@ approve a file ``loom.registry`` would reject.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import tempfile
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -50,6 +53,7 @@ __all__ = [
     "approve_proposal",
     "create_proposal",
     "get_proposal",
+    "list_proposals",
 ]
 
 #: Where a promoted algorithm can land: a skill, a registry pipeline, a chain step.
@@ -60,6 +64,11 @@ _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 #: Code files a promoted pipeline may name next to its manifest.
 _SCRIPT_SUFFIXES = (".nf", ".py")
+
+#: Upper bound on the promoted code file copied next to the manifest. A pipeline
+#: entry is a script, not a data dump: a larger file is a mistake in the corpus
+#: payload, and copying it into the registry would ship it to every run.
+_MAX_SCRIPT_BYTES = 5 * 1024 * 1024
 
 
 class PromoteError(ValueError):
@@ -94,6 +103,22 @@ class Promotion:
     approved_at: str | None
     approved_by: str | None
     payload: dict[str, Any]
+
+    def as_dict(self) -> dict[str, Any]:
+        """The proposal as the API and the approval queue show it."""
+        return {
+            "proposal_id": self.id,
+            "algorithm_id": self.algorithm_id,
+            "session_id": self.session_id,
+            "target": self.target,
+            "status": self.status,
+            "name": self.slug,
+            "target_path": str(self.payload.get("target_path") or ""),
+            "created_at": self.created_at,
+            "approved_at": self.approved_at,
+            "approved_by": self.approved_by,
+            "payload": self.payload,
+        }
 
 
 def _now() -> str:
@@ -198,6 +223,36 @@ def _row(row: Any) -> Promotion:
     )
 
 
+def list_proposals(
+    store: SessionStore,
+    *,
+    session_id: str | None = None,
+    status: str | None = None,
+    limit: int = 50,
+) -> list[Promotion]:
+    """Proposals of one session (or all), newest first.
+
+    The approval queue reads this: an agent may propose several promotions in a
+    research session, and the human decides each one from the session itself.
+    """
+    clauses: list[str] = []
+    params: list[Any] = []
+    if session_id:
+        clauses.append("session_id = ?")
+        params.append(session_id)
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    query = "SELECT * FROM corpus_promotions"
+    if clauses:
+        query += " WHERE " + " AND ".join(clauses)
+    query += " ORDER BY created_at DESC LIMIT ?"
+    params.append(max(1, min(int(limit), 200)))
+    with store.locked() as conn:
+        rows = conn.execute(query, params).fetchall()
+    return [_row(row) for row in rows]
+
+
 def get_proposal(store: SessionStore, proposal_id: str) -> Promotion | None:
     """One proposal by id, or None when it was never created."""
     with store.locked() as conn:
@@ -227,6 +282,7 @@ def create_proposal(
     script: str | None = None,
     skills_root: str | Path = "skills",
     registry_root: str | Path = "pipelines",
+    artifact_roots: Sequence[str | Path] = (),
 ) -> dict[str, Any]:
     """Record a pending proposal; nothing is written outside the database.
 
@@ -264,6 +320,10 @@ def create_proposal(
             the proposal and the manifest header, never written by the approval.
         skills_root: Skills directory that would receive the skill.
         registry_root: Pipeline registry that would receive the manifest.
+        artifact_roots: Directories the algorithm artifact may be read from (the
+            session workspace and the artifact store). A pipeline proposal that
+            names a script resolves it here and records the verified path, so
+            the approval copies exactly the code the human reviewed.
 
     Returns:
         The proposal as the tool and the API return it.
@@ -285,6 +345,13 @@ def create_proposal(
     if path.exists():
         raise PromoteStateError(f"target already exists: {path}")
     code_file = _script_file(script)
+    source: Path | None = None
+    if target == "pipeline" and code_file is not None:
+        # Fail before a human is asked: a proposal whose code cannot be read, or
+        # no longer matches the digest the corpus recorded, is a promotion
+        # nobody can approve -- and approving it would copy unreviewed bytes.
+        source = _resolve_artifact(algorithm, artifact_roots)
+        _verified_file(algorithm, source)
     identity = (
         _pipeline_identity(analysis_type=analysis_type, nextflow=nextflow, revision=revision)
         if target == "pipeline"
@@ -333,6 +400,7 @@ def create_proposal(
         proposal["warnings"] = warnings
         if code_file is not None:
             proposal["script"] = code_file
+            proposal["script_source"] = str(source) if source is not None else None
     with store.write_transaction() as conn:
         conn.execute(
             "INSERT INTO corpus_promotions"
@@ -535,6 +603,128 @@ def _script_file(script: str | None) -> str | None:
     return candidate.as_posix()
 
 
+def _is_under(path: Path, base: Path) -> bool:
+    """Whether a path is the base directory or lives inside it."""
+    try:
+        path.relative_to(base)
+    except ValueError:
+        return False
+    return True
+
+
+def _resolve_artifact(algorithm: Algorithm, roots: Sequence[str | Path]) -> Path:
+    """The promoted code on disk, located under the caller's allowed roots.
+
+    The corpus stores a *path*, not the bytes: an algorithm attached from a
+    notebook names an artifact-store key (runs/<session>/<name>), one the agent
+    attached directly names a workspace-relative path. Both resolve against the
+    roots the caller supplies -- the session workspace and the deployment
+    artifact store -- and nothing outside them: the approval copies the bytes
+    into the registry, so an arbitrary host path must never be readable through
+    a corpus payload.
+
+    Raises:
+        PromoteError: The artifact is not under any root, or it is not a file.
+    """
+    raw = str(algorithm.artifact_path or "").strip()
+    if not raw:
+        raise PromoteError("the algorithm carries no artifact_path: nothing to promote")
+    bases = [Path(root).expanduser().resolve(strict=False) for root in roots]
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        target = candidate.resolve(strict=False)
+        if not any(_is_under(target, base) for base in bases):
+            allowed = ", ".join(str(base) for base in bases) or "none given"
+            raise PromoteError(
+                f"artifact {raw!r} is outside the promotion roots ({allowed}): the"
+                " promoted code must live in the session workspace or the artifact store"
+            )
+        if not target.is_file():
+            raise PromoteError(f"artifact {raw!r} does not exist")
+        return target
+    tried: list[str] = []
+    for base in bases:
+        path = base / candidate
+        tried.append(str(path))
+        if path.is_file():
+            return path.resolve()
+    raise PromoteError(
+        f"artifact {raw!r} cannot be located under the promotion roots; tried: "
+        + (", ".join(tried) if tried else "no roots were given")
+    )
+
+
+def _verified_file(algorithm: Algorithm, path: Path) -> bytes:
+    """The artifact bytes, verified against the digest the corpus declared.
+
+    A human approves the code that was reviewed. The corpus row keeps the
+    sha256 of the artifact at the moment it was attached; the file on disk may
+    have changed since (a notebook re-run, a reused workspace), and copying the
+    new bytes would ship code nobody approved under the old name.
+
+    Raises:
+        PromoteError: The artifact is too large, unreadable, or hashes differently.
+    """
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise PromoteError(f"artifact {algorithm.artifact_path!r} is unreadable: {exc}") from exc
+    if size > _MAX_SCRIPT_BYTES:
+        raise PromoteError(
+            f"artifact {algorithm.artifact_path!r} is {size} bytes; the promotion"
+            f" budget is {_MAX_SCRIPT_BYTES}"
+        )
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise PromoteError(f"artifact {algorithm.artifact_path!r} is unreadable: {exc}") from exc
+    digest = hashlib.sha256(data).hexdigest()
+    declared = str(algorithm.sha256 or "").lower()
+    if digest != declared:
+        raise PromoteError(
+            f"artifact {algorithm.artifact_path!r} hashes to {digest}, not the declared"
+            f" {declared}: the code changed after it was attached to the corpus;"
+            " re-attach the algorithm and re-propose the promotion"
+        )
+    return data
+
+
+def _promotion_source(
+    algorithm: Algorithm, recorded: object, roots: Sequence[str | Path]
+) -> tuple[Path, bytes]:
+    """The code bytes an approval writes: the recorded file first, roots second.
+
+    The proposal records the absolute path it verified, so an approval after a
+    restart or from another process reads the same file. A vanished recorded
+    path falls back to resolving the corpus path against the roots -- and fails
+    closed when neither resolves.
+    """
+    if isinstance(recorded, str) and recorded.strip():
+        candidate = Path(recorded).expanduser()
+        if candidate.is_file():
+            return candidate.resolve(), _verified_file(algorithm, candidate)
+    path = _resolve_artifact(algorithm, roots)
+    return path, _verified_file(algorithm, path)
+
+
+def _atomic_write(target: Path, data: bytes) -> None:
+    """Write data to target through a temporary file in its directory.
+
+    An approval interrupted mid-write must leave either the previous file or the
+    complete new one: a truncated script next to a manifest is a pipeline that
+    fails on the next run for a reason nobody can reproduce.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(prefix=f".{target.name}-", dir=str(target.parent))
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+        os.replace(temporary, target)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
 def _pipeline_warnings(manifest: Mapping[str, Any], *, script: str | None) -> list[str]:
     """What a human must know before approving this manifest."""
     warnings: list[str] = []
@@ -608,8 +798,8 @@ def _render_pipeline(
     ]
     if script is not None:
         header.append(
-            f"script: pipelines/{slug}/{script} - the promoted code lives next to this"
-            " manifest; the approval writes the manifest only"
+            f"script: pipelines/{slug}/{script} - the promoted code is copied next to"
+            " this manifest from the corpus artifact, verified by its sha256"
         )
     if spec.runnable:
         header.append(
@@ -684,6 +874,7 @@ def approve_proposal(
     actor: str = "user",
     skills_root: str | Path = "skills",
     registry_root: str | Path = "pipelines",
+    artifact_roots: Sequence[str | Path] = (),
 ) -> dict[str, Any]:
     """Write the approved target file and the provenance chain; one way only.
 
@@ -693,9 +884,14 @@ def approve_proposal(
         actor: The human who approved it, recorded in the audit trail.
         skills_root: Skills directory the proposal was made against.
         registry_root: Pipeline registry the proposal was made against.
+        artifact_roots: Fallback directories for the promoted code when the path
+            recorded at proposal time no longer exists. The bytes are always
+            verified against the corpus digest before they are copied.
 
     Returns:
-        ``{"proposal_id", "status", "target", "target_path", "provenance"}``.
+        ``{"proposal_id", "status", "target", "target_path", "provenance"}``,
+        plus ``"script_path"`` when a promoted code file was written next to
+        the manifest.
 
     Raises:
         PromoteNotFound: No proposal with this id.
@@ -742,6 +938,7 @@ def approve_proposal(
     # row was changed after the human saw it.
     manifest: dict[str, Any] | None = None
     script: str | None = None
+    script_target: Path | None = None
     if promotion.target == "pipeline":
         stored = promotion.payload.get("pipeline")
         if not isinstance(stored, dict):
@@ -757,6 +954,19 @@ def approve_proposal(
         manifest = _approved_manifest(promotion, algorithm=algorithm, identity=identity)
         raw_script = promotion.payload.get("script")
         script = _script_file(str(raw_script)) if raw_script else None
+        if script is not None:
+            # The code goes in first: a manifest that names a script nobody
+            # wrote is a pipeline that fails on its first run. The bytes are
+            # re-verified here, so what lands in the registry is exactly the
+            # code whose digest the human approved.
+            source_path, source_bytes = _promotion_source(
+                algorithm, promotion.payload.get("script_source"), artifact_roots
+            )
+            chain["script"] = script
+            chain["script_source"] = str(source_path)
+            chain["script_sha256"] = hashlib.sha256(source_bytes).hexdigest()
+            script_target = path.parent / script
+            _atomic_write(script_target, source_bytes)
     content = _render(
         promotion.target,
         slug=promotion.slug,
@@ -783,10 +993,13 @@ def approve_proposal(
             session_id,
             json.dumps(chain, ensure_ascii=False, sort_keys=True),
         )
-    return {
+    result: dict[str, Any] = {
         "proposal_id": proposal_id,
         "status": "approved",
         "target": promotion.target,
         "target_path": str(path),
         "provenance": chain,
     }
+    if script_target is not None:
+        result["script_path"] = str(script_target)
+    return result

@@ -1,0 +1,188 @@
+"""The research loop closes: a hypothesis moves only with its evidence.
+
+A supported or refuted hypothesis is a claim about the world, and the corpus
+rule is that every such claim names what decided it. These tests pin that rule,
+the links it writes, the audit trail, and the inventory the agent reads before
+proposing another experiment.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from loom.agent.tools.corpus import CorpusTools
+from loom.corpus.models import ValidationError
+from loom.corpus.service import (
+    REL_HYPOTHESIS_EVIDENCE,
+    attach_entity,
+    list_entities,
+    update_hypothesis,
+)
+from loom.corpus.store import SqliteCorpusStore
+from loom.execution.ledger import RunLedger
+from loom.server.store import SessionStore
+
+
+@pytest.fixture()
+def store(tmp_path: Path):
+    s = SessionStore(str(tmp_path / "loom.db"))
+    s.create_session("s1", source="interactive", agent_mode="explore")
+    yield s
+    s.close()
+
+
+def _hypothesis(store: SessionStore, text: str = "Drought raises ABA") -> str:
+    return attach_entity(store, "hypothesis", {"text": text}, session_id="s1")
+
+
+def _note(store: SessionStore) -> str:
+    return attach_entity(
+        store,
+        "experiment_note",
+        {"text": "ABA rose 3.1x (p=0.004)", "run_id": "run-1"},
+        session_id="s1",
+    )
+
+
+def test_a_hypothesis_moves_only_with_evidence(store: SessionStore) -> None:
+    hypothesis = _hypothesis(store)
+    note = _note(store)
+
+    result = update_hypothesis(
+        store,
+        hypothesis,
+        status="supported",
+        evidence_ids=[note],
+        note="the drought arm showed the expected induction",
+        session_id="s1",
+    )
+
+    assert result["status"] == "supported"
+    assert result["evidence"] == [{"id": note, "kind": "experiment_note"}]
+    stored = SqliteCorpusStore(store).get(hypothesis)
+    assert stored is not None
+    assert stored.payload["status"] == "supported"
+    assert stored.payload["note"].startswith("the drought arm")
+    assert note in stored.payload["links"]
+
+
+def test_supported_without_evidence_is_refused(store: SessionStore) -> None:
+    hypothesis = _hypothesis(store)
+
+    with pytest.raises(ValidationError, match="needs at least one evidence"):
+        update_hypothesis(store, hypothesis, status="supported", session_id="s1")
+
+    stored = SqliteCorpusStore(store).get(hypothesis)
+    assert stored is not None and stored.payload["status"] == "open"
+
+
+def test_unknown_evidence_is_refused(store: SessionStore) -> None:
+    hypothesis = _hypothesis(store)
+
+    with pytest.raises(ValidationError, match="does not exist"):
+        update_hypothesis(
+            store, hypothesis, status="refuted", evidence_ids=["nope"], session_id="s1"
+        )
+
+
+def test_a_paper_is_not_evidence_for_a_hypothesis(store: SessionStore) -> None:
+    hypothesis = _hypothesis(store)
+    paper = attach_entity(
+        store,
+        "paper",
+        {"title": "A paper", "authors": ["A"], "year": 2024, "abstract": ""},
+        session_id="s1",
+    )
+
+    with pytest.raises(ValidationError, match="only"):
+        update_hypothesis(
+            store, hypothesis, status="supported", evidence_ids=[paper], session_id="s1"
+        )
+
+
+def test_a_run_of_the_session_is_evidence(
+    store: SessionStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hypothesis = _hypothesis(store)
+    monkeypatch.setattr(
+        RunLedger,
+        "find",
+        lambda self, run_id=None, **kwargs: (
+            SimpleNamespace(session_id="s1") if run_id == "run-1" else None
+        ),
+    )
+
+    result = update_hypothesis(
+        store, hypothesis, status="supported", evidence_ids=["run-1"], session_id="s1"
+    )
+
+    assert result["evidence"] == [{"id": "run-1", "kind": "run"}]
+    # A run is not a corpus entity: it is recorded as a link id, not a corpus row.
+    assert "run-1" in result["links"]
+
+
+def test_the_change_leaves_an_audit_trail(store: SessionStore) -> None:
+    hypothesis = _hypothesis(store)
+    note = _note(store)
+
+    update_hypothesis(store, hypothesis, status="refuted", evidence_ids=[note], session_id="s1")
+
+    with store.locked() as conn:
+        rows = conn.execute(
+            "SELECT action, detail FROM audit WHERE action = 'corpus.hypothesis'"
+        ).fetchall()
+    assert rows and "-> refuted" in rows[-1]["detail"]
+    assert store.get_fact("s1", "corpus_hypothesis")["status"] == "refuted"
+
+
+def test_the_evidence_link_is_recorded(store: SessionStore) -> None:
+    hypothesis = _hypothesis(store)
+    note = _note(store)
+
+    update_hypothesis(store, hypothesis, status="supported", evidence_ids=[note], session_id="s1")
+
+    with store.locked() as conn:
+        rows = conn.execute(
+            "SELECT src_id, dst_id, rel FROM corpus_links WHERE rel = ?",
+            (REL_HYPOTHESIS_EVIDENCE,),
+        ).fetchall()
+    assert [(row["src_id"], row["dst_id"]) for row in rows] == [(hypothesis, note)]
+
+
+def test_the_inventory_lists_hypotheses_with_their_status(store: SessionStore) -> None:
+    hypothesis = _hypothesis(store)
+    _note(store)
+    update_hypothesis(
+        store, hypothesis, status="supported", evidence_ids=[_note(store)], session_id="s1"
+    )
+
+    entities = list_entities(store, session_id="s1", kind="hypothesis")
+
+    assert [entity["id"] for entity in entities] == [hypothesis]
+    assert entities[0]["payload"]["status"] == "supported"
+
+
+def test_the_tool_answers_a_refused_change_as_a_result(store: SessionStore) -> None:
+    hypothesis = _hypothesis(store)
+    tools = CorpusTools(store=store, session_id="s1")
+
+    result = tools.update_hypothesis(
+        {"hypothesis_id": hypothesis, "status": "supported", "evidence_ids": []}
+    )
+
+    assert result.ok is False
+    assert result.error_code == "invalid_hypothesis_update"
+
+
+def test_the_list_tool_returns_the_corpus(store: SessionStore) -> None:
+    _hypothesis(store)
+    _note(store)
+    tools = CorpusTools(store=store, session_id="s1")
+
+    result = tools.list_corpus({"kind": "hypothesis"})
+
+    assert result.ok is True
+    assert result.data["entities"][0]["kind"] == "hypothesis"

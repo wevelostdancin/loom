@@ -15,6 +15,7 @@ contradicts the freedom the Explore preset grants inside its own budget.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable, Mapping
 from typing import Any, Literal, cast
@@ -36,7 +37,9 @@ from loom.corpus.service import (
     attach_claim,
     attach_entity,
     attach_experiment_note,
+    list_entities,
 )
+from loom.corpus.service import update_hypothesis as update_hypothesis_status
 
 __all__ = ["CorpusAddArgs", "CorpusTools"]
 
@@ -76,6 +79,41 @@ class CorpusAddArgs(ToolArgs):
     artifact_path: str = Field(default="", max_length=1000)
     sha256: str = Field(default="", max_length=64)
     run_id: str = Field(default="", max_length=200)
+
+
+class CorpusUpdateHypothesisArgs(ToolArgs):
+    """Move a hypothesis to a status, naming the evidence that decided it."""
+
+    hypothesis_id: str = Field(min_length=1, max_length=64)
+    status: Literal["open", "supported", "refuted"]
+    evidence_ids: list[str] = Field(
+        default_factory=list,
+        max_length=50,
+        description=(
+            "Corpus ids (experiment_note, claim, algorithm) or run ids of this "
+            "session that justify the status. Required for supported/refuted."
+        ),
+    )
+    note: str = Field(default="", max_length=2000, description="One line: what decided the status.")
+
+
+class CorpusListArgs(ToolArgs):
+    """Inventory of the research memory: what is already known."""
+
+    kind: (
+        Literal[
+            "paper",
+            "claim",
+            "dataset",
+            "method",
+            "algorithm",
+            "hypothesis",
+            "experiment_note",
+        ]
+        | None
+    ) = None
+    topic_id: str | None = Field(default=None, max_length=64)
+    limit: int = Field(default=50, ge=1, le=200)
 
 
 class CorpusTools:
@@ -119,6 +157,116 @@ class CorpusTools:
                 run=self.add,
                 parallel_safe=False,
             )
+        )
+        self._register_hypothesis_tools(registry)
+
+    def _register_hypothesis_tools(self, registry: ToolRegistry) -> None:
+        """corpus_update_hypothesis and corpus_list, next to corpus_add."""
+        registry.register(
+            ToolSpec(
+                name="corpus_update_hypothesis",
+                description=(
+                    "Move a hypothesis to open/supported/refuted. A supported or "
+                    "refuted status REQUIRES evidence_ids: corpus ids "
+                    "(experiment_note, claim, algorithm) or run ids of this session. "
+                    "An id that does not exist is refused, and the evidence is linked "
+                    "to the hypothesis, so the claim can always be traced back."
+                ),
+                effect=ToolEffect.READ,
+                args_model=CorpusUpdateHypothesisArgs,
+                run=self.update_hypothesis,
+                parallel_safe=False,
+            )
+        )
+        registry.register(
+            ToolSpec(
+                name="corpus_list",
+                description=(
+                    "List the research memory of this topic/session: hypotheses "
+                    "with their status, saved algorithms, claims and experiment "
+                    "notes. Use it before proposing another experiment or before "
+                    "promoting an algorithm."
+                ),
+                effect=ToolEffect.READ,
+                args_model=CorpusListArgs,
+                run=self.list_corpus,
+                parallel_safe=False,
+            )
+        )
+
+    def update_hypothesis(self, args: Mapping[str, Any]) -> ToolResult:
+        """Move a hypothesis; never raises (the tool contract)."""
+        hypothesis_id = str(args.get("hypothesis_id") or "").strip()
+        status = str(args.get("status") or "").strip()
+        raw_ids = args.get("evidence_ids")
+        evidence_ids = [str(item) for item in raw_ids] if isinstance(raw_ids, list) else []
+        note = str(args.get("note") or "").strip() or None
+        try:
+            result = update_hypothesis_status(
+                self._store,
+                hypothesis_id,
+                status=status,
+                evidence_ids=evidence_ids,
+                note=note,
+                session_id=self._session_id,
+            )
+        except ValidationError as exc:
+            return ToolResult(
+                ok=False,
+                error_code="invalid_hypothesis_update",
+                error=f"corpus_update_hypothesis: {exc}",
+            )
+        except Exception:  # a handler never raises: the loop needs an observation
+            logger.exception("session %s: hypothesis update failed", self._session_id)
+            return ToolResult(
+                ok=False,
+                error_code="hypothesis_update_failed",
+                error="corpus_update_hypothesis: the change could not be recorded",
+            )
+        return ToolResult(
+            ok=True,
+            output=(
+                f"hypothesis {hypothesis_id} -> {status}"
+                f" (evidence: {len(result['evidence'])}, links: {len(result['links'])})"
+            ),
+            summary=f"corpus: hypothesis {status}",
+            data=result,
+        )
+
+    def list_corpus(self, args: Mapping[str, Any]) -> ToolResult:
+        """The inventory of the topic/session; never raises."""
+        topic_id = str(args.get("topic_id") or "").strip() or None
+        if topic_id is None and self._topic_id is not None:
+            topic_id = self._topic_id()
+        kind = str(args.get("kind") or "").strip() or None
+        try:
+            limit = max(1, min(int(args.get("limit") or 50), 200))
+        except (TypeError, ValueError):
+            limit = 50
+        try:
+            entities = list_entities(
+                self._store,
+                session_id=self._session_id,
+                topic_id=topic_id,
+                kind=kind,
+                limit=limit,
+            )
+        except Exception:
+            logger.exception("session %s: corpus listing failed", self._session_id)
+            return ToolResult(
+                ok=False,
+                error_code="corpus_list_failed",
+                error="corpus_list: the corpus could not be read",
+            )
+        counts: dict[str, int] = {}
+        for entity in entities:
+            counts[entity["kind"]] = counts.get(entity["kind"], 0) + 1
+        summary = ", ".join(f"{name}: {count}" for name, count in sorted(counts.items()))
+        return ToolResult(
+            ok=True,
+            output=json.dumps(entities, ensure_ascii=False, indent=2)[:20000],
+            summary=f"corpus: {len(entities)} entries" + (f" ({summary})" if summary else ""),
+            data={"entities": entities, "topic_id": topic_id},
         )
 
     def add(self, args: Mapping[str, Any]) -> ToolResult:

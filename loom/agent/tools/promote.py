@@ -10,7 +10,7 @@ proposal into an automatic write — only the human approval endpoint writes.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -126,9 +126,9 @@ class PromoteArgs(ToolArgs):
         default=None,
         description=(
             "For target 'pipeline': relative path of the .nf/.py file that carries "
-            "the promoted code inside pipelines/<name>/ (e.g. 'main.nf'); it is "
-            "recorded in the proposal and the manifest header, while the approval "
-            "writes the manifest only."
+            "the promoted code inside pipelines/<name>/ (e.g. 'main.nf'). The corpus "
+            "artifact is located and its sha256 verified when the proposal is made; "
+            "the approval copies those exact bytes next to the manifest."
         ),
     )
 
@@ -143,11 +143,16 @@ class PromoteTools:
         session_id: str,
         skills_root: str | Path,
         registry_root: str | Path,
+        artifact_roots: Sequence[str | Path] = (),
     ) -> None:
         self._store = store
         self._session_id = session_id
         self._skills_root = skills_root
         self._registry_root = registry_root
+        # Where the promoted code may be read from (the session workspace and
+        # the artifact store): a pipeline proposal that names a script resolves
+        # it here, so the human approves a file that actually exists.
+        self._artifact_roots = tuple(artifact_roots)
 
     def promote(self, args: Mapping[str, object]) -> ToolResult:
         """Record a pending proposal; the target file waits for a human."""
@@ -179,6 +184,7 @@ class PromoteTools:
                 script=str(args["script"]) if args.get("script") else None,
                 skills_root=self._skills_root,
                 registry_root=self._registry_root,
+                artifact_roots=self._artifact_roots,
             )
         except PromoteNotFound as exc:
             return ToolResult(ok=False, error_code=UNKNOWN_ALGORITHM, error=str(exc))

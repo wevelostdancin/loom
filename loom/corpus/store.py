@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 
-from loom.corpus.models import CorpusEntity, EntityKind, canonical_payload
+from loom.corpus.models import CorpusEntity, EntityKind, ValidationError, canonical_payload
 from loom.server.store import SessionStore
 
 __all__ = ["CorpusStore", "SqliteCorpusStore"]
@@ -49,6 +49,16 @@ class CorpusStore(Protocol):
 
     def get(self, entity_id: str) -> CorpusEntity | None:
         """One entity by id, or None when it is not stored."""
+        ...  # pragma: no cover
+
+    def update_payload(self, entity_id: str, payload: Mapping[str, Any]) -> None:
+        """Rewrite one entity payload, validated against its kind.
+
+        Raises:
+            ValidationError: The entity does not exist, or the payload does
+                not match the model of its kind or the corpus budget.
+
+        """
         ...  # pragma: no cover
 
     def search(
@@ -171,6 +181,27 @@ class SqliteCorpusStore:
                 "SELECT * FROM corpus_entities WHERE id = ?", (entity_id,)
             ).fetchone()
         return None if row is None else _entity(row)
+
+    def update_payload(self, entity_id: str, payload: Mapping[str, Any]) -> None:
+        """Rewrite one entity payload, validated against its kind.
+
+        A hypothesis changes status when its evidence changes; the entity keeps
+        its id, session and topic, so every link to it stays valid.
+
+        Raises:
+            ValidationError: The entity does not exist, or the payload does not
+                match the model of its kind or the corpus budget.
+
+        """
+        entity = self.get(entity_id)
+        if entity is None:
+            raise ValidationError(f"unknown corpus entity {entity_id!r}")
+        body = canonical_payload(entity.kind, payload)
+        with self._store.write_transaction() as conn:
+            conn.execute(
+                "UPDATE corpus_entities SET payload = ? WHERE id = ?",
+                (json.dumps(body, ensure_ascii=False, sort_keys=True), entity_id),
+            )
 
     def search(
         self,

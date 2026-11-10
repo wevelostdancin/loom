@@ -206,6 +206,13 @@ FACT_KINDS = frozenset(
         # The last attachment summary a session recorded (spec §8.4): a stop
         # re-reads it to keep an unchanged summary from being written twice.
         "corpus_summary",
+        # Runs whose intermediate work dirs were archived by `loom gc`: the
+        # frozen hashes stay the evidence, so a later projection reports the
+        # recorded outcome instead of invalidating a deliberate cleanup.
+        "workdir_pruned",
+        # A hypothesis moved to supported/refuted with the evidence that
+        # decided it (loom.corpus.service.update_hypothesis).
+        "corpus_hypothesis",
     }
 )
 

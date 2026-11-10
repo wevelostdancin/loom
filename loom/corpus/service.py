@@ -23,15 +23,21 @@ from loom.corpus.models import (
     canonical_payload,
 )
 from loom.corpus.store import SqliteCorpusStore
+from loom.execution.ledger import RunLedger
 from loom.server.store import SessionStore
 
 __all__ = [
+    "EVIDENCE_KINDS",
+    "HYPOTHESIS_STATUSES",
     "REL_CLAIM_PAPER",
+    "REL_HYPOTHESIS_EVIDENCE",
     "attach_algorithm",
     "attach_claim",
     "attach_entity",
     "attach_experiment_note",
     "attach_notebook_run",
+    "list_entities",
+    "update_hypothesis",
 ]
 
 #: Link relation of a claim to the paper it was read from.
@@ -204,6 +210,160 @@ def attach_experiment_note(
         step_id=step_id,
         audit=audit,
     )
+
+
+#: Relation of a hypothesis to the evidence that decided its status.
+REL_HYPOTHESIS_EVIDENCE = "hypothesis_evidence"
+
+#: Statuses a hypothesis can be moved to.
+HYPOTHESIS_STATUSES = frozenset({"open", "supported", "refuted"})
+
+#: Corpus kinds that can support or refute a hypothesis.
+EVIDENCE_KINDS = frozenset({"experiment_note", "claim", "algorithm"})
+
+
+def list_entities(
+    store: SessionStore,
+    *,
+    session_id: str | None = None,
+    topic_id: str | None = None,
+    kind: str | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """The corpus of one topic or session, newest last.
+
+    The agent needs to read its own research memory (which hypotheses are
+    still open, which algorithms it already saved) before proposing another
+    experiment; memory_search is a fuzzy lookup, this is the inventory.
+    """
+    corpus = SqliteCorpusStore(store)
+    if topic_id:
+        entities = corpus.by_topic(topic_id, kind=kind)
+    elif session_id:
+        entities = [
+            entity
+            for entity in corpus.by_session(session_id)
+            if kind is None or entity.kind == kind
+        ]
+    else:
+        entities = corpus.search("", kind=kind, limit=limit)
+    return [
+        {
+            "id": entity.id,
+            "kind": entity.kind,
+            "topic_id": entity.topic_id,
+            "session_id": entity.session_id,
+            "created_at": entity.created_at,
+            "payload": entity.payload,
+        }
+        for entity in entities[-max(1, int(limit)) :]
+    ]
+
+
+def _resolve_evidence(
+    store: SessionStore, evidence_ids: Sequence[str], session_id: str
+) -> list[dict[str, str]]:
+    """Every evidence id, proven to exist in the corpus or the run ledger.
+
+    A hypothesis that claims support by an id nobody can open is worse than an
+    open hypothesis: the status change is refused instead of recorded.
+
+    Raises:
+        ValidationError: An id is unknown, or its kind cannot be evidence.
+    """
+    corpus = SqliteCorpusStore(store)
+    ledger = RunLedger(store)
+    resolved: list[dict[str, str]] = []
+    for raw in evidence_ids:
+        value = str(raw).strip()
+        if not value:
+            continue
+        record = ledger.find(run_id=value)
+        if record is not None and record.session_id == session_id:
+            resolved.append({"id": value, "kind": "run"})
+            continue
+        entity = corpus.get(value)
+        if entity is None:
+            raise ValidationError(
+                f"evidence {value!r} does not exist in the corpus or the run ledger"
+            )
+        if entity.kind not in EVIDENCE_KINDS:
+            raise ValidationError(
+                f"evidence {value!r} is a {entity.kind}: only "
+                f"{', '.join(sorted(EVIDENCE_KINDS))} or a run id of this session"
+                " can support a hypothesis"
+            )
+        resolved.append({"id": value, "kind": entity.kind})
+    return resolved
+
+
+def update_hypothesis(
+    store: SessionStore,
+    hypothesis_id: str,
+    *,
+    status: str,
+    evidence_ids: Sequence[str] = (),
+    note: str | None = None,
+    session_id: str,
+    actor: str = "agent",
+) -> dict[str, Any]:
+    """Move a hypothesis to a status, with the evidence that justifies it.
+
+    A status other than open requires at least one evidence id: an experiment
+    note, a claim read from a paper, an algorithm artifact, or a run of this
+    session. The change, its links, the audit entry and the session fact commit
+    in one transaction, so a reader never sees a supported hypothesis without
+    the evidence behind it.
+
+    Raises:
+        ValidationError: Unknown hypothesis, unknown status, no evidence for a
+            supported/refuted status, or evidence that does not exist.
+    """
+    corpus = SqliteCorpusStore(store)
+    entity = corpus.get(hypothesis_id)
+    if entity is None or entity.kind != "hypothesis":
+        raise ValidationError(f"unknown hypothesis {hypothesis_id!r}")
+    if status not in HYPOTHESIS_STATUSES:
+        raise ValidationError(
+            f"unknown hypothesis status {status!r}: expected one of "
+            f"{', '.join(sorted(HYPOTHESIS_STATUSES))}"
+        )
+    evidence = _resolve_evidence(store, evidence_ids, session_id)
+    if status != "open" and not evidence:
+        raise ValidationError(
+            f"a {status} hypothesis needs at least one evidence id (experiment_note,"
+            " claim, algorithm or a run of this session)"
+        )
+    links = list(entity.payload.get("links") or ())
+    for item in evidence:
+        if item["id"] not in links:
+            links.append(item["id"])
+    payload = {**entity.payload, "status": status, "links": links}
+    if note is not None:
+        payload["note"] = note
+    with store.write_transaction():
+        corpus.update_payload(hypothesis_id, payload)
+        for item in evidence:
+            if item["kind"] != "run":
+                corpus.link(hypothesis_id, item["id"], REL_HYPOTHESIS_EVIDENCE)
+        store.add_audit(
+            actor,
+            "corpus.hypothesis",
+            session_id,
+            f"{hypothesis_id} -> {status} evidence={len(evidence)}",
+        )
+        store.set_fact(
+            session_id,
+            "corpus_hypothesis",
+            {"hypothesis_id": hypothesis_id, "status": status, "evidence": evidence},
+        )
+    return {
+        "hypothesis_id": hypothesis_id,
+        "status": status,
+        "evidence": evidence,
+        "links": links,
+        "note": note,
+    }
 
 
 def attach_notebook_run(

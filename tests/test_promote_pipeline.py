@@ -11,6 +11,7 @@ an honest draft with a warning saying what is missing.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Generator
 from pathlib import Path
@@ -21,13 +22,21 @@ import yaml
 from loom.agent.tools.base import ToolDispatcher, ToolRegistry
 from loom.agent.tools.promote import PROMOTION_REFUSED, PromoteTools
 from loom.corpus.models import Algorithm
-from loom.corpus.promote import PromoteError, approve_proposal, create_proposal, get_proposal
+from loom.corpus.promote import (
+    PromoteError,
+    approve_proposal,
+    create_proposal,
+    get_proposal,
+    list_proposals,
+)
 from loom.corpus.service import attach_algorithm
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import load_pipeline
 from loom.server.store import SessionStore
 
-SHA = "b" * 64
+#: The promoted code as the agent wrote it into the session workspace.
+SCRIPT_BODY = "nextflow.enable.dsl = 2\n\nworkflow { }\n"
+SHA = hashlib.sha256(SCRIPT_BODY.encode("utf-8")).hexdigest()
 ARTIFACT = "artifacts/maize_drought_score.py"
 #: The registry identity a pipeline promotion must name (an Algorithm carries none).
 PIPELINE_IDENTITY = {
@@ -75,7 +84,21 @@ def roots(tmp_path: Path) -> tuple[Path, Path]:
 
 
 @pytest.fixture()
-def algorithm(store: SessionStore) -> str:
+def workspace(tmp_path: Path) -> Path:
+    """The session workspace holding the algorithm code (the corpus path)."""
+    ws = tmp_path / "workspace"
+    (ws / "artifacts").mkdir(parents=True)
+    (ws / ARTIFACT).write_text(SCRIPT_BODY, encoding="utf-8")
+    return ws
+
+
+def _artifact_roots(roots: tuple[Path, Path]) -> tuple[Path, ...]:
+    """The roots an artifact resolves against, derived from the tmp layout."""
+    return (roots[1].parent / "workspace",)
+
+
+@pytest.fixture()
+def algorithm(store: SessionStore, workspace: Path) -> str:
     return attach_algorithm(
         store,
         Algorithm(
@@ -108,6 +131,7 @@ def _propose(
         session_id="s1",
         skills_root=skills,
         registry_root=pipelines,
+        artifact_roots=_artifact_roots(roots),
         **payload,
     )
 
@@ -119,6 +143,7 @@ def _approve(store: SessionStore, proposal: dict[str, object], roots: tuple[Path
         str(proposal["proposal_id"]),
         skills_root=roots[0],
         registry_root=roots[1],
+        artifact_roots=_artifact_roots(roots),
     )
     return Path(str(result["target_path"]))
 
@@ -184,6 +209,69 @@ def test_the_parameters_and_thresholds_reach_the_yaml(
     assert written["status"] == "approved"
     # The promoted code lands next to the manifest; the header names it.
     assert "main.nf" in path.read_text(encoding="utf-8")
+    assert (path.parent / "main.nf").read_text(encoding="utf-8") == SCRIPT_BODY
+
+
+def test_the_approval_reports_the_script_it_wrote(
+    store: SessionStore, algorithm: str, roots: tuple[Path, Path]
+) -> None:
+    proposal = _propose(store, algorithm, roots, **FULL_SPEC)
+
+    result = approve_proposal(
+        store,
+        str(proposal["proposal_id"]),
+        skills_root=roots[0],
+        registry_root=roots[1],
+        artifact_roots=_artifact_roots(roots),
+    )
+
+    assert result["script_path"] == str(Path(result["target_path"]).parent / "main.nf")
+    chain = result["provenance"]
+    assert chain["script"] == "main.nf"
+    assert chain["script_sha256"] == SHA
+
+
+def test_proposals_are_listed_for_the_approval_queue(
+    store: SessionStore, algorithm: str, roots: tuple[Path, Path]
+) -> None:
+    """The session panel reads the queue; an approved proposal leaves it."""
+    proposal = _propose(store, algorithm, roots, **FULL_SPEC)
+
+    pending = list_proposals(store, session_id="s1", status="pending")
+
+    assert [row.id for row in pending] == [proposal["proposal_id"]]
+    assert pending[0].as_dict()["name"] == "maize-drought-score"
+    assert pending[0].as_dict()["target"] == "pipeline"
+
+    _approve(store, proposal, roots)
+    assert list_proposals(store, session_id="s1", status="pending") == []
+
+
+def test_a_missing_artifact_refuses_the_proposal(
+    store: SessionStore, algorithm: str, roots: tuple[Path, Path]
+) -> None:
+    """A promotion whose code cannot be read is never put in front of a human."""
+    (roots[1].parent / "workspace" / ARTIFACT).unlink()
+
+    with pytest.raises(PromoteError):
+        _propose(store, algorithm, roots, **FULL_SPEC)
+
+    assert _promotion_rows(store) == 0
+
+
+def test_code_changed_after_the_proposal_refuses_the_approval(
+    store: SessionStore, algorithm: str, roots: tuple[Path, Path]
+) -> None:
+    """The human approves the reviewed bytes, never a file edited afterwards."""
+    proposal = _propose(store, algorithm, roots, **FULL_SPEC)
+    (roots[1].parent / "workspace" / ARTIFACT).write_text("changed\n", encoding="utf-8")
+
+    with pytest.raises(PromoteError):
+        _approve(store, proposal, roots)
+
+    assert not (roots[1] / "maize-drought-score").exists()
+    stored = get_proposal(store, str(proposal["proposal_id"]))
+    assert stored is not None and stored.status == "pending"
 
 
 def test_the_script_must_be_a_relative_nextflow_or_python_file(
@@ -317,6 +405,7 @@ def _tool(store: SessionStore, roots: tuple[Path, Path]) -> ToolRegistry:
         session_id="s1",
         skills_root=roots[0],
         registry_root=roots[1],
+        artifact_roots=_artifact_roots(roots),
     ).register(registry)
     return registry
 

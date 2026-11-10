@@ -116,6 +116,8 @@ class Hypothesis:
     text: str
     status: Literal["open", "supported", "refuted"] = "open"
     links: tuple[str, ...] = ()
+    #: One-line note recorded with the status change (what decided it).
+    note: str | None = None
 
 
 @dataclass(frozen=True)
