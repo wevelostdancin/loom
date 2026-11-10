@@ -19,6 +19,7 @@ from collections.abc import Callable
 from contextlib import redirect_stdout, suppress
 from dataclasses import dataclass, field
 from io import StringIO
+from pathlib import Path
 from typing import Any
 
 from loom.core.sandbox import (
@@ -69,9 +70,19 @@ class ExecutionContext:
     Contexts are fully isolated: variables and plots from one context are
     invisible to another (audit №2). ``execute()`` without a ``context``
     creates a one-shot context (backward compatibility for tests/CLI).
+
+    A context may run on another interpreter than this process — the python of
+    a conda/pixi prefix built by ``ensure_environment``. ``bind_interpreter``
+    sets it before the worker starts; a kernel that is already up keeps the
+    interpreter it started with (see the method).
     """
 
-    def __init__(self, sandbox_policy: SandboxPolicy | None = None) -> None:
+    def __init__(
+        self,
+        sandbox_policy: SandboxPolicy | None = None,
+        *,
+        interpreter: str | Path | None = None,
+    ) -> None:
         self.namespace: dict = {}
         self.plots: list[str] = []
         #: Set when an execution in this context timed out: its worker thread
@@ -79,6 +90,12 @@ class ExecutionContext:
         #: "poisoned" and reset before the next execution.
         self.poisoned: bool = False
         self.sandbox_policy = sandbox_policy or SandboxPolicy()
+        #: Interpreter the kernel runs on; None is this process's own python.
+        self.interpreter: Path | None = (
+            Path(interpreter).expanduser().resolve(strict=False) if interpreter else None
+        )
+        #: The environment name the interpreter came from (messages only).
+        self.env_label: str | None = None
         self._sandbox: SandboxedPython | DockerExecutor | None = None
 
     def sandbox(self) -> SandboxedPython | DockerExecutor:
@@ -91,8 +108,60 @@ class ExecutionContext:
             if self.sandbox_policy.backend == "container":
                 self._sandbox = DockerExecutor(self.sandbox_policy)
             else:
-                self._sandbox = SandboxedPython(self.sandbox_policy)
+                self._sandbox = SandboxedPython(self.sandbox_policy, interpreter=self.interpreter)
         return self._sandbox
+
+    def bind_interpreter(
+        self, interpreter: str | Path | None, *, label: str | None = None
+    ) -> str | None:
+        """Point the kernel at an interpreter before its first execution.
+
+        One kernel serves the whole session (run_python and the notebook cells
+        share it), so switching interpreters after it started would silently
+        throw away every variable the agent already defined. This refuses that
+        and says why; the interpreter is only chosen while no worker is up
+        (a worker killed by a timeout counts as gone — its namespace went with
+        it).
+
+        Args:
+            interpreter: Path of the interpreter to run the kernel on; None is
+                this process's own python.
+            label: Environment name for the error message and the summary.
+
+        Returns:
+            None when the kernel now runs on ``interpreter``, else the error
+            to hand back to the model (nothing was restarted).
+        """
+        target = Path(interpreter).expanduser().resolve(strict=False) if interpreter else None
+        if target == self.interpreter:
+            if label is not None:
+                self.env_label = label
+            return None
+        current = self.env_label or (
+            "the base interpreter" if self.interpreter is None else str(self.interpreter)
+        )
+        requested = label or str(target)
+        if self._sandbox is not None:
+            return (
+                f"this session kernel already runs on {current}: switching it to {requested} "
+                "would lose every variable it holds, so nothing was restarted. Start a new "
+                "session for that environment, or run its python through bash with env=<name>"
+            )
+        if not self.sandbox_policy.enabled:
+            return (
+                "the sandbox is disabled (LOOM_SANDBOX=0), so code runs in this process and "
+                f"cannot use the interpreter of {requested}; enable the sandbox, or run that "
+                "environment through bash with env=<name>"
+            )
+        if target is not None and self.sandbox_policy.backend != "process":
+            return (
+                f"the {self.sandbox_policy.backend} sandbox backend runs code in its own image, "
+                f"so the interpreter of {requested} is not reachable there; use the process "
+                "backend, or run that environment through bash with env=<name>"
+            )
+        self.interpreter = target
+        self.env_label = label
+        return None
 
     def set_sandbox_policy(self, policy: SandboxPolicy) -> None:
         """Attach a policy before the first execution starts a worker."""

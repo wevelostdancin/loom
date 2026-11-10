@@ -9,6 +9,7 @@ a kernel process, a network or a writable path outside the session workspace.
 from __future__ import annotations
 
 import hashlib
+import sys
 import time
 from collections.abc import Callable, Generator
 from pathlib import Path
@@ -35,12 +36,41 @@ def store(tmp_path: Path) -> Generator[SessionStore, None, None]:
     session_store.close()
 
 
+def make_env(
+    env_root: Path,
+    name: str = "env-test",
+    *,
+    python: bool = True,
+    marker: str | None = None,
+) -> Path:
+    """A conda-shaped prefix: <env_root>/<name>/bin/python.
+
+    A real prefix has its own python; a test cannot install one, so the binary
+    is a wrapper that hands over to this interpreter and exports marker, which
+    is how a kernel test sees which prefix started the kernel.
+    """
+    env_dir = env_root / name
+    (env_dir / "bin").mkdir(parents=True)
+    if python:
+        binary = env_dir / "bin" / "python"
+        if marker is None:
+            binary.symlink_to(sys.executable)
+        else:
+            binary.write_text(
+                f'#!/bin/sh\nLOOM_TEST_KERNEL_ENV={marker} exec {sys.executable} "$@"\n',
+                encoding="utf-8",
+            )
+            binary.chmod(0o755)
+    return env_dir
+
+
 def make_tools(
     tmp_path: Path,
     *,
     store: SessionStore | None = None,
     timeout_s: float = 60,
     factory: Callable[[], ExecutionContext] | None = None,
+    env_root: Path | None = None,
 ) -> NotebookTools:
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
@@ -58,6 +88,7 @@ def make_tools(
         session_id="s1",
         budget=Budget(max_wall_minutes=10),
         timeout_s=timeout_s,
+        env_root=env_root,
     )
     assert {name: registry.get(name).effect.value for name in registry.all()} == {
         "notebook_create": "compute",
@@ -146,6 +177,8 @@ def test_run_executes_cells_and_stores_outputs(tmp_path: Path, store: SessionSto
     assert result.run_id
     assert result.artifacts
     assert "value 4" in result.output
+    # Backward compatibility: a run that drew nothing has no images.
+    assert result.images == ()
 
     nb = nbformat.read(notebook_path(tmp_path), as_version=4)
     outputs = nb.cells[0].outputs
@@ -256,6 +289,17 @@ def test_run_saves_figures_as_display_data(tmp_path: Path, store: SessionStore) 
     assert images
     read = tools.read({"path": "lab.ipynb"})
     assert "image/png" in read.output
+
+    # The record keeps the figure inline; the model needs a file it can look
+    # at, so the same run reports the saved image next to the notebook.
+    assert len(result.images) == 1
+    image = result.images[0]
+    assert image.media_type == "image/png"
+    assert not Path(image.path).is_absolute()
+    written = tmp_path / "workspace" / image.path
+    assert written.is_file()
+    assert written.read_bytes().startswith(b"\x89PNG")
+    assert (image.width or 0) > 0 and (image.height or 0) > 0
 
 
 def test_magics_sh_and_pip_disabled(tmp_path: Path, store: SessionStore) -> None:
@@ -503,6 +547,80 @@ def test_a_real_timeout_is_still_a_timeout(tmp_path: Path, store: SessionStore) 
     errors = [output for output in nb.cells[0].outputs if output.output_type == "error"]
     assert errors
     assert errors[0].ename == "TimeoutError"
+
+
+# -- env=<name>: the notebook kernel on an ensure_environment prefix ----------
+
+
+def test_run_env_uses_the_environment_python(tmp_path: Path, store: SessionStore) -> None:
+    env_root = tmp_path / "envs"
+    make_env(env_root, marker="env-test")
+    tools = make_tools(tmp_path, store=store, env_root=env_root)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit(
+        {
+            "path": "lab.ipynb",
+            "op": "add",
+            "source": "import os\nprint(os.environ.get('LOOM_TEST_KERNEL_ENV'))",
+        }
+    )
+
+    result = tools.run_notebook({"path": "lab.ipynb", "env": "env-test"})
+
+    assert result.ok, result.error
+    assert "env-test" in result.output
+
+
+def test_run_env_without_python_is_refused(tmp_path: Path, store: SessionStore) -> None:
+    """An environment without a python never silently runs on the base one."""
+    env_root = tmp_path / "envs"
+    make_env(env_root, "env-empty", python=False)
+    tools = make_tools(tmp_path, store=store, env_root=env_root)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "print('never')"})
+
+    result = tools.run_notebook({"path": "lab.ipynb", "env": "env-empty"})
+
+    assert not result.ok
+    assert result.error_code == "environment_has_no_python"
+    assert "no python" in (result.error or "")
+    # Nothing ran: the notebook carries no outputs.
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    assert all(not cell.get("outputs") for cell in nb.cells)
+
+
+def test_run_env_without_an_environment_root_says_so(tmp_path: Path, store: SessionStore) -> None:
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "print('never')"})
+
+    result = tools.run_notebook({"path": "lab.ipynb", "env": "env-test"})
+
+    assert not result.ok
+    assert "no environment root" in (result.error or "")
+
+
+def test_a_second_environment_never_restarts_the_notebook_kernel(
+    tmp_path: Path, store: SessionStore
+) -> None:
+    """One kernel per notebook: env is chosen once, and the cells keep their names."""
+    env_root = tmp_path / "envs"
+    make_env(env_root, "env-a", marker="env-a")
+    make_env(env_root, "env-b", marker="env-b")
+    tools = make_tools(tmp_path, store=store, env_root=env_root)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "kept = 41"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "print(kept + 1)"})
+
+    assert tools.run_notebook({"path": "lab.ipynb", "cell_index": 0, "env": "env-a"}).ok
+    refused = tools.run_notebook({"path": "lab.ipynb", "cell_index": 1, "env": "env-b"})
+    kept = tools.run_notebook({"path": "lab.ipynb", "cell_index": 1})
+
+    assert not refused.ok
+    assert refused.error_code == "environment_kernel_conflict"
+    assert "env-a" in (refused.error or "")
+    assert kept.ok, kept.error
+    assert "42" in kept.output
 
 
 def test_a_failed_cell_leaves_no_helper_names_in_the_namespace(

@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import ast
 import atexit
+import base64
+import binascii
 import hashlib
 import logging
 import math
@@ -32,15 +34,22 @@ from typing import Any, Literal
 
 import nbformat
 from nbclient import NotebookClient
+from pydantic import Field
 
 from loom.agent.budget import Budget
 from loom.agent.tools.base import (
     TOOL_ERROR,
+    ImageRef,
     ToolArgs,
     ToolEffect,
     ToolRegistry,
     ToolResult,
     ToolSpec,
+)
+from loom.agent.tools.code import (
+    ENVIRONMENT_KERNEL_CONFLICT,
+    resolve_kernel_environment,
+    write_plot,
 )
 from loom.core.execution import ExecutionContext, ExecutionResult, execute
 from loom.corpus.service import attach_notebook_run
@@ -82,7 +91,15 @@ _MAGIC = re.compile(r"^\s*(%{1,2}[\w.]+|!\S+)", re.MULTILINE)
 
 
 class _NotebookError(ValueError):
-    """A notebook operation the tool answers as a result, never as a raise."""
+    """A notebook operation the tool answers as a result, never as a raise.
+
+    ``code`` is the machine-readable reason when the failure has one (an
+    environment that cannot run a kernel), so the caller sees more than text.
+    """
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class NotebookCreateArgs(ToolArgs):
@@ -114,6 +131,16 @@ class NotebookRunArgs(ToolArgs):
 
     path: str
     cell_index: int | None = None
+    env: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description=(
+            "Optional ensure_environment name: run the cells on that environment's python "
+            "instead of the base interpreter. The session kernel is chosen once; a kernel "
+            "already up on another interpreter is an error, not a silent restart."
+        ),
+    )
 
 
 def _clip(text: str, limit: int) -> str:
@@ -466,9 +493,13 @@ class NotebookTools:
         budget: Budget | Callable[[], Budget | None] | None = None,
         timeout_s: float = DEFAULT_CELL_TIMEOUT_S,
         prepare: Callable[[], str | None] | None = None,
+        env_root: str | Path | None = None,
     ) -> None:
         self._workspace = Path(workspace).resolve()
         self._sandbox_factory = sandbox_factory
+        # Where ensure_environment puts its prefixes; a notebook_run with
+        # env=<name> runs its cells on that prefix's python.
+        self._env_root = Path(env_root).expanduser() if env_root is not None else None
         # The session kernel's bootstrap (the PTC tools.* namespace). It runs
         # once, before the first cell, so a notebook can call tools.<name>()
         # without a run_python happening first.
@@ -481,6 +512,8 @@ class NotebookTools:
         self._budget = budget
         self._timeout_s = max(1.0, float(timeout_s))
         self._contexts: dict[Path, ExecutionContext] = {}
+        # Monotonic across runs: a saved figure is a frozen artifact too.
+        self._figure_index = 0
         if registry is not None:
             self.register(registry)
 
@@ -530,8 +563,10 @@ class NotebookTools:
                 description=(
                     "Execute one code cell (cell_index) or the whole notebook in the sandbox "
                     "and write stdout, tables and figures back into the .ipynb; the executed "
-                    "notebook is stored as an artifact and attached to the corpus. Kernel "
-                    "magics (%pip, %sh, !cmd) are disabled."
+                    "notebook is stored as an artifact and attached to the corpus, and the "
+                    "figures come back as images. Cells run on the base environment, or on "
+                    "an ensure_environment prefix when env=<name> names one. Kernel magics "
+                    "(%pip, %sh, !cmd) are disabled."
                 ),
                 effect=ToolEffect.COMPUTE,
                 args_model=NotebookRunArgs,
@@ -566,7 +601,7 @@ class NotebookTools:
         try:
             return handler(args)
         except _NotebookError as exc:
-            return ToolResult(ok=False, error=str(exc), error_code=TOOL_ERROR)
+            return ToolResult(ok=False, error=str(exc), error_code=exc.code or TOOL_ERROR)
         except Exception as exc:  # the tool contract: never raise
             logger.exception("notebook tool failed")
             return ToolResult(ok=False, error=f"notebook tool failed: {exc}", error_code=TOOL_ERROR)
@@ -700,7 +735,7 @@ class NotebookTools:
             )
         self._reject_magics(notebook, indexes)
 
-        context = self._context(path)
+        context = self._context(path, args.get("env"))
         timeout_s = self._timeout()
         # One run, one deadline: every cell gets what is left of it, so a
         # notebook of N cells cannot burn N times the session's wall clock.
@@ -736,6 +771,7 @@ class NotebookTools:
         ).strip()
         results = len(self._outputs(notebook, indexes, "execute_result"))
         figures = len(self._outputs(notebook, indexes, "display_data"))
+        images = self._save_figures(notebook, indexes)
         attached: tuple[str, ...] = ()
         attach_error: str | None = None
         if stdout or results or figures or errors:
@@ -780,6 +816,7 @@ class NotebookTools:
                 "attach_error": attach_error,
             },
             artifacts=(artifact_key,),
+            images=images,
             run_id=run_id,
         )
 
@@ -824,11 +861,56 @@ class NotebookTools:
             result = replace(result, output=output)
         return _CellRun(result, display, stderr)
 
-    def _context(self, path: Path) -> ExecutionContext:
+    def _save_figures(self, notebook: Any, indexes: list[int]) -> tuple[ImageRef, ...]:
+        """The PNG figures this run drew, as files the model can be shown.
+
+        The notebook keeps them inline (that is the durable record); the model
+        needs a file it can look at, so each figure is also written into
+        <workspace>/plots. A notebook that drew nothing returns no images.
+        """
+        images: list[ImageRef] = []
+        for index in indexes:
+            for output in notebook.cells[index].get("outputs") or []:
+                if output.get("output_type") != "display_data":
+                    continue
+                data = output.get("data") or {}
+                payload_text = data.get("image/png")
+                if not payload_text:
+                    continue
+                try:
+                    payload = base64.b64decode(_png_payload(str(payload_text)), validate=True)
+                except (binascii.Error, ValueError):
+                    continue
+                image, self._figure_index = write_plot(
+                    self._workspace, "figure", self._figure_index + 1, payload
+                )
+                images.append(image)
+        return tuple(images)
+
+    def _context(self, path: Path, env: object = None) -> ExecutionContext:
+        """The notebook's kernel, bound to env=<name> before its first cell.
+
+        The binding comes before the bootstrap: that bootstrap is code the
+        kernel runs, and it would start the worker on the wrong interpreter.
+        """
         context = self._contexts.get(path)
+        created = context is None
         if context is None:
             context = self._sandbox_factory()
             self._contexts[path] = context
+        python, error_code, error = resolve_kernel_environment(self._env_root, env)
+        if error is not None:
+            if created:
+                # Nothing ran on it: do not keep a kernel the run refused.
+                self._contexts.pop(path, None)
+            raise _NotebookError(f"notebook_run: {error}", code=error_code)
+        if python is not None:
+            conflict = context.bind_interpreter(python, label=str(env or "").strip())
+            if conflict is not None:
+                if created:
+                    self._contexts.pop(path, None)
+                raise _NotebookError(f"notebook_run: {conflict}", code=ENVIRONMENT_KERNEL_CONFLICT)
+        if created:
             self._ensure_prepared()
         if self._prepare_error is not None:
             raise _NotebookError(

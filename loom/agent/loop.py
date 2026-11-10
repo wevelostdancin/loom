@@ -216,6 +216,9 @@ def run_loop(
     steer: Callable[[], Sequence[str]] | None = None,
     dispatcher: ToolDispatcher | None = None,
     on_message: Callable[[Sequence[TranscriptEntry]], None] | None = None,
+    #: Pictures a tool answer drew (ImageRef, workspace-relative). The caller
+    #: resolves them and hands them to the provider on the next call.
+    on_tool_images: Callable[[str, Sequence[Any]], None] | None = None,
     before_tool: Callable[[ModelDecision], None] | None = None,
     on_state: Callable[[LoopState], None] | None = None,
     spill: Callable[[str, str], str] | None = None,
@@ -364,6 +367,10 @@ def run_loop(
                 result, call.tool, spill=spill, default_chars=tool_result_chars
             )
         budget.charge_tool_call()
+        if result.images and on_tool_images is not None and call.tool_call_id:
+            # The picture is the observation for a plotting call: the model must
+            # see the plot, not only the sentence "1 plot(s)".
+            on_tool_images(call.tool_call_id, result.images)
         observation = result.observation
         # Durable before the next provider call: a crash after the side effect
         # leaves an answered call, and a crash before it leaves an unanswered

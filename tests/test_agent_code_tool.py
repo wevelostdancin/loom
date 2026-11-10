@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -14,17 +15,47 @@ from loom.agent.tools.code import CodeTools
 from loom.core.sandbox import SandboxPolicy
 
 
-def make_tools(tmp_path: Path) -> CodeTools:
+def make_tools(tmp_path: Path, *, env_root: Path | None = None) -> CodeTools:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     tools = CodeTools(
         policy=SandboxPolicy(read_roots=(tmp_path,), workspace=workspace),
         workspace=workspace,
+        env_root=env_root,
     )
     registry = ToolRegistry()
     tools.register(registry)
     assert registry.get("run_python").effect.value == "compute"
     return tools
+
+
+def make_env(
+    env_root: Path,
+    name: str = "env-test",
+    *,
+    python: bool = True,
+    marker: str | None = None,
+) -> Path:
+    """A conda-shaped prefix: <env_root>/<name>/bin/python.
+
+    A real prefix has its own python; a test cannot install one, so the binary
+    is a wrapper that hands over to this interpreter. marker is exported by
+    that wrapper: it is how a kernel test tells two prefixes apart when both
+    end up in the same interpreter.
+    """
+    env_dir = env_root / name
+    (env_dir / "bin").mkdir(parents=True)
+    if python:
+        binary = env_dir / "bin" / "python"
+        if marker is None:
+            binary.symlink_to(sys.executable)
+        else:
+            binary.write_text(
+                f'#!/bin/sh\nLOOM_TEST_KERNEL_ENV={marker} exec {sys.executable} "$@"\n',
+                encoding="utf-8",
+            )
+            binary.chmod(0o755)
+    return env_dir
 
 
 def test_run_python_returns_stdout(tmp_path: Path) -> None:
@@ -79,6 +110,138 @@ def test_two_calls_never_overwrite_each_others_plots(tmp_path: Path) -> None:
     assert set(first.artifacts).isdisjoint(second.artifacts)
     for name in first.artifacts + second.artifacts:
         assert (tmp_path / "workspace" / name).exists(), name
+
+
+def test_a_plot_comes_back_as_an_image(tmp_path: Path) -> None:
+    """The model sees the figure, not just the sentence "1 plot(s)".
+
+    run_python saved the PNG and reported a count; an agent cannot look at a
+    count. The result carries the file it may be shown, and the artifact path
+    still points at the same bytes.
+    """
+    pytest.importorskip("matplotlib")
+    tools = make_tools(tmp_path)
+    code = (
+        "import matplotlib\nmatplotlib.use('Agg')\n"
+        "import matplotlib.pyplot as plt\n"
+        "plt.figure()\nplt.plot([1, 2], [1, 4])\nplt.show()\n"
+    )
+    try:
+        result = tools.run({"code": code})
+    finally:
+        tools.close()
+
+    assert result.ok, result.error
+    assert len(result.images) == 1
+    image = result.images[0]
+    assert image.media_type == "image/png"
+    assert not Path(image.path).is_absolute()
+    written = tmp_path / "workspace" / image.path
+    assert written.is_file()
+    assert written.read_bytes().startswith(b"\x89PNG")
+    assert (image.width or 0) > 0 and (image.height or 0) > 0
+    assert result.artifacts == (image.path,)
+    assert "1 plot(s)" in result.summary
+
+
+def test_a_run_without_plots_has_no_images(tmp_path: Path) -> None:
+    """Backward compatibility: images is empty unless a figure was drawn."""
+    tools = make_tools(tmp_path)
+    try:
+        result = tools.run({"code": "print('no figure here')"})
+    finally:
+        tools.close()
+    assert result.ok
+    assert result.images == ()
+
+
+# -- env=<name>: the kernel runs on an ensure_environment prefix ------------
+
+
+def test_env_runs_the_kernel_on_the_environment_python(tmp_path: Path) -> None:
+    env_root = tmp_path / "envs"
+    env_dir = make_env(env_root, marker="env-test")
+    tools = make_tools(tmp_path, env_root=env_root)
+    try:
+        result = tools.run(
+            {
+                "code": "import os\nprint(os.environ.get('LOOM_TEST_KERNEL_ENV'))",
+                "env": "env-test",
+            }
+        )
+        bound = tools.execution_context().interpreter
+    finally:
+        tools.close()
+
+    assert result.ok, result.error
+    # The kernel was started on the prefix's python, and that process is the
+    # one that answered (the marker comes from its wrapper).
+    assert bound == (env_dir / "bin" / "python").resolve()
+    assert "env-test" in result.output
+
+
+def test_an_environment_without_python_is_refused(tmp_path: Path) -> None:
+    """No silent fallback to the base interpreter: the packages would be gone."""
+    env_root = tmp_path / "envs"
+    make_env(env_root, "env-empty", python=False)
+    tools = make_tools(tmp_path, env_root=env_root)
+    try:
+        result = tools.run({"code": "print(1)", "env": "env-empty"})
+    finally:
+        tools.close()
+
+    assert not result.ok
+    assert result.error_code == "environment_has_no_python"
+    assert "no python" in (result.error or "")
+
+
+def test_an_unknown_environment_is_refused(tmp_path: Path) -> None:
+    env_root = tmp_path / "envs"
+    env_root.mkdir()
+    tools = make_tools(tmp_path, env_root=env_root)
+    try:
+        result = tools.run({"code": "print(1)", "env": "env-nope"})
+    finally:
+        tools.close()
+
+    assert not result.ok
+    assert result.error_code == "environment_not_found"
+    assert "env-nope" in (result.error or "")
+
+
+def test_env_without_an_environment_root_says_so(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
+    try:
+        result = tools.run({"code": "print(1)", "env": "env-test"})
+    finally:
+        tools.close()
+
+    assert not result.ok
+    assert "no environment root" in (result.error or "")
+
+
+def test_a_second_environment_never_restarts_the_kernel(tmp_path: Path) -> None:
+    """One kernel per session: switching env would drop every variable.
+
+    The refusal names the kernel that is up, and the namespace it protects is
+    still there afterwards — that is the whole point of refusing.
+    """
+    env_root = tmp_path / "envs"
+    make_env(env_root, "env-a", marker="env-a")
+    make_env(env_root, "env-b", marker="env-b")
+    tools = make_tools(tmp_path, env_root=env_root)
+    try:
+        assert tools.run({"code": "kept = 41", "env": "env-a"}).ok
+        refused = tools.run({"code": "print(1)", "env": "env-b"})
+        kept = tools.run({"code": "print(kept + 1)"})
+    finally:
+        tools.close()
+
+    assert not refused.ok
+    assert refused.error_code == "environment_kernel_conflict"
+    assert "env-a" in (refused.error or "")
+    assert kept.ok, kept.error
+    assert "42" in kept.output
 
 
 def test_empty_code_is_rejected(tmp_path: Path) -> None:

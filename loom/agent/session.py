@@ -155,6 +155,23 @@ def run_agent_session(
             },
         )
 
+    def report_images(call_id: str, images: Sequence[Any]) -> None:
+        """Hand the plots a tool drew to the decider, resolved against the workspace.
+
+        The loop reports workspace-relative paths (that is what the files tool
+        reads); the provider needs a real file, so the session resolves them
+        here. A decider that cannot carry images (a test double, a scripted one)
+        simply does not implement remember_images.
+        """
+        remember = getattr(decider, "remember_images", None)
+        if remember is None:
+            return
+        resolved = tuple(
+            (str((workspace / str(image.path)).resolve()), str(image.media_type))
+            for image in images
+        )
+        remember(call_id, resolved)
+
     return run_loop(
         decide=decider,
         registry=tools,
@@ -166,6 +183,7 @@ def run_agent_session(
         should_stop=should_stop,
         steer=steer,
         on_message=on_message,
+        on_tool_images=report_images,
         on_state=on_state,
         before_tool=before_tool,
         spill=spill,

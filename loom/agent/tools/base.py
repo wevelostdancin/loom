@@ -19,6 +19,7 @@ __all__ = [
     "EFFECT_NOT_ALLOWED",
     "INVALID_ARGUMENTS",
     "TOOL_ERROR",
+    "ImageRef",
     "ToolArgs",
     "ToolDispatcher",
     "ToolEffect",
@@ -57,13 +58,30 @@ class ToolArgs(BaseModel):
 
 
 @dataclass(frozen=True)
+class ImageRef:
+    """One image a tool produced, as a file inside the session workspace.
+
+    A tool that draws a plot saves it and says where: the provider can then
+    hand the model the picture itself instead of the sentence "1 plot(s)".
+    The path is workspace-relative (POSIX), so the files tool reads it too;
+    the size is what the file header says, when it is a PNG.
+    """
+
+    path: str
+    media_type: str = "image/png"
+    width: int | None = None
+    height: int | None = None
+
+
+@dataclass(frozen=True)
 class ToolResult:
     """What one tool call produced.
 
     output stays the model-facing text for compatibility. summary, data, run_id,
     error_code and full_output are additive structured facts: the provider sees
     the summary plus a reference to the full output instead of a giant dump, and
-    the journal records the machine facts.
+    the journal records the machine facts. images carries the plots a call drew
+    (empty for every tool that draws nothing).
     """
 
     ok: bool
@@ -75,6 +93,7 @@ class ToolResult:
     error_code: str | None = None
     error: str | None = None
     full_output: str | None = None
+    images: tuple[ImageRef, ...] = ()
 
     @property
     def observation(self) -> str:

@@ -20,13 +20,17 @@ from __future__ import annotations
 
 import base64
 import binascii
+import struct
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from pydantic import Field
+
 from loom.agent.policy import EffectPolicy, PolicyDecision
 from loom.agent.tools.base import (
+    ImageRef,
     ToolArgs,
     ToolDispatcher,
     ToolEffect,
@@ -34,18 +38,119 @@ from loom.agent.tools.base import (
     ToolResult,
     ToolSpec,
 )
+from loom.agent.tools.environments import (
+    ENVIRONMENT_NOT_FOUND,
+    environment_prefix,
+    resolve_env_argument,
+)
 from loom.core.execution import ExecutionContext, run_python_repl
 from loom.core.sandbox import SandboxPolicy
 from loom.execution.ptc_bridge import ToolBridge
 
-__all__ = ["CodeTools", "RunPythonArgs"]
+__all__ = [
+    "ENVIRONMENT_HAS_NO_PYTHON",
+    "ENVIRONMENT_KERNEL_CONFLICT",
+    "CodeTools",
+    "RunPythonArgs",
+    "png_dimensions",
+    "resolve_kernel_environment",
+    "write_plot",
+]
 
 _MAX_CODE_CHARS = 200_000
+
+#: The environment exists, but its prefix holds no python to run a kernel on.
+ENVIRONMENT_HAS_NO_PYTHON = "environment_has_no_python"
+#: The session kernel is already up on another interpreter (never restarted).
+ENVIRONMENT_KERNEL_CONFLICT = "environment_kernel_conflict"
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def resolve_kernel_environment(
+    env_root: str | Path | None, raw: object
+) -> tuple[str | None, str | None, str | None]:
+    """The (python, error_code, error) of a kernel env=<name> argument.
+
+    Shared by run_python and notebook_run so both accept and refuse the same
+    names: an empty argument means the base interpreter, an unknown name is
+    the refusal bash and run_tool already give, and an environment without a
+    python is its own error. A kernel never falls back to the base
+    interpreter behind the agent's back: the packages it asked for would
+    silently not be there.
+    """
+    name = str(raw or "").strip()
+    if not name:
+        return None, None, None
+    env_dir, error = resolve_env_argument(env_root, name)
+    if error is not None:
+        return None, ENVIRONMENT_NOT_FOUND, error
+    if env_dir is None:
+        return None, None, None
+    try:
+        prefix = environment_prefix(env_dir)
+    except ValueError as exc:
+        return None, ENVIRONMENT_HAS_NO_PYTHON, f"environment {env_dir.name!r}: {exc}"
+    for candidate in ("python", "python3"):
+        binary = prefix / "bin" / candidate
+        if binary.is_file():
+            return str(binary), None, None
+    return (
+        None,
+        ENVIRONMENT_HAS_NO_PYTHON,
+        f"environment {env_dir.name!r} has no python in {prefix / 'bin'}: add python to "
+        "its package set with ensure_environment, or run it through bash with env=<name>",
+    )
+
+
+def png_dimensions(payload: bytes) -> tuple[int, int] | None:
+    """The (width, height) an IHDR chunk declares, or None for other bytes."""
+    if len(payload) < 24 or not payload.startswith(_PNG_SIGNATURE) or payload[12:16] != b"IHDR":
+        return None
+    width, height = struct.unpack(">II", payload[16:24])
+    return width, height
+
+
+def write_plot(workspace: Path, stem: str, index: int, payload: bytes) -> tuple[ImageRef, int]:
+    """Write one PNG into <workspace>/plots and describe it for the model.
+
+    The index never resets and never reuses a name (an earlier ToolResult's
+    reference must keep pointing at its own file), so a name a previous
+    session left in the workspace is skipped. Returns the image and the
+    index actually used.
+    """
+    directory = workspace / "plots"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{stem}-{index}.png"
+    while path.exists():
+        index += 1
+        path = directory / f"{stem}-{index}.png"
+    path.write_bytes(payload)
+    size = png_dimensions(payload)
+    return (
+        ImageRef(
+            path=path.relative_to(workspace).as_posix(),
+            media_type="image/png",
+            width=size[0] if size else None,
+            height=size[1] if size else None,
+        ),
+        index,
+    )
 
 
 class RunPythonArgs(ToolArgs):
     code: str
     timeout_s: int = 120
+    env: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description=(
+            "Optional ensure_environment name: run this code on that environment's python "
+            "instead of the base interpreter. The session kernel starts on it and keeps it; "
+            "a kernel already up on another interpreter is an error, not a silent restart."
+        ),
+    )
 
 
 class CodeTools:
@@ -64,9 +169,13 @@ class CodeTools:
             Callable[[str, Mapping[str, Any], str | None, PolicyDecision], bool] | None
         ) = None,
         context: ExecutionContext | None = None,
+        env_root: str | Path | None = None,
     ) -> None:
         self._policy = policy
         self._workspace = Path(workspace).resolve()
+        # Where ensure_environment puts its prefixes; without it env=<name>
+        # has nothing to resolve and says so instead of using the base python.
+        self._env_root = Path(env_root).expanduser() if env_root is not None else None
         # A shared context is the session kernel: run_python and the notebook
         # cells then see one namespace, and the notebook can call tools.<name>()
         # installed by the bridge. Without one, this tool owns its REPL.
@@ -100,10 +209,11 @@ class CodeTools:
                 name="run_python",
                 description=(
                     "Run Python in the session sandbox (pandas/numpy/matplotlib available; "
-                    "this REPL runs on the base environment - to use a package set from "
-                    "ensure_environment, run its python through bash with env=<name>). "
+                    "the kernel runs on the base environment, or on the python of an "
+                    "ensure_environment prefix when env=<name> names one). "
                     "Read the selected data and mounted roots; write only inside the session "
-                    "workspace; no network, no subprocesses. Variables persist between calls."
+                    "workspace; no network, no subprocesses. Variables persist between calls, "
+                    "and the figures the code draws come back as images."
                     + (
                         " Other agent tools are callable from inside the code as "
                         "tools.<name>(**kwargs), each returning the tool's observation."
@@ -121,6 +231,25 @@ class CodeTools:
         if self._context is None:
             self._context = ExecutionContext(self._policy)
         return self._context
+
+    def _bind_env(self, raw: object) -> ToolResult | None:
+        """Run the session kernel on env=<name>, or answer the refusal.
+
+        The kernel is chosen once per session: a second, different env is an
+        error rather than a restart that would drop the variables the agent
+        already holds (see ExecutionContext.bind_interpreter).
+        """
+        python, error_code, error = resolve_kernel_environment(self._env_root, raw)
+        if error is not None:
+            return ToolResult(ok=False, error_code=error_code, error=f"run_python: {error}")
+        if python is None:
+            return None
+        conflict = self._repl().bind_interpreter(python, label=str(raw or "").strip())
+        if conflict is not None:
+            return ToolResult(
+                ok=False, error_code=ENVIRONMENT_KERNEL_CONFLICT, error=f"run_python: {conflict}"
+            )
+        return None
 
     def execution_context(self) -> ExecutionContext:
         """The namespace this tool runs in (shared with the notebook kernel)."""
@@ -151,28 +280,35 @@ class CodeTools:
         if len(code) > _MAX_CODE_CHARS:
             return ToolResult(ok=False, error=f"code is longer than {_MAX_CODE_CHARS} characters")
         timeout_s = max(5, min(int(args.get("timeout_s") or 120), 600))
+        env_error = self._bind_env(args.get("env"))
+        if env_error is not None:
+            return env_error
         context = self._repl()
         bridge_error = self.prepare()
         if bridge_error is not None:
             return ToolResult(ok=False, error=f"tool bridge unavailable: {bridge_error}")
         output = run_python_repl(code, context=context, timeout_s=timeout_s)
-        artifacts = self._save_plots(context)
+        images = self._save_plots(context)
         failed = output.startswith(("Error:", "ERROR:"))
         return ToolResult(
             ok=not failed,
             output=output,
             summary=(
                 f"run_python: {len(output)} characters"
-                + (f", {len(artifacts)} plot(s)" if artifacts else "")
+                + (f", {len(images)} plot(s)" if images else "")
             ),
-            artifacts=tuple(artifacts),
+            artifacts=tuple(image.path for image in images),
+            images=tuple(images),
             error=output if failed else None,
         )
 
-    def _save_plots(self, context: ExecutionContext) -> list[str]:
-        """Write captured base64 PNGs into the workspace and clear the buffer."""
-        saved: list[str] = []
-        directory = self._workspace / "plots"
+    def _save_plots(self, context: ExecutionContext) -> list[ImageRef]:
+        """Write captured base64 PNGs into the workspace and clear the buffer.
+
+        A saved plot is both an artifact and an image: the model gets the file
+        it can be shown, not just the sentence "1 plot(s)".
+        """
+        images: list[ImageRef] = []
         for data in context.plots:
             prefix = "data:image/png;base64,"
             if not data.startswith(prefix):
@@ -181,18 +317,12 @@ class CodeTools:
                 payload = base64.b64decode(data[len(prefix) :], validate=True)
             except (binascii.Error, ValueError):
                 continue
-            directory.mkdir(parents=True, exist_ok=True)
-            # The index never resets and never reuses a name: an earlier
-            # ToolResult's reference must keep pointing at its own file.
-            self._plot_index += 1
-            path = directory / f"plot-{self._plot_index}.png"
-            while path.exists():
-                self._plot_index += 1
-                path = directory / f"plot-{self._plot_index}.png"
-            path.write_bytes(payload)
-            saved.append(path.relative_to(self._workspace).as_posix())
+            image, self._plot_index = write_plot(
+                self._workspace, "plot", self._plot_index + 1, payload
+            )
+            images.append(image)
         context.plots.clear()
-        return saved
+        return images
 
     def close(self) -> None:
         """Stop the sandbox worker at the end of the drive.

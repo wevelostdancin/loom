@@ -9,10 +9,12 @@ persisted itself is never mirrored twice.
 
 from __future__ import annotations
 
+import base64
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import (
@@ -162,8 +164,31 @@ def _default_model_factory(name: str) -> Any:
     return get_llm(model=name)
 
 
-def _to_message(entry: TranscriptEntry) -> Any:
-    """One transcript entry as the LangChain message a provider reads."""
+#: Largest image handed to the provider in one tool answer. A plot is a few
+#: hundred kilobytes; anything larger is a file the model should be told about,
+#: not shown, and the base64 payload would crowd out the rest of the context.
+_MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024
+
+
+def _image_block(path: str, media_type: str) -> dict[str, Any] | None:
+    """One provider image content block, or None when the file cannot be read."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    if len(data) > _MAX_INLINE_IMAGE_BYTES:
+        return None
+    encoded = base64.b64encode(data).decode("ascii")
+    return {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{encoded}"}}
+
+
+def _to_message(entry: TranscriptEntry, images: Sequence[tuple[str, str]] = ()) -> Any:
+    """One transcript entry as the LangChain message a provider reads.
+
+    A tool answer that drew something carries the pictures themselves, not only
+    the sentence "1 plot(s)": the model can then notice a batch effect or a
+    bimodal distribution in a plot it produced.
+    """
     if entry.role == SYSTEM:
         return SystemMessage(content=entry.content)
     if entry.role == USER:
@@ -179,6 +204,12 @@ def _to_message(entry: TranscriptEntry) -> Any:
                 }
                 for call in entry.tool_calls
             ],
+        )
+    blocks = [block for path, media_type in images if (block := _image_block(path, media_type))]
+    if blocks:
+        return ToolMessage(
+            content=[{"type": "text", "text": entry.content}, *blocks],
+            tool_call_id=entry.tool_call_id or "",
         )
     return ToolMessage(content=entry.content, tool_call_id=entry.tool_call_id or "")
 
@@ -259,6 +290,10 @@ class ChatModelDecider:
             transcript if isinstance(transcript, list) else list(transcript)
         )
         self._sink = on_message
+        # Pictures a tool drew, by the call that drew them. The transcript keeps
+        # the text; this map is what lets the NEXT provider call see the image,
+        # and it is empty after a restart (the durable history is text-only).
+        self._images: dict[str, tuple[tuple[str, str], ...]] = {}
         self._seen = 0
         if not self._history:
             # A fresh session: the system prompt and the task are the first
@@ -281,7 +316,9 @@ class ChatModelDecider:
         # The invariant every provider enforces: exactly one answer per call.
         validate(self._history)
         view = provider_view(self._history, prune_chars=self._prune_tool_chars)
-        response = self._invoke([_to_message(entry) for entry in view])
+        response = self._invoke(
+            [_to_message(entry, self._images.get(entry.tool_call_id or "", ())) for entry in view]
+        )
         usage = getattr(response, "usage_metadata", None)
         cost = self._cost_of(usage)
         # Token accounting lives with the caller: the loop only needs the price.
@@ -319,6 +356,15 @@ class ChatModelDecider:
         text = _text(response)
         self._persist([TranscriptEntry(role=ASSISTANT, content=text)])
         return ModelDecision(thought=text, final=text, cost_usd=cost)
+
+    def remember_images(self, call_id: str, images: Sequence[tuple[str, str]]) -> None:
+        """Attach the pictures a tool answer drew to the next provider call.
+
+        The loop reports absolute paths (it knows the workspace); an empty list
+        is a no-op, so a tool that draws nothing costs one dict lookup.
+        """
+        if images:
+            self._images[call_id] = tuple(images)
 
     def _invoke(self, messages: list[Any]) -> Any:
         """The model call itself: retries for transient failures, then fallback.

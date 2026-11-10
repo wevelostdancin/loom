@@ -142,10 +142,19 @@ class SandboxStartError(RuntimeError):
 
 
 class SandboxedPython:
-    """A long-lived, isolated Python REPL process."""
+    """A long-lived, isolated Python REPL process.
 
-    def __init__(self, policy: SandboxPolicy) -> None:
+    Args:
+        policy: What the child may read, write and run.
+        interpreter: Python that runs the worker; None is this process's own
+            (``sys.executable``). A conda/pixi prefix has its own python, and
+            the packages the agent asked for live there, so the worker is
+            started on that binary instead of the base interpreter.
+    """
+
+    def __init__(self, policy: SandboxPolicy, interpreter: str | Path | None = None) -> None:
         self.policy = policy
+        self.interpreter = Path(interpreter).expanduser() if interpreter else None
         self.workspace = Path(
             policy.workspace
             if policy.workspace is not None
@@ -191,7 +200,10 @@ class SandboxedPython:
         }
         (self.workspace / "tmp").mkdir(parents=True, exist_ok=True)
         worker = _WORKER_PATH
-        argv = [sys.executable, "-I", str(worker), str(config_path)]
+        # An environment kernel runs on the prefix's own python: that is where
+        # the packages ensure_environment installed are importable.
+        executable = str(self.interpreter) if self.interpreter is not None else sys.executable
+        argv = [executable, "-I", str(worker), str(config_path)]
         try:
             self._process = subprocess.Popen(
                 worker_command(
