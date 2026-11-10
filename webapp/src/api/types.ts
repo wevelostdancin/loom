@@ -16,7 +16,18 @@ export type SessionStatus =
   | "refused"
   | "cancelled";
 
-export type TabKey = "transcript" | "report" | "cost";
+/**
+ * Session views. An Auto session has the first three; an Explore session adds
+ * the research panes (spec §4.2) and the research report behind "report".
+ */
+export type TabKey =
+  | "transcript"
+  | "report"
+  | "cost"
+  | "corpus"
+  | "hypotheses"
+  | "artifacts"
+  | "journal";
 
 /** Pilot trust contract: reproduce is authoritative, explore is not. */
 export type RunMode = "reproduce" | "explore";
@@ -91,6 +102,77 @@ export interface SessionState {
 export interface HitlResult {
   agent_mode: AgentMode;
   hitl_profile: HitlProfile;
+}
+
+// -- research corpus and topics (spec §4.1, §8.1) -------------------------
+
+/** Kinds the corpus stores (`ENTITY_MODELS` in `loom/corpus/models.py`). */
+export type CorpusKind =
+  | "paper"
+  | "claim"
+  | "dataset"
+  | "method"
+  | "algorithm"
+  | "hypothesis"
+  | "experiment_note";
+
+/** One corpus row: a typed payload plus where it came from. */
+export interface CorpusEntity {
+  id: string;
+  /** Open for new kinds; the known ones are `CorpusKind`. */
+  kind: CorpusKind | (string & {});
+  topic_id: string | null;
+  session_id: string | null;
+  created_at: string;
+  payload: Record<string, unknown>;
+}
+
+/** Accumulated corpus of a topic by kind (`GET /corpus/topics` counters). */
+export interface TopicCounts {
+  papers: number;
+  claims: number;
+  algorithms: number;
+  hypotheses: number;
+}
+
+/** One research topic: the shell around a series of sessions. */
+export interface TopicView {
+  id: string;
+  title: string;
+  question: string;
+  created_at: string;
+}
+
+/** A topic as the Explore home lists it, with its counters nested. */
+export interface TopicSummary extends TopicView {
+  counts: TopicCounts;
+}
+
+export interface TopicListResponse {
+  topics: TopicSummary[];
+}
+
+export interface TopicCreateInput {
+  title: string;
+  question?: string;
+}
+
+/** `GET /corpus/topics/{id}/entities`: the corpus of one topic. */
+export interface TopicEntitiesResponse {
+  topic_id: string;
+  entities: CorpusEntity[];
+}
+
+/** `POST /sessions/{id}/topic`: the session→topic link that was stored. */
+export interface SessionTopicView {
+  session_id: string;
+  topic_id: string;
+}
+
+/** `GET /sessions/{id}/facts`: the durable session facts the UI reads. */
+export interface SessionFactsResponse {
+  session_id: string;
+  facts: Record<string, unknown>;
 }
 
 /** Provider override saved from the settings dialog (GET/PUT /settings/llm). */

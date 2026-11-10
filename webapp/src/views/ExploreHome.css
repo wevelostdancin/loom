@@ -1,4 +1,226 @@
-/* Explore home (spec §4.1) — the research ecosystem's start screen. */
+/* Explore home (spec §4.1): topics, the accumulated corpus and the quick start. */
+
 .eh {
   padding-block: var(--loom-sp-5);
+}
+
+.eh-start {
+  margin: var(--loom-sp-5) 0 var(--loom-sp-4);
+  padding: var(--loom-sp-4);
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-stroke);
+}
+
+.eh-start .field {
+  margin-bottom: var(--loom-sp-2);
+}
+
+/* The quick start is a request line, not an essay: the code textarea default
+   (220px, mono) would dominate the screen. */
+.eh-start-input {
+  min-height: 64px !important;
+  font-family: var(--loom-font-ui) !important;
+  font-size: var(--loom-fs-body) !important;
+  line-height: var(--loom-lh-body) !important;
+}
+
+.eh-data {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: var(--loom-sp-2);
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+}
+
+.eh-start-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--loom-sp-2);
+}
+
+.eh-topic-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 0;
+}
+
+.eh-topic-field select {
+  min-width: 180px;
+}
+
+.eh-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--loom-sp-2);
+  margin-bottom: var(--loom-sp-5);
+}
+
+.eh-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--loom-sp-3) var(--loom-sp-4);
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-stroke);
+}
+
+.eh-stat-value {
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-h2);
+  font-weight: 650;
+  line-height: var(--loom-lh-h2);
+}
+
+.eh-stat-label {
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.eh-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: var(--loom-sp-4);
+  align-items: start;
+}
+
+.eh-panel {
+  padding: var(--loom-sp-4);
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-stroke);
+}
+
+.eh-panel-title {
+  margin: 0 0 var(--loom-sp-3);
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-title);
+  font-weight: 650;
+  line-height: var(--loom-lh-title);
+}
+
+.eh-subtitle {
+  margin: var(--loom-sp-4) 0 var(--loom-sp-2);
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-meta);
+  font-weight: 600;
+  line-height: var(--loom-lh-meta);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.eh-subtitle:first-of-type {
+  margin-top: 0;
+}
+
+.eh-note {
+  margin: 0;
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.eh-topics,
+.eh-recent {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.eh-topic {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l2);
+}
+
+.eh-topic-title {
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-body);
+  line-height: var(--loom-lh-body);
+}
+
+.eh-topic-question {
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.eh-topic-counts {
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+}
+
+.eh-recent-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  min-height: var(--loom-touch);
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--loom-r-sm);
+  background: transparent;
+  color: var(--loom-label-1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.eh-recent-item:hover {
+  background: var(--loom-hover);
+}
+
+.eh-recent-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+}
+
+.eh-recent-title {
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.eh-recent-meta {
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+}
+
+/* The new-topic dialog: the shared dialog shell, two fields wide. */
+.eh-topic-dialog {
+  width: min(100%, 520px);
+}
+
+.eh-topic-question {
+  min-height: 84px !important;
+  font-family: var(--loom-font-ui) !important;
+  font-size: var(--loom-fs-body) !important;
+  line-height: var(--loom-lh-body) !important;
+}
+
+@media (max-width: 1099.98px) {
+  .eh-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 719.98px) {
+  .eh-stats {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

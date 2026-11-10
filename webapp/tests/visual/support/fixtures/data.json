@@ -57,6 +57,120 @@
       "hitl_profile": "smart"
     }
   ],
+  "topics": [
+    {
+      "id": "topic-1",
+      "title": "Соль и рис: устойчивость",
+      "question": "Какие гены отвечают за солевой стресс риса?",
+      "created_at": "2026-10-18T09:00:00Z",
+      "counts": { "papers": 2, "claims": 3, "algorithms": 1, "hypotheses": 2 }
+    },
+    {
+      "id": "topic-2",
+      "title": "16S-метагеномика почвы",
+      "question": "Как меняется сообщество при засухе?",
+      "created_at": "2026-10-19T10:00:00Z",
+      "counts": { "papers": 1, "claims": 1, "algorithms": 0, "hypotheses": 1 }
+    }
+  ],
+  "corpus": {
+    "topic-1": [
+      {
+        "id": "c-paper-1",
+        "kind": "paper",
+        "topic_id": "topic-1",
+        "session_id": "demo-explore-0006",
+        "created_at": "2026-10-18T10:00:00Z",
+        "payload": {
+          "title": "OsNAC9 overexpression improves salt tolerance in rice",
+          "authors": ["Li J.", "Wang H."],
+          "year": 2023,
+          "abstract": "OsNAC9 lines retained most of their shoot biomass under salt stress.",
+          "pmid": "37123456",
+          "doi": "10.1038/s41586-023-00001"
+        }
+      },
+      {
+        "id": "c-paper-2",
+        "kind": "paper",
+        "topic_id": "topic-1",
+        "session_id": "demo-explore-0006",
+        "created_at": "2026-10-18T10:05:00Z",
+        "payload": {
+          "title": "Salt-responsive transcriptome of rice roots",
+          "authors": ["Zhang Y."],
+          "year": 2021,
+          "abstract": "Roots were sampled 6 h and 24 h after salt treatment.",
+          "pmid": null,
+          "doi": "10.1038/s41598-021-01234"
+        }
+      },
+      {
+        "id": "c-claim-1",
+        "kind": "claim",
+        "topic_id": "topic-1",
+        "session_id": "demo-explore-0006",
+        "created_at": "2026-10-18T10:10:00Z",
+        "payload": {
+          "text": "OsNAC9 повышает выживаемость при 150 мМ NaCl",
+          "paper_id": "c-paper-1",
+          "locator": "section:Results#p2",
+          "quote": "OsNAC9 lines retained 68% of shoot biomass under 150 mM NaCl."
+        }
+      },
+      {
+        "id": "c-claim-2",
+        "kind": "claim",
+        "topic_id": "topic-1",
+        "session_id": "demo-explore-0006",
+        "created_at": "2026-10-18T10:12:00Z",
+        "payload": {
+          "text": "Экспрессия OsHKT1;5 падает через 6 часов после солевой обработки",
+          "paper_id": "c-paper-2",
+          "locator": "section:Methods#p3",
+          "quote": "Roots were sampled 6 h and 24 h after salt treatment."
+        }
+      },
+      {
+        "id": "c-algo-1",
+        "kind": "algorithm",
+        "topic_id": "topic-1",
+        "session_id": "demo-explore-0006",
+        "created_at": "2026-10-18T11:00:00Z",
+        "payload": {
+          "name": "deseq-salt",
+          "description": "DESeq2 contrast salt_vs_control",
+          "session_id": "demo-explore-0006",
+          "artifact_path": "runs/demo-explore-0006/scripts/deseq_salt.py",
+          "sha256": "ab12cd34ef56"
+        }
+      },
+      {
+        "id": "c-hyp-1",
+        "kind": "hypothesis",
+        "topic_id": "topic-1",
+        "session_id": "demo-explore-0006",
+        "created_at": "2026-10-18T11:30:00Z",
+        "payload": {
+          "text": "Солевой стресс запускает OsNAC9-зависимую программу",
+          "status": "supported",
+          "links": ["c-claim-1"]
+        }
+      },
+      {
+        "id": "c-hyp-2",
+        "kind": "hypothesis",
+        "topic_id": "topic-1",
+        "session_id": "demo-explore-0006",
+        "created_at": "2026-10-18T11:35:00Z",
+        "payload": {
+          "text": "OsHKT1;5 работает как обратный клапан при 150 мМ NaCl",
+          "status": "open",
+          "links": ["c-claim-2"]
+        }
+      }
+    ]
+  },
   "events": {
     "demo-done-0001": [
       {

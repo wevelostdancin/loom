@@ -18,7 +18,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
 
-import { DONE_ID, WAIT_ID, stubApi } from "./support/api";
+import { DONE_ID, EXPLORE_ID, WAIT_ID, stubApi } from "./support/api";
 
 interface Scene {
   name: string;
@@ -32,6 +32,8 @@ interface Scene {
   authenticated?: boolean;
   /** An update is waiting: the banner above the content is part of the screen. */
   update?: boolean;
+  /** Adds the Explore session: its research panes are part of the screen. */
+  explore?: boolean;
 }
 
 /** Matches the fixtures: they are dated three days before this instant. */
@@ -64,6 +66,16 @@ const SCENES: Scene[] = [
   scene("batch", ".main-body", "batch-7f21", { nav: "Партии" }),
   scene("pipelines", ".main-body", "rnaseq-de", { nav: "Пайплайны" }),
   scene("skills", ".sv", "fastq-qc", { nav: "Скиллы" }),
+  // The Explore ecosystem (spec §4): its home and the research panes.
+  scene("explore-home", ".eh", "Какие гены отвечают за солевой стресс риса?", { nav: "Explore" }),
+  scene("explore-corpus", ".esp", "PMID 37123456", {
+    hash: hash("corpus", EXPLORE_ID),
+    explore: true,
+  }),
+  scene("explore-report", ".esp-report", "Вопрос", {
+    hash: hash("report", EXPLORE_ID),
+    explore: true,
+  }),
   scene("settings", '[role="dialog"]', "Внешний вид", {
     hash: hash("transcript"),
     click: "Настройки",
@@ -98,6 +110,7 @@ for (const item of SCENES) {
     await page.clock.setFixedTime(FROZEN_NOW);
     const { unhandled } = await stubApi(page, {
       authenticated: item.authenticated ?? true,
+      explore: item.explore,
       update: item.update
         ? { available: true, behindCount: 3, remoteDate: "2026-11-08", supported: true }
         : undefined,

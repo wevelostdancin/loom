@@ -318,9 +318,10 @@ function safeDecode(value: string): string {
 }
 
 function parseHash(): { sessionId: string | null; tab: TabKey } {
-  const match = /^#\/s\/([^/?#]+)(?:\/(transcript|report|cost))?(?:\?node=[^&]+)?/.exec(
-    window.location.hash,
-  );
+  const match =
+    /^#\/s\/([^/?#]+)(?:\/(transcript|report|cost|corpus|hypotheses|artifacts|journal))?(?:\?node=[^&]+)?/.exec(
+      window.location.hash,
+    );
   if (!match) return { sessionId: null, tab: "transcript" };
   return {
     sessionId: safeDecode(match[1] ?? ""),
@@ -933,6 +934,8 @@ export const actions = {
     agentMode?: AgentMode;
     /** HITL toggle of the new session (spec §3.2); travels as the wire alias. */
     hitlProfile?: HitlProfile;
+    /** Research topic the session writes its corpus into (spec §4.1). */
+    topicId?: string;
     dataDir?: string;
   }): Promise<string | null> {
     const agentMode = agentModeRequest(input.agentMode, input.hitlProfile);
@@ -945,6 +948,7 @@ export const actions = {
         agent_mode: agentMode,
         data_dir: input.dataDir,
       });
+      if (input.topicId) await api.attachTopic(created.session_id, input.topicId);
       await api.submitTask(created.session_id, {
         task_text: input.taskText,
         analysis_yaml: input.analysisYaml,

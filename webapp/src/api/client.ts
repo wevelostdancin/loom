@@ -31,6 +31,8 @@ import type {
   Schedule,
   ScheduleInput,
   SessionDetail,
+  SessionFactsResponse,
+  SessionTopicView,
   DataListing,
   DataRoot,
   ShareLink,
@@ -44,6 +46,10 @@ import type {
   SkillUpdateInput,
   TaskAcceptance,
   TodosResponse,
+  TopicCreateInput,
+  TopicEntitiesResponse,
+  TopicListResponse,
+  TopicView,
   UpdateCheck,
   UpdateResult,
   Verdict,
@@ -372,6 +378,33 @@ export const api = {
     request<{ deleted: string; trash: string }>("/skills/" + encodeURIComponent(name), {
       method: "DELETE",
     }),
+
+  // -- research corpus and topics (spec §4.1) -----------------------------
+
+  topics: () => request<TopicListResponse>("/corpus/topics"),
+
+  createTopic: (body: TopicCreateInput) =>
+    request<TopicView>("/corpus/topics", { method: "POST", body: JSON.stringify(body) }),
+
+  /** The accumulated corpus of a topic; `kind` narrows it to one entity kind. */
+  topicEntities: (id: string, kind?: string) =>
+    request<TopicEntitiesResponse>(
+      `/corpus/topics/${encodeURIComponent(id)}/entities${query({ kind })}`,
+    ),
+
+  /** Point a session at a research topic (an append-only session fact). */
+  attachTopic: (id: string, topicId: string) =>
+    request<SessionTopicView>(`/sessions/${encodeURIComponent(id)}/topic`, {
+      method: "POST",
+      body: JSON.stringify({ topic_id: topicId }),
+    }),
+
+  sessionFacts: (id: string) =>
+    request<SessionFactsResponse>(`/sessions/${encodeURIComponent(id)}/facts`),
+
+  /** The rendered research report of an Explore session (markdown text). */
+  researchReport: (id: string) =>
+    request<string>(`/sessions/${encodeURIComponent(id)}/report/research`),
 
   // -- goal / todos / schedules (Task 6) ----------------------------------
 

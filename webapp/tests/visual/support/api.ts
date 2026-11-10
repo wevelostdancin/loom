@@ -18,11 +18,13 @@ import type {
   ArtifactItem,
   BatchItem,
   BatchSummary,
+  CorpusEntity,
   CostSummary,
   PipelineSummary,
   SessionDetail,
   SessionEvent,
   SessionSummary,
+  TopicSummary,
   UpdateStep,
 } from "../../../src/api/types";
 
@@ -30,6 +32,8 @@ export const DONE_ID = "demo-done-0001";
 export const WAIT_ID = "demo-wait-0002";
 /** A conversation (no plan, no report) — only scenes that opt in get it. */
 export const CHAT_ID = "demo-chat-0005";
+/** An Explore session (research panes, research report) — opt-in like the chat. */
+export const EXPLORE_ID = "demo-explore-0006";
 
 const CONVERSATION: SessionSummary = {
   session_id: CHAT_ID,
@@ -50,10 +54,30 @@ const CONVERSATION: SessionSummary = {
   legal_hold: false,
 };
 
+const EXPLORE_SESSION: SessionSummary = {
+  session_id: EXPLORE_ID,
+  status: "done",
+  source: "interactive",
+  batch_id: null,
+  task_text: "Собрать корпус по солевому стрессу риса",
+  created_at: "2026-10-18T09:30:00Z",
+  updated_at: "2026-10-18T12:10:00Z",
+  pending_type: null,
+  has_report: false,
+  mode: "explore",
+  agent_mode: "explore",
+  hitl_profile: "smart",
+  actor: "pilot",
+  pipeline_name: null,
+  data_dir: "/data/rice",
+  legal_hold: false,
+};
+
 const read = (name: string): string =>
   readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
 
 const REPORT = read("report.md");
+const RESEARCH_REPORT = read("research-report.md");
 /** Fixture shapes mirror `src/api/types.ts`; the JSON is data, not a contract. */
 const data = JSON.parse(read("data.json")) as {
   sessions: SessionSummary[];
@@ -64,6 +88,8 @@ const data = JSON.parse(read("data.json")) as {
   pipelines: PipelineSummary[];
   batches: BatchSummary[];
   batchItems: BatchItem[];
+  topics: TopicSummary[];
+  corpus: Record<string, CorpusEntity[]>;
 };
 /** Skills are small enough to inline: no fixture file is needed. */
 const SKILLS = [
@@ -129,12 +155,22 @@ const SCHEDULES = [
 
 /** Paths the SPA owns; everything else is a static asset. */
 const API_PATH =
-  /^\/(auth|sessions|pipelines|batches|batch|settings|health|ready|metrics|skills|schedules|system)\b/;
+  /^\/(auth|sessions|corpus|pipelines|batches|batch|settings|health|ready|metrics|skills|schedules|system)\b/;
 
 const BATCH_ID = data.batches[0]?.batch_id ?? "batch-7f21";
 
 /** Journal events carry a fixed timestamp so the log column is deterministic. */
 function events(sessionId: string): SessionEvent[] {
+  if (sessionId === EXPLORE_ID) {
+    return [
+      { seq: 1, kind: "agent_step", payload: { tool: "read_article", outcome: "ok" } },
+      { seq: 2, kind: "agent_step", payload: { tool: "corpus_add", outcome: "ok" } },
+      { seq: 3, kind: "done", payload: { status: "done", analysis: false } },
+    ].map((event) => ({
+      ...event,
+      created_at: `2026-10-18T12:0${event.seq}:00Z`,
+    })) as SessionEvent[];
+  }
   if (sessionId === CHAT_ID) {
     return [
       { seq: 1, kind: "assistant", payload: { text: "Привет!" } },
@@ -153,6 +189,22 @@ function events(sessionId: string): SessionEvent[] {
 function artifacts(sessionId: string): ArtifactItem[] {
   // A conversation produces no run artifacts, so it has no report to download.
   if (sessionId === CHAT_ID) return [];
+  if (sessionId === EXPLORE_ID) {
+    return [
+      {
+        kind: "metrics",
+        key: `runs/${sessionId}/metrics.json`,
+        exists: true,
+        size: 1_024,
+      },
+      {
+        kind: "script",
+        key: `runs/${sessionId}/scripts/deseq_salt.py`,
+        exists: true,
+        size: 4_096,
+      },
+    ];
+  }
   return [
     { kind: "report", key: `runs/${sessionId}/report.md`, exists: true, size: 2_048 },
     { kind: "verdict", key: `runs/${sessionId}/verdict.json`, exists: true, size: 512 },
@@ -199,6 +251,8 @@ export async function stubApi(
     status?: SessionDetail["session"]["status"];
     /** Adds a finished conversation (no plan, no report) to the fixtures. */
     conversation?: boolean;
+    /** Adds a finished Explore session (research panes) to the fixtures. */
+    explore?: boolean;
     /** Update banner scene: what `GET /system/update-check` and `POST /system/update` answer. */
     update?: {
       available?: boolean;
@@ -210,7 +264,10 @@ export async function stubApi(
   } = {},
 ): Promise<Stub> {
   const unhandled: string[] = [];
-  const extra = options.conversation ? [CONVERSATION] : [];
+  const extra = [
+    ...(options.conversation ? [CONVERSATION] : []),
+    ...(options.explore ? [EXPLORE_SESSION] : []),
+  ];
   const json = (route: Route, body: unknown, status = 200): Promise<void> =>
     route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
 
@@ -321,13 +378,45 @@ export async function stubApi(
       return json(route, { batch_id: BATCH_ID, cancelled: 1 });
     }
 
+    if (pathname === "/corpus/topics") {
+      if (method === "POST") {
+        const body = (route.request().postDataJSON() ?? {}) as {
+          title?: string;
+          question?: string;
+        };
+        return json(
+          route,
+          {
+            id: "topic-new",
+            title: body.title ?? "",
+            question: body.question ?? "",
+            created_at: "2026-10-23T12:00:00Z",
+          },
+          201,
+        );
+      }
+      return json(route, { topics: data.topics });
+    }
+    const corpus = /^\/corpus\/topics\/([^/]+)\/entities$/.exec(pathname);
+    if (corpus) {
+      const topicId = decodeURIComponent(corpus[1] ?? "");
+      const kind = new URL(route.request().url()).searchParams.get("kind");
+      const entities = (data.corpus[topicId] ?? []).filter(
+        (entity) => !kind || entity.kind === kind,
+      );
+      return json(route, { topic_id: topicId, entities });
+    }
+
     if (pathname === "/schedules") {
       if (method === "POST") return json(route, { ...SCHEDULES[0], id: "sch-new" }, 201);
       return json(route, { items: SCHEDULES });
     }
     if (pathname.startsWith("/schedules/")) return json(route, { ok: true });
-    // Two-segment session route the leaf regex below cannot see.
+    // Two-segment session routes the leaf regex below cannot see.
     if (pathname.endsWith("/goal/close")) return json(route, { phase: "complete" });
+    if (pathname.endsWith("/report/research")) {
+      return route.fulfill({ status: 200, contentType: "text/markdown", body: RESEARCH_REPORT });
+    }
 
     if (sessionId && !summaryOf(sessionId, extra)) {
       unhandled.push(`${method} ${pathname} (unknown session)`);
@@ -385,6 +474,18 @@ export async function stubApi(
           return json(route, { queued: true });
         case "rewind":
           return json(route, { status: "running" });
+        case "facts":
+          return json(route, {
+            session_id: sessionId,
+            facts:
+              sessionId === EXPLORE_ID
+                ? { topic_id: "topic-1", hitl_profile: "smart" }
+                : { hitl_profile: "smart" },
+          });
+        case "topic": {
+          const body = (route.request().postDataJSON() ?? {}) as { topic_id?: string };
+          return json(route, { session_id: sessionId, topic_id: body.topic_id ?? "topic-1" });
+        }
         case "hitl": {
           // The toggle mid-session (spec §3.2): the server echoes the new fact.
           const body = (route.request().postDataJSON() ?? {}) as { profile?: string };

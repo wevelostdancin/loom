@@ -7,7 +7,7 @@ import { AssistantDialog } from "./components/AssistantDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer, type ComposerInput } from "./components/Composer";
 import { ConfirmDialog } from "./components/ConfirmDialog";
-import { Header } from "./components/Header";
+import { Header, tabLabel } from "./components/Header";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { Icon } from "./components/Icons";
 import { MobileNav } from "./components/MobileNav";
@@ -34,7 +34,8 @@ import { actions, authMode, shellUnlocked, useAppState } from "./store/appStore"
 import { ArtifactsPanel } from "./views/ArtifactsPanel";
 import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
-import { ExploreHome } from "./views/ExploreHome";
+import { ExploreHome, type ExploreStart } from "./views/ExploreHome";
+import { ExploreSessionPanel } from "./views/ExploreSessionPanel";
 import { InboxView } from "./views/InboxView";
 import { LoginView } from "./views/LoginView";
 import { PipelinesView } from "./views/PipelinesView";
@@ -329,6 +330,18 @@ export function App() {
     if (state.currentId) void actions.setHitlProfile(profile);
   };
 
+  // The Explore home starts research sessions: same store path, ecosystem mode.
+  const startExplore = async (input: ExploreStart): Promise<string | null> => {
+    const error = await actions.sendTask({
+      taskText: input.taskText,
+      dataDir: input.dataDir,
+      topicId: input.topicId,
+      agentMode: "explore",
+    });
+    if (!error) setView("sessions");
+    return error;
+  };
+
   const resizer = useResizable({
     value: state.sidebarWidth,
     min: 264,
@@ -545,8 +558,10 @@ export function App() {
     }
     // A conversation has no report: the command would open an empty inspector
     // (and ask the server for a 404). Tokens stay — they exist for a chat too.
-    return fold.analysis === false ? list.filter((command) => command.id !== "report") : list;
-  }, [status, theme, fold.analysis, navigate, stop, openSettings, openShortcuts]);
+    // An Explore session always has its research report, so the command stays.
+    const noReport = fold.analysis === false && !isExploreSession(state.current?.session);
+    return noReport ? list.filter((command) => command.id !== "report") : list;
+  }, [status, theme, fold.analysis, explore, navigate, stop, openSettings, openShortcuts]);
 
   useHotkeys(
     {
@@ -591,27 +606,27 @@ export function App() {
     }
     const parts = [title ?? "Loom"];
     if (status) parts.push(STATUS_LABEL[status]);
-    if (state.tab !== "transcript") {
-      parts.push(state.tab === "report" ? "Отчёт" : "Токены");
-    }
+    if (state.tab !== "transcript") parts.push(tabLabel(state.tab));
     setAnnouncement(parts.join(". "));
   }, [title, status, state.tab, view]);
 
   // A conversation has the transcript and its token usage. A deep link or a
   // previous tab that points at a report of a chat moves back to the chat
-  // instead of showing an empty report.
+  // instead of showing an empty report. An Explore session has no run report
+  // either, but its "report" pane is the research report, so it stays.
   useEffect(() => {
     // Wait for the journal: an empty fold is "unknown", not "chat". A chat
     // with a deep-linked report tab is moved back once its events arrive.
     if (
       view === "sessions" &&
+      !explore &&
       fold.analysis === false &&
       state.events.length > 0 &&
       state.tab === "report"
     ) {
       void actions.setTab("transcript");
     }
-  }, [fold.analysis, state.events.length, state.tab, view]);
+  }, [explore, fold.analysis, state.events.length, state.tab, view]);
 
   if (!state.booted) {
     return <div className="empty">Загружаю Loom…</div>;
@@ -669,7 +684,16 @@ export function App() {
       );
     if (view === "batch")
       return <BatchView onOpen={(id) => (id ? void actions.openSession(id) : undefined)} />;
-    if (view === "explore") return <ExploreHome />;
+    if (view === "explore")
+      return (
+        <ExploreHome
+          onStart={startExplore}
+          onOpenSession={(id) => {
+            setView("sessions");
+            void actions.openSession(id);
+          }}
+        />
+      );
     if (view === "pipelines") return <PipelinesView />;
     if (view === "skills") return <SkillsView />;
     if (!state.currentId)
@@ -695,6 +719,27 @@ export function App() {
         </div>
       );
     }
+    if (explore)
+      return (
+        <ExploreSessionPanel
+          state={state}
+          tab={state.tab}
+          chat={
+            <div className="content">
+              <Transcript
+                state={state}
+                fold={fold}
+                busy={answering}
+                onApprove={(choice, content) => void answer("approve", { choice, content })}
+                onReject={(comment) => void answer("reject", { comment })}
+                onRetry={() => void actions.retrySession()}
+                onOpenReport={() => void actions.setTab("report")}
+                jumpRef={transcriptJump}
+              />
+            </div>
+          }
+        />
+      );
     switch (state.tab) {
       case "report":
         return (

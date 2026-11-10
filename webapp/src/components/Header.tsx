@@ -23,6 +23,24 @@ export const TABS: { key: TabKey; label: string }[] = [
   { key: "cost", label: "Токены" },
 ];
 
+/**
+ * An Explore session's panes (spec §4.2): the same chat, plus the research
+ * views — corpus, hypotheses, artifacts, journal — and the research report.
+ */
+export const EXPLORE_TABS: { key: TabKey; label: string }[] = [
+  { key: "transcript", label: "Ход" },
+  { key: "corpus", label: "Корпус" },
+  { key: "hypotheses", label: "Гипотезы" },
+  { key: "artifacts", label: "Артефакты" },
+  { key: "journal", label: "Журнал" },
+  { key: "report", label: "Отчёт" },
+];
+
+/** The label of any pane, for the screen-reader announcement. */
+export function tabLabel(tab: TabKey): string {
+  return [...TABS, ...EXPLORE_TABS].find((item) => item.key === tab)?.label ?? "Ход";
+}
+
 export function Header({
   title,
   status,
@@ -90,8 +108,12 @@ export function Header({
   // A conversation has no report. Tokens are real for any
   // session (the strip above shows the live count), so the cost view stays
   // reachable from the header instead of being a palette dead end.
-  const tabs =
-    analysis === false
+  // An Explore session owns the research panes; a conversation keeps the
+  // transcript and its tokens, and an analysis keeps the run report.
+  const explore = agentModeOf(agentMode) === "explore";
+  const tabs = explore
+    ? EXPLORE_TABS
+    : analysis === false
       ? TABS.filter((item) => item.key === "transcript" || item.key === "cost")
       : TABS;
   return (

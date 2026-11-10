@@ -6,7 +6,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 
-import { CHAT_ID, DONE_ID, WAIT_ID, stubApi } from "./support/api";
+import { CHAT_ID, DONE_ID, EXPLORE_ID, WAIT_ID, stubApi } from "./support/api";
 
 const HASH = `/#/s/${DONE_ID}/transcript`;
 
@@ -566,5 +566,88 @@ test("the welcome chooser opens Auto and Explore", async ({ page }) => {
   await page.reload();
   await page.locator(".welcome").getByRole("button", { name: "Explore" }).click();
   await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("an explore session opens the research panes", async ({ page }) => {
+  const { unhandled } = await stubApi(page, { explore: true });
+  await page.goto(`/#/s/${EXPLORE_ID}/transcript`);
+  await page.locator(".tx").waitFor();
+
+  for (const name of ["Корпус", "Гипотезы", "Артефакты", "Журнал", "Отчёт"]) {
+    await expect(page.getByRole("tab", { name })).toBeVisible();
+  }
+  // The run panes belong to an Auto session; the research report replaces them.
+  await expect(page.getByRole("tab", { name: "Токены" })).toHaveCount(0);
+
+  await page.getByRole("tab", { name: "Корпус" }).click();
+  const pane = page.locator(".esp");
+  await expect(pane).toContainText("PMID 37123456");
+  await expect(pane).toContainText("section:Results#p2");
+  await expect(pane).toContainText("runs/demo-explore-0006/scripts/deseq_salt.py");
+
+  await page.getByRole("tab", { name: "Гипотезы" }).click();
+  await expect(pane).toContainText("подтверждена");
+  await expect(pane).toContainText("открыта");
+
+  await page.getByRole("tab", { name: "Отчёт" }).click();
+  await expect(page.locator(".esp-report")).toContainText("Синтез");
+  await expect(page.locator(".esp-report")).toContainText("PMID 37123456");
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("the explore home creates a topic", async ({ page }) => {
+  const { unhandled } = await stubApi(page);
+  const posted: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().endsWith("/corpus/topics")) {
+      posted.push(request.postDataJSON());
+    }
+  });
+  await page.goto("/");
+  await page.locator(".welcome").getByRole("button", { name: "Explore" }).click();
+  await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
+  await expect(page.locator(".eh")).toContainText("Соль и рис");
+
+  await page.getByRole("button", { name: "Новая тема" }).click();
+  const dialog = page.getByRole("dialog", { name: "Новая тема" });
+  await expect(dialog).toBeVisible();
+  await page.getByLabel("Название").fill("Засуха и рис");
+  await page.getByLabel("Вопрос").fill("Что меняется в корне при засухе?");
+  await page.getByRole("button", { name: "Создать тему" }).click();
+
+  await expect.poll(() => posted.length, { message: "one POST" }).toBe(1);
+  expect(posted[0]).toEqual({
+    title: "Засуха и рис",
+    question: "Что меняется в корне при засухе?",
+  });
+  await expect(dialog).toHaveCount(0);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("the explore quick start starts a session inside the topic", async ({ page }) => {
+  const { unhandled } = await stubApi(page);
+  const posted: { url: string; body: unknown }[] = [];
+  page.on("request", (request) => {
+    if (request.method() !== "POST") return;
+    const url = new URL(request.url()).pathname;
+    if (url === "/sessions" || url.endsWith("/topic")) {
+      posted.push({ url, body: request.postDataJSON() });
+    }
+  });
+  await page.goto("/");
+  await page.locator(".welcome").getByRole("button", { name: "Explore" }).click();
+  await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
+
+  await page.getByLabel("Запрос").fill("Найти статьи о солевом стрессе риса");
+  await page.getByLabel("Тема").selectOption("topic-1");
+  await page.getByRole("button", { name: "Начать сессию" }).click();
+
+  await expect.poll(() => posted.length, { message: "session + topic" }).toBe(2);
+  expect(posted[0]?.body).toMatchObject({
+    task_text: "Найти статьи о солевом стрессе риса",
+    agent_mode: "explore",
+  });
+  expect(posted[1]).toEqual({ url: `/sessions/${DONE_ID}/topic`, body: { topic_id: "topic-1" } });
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
