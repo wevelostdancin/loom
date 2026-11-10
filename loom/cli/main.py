@@ -11,7 +11,9 @@ printed from the artifact store at the end. Synchronous, no server involved.
 from __future__ import annotations
 
 import json
+import os
 import secrets
+import subprocess
 import sys
 import threading
 import uuid
@@ -586,6 +588,60 @@ def doctor(
 
 
 @app.command()
+def update(
+    skip_drain: bool = typer.Option(
+        False,
+        "--skip-drain",
+        help="The server was already drained; skip the POST /system/drain step.",
+    ),
+) -> None:
+    """Update this checkout: backup, drain, pull, sync, build the web UI.
+
+    The server never updates itself over HTTP: the browser button is gone and
+    this command is the host-side entry point. It runs scripts/update.sh from
+    the checkout the CLI belongs to, with the paths this deployment actually
+    uses, and prints every step. Restarting the server is a separate step
+    (scripts/loom-serve.sh or systemd); active Nextflow runs are resumed from
+    their work dirs after the restart.
+    """
+    if _refuse_native_windows():
+        raise typer.Exit(code=1)
+    config = LoomConfig()
+    if config.deploy_kind == "docker":
+        typer.echo(
+            "this is a container deployment: rebuild the image on the host instead:\n"
+            "  docker compose build && docker compose up -d",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    root = Path(__file__).resolve().parents[2]
+    script = root / "scripts" / "update.sh"
+    if not script.is_file():
+        typer.echo(
+            f"no update script at {script}: run the update from a git checkout, "
+            "or rebuild the container on the host",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    env = dict(os.environ)
+    env.update(
+        {
+            "LOOM_DB_PATH": str(Path(config.db_path).expanduser().resolve()),
+            "LOOM_BACKUPS_DIR": str(Path(config.backups_dir).expanduser().resolve()),
+            "LOOM_ARTIFACT_ROOT": str(Path(config.artifact_root).expanduser().resolve()),
+            "LOOM_PYTHON": sys.executable,
+        }
+    )
+    argv = ["bash", str(script)]
+    if skip_drain:
+        argv.append("--skip-drain")
+    completed = subprocess.run(argv, cwd=str(root), env=env, check=False)
+    if completed.returncode != 0:
+        raise typer.Exit(code=completed.returncode)
+    typer.echo("update complete: restart the server (scripts/loom-serve.sh or systemd)")
+
+
+@app.command()
 def serve(
     host: str = typer.Option(_DEFAULT_HOST, help="Bind host."),
     port: int = typer.Option(_DEFAULT_PORT, help="Bind port."),
@@ -711,48 +767,6 @@ def set_password(
 
 
 @app.command()
-def update(
-    skip_drain: bool = typer.Option(
-        False,
-        "--skip-drain",
-        help="Do not POST /system/drain (the server is not running).",
-    ),
-) -> None:
-    """Update this checkout from origin: preflight → backup → drain → pull → sync.
-
-    Runs ``scripts/update.sh`` from the repository checkout with its output
-    streamed and its exit code propagated. Nothing is merged: a dirty tree or a
-    diverged branch is refused with an instruction to update manually. The
-    script receives this shell's configured database and snapshot directory
-    (absolute), so it never guesses which database to back up.
-    """
-    if _refuse_native_windows():
-        raise typer.Exit(code=1)
-    import subprocess
-
-    from loom.server.update import update_env
-
-    script = Path("scripts/update.sh")
-    if not script.is_file():
-        typer.echo(
-            f"no update script at {script.resolve()}: "
-            "run `loom update` from the repository checkout",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-    command = ["bash", str(script)]
-    if skip_drain:
-        command.append("--skip-drain")
-    config = LoomConfig()
-    completed = subprocess.run(
-        command,
-        check=False,
-        env=update_env(config.db_path, config.backups_dir),
-    )
-    raise typer.Exit(code=completed.returncode)
-
-
-@app.command()
 def worker(
     interval_s: float = typer.Option(1.0, help="Idle poll interval in seconds."),
 ) -> None:
@@ -776,6 +790,60 @@ def worker(
     finally:
         service.shutdown()
         store.close()
+
+
+@app.command()
+def gc(
+    days: int = typer.Option(7, "--days", help="Only finished runs older than this many days."),
+    apply_now: bool = typer.Option(
+        False, "--apply", help="Delete for real; without it this is a dry run."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Machine-readable plan."),
+) -> None:
+    """Reclaim the intermediate files of finished runs (dry run unless --apply).
+
+    Deletes only the Nextflow work directories of terminal sessions: the
+    session, its report, its RO-Crate, the corpus, the notebooks and the
+    transcript are never touched. Every pruned run is recorded, so a later
+    projection reports the recorded outcome instead of invalidating a success
+    whose bytes were archived on purpose.
+    """
+    from loom.gc import apply as gc_apply
+    from loom.server.store import SessionStore
+
+    if days < 1:
+        raise typer.BadParameter("--days must be at least 1", param_hint="--days")
+    config = LoomConfig()
+    # Opening the store creates it: a dry run must not leave a database behind.
+    if not Path(config.db_path).is_file():
+        typer.echo(f"no database at {config.db_path}: nothing to reclaim")
+        return
+    store = SessionStore(config.db_path)
+    try:
+        plan = gc_apply(store, config, older_than_days=days, confirm=apply_now)
+    finally:
+        store.close()
+    if json_output:
+        typer.echo(json.dumps(plan, ensure_ascii=False, indent=2))
+        return
+    if not plan["items"]:
+        typer.echo("nothing to reclaim: no finished run is old enough")
+        return
+    for item in plan["items"]:
+        state = f"keep ({item['reason']})" if item["protected"] else "reclaimable"
+        typer.echo(
+            f"  {state:<24} {item['run_id']}  {item['size_bytes']} byte(s)  {item['work_dir']}"
+        )
+    typer.echo(
+        f"{plan['total']} run(s), {plan['protected']} protected, "
+        f"{plan['reclaimable_bytes']} byte(s) reclaimable"
+    )
+    if plan["dry_run"]:
+        typer.echo("nothing was deleted; re-run with --apply to reclaim")
+    else:
+        typer.echo(f"deleted {len(plan['deleted'])} run(s), {len(plan['failed'])} failed")
+    if plan.get("failed"):
+        raise typer.Exit(1)
 
 
 @app.command()
