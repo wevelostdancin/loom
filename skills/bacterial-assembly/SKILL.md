@@ -1,5 +1,6 @@
 ---
 name: bacterial-assembly
+category: assembly
 description: De novo assembly and typing of a bacterial isolate
 when: WGS isolate, short or hybrid reads, no reference genome required
 pipelines: [bacass, mlst]

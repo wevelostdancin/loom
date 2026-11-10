@@ -1,5 +1,6 @@
 ---
 name: rnaseq-design
+category: design
 description: Design a bulk RNA-seq differential-expression experiment before running rnaseq-de-rice
 when: The task is a differential-expression study on plant/agro material
 pipelines: [rnaseq-de-rice]
@@ -13,7 +14,7 @@ version: 1
 # Порядок работы
 
 1. `profile_data` на каталоге FASTQ: парность, длина ридов, Q30, адаптеры.
-2. `delegate_research` — методы и параметры из статей: число реплик, глубина,
+2. `delegate(task=..., mode="research")` — методы и параметры из статей: число реплик, глубина,
    ридаут, выравниватель, порог FDR.
 3. Черновик дизайна — сам: группы, реплики, глубина, контрасты — по профилю
    из шага 1 и числам из шага 2 (отдельного инструмента дизайна нет).

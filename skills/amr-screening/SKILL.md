@@ -1,5 +1,6 @@
 ---
 name: amr-screening
+category: screening
 description: AMR, virulence and BGC screening of a bacterial assembly
 when: An assembled genome needs resistance or virulence screening
 pipelines: [funcscan]

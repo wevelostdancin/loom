@@ -118,7 +118,7 @@ curl -N $BASE/sessions/$SID/events -H "$A"
 # 4. inspect and resolve a human gate
 curl -s $BASE/sessions/$SID/pending -H "$A"
 curl -s -X POST $BASE/sessions/$SID/approve -H "$H" -H "$A" \
-  -d '{"type":"approve_plan","content":null}'
+  -d '{"type":"manual_review","content":null}'
 
 # 5. collect evidence
 curl -s $BASE/sessions/$SID/report -H "$A"
@@ -329,13 +329,35 @@ manifest plus the script itself beside it in the registry.
 | GET | `/sessions/{id}/artifacts` | artifact references with size and on-disk presence |
 | GET | `/sessions/{id}/artifacts/{key}` | download one artifact; keys are restricted to `runs/{id}/…` |
 | GET | `/sessions/{id}/export` | portable zip: report, verdict, session, analysis, audit, RO-Crate, trace, README, SHA-256 manifest |
-| POST | `/sessions/{id}/hold` | pin/unpin against retention: `{"held": true}` |
 
 Artifacts are written under `LOOM_ARTIFACT_ROOT` with keys `runs/<session_id>/<name>`:
 `report.md`, `ro-crate-metadata.json`, `verdict.jsonld`, `interventions.jsonld`, Nextflow trace and
 declared outputs. `report.md` is plain Markdown; the export zip is the portable copy of it.
 
 ---
+
+## Uploads
+
+Browser uploads belong to one session and live under `<upload_root>/<session>/`. A file is sent in
+resumable chunks: the server keeps the acknowledged bytes in a hidden partial file, and the client
+asks for the offset before continuing, so a dropped connection never restarts a multi-gigabyte file
+from zero.
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/uploads?session_id&name` | single-stream upload (raw body); `replace` or `X-Loom-Replace: 1` overwrites |
+| GET | `/uploads/status?session_id&name` | `{received, complete, size, sha256}` — the offset to resume from |
+| POST | `/uploads/chunk?session_id&name&offset&total` | append one chunk (raw body); a wrong offset answers `409` naming the real one |
+| POST | `/uploads/complete?session_id&name&sha256&total` | verify the assembled digest and rename the file into place; idempotent |
+| POST | `/uploads/promote?session_id` | move the uploads into `<upload_root>/<session>/data` and set it as `data_dir` |
+| GET | `/uploads?session_id` | the session's files with size, mtime and detected kind |
+| GET | `/uploads/{session_id}/{name}` | download one file |
+| GET | `/uploads/{session_id}/{name}/preview?limit` | JSON preview (table, VCF, FASTA, text, structure) |
+| DELETE | `/uploads?session_id&name` | move one file into the session trash |
+
+Promotion is refused (`409`) once the session started: point a new session at the data instead. The
+data directory needs no `LOOM_DATA_ROOTS` entry — it is an app-owned path and goes through the same
+containment check as every upload.
 
 ## Batches
 
@@ -355,14 +377,12 @@ Batch items run at lower priority than interactive sessions in the queue worker.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/pilot` | pilot contract: actor, mode, data roots, retention, sandbox and preflight-QC settings |
+| GET | `/pilot` | pilot contract: actor, mode, data roots, sandbox and preflight-QC settings |
 | GET | `/inbox` | runs waiting for a human, oldest first, with their age |
 | GET | `/audit` | attributed human actions, newest first (`session_id`, `limit`) |
 | GET | `/data/roots` | configured mounted roots and their contents |
 | GET | `/data/browse?root=&path=` | directory listing inside a configured root (containment enforced) |
 | POST | `/demo` | create the bundled synthetic reproduce run (`201`) |
-| GET | `/retention?older_than_days=` | dry-run manifest: candidates, sizes, protected reasons |
-| POST | `/retention/sweep` | apply retention; requires `confirm=true` and `dry_run=false` |
 
 `POST /demo` reads `LOOM_DEMO_PATH` (default `examples/synthetic-rnaseq`) and enqueues one authoritative
 reproduce run. It returns `503` if the fixture is missing or invalid.
@@ -370,11 +390,10 @@ reproduce run. It returns `503` if the fixture is missing or invalid.
 There are no public share links: `GET /sessions/{id}/export` is the portable, account-free way to hand
 a run to someone else.
 
-`POST /sessions/{id}/hold` sets a legal hold that exempts a run from retention. `POST /retention/sweep`
-refuses to delete a run under a legal hold, and a sweep covers session artifacts and database rows
-only: the Nextflow work directories of finished runs are reclaimed separately by `loom gc` (`--apply`;
-a dry run by default), which never touches the session, its report, the RO-Crate, the corpus, the
-notebooks or the transcript.
+Disk is reclaimed by `loom gc [--days N] [--apply] [--envs]` (a dry run by default): it deletes only
+the Nextflow work directories of finished runs, or with `--envs` the environments no session
+references, and never touches the session, its report, the RO-Crate, the corpus, the notebooks or the
+transcript.
 
 ---
 
@@ -422,7 +441,7 @@ The SPA uses `GET /journal` for the initial replay and then the SSE stream for l
 | `403` | cross-site request on the cookie auth path |
 | `404` | unknown session, artifact or corpus entity |
 | `409` | HITL mismatch, nothing pending, batch/pipeline state conflict, promotion state conflict |
-| `422` | invalid body, unknown status filter, invalid manifest or retention parameters |
+| `422` | invalid body, unknown status filter or invalid manifest |
 | `503` | registry unavailable, Nextflow/LLM/SQLite not ready, fixture missing |
 
 Every response includes `X-Request-ID`; include it when reporting a problem.

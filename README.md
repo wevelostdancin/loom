@@ -62,7 +62,7 @@ means adding a registry entry, not rewriting the core.
   - [Data input](#data-input)
   - [Human-in-the-loop](#human-in-the-loop)
   - [Results and provenance](#results-and-provenance)
-  - [Export and retention](#export-and-retention)
+  - [Export](#export)
   - [Code sandbox and QC](#code-sandbox-and-qc)
 - [Pipelines and references](#pipelines-and-references)
 - [Reproducing a published paper](#reproducing-a-published-paper)
@@ -149,7 +149,7 @@ was started.
 | **Provenance** (`loom/provenance`) | verdicts, RO-Crate ETL, Markdown report, local artifact store |
 | **Server** (`loom/server`) | FastAPI app, SQLite store, SSE events, metrics, queue integration, pilot routes |
 | **Queue** (`loom/queue`) | durable worker loop and batch orchestration |
-| **Pilot** (`loom/pilot`) | export, retention, data picker, HITL inbox, runtime estimates |
+| **Pilot** (`loom/pilot`) | export, data picker, HITL inbox, runtime estimates |
 
 ---
 
@@ -168,7 +168,7 @@ was started.
 - SSE progress streaming with replay (`Last-Event-ID` / `?after=`) and keep-alive.
 - Self-healing v0: memory doubling up to 64 GB, missing index and version-mismatch strategies.
 - Paged file tools (`read_file` offset/limit, `edit_file`) and a read-only research subagent
-  (`delegate_research`) that keeps raw literature and database traffic out of the main context.
+  (`delegate(mode="research")`) that keeps raw literature and database traffic out of the main context.
 - A text-only session can run a reference-required pipeline: a plan step names the reference by
   identity (`reference {organism, assembly}`), resolved against the live registry, so
   `pin_reference` followed by `run_plan` works without an `analysis.yaml`. A manifest session
@@ -194,14 +194,25 @@ was started.
 - Reproduce/explore modes with explicit trust contracts.
 - Verdict categories for reproducibility and data quality, plus RO-Crate 1.1 provenance.
 - Markdown report with metrics vs thresholds, interventions and cost.
-- Attributed audit trail for every approve/reject/cancel/export/retention action.
-- Portable export zip, retention dry-run with legal-hold protection, and `loom gc` to reclaim the
-  Nextflow work directories of finished runs.
+- Attributed audit trail for every approve/reject/cancel/export action.
+- Portable export zip and `loom gc` to reclaim the Nextflow work directories of finished runs
+  (and, with `--envs`, the environments no session references).
 
 **User interface and operations**
 
 - React SPA served by `loom serve` at `/`, with a three-panel workbench (transcript, session
   inspector, composer), HITL cards, report, cost, batches, pipelines, history, inbox and data picker.
+- Skills catalog: search, category chips and per-skill switches; pin (default-on) and require
+  (cannot be turned off) policies at the deployment level, plus per-session toggles in the inspector —
+  the agent sees the effective set of that session.
+- Browser uploads: drag-and-drop into the composer sends a file in resumable chunks to
+  `<upload_root>/<session>/` with progress and a size cap (`LOOM_UPLOAD_MAX_MB`); a cancelled or
+  dropped transfer resumes from the offset the server already holds instead of restarting from zero.
+  The inspector's Файлы tab previews a file — table, VCF, FASTA, text and a PDB/mmCIF structure
+  projection — or downloads it.
+- **Uploads become the session input**: "Сделать папкой данных" moves them into
+  `<upload_root>/<session>/data` and records that as the session's `data_dir`, so the agent profiles and
+  runs on what was just dropped without an `rsync` to a `LOOM_DATA_ROOTS` mount.
 - The report opens with a provenance passport (mode, pipeline, RO-Crate, trace) and the session has
   an overview timeline.
 - Projection of historical runtime ranges per pipeline.
@@ -291,6 +302,8 @@ What compose injects on its own (and therefore does **not** need to be in `.env`
 | `LOOM_DB_PATH` | `/data/loom.db` | one SQLite database for API **and** worker |
 | `LOOM_NEXTFLOW_WORK_DIR` | `/data/loom_work` | a restart can resume instead of starting over |
 | `LOOM_DATA_ROOTS` | `/data` | the browser may select data only inside the volume |
+| `LOOM_UPLOAD_ROOT` | `/data/uploads` | browser uploads live here, one directory per session |
+| `LOOM_UPLOAD_MAX_MB` | `2048` | a larger upload is refused with 413 |
 | `LOOM_RESUME_ON_START` | `0` | recovery belongs to the worker, not the API |
 
 Compose also refuses to start unless `LOOM_API_TOKEN` is set (the container binds `0.0.0.0` and the
@@ -734,7 +747,8 @@ it is a code-level setting, not an environment variable.
 |---|---|---|
 | `LOOM_ACTOR` | audit/session attribution (not authentication) | OS user or `pilot` |
 | `LOOM_DATA_ROOTS` | comma-separated roots the browser may browse | empty (picker disabled) |
-| `LOOM_RETENTION_DAYS` | retention window for terminal runs | `30` |
+| `LOOM_UPLOAD_ROOT` | where browser uploads land, one directory per session | first data root + `/uploads`, else `~/.loom/uploads` |
+| `LOOM_UPLOAD_MAX_MB` | cap of one uploaded file (413 above it) | `2048` |
 | `LOOM_EXPLORE_REQUIRE_APPROVAL` | explore mode always confirms the plan before compute | `true` |
 | `LOOM_DEMO_PATH` | synthetic demo fixture | `./examples/synthetic-rnaseq` |
 
@@ -898,7 +912,6 @@ release and whether one is installed, and never selects one automatically.
 | `loom pipeline new <slug> --analysis-type T [--organism O] [--dir D] [--force]` | scaffold a validated pipeline manifest |
 | `loom doctor [--json] [--papers DIR]` | check that this machine can run a real paper test, and the launcher probes (SPA build, sandbox, updatable checkout, login) |
 | `loom provenance verify <path> [--json]` | check an exported RO-Crate: descriptor, root dataset, every declared part |
-| `loom cleanup [--days N] [--confirm] [--json]` | retention sweep: deletes expired sessions and their artifacts; dry run unless `--confirm`; a legal hold is never deleted |
 | `loom gc [--days N] [--apply] [--json]` | reclaim disk: deletes only the Nextflow work directories of finished runs older than `--days` (default 7); dry run unless `--apply`; the session, report, RO-Crate, corpus, notebooks and transcript are never touched |
 | `loom serve [--host] [--port] [--registry-path P] [--no-worker] [--open/--no-open]` | FastAPI + queue worker |
 | `loom update [--skip-drain]` | back up, drain, pull, sync and rebuild the web UI of this checkout via `scripts/update.sh`; the restart is separate (see [Updates: CLI](#updates-cli)) |
@@ -1056,17 +1069,13 @@ Nextflow work directories live under `./loom_work/` (`trace.txt`, `params.yaml`,
 `runner.log`). Artifacts are also registered in the SQLite `artifacts` table with kinds
 `report | ro_crate | trace | outputs`. Object storage (MinIO/S3) is not implemented.
 
-### Export and retention
+### Export
 
 - **Export** builds a zip with `report.md`, `verdict.json`, `session.json`, `analysis.yaml`,
   `audit.json`, the RO-Crate, the trace, `README.txt` and a SHA-256 `manifest.json` — portable
   evidence, not a link. There are no public share links: the export zip is the only way to hand a run
   to someone who has no account.
-- **Retention** always starts with a dry-run manifest: candidates, sizes and protected reasons. Runs
-  under a `legal_hold` are never deleted. Apply only with `confirm=true` **and** `dry_run=false`
-  (**Настройки → Хранение**, `POST /retention/sweep` or `loom cleanup --confirm`). The sweep covers
-  session artifacts and database rows.
-- **Disk** is reclaimed separately by `loom gc [--days N] [--apply]` — a dry run unless `--apply`
+- **Disk** is reclaimed by `loom gc [--days N] [--apply]` — a dry run unless `--apply`
   (`--days` defaults to 7). It deletes only the Nextflow work directories of finished runs and records
   the fact as `workdir_pruned`; the session, its report, the RO-Crate, the corpus, the notebooks and
   the transcript are never touched.
@@ -1397,8 +1406,11 @@ Makefile                    # init / up / down / logs / check / open / demo / te
 - **Pilot is single-user** — no roles or RBAC; `LOOM_ACTOR` is attribution, not authentication.
 - **No outbound notifications** — the in-app inbox and badge are the contract; email/Slack/webhooks are
   not implemented. Auto-cancel on timeout is opt-in and off by default.
-- **No browser upload for run data** — the browser takes small text and a directory selection inside a
-  mounted root; FASTQ/BAM/reference files go in via `rsync`/`scp`/`docker compose cp`.
+- **Uploads are pipeline inputs only through promotion** — `POST /uploads/promote` moves the session's
+  uploads into `<upload_root>/<session>/data` and sets it as `data_dir`; that works without a
+  `LOOM_DATA_ROOTS` mount because the path is app-owned and containment-checked. A directory picked
+  from the data picker still needs a configured mount, and promotion is refused once the session
+  started (point a new session at the data instead).
 - **Shell off by default** — the agent's `bash` tool is gated by `LOOM_AGENT_SHELL` (`ask` requires an
   operator approval per command, `on` allows non-hardline commands); provably read-only commands
   (`ls`, `grep`, `samtools flagstat`, `seqkit stats`, `bcftools stats`, ...) run without asking, and

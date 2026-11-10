@@ -1,5 +1,6 @@
 ---
 name: fastq-qc
+category: qc
 description: Read-level QC of FASTQ before any assembly or mapping
 when: Short reads, single or paired, before choosing a downstream pipeline
 pipelines: [fastq-qc-local]

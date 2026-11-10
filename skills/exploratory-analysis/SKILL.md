@@ -1,5 +1,6 @@
 ---
 name: exploratory-analysis
+category: exploration
 description: Explore an unfamiliar dataset and agree on the next step
 when: The data or the goal is unclear, or the operator asks what is possible
 pipelines: []

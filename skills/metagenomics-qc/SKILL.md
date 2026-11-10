@@ -1,5 +1,6 @@
 ---
 name: metagenomics-qc
+category: qc
 description: 16S/ITS amplicon and raw-read QC before assembly or taxonomic profiling
 when: The data are amplicon reads or unknown short reads before a metagenomics pipeline
 pipelines: [ampliseq-16s-soil, fastq-qc-local]
@@ -16,7 +17,7 @@ version: 1
    число образцов, Q30, адаптеры.
 2. Если качество плохое — `run_plan` с `fastq-qc-local`; если приемлемое —
    `ampliseq-16s-soil` с samplesheet.
-3. `delegate_research` — параметры DADA2/таксономии из статей по сходному
+3. `delegate(task=..., mode="research")` — параметры DADA2/таксономии из статей по сходному
    дизайну (длина ампликона, truncation, база SILVA).
 
 # Что читать в результате

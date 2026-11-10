@@ -1,5 +1,6 @@
 ---
 name: ncbi-literature
+category: literature
 description: Find papers, sequences and taxonomy in NCBI and Europe PMC
 when: The task needs external biological context or a citation
 pipelines: []

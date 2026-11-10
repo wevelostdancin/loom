@@ -1,5 +1,6 @@
 ---
 name: annotation-pipeline
+category: annotation
 description: Аннотация геномов и пан-геном: prokka, bakta, funannotate, roary — когда просит пользователь
 when: задача про аннотацию сборки, генов, пан-геном, core/pan гены
 ---

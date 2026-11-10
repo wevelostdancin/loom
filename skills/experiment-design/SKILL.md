@@ -1,5 +1,6 @@
 ---
 name: experiment-design
+category: design
 description: Turn a research question into a runnable design, with the literature as evidence
 when: The operator asks how to design an experiment, how many replicates/depth, or to justify a plan
 pipelines: []
@@ -16,7 +17,7 @@ version: 1
 1. **Разведка данных.** Если каталог есть — `profile_data(path)`: вид данных,
    layout, число образцов, Q30/GC/дупликация, риски. Не читай FASTQ через
    `read_file`.
-2. **Литература.** `delegate_research(task="найди методы и численные параметры ...")`.
+2. **Литература.** `delegate(task="найди методы и численные параметры ...", mode="research")`.
    Субагент сам вызовет `literature` (включая `action=fulltext` по PMC id) и
    вернёт выжимку с числами и DOI. Не тащи в основной контекст десятки статей.
 3. **Черновик дизайна — сам.** Отдельного инструмента дизайна нет: гипотезу,
