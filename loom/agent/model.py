@@ -13,6 +13,7 @@ import base64
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -221,7 +222,9 @@ class ChatModelDecider:
         model: The chat model (or a test double with bind_tools/invoke).
         task: The user turn of a fresh session (already persisted, ignored).
         tools: Tool schemas the model may call.
-        system: The system prompt of a fresh session.
+        system: The system prompt of a fresh session, or a callable re-read
+            before every provider call: the research state it carries moves
+            between turns, and only the derived view may be rebuilt.
         cost_of: usage metadata -> USD for this call.
         on_usage: usage metadata -> the session token accounting.
         on_delta: One streamed text delta -> the live answer view. Deltas are
@@ -241,7 +244,7 @@ class ChatModelDecider:
         *,
         task: str,
         tools: Sequence[Mapping[str, Any]] = (),
-        system: str = "",
+        system: str | Callable[[], str] = "",
         cost_of: PriceOf | None = None,
         on_usage: UsageSink | None = None,
         on_delta: DeltaSink | None = None,
@@ -290,6 +293,11 @@ class ChatModelDecider:
             transcript if isinstance(transcript, list) else list(transcript)
         )
         self._sink = on_message
+        # The system prompt of the session. A callable is re-read before every
+        # provider call: the research state it carries moves between turns, and
+        # only the derived view may be rebuilt (the durable transcript keeps
+        # the prompt of turn 1).
+        self._system = system
         # Pictures a tool drew, by the call that drew them. The transcript keeps
         # the text; this map is what lets the NEXT provider call see the image,
         # and it is empty after a restart (the durable history is text-only).
@@ -299,10 +307,20 @@ class ChatModelDecider:
             # A fresh session: the system prompt and the task are the first
             # provider-visible turns, and they are durable like every other.
             seeded: list[TranscriptEntry] = []
-            if system:
-                seeded.append(TranscriptEntry(role=SYSTEM, content=system))
+            initial = self._system_text()
+            if initial:
+                seeded.append(TranscriptEntry(role=SYSTEM, content=initial))
             seeded.append(TranscriptEntry(role=USER, content=task))
             self._persist(seeded)
+
+    def __call__(self, observations: Sequence[str]) -> ModelDecision:
+        """The loop's decide callable, with the image hook still attached.
+
+        The driver hands the loop this object instead of the bound decide
+        method: report_images looks for remember_images on what it is given,
+        and a bound method has none.
+        """
+        return self.decide(observations)
 
     def decide(self, observations: Sequence[str]) -> ModelDecision:
         """Send the transcript to the model and return its next step."""
@@ -317,7 +335,10 @@ class ChatModelDecider:
         validate(self._history)
         view = provider_view(self._history, prune_chars=self._prune_tool_chars)
         response = self._invoke(
-            [_to_message(entry, self._images.get(entry.tool_call_id or "", ())) for entry in view]
+            [
+                _to_message(entry, self._images.get(entry.tool_call_id or "", ()))
+                for entry in self._with_system(view)
+            ]
         )
         usage = getattr(response, "usage_metadata", None)
         cost = self._cost_of(usage)
@@ -356,6 +377,27 @@ class ChatModelDecider:
         text = _text(response)
         self._persist([TranscriptEntry(role=ASSISTANT, content=text)])
         return ModelDecision(thought=text, final=text, cost_usd=cost)
+
+    def _system_text(self) -> str:
+        """The system prompt for this call; a callable is re-read every turn."""
+        if callable(self._system):
+            return self._system()
+        return self._system
+
+    def _with_system(self, view: Sequence[TranscriptEntry]) -> list[TranscriptEntry]:
+        """The provider view with the current system prompt at the front.
+
+        The durable transcript keeps the prompt of turn 1: rewriting it would
+        lose the record, and the research state embedded in it changes every
+        turn. Only the derived view is rebuilt, with the leading SYSTEM entry
+        replaced in place (or inserted when the history has none).
+        """
+        text = self._system_text()
+        if not text:
+            return list(view)
+        if view and view[0].role == SYSTEM:
+            return [replace(view[0], content=text), *view[1:]]
+        return [TranscriptEntry(role=SYSTEM, content=text), *view]
 
     def remember_images(self, call_id: str, images: Sequence[tuple[str, str]]) -> None:
         """Attach the pictures a tool answer drew to the next provider call.

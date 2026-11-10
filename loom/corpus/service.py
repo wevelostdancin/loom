@@ -227,6 +227,12 @@ EVIDENCE_KINDS = frozenset({"experiment_note", "claim", "algorithm"})
 #: must carry the statistics that produced them, not just a pointer to a note.
 CLOSING_STATUSES = frozenset({"supported", "refuted"})
 
+#: A notebook-authored note/algorithm carries this prefix; a clean run writes
+#: the marker (NotebookTools._note_text), so its absence proves the run was not
+#: a Restart & Run All and may have inherited state no cell declares.
+_NOTEBOOK_PREFIX = "notebook "
+_CLEAN_RUN_MARKER = "clean run (restart & run all)"
+
 #: Fields a closing status requires; named here so the refusal can list exactly
 #: what is missing instead of a generic "invalid statistics".
 _STATISTICS_FIELDS = (
@@ -362,19 +368,79 @@ def list_entities(
     ]
 
 
+def _clean_note_exists(store: SessionStore, session_id: str, artifact_path: str) -> bool:
+    """Whether this session holds a clean-run note of the same notebook artifact."""
+    if not artifact_path:
+        return False
+    for entity in SqliteCorpusStore(store).by_session(session_id):
+        if entity.kind != "experiment_note":
+            continue
+        payload = entity.payload or {}
+        if str(payload.get("artifact_path") or "") != artifact_path:
+            continue
+        if _CLEAN_RUN_MARKER in str(payload.get("text") or ""):
+            return True
+    return False
+
+
+def _require_clean_notebook(
+    store: SessionStore,
+    entity: Any,
+    session_id: str,
+    *,
+    status: str,
+    value: str,
+) -> None:
+    """Refuse notebook evidence a clean Restart & Run All never produced.
+
+    A notebook note records a run; only the clean run proves the notebook is
+    self-contained. An algorithm is the code half of the same run, so it needs
+    the clean-run note of its own artifact in this session.
+
+    Raises:
+        ValidationError: The evidence is a notebook run that was not clean.
+    """
+    payload = entity.payload or {}
+    if entity.kind == "experiment_note":
+        text = str(payload.get("text") or "")
+        if text.startswith(_NOTEBOOK_PREFIX) and _CLEAN_RUN_MARKER not in text:
+            raise ValidationError(
+                f"evidence {value!r} is a notebook note without a clean run: a "
+                f"{status} hypothesis needs the {_CLEAN_RUN_MARKER!r} marker; run "
+                "notebook_verify (or notebook_run with fresh=true) and cite the "
+                "note it attaches"
+            )
+        return
+    if entity.kind != "algorithm":
+        return
+    description = str(payload.get("description") or "")
+    if not description.startswith(_NOTEBOOK_PREFIX):
+        return
+    if not _clean_note_exists(store, session_id, str(payload.get("artifact_path") or "")):
+        raise ValidationError(
+            f"evidence {value!r} is a notebook algorithm with no clean-run note: run "
+            "notebook_verify (or notebook_run with fresh=true) and cite the "
+            "experiment note it attaches"
+        )
+
+
 def _resolve_evidence(
-    store: SessionStore, evidence_ids: Sequence[str], session_id: str
+    store: SessionStore, evidence_ids: Sequence[str], session_id: str, *, status: str
 ) -> list[dict[str, str]]:
     """Every evidence id, proven to exist in the corpus or the run ledger.
 
     A hypothesis that claims support by an id nobody can open is worse than an
-    open hypothesis: the status change is refused instead of recorded.
+    open hypothesis: the status change is refused instead of recorded. Closing
+    a hypothesis adds one more rule: notebook evidence must come from a clean
+    run, because an ad-hoc run may have inherited state no cell declares.
 
     Raises:
-        ValidationError: An id is unknown, or its kind cannot be evidence.
+        ValidationError: An id is unknown, its kind cannot be evidence, or the
+            notebook run behind it was not a clean Restart & Run All.
     """
     corpus = SqliteCorpusStore(store)
     ledger = RunLedger(store)
+    closing = status in CLOSING_STATUSES
     resolved: list[dict[str, str]] = []
     for raw in evidence_ids:
         value = str(raw).strip()
@@ -395,6 +461,8 @@ def _resolve_evidence(
                 f"{', '.join(sorted(EVIDENCE_KINDS))} or a run id of this session"
                 " can support a hypothesis"
             )
+        if closing:
+            _require_clean_notebook(store, entity, session_id, status=status, value=value)
         resolved.append({"id": value, "kind": entity.kind})
     return resolved
 
@@ -420,6 +488,11 @@ def update_hypothesis(
     the negative control. A conclusion without them is a guess, and a guess is
     not knowledge — the change is refused instead of recorded.
 
+    A closing status also needs notebook evidence from a clean Restart & Run
+    All: a notebook note without the clean-run marker, or a notebook algorithm
+    with no such note of its artifact, is refused. Closing resets the critic
+    verdict, so the next closure must face a fresh review.
+
     The change, its links, the audit entry and the session fact commit in one
     transaction, so a reader never sees a supported hypothesis without the
     evidence and the numbers behind it.
@@ -437,7 +510,8 @@ def update_hypothesis(
     Raises:
         ValidationError: Unknown hypothesis, unknown status, no evidence or
             incomplete statistics for a supported/refuted status, evidence that
-            does not exist, or malformed statistics.
+            does not exist, notebook evidence that was not a clean run, or
+            malformed statistics.
     """
     corpus = SqliteCorpusStore(store)
     entity = corpus.get(hypothesis_id)
@@ -463,7 +537,7 @@ def update_hypothesis(
                 f"statistics for a {status} hypothesis is incomplete: missing or invalid "
                 f"{', '.join(missing)}"
             )
-    evidence = _resolve_evidence(store, evidence_ids, session_id)
+    evidence = _resolve_evidence(store, evidence_ids, session_id, status=status)
     if status != "open" and not evidence:
         raise ValidationError(
             f"a {status} hypothesis needs at least one evidence id (experiment_note,"
@@ -497,6 +571,11 @@ def update_hypothesis(
                 "statistics": statistics_payload,
             },
         )
+        if status in CLOSING_STATUSES:
+            # A new closure invalidates the critic's verdict: the gate only
+            # accepts a review of what is closed NOW, so the old fact is
+            # overwritten in the same transaction as the closure.
+            store.set_fact(session_id, "critic_review", {"reviewed": False, "verdict": "stale"})
     return {
         "hypothesis_id": hypothesis_id,
         "status": status,
