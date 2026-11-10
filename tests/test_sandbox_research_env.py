@@ -167,6 +167,195 @@ def test_user_code_cannot_import_blocked_modules(tmp_path: Path) -> None:
         assert f"module is blocked: {name}" in (result.error or ""), name
 
 
+def test_exec_inside_a_loaded_module_does_not_import_blocked_modules(tmp_path: Path) -> None:
+    """Borrowing a real module's ``__dict__`` must not buy installed-code trust.
+
+    Trust is attached to the module objects the import system loaded, not to a
+    frame's globals: ``exec(code, numpy.__dict__)`` used to look like numpy's
+    own frame because the module dict and its origin are genuine.
+    """
+    context = _context(tmp_path)
+
+    result = execute(
+        "import numpy\n"
+        "exec('import asyncio', numpy.__dict__)\n"
+        "import sys\n"
+        "print('asyncio' in sys.modules)",
+        context=context,
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "module is blocked: asyncio" in (result.error or "")
+
+
+def test_a_planted_module_with_a_forged_origin_does_not_import_blocked_modules(
+    tmp_path: Path,
+) -> None:
+    """A module planted in ``sys.modules`` with a copied origin is not installed.
+
+    The old check only read ``__spec__.origin`` as a string, so a module that
+    never existed on disk passed it; the blocked import then ran inside that
+    module's ``__dict__``.
+    """
+    context = _context(tmp_path)
+
+    result = execute(
+        "import sys, types\n"
+        "planted = types.ModuleType('evilpkg')\n"
+        "planted.__spec__ = types.SimpleNamespace(origin='/usr/lib/python3.13/evilpkg.py')\n"
+        "sys.modules['evilpkg'] = planted\n"
+        "exec('import socket', planted.__dict__)\n"
+        "print('socket' in sys.modules)",
+        context=context,
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "module is blocked: socket" in (result.error or "")
+
+
+def test_a_forged_code_filename_does_not_import_blocked_modules(tmp_path: Path) -> None:
+    """A compiled code object's filename is a string, not installed-code trust.
+
+    ``compile('import socket', numpy.__file__, 'exec')`` produced a code object
+    that looked like numpy's own file, so ``exec(code, numpy.__dict__)`` passed
+    the old filename comparison. Trust is the identity of the code object the
+    import system executed, so a freshly compiled one never qualifies.
+    """
+    context = _context(tmp_path)
+
+    result = execute(
+        "import numpy\n"
+        "exec(compile('import socket', numpy.__file__, 'exec'), numpy.__dict__)\n"
+        "import sys\n"
+        "print('socket' in sys.modules)",
+        context=context,
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "module is blocked: socket" in (result.error or "")
+
+
+def test_a_rewritten_code_filename_does_not_import_blocked_modules(tmp_path: Path) -> None:
+    """``code.replace(co_filename=...)`` is the same forgery by another route."""
+    context = _context(tmp_path)
+
+    result = execute(
+        "import numpy\n"
+        "forged = compile('import socket', '<forged>', 'exec')\n"
+        "exec(forged.replace(co_filename=numpy.__file__), numpy.__dict__)\n"
+        "import sys\n"
+        "print('socket' in sys.modules)",
+        context=context,
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "module is blocked: socket" in (result.error or "")
+
+
+def test_a_planted_module_with_a_forged_installed_file_does_not_import_blocked_modules(
+    tmp_path: Path,
+) -> None:
+    """A planted module pointing ``__file__`` at a real installed file is not installed.
+
+    The previous admission check read ``module.__file__`` and trusted any path
+    under an installed root, so a module that never existed could borrow one.
+    """
+    context = _context(tmp_path)
+
+    result = execute(
+        "import sys, types, numpy\n"
+        "planted = types.ModuleType('evilpkg')\n"
+        "planted.__file__ = numpy.__file__\n"
+        "sys.modules['evilpkg'] = planted\n"
+        "exec(compile('import socket', numpy.__file__, 'exec'), planted.__dict__)\n"
+        "print('socket' in sys.modules)",
+        context=context,
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "module is blocked: socket" in (result.error or "")
+
+
+def test_a_user_invoked_loader_does_not_import_blocked_modules(tmp_path: Path) -> None:
+    """Machinery frames on the stack are not the import system loading a module.
+
+    ``SourceLoader.exec_module`` executes a body from machinery frames, so a
+    user who calls it directly — with a loader that returns user-compiled code —
+    looked exactly like a real import and the recorded pair became trusted.
+    Trust is granted only while the import system's own load path
+    (``_find_and_load``) is executing the module.
+    """
+    context = _context(tmp_path)
+
+    result = execute(
+        textwrap.dedent(
+            """
+            import sys, types
+            from importlib._bootstrap_external import SourceLoader
+
+            code = compile('import socket', '<forged-module>', 'exec')
+
+            class Loader(SourceLoader):
+                def get_code(self, name):
+                    return code
+
+            module = types.ModuleType('evilmod')
+            module.__spec__ = types.SimpleNamespace(name='evilmod', origin='<forged-module>')
+            sys.modules['evilmod'] = module
+            Loader().exec_module(module)
+            print('socket' in sys.modules)
+            """
+        ).strip(),
+        context=context,
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "module is blocked: socket" in (result.error or "")
+
+
+def test_the_operational_fence_holds_for_modules_reached_through_sys_modules(
+    tmp_path: Path,
+) -> None:
+    """Defense in depth: the module block is not the boundary, the audit hook is.
+
+    A preloaded library imports ``socket``/``urllib`` lazily for its own use, so
+    user code can reach those module objects through ``sys.modules`` even though
+    ``import socket`` is rejected. Documented limitation: the module block keeps
+    the import statement and the cache honest, but a module already loaded for
+    library code stays reachable — the operational fence must still hold.
+    """
+    context = _context(tmp_path)
+
+    result = execute(
+        textwrap.dedent(
+            """
+            import sys
+            import sklearn.linear_model
+            import statsmodels.api
+
+            for name in ("socket", "urllib.request"):
+                assert name in sys.modules, name
+
+            for label, action in (
+                ("socket", lambda: sys.modules["socket"].socket()),
+                ("urllib", lambda: sys.modules["urllib.request"].urlopen("http://example.com")),
+                ("subprocess", lambda: __import__("subprocess").Popen(["ls"])),
+            ):
+                try:
+                    action()
+                except PermissionError as exc:
+                    print(f"{label}: {exc}")
+            """
+        ).strip(),
+        context=context,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "socket: sandbox: operation is blocked: socket.__new__" in result.output
+    assert "urllib: sandbox: operation is blocked: urllib.Request" in result.output
+    assert "subprocess: sandbox: operation is blocked: subprocess.Popen" in result.output
+
+
 def test_a_library_lazy_import_does_not_reopen_the_block(tmp_path: Path) -> None:
     """A cache entry a package leaves behind must not become user code's entry.
 
