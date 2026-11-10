@@ -1045,7 +1045,7 @@ def _validated_reproduce_manifest(config: LoomConfig, text: str) -> AnalysisSpec
             status_code=422,
             detail=(
                 "reproduce mode requires an explicit pipeline in analysis.yaml; "
-                "use explore mode when the pipeline is chosen by the selector"
+                "use explore mode when the pipeline is chosen by the agent"
             ),
         )
     try:
@@ -1882,17 +1882,17 @@ def create_app(
                 and analysis.chain is None
                 and not (request.task_text or session.get("task_text"))
             ):
-                # Selector path (WP1) without any natural-language task.
+                # Agent path without any natural-language task.
                 raise HTTPException(
                     status_code=422,
                     detail=(
-                        "no explicit pipeline in analysis.yaml: the selector "
-                        "(WP1) requires task_text on the session"
+                        "no explicit pipeline in analysis.yaml: the agent "
+                        "requires task_text on the session"
                     ),
                 )
         # T11.6: text-only submissions (and analysis.yaml with ``pipeline:
         # null``) are accepted — the worker dispatches them through the
-        # selector path (WP1), consistent with ``create_session``, which
+        # agent path, consistent with ``create_session``, which
         # already stores task_text-only sessions.
         #
         # T5.1: interactive sessions go through the queue like batch ones —

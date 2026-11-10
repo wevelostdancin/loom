@@ -1,2 +1,0 @@
-task: "Compare treated versus untreated rice seedlings with RNA-seq differential expression."
-expected_pipeline: rnaseq-de-rice

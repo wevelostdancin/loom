@@ -1,2 +1,0 @@
-task: "Build a gene counts matrix from rice RNA-seq fastq files and run a DESeq2 contrast of drought versus control."
-expected_pipeline: rnaseq-de-rice

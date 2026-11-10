@@ -91,8 +91,7 @@ Loom is an internal laboratory platform for running bioinformatics analyses with
 time. One request produces one recorded run:
 
 1. **Select** — an explicit pipeline comes from the manifest; a `pipeline: null` request becomes an
-   agent conversation that picks from the curated registry. The selector package provides a
-   deterministic keyword shortlist (top-3) for a human pipeline choice (HITL).
+   agent conversation that picks from the curated registry.
 2. **Plan** — the run is planned and its parameters are validated against the pipeline's declared
    schema.
 3. **Run** — the pipeline executes through Nextflow (shell-free `subprocess` with an argument list and
@@ -143,7 +142,6 @@ was started.
 | Component | Responsibility |
 |---|---|
 | **Agent core** (`loom/agent`, `loom/core`) | Tool-calling loop, deterministic plan driver, context and observations, sandboxed code execution |
-| **Selector** (`loom/selector`) | deterministic keyword ranking and the top-3 shortlist for the HITL pipeline choice |
 | **Explore** (`loom/explore`, `loom/intake`, `loom/chains`) | pilot contracts: data profile, sequence compatibility, typed chain execution |
 | **Decision** (`loom/decision`, `loom/registry/attestation.py`) | ExecutionPlan, admission gate (auto/ask/refuse), immutable capability attestation |
 | **Registry** (`loom/registry`) | pipeline and paper manifests, lifecycle tiers, reference registry, discovery catalog |
@@ -165,7 +163,6 @@ was started.
 - One durable execution core: the agent plan, explicit chains, single pipelines, QC preflight,
   healing and reproduce all compile to a typed plan and run through one write-ahead executor
   (`run_plan` / `read_run`), with restart recovery, a durable transcript and a facts-first report.
-- Deterministic keyword pipeline shortlist (top-3 candidates) for the human pipeline choice; no LLM in the selector.
 - Curated registry of five core pipelines (see [Pipeline registry](#pipeline-registry)).
 - Shell-free Nextflow runner with pydantic parameter validation.
 - Durable SQLite store (WAL), queue worker and batch API.
@@ -176,7 +173,7 @@ was started.
 - A text-only session can run a reference-required pipeline: a plan step names the reference by
   identity (`reference {organism, assembly}`), resolved against the live registry, so
   `pin_reference` followed by `run_plan` works without an `analysis.yaml`. A manifest session
-  keeps its pinned reference: a selector cannot silently replace the human's choice.
+  keeps its pinned reference: a pipeline choice cannot silently replace the human's choice.
 - Experiment design on the agent's own surface: `profile_data` measures a folder before compute,
   `design_experiment` drafts groups, depth and risks, and `interpret_results` separates
   observations from hypotheses.
@@ -221,7 +218,6 @@ was started.
 - Multi-stage Docker image with a headless JVM, Nextflow 24.10.0 and the built SPA baked in.
 - Compose stack (API + worker), opt-in legacy Gradio profile and a paper-reproduction overlay.
 - Reproducible dependency install from the committed `uv.lock`.
-- Offline selector accuracy benchmark and CI guards.
 
 ---
 
@@ -861,10 +857,10 @@ Every `pipeline.yaml` carries two lifecycle fields:
 
 | Field | Values | Meaning |
 |---|---|---|
-| `tier` | `core`, `optional` | `core` is eligible for the selector; `optional` is explicit-run only |
+| `tier` | `core`, `optional` | `core` is eligible for the agent's pipeline choice; `optional` is explicit-run only |
 | `status` | `approved`, `draft` | a draft is neither selectable nor runnable |
 
-Only `tier: core` **and** `status: approved` pipelines enter the selector shortlist. The current core is
+Only `tier: core` **and** `status: approved` pipelines are offered to the agent as candidates. The current core is
 deliberately small:
 
 | Pipeline | Analysis type | Notes |
@@ -884,7 +880,7 @@ shown in the production registry.
 container digests that still need domain verification. A draft runs with Nextflow defaults and
 produces execution provenance, **not** a reproducibility verdict. A domain expert fills
 `parameters`, `thresholds` and `expected_outputs`, approves it (`POST /pipelines/{name}/approve`) and,
-separately, promotes it into the selector core (`POST /pipelines/{name}/promote`).
+separately, promotes it into the core tier (`POST /pipelines/{name}/promote`).
 
 `GET /pipelines/catalog?q=...` is a discovery index: it lists known nf-core pipelines, their known
 release and whether one is installed, and never selects one automatically.
@@ -920,8 +916,8 @@ loom references
 # explicit pipeline
 loom run benchmarks/synthetic/example_analysis.yaml
 
-# no explicit pipeline: `pipeline: null`, the task comes from the CLI
-loom run my_selector_run.yaml --task "Differential expression for rice stress RNA-seq"
+# no explicit pipeline: `pipeline: null`, the agent picks the pipeline
+loom run my_agent_run.yaml --task "Differential expression for rice stress RNA-seq"
 
 # scaffold a pipeline from a reviewed nf-core pin
 loom pipeline new nfcore-rnaseq-rice --analysis-type rnaseq_de --organism Oryza_sativa
@@ -996,13 +992,13 @@ hitl:
 follow_up: null                   # pipeline chaining is future work; must be null in the MVP
 ```
 
-Selector path:
+Agent path (no explicit pipeline):
 
 ```yaml
-# analysis-selector.yaml
+# analysis-agent.yaml
 schema_version: 1
 pipeline: null                    # → the agent picks the pipeline from the registry
-session: sess_selector_001
+session: sess_agent_001
 inputs:
   fastq_dir: /data/lab/rice_stress/raw/
 parameters: {}
@@ -1010,7 +1006,7 @@ follow_up: null
 ```
 
 ```bash
-loom run analysis-selector.yaml --task "Differential expression for rice stress RNA-seq"
+loom run analysis-agent.yaml --task "Differential expression for rice stress RNA-seq"
 ```
 
 A ground-truth block (`ground_truth`) is optional; without it no verdict is computed and the report
@@ -1363,7 +1359,6 @@ not part of the pilot surface; compose starts it only with the `legacy` profile,
 | `webapp` | token sync, biome format, `tsc --noEmit`, vitest, WCAG-AA token contrast, production build |
 | `webapp-visual` | Playwright smoke with axe WCAG A/AA assertions (snapshots ignored on Linux) |
 | `guards` | forbidden dependencies/imports (`biomni`, `nest_asyncio`), MCP isolation |
-| `eval-selector` | offline selector accuracy ≥ 0.8 |
 | `docker` | image build from the frozen lock, `loom --version`, and the synthetic pipeline through real Nextflow inside the image |
 
 The guard scripts are also runnable locally: `python ci/check_forbidden_deps.py` and
@@ -1385,7 +1380,6 @@ loom/                       # Python package
   queue/                    # durable worker and batch orchestration
   registry/                 # pipeline/paper/reference loaders, catalog, scaffold
   runner/                   # shell-free Nextflow runner and parameter validation
-  selector/                 # deterministic keyword pipeline shortlist
   server/                   # FastAPI app, store, SSE, metrics, pilot routes
 webapp/                     # React SPA served by loom serve
 web/                        # legacy Gradio UI and the design-token source
@@ -1394,7 +1388,7 @@ references/                 # reference registry (registry.yaml)
 examples/                   # synthetic RNA-seq fixture + minimal nf-core dataset
 papers/                     # paper manifests for reproducibility runs
 docs/                       # API reference, paper reproducibility, nf-core runbook
-benchmarks/                 # selector accuracy benchmark (cases + runner)
+benchmarks/                 # synthetic example fixtures
 ci/                         # standalone guard scripts used by CI
 tests/                      # pytest suite
 Dockerfile                  # multi-stage image: SPA build, JVM + Nextflow, Python runtime
@@ -1478,8 +1472,6 @@ Makefile                    # init / up / down / logs / check / open / demo / te
   fixture and how to regenerate it.
 - [`examples/nfcore-rnaseq-mini/README.md`](examples/nfcore-rnaseq-mini/README.md) — a tiny real
   nf-core dataset.
-- [`benchmarks/eval_selector/README.md`](benchmarks/eval_selector/README.md) — selector accuracy
-  benchmark (case format, gate, run instructions).
 - [`pipelines/qc-fastq/README.md`](pipelines/qc-fastq/README.md) and
   [`pipelines/rnaseq-de-rice/README.md`](pipelines/rnaseq-de-rice/README.md) — pipeline entries.
 - [`loom/mcp/README.md`](loom/mcp/README.md) — why the MCP client is isolated from the graph.

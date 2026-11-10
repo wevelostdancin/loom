@@ -1,2 +1,0 @@
-task: "Process rice RNA-seq reads: QC, alignment, quantification, then differential expression with DESeq2."
-expected_pipeline: rnaseq-de-rice

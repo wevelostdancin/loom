@@ -1,2 +1,0 @@
-task: "Which soil bacteria are present? Analyze my 16S rRNA gene amplicons and report taxonomy."
-expected_pipeline: ampliseq-16s-soil

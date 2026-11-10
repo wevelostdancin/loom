@@ -1,2 +1,0 @@
-task: "Differential expression of rice under salt stress: RNA-seq with a counts matrix as input."
-expected_pipeline: rnaseq-de-rice

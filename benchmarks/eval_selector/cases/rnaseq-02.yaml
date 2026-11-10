@@ -1,2 +1,0 @@
-task: "Identify differentially expressed genes between drought and control rice samples using DESeq2."
-expected_pipeline: rnaseq-de-rice

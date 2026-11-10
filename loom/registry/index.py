@@ -1,13 +1,11 @@
-"""Registry index for the pipeline selector (tech-spec §7).
+"""Registry index over the curated core registry (tech-spec §7).
 
-The selector classifies a task against the curated **core** registry using
-``name + description + analysis_type + input_types``. :class:`RegistryIndex`
-scans the pipelines directory, validates every ``pipeline.yaml`` via
-:func:`loom.registry.loader.load_pipeline`, and exposes compact summaries
-for the LLM prompt plus full specs for execution.
+:class:`RegistryIndex` scans the pipelines directory, validates every
+``pipeline.yaml`` via :func:`loom.registry.loader.load_pipeline`, and
+exposes compact summaries plus full specs for execution.
 
 Only pipelines with ``tier: core`` **and** ``status: approved`` are visible
-to the selector. Optional pipelines can be run explicitly from
+to the agent. Optional pipelines can be run explicitly from
 ``analysis.yaml``; drafts cannot run at all. The full catalog stays available
 through :meth:`all_entries` for the management UI.
 

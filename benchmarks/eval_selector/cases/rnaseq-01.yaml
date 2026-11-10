@@ -1,2 +1,0 @@
-task: "Run differential expression analysis on my rice RNA-seq counts matrix and give me a DE genes table."
-expected_pipeline: rnaseq-de-rice

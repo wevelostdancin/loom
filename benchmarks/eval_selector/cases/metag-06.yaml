@@ -1,2 +1,0 @@
-task: "Run nf-core/ampliseq on my soil 16S reads."
-expected_pipeline: ampliseq-16s-soil
