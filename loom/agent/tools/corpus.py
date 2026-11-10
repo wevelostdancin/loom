@@ -17,34 +17,64 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import Field
 
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
-from loom.corpus.models import Algorithm, Claim, ExperimentNote, ValidationError
-from loom.corpus.service import attach_algorithm, attach_claim, attach_experiment_note
+from loom.corpus.models import (
+    ENTITY_MODELS,
+    Algorithm,
+    Claim,
+    EntityKind,
+    ExperimentNote,
+    ValidationError,
+    canonical_payload,
+)
+from loom.corpus.service import (
+    attach_algorithm,
+    attach_claim,
+    attach_entity,
+    attach_experiment_note,
+)
 
 __all__ = ["CorpusAddArgs", "CorpusTools"]
 
 logger = logging.getLogger(__name__)
 
+#: Flat argument names each kind accepted before the ``payload`` envelope.
+#: They stay accepted so an older caller (and the research prompt) keeps
+#: working; a value inside ``payload`` wins over its flat twin.
+_FLAT_FIELDS: dict[str, tuple[str, ...]] = {
+    "claim": ("text", "paper_id", "locator", "quote"),
+    "algorithm": ("name", "description", "artifact_path", "sha256"),
+    "experiment_note": ("text", "run_id", "artifact_path"),
+}
+
 
 class CorpusAddArgs(ToolArgs):
-    """One corpus entity: the kind selects which fields are mandatory."""
+    """One corpus entity: ``kind`` selects the model its ``payload`` must fit."""
 
-    kind: Literal["claim", "algorithm", "experiment_note"]
-    #: claim: the finding, the paper it was read from and the locator of the quote.
+    kind: Literal[
+        "paper",
+        "claim",
+        "dataset",
+        "method",
+        "algorithm",
+        "hypothesis",
+        "experiment_note",
+    ]
+    #: The entity fields, exactly those of the kind's dataclass (spec §8.1).
+    payload: dict[str, Any] = Field(default_factory=dict)
+    #: Flat aliases of the claim/algorithm/experiment_note payload.
     text: str = Field(default="", max_length=4000)
     paper_id: str = Field(default="", max_length=200)
     locator: str = Field(default="", max_length=500)
     quote: str = Field(default="", max_length=4000)
-    #: algorithm: the code artifact and the digest that identifies its bytes.
     name: str = Field(default="", max_length=200)
     description: str = Field(default="", max_length=4000)
     artifact_path: str = Field(default="", max_length=1000)
     sha256: str = Field(default="", max_length=64)
-    #: experiment_note: numbers always point at the run or artifact behind them.
     run_id: str = Field(default="", max_length=200)
 
 
@@ -70,11 +100,17 @@ class CorpusTools:
                 name="corpus_add",
                 description=(
                     "Attach one provenance-checked finding to the session's research "
-                    "corpus. kind='claim' needs text, paper_id, locator and quote (a "
-                    "claim without a source is refused); kind='algorithm' needs name, "
-                    "description, artifact_path and the sha256 of the artifact; "
-                    "kind='experiment_note' needs text and, when it carries numbers, "
-                    "the run_id or artifact_path they came from."
+                    "corpus as {kind, payload}, where payload carries exactly the "
+                    "fields of that kind (spec §8.1): paper {title, authors, year, "
+                    "abstract, pmid?, pmcid?, doi?, source}; claim {text, paper_id, "
+                    "locator, quote} — a claim without its paper or its locator is "
+                    "refused; dataset {description, accession, source}; method "
+                    "{description, paper_id?, dataset_id?, locator?}; algorithm "
+                    "{name, description, artifact_path, sha256} — the digest of the "
+                    "artifact is mandatory; hypothesis {text, status, links?}; "
+                    "experiment_note {text, run_id?, artifact_path?} — numbers need "
+                    "the run_id or artifact_path they came from. A claim, algorithm "
+                    "or experiment_note may also be sent as flat arguments."
                 ),
                 # The corpus, not the workspace: the write semantics live in
                 # parallel_safe=False (an exclusive barrier).
@@ -109,32 +145,37 @@ class CorpusTools:
 
     def _attach(self, kind: str, args: Mapping[str, Any], *, topic_id: str | None) -> str:
         """Build the typed entity of ``kind`` and attach it atomically."""
+        payload = self._payload(kind, args)
         if kind == "claim":
-            claim = Claim(
-                text=str(args.get("text") or ""),
-                paper_id=str(args.get("paper_id") or ""),
-                locator=str(args.get("locator") or ""),
-                quote=str(args.get("quote") or ""),
-            )
+            claim = Claim(**canonical_payload("claim", payload))
             return attach_claim(self._store, claim, session_id=self._session_id, topic_id=topic_id)
         if kind == "algorithm":
-            algorithm = Algorithm(
-                name=str(args.get("name") or ""),
-                description=str(args.get("description") or ""),
-                session_id=self._session_id,
-                artifact_path=str(args.get("artifact_path") or ""),
-                sha256=str(args.get("sha256") or ""),
-            )
+            # The session is the tool's, never a value the model can claim.
+            payload["session_id"] = self._session_id
+            algorithm = Algorithm(**canonical_payload("algorithm", payload))
             return attach_algorithm(
                 self._store, algorithm, session_id=self._session_id, topic_id=topic_id
             )
         if kind == "experiment_note":
-            note = ExperimentNote(
-                text=str(args.get("text") or ""),
-                run_id=str(args.get("run_id") or "") or None,
-                artifact_path=str(args.get("artifact_path") or "") or None,
-            )
+            note = ExperimentNote(**canonical_payload("experiment_note", payload))
             return attach_experiment_note(
                 self._store, note, session_id=self._session_id, topic_id=topic_id
             )
-        raise ValidationError(f"unknown corpus entity kind {kind!r}")
+        if kind not in ENTITY_MODELS:
+            raise ValidationError(f"unknown corpus entity kind {kind!r}")
+        return attach_entity(
+            self._store,
+            cast(EntityKind, kind),
+            payload,
+            session_id=self._session_id,
+            topic_id=topic_id,
+        )
+
+    @staticmethod
+    def _payload(kind: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        """Merge the ``payload`` envelope with the flat aliases of ``kind``."""
+        merged = {name: args[name] for name in _FLAT_FIELDS.get(kind, ()) if args.get(name)}
+        envelope = args.get("payload")
+        if isinstance(envelope, Mapping):
+            merged.update(envelope)
+        return merged
