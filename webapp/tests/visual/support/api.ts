@@ -43,6 +43,7 @@ const CONVERSATION: SessionSummary = {
   has_report: false,
   mode: "explore",
   agent_mode: "auto",
+  hitl_profile: "smart",
   actor: "pilot",
   pipeline_name: null,
   data_dir: null,
@@ -384,6 +385,14 @@ export async function stubApi(
           return json(route, { queued: true });
         case "rewind":
           return json(route, { status: "running" });
+        case "hitl": {
+          // The toggle mid-session (spec §3.2): the server echoes the new fact.
+          const body = (route.request().postDataJSON() ?? {}) as { profile?: string };
+          return json(route, {
+            agent_mode: summaryOf(sessionId, extra)?.agent_mode ?? "auto",
+            hitl_profile: body.profile === "manual" ? "manual" : "smart",
+          });
+        }
         case "approve":
         case "reject":
           return json(route, { status: "ok" });

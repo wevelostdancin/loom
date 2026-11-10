@@ -16,6 +16,7 @@ import type {
   AuthMe,
   CostSummary,
   Goal,
+  HitlProfile,
   InboxItem,
   LoginInput,
   Pending,
@@ -33,6 +34,7 @@ import type {
   UpdateStep,
 } from "../api/types";
 import { appendDraft, resetDraft } from "../lib/draft";
+import { agentModeRequest } from "../lib/mode";
 import { foldEvents, type FoldResult } from "../lib/events";
 import { streamSession } from "../lib/sse";
 
@@ -929,22 +931,25 @@ export const actions = {
     analysisYaml?: string;
     mode?: RunMode;
     agentMode?: AgentMode;
+    /** HITL toggle of the new session (spec §3.2); travels as the wire alias. */
+    hitlProfile?: HitlProfile;
     dataDir?: string;
   }): Promise<string | null> {
+    const agentMode = agentModeRequest(input.agentMode, input.hitlProfile);
     let created: { session_id: string } | null = null;
     try {
       created = await api.createSession({
         task_text: input.taskText,
         analysis_yaml: input.analysisYaml,
         mode: input.mode,
-        agent_mode: input.agentMode,
+        agent_mode: agentMode,
         data_dir: input.dataDir,
       });
       await api.submitTask(created.session_id, {
         task_text: input.taskText,
         analysis_yaml: input.analysisYaml,
         mode: input.mode,
-        agent_mode: input.agentMode,
+        agent_mode: agentMode,
         data_dir: input.dataDir,
       });
     } catch (error) {
@@ -1053,6 +1058,31 @@ export const actions = {
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) expireSession();
       return false;
+    }
+  },
+
+  // -- hitl toggle (spec §3.2) -------------------------------------------
+
+  /** Flip the toggle mid-session: the fact is written now, applies next step. */
+  async setHitlProfile(profile: HitlProfile): Promise<string | null> {
+    const sessionId = getState().currentId;
+    if (!sessionId) return null;
+    try {
+      const result = await api.setHitl(sessionId, profile);
+      set((previous) =>
+        previous.current && previous.current.session.session_id === sessionId
+          ? {
+              current: {
+                ...previous.current,
+                session: { ...previous.current.session, hitl_profile: result.hitl_profile },
+              },
+            }
+          : {},
+      );
+      return null;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) expireSession();
+      return error instanceof Error ? error.message : String(error);
     }
   },
 

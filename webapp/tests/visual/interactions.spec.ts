@@ -260,6 +260,9 @@ test("chrome speaks operator language", async ({ page }) => {
   await expect(strip).not.toContainText("loom");
   await expect(strip).not.toContainText("dark");
   await expect(strip).not.toContainText("seq ");
+  // The trust chip speaks trust, never the pipeline mode (spec §3.3).
+  await expect(strip).toContainText("Без вердикта");
+  await expect(strip).not.toContainText("Explore");
 });
 
 test("pipeline type identifier stays on one line", async ({ page }) => {
@@ -514,5 +517,54 @@ test("no banner when the deployment is up to date", async ({ page }) => {
   await page.goto(HASH);
   await page.locator(".tx").waitFor();
   await expect(page.locator(".update-banner")).toHaveCount(0);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("the hitl toggle patches the open session and stays a touch target", async ({ page }) => {
+  const { unhandled } = await stubApi(page);
+  const patched: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "PATCH" && request.url().endsWith("/hitl")) {
+      patched.push(request.postDataJSON());
+    }
+  });
+  await page.goto(HASH);
+  await page.locator(".composer textarea").waitFor();
+
+  const group = page.getByRole("group", { name: "Подтверждение шагов" });
+  await expect(group.getByRole("button", { name: "Сам" })).toHaveAttribute("aria-pressed", "true");
+  await group.getByRole("button", { name: "По шагам" }).click();
+  await expect(group.getByRole("button", { name: "По шагам" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect.poll(() => patched.length, { message: "one PATCH" }).toBe(1);
+  expect(patched[0]).toEqual({ profile: "manual" });
+
+  // The control keeps its compact size; the hit zone is --loom-touch tall.
+  const box = await group.getByRole("button", { name: "По шагам" }).boundingBox();
+  expect(box, "toggle has a box").not.toBeNull();
+  if (!box) return;
+  const hit = await page.evaluate(
+    ({ x, y }) => document.elementFromPoint(x, y)?.closest(".hitl-toggle") !== null,
+    { x: box.x + box.width / 2, y: box.y - 8 },
+  );
+  expect(hit, "9px above the control still hits the toggle").toBe(true);
+  expect(box.height + 18, "44px touch target").toBeGreaterThanOrEqual(44);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("the welcome chooser opens Auto and Explore", async ({ page }) => {
+  const { unhandled } = await stubApi(page);
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "С чего начнём?" })).toBeVisible();
+
+  await page.locator(".welcome").getByRole("button", { name: "Auto" }).click();
+  await expect(page.getByRole("textbox", { name: "Текст задачи" })).toBeVisible();
+  await expect(page.getByRole("group", { name: "Подтверждение шагов" })).toBeVisible();
+
+  await page.reload();
+  await page.locator(".welcome").getByRole("button", { name: "Explore" }).click();
+  await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });

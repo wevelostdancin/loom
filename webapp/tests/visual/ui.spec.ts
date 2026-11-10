@@ -27,6 +27,7 @@ interface Scene {
   hash?: string; // session route, when the screen is driven by the URL hash
   nav?: string; // rail destination, clicked after the shell renders
   click?: string; // rail button (by aria-label) opened on top of the shell
+  card?: string; // welcome chooser card opened before the screen is captured
   theme?: "dark" | "light";
   authenticated?: boolean;
   /** An update is waiting: the banner above the content is part of the screen. */
@@ -47,7 +48,9 @@ const TASK = "Дифференциальная экспрессия";
 
 const SCENES: Scene[] = [
   scene("login", ".login-card", "Имя пользователя", { authenticated: false }),
-  scene("welcome", ".main .content", "Что проанализируем?"),
+  // The entry point is the mode chooser (spec §3.1); Auto opens the old start.
+  scene("welcome", ".main .content", "С чего начнём?"),
+  scene("welcome-auto", ".main .content", "Что проанализируем?", { card: "Auto" }),
   scene("transcript", ".tx", TASK, { hash: hash("transcript") }),
   scene("update", ".update-banner", "Доступно обновление", {
     hash: hash("transcript"),
@@ -106,6 +109,11 @@ for (const item of SCENES) {
       );
     }
     await page.goto(`/${item.hash ?? ""}`);
+
+    if (item.card) {
+      await page.locator(".welcome").waitFor();
+      await page.getByRole("button", { name: item.card }).first().click();
+    }
 
     if (item.nav || item.click) {
       await page.locator("nav.rail").waitFor();

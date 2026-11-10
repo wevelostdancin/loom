@@ -7,7 +7,14 @@ import {
   formatTokens,
   taskTitle,
 } from "../lib/format";
-import { AGENT_MODE_HINT, AGENT_MODE_LABEL, MODE_LABEL, agentModeOf, modeOf } from "../lib/mode";
+import {
+  AGENT_MODE_HINT,
+  AGENT_MODE_LABEL,
+  MODE_HINT,
+  MODE_LABEL,
+  agentModeOf,
+  modeOf,
+} from "../lib/mode";
 import { Icon } from "./Icons";
 
 export const TABS: { key: TabKey; label: string }[] = [
@@ -147,13 +154,15 @@ export function Header({
                   </span>
                 )
               ) : null}
-              {mode && modeOf(mode) === "reproduce" ? (
+              {/* The trust chip names the contract of the run in trust terms
+                  (spec §3.3): authoritative, or explicitly without a verdict. */}
+              {mode ? (
                 <span
                   className="chip chip-mode"
-                  data-mode="reproduce"
-                  title="Авторитетное воспроизведение: verdict и RO-Crate имеют силу"
+                  data-mode={modeOf(mode)}
+                  title={MODE_HINT[modeOf(mode)]}
                 >
-                  {MODE_LABEL.reproduce}
+                  {MODE_LABEL[modeOf(mode)]}
                 </span>
               ) : null}
               {agentMode ? (

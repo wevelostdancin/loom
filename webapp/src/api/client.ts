@@ -1,7 +1,6 @@
 /** Thin typed wrapper over the Loom HTTP API (same origin, cookie auth). */
 
 import type {
-  AgentMode,
   ArtifactItem,
   AssistantKind,
   AssistantOutput,
@@ -10,9 +9,12 @@ import type {
   BatchSummary,
   CostSummary,
   Goal,
+  HitlProfile,
+  HitlResult,
   InboxResponse,
   JournalPage,
   LlmSettingsInput,
+  LegacyAgentMode,
   LlmSettingsView,
   LoginInput,
   PipelineCatalogResponse,
@@ -149,7 +151,7 @@ export const api = {
     task_text?: string;
     analysis_yaml?: string;
     mode?: "reproduce" | "explore";
-    agent_mode?: AgentMode;
+    agent_mode?: LegacyAgentMode;
     data_dir?: string;
   }) =>
     request<{ session_id: string }>("/sessions", {
@@ -163,7 +165,7 @@ export const api = {
       task_text?: string;
       analysis_yaml?: string;
       mode?: "reproduce" | "explore";
-      agent_mode?: AgentMode;
+      agent_mode?: LegacyAgentMode;
       data_dir?: string;
     },
   ) =>
@@ -176,6 +178,13 @@ export const api = {
     request<TaskAcceptance>(`/sessions/${encodeURIComponent(id)}/messages`, {
       method: "POST",
       body: JSON.stringify({ task_text: taskText }),
+    }),
+
+  /** Flip the HITL toggle of a live session (spec §3.2); applies next step. */
+  setHitl: (id: string, profile: HitlProfile) =>
+    request<HitlResult>(`/sessions/${encodeURIComponent(id)}/hitl`, {
+      method: "PATCH",
+      body: JSON.stringify({ profile }),
     }),
 
   pauseSession: (id: string) =>

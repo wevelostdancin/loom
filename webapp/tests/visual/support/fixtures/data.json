@@ -11,7 +11,8 @@
       "pending_type": null,
       "has_report": true,
       "mode": "explore",
-      "agent_mode": "auto"
+      "agent_mode": "auto",
+      "hitl_profile": "smart"
     },
     {
       "session_id": "demo-wait-0002",
@@ -24,7 +25,8 @@
       "pending_type": "params",
       "has_report": false,
       "mode": "explore",
-      "agent_mode": "auto"
+      "agent_mode": "auto",
+      "hitl_profile": "smart"
     },
     {
       "session_id": "demo-running-0003",
@@ -37,7 +39,8 @@
       "pending_type": null,
       "has_report": false,
       "mode": "explore",
-      "agent_mode": "auto"
+      "agent_mode": "auto",
+      "hitl_profile": "smart"
     },
     {
       "session_id": "demo-failed-0004",
@@ -50,7 +53,8 @@
       "pending_type": null,
       "has_report": false,
       "mode": "explore",
-      "agent_mode": "auto"
+      "agent_mode": "auto",
+      "hitl_profile": "smart"
     }
   ],
   "events": {

@@ -1,7 +1,7 @@
 import type { CSSProperties } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import type { AgentMode } from "./api/types";
+import type { HitlProfile } from "./api/types";
 import type { Command } from "./components/CommandPalette";
 import { AssistantDialog } from "./components/AssistantDialog";
 import { CommandPalette } from "./components/CommandPalette";
@@ -24,14 +24,17 @@ import { ChainBar } from "./components/transcript/ChainBar";
 import { SessionTimeline } from "./components/transcript/SessionTimeline";
 import { activeNode, foldEvents } from "./lib/events";
 import { STATUS_LABEL, taskTitle } from "./lib/format";
+import { isExploreSession } from "./lib/mode";
 import { streamGlobal } from "./lib/sse";
 import { useHotkeys } from "./lib/useHotkeys";
 import { useMediaQuery } from "./lib/useMediaQuery";
 import { useResizable } from "./lib/useResizable";
+import { WELCOME_MODES, WELCOME_SUB, WELCOME_TITLE, type WelcomeMode } from "./lib/welcome";
 import { actions, authMode, shellUnlocked, useAppState } from "./store/appStore";
 import { ArtifactsPanel } from "./views/ArtifactsPanel";
 import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
+import { ExploreHome } from "./views/ExploreHome";
 import { InboxView } from "./views/InboxView";
 import { LoginView } from "./views/LoginView";
 import { PipelinesView } from "./views/PipelinesView";
@@ -42,6 +45,7 @@ type Theme = "dark" | "light";
 
 const VIEW_TITLE: Record<ShellView, string> = {
   sessions: "Loom",
+  explore: "Loom Explore",
   inbox: "Ждут меня",
   batch: "Партии",
   pipelines: "Пайплайны",
@@ -74,8 +78,9 @@ function Welcome({
   seedKey,
   ready,
   dataRoots,
-  agentMode,
-  onAgentMode,
+  hitlProfile,
+  onHitl,
+  onExplore,
 }: {
   /** Sends the input; resolves to an inline error message (or null on success). */
   onSend: (input: ComposerInput) => Promise<string | null>;
@@ -84,28 +89,56 @@ function Welcome({
   seedKey: number;
   ready: { ok: boolean; detail: string } | null;
   dataRoots: number;
-  agentMode: AgentMode;
-  onAgentMode: (mode: AgentMode) => void;
+  hitlProfile: HitlProfile;
+  onHitl: (profile: HitlProfile) => void;
+  /** Opens the Explore home: the research ecosystem has its own start screen. */
+  onExplore: () => void;
 }) {
+  // The entry point is a chooser (spec §3.1); Auto keeps the familiar start.
+  const [entry, setEntry] = useState<WelcomeMode | null>(null);
   return (
     <div className="content welcome">
       <div className="welcome-brand">loom</div>
-      <div className="welcome-head">
-        <h1 className="welcome-title">Что проанализируем?</h1>
-        <p className="welcome-sub">
-          Опишите задачу и укажите папку с данными. Loom сам проверит данные, покажет план и отчёт —
-          вы вмешиваетесь, когда посчитаете нужным.
-        </p>
-      </div>
-      <Composer
-        key={seedKey}
-        onSend={onSend}
-        busy={busy}
-        initialValue={seed}
-        autoFocus={Boolean(seed)}
-        agentMode={agentMode}
-        onAgentMode={onAgentMode}
-      />
+      {entry === "auto" ? (
+        <>
+          <div className="welcome-head">
+            <h1 className="welcome-title">Что проанализируем?</h1>
+            <p className="welcome-sub">
+              Опишите задачу и укажите папку с данными. Loom сам проверит данные, покажет план и
+              отчёт — вы вмешиваетесь, когда посчитаете нужным.
+            </p>
+          </div>
+          <Composer
+            key={seedKey}
+            onSend={onSend}
+            busy={busy}
+            initialValue={seed}
+            autoFocus={Boolean(seed)}
+            hitlProfile={hitlProfile}
+            onHitl={onHitl}
+          />
+        </>
+      ) : (
+        <>
+          <div className="welcome-head">
+            <h1 className="welcome-title">{WELCOME_TITLE}</h1>
+            <p className="welcome-sub">{WELCOME_SUB}</p>
+          </div>
+          <div className="welcome-modes">
+            {WELCOME_MODES.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                className="welcome-mode"
+                onClick={() => (item.key === "explore" ? onExplore() : setEntry("auto"))}
+              >
+                <span className="welcome-mode-title">{item.label}</span>
+                <span className="welcome-mode-hint">{item.hint}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
       <div className="welcome-status" aria-live="polite">
         <span className="status-dot" data-tone={ready?.ok ? "run" : "wait"} aria-hidden="true" />
         {ready?.ok
@@ -147,8 +180,8 @@ export function App() {
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  // How the next task runs (auto/manual/explore); the session keeps it fixed.
-  const [agentMode, setAgentMode] = useState<AgentMode>("auto");
+  // HITL toggle of the next Auto session (spec §3.2); a session keeps its fact.
+  const [hitlProfile, setHitlProfile] = useState<HitlProfile>("smart");
   const [seed, setSeed] = useState("");
   const [seedKey, setSeedKey] = useState(0);
   const [announcement, setAnnouncement] = useState("");
@@ -283,6 +316,18 @@ export function App() {
 
   const current = state.current;
   const status = current?.session.status ?? null;
+  const explore = isExploreSession(current?.session);
+
+  // The open session's fact wins; the local toggle only seeds the next one.
+  // An Explore session runs its own `free` profile, so it has no toggle.
+  const activeHitl: HitlProfile | null = explore
+    ? null
+    : (current?.session.hitl_profile ?? hitlProfile);
+
+  const changeHitl = (profile: HitlProfile) => {
+    setHitlProfile(profile);
+    if (state.currentId) void actions.setHitlProfile(profile);
+  };
 
   const resizer = useResizable({
     value: state.sidebarWidth,
@@ -600,7 +645,8 @@ export function App() {
         <Composer
           onSend={send}
           busy={sending}
-          agentMode={agentMode}
+          hitlProfile={activeHitl}
+          onHitl={changeHitl}
           onSchedule={() => setScheduleOpen(true)}
         />
       )
@@ -623,6 +669,7 @@ export function App() {
       );
     if (view === "batch")
       return <BatchView onOpen={(id) => (id ? void actions.openSession(id) : undefined)} />;
+    if (view === "explore") return <ExploreHome />;
     if (view === "pipelines") return <PipelinesView />;
     if (view === "skills") return <SkillsView />;
     if (!state.currentId)
@@ -634,8 +681,9 @@ export function App() {
           seedKey={seedKey}
           ready={state.ready}
           dataRoots={state.pilot?.data_roots.length ?? 0}
-          agentMode={agentMode}
-          onAgentMode={setAgentMode}
+          hitlProfile={hitlProfile}
+          onHitl={changeHitl}
+          onExplore={() => navigate("explore")}
         />
       );
     if (state.loadingSession && !current) {

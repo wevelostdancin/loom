@@ -21,8 +21,23 @@ export type TabKey = "transcript" | "report" | "cost";
 /** Pilot trust contract: reproduce is authoritative, explore is not. */
 export type RunMode = "reproduce" | "explore";
 
-/** How the agent runs a session (docs/agent-auto.md §4): auto, manual, explore. */
-export type AgentMode = "auto" | "manual" | "explore";
+/**
+ * How the agent runs a session (spec §3.2): auto, or the Explore ecosystem.
+ *
+ * @deprecated "manual" is no longer a mode: the HITL toggle of Auto carries it
+ * as `HitlProfile`, and the server reads the old wire value as auto + manual
+ * (spec §3.4). Legacy rows still report it, so `agentModeOf` maps it to auto.
+ */
+export type AgentMode = "auto" | "explore";
+
+/** @deprecated Legacy wire value of `agent_mode`; see `agentModeRequest`. */
+export type LegacyAgentMode = AgentMode | "manual";
+
+/**
+ * How often the agent stops for a human (spec §3.2): `smart` works alone and
+ * asks only when genuinely blocked, `manual` stops after every step.
+ */
+export type HitlProfile = "smart" | "manual";
 
 export interface SessionSummary {
   session_id: string;
@@ -36,6 +51,8 @@ export interface SessionSummary {
   has_report: boolean;
   mode: RunMode | null;
   agent_mode: AgentMode | null;
+  /** HITL toggle of the run (spec §3.2); absent on older servers. */
+  hitl_profile?: HitlProfile | null;
   actor: string | null;
   pipeline_name: string | null;
   data_dir: string | null;
@@ -68,6 +85,12 @@ export interface SessionState {
   event_count: number;
   pending: Pending | null;
   verdict: Verdict | null;
+}
+
+/** `PATCH /sessions/{id}/hitl`: the profile that applies from the next step. */
+export interface HitlResult {
+  agent_mode: AgentMode;
+  hitl_profile: HitlProfile;
 }
 
 /** Provider override saved from the settings dialog (GET/PUT /settings/llm). */
