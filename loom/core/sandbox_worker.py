@@ -22,7 +22,7 @@ import traceback
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from types import FrameType
+from types import CodeType, FrameType
 from typing import Any
 
 MAX_OUTPUT_CHARS = 10_000
@@ -136,107 +136,110 @@ _MACHINERY_GLOBALS = tuple(
     if (module := sys.modules.get(name)) is not None
 )
 
-#: Module objects the import system loaded, keyed by ``id(module.__dict__)``.
+#: Module objects the import system executed, keyed by ``id(module.__dict__)``.
 #: Trust is object identity, never a string: a module user code plants in
-#: ``sys.modules`` with a copied ``__spec__.origin`` is not one of these.
+#: ``sys.modules`` — with a copied ``__spec__.origin`` or ``__file__`` — is not
+#: one of these.
 _TRUSTED_MODULES: dict[int, Any] = {}
 
-_TRUSTED_ROOTS: tuple[Path, ...] | None = None
+#: Code objects the import system compiled for those modules, keyed the same.
+#: A frame is installed code only when its code object is one of these: code a
+#: user compiles, even with an installed filename, is a different object.
+_TRUSTED_CODE: dict[int, frozenset[CodeType]] = {}
 
 
-def _trusted_roots() -> tuple[Path, ...]:
-    """Interpreter/system roots that only installed code can live under.
-
-    The preloaded stack imports blocked modules lazily (``sklearn.linear_model``
-    → ``multiprocessing.connection``, ``statsmodels`` → ``urllib.error``), and
-    those imports are legitimate. Installed code is recognised by its file
-    living under the roots the worker already reads but user code cannot write.
-    """
-    global _TRUSTED_ROOTS
-    if _TRUSTED_ROOTS is None:
-        _TRUSTED_ROOTS = _system_read_roots()
-    return _TRUSTED_ROOTS
+def _is_machinery_frame(frame: FrameType | None) -> bool:
+    return frame is not None and any(
+        frame.f_globals is machinery for machinery in _MACHINERY_GLOBALS
+    )
 
 
-def _is_installed_path(raw: str) -> bool:
-    if not raw or raw.startswith("<"):
-        return False
-    try:
-        path = Path(raw).resolve(strict=False)
-    except OSError:
-        return False
-    return any(path == root or root in path.parents for root in _trusted_roots())
-
-
-def _remember_module(module: Any) -> None:
-    namespace = getattr(module, "__dict__", None)
-    if isinstance(namespace, dict):
-        _TRUSTED_MODULES[id(namespace)] = module
-
-
-def _remember_bootstrap_modules() -> None:
-    """Record the module objects the preload loaded, before any user code runs.
-
-    The import gate must not consult ``__spec__.origin``: user code can plant a
-    module in ``sys.modules`` whose origin is an installed path that never
-    existed. Membership in this snapshot cannot be forged — it is the identity
-    of the module objects the import system itself loaded.
-    """
-    for module in list(sys.modules.values()):
-        if module is not None:
-            _remember_module(module)
-
-
-def _loaded_module(namespace: dict[str, Any]) -> Any | None:
-    """The installed module that owns ``namespace``, remembered on first use.
-
-    The snapshot only covers the bootstrap preload; a library that imports a
-    submodule lazily later (``sklearn.linear_model`` → ``multiprocessing``)
-    brings in modules the import system loaded after it. Those are recognised
-    by their real ``__file__`` and remembered, so their later frames are
-    trusted by identity alone.
-    """
+def _module_owning(namespace: dict[str, Any]) -> Any | None:
     for module in tuple(sys.modules.values()):
-        if module is None or getattr(module, "__dict__", None) is not namespace:
-            continue
-        raw = getattr(module, "__file__", None)
-        if isinstance(raw, str) and _is_installed_path(raw):
-            _remember_module(module)
+        if module is not None and getattr(module, "__dict__", None) is namespace:
             return module
-        return None
     return None
+
+
+def _nested_code(code: CodeType) -> frozenset[CodeType]:
+    """The code object and every code object nested in it.
+
+    A module's top-level code object holds the code objects of the functions,
+    classes and comprehensions it defines, so recording it covers the module
+    body frame and the function frames the module later runs.
+    """
+    found: set[CodeType] = set()
+    pending = [code]
+    while pending:
+        current = pending.pop()
+        if current in found:
+            continue
+        found.add(current)
+        pending.extend(const for const in current.co_consts if isinstance(const, CodeType))
+    return frozenset(found)
+
+
+def _remember_module_code(module: Any, code: CodeType) -> None:
+    namespace = getattr(module, "__dict__", None)
+    if not isinstance(namespace, dict):
+        return
+    _TRUSTED_MODULES[id(namespace)] = module
+    _TRUSTED_CODE[id(namespace)] = _nested_code(code)
+
+
+def _install_module_recorder() -> None:
+    """Record the (module, code) pairs the import system executes.
+
+    The import system runs a module body through ``exec`` after putting the
+    module in ``sys.modules``; that call, made from import machinery, is the
+    only place where the pair is known to be the import system's own. Trust is
+    then object identity: a module planted in ``sys.modules`` and a code object
+    user code compiled are different objects, whatever strings they carry.
+    """
+    import builtins
+
+    real_exec = builtins.exec
+
+    def recording_exec(
+        source: Any,
+        globals: dict[str, Any] | None = None,
+        locals: dict[str, Any] | None = None,
+        /,
+    ) -> Any:
+        caller = sys._getframe(1)
+        if globals is None:
+            # ``exec(code)`` runs in the caller's namespace; this wrapper's own
+            # frame must not become that caller (scipy's module-level
+            # ``exec('del ...')`` relies on it).
+            globals = caller.f_globals
+            if locals is None:
+                locals = caller.f_locals
+        elif isinstance(source, CodeType) and isinstance(globals, dict):
+            if _is_machinery_frame(caller) and _is_machinery_frame(caller.f_back):
+                module = _module_owning(globals)
+                if module is not None:
+                    _remember_module_code(module, source)
+        return real_exec(source, globals, locals)
+
+    builtins.exec = recording_exec  # type: ignore[assignment]
 
 
 def _frame_is_installed(frame: FrameType) -> bool:
     """Whether a frame runs installed code, not user code.
 
-    Three things must hold: the frame's globals are the ``__dict__`` of a module
-    the import system loaded, that module still owns the dict, and the frame's
-    code was compiled from the module's own file. A real module dict borrowed
-    by ``exec(code, numpy.__dict__)`` fails the last check (its code comes from
-    ``<loom-sandbox>``), and a module planted in ``sys.modules`` fails the first.
+    Two identity checks: the frame's globals are the ``__dict__`` of a module
+    the import system executed, and the frame's code object is one it compiled
+    for that module. A module dict borrowed by ``exec(code, numpy.__dict__)``
+    fails the second check for any code user code compiles (``compile``,
+    ``code.replace``, ``exec`` of a string), and a module planted in
+    ``sys.modules`` fails the first.
     """
     namespace = frame.f_globals
     module = _TRUSTED_MODULES.get(id(namespace))
-    if module is None:
-        module = _loaded_module(namespace)
-        if module is None:
-            return False
-    if getattr(module, "__dict__", None) is not namespace:
+    if module is None or getattr(module, "__dict__", None) is not namespace:
         return False
-    return _frame_code_is_module_file(frame.f_code.co_filename, module)
-
-
-def _frame_code_is_module_file(raw: str, module: Any) -> bool:
-    raw_file = getattr(module, "__file__", None)
-    if not raw or raw.startswith("<") or not isinstance(raw_file, str):
-        return False
-    try:
-        code_path = Path(raw).resolve(strict=False)
-        module_path = Path(raw_file).resolve(strict=False)
-    except OSError:
-        return False
-    return code_path == module_path and module_path.exists() and _is_installed_path(raw_file)
+    codes = _TRUSTED_CODE.get(id(namespace))
+    return codes is not None and frame.f_code in codes
 
 
 def _importer_is_library() -> bool:
@@ -473,8 +476,8 @@ def main() -> None:
     # command is read before the preload returns (the loop starts after it), so
     # user code cannot run ahead of the environment it was promised.
     _respond(responses, {"ready": True, "pid": os.getpid()})
+    _install_module_recorder()
     _preload_scientific_stack(tuple(config.get("packages") or ()))
-    _remember_bootstrap_modules()
     _install_import_gate()
     sys.addaudithook(_make_audit_hook(policy))
     os.chdir(policy.workspace)

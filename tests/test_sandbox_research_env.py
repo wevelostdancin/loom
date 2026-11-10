@@ -213,6 +213,69 @@ def test_a_planted_module_with_a_forged_origin_does_not_import_blocked_modules(
     assert "module is blocked: socket" in (result.error or "")
 
 
+def test_a_forged_code_filename_does_not_import_blocked_modules(tmp_path: Path) -> None:
+    """A compiled code object's filename is a string, not installed-code trust.
+
+    ``compile('import socket', numpy.__file__, 'exec')`` produced a code object
+    that looked like numpy's own file, so ``exec(code, numpy.__dict__)`` passed
+    the old filename comparison. Trust is the identity of the code object the
+    import system executed, so a freshly compiled one never qualifies.
+    """
+    context = _context(tmp_path)
+
+    result = execute(
+        "import numpy\n"
+        "exec(compile('import socket', numpy.__file__, 'exec'), numpy.__dict__)\n"
+        "import sys\n"
+        "print('socket' in sys.modules)",
+        context=context,
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "module is blocked: socket" in (result.error or "")
+
+
+def test_a_rewritten_code_filename_does_not_import_blocked_modules(tmp_path: Path) -> None:
+    """``code.replace(co_filename=...)`` is the same forgery by another route."""
+    context = _context(tmp_path)
+
+    result = execute(
+        "import numpy\n"
+        "forged = compile('import socket', '<forged>', 'exec')\n"
+        "exec(forged.replace(co_filename=numpy.__file__), numpy.__dict__)\n"
+        "import sys\n"
+        "print('socket' in sys.modules)",
+        context=context,
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "module is blocked: socket" in (result.error or "")
+
+
+def test_a_planted_module_with_a_forged_installed_file_does_not_import_blocked_modules(
+    tmp_path: Path,
+) -> None:
+    """A planted module pointing ``__file__`` at a real installed file is not installed.
+
+    The previous admission check read ``module.__file__`` and trusted any path
+    under an installed root, so a module that never existed could borrow one.
+    """
+    context = _context(tmp_path)
+
+    result = execute(
+        "import sys, types, numpy\n"
+        "planted = types.ModuleType('evilpkg')\n"
+        "planted.__file__ = numpy.__file__\n"
+        "sys.modules['evilpkg'] = planted\n"
+        "exec(compile('import socket', numpy.__file__, 'exec'), planted.__dict__)\n"
+        "print('socket' in sys.modules)",
+        context=context,
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "module is blocked: socket" in (result.error or "")
+
+
 def test_the_operational_fence_holds_for_modules_reached_through_sys_modules(
     tmp_path: Path,
 ) -> None:
