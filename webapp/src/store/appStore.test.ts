@@ -1387,3 +1387,164 @@ describe("update banner", () => {
     expect(location.reload).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("hitl toggle (spec §3.2)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  /** Answer everything openSession touches for one terminal session. */
+  function sessionStubs(id: string, calls: { method: string; url: string; body: string }[]) {
+    return vi.fn(async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      calls.push({ method, url, body: String(init?.body ?? "") });
+      if (url.endsWith(`/sessions/${id}/hitl`)) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { profile: string };
+        return json({ agent_mode: "auto", hitl_profile: body.profile });
+      }
+      if (url.includes(`/sessions/${id}/journal`)) {
+        return json({ events: [], last_seq: 0, has_more: false });
+      }
+      if (url.endsWith(`/sessions/${id}/goal`)) return json(null);
+      if (url.endsWith(`/sessions/${id}/todos`)) return json({ items: [] });
+      if (url.endsWith(`/sessions/${id}`)) return json(detail(id));
+      if (url === "/sessions") return json({ session_id: id });
+      if (url.endsWith("/task")) return json({ status: "accepted" });
+      if (url === "/inbox") return json({ items: [], waiting: 0, overdue: 0 });
+      return json({ items: [], total: 0, limit: 60, offset: 0 });
+    });
+  }
+
+  it("patches the profile of the open session and keeps the server's answer", async () => {
+    const { actions, getState } = await import("./appStore");
+    const calls: { method: string; url: string; body: string }[] = [];
+    vi.stubGlobal("fetch", sessionStubs("H1", calls));
+
+    await actions.openSession("H1");
+    expect(await actions.setHitlProfile("manual")).toBeNull();
+
+    const patch = calls.find((call) => call.method === "PATCH");
+    expect(patch?.url).toBe("/sessions/H1/hitl");
+    expect(JSON.parse(patch?.body ?? "{}")).toEqual({ profile: "manual" });
+    expect(getState().current?.session.hitl_profile).toBe("manual");
+  });
+
+  it("sends manual as the legacy agent_mode alias on a new session", async () => {
+    const { actions } = await import("./appStore");
+    const calls: { method: string; url: string; body: string }[] = [];
+    vi.stubGlobal("fetch", sessionStubs("H2", calls));
+
+    await actions.sendTask({ taskText: "посчитать", hitlProfile: "manual" });
+
+    const created = calls.find((call) => call.method === "POST" && call.url === "/sessions");
+    const submitted = calls.find((call) => call.url.endsWith("/sessions/H2/task"));
+    expect(JSON.parse(created?.body ?? "{}")).toMatchObject({ agent_mode: "manual" });
+    expect(JSON.parse(submitted?.body ?? "{}")).toMatchObject({ agent_mode: "manual" });
+  });
+
+  it("keeps smart as plain auto and leaves an Explore session alone", async () => {
+    const { actions } = await import("./appStore");
+    const calls: { method: string; url: string; body: string }[] = [];
+    vi.stubGlobal("fetch", sessionStubs("H3", calls));
+
+    await actions.sendTask({ taskText: "посчитать", hitlProfile: "smart" });
+    const smart = calls.find((call) => call.method === "POST" && call.url === "/sessions");
+    expect(JSON.parse(smart?.body ?? "{}")).toMatchObject({ agent_mode: "auto" });
+
+    calls.length = 0;
+    await actions.sendTask({
+      taskText: "исследовать",
+      agentMode: "explore",
+      hitlProfile: "manual",
+    });
+    const explore = calls.find((call) => call.method === "POST" && call.url === "/sessions");
+    expect(JSON.parse(explore?.body ?? "{}")).toMatchObject({ agent_mode: "explore" });
+  });
+});
+
+describe("explore routing and topics (spec §4.1)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("opens the corpus tab from a deep link", async () => {
+    const { actions, getState } = await import("./appStore");
+    const location = { hash: "#/s/EX1/corpus", pathname: "/", search: "" };
+    vi.stubGlobal("window", {
+      location,
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url === "/auth/me") {
+          return json({
+            ok: true,
+            authenticated: true,
+            open_mode: false,
+            auth_required: false,
+            username: "operator",
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/sessions/EX1")) return json(detail("EX1"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.boot();
+
+    expect(getState().currentId).toBe("EX1");
+    expect(getState().tab).toBe("corpus");
+  });
+
+  it("attaches a new explore session to the chosen topic", async () => {
+    const { actions } = await import("./appStore");
+    const posted: { url: string; body: unknown }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.method === "POST") posted.push({ url, body: JSON.parse(String(init.body)) });
+        if (url.endsWith("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url === "/sessions") return json({ session_id: "EX2" });
+        if (url.endsWith("/sessions/EX2")) return json(detail("EX2"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.sendTask({
+      taskText: "найти статьи",
+      agentMode: "explore",
+      topicId: "topic-1",
+    });
+
+    const attach = posted.find((call) => call.url === "/sessions/EX2/topic");
+    expect(attach?.body).toEqual({ topic_id: "topic-1" });
+  });
+});

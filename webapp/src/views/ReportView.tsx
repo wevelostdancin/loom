@@ -4,6 +4,7 @@ import remarkGfm from "remark-gfm";
 
 import { api, artifactPath } from "../api/client";
 import type { ArtifactItem, SessionSummary, Verdict } from "../api/types";
+import { MODE_FULL_LABEL, modeOf } from "../lib/mode";
 import { AssistantDialog } from "../components/AssistantDialog";
 import { Icon } from "../components/Icons";
 import { ShareDialog } from "../components/ShareDialog";
@@ -318,7 +319,7 @@ function ProvenancePassport({
   artifacts: ArtifactItem[];
   sessionId: string | null;
 }) {
-  const authoritative = session?.mode === "reproduce";
+  const authoritative = modeOf(session?.mode) === "reproduce";
   const crate = artifacts.find((artifact) => artifact.kind === "ro_crate" && artifact.exists);
   const trace = artifacts.find(
     (artifact) =>
@@ -343,7 +344,7 @@ function ProvenancePassport({
         </div>
         <div>
           <dt>Режим</dt>
-          <dd>{authoritative ? "Reproduce" : "Explore"}</dd>
+          <dd>{MODE_FULL_LABEL[modeOf(session?.mode)]}</dd>
         </div>
         <div>
           <dt>Доказательства</dt>

@@ -7,7 +7,7 @@ import {
   formatTokens,
   taskTitle,
 } from "../lib/format";
-import { AGENT_MODE_HINT, AGENT_MODE_LABEL, MODE_LABEL, agentModeOf, modeOf } from "../lib/mode";
+import { MODE_HINT, MODE_LABEL, agentModeOf, modeOf } from "../lib/mode";
 import { Icon } from "./Icons";
 
 export const TABS: { key: TabKey; label: string }[] = [
@@ -15,6 +15,24 @@ export const TABS: { key: TabKey; label: string }[] = [
   { key: "report", label: "Отчёт" },
   { key: "cost", label: "Токены" },
 ];
+
+/**
+ * An Explore session's panes (spec §4.2): the same chat, plus the research
+ * views — corpus, hypotheses, artifacts, journal — and the research report.
+ */
+export const EXPLORE_TABS: { key: TabKey; label: string }[] = [
+  { key: "transcript", label: "Ход" },
+  { key: "corpus", label: "Корпус" },
+  { key: "hypotheses", label: "Гипотезы" },
+  { key: "artifacts", label: "Артефакты" },
+  { key: "journal", label: "Журнал" },
+  { key: "report", label: "Отчёт" },
+];
+
+/** The label of any pane, for the screen-reader announcement. */
+export function tabLabel(tab: TabKey): string {
+  return [...TABS, ...EXPLORE_TABS].find((item) => item.key === tab)?.label ?? "Ход";
+}
 
 export function Header({
   title,
@@ -83,8 +101,12 @@ export function Header({
   // A conversation has no report. Tokens are real for any
   // session (the strip above shows the live count), so the cost view stays
   // reachable from the header instead of being a palette dead end.
-  const tabs =
-    analysis === false
+  // An Explore session owns the research panes; a conversation keeps the
+  // transcript and its tokens, and an analysis keeps the run report.
+  const explore = agentModeOf(agentMode) === "explore";
+  const tabs = explore
+    ? EXPLORE_TABS
+    : analysis === false
       ? TABS.filter((item) => item.key === "transcript" || item.key === "cost")
       : TABS;
   return (
@@ -147,22 +169,17 @@ export function Header({
                   </span>
                 )
               ) : null}
-              {mode && modeOf(mode) === "reproduce" ? (
+              {/* The trust chip names the contract of the run in trust terms
+                  (spec §3.3): authoritative, or explicitly without a verdict.
+                  The ecosystem has no chip here: "Explore" names the research
+                  home and the rail, never the run header. */}
+              {mode ? (
                 <span
                   className="chip chip-mode"
-                  data-mode="reproduce"
-                  title="Авторитетное воспроизведение: verdict и RO-Crate имеют силу"
+                  data-mode={modeOf(mode)}
+                  title={MODE_HINT[modeOf(mode)]}
                 >
-                  {MODE_LABEL.reproduce}
-                </span>
-              ) : null}
-              {agentMode ? (
-                <span
-                  className="chip chip-mode"
-                  data-mode={agentModeOf(agentMode)}
-                  title={AGENT_MODE_HINT[agentModeOf(agentMode)]}
-                >
-                  {AGENT_MODE_LABEL[agentModeOf(agentMode)]}
+                  {MODE_LABEL[modeOf(mode)]}
                 </span>
               ) : null}
               {updatedAt ? <span className="hide-sm">{formatRelative(updatedAt)}</span> : null}

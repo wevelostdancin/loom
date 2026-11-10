@@ -1,0 +1,156 @@
+/* Explore session panel (spec §4.2): the research panes next to the chat. */
+
+.esp {
+  height: 100%;
+  overflow-y: auto;
+  padding-block: var(--loom-sp-4) var(--loom-sp-5);
+}
+
+.esp:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: -2px;
+}
+
+.esp-note {
+  margin: 0;
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-body);
+  line-height: var(--loom-lh-body);
+}
+
+.esp-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: var(--loom-sp-4);
+}
+
+.esp-corpus {
+  display: flex;
+  flex-direction: column;
+  gap: var(--loom-sp-5);
+}
+
+.esp-section-title {
+  margin: 0 0 var(--loom-sp-2);
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-meta);
+  font-weight: 600;
+  line-height: var(--loom-lh-meta);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.esp-rows {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.esp-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  padding: 10px 12px;
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l1);
+}
+
+.esp-row-title {
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-body);
+  line-height: var(--loom-lh-body);
+}
+
+/* The locator is provenance: a paper id, a section, an artifact path. */
+.esp-row-locator {
+  color: var(--loom-accent-text);
+  font-size: var(--loom-fs-micro);
+  line-height: var(--loom-lh-micro);
+}
+
+.esp-row-note {
+  flex-basis: 100%;
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.esp-journal {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.esp-journal-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: var(--loom-hairline) solid var(--loom-border-1);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.esp-journal-seq {
+  color: var(--loom-label-caption);
+}
+
+.esp-journal-kind {
+  color: var(--loom-label-1);
+}
+
+.esp-journal-detail {
+  color: var(--loom-accent-text);
+}
+
+.esp-journal-time {
+  margin-left: auto;
+  color: var(--loom-label-caption);
+}
+
+/* The research report reads like the run report: serif measure, quiet ink. */
+.esp-report {
+  max-width: var(--loom-measure-reading);
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-reading);
+  line-height: var(--loom-lh-reading);
+}
+
+.esp-report h1,
+.esp-report h2 {
+  margin: var(--loom-sp-5) 0 var(--loom-sp-2);
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-h2);
+  line-height: var(--loom-lh-h2);
+}
+
+.esp-report h1:first-child,
+.esp-report h2:first-child {
+  margin-top: 0;
+}
+
+.esp-report p {
+  margin: 0 0 var(--loom-sp-3);
+}
+
+.esp-report ul,
+.esp-report ol {
+  margin: 0 0 var(--loom-sp-3);
+  padding-left: 20px;
+}
+
+.esp-report code {
+  padding: 1px 5px;
+  border-radius: var(--loom-r-xs);
+  background: var(--loom-code-inline);
+  font-family: var(--loom-font-code);
+  font-size: var(--loom-fs-code);
+}
+
+.esp-report a {
+  color: var(--loom-link);
+}

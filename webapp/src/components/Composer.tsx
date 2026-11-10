@@ -7,8 +7,8 @@ import {
 } from "react";
 
 import { api } from "../api/client";
-import type { AgentMode, SkillItem } from "../api/types";
-import { AGENT_MODES, AGENT_MODE_HINT, AGENT_MODE_LABEL } from "../lib/mode";
+import type { HitlProfile, SkillItem } from "../api/types";
+import { HITL_HINT, HITL_LABEL, HITL_PROFILES } from "../lib/mode";
 import { actions, useAppState } from "../store/appStore";
 import { DataPicker } from "./DataPicker";
 import { Icon } from "./Icons";
@@ -37,8 +37,8 @@ export function detectSuggestion(text: string, caret: number): ComposerSuggestio
 export interface ComposerInput {
   taskText?: string;
   dataDir?: string;
-  /** How the agent should run this task; the session keeps it fixed. */
-  agentMode?: AgentMode;
+  /** How often the agent stops for a human; the session keeps it as a fact. */
+  hitlProfile?: HitlProfile;
 }
 
 export function Composer({
@@ -47,8 +47,8 @@ export function Composer({
   disabled,
   initialValue = "",
   autoFocus = false,
-  agentMode = "auto",
-  onAgentMode,
+  hitlProfile = "smart",
+  onHitl,
   onSchedule,
 }: {
   /** Sends the input; resolves to an inline error message (or null on success). */
@@ -57,8 +57,9 @@ export function Composer({
   disabled?: boolean;
   initialValue?: string;
   autoFocus?: boolean;
-  agentMode?: AgentMode;
-  onAgentMode?: (mode: AgentMode) => void;
+  /** null hides the toggle: an Explore session runs its own `free` profile. */
+  hitlProfile?: HitlProfile | null;
+  onHitl?: (profile: HitlProfile) => void;
   /** Opens the schedule dialog: a task can be run later, not only now. */
   onSchedule?: () => void;
 }) {
@@ -213,7 +214,7 @@ export function Composer({
     const failure = await onSend({
       dataDir: dataDir ?? undefined,
       taskText: text,
-      agentMode,
+      hitlProfile: hitlProfile ?? undefined,
     });
     setError(failure);
     // Keep the draft on failure: an expired session must not destroy it.
@@ -312,6 +313,24 @@ export function Composer({
         ) : null}
         <div className="composer-tools">
           <div className="composer-tools-left">
+            {/* The HITL toggle stays reachable mid-session: the switch is a
+                session fact and applies from the next step (spec §3.2). */}
+            {hitlProfile && onHitl ? (
+              <div className="segmented hitl-toggle" role="group" aria-label="Подтверждение шагов">
+                {HITL_PROFILES.map((profile) => (
+                  <button
+                    key={profile}
+                    type="button"
+                    data-active={hitlProfile === profile}
+                    aria-pressed={hitlProfile === profile}
+                    title={HITL_HINT[profile]}
+                    onClick={() => onHitl(profile)}
+                  >
+                    {HITL_LABEL[profile]}
+                  </button>
+                ))}
+              </div>
+            ) : null}
             {driveActive ? (
               <>
                 {status === "running" ? (
@@ -346,22 +365,6 @@ export function Composer({
               </>
             ) : (
               <>
-                {onAgentMode ? (
-                  <div className="segmented composer-mode" role="group" aria-label="Режим агента">
-                    {AGENT_MODES.map((mode) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        data-active={agentMode === mode}
-                        aria-pressed={agentMode === mode}
-                        title={AGENT_MODE_HINT[mode]}
-                        onClick={() => onAgentMode(mode)}
-                      >
-                        {AGENT_MODE_LABEL[mode]}
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"

@@ -536,6 +536,18 @@ textarea::placeholder {
   color: var(--loom-label-1);
 }
 
+/* The HITL toggle (spec §3.2): the control keeps the segmented size, the
+   touch target grows to --loom-touch around it (shell.css touch contract). */
+.hitl-toggle button {
+  position: relative;
+}
+
+.hitl-toggle button::after {
+  content: "";
+  position: absolute;
+  inset: -9px 0;
+}
+
 /* ------------------------------------------------------------- status */
 
 .conn {

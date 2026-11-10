@@ -1,13 +1,13 @@
 import type { CSSProperties } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import type { AgentMode } from "./api/types";
+import type { HitlProfile } from "./api/types";
 import type { Command } from "./components/CommandPalette";
 import { AssistantDialog } from "./components/AssistantDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer, type ComposerInput } from "./components/Composer";
 import { ConfirmDialog } from "./components/ConfirmDialog";
-import { Header } from "./components/Header";
+import { Header, tabLabel } from "./components/Header";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { Icon } from "./components/Icons";
 import { MobileNav } from "./components/MobileNav";
@@ -24,14 +24,18 @@ import { ChainBar } from "./components/transcript/ChainBar";
 import { SessionTimeline } from "./components/transcript/SessionTimeline";
 import { activeNode, foldEvents } from "./lib/events";
 import { STATUS_LABEL, taskTitle } from "./lib/format";
+import { isExploreSession } from "./lib/mode";
 import { streamGlobal } from "./lib/sse";
 import { useHotkeys } from "./lib/useHotkeys";
 import { useMediaQuery } from "./lib/useMediaQuery";
 import { useResizable } from "./lib/useResizable";
+import { WELCOME_MODES, WELCOME_SUB, WELCOME_TITLE, type WelcomeMode } from "./lib/welcome";
 import { actions, authMode, shellUnlocked, useAppState } from "./store/appStore";
 import { ArtifactsPanel } from "./views/ArtifactsPanel";
 import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
+import { ExploreHome, type ExploreStart } from "./views/ExploreHome";
+import { ExploreSessionPanel } from "./views/ExploreSessionPanel";
 import { InboxView } from "./views/InboxView";
 import { LoginView } from "./views/LoginView";
 import { PipelinesView } from "./views/PipelinesView";
@@ -42,6 +46,7 @@ type Theme = "dark" | "light";
 
 const VIEW_TITLE: Record<ShellView, string> = {
   sessions: "Loom",
+  explore: "Loom Explore",
   inbox: "Ждут меня",
   batch: "Партии",
   pipelines: "Пайплайны",
@@ -74,8 +79,9 @@ function Welcome({
   seedKey,
   ready,
   dataRoots,
-  agentMode,
-  onAgentMode,
+  hitlProfile,
+  onHitl,
+  onExplore,
 }: {
   /** Sends the input; resolves to an inline error message (or null on success). */
   onSend: (input: ComposerInput) => Promise<string | null>;
@@ -84,28 +90,56 @@ function Welcome({
   seedKey: number;
   ready: { ok: boolean; detail: string } | null;
   dataRoots: number;
-  agentMode: AgentMode;
-  onAgentMode: (mode: AgentMode) => void;
+  hitlProfile: HitlProfile;
+  onHitl: (profile: HitlProfile) => void;
+  /** Opens the Explore home: the research ecosystem has its own start screen. */
+  onExplore: () => void;
 }) {
+  // The entry point is a chooser (spec §3.1); Auto keeps the familiar start.
+  const [entry, setEntry] = useState<WelcomeMode | null>(null);
   return (
     <div className="content welcome">
       <div className="welcome-brand">loom</div>
-      <div className="welcome-head">
-        <h1 className="welcome-title">Что проанализируем?</h1>
-        <p className="welcome-sub">
-          Опишите задачу и укажите папку с данными. Loom сам проверит данные, покажет план и отчёт —
-          вы вмешиваетесь, когда посчитаете нужным.
-        </p>
-      </div>
-      <Composer
-        key={seedKey}
-        onSend={onSend}
-        busy={busy}
-        initialValue={seed}
-        autoFocus={Boolean(seed)}
-        agentMode={agentMode}
-        onAgentMode={onAgentMode}
-      />
+      {entry === "auto" ? (
+        <>
+          <div className="welcome-head">
+            <h1 className="welcome-title">Что проанализируем?</h1>
+            <p className="welcome-sub">
+              Опишите задачу и укажите папку с данными. Loom сам проверит данные, покажет план и
+              отчёт — вы вмешиваетесь, когда посчитаете нужным.
+            </p>
+          </div>
+          <Composer
+            key={seedKey}
+            onSend={onSend}
+            busy={busy}
+            initialValue={seed}
+            autoFocus={Boolean(seed)}
+            hitlProfile={hitlProfile}
+            onHitl={onHitl}
+          />
+        </>
+      ) : (
+        <>
+          <div className="welcome-head">
+            <h1 className="welcome-title">{WELCOME_TITLE}</h1>
+            <p className="welcome-sub">{WELCOME_SUB}</p>
+          </div>
+          <div className="welcome-modes">
+            {WELCOME_MODES.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                className="welcome-mode"
+                onClick={() => (item.key === "explore" ? onExplore() : setEntry("auto"))}
+              >
+                <span className="welcome-mode-title">{item.label}</span>
+                <span className="welcome-mode-hint">{item.hint}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
       <div className="welcome-status" aria-live="polite">
         <span className="status-dot" data-tone={ready?.ok ? "run" : "wait"} aria-hidden="true" />
         {ready?.ok
@@ -147,8 +181,8 @@ export function App() {
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  // How the next task runs (auto/manual/explore); the session keeps it fixed.
-  const [agentMode, setAgentMode] = useState<AgentMode>("auto");
+  // HITL toggle of the next Auto session (spec §3.2); a session keeps its fact.
+  const [hitlProfile, setHitlProfile] = useState<HitlProfile>("smart");
   const [seed, setSeed] = useState("");
   const [seedKey, setSeedKey] = useState(0);
   const [announcement, setAnnouncement] = useState("");
@@ -283,6 +317,30 @@ export function App() {
 
   const current = state.current;
   const status = current?.session.status ?? null;
+  const explore = isExploreSession(current?.session);
+
+  // The open session's fact wins; the local toggle only seeds the next one.
+  // An Explore session runs its own `free` profile, so it has no toggle.
+  const activeHitl: HitlProfile | null = explore
+    ? null
+    : (current?.session.hitl_profile ?? hitlProfile);
+
+  const changeHitl = (profile: HitlProfile) => {
+    setHitlProfile(profile);
+    if (state.currentId) void actions.setHitlProfile(profile);
+  };
+
+  // The Explore home starts research sessions: same store path, ecosystem mode.
+  const startExplore = async (input: ExploreStart): Promise<string | null> => {
+    const error = await actions.sendTask({
+      taskText: input.taskText,
+      dataDir: input.dataDir,
+      topicId: input.topicId,
+      agentMode: "explore",
+    });
+    if (!error) setView("sessions");
+    return error;
+  };
 
   const resizer = useResizable({
     value: state.sidebarWidth,
@@ -500,8 +558,10 @@ export function App() {
     }
     // A conversation has no report: the command would open an empty inspector
     // (and ask the server for a 404). Tokens stay — they exist for a chat too.
-    return fold.analysis === false ? list.filter((command) => command.id !== "report") : list;
-  }, [status, theme, fold.analysis, navigate, stop, openSettings, openShortcuts]);
+    // An Explore session always has its research report, so the command stays.
+    const noReport = fold.analysis === false && !isExploreSession(state.current?.session);
+    return noReport ? list.filter((command) => command.id !== "report") : list;
+  }, [status, theme, fold.analysis, explore, navigate, stop, openSettings, openShortcuts]);
 
   useHotkeys(
     {
@@ -546,27 +606,27 @@ export function App() {
     }
     const parts = [title ?? "Loom"];
     if (status) parts.push(STATUS_LABEL[status]);
-    if (state.tab !== "transcript") {
-      parts.push(state.tab === "report" ? "Отчёт" : "Токены");
-    }
+    if (state.tab !== "transcript") parts.push(tabLabel(state.tab));
     setAnnouncement(parts.join(". "));
   }, [title, status, state.tab, view]);
 
   // A conversation has the transcript and its token usage. A deep link or a
   // previous tab that points at a report of a chat moves back to the chat
-  // instead of showing an empty report.
+  // instead of showing an empty report. An Explore session has no run report
+  // either, but its "report" pane is the research report, so it stays.
   useEffect(() => {
     // Wait for the journal: an empty fold is "unknown", not "chat". A chat
     // with a deep-linked report tab is moved back once its events arrive.
     if (
       view === "sessions" &&
+      !explore &&
       fold.analysis === false &&
       state.events.length > 0 &&
       state.tab === "report"
     ) {
       void actions.setTab("transcript");
     }
-  }, [fold.analysis, state.events.length, state.tab, view]);
+  }, [explore, fold.analysis, state.events.length, state.tab, view]);
 
   if (!state.booted) {
     return <div className="empty">Загружаю Loom…</div>;
@@ -600,7 +660,8 @@ export function App() {
         <Composer
           onSend={send}
           busy={sending}
-          agentMode={agentMode}
+          hitlProfile={activeHitl}
+          onHitl={changeHitl}
           onSchedule={() => setScheduleOpen(true)}
         />
       )
@@ -623,6 +684,16 @@ export function App() {
       );
     if (view === "batch")
       return <BatchView onOpen={(id) => (id ? void actions.openSession(id) : undefined)} />;
+    if (view === "explore")
+      return (
+        <ExploreHome
+          onStart={startExplore}
+          onOpenSession={(id) => {
+            setView("sessions");
+            void actions.openSession(id);
+          }}
+        />
+      );
     if (view === "pipelines") return <PipelinesView />;
     if (view === "skills") return <SkillsView />;
     if (!state.currentId)
@@ -634,8 +705,9 @@ export function App() {
           seedKey={seedKey}
           ready={state.ready}
           dataRoots={state.pilot?.data_roots.length ?? 0}
-          agentMode={agentMode}
-          onAgentMode={setAgentMode}
+          hitlProfile={hitlProfile}
+          onHitl={changeHitl}
+          onExplore={() => navigate("explore")}
         />
       );
     if (state.loadingSession && !current) {
@@ -647,6 +719,27 @@ export function App() {
         </div>
       );
     }
+    if (explore)
+      return (
+        <ExploreSessionPanel
+          state={state}
+          tab={state.tab}
+          chat={
+            <div className="content">
+              <Transcript
+                state={state}
+                fold={fold}
+                busy={answering}
+                onApprove={(choice, content) => void answer("approve", { choice, content })}
+                onReject={(comment) => void answer("reject", { comment })}
+                onRetry={() => void actions.retrySession()}
+                onOpenReport={() => void actions.setTab("report")}
+                jumpRef={transcriptJump}
+              />
+            </div>
+          }
+        />
+      );
     switch (state.tab) {
       case "report":
         return (

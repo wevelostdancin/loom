@@ -1,7 +1,6 @@
 /** Thin typed wrapper over the Loom HTTP API (same origin, cookie auth). */
 
 import type {
-  AgentMode,
   ArtifactItem,
   AssistantKind,
   AssistantOutput,
@@ -10,9 +9,12 @@ import type {
   BatchSummary,
   CostSummary,
   Goal,
+  HitlProfile,
+  HitlResult,
   InboxResponse,
   JournalPage,
   LlmSettingsInput,
+  LegacyAgentMode,
   LlmSettingsView,
   LoginInput,
   PipelineCatalogResponse,
@@ -29,6 +31,8 @@ import type {
   Schedule,
   ScheduleInput,
   SessionDetail,
+  SessionFactsResponse,
+  SessionTopicView,
   DataListing,
   DataRoot,
   ShareLink,
@@ -42,6 +46,10 @@ import type {
   SkillUpdateInput,
   TaskAcceptance,
   TodosResponse,
+  TopicCreateInput,
+  TopicEntitiesResponse,
+  TopicListResponse,
+  TopicView,
   UpdateCheck,
   UpdateResult,
   Verdict,
@@ -149,7 +157,7 @@ export const api = {
     task_text?: string;
     analysis_yaml?: string;
     mode?: "reproduce" | "explore";
-    agent_mode?: AgentMode;
+    agent_mode?: LegacyAgentMode;
     data_dir?: string;
   }) =>
     request<{ session_id: string }>("/sessions", {
@@ -163,7 +171,7 @@ export const api = {
       task_text?: string;
       analysis_yaml?: string;
       mode?: "reproduce" | "explore";
-      agent_mode?: AgentMode;
+      agent_mode?: LegacyAgentMode;
       data_dir?: string;
     },
   ) =>
@@ -176,6 +184,13 @@ export const api = {
     request<TaskAcceptance>(`/sessions/${encodeURIComponent(id)}/messages`, {
       method: "POST",
       body: JSON.stringify({ task_text: taskText }),
+    }),
+
+  /** Flip the HITL toggle of a live session (spec §3.2); applies next step. */
+  setHitl: (id: string, profile: HitlProfile) =>
+    request<HitlResult>(`/sessions/${encodeURIComponent(id)}/hitl`, {
+      method: "PATCH",
+      body: JSON.stringify({ profile }),
     }),
 
   pauseSession: (id: string) =>
@@ -363,6 +378,33 @@ export const api = {
     request<{ deleted: string; trash: string }>("/skills/" + encodeURIComponent(name), {
       method: "DELETE",
     }),
+
+  // -- research corpus and topics (spec §4.1) -----------------------------
+
+  topics: () => request<TopicListResponse>("/corpus/topics"),
+
+  createTopic: (body: TopicCreateInput) =>
+    request<TopicView>("/corpus/topics", { method: "POST", body: JSON.stringify(body) }),
+
+  /** The accumulated corpus of a topic; `kind` narrows it to one entity kind. */
+  topicEntities: (id: string, kind?: string) =>
+    request<TopicEntitiesResponse>(
+      `/corpus/topics/${encodeURIComponent(id)}/entities${query({ kind })}`,
+    ),
+
+  /** Point a session at a research topic (an append-only session fact). */
+  attachTopic: (id: string, topicId: string) =>
+    request<SessionTopicView>(`/sessions/${encodeURIComponent(id)}/topic`, {
+      method: "POST",
+      body: JSON.stringify({ topic_id: topicId }),
+    }),
+
+  sessionFacts: (id: string) =>
+    request<SessionFactsResponse>(`/sessions/${encodeURIComponent(id)}/facts`),
+
+  /** The rendered research report of an Explore session (markdown text). */
+  researchReport: (id: string) =>
+    request<string>(`/sessions/${encodeURIComponent(id)}/report/research`),
 
   // -- goal / todos / schedules (Task 6) ----------------------------------
 
