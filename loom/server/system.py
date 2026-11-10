@@ -1,4 +1,4 @@
-"""Pilot HTTP surface: modes, data roots, inbox, export, audit, demo.
+"""System HTTP surface: modes, data roots, inbox, export, audit, demo.
 
 All routes are additive to the JSON API. The private router is mounted behind
 the same bearer/cookie dependency as the rest of the browser API.
@@ -13,19 +13,14 @@ import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from loom.core.config import LoomConfig
-from loom.pilot import (
-    browse,
-    build_export,
-    configured_roots,
-    estimate_pipeline,
-    inbox_items,
-)
+from loom.intake.roots import browse, configured_roots
 from loom.provenance.artifacts import LocalStore
-from loom.registry.index import RegistryIndex
+from loom.provenance.export import build_export
 from loom.registry.paper import load_paper
+from loom.server.inbox import inbox_items
 from loom.server.store import SessionStore
 
-__all__ = ["build_pilot_router"]
+__all__ = ["build_system_router"]
 
 #: Session source recorded for the one-click synthetic demo.
 DEMO_SOURCE = "demo"
@@ -43,7 +38,7 @@ def _session_or_404(store: SessionStore, session_id: str) -> dict:
     return session
 
 
-def build_pilot_router(
+def build_system_router(
     config: LoomConfig,
     store: SessionStore,
     artifacts: LocalStore,
@@ -51,7 +46,7 @@ def build_pilot_router(
     service: Any | None = None,
 ) -> APIRouter:
     """Private pilot routes (mounted behind the shared auth dependency)."""
-    router = APIRouter(tags=["pilot"], dependencies=[Depends(verify)])
+    router = APIRouter(tags=["system"], dependencies=[Depends(verify)])
 
     @router.get("/pilot")
     def pilot_status(request: Request) -> dict[str, Any]:
@@ -95,23 +90,6 @@ def build_pilot_router(
             return browse(config, root, path)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    @router.get("/pipelines/{name}/estimate")
-    def pipeline_estimate(name: str, request: Request) -> dict[str, Any]:
-        """Historical runtime range for a pipeline, or an explicit 'unavailable'."""
-        registry = RegistryIndex(config.registry_path)
-        try:
-            spec = registry.get(name)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=f"unknown pipeline: {name}") from exc
-        result = estimate_pipeline(store, name)
-        result["version"] = spec.version
-        result["resources"] = (
-            {"cpus": spec.resources.cpus, "memory_gb": spec.resources.memory_gb}
-            if spec.resources is not None
-            else None
-        )
-        return result
 
     @router.post("/demo", status_code=201)
     def start_demo(request: Request) -> dict[str, Any]:

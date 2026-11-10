@@ -82,7 +82,7 @@ def test_the_sse_event_carries_the_interaction_kind(tmp_path) -> None:
 
 
 def test_the_hitl_inbox_exposes_the_interaction_kind(tmp_path) -> None:
-    from loom.pilot.hitl import inbox_items
+    from loom.server.inbox import inbox_items
 
     config = LoomConfig(db_path=str(tmp_path / "loom.db"))
     store = SessionStore(config.db_path)
@@ -112,7 +112,7 @@ def test_the_pending_kind_can_come_from_the_stored_content(client: TestClient) -
 
 
 def test_the_hitl_inbox_kind_can_come_from_the_stored_content(tmp_path) -> None:
-    from loom.pilot.hitl import inbox_items
+    from loom.server.inbox import inbox_items
 
     config = LoomConfig(db_path=str(tmp_path / "loom.db"))
     store = SessionStore(config.db_path)

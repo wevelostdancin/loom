@@ -3,7 +3,6 @@
 from loom.execution.compiler import (
     DEFAULT_MEMORY_GB,
     compile_agent_proposal,
-    compile_chain,
     compile_explicit_pipeline,
     compile_single_pipeline,
     pipeline_content_hash,
@@ -96,7 +95,6 @@ __all__ = [
     "build_input_manifest",
     "canonical_json",
     "compile_agent_proposal",
-    "compile_chain",
     "compile_explicit_pipeline",
     "compile_single_pipeline",
     "compute_idempotency_key",

@@ -2,13 +2,23 @@
 
 One active goal per session lives in the goal_state fact (append-only, like
 every other session fact). The fact is the whole state machine: ``phase`` is
-active|complete, ``rounds`` counts the automatic continue turns already
+active|complete|blocked, ``rounds`` counts the automatic continue turns already
 spent, and ``max_rounds`` (LOOM_AGENT_GOAL_ROUNDS, default 32) is the limit
 that stops the loop.
 
+The agent steers that machine through manage_goal
+([loom/agent/tools/goal.py](loom/agent/tools/goal.py)): set an objective with
+the criteria it will be judged by, checkpoint between rounds, complete, or
+block on a human. Checkpoints ride inside goal_state (``checkpoints``: a list
+of {at, note, actor}) rather than in a fact of their own: the goal is the one
+thing the driver and the status report both read, so one fact keeps them from
+disagreeing — and every write here copies the state (``{**goal, ...}``), so a
+round claim cannot drop the breadcrumbs the next round needs.
+
 take_round claims a round atomically: the goal_state read-modify-write runs
 under a module lock, so concurrent drivers can never both claim the same
-round and overshoot the round limit.
+round and overshoot the round limit. Only an ``active`` goal can claim a round:
+complete and blocked both stop the loop.
 """
 
 from __future__ import annotations
@@ -16,12 +26,15 @@ from __future__ import annotations
 import os
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 
 from loom.server.store import SessionStore
 
 __all__ = [
     "GOAL_PHASES",
+    "block",
+    "checkpoint",
     "close",
     "drive_message",
     "get_goal",
@@ -30,8 +43,9 @@ __all__ = [
     "take_round",
 ]
 
-#: Goal phases (spec §2.4): the only two the API reports.
-GOAL_PHASES = frozenset({"active", "complete"})
+#: Goal phases (spec §2.4): active drives, complete is done, blocked waits for
+#: a human. The API reports the phase verbatim.
+GOAL_PHASES = frozenset({"active", "complete", "blocked"})
 
 #: Default round budget of one goal (env LOOM_AGENT_GOAL_ROUNDS overrides).
 DEFAULT_MAX_ROUNDS = 32
@@ -39,6 +53,11 @@ DEFAULT_MAX_ROUNDS = 32
 #: One goal_state read-modify-write at a time: a round claim must not lose an
 #: increment to a concurrent claimant.
 _claim_lock = threading.Lock()
+
+
+def _now() -> str:
+    """UTC ISO timestamp of one checkpoint or block (audit order, not a clock)."""
+    return datetime.now(UTC).isoformat()
 
 
 def round_budget() -> int:
@@ -60,13 +79,18 @@ def set_active(
     session_id: str,
     objective: str,
     *,
+    criteria: Sequence[str] = (),
     max_rounds: int | None = None,
 ) -> dict:
     """Start (or re-arm) the session's one active goal; return its state.
 
-    An already-active goal is upserted in place: same id, new objective, a
-    fresh round budget. A completed goal is history — the next one gets a
-    new id.
+    An already-active goal is upserted in place: same id, new objective, fresh
+    criteria, a fresh round budget and an empty checkpoint log (a new plan
+    deserves a new log). A completed or blocked goal is history — the next one
+    gets a new id.
+
+    ``criteria`` is what the goal will be judged by; it is stored verbatim, so
+    the agent, the status report and the finish decision read the same list.
 
     Raises:
         ValueError: The objective is empty.
@@ -74,15 +98,18 @@ def set_active(
     text = str(objective or "").strip()
     if not text:
         raise ValueError("the goal objective is required")
+    wanted = [str(item).strip() for item in criteria]
     current = get_goal(store, session_id)
     goal = {
         "id": str(current["id"])
         if current and current.get("phase") == "active"
         else uuid.uuid4().hex[:12],
         "objective": text,
+        "criteria": [item for item in wanted if item],
         "phase": "active",
         "rounds": 0,
         "max_rounds": int(max_rounds) if max_rounds is not None else round_budget(),
+        "checkpoints": [],
     }
     store.set_fact(session_id, "goal_state", goal)
     return goal
@@ -96,14 +123,87 @@ def get_goal(store: SessionStore, session_id: str) -> dict | None:
 def close(store: SessionStore, session_id: str) -> dict:
     """Mark the goal complete; a closed goal never auto-drives again.
 
+    Idempotent: closing an already complete goal returns its state and writes
+    nothing, so a retried complete cannot manufacture audit revisions.
+
     Raises:
         ValueError: The session has no goal to close.
     """
     goal = get_goal(store, session_id)
     if goal is None:
         raise ValueError(f"session {session_id} has no goal")
+    if goal.get("phase") == "complete":
+        return goal
     updated = {**goal, "phase": "complete"}
     store.set_fact(session_id, "goal_state", updated)
+    return updated
+
+
+def checkpoint(
+    store: SessionStore,
+    session_id: str,
+    note: str,
+    *,
+    actor: str = "agent",
+) -> list[dict]:
+    """Append one checkpoint to the goal; return the accumulated list.
+
+    A checkpoint is the agent's own breadcrumb between rounds ("гипотеза A
+    проверена, осталась B"): it stops the next round from re-deriving what the
+    previous one already settled. It lives in goal_state, so take_round's
+    ``{**goal, ...}`` carries it forward instead of losing it on the claim.
+
+    Raises:
+        ValueError: The note is empty, or the session has no goal.
+    """
+    text = str(note or "").strip()
+    if not text:
+        raise ValueError("the checkpoint note is required")
+    # Same lock as take_round: a checkpoint is a goal_state read-modify-write,
+    # and an append must never be overwritten by a concurrent round claim.
+    with _claim_lock:
+        goal = get_goal(store, session_id)
+        if goal is None:
+            raise ValueError(f"session {session_id} has no goal")
+        entries = [dict(entry) for entry in goal.get("checkpoints") or []]
+        entries.append({"at": _now(), "note": text, "actor": str(actor or "agent")})
+        store.set_fact(session_id, "goal_state", {**goal, "checkpoints": entries})
+    return entries
+
+
+def block(
+    store: SessionStore,
+    session_id: str,
+    reason: str,
+    *,
+    actor: str = "agent",
+) -> dict:
+    """Stop the goal for a human decision; the driver never continues it.
+
+    Blocked is not complete: the work is unfinished, but it cannot go on
+    without an operator (a missing credential, a scientific choice, a risky
+    action). The reason and its author are recorded, so the person who picks
+    the session up knows what to answer.
+
+    Raises:
+        ValueError: The reason is empty, or the session has no goal.
+    """
+    text = str(reason or "").strip()
+    if not text:
+        raise ValueError("the blocked reason is required")
+    # The lock makes "blocked stops the driver" a guarantee: a concurrent
+    # take_round either claims before the block or reads the blocked phase,
+    # never overwrites it with a stale active one.
+    with _claim_lock:
+        goal = get_goal(store, session_id)
+        if goal is None:
+            raise ValueError(f"session {session_id} has no goal")
+        updated = {
+            **goal,
+            "phase": "blocked",
+            "blocked_reason": {"reason": text, "at": _now(), "actor": str(actor or "agent")},
+        }
+        store.set_fact(session_id, "goal_state", updated)
     return updated
 
 
@@ -111,9 +211,10 @@ def take_round(store: SessionStore, session_id: str) -> dict | None:
     """Claim the next automatic round: None when the goal must not continue.
 
     A round is claimable while the goal is active and its budget is not
-    spent; the claimed state is persisted with rounds incremented before the
-    caller submits the continue turn. The claim is atomic: two concurrent
-    callers can never both read the same round and overshoot the limit.
+    spent; complete and blocked claim nothing. The claimed state is persisted
+    with rounds incremented before the caller submits the continue turn. The
+    claim is atomic: two concurrent callers can never both read the same round
+    and overshoot the limit.
     """
     with _claim_lock:
         goal = get_goal(store, session_id)

@@ -19,13 +19,14 @@ from pathlib import Path
 import pytest
 
 from loom.agent.budget import Budget
+from loom.agent.jobs import JobRegistry
 from loom.agent.loop import ModelDecision, run_loop
 from loom.agent.policy import EffectPolicy
 from loom.agent.session import run_agent_session
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.run_tool import CliTools
 from loom.core.sandbox import SandboxPolicy, SandboxResponse
-from loom.server import runner_service
+from loom.server import agent_driver
 from loom.server.events import EventBus
 from loom.server.store import SessionStore
 
@@ -428,7 +429,9 @@ def test_the_runner_wires_one_policy_into_both_exec_paths() -> None:
     ShellTools and CliTools, so deleting the keyword cannot silently restore
     the unconfined exec path.
     """
-    tree = ast.parse(Path(runner_service.__file__).read_text(encoding="utf-8"))
+    # The registry block moved to the agent driver in the SessionRunnerService
+    # split; the guard follows the code instead of pinning a file name.
+    tree = ast.parse(Path(agent_driver.__file__).read_text(encoding="utf-8"))
     assigned: list[ast.expr] = []
     wired: list[ast.Call] = []
     for node in ast.walk(tree):
@@ -449,3 +452,54 @@ def test_the_runner_wires_one_policy_into_both_exec_paths() -> None:
         assert keyword is not None, _call_name(node)
         assert isinstance(keyword.value, ast.Name), _call_name(node)
         assert keyword.value.id == "agent_sandbox", _call_name(node)
+
+
+# --- background execution -----------------------------------------------------
+
+
+def wait_for_job(jobs: JobRegistry, job_id: str, *, deadline_s: float = 10) -> dict:
+    """Poll one background job until it leaves 'running'."""
+    limit = time.time() + deadline_s
+    while time.time() < limit:
+        status = jobs.status(job_id)
+        if status["status"] != "running":
+            return status
+        time.sleep(0.02)
+    raise AssertionError(f"job {job_id} is still running")
+
+
+def test_run_tool_background_starts_a_job(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long alignment detaches: run_tool returns a job id and the job closes."""
+    bindir = tmp_path / "bg-bin"
+    fake_binary(bindir, "seqkit", 'echo "seqkit stats done"')
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    jobs = JobRegistry()
+    tools = CliTools(workspace=workspace, jobs=jobs, session_id="s1")
+
+    result = tools.run_tool({"tool": "seqkit", "args": ["stats"], "background": True})
+
+    assert result.ok
+    assert result.data["background"] is True
+    job_id = result.data["job_id"]
+    assert job_id in result.output
+    status = wait_for_job(jobs, job_id)
+    assert status["status"] == "done"
+    assert status["exit_code"] == 0
+    assert "seqkit stats done" in status["output_tail"]
+
+
+def test_run_tool_background_without_a_registry_is_refused(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No registry: the honest answer is a refusal, not a silent blocking run."""
+    bindir = tmp_path / "no-jobs-bin"
+    fake_binary(bindir, "seqkit", 'echo "seqkit stats done"')
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    tools = CliTools(workspace=workspace)
+
+    result = tools.run_tool({"tool": "seqkit", "args": ["stats"], "background": True})
+
+    assert not result.ok
+    assert result.error_code == "background_unavailable"

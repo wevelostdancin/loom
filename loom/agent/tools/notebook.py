@@ -69,6 +69,10 @@ MAX_SOURCE_CHARS = 4_000
 #: How much stdout notebook_run echoes into its own answer (the artifact has it all).
 MAX_OUTPUT_CHARS = 4_000
 
+#: Notebook kernels kept alive at once (one sandbox worker each). A session
+#: rarely needs more than a couple of notebooks open; the oldest is evicted.
+MAX_OPEN_KERNELS = 3
+
 #: Overall cap on what one notebook_read echoes back, like files.read's 20k:
 #: clipping each cell alone still pours N cells into the model's context.
 MAX_READ_CHARS = 20_000
@@ -131,6 +135,14 @@ class NotebookRunArgs(ToolArgs):
 
     path: str
     cell_index: int | None = None
+    fresh: bool = Field(
+        default=False,
+        description=(
+            "Restart the notebook's kernel and run every code cell from the top "
+            "(Restart & Run All) instead of continuing the live namespace. A "
+            "notebook that only passes this clean run is reproducible evidence."
+        ),
+    )
     env: str | None = Field(
         default=None,
         min_length=1,
@@ -139,6 +151,22 @@ class NotebookRunArgs(ToolArgs):
             "Optional ensure_environment name: run the cells on that environment's python "
             "instead of the base interpreter. The session kernel is chosen once; a kernel "
             "already up on another interpreter is an error, not a silent restart."
+        ),
+    )
+
+
+class NotebookVerifyArgs(ToolArgs):
+    """A notebook to prove reproducible: restart the kernel and run all cells."""
+
+    path: str
+    env: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description=(
+            "Optional ensure_environment name for the fresh kernel. The clean run "
+            "starts on that environment's python, so the proof matches the environment "
+            "the analysis claims."
         ),
     )
 
@@ -492,7 +520,7 @@ class NotebookTools:
         session_id: str = "",
         budget: Budget | Callable[[], Budget | None] | None = None,
         timeout_s: float = DEFAULT_CELL_TIMEOUT_S,
-        prepare: Callable[[], str | None] | None = None,
+        prepare: Callable[[ExecutionContext], str | None] | None = None,
         env_root: str | Path | None = None,
     ) -> None:
         self._workspace = Path(workspace).resolve()
@@ -504,7 +532,9 @@ class NotebookTools:
         # once, before the first cell, so a notebook can call tools.<name>()
         # without a run_python happening first.
         self._prepare = prepare
-        self._prepared = False
+        #: Notebooks whose kernel already carries the tools.* bootstrap. One
+        #: entry per kernel, because every notebook now has its own.
+        self._prepared: set[Path] = set()
         self._prepare_error: str | None = None
         self._artifacts = artifacts
         self._corpus = corpus
@@ -566,11 +596,26 @@ class NotebookTools:
                     "notebook is stored as an artifact and attached to the corpus, and the "
                     "figures come back as images. Cells run on the base environment, or on "
                     "an ensure_environment prefix when env=<name> names one. Kernel magics "
-                    "(%pip, %sh, !cmd) are disabled."
+                    "(%pip, %sh, !cmd) are disabled. fresh=true restarts the kernel and "
+                    "runs every cell from the top (Restart & Run All)."
                 ),
                 effect=ToolEffect.COMPUTE,
                 args_model=NotebookRunArgs,
                 run=self.run_notebook,
+            )
+        )
+        registry.register(
+            ToolSpec(
+                name="notebook_verify",
+                description=(
+                    "Prove a notebook is reproducible: restart its kernel and run every "
+                    "code cell from the top (Restart & Run All). Only a notebook that "
+                    "passes this clean run is admissible evidence for a hypothesis; a "
+                    "cell that depended on state left by an earlier ad-hoc run fails here."
+                ),
+                effect=ToolEffect.COMPUTE,
+                args_model=NotebookVerifyArgs,
+                run=self.verify,
             )
         )
 
@@ -587,6 +632,11 @@ class NotebookTools:
 
     def run_notebook(self, args: Mapping[str, Any]) -> ToolResult:
         return self._guard(self._run, args)
+
+    def verify(self, args: Mapping[str, Any]) -> ToolResult:
+        """Restart & Run All: the reproducibility proof of one notebook."""
+        forced = {**args, "fresh": True, "cell_index": None}
+        return self._guard(self._run, forced)
 
     def close(self) -> None:
         """Stop the sandbox workers the notebooks kept alive."""
@@ -711,7 +761,14 @@ class NotebookTools:
     def _run(self, args: Mapping[str, Any]) -> ToolResult:
         path = self._notebook_path(str(args.get("path") or ""))
         notebook = self._read_notebook(path)
-        selected = args.get("cell_index")
+        fresh = bool(args.get("fresh"))
+        if fresh:
+            # Restart & Run All: the previous namespace is discarded, so the run
+            # can only succeed when the notebook is self-contained from cell 0.
+            self._reset_context(path)
+            selected = None
+        else:
+            selected = args.get("cell_index")
         if selected is None:
             indexes = [
                 index for index, cell in enumerate(notebook.cells) if cell.cell_type == "code"
@@ -766,6 +823,7 @@ class NotebookTools:
         artifact_key, digest = self._store_artifact(path)
         run_id = f"nb-{uuid.uuid4().hex[:12]}"
         errors = self._outputs(notebook, indexes, "error")
+        clean_run = fresh and not errors
         stdout = "\n".join(
             str(output.get("text") or "") for output in self._outputs(notebook, indexes, "stream")
         ).strip()
@@ -780,9 +838,14 @@ class NotebookTools:
                 relative=relative,
                 artifact_key=artifact_key,
                 digest=digest,
-                text=self._note_text(relative, indexes, stdout, results, figures, errors),
+                text=self._note_text(
+                    relative, indexes, stdout, results, figures, errors, clean_run=clean_run
+                ),
             )
-        lines = [f"ran {len(indexes)} code cell(s) of {relative} (run {run_id})"]
+        lines = [
+            f"ran {len(indexes)} code cell(s) of {relative} (run {run_id})"
+            + (" — clean run: restart & run all" if clean_run else "")
+        ]
         if stdout:
             lines.append(_clip(stdout, MAX_OUTPUT_CHARS))
         if results:
@@ -814,6 +877,7 @@ class NotebookTools:
                 "sha256": digest,
                 "attached": list(attached),
                 "attach_error": attach_error,
+                "clean_run": clean_run,
             },
             artifacts=(artifact_key,),
             images=images,
@@ -898,6 +962,7 @@ class NotebookTools:
         if context is None:
             context = self._sandbox_factory()
             self._contexts[path] = context
+            self._evict_kernels()
         python, error_code, error = resolve_kernel_environment(self._env_root, env)
         if error is not None:
             if created:
@@ -911,19 +976,50 @@ class NotebookTools:
                     self._contexts.pop(path, None)
                 raise _NotebookError(f"notebook_run: {conflict}", code=ENVIRONMENT_KERNEL_CONFLICT)
         if created:
-            self._ensure_prepared()
+            self._ensure_prepared(path, context)
         if self._prepare_error is not None:
             raise _NotebookError(
                 f"the tool bridge is unavailable in the notebook kernel: {self._prepare_error}"
             )
         return context
 
-    def _ensure_prepared(self) -> None:
-        """Install the shared kernel bootstrap once, before the first cell."""
-        if self._prepared or self._prepare is None:
+    def _ensure_prepared(self, path: Path, context: ExecutionContext) -> None:
+        """Install the tools.* bootstrap into this notebook's kernel.
+
+        Once per kernel, before its first cell: a cell must be able to call
+        tools.<name>() even when run_python never ran. The bridge itself is
+        shared (Python executions are serialized by the global exec lock, so
+        two kernels are never inside a tools.* call at the same time), but the
+        namespace it is installed into belongs to this notebook alone.
+        """
+        if path in self._prepared or self._prepare is None:
             return
-        self._prepared = True
-        self._prepare_error = self._prepare()
+        self._prepared.add(path)
+        self._prepare_error = self._prepare(context)
+
+    def _reset_context(self, path: Path) -> None:
+        """Drop one notebook's kernel (Restart & Run All)."""
+        context = self._contexts.pop(path, None)
+        self._prepared.discard(path)
+        if context is not None:
+            context.close()
+
+    def _evict_kernels(self) -> None:
+        """Keep at most MAX_OPEN_KERNELS notebook workers alive.
+
+        Every kernel is a separate Python process with the scientific stack
+        preloaded; a session that opens a dozen notebooks must not hold a dozen
+        of them. The oldest is closed first, and the next run of that notebook
+        simply starts a fresh one.
+        """
+        while len(self._contexts) > MAX_OPEN_KERNELS:
+            oldest = next(iter(self._contexts))
+            context = self._contexts.pop(oldest)
+            self._prepared.discard(oldest)
+            try:
+                context.close()
+            except Exception:  # a dead worker must not block the new one
+                logger.debug("notebook %s: evicted kernel did not close", oldest)
 
     def _timeout(self) -> float:
         """The configured cap, shortened to what is left of the session budget."""
@@ -963,9 +1059,13 @@ class NotebookTools:
         results: int,
         figures: int,
         errors: list[Any],
+        *,
+        clean_run: bool = False,
     ) -> str:
         """What the run observed, as the experiment note's text."""
         parts = [f"notebook {relative}: ran {len(indexes)} code cell(s)"]
+        if clean_run:
+            parts.append("clean run (restart & run all)")
         if stdout:
             parts.append(f"stdout: {_clip(stdout, 1_200)}")
         if results:

@@ -46,6 +46,7 @@ from typing import IO, Any
 
 from pydantic import Field
 
+from loom.agent.jobs import JobLimitError, JobRegistry
 from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS
 from loom.agent.policy import RUN_TOOL_NAME
 from loom.agent.tools.base import (
@@ -74,6 +75,7 @@ except ImportError:  # pragma: no cover - Windows only
     _resource = None  # type: ignore[assignment]
 
 __all__ = [
+    "BACKGROUND_UNAVAILABLE",
     "DEFAULT_DISK_MB",
     "DEFAULT_MEMORY_MB",
     "DEFAULT_TIMEOUT_S",
@@ -106,6 +108,9 @@ ENV_INFO_NAME = "env_info"
 TOOL_NOT_ALLOWED = "tool_not_allowed"
 #: The binary is not installed in this environment.
 TOOL_NOT_FOUND = "tool_not_found"
+#: Background execution was asked for but the tool has no job registry, the
+#: registry is full, or the container backend cannot detach a run yet.
+BACKGROUND_UNAVAILABLE = "background_unavailable"
 #: Binaries `env_info` probes for its capability report. Not a gate: `run_tool`
 #: starts any binary by name, because a curated list only ever tells the agent
 #: what it cannot do. This set is what a bioinformatics run typically needs, so
@@ -235,6 +240,15 @@ class RunToolArgs(ToolArgs):
             "base environment."
         ),
     )
+    background: bool = Field(
+        default=False,
+        description=(
+            "Start the binary as a background job and return a job id instead of "
+            "waiting for it. Use it for long alignments, assemblies and annotations: "
+            "keep working, then poll read_job(job_id). The session is woken "
+            "automatically when the job finishes."
+        ),
+    )
 
 
 class EnvInfoArgs(ToolArgs):
@@ -254,8 +268,14 @@ class CliTools:
         sandbox_mode: str | None = None,
         version_timeout_s: float = VERSION_TIMEOUT_S,
         env_root: str | Path | None = None,
+        jobs: JobRegistry | None = None,
+        session_id: str | None = None,
     ) -> None:
         self._workspace = Path(workspace).resolve()
+        # Background runs share the bash job registry: one read_job surface and
+        # one completion hook wake the session for every long computation.
+        self._jobs = jobs
+        self._session_id = session_id
         # Where ensure_environment puts its environments; None disables the
         # env argument (a bare tool in a test keeps the base environment only).
         self._env_root = Path(env_root).expanduser() if env_root is not None else None
@@ -339,6 +359,19 @@ class CliTools:
         if env_dir is not None:
             data["env"] = env_dir.name
         if self._policy is not None and self._policy.backend == "container":
+            if bool(args.get("background")):
+                # The container executor is synchronous and owns its own
+                # process lifecycle: detaching would orphan a run the session
+                # can never cancel. The honest answer is to run it in the turn.
+                return ToolResult(
+                    ok=False,
+                    error_code=BACKGROUND_UNAVAILABLE,
+                    error=(
+                        "run_tool: background=true is not supported with the container "
+                        "backend yet; run it synchronously"
+                    ),
+                    data=data,
+                )
             if env_dir is not None:
                 # A host environment prefix is not mounted into the sandbox
                 # image, so running "inside" it would silently use the image's
@@ -392,6 +425,10 @@ class CliTools:
             # HOME/TMPDIR: the two are merged, not replaced.
             env = environment_process_env(env_dir, env)
         data["sandboxed"] = sandboxed
+        if bool(args.get("background")):
+            return self._run_background(
+                name, command, launch_argv, env, timeout_s, memory_mb, disk_mb, data
+            )
         started = time.monotonic()
         timed_out = False
         # Streams land in files, never in pipes the parent buffers whole: one
@@ -555,6 +592,65 @@ class CliTools:
             output=text,
             summary=f"run_tool: {command} (exit 0, {elapsed:.1f}s)",
             data=payload,
+        )
+
+    def _run_background(
+        self,
+        name: str,
+        command: str,
+        launch_argv: list[str],
+        env: dict[str, str] | None,
+        timeout_s: int,
+        memory_mb: int,
+        disk_mb: int,
+        data: dict[str, Any],
+    ) -> ToolResult:
+        """Start one binary as a background job; the wake turn reads its result.
+
+        The job registry owns the process group, the timeout kill and the
+        completion hook, exactly as it does for bash: a long alignment must not
+        hold the agent turn hostage.
+        """
+        jobs = self._jobs
+        if jobs is None:
+            return ToolResult(
+                ok=False,
+                error_code=BACKGROUND_UNAVAILABLE,
+                error=(
+                    "run_tool: background execution needs a job registry; retry without background"
+                ),
+                data=data,
+            )
+        try:
+            job = jobs.start(
+                session_id=self._session_id,
+                command=command,
+                cwd=self._workspace,
+                timeout_s=timeout_s,
+                argv=launch_argv,
+                env=env,
+                preexec_fn=_limits_preexec(memory_mb, disk_mb),
+            )
+        except JobLimitError as exc:
+            return ToolResult(
+                ok=False,
+                error_code=BACKGROUND_UNAVAILABLE,
+                error=f"run_tool: cannot start a background job: {exc}",
+                data=data,
+            )
+        except OSError as exc:
+            return ToolResult(
+                ok=False,
+                error_code=TOOL_ERROR,
+                error=f"run_tool: cannot start {name}: {exc}",
+                data=data,
+            )
+        summary = f"run_tool: {command} (background job {job.job_id})"
+        return ToolResult(
+            ok=True,
+            output=f"job {job.job_id} started in the background; poll it with read_job",
+            summary=summary,
+            data={**data, "background": True, "job_id": job.job_id},
         )
 
     def env_info(self, args: Mapping[str, Any]) -> ToolResult:

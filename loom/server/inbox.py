@@ -1,4 +1,4 @@
-"""HITL inbox for the pilot.
+"""HITL inbox: runs waiting for a human.
 
 A paused run with nobody watching is the pilot's quiet failure mode. The inbox
 is a first-class list: every item carries its age, and the badge on the rail

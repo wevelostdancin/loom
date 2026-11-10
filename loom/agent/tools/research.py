@@ -24,12 +24,15 @@ from loom.agent.tools.base import ToolEffect, ToolRegistry
 
 __all__ = [
     "CHILD_COMPUTE_TOOLS",
+    "CRITIC_ALLOWED",
+    "CRITIC_SYSTEM",
     "MAX_DEPTH",
     "MAX_STEPS_CAP",
     "NEVER_DELEGATED",
     "READ_ONLY_EFFECTS",
     "RESEARCH_SYSTEM",
     "child_budget",
+    "critic_registry",
     "research_registry",
 ]
 
@@ -56,8 +59,58 @@ NEVER_DELEGATED = frozenset(
 )
 #: Deepest allowed delegation: the root plus two nested research levels.
 MAX_DEPTH = 2
-#: Hard ceiling of one research run, whatever the model asked for.
-MAX_STEPS_CAP = 12
+#: Hard ceiling of one research run, whatever the model asked for. 12 steps
+#: could not read one paper's full text and record its claims (search + 2-3
+#: section reads + 2 corpus writes already exhausts it), so a real literature
+#: sweep needs room; the per-run budget and the wall clock still bound it.
+MAX_STEPS_CAP = 24
+
+#: Tools a cold-context critic may use: read the evidence, recompute a number,
+#: look up the test — never write files, run plans, close hypotheses or ask a
+#: human. run_python is here because a critic that cannot recompute a p-value
+#: can only repeat what the author said.
+CRITIC_ALLOWED = frozenset(
+    {
+        "read_file",
+        "list_dir",
+        "glob",
+        "grep",
+        "notebook_read",
+        "read_run",
+        "read_job",
+        "corpus_list",
+        "literature",
+        "ncbi",
+        "uniprot",
+        "ensembl",
+        "pdb",
+        "kegg",
+        "data_sources",
+        "enrichment",
+        "memory_search",
+        "skill",
+        "run_python",
+    }
+)
+
+CRITIC_SYSTEM = (
+    "You are an independent statistical reviewer with a cold context. You did "
+    "not run this analysis and you owe its author nothing. You receive a "
+    "hypothesis, the code that tested it and the numbers it produced. Your one "
+    "job is to find what would make the claim false or unsupported. Check, in "
+    "this order: (1) is the contrast what the claim says (baseline group, sign "
+    "of log2FC, treated vs control); (2) is the test appropriate and is n the "
+    "number of independent units (pseudoreplication, paired vs unpaired); (3) "
+    "is there multiplicity correction (FDR/padj) and what survives it; (4) was "
+    "a confounder or batch effect checked, and could it explain the effect; "
+    "(5) is there a negative control or null model; (6) does the code leak "
+    "information across train/test or filter on the outcome. Recompute what "
+    "you can with run_python: a p-value you did not check is a claim you "
+    "repeat. Answer with: VERDICT: sound | weak | unsound, then FINDINGS "
+    "(each with what is wrong and the concrete fix), then the checks you ran "
+    "and the ones you could not run. Never invent a number; say what is "
+    "missing instead."
+)
 
 RESEARCH_SYSTEM = (
     "You are a read-only research subagent. Use the available tools to answer "
@@ -72,6 +125,21 @@ RESEARCH_SYSTEM = (
     "Finish with a compact synthesis: the answer, the key facts and numbers, "
     "and the source identifiers (accessions, DOIs, PMC ids) you used."
 )
+
+
+def critic_registry(
+    parent: ToolRegistry,
+    *,
+    nested: Callable[[ToolRegistry], None] | None = None,
+) -> ToolRegistry:
+    """The cold-context critic's envelope: read the evidence and recompute it.
+
+    The critic is deliberately not the research child: it gets no corpus
+    writes and no plan execution, so it cannot "fix" the analysis it reviews.
+    run_python is allowed because a reviewer that cannot recompute a p-value
+    can only restate the author's claim.
+    """
+    return research_registry(parent, allowed=CRITIC_ALLOWED, allow_compute=True, nested=nested)
 
 
 def research_registry(

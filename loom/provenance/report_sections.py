@@ -19,7 +19,6 @@ from typing import Any
 
 from loom.corpus.models import CorpusEntity
 from loom.explore.models import (
-    ChainSpec,
     DataProfile,
     Decision,
     DecisionAction,
@@ -108,8 +107,6 @@ def _decision_section(decision: Decision) -> list[str]:
     ]
     if decision.declared_organism:
         lines.append(f"- declared organism: {decision.declared_organism}")
-    if decision.sequence_compatibility is not None:
-        lines.append(f"- sequence compatibility: {decision.sequence_compatibility.value}")
     if decision.attestation_id:
         lines.append(f"- attestation: {decision.attestation_id}")
     if decision.snapshot_id:
@@ -133,10 +130,8 @@ def _decision_section(decision: Decision) -> list[str]:
     return lines
 
 
-def _reference_chain_section(
-    reference: ReferenceChoice | None, chain: ChainSpec | None
-) -> list[str]:
-    lines = ["## Chain and reference", ""]
+def _reference_section(reference: ReferenceChoice | None) -> list[str]:
+    lines = ["## Reference", ""]
     if reference is None:
         lines.append("- reference: none")
     else:
@@ -149,13 +144,6 @@ def _reference_chain_section(
                 f"sha256: {hash_text}",
             ]
         )
-    if chain is None:
-        lines.append("- chain: none")
-    else:
-        lines.append(f"- chain: {chain.id} ({chain.data_kind.value})")
-        for index, step in enumerate(chain.steps, start=1):
-            optional = " (optional)" if step.optional else ""
-            lines.append(f"  {index}. {step.pipeline}{optional}")
     return lines
 
 
@@ -214,7 +202,6 @@ def render_explore_report(
     profile: DataProfile,
     decision: Decision,
     reference: ReferenceChoice | None = None,
-    chain: ChainSpec | None = None,
     verification: Verification | None = None,
 ) -> str:
     """Render the five explore report sections as Markdown."""
@@ -229,7 +216,7 @@ def render_explore_report(
     lines.append("")
     lines.extend(_decision_section(decision))
     lines.append("")
-    lines.extend(_reference_chain_section(reference, chain))
+    lines.extend(_reference_section(reference))
     lines.append("")
     lines.extend(_verification_section(verification))
     lines.append("")

@@ -1,4 +1,4 @@
-"""Pilot data roots: the only directories a browser may browse or select.
+"""Data roots: the only directories a browser may browse or select.
 
 The classic Docker mistake is a host path that does not exist inside the
 container. The browser therefore never accepts a free-form path: it lists the

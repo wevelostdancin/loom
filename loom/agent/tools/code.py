@@ -255,12 +255,19 @@ class CodeTools:
         """The namespace this tool runs in (shared with the notebook kernel)."""
         return self._repl()
 
-    def prepare(self) -> str | None:
-        """Start the tool bridge and install tools.* into the namespace.
+    def prepare(self, context: ExecutionContext | None = None) -> str | None:
+        """Start the tool bridge and install tools.* into one kernel.
 
-        Returns the sandbox error, or None when the namespace is ready. The
-        notebook kernel calls this before its first cell: a cell must be able
-        to call tools.<name>() even when no run_python happened before it.
+        Args:
+            context: The kernel to install into: the session REPL by default,
+                or a notebook's own kernel. Notebooks no longer share the REPL
+                (one notebook's variables must not leak into another's), so the
+                bootstrap is installed once per kernel. The bridge itself is
+                shared: Python executions are serialized by the global exec
+                lock, so two kernels are never inside a tools.* call at once.
+
+        Returns:
+            The sandbox error, or None when the namespace is ready.
         """
         if self._bridge is None:
             return None
@@ -268,7 +275,8 @@ class CodeTools:
         self._bridge.begin_run()
         # The PTC bootstrap runs as its own execution so user code keeps exact
         # traceback line numbers; it is idempotent per worker.
-        output = run_python_repl(self._bridge.preamble(), context=self._repl(), timeout_s=30)
+        target = context if context is not None else self._repl()
+        output = run_python_repl(self._bridge.preamble(), context=target, timeout_s=30)
         if output.startswith(("Error:", "ERROR:")):
             return output
         return None

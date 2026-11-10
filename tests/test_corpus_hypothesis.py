@@ -47,6 +47,18 @@ def _note(store: SessionStore) -> str:
     )
 
 
+def _statistics() -> dict[str, object]:
+    return {
+        "test": "Welch t-test",
+        "n": 12,
+        "effect_size": -1.8,
+        "p_value": 0.004,
+        "padj": 0.012,
+        "confounders_checked": ["batch"],
+        "negative_control": "shuffled labels gave no enrichment",
+    }
+
+
 def test_a_hypothesis_moves_only_with_evidence(store: SessionStore) -> None:
     hypothesis = _hypothesis(store)
     note = _note(store)
@@ -57,6 +69,7 @@ def test_a_hypothesis_moves_only_with_evidence(store: SessionStore) -> None:
         status="supported",
         evidence_ids=[note],
         note="the drought arm showed the expected induction",
+        statistics=_statistics(),
         session_id="s1",
     )
 
@@ -73,7 +86,9 @@ def test_supported_without_evidence_is_refused(store: SessionStore) -> None:
     hypothesis = _hypothesis(store)
 
     with pytest.raises(ValidationError, match="needs at least one evidence"):
-        update_hypothesis(store, hypothesis, status="supported", session_id="s1")
+        update_hypothesis(
+            store, hypothesis, status="supported", statistics=_statistics(), session_id="s1"
+        )
 
     stored = SqliteCorpusStore(store).get(hypothesis)
     assert stored is not None and stored.payload["status"] == "open"
@@ -84,7 +99,12 @@ def test_unknown_evidence_is_refused(store: SessionStore) -> None:
 
     with pytest.raises(ValidationError, match="does not exist"):
         update_hypothesis(
-            store, hypothesis, status="refuted", evidence_ids=["nope"], session_id="s1"
+            store,
+            hypothesis,
+            status="refuted",
+            evidence_ids=["nope"],
+            statistics=_statistics(),
+            session_id="s1",
         )
 
 
@@ -99,7 +119,12 @@ def test_a_paper_is_not_evidence_for_a_hypothesis(store: SessionStore) -> None:
 
     with pytest.raises(ValidationError, match="only"):
         update_hypothesis(
-            store, hypothesis, status="supported", evidence_ids=[paper], session_id="s1"
+            store,
+            hypothesis,
+            status="supported",
+            evidence_ids=[paper],
+            statistics=_statistics(),
+            session_id="s1",
         )
 
 
@@ -116,7 +141,12 @@ def test_a_run_of_the_session_is_evidence(
     )
 
     result = update_hypothesis(
-        store, hypothesis, status="supported", evidence_ids=["run-1"], session_id="s1"
+        store,
+        hypothesis,
+        status="supported",
+        evidence_ids=["run-1"],
+        statistics=_statistics(),
+        session_id="s1",
     )
 
     assert result["evidence"] == [{"id": "run-1", "kind": "run"}]
@@ -128,7 +158,14 @@ def test_the_change_leaves_an_audit_trail(store: SessionStore) -> None:
     hypothesis = _hypothesis(store)
     note = _note(store)
 
-    update_hypothesis(store, hypothesis, status="refuted", evidence_ids=[note], session_id="s1")
+    update_hypothesis(
+        store,
+        hypothesis,
+        status="refuted",
+        evidence_ids=[note],
+        statistics=_statistics(),
+        session_id="s1",
+    )
 
     with store.locked() as conn:
         rows = conn.execute(
@@ -142,7 +179,14 @@ def test_the_evidence_link_is_recorded(store: SessionStore) -> None:
     hypothesis = _hypothesis(store)
     note = _note(store)
 
-    update_hypothesis(store, hypothesis, status="supported", evidence_ids=[note], session_id="s1")
+    update_hypothesis(
+        store,
+        hypothesis,
+        status="supported",
+        evidence_ids=[note],
+        statistics=_statistics(),
+        session_id="s1",
+    )
 
     with store.locked() as conn:
         rows = conn.execute(
@@ -156,7 +200,12 @@ def test_the_inventory_lists_hypotheses_with_their_status(store: SessionStore) -
     hypothesis = _hypothesis(store)
     _note(store)
     update_hypothesis(
-        store, hypothesis, status="supported", evidence_ids=[_note(store)], session_id="s1"
+        store,
+        hypothesis,
+        status="supported",
+        evidence_ids=[_note(store)],
+        statistics=_statistics(),
+        session_id="s1",
     )
 
     entities = list_entities(store, session_id="s1", kind="hypothesis")
@@ -170,7 +219,12 @@ def test_the_tool_answers_a_refused_change_as_a_result(store: SessionStore) -> N
     tools = CorpusTools(store=store, session_id="s1")
 
     result = tools.update_hypothesis(
-        {"hypothesis_id": hypothesis, "status": "supported", "evidence_ids": []}
+        {
+            "hypothesis_id": hypothesis,
+            "status": "supported",
+            "evidence_ids": [],
+            "statistics": _statistics(),
+        }
     )
 
     assert result.ok is False

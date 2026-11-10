@@ -106,7 +106,7 @@ def test_explore_report_renders_five_sections_from_facts(client: TestClient) -> 
     for heading in (
         "## What I understood about the data",
         "## Decision",
-        "## Chain and reference",
+        "## Reference",
         "## Self-check",
         "## Applicability limits",
     ):

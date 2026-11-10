@@ -141,15 +141,14 @@ was started.
 | Component | Responsibility |
 |---|---|
 | **Agent core** (`loom/agent`, `loom/core`) | Tool-calling loop, deterministic plan driver, context and observations, sandboxed code execution |
-| **Explore** (`loom/explore`, `loom/intake`, `loom/chains`) | pilot contracts: data profile, sequence compatibility, typed chain execution |
-| **Decision** (`loom/decision`, `loom/registry/attestation.py`) | ExecutionPlan, admission gate (auto/ask/refuse), immutable capability attestation |
-| **Registry** (`loom/registry`) | pipeline and paper manifests, lifecycle tiers, reference registry, discovery catalog |
+| **Explore** (`loom/explore`, `loom/intake`) | data profile, research state, corpus contracts, data roots and input validation |
+| **Plan** (`loom/execution`) | immutable ExecutionPlan, the one compiler (agent proposal or explicit pipeline), plan store, ledger, host capability detection |
+| **Registry** (`loom/registry`) | pipeline and paper manifests, lifecycle tiers, reference registry, reference packs, discovery catalog |
 | **Runner** (`loom/runner`) | shell-free Nextflow invocation, parameter validation, trace streaming |
-| **Healing** (`loom/healing`) | OOM / missing index / version-mismatch strategies and orchestration |
-| **Provenance** (`loom/provenance`) | verdicts, RO-Crate ETL, Markdown report, local artifact store |
-| **Server** (`loom/server`) | FastAPI app, SQLite store, SSE events, metrics, queue integration, pilot routes |
+| **Healing** (`loom/healing`) | the one deterministic repair (OOM memory doubling) and failure classification |
+| **Provenance** (`loom/provenance`) | verdicts, RO-Crate ETL, Markdown report, portable export, local artifact store |
+| **Server** (`loom/server`) | FastAPI app, SQLite store, SSE events, the SessionRunnerService mixins (orchestration / agent driver / manifest driver), system routes |
 | **Queue** (`loom/queue`) | durable worker loop and batch orchestration |
-| **Pilot** (`loom/pilot`) | export, data picker, HITL inbox, runtime estimates |
 
 ---
 

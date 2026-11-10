@@ -11,8 +11,10 @@ import json
 import time
 from pathlib import Path
 
+import pytest
+
 import loom.agent.jobs as jobs_module
-from loom.agent.jobs import JobRegistry, notify_job_done
+from loom.agent.jobs import JobLimitError, JobRegistry, notify_job_done
 from loom.agent.tools.base import ToolDispatcher, ToolRegistry
 from loom.agent.tools.shell import ShellTools
 from loom.agent.tools.tasks import TaskTools
@@ -163,3 +165,55 @@ def test_todo_write_rejects_items_its_schema_refuses(tmp_path: Path) -> None:
 
     assert not result.ok
     assert result.error_code == "invalid_arguments"
+
+
+# --- external jobs (async compute) -------------------------------------------
+
+
+def test_an_external_job_finishes_once_and_fires_both_hooks(tmp_path: Path) -> None:
+    """A plan run owns its lifecycle: finish() closes it and fires the hooks."""
+    done: list[str] = []
+    finished: list[str] = []
+    jobs = JobRegistry(
+        on_done=lambda job: done.append(job.job_id),
+        on_finished=lambda job: finished.append(job.job_id),
+    )
+
+    job = jobs.start_external(session_id="s1", label="run_plan p1 rev 1")
+    assert job.external and job.status == "running"
+    assert jobs.status(job.job_id)["external"] is True
+
+    jobs.finish(job.job_id, exit_code=0, tail="plan p1: succeeded")
+
+    status = jobs.status(job.job_id)
+    assert status["status"] == "done"
+    assert status["exit_code"] == 0
+    assert "succeeded" in status["output_tail"]
+    assert done == [job.job_id]
+    assert finished == [job.job_id]
+
+
+def test_finishing_an_external_job_twice_never_wakes_twice(tmp_path: Path) -> None:
+    """A late duplicate completion (a retry, a shutdown race) is a no-op."""
+    finished: list[str] = []
+    jobs = JobRegistry(on_finished=lambda job: finished.append(job.job_id))
+    job = jobs.start_external(session_id="s1", label="run_plan p1 rev 1")
+
+    jobs.finish(job.job_id, exit_code=1, tail="boom")
+    jobs.finish(job.job_id, exit_code=0, tail="late success")
+
+    status = jobs.status(job.job_id)
+    assert status["status"] == "failed"
+    assert status["exit_code"] == 1
+    assert finished == [job.job_id]
+
+
+def test_an_external_job_counts_toward_the_concurrency_limit(tmp_path: Path) -> None:
+    jobs = JobRegistry(max_jobs=1)
+    jobs.start_external(session_id="s1", label="run_plan p1 rev 1")
+
+    with pytest.raises(JobLimitError):
+        jobs.start_external(session_id="s1", label="run_plan p2 rev 1")
+
+    jobs.finish(jobs._jobs[next(iter(jobs._jobs))].job_id, exit_code=0)
+    assert jobs.start_external(session_id="s1", label="run_plan p2 rev 1").external

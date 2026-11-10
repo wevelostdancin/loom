@@ -29,7 +29,7 @@ from loom.agent.tools.network import NetworkTools
 from loom.core.config import LoomConfig
 from loom.corpus.store import SqliteCorpusStore
 from loom.corpus.topics import create_topic, set_session_topic, topic_corpus
-from loom.server import runner_service
+from loom.server import agent_driver
 from loom.server.api import create_app
 from loom.server.runner_service import SessionRunnerService
 from loom.server.store import SessionStore
@@ -283,7 +283,7 @@ def _make_service(
         def __init__(self, **kwargs: Any) -> None:
             super().__init__(transport=transport, **kwargs)
 
-    monkeypatch.setattr(runner_service, "NetworkTools", FixtureNetworkTools)
+    monkeypatch.setattr(agent_driver, "NetworkTools", FixtureNetworkTools)
     model = ScriptedModel(script)
     monkeypatch.setattr("loom.llm.factory.get_llm", lambda **kwargs: model)
     service = SessionRunnerService(store, config)

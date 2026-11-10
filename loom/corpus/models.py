@@ -118,6 +118,11 @@ class Hypothesis:
     links: tuple[str, ...] = ()
     #: One-line note recorded with the status change (what decided it).
     note: str | None = None
+    #: The statistics that decided a supported/refuted status: test, n, effect
+    #: size, p-value/padj, the confounders that were checked and the negative
+    #: control (loom.corpus.service._normalize_statistics). None while open:
+    #: a conclusion without them is a guess, not knowledge.
+    statistics: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

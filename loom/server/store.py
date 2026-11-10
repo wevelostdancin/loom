@@ -169,7 +169,6 @@ FACT_KINDS = frozenset(
         # Queued operator messages delivered at the next step boundary (steer).
         "steer_queue",
         "profile_report",
-        "sequence_compatibility",
         "decision",
         "reference",
         "plan",
@@ -213,6 +212,16 @@ FACT_KINDS = frozenset(
         # A hypothesis moved to supported/refuted with the evidence that
         # decided it (loom.corpus.service.update_hypothesis).
         "corpus_hypothesis",
+        # Wake turns parked by a background job that finished while the session
+        # was still driving (loom.server.runner_service._on_job_finished).
+        "job_wake",
+        # The research-state block injected into the prompt each turn, with the
+        # fingerprint that keeps the system prompt byte-identical while nothing
+        # scientific changed (loom.agent.research_state).
+        "research_state",
+        # The verdict of the last cold-context critic review (delegate mode
+        # "critic"); closing an investigation requires one.
+        "critic_review",
         # The per-session skill overrides ("on"/"off" names) written by the
         # project toggles in the skills catalog (docs/skills-uploads-spec.md §A).
         "skills_policy",
@@ -572,7 +581,7 @@ CREATE TABLE IF NOT EXISTS corpus_promotions (
   id TEXT PRIMARY KEY,
   algorithm_id TEXT NOT NULL,
   session_id TEXT,
-  target TEXT NOT NULL,           -- skill | pipeline | chain_step
+  target TEXT NOT NULL,           -- skill | pipeline
   status TEXT NOT NULL,           -- pending | approved
   slug TEXT NOT NULL,
   payload TEXT NOT NULL,          -- JSON proposal (target_path, sha256, ...)

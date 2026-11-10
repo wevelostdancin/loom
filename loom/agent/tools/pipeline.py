@@ -12,12 +12,14 @@ codes, the frozen outputs and a bounded log tail of a run the session owns.
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from pydantic import Field, ValidationError
 
+from loom.agent.jobs import JobLimitError, JobRecord, JobRegistry
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.execution.executor import StepExecution
 from loom.execution.ledger import RunNotFound, RunRecord
@@ -35,6 +37,7 @@ from loom.execution.service import PlanService
 from loom.healing.patterns import failure_facts
 
 __all__ = [
+    "BACKGROUND_UNAVAILABLE",
     "INVALID_PLAN",
     "MAX_LOG_CHARS",
     "PLAN_CONFLICT",
@@ -56,6 +59,9 @@ PLAN_FAILED = "plan_failed"
 UNKNOWN_RUN = "unknown_run"
 #: The plan id belongs to this session, but the plan has not produced a run.
 PLAN_HAS_NO_RUNS = "plan_has_no_runs"
+#: Background execution was asked for but the tool has no job registry, or the
+#: registry is at its concurrent-job limit.
+BACKGROUND_UNAVAILABLE = "background_unavailable"
 
 #: How much of a run log the model sees (the file itself stays on disk).
 MAX_LOG_CHARS = 4_000
@@ -82,7 +88,17 @@ class RunPlanArgs(ToolArgs):
             "(workspace-relative .nf) plus outputs [{name, glob, kind}]: the run "
             "is verified against those outputs exactly like a registry pipeline, "
             "and promote can then turn it into a registry entry."
-        )
+        ),
+    )
+    background: bool = Field(
+        default=False,
+        description=(
+            "Start the plan and return immediately with a job id instead of "
+            "blocking the turn until it finishes. Use it for long computations "
+            "(Nextflow, many samples): keep reading literature while the run "
+            "proceeds, then poll read_run(run_id) or read_job(job_id). The "
+            "session is woken automatically when the run completes."
+        ),
     )
 
 
@@ -164,8 +180,15 @@ class PipelineTools:
         on_intervention: Intervention | None = None,
         on_plan_saved: PlanSaved | None = None,
         on_failure: FailureMemory | None = None,
+        jobs: JobRegistry | None = None,
+        session_id: str | None = None,
     ) -> None:
         self._service = plan_service
+        # Background execution (spec: long compute must not block the turn).
+        # The registry is shared with bash/run_tool, so one read_job surface and
+        # one completion hook wake the session for every kind of long work.
+        self._jobs = jobs
+        self._session_id = session_id
         self._on_step_done = on_step_done
         self._on_intervention = on_intervention
         # A failed plan is remembered and answered with the closest past
@@ -205,6 +228,8 @@ class PipelineTools:
             return ToolResult(ok=False, error_code=PLAN_CONFLICT, error=str(exc))
         if self._on_plan_saved is not None:
             self._on_plan_saved(plan)
+        if bool(args.get("background")):
+            return self._start_background(plan)
         try:
             run, interventions = self._service.execute_with_repairs(
                 plan,
@@ -217,6 +242,83 @@ class PipelineTools:
                 ok=False, error_code=PLAN_FAILED, error=f"plan execution failed: {exc}"
             )
         return self._plan_result(run, interventions)
+
+    def _start_background(self, plan: ExecutionPlan) -> ToolResult:
+        """Execute the saved plan on its own thread and return its job id.
+
+        The turn is not blocked: the model gets the job id and can keep reading
+        literature or inspecting data while the plan runs. The job registry's
+        completion hook wakes the owning session when the run ends, so the
+        agent resumes with the result instead of a human poking it.
+        """
+        if self._jobs is None:
+            return ToolResult(
+                ok=False,
+                error_code=BACKGROUND_UNAVAILABLE,
+                error="run_plan: background execution needs a job registry; retry without background",
+            )
+        try:
+            job = self._jobs.start_external(
+                session_id=self._session_id,
+                label=f"run_plan {plan.plan_id} rev {plan.revision}",
+            )
+        except JobLimitError as exc:
+            return ToolResult(
+                ok=False,
+                error_code=BACKGROUND_UNAVAILABLE,
+                error=f"run_plan: cannot start a background run: {exc}",
+            )
+        # The provider id belongs to the turn that started the run: capture it
+        # now, or the ledger row would carry whatever call happens later.
+        tool_call_id = self._tool_call_id
+        thread = threading.Thread(
+            target=self._execute_background,
+            args=(plan, job, tool_call_id),
+            name=f"loom-plan-{job.job_id}",
+            daemon=True,
+        )
+        thread.start()
+        summary = (
+            f"plan {plan.plan_id} rev {plan.revision} started in the background "
+            f"(job {job.job_id}); poll read_run or read_job for its result"
+        )
+        return ToolResult(
+            ok=True,
+            output=summary,
+            summary=summary,
+            data={
+                "plan_id": plan.plan_id,
+                "revision": plan.revision,
+                "status": "running",
+                "background": True,
+                "job_id": job.job_id,
+            },
+        )
+
+    def _execute_background(
+        self, plan: ExecutionPlan, job: JobRecord, tool_call_id: str | None
+    ) -> None:
+        """Run one saved plan off the agent thread; close the job either way.
+
+        A failure is a job result, not an exception lost on a daemon thread:
+        the wake turn must be able to tell the agent what happened.
+        """
+        jobs = self._jobs
+        if jobs is None:  # pragma: no cover - _start_background refuses this
+            return
+        try:
+            run, interventions = self._service.execute_with_repairs(
+                plan,
+                on_step_done=self._on_step_done,
+                on_intervention=self._on_intervention,
+                tool_call_id=tool_call_id,
+            )
+        except Exception as exc:  # a refused execution is a result, not a crash
+            jobs.finish(job.job_id, exit_code=1, tail=f"plan execution failed: {exc}")
+            return
+        result = self._plan_result(run, interventions)
+        tail = result.output or result.error or ""
+        jobs.finish(job.job_id, exit_code=0 if result.ok else 1, tail=tail)
 
     def _plan_result(self, run: PlanRun, interventions: Sequence[dict]) -> ToolResult:
         """Project one PlanRun into the model-facing result."""

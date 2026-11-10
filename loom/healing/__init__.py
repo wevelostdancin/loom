@@ -3,8 +3,9 @@
 Public API (plan §2 WP4):
 
 - :class:`~loom.healing.strategies.FailureContext` — what went wrong;
-- :class:`~loom.healing.strategies.Strategy` — protocol + built-in
-  OOM / missing-index / version-mismatch strategies;
+- :class:`~loom.healing.strategies.Strategy` — protocol + the built-in OOM
+  strategy (the only failure with a deterministic remedy; everything else is
+  the agent's job — see the module docstring);
 - :class:`~loom.healing.interventions.InterventionType` — the single
   classification source (§2.6 product-plan);
 - :class:`~loom.healing.interventions.Intervention` — one log record.
@@ -21,10 +22,8 @@ from loom.healing.patterns import (
 from loom.healing.strategies import (
     DEFAULT_STRATEGIES,
     FailureContext,
-    MissingIndexStrategy,
     OOMStrategy,
     Strategy,
-    VersionMismatchStrategy,
     build_failure_context,
     describe_request,
     match_strategy,
@@ -36,10 +35,8 @@ __all__ = [
     "FailureContext",
     "Intervention",
     "InterventionType",
-    "MissingIndexStrategy",
     "OOMStrategy",
     "Strategy",
-    "VersionMismatchStrategy",
     "build_failure_context",
     "describe_request",
     "failure_facts",

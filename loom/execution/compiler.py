@@ -30,7 +30,6 @@ from loom.execution.models import (
     seal_plan,
     step_reference,
 )
-from loom.explore.models import ChainSpec
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import PipelineSpec
 from loom.registry.references import PLACEHOLDER_SHA256, ReferenceEntry
@@ -39,7 +38,6 @@ from loom.runner.params import validate_params
 __all__ = [
     "DEFAULT_MEMORY_GB",
     "compile_agent_proposal",
-    "compile_chain",
     "compile_explicit_pipeline",
     "compile_single_pipeline",
     "pipeline_content_hash",
@@ -340,53 +338,6 @@ def _build_step(
         reference_sha256=_step_reference(spec, reference),
         parent_run_id=parent_run_id,
         source=source,
-    )
-
-
-def compile_chain(
-    chain: ChainSpec,
-    registry: RegistryIndex,
-    session_id: str,
-    workspace: str | Path,
-    read_roots: Sequence[str | Path],
-    limits: PlanLimits,
-    *,
-    inputs: Mapping[str, str] | None = None,
-    reference: ReferenceEntry | None = None,
-) -> ExecutionPlan:
-    """Compile an explicit chain; base inputs are merged under each step's own.
-
-    reference is the session's resolved reference entry: a step whose pipeline
-    requires one pins its sha256 in the plan (spec 4.1), so the plan identity and
-    the idempotency key carry the exact digest the run consumed.
-    """
-    ws, roots = _roots(workspace, read_roots)
-    base = _compile_inputs(inputs or {}, workspace=ws, read_roots=roots)
-    steps = tuple(
-        _build_step(
-            step_id=chain_step.id,
-            kind="pipeline",
-            spec=spec,
-            pipeline_hash=_content_hash(spec, registry),
-            needs=chain_step.needs,
-            optional=chain_step.optional,
-            inputs={**base, **dict(chain_step.inputs)},
-            params=chain_step.params,
-            parent_run_id=None,
-            source=None,
-            workspace=ws,
-            read_roots=roots,
-            reference=reference,
-        )
-        for chain_step in chain.steps
-        for spec in (_require_runnable(registry, chain_step.pipeline),)
-    )
-    return seal_plan(
-        session_id=session_id,
-        goal=f"Run chain '{chain.id}'",
-        steps=steps,
-        created_by="chain",
-        limits=limits,
     )
 
 

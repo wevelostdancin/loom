@@ -1,4 +1,4 @@
-"""Self-healing strategies v1 (WP4, plan §2 WP4; §2.6 product-plan).
+"""Deterministic self-healing: only the failures whose remedy is arithmetic.
 
 A strategy recognises one class of pipeline-run failure from a
 :class:`FailureContext` (exit code + tail of the run log + trace rows) and
@@ -6,40 +6,33 @@ returns a *modified copy* of the :class:`~loom.runner.nextflow.
 PipelineRunRequest` (the input request is never mutated); every ``apply``
 logs the before/after change.
 
-A strategy only *describes* an intervention: nothing here starts a process,
-installs a tool or edits a reference. What it produces is a plan a caller can
-execute — an argv list per tool (never a shell string) together with the
-artefact that plan creates — or a conservative parameter delta. v0 only set a
-metadata flag nobody read, so the only intervention that ever changed a run was
-the OOM one; the plan is what makes the rest of the loop real.
+Why the set is this small (T10b). Most bioinformatics failures are semantic:
+a contig called ``chr1`` in the reference and ``1`` in the BAM, a samplesheet
+whose columns disagree with the pipeline, an adapter longer than the reads.
+A log tail does not prove which of those it is, so a "repair" derived from it
+is a guess — and a guessed change costs a full re-run plus an intervention
+record that claims a fix nobody justified. The one remedy that is arithmetic
+rather than biology is memory: the task was killed for exceeding it, so the
+same run with more memory may finish.
 
-Built-in strategies (all ``infrastructural`` except the parametric one — the
-WP5 verdict only lowers for parametric/structural, §2.6):
+- :class:`OOMStrategy` — exit 137 (SIGKILL after the OOM killer) or exit 104
+  (Nextflow killed the task for exceeding its resource limit), or "Killed" /
+  "OOM" / "Cannot allocate memory" / "Java heap space" in the log → double
+  ``memory_gb`` (capped at ``_MAX_MEMORY_GB``) in resources.
 
-- :class:`OOMStrategy` — exit 137 / "Killed" / "OOM" / "Cannot allocate
-  memory" / "Java heap space" → double ``memory_gb`` (capped at
-  ``_MAX_MEMORY_GB``) in resources;
-- :class:`MissingIndexStrategy` — "Reference not found" / "index not found" /
-  a tool's own index command in the log → ``metadata["index_commands"]`` (an
-  argv per tool: ``bwa index``, ``samtools faidx``, ``bowtie2-build``,
-  ``hisat2-build``, ``salmon index``, ``STAR --runMode genomeGenerate``,
-  ``picard CreateSequenceDictionary``) plus ``metadata["index_target"]``, the
-  index artefact the plan writes;
-- :class:`ChromosomeNamingStrategy` — a contig/chromosome naming mismatch
-  (``chr1`` vs ``1``, an accession vs a ``chr`` prefix) →
-  ``metadata["normalize_contigs"]`` = ``{"strategy": "strip_chr_prefix" |
-  "add_chr_prefix", "reason": ...}``;
-- :class:`ParameterAdjustmentStrategy` — the parametric failures (every read
-  filtered away, sort memory exhausted) → ``metadata["param_adjustments"]``
-  with conservative deltas (filters halved, sort memory doubled);
-- :class:`VersionMismatchStrategy` — "version mismatch" / "incompatible" /
-  "Unsupported class file version" → mark the request for pinning the
-  container version (``metadata["pin_container_version"]``).
+Every other failure is answered by the agent: it receives the structured tail
+from :func:`build_failure_payload` (exit code, error class, path to the raw
+log) and proposes a change the review gate can judge. A strategy that cannot
+fix a failure must not leave a marker behind — v0 set metadata flags nobody
+read, and the intervention record then claimed a repair the run never carried.
 
-Container pinning is still only a marker: a pin belongs to the manifest, so the
-strategy names the intent and the review gate writes it. Index building is no
-longer out of scope — the strategy returns the argv plan, while the runner
-keeps being the single launch path.
+``nextflow -resume`` is deliberately not a strategy either. The request model
+carries no resume flag: ``-resume`` is a launch mode of the runner
+(:func:`loom.runner.nextflow.run_pipeline` and ``NextflowStepRunner.run`` take
+it as an argument), and the recovery path decides it from the liveness of the
+previous process (``loom/execution/recovery.py``). A strategy could only set a
+metadata marker the launcher never reads — the exact v0 lie this module
+removes.
 """
 
 from __future__ import annotations
@@ -47,8 +40,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
-import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -62,13 +54,9 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "DEFAULT_STRATEGIES",
-    "ChromosomeNamingStrategy",
     "FailureContext",
-    "MissingIndexStrategy",
     "OOMStrategy",
-    "ParameterAdjustmentStrategy",
     "Strategy",
-    "VersionMismatchStrategy",
     "build_failure_context",
     "build_failure_observation",
     "build_failure_payload",
@@ -85,21 +73,6 @@ _LOG_FILE_NAMES = ("runner.log", ".nextflow.log")
 
 #: Upper bound for OOM-driven memory growth (plan §2 WP4 / T4).
 _MAX_MEMORY_GB = 64
-
-#: Reference file extensions an index plan can name (the log quotes one of these).
-_LOG_FASTA_RE = re.compile(r"(?:[A-Za-z]:)?(?:/[A-Za-z0-9_.@+-]+)+\.(?:fa|fasta|fna)(?:\.gz)?")
-
-#: Nextflow parameter names a resolved reference uses for its FASTA, best first.
-_REFERENCE_PARAMS = ("fasta", "genome", "reference", "ref_fasta", "transcriptome")
-
-#: A contig named with the "chr" prefix ("chr1", "chrX", "chrMT"). The word
-#: "chromosome" must not match, hence the boundary after the short token.
-_CHR_TOKEN_RE = re.compile(r"\bchr[0-9A-Za-z]{1,3}\b", re.IGNORECASE)
-
-#: Defaults used when the request does not declare the parameter to relax.
-_DEFAULT_MIN_LENGTH = 50
-_DEFAULT_MIN_READS = 1000
-_DEFAULT_MAX_MEMORY_MB = 1024
 
 
 @dataclass
@@ -161,9 +134,11 @@ def build_failure_payload(
 
     Dict-level counterpart of :func:`build_failure_observation`: the payload
     contains no log text — the raw log stays on disk and is referenced by
-    path only. ``error_class`` is derived from :func:`match_strategy` (the
-    strategy log patterns), not by parsing the log again. Consumed as
-    ``StageResult.summary`` by the centralized renderer (plan §2.1).
+    path only. ``error_class`` is derived from :func:`match_strategy`, so
+    ``"unknown"`` is the honest answer when no deterministic fix exists: the
+    agent gets the exit code and the path to the log instead of a guessed
+    strategy name. Consumed as ``StageResult.summary`` by the centralized
+    renderer (plan §2.1).
 
     Args:
         failure: Failure context of the failed run (exit code + log tail).
@@ -249,12 +224,15 @@ def intended_request_change(
     change only, so a caller whose plan revision cannot express it can still
     publish a truthful intervention record.
 
+    ``failure`` is passed through to :meth:`Strategy.apply` and kept in the
+    signature because the execution service hands it over; the OOM strategy
+    ignores it, and a log-reading strategy would be the only consumer.
+
     Args:
         strategy: Strategy recognised by :func:`match_strategy`.
         pipeline: Manifest of the failed pipeline.
         params: Parameters the failed run was launched with.
-        failure: Failure context, when the caller still holds it: the log-derived
-            plans (index commands, contig direction) need it.
+        failure: Failure context, when the caller still holds it.
 
     Returns:
         ``(before, after)`` request descriptors.
@@ -275,8 +253,8 @@ class Strategy(Protocol):
     ``matches`` decides from the failure context; ``apply`` returns a
     MODIFIED COPY of the request (never mutates the input) and logs the
     before/after change. ``failure`` is optional so the v0 call sites
-    (``apply(request)``) keep working; a strategy that needs the log to name
-    its plan falls back to the marker-only intent when it is absent.
+    (``apply(request)``) keep working; the OOM strategy ignores it, because a
+    memory kill's exit code already proves the remedy.
     """
 
     name: str
@@ -298,9 +276,14 @@ class OOMStrategy:
     #: Log patterns of an OOM kill (plan §2 WP4).
     PATTERNS = ("Killed", "OOM", "Cannot allocate memory", "Java heap space")
 
+    #: Exit codes that mean "the task was killed for memory": 137 is SIGKILL
+    #: after the OOM killer, 104 is Nextflow's own kill of a task that exceeded
+    #: its resource limit (in practice the memory request).
+    MEMORY_EXIT_CODES = (137, 104)
+
     def matches(self, failure: FailureContext) -> bool:
-        """Exit 137 (SIGKILL) or an OOM pattern in the log tail."""
-        if failure.exit_code == 137:
+        """A memory-kill exit code, or an OOM pattern in the log tail."""
+        if failure.exit_code in self.MEMORY_EXIT_CODES:
             return True
         return any(pattern in failure.stderr_tail for pattern in self.PATTERNS)
 
@@ -325,359 +308,20 @@ class OOMStrategy:
         return dataclasses.replace(request, pipeline=spec)
 
 
-@dataclass(frozen=True)
-class _IndexTool:
-    """One index builder: how to recognise it, run it, and what it writes.
-
-    Attributes:
-        name: Tool name reported in ``index_commands``.
-        patterns: Lowercased log fragments that name this tool's index build.
-        suffix: Appended to the reference path to name the index artefact.
-        argv: Builds the argument vector from ``(reference, target)`` — argv
-            only, so a path with a space is never re-parsed by a shell.
-
-    """
-
-    name: str
-    patterns: tuple[str, ...]
-    suffix: str
-    argv: Callable[[str, str], list[str]]
-
-
-def _bwa_argv(reference: str, _target: str) -> list[str]:
-    """``bwa index`` argv (writes <reference>.{amb,ann,bwt,pac,sa})."""
-    return ["index", reference]
-
-
-def _samtools_argv(reference: str, _target: str) -> list[str]:
-    """``samtools faidx`` argv (writes <reference>.fai)."""
-    return ["faidx", reference]
-
-
-def _bowtie2_argv(reference: str, _target: str) -> list[str]:
-    """``bowtie2-build`` argv: the reference doubles as the index prefix."""
-    return ["-f", reference, reference]
-
-
-def _hisat2_argv(reference: str, _target: str) -> list[str]:
-    """``hisat2-build`` argv: the reference doubles as the index prefix."""
-    return ["-p", "1", reference, reference]
-
-
-def _salmon_argv(reference: str, target: str) -> list[str]:
-    """``salmon index`` argv: a transcriptome FASTA into an index directory."""
-    return ["index", "-t", reference, "-i", target]
-
-
-def _star_argv(reference: str, target: str) -> list[str]:
-    """``STAR --runMode genomeGenerate`` argv into a genome directory."""
-    return [
-        "--runMode",
-        "genomeGenerate",
-        "--runThreadN",
-        "1",
-        "--genomeDir",
-        target,
-        "--genomeFastaFiles",
-        reference,
-    ]
-
-
-def _picard_argv(reference: str, target: str) -> list[str]:
-    """``picard CreateSequenceDictionary`` argv (writes <reference>.dict)."""
-    return ["CreateSequenceDictionary", f"R={reference}", f"O={target}"]
-
-
-#: Index builders in detection order: the first tool the log names wins, so the
-#: plan stays deterministic when a log quotes more than one tool.
-_INDEX_TOOLS: tuple[_IndexTool, ...] = (
-    _IndexTool("bwa", ("bwa index", "bwa_index", "bwa-mem2 index"), ".bwt", _bwa_argv),
-    _IndexTool("samtools", ("samtools faidx", ".fai"), ".fai", _samtools_argv),
-    _IndexTool("bowtie2-build", ("bowtie2-build",), ".1.bt2", _bowtie2_argv),
-    _IndexTool("hisat2-build", ("hisat2-build",), ".1.ht2", _hisat2_argv),
-    _IndexTool("salmon", ("salmon index",), ".salmon_index", _salmon_argv),
-    _IndexTool("STAR", ("genomegenerate", "star --runmode"), ".star_index", _star_argv),
-    _IndexTool("picard", ("createsequencedictionary",), ".dict", _picard_argv),
-)
-
-
-def _index_tool(failure: FailureContext | None) -> _IndexTool | None:
-    """The index builder the log names, or ``None`` when it names no tool."""
-    if failure is None:
-        return None
-    tail = failure.stderr_tail.lower()
-    return next(
-        (tool for tool in _INDEX_TOOLS if any(pattern in tail for pattern in tool.patterns)),
-        None,
-    )
-
-
-def _reference_path(request: PipelineRunRequest, failure: FailureContext | None) -> str | None:
-    """The reference file the plan should index, or ``None`` when unnamed.
-
-    Order: the path the failure log quotes (the run was working with it), then
-    the resolved reference of the request (its Nextflow params carry absolute
-    paths), then a path the caller stored in metadata. A path is never invented:
-    an index command without its input is a command nobody can run.
-    """
-    if failure is not None:
-        match = _LOG_FASTA_RE.search(failure.stderr_tail)
-        if match is not None:
-            return match.group(0)
-    reference = request.reference
-    if reference is not None:
-        for name in _REFERENCE_PARAMS:
-            value = reference.params.get(name)
-            if value:
-                return str(value)
-        for value in reference.params.values():
-            if value:
-                return str(value)
-    stored = request.metadata.get("reference_path")
-    return str(stored) if stored else None
-
-
-class MissingIndexStrategy:
-    """Missing reference index → an explicit argv build plan (WP4)."""
-
-    name = "missing_index"
-    intervention_type = InterventionType.INFRASTRUCTURAL
-
-    #: Log patterns of a missing index (plan §2 WP4); matched case-insensitively.
-    #: The bare word "index" is deliberately excluded (T4): it matches unrelated
-    #: logs (e.g. "column index out of range") and caused false interventions.
-    # "no such file or directory" is deliberately NOT here: it is the generic
-    # text of any missing path (the most common failure of all), so matching it
-    # burned a full pipeline re-run on a typo in an input path (audit T4).
-    PATTERNS = (
-        "reference not found",
-        "index not found",
-        "bwa index",
-        "bowtie2-build",
-        "salmon index",
-        "samtools faidx",
-        "hisat2-build",
-        "genomegenerate",
-        "createsequencedictionary",
-    )
-
-    def matches(self, failure: FailureContext) -> bool:
-        """Any index-related pattern in the (lowercased) log tail."""
-        tail = failure.stderr_tail.lower()
-        return any(pattern in tail for pattern in self.PATTERNS)
-
-    def apply(
-        self, request: PipelineRunRequest, failure: FailureContext | None = None
-    ) -> PipelineRunRequest:
-        """Plan the index build on a copy of the request.
-
-        The plan is ``{"tool": ..., "args": [...]}`` per command — argv, not a
-        shell line — plus the artefact it writes. When the log names no tool, or
-        nothing names the reference, only the v0 marker is kept: an invented
-        command would be worse than an honest "an index is missing".
-        """
-        metadata: dict[str, Any] = {**request.metadata, "build_index": True}
-        reference = _reference_path(request, failure)
-        tool = _index_tool(failure)
-        if tool is not None and reference is not None:
-            target = f"{reference}{tool.suffix}"
-            metadata["index_commands"] = [{"tool": tool.name, "args": tool.argv(reference, target)}]
-            metadata["index_target"] = target
-        logger.info(
-            "healing strategy 'missing_index': index plan=%s target=%s (before metadata=%s)",
-            metadata.get("index_commands"),
-            metadata.get("index_target"),
-            request.metadata,
-        )
-        return dataclasses.replace(request, metadata=metadata)
-
-
-class ChromosomeNamingStrategy:
-    """Contig/chromosome naming mismatch → a normalisation intent (WP4)."""
-
-    name = "chromosome_naming"
-    intervention_type = InterventionType.INFRASTRUCTURAL
-
-    #: Markers that name a contig identity mismatch on their own.
-    PATTERNS = (
-        "not found in the sequence dictionary",
-        "chromosome not found",
-        "contig not found",
-        "no sequences found",
-        "different number of sequences",
-    )
-    #: Weak markers: they also appear in ordinary logs ("12000 contigs
-    #: assembled"), so they count only next to a word that says the names
-    #: disagreed — the same lesson audit T4 taught about the bare word "index".
-    WEAK_PATTERNS = ("sequence name", "contig")
-    WEAK_COMPANIONS = (
-        "not found",
-        "mismatch",
-        "different",
-        "dictionary",
-        "does not exist",
-        "missing",
-    )
-
-    def matches(self, failure: FailureContext) -> bool:
-        """A naming marker, or a weak marker next to a disagreement word."""
-        tail = failure.stderr_tail.lower()
-        if any(pattern in tail for pattern in self.PATTERNS):
-            return True
-        return any(
-            weak in tail and any(companion in tail for companion in self.WEAK_COMPANIONS)
-            for weak in self.WEAK_PATTERNS
-        )
-
-    def apply(
-        self, request: PipelineRunRequest, failure: FailureContext | None = None
-    ) -> PipelineRunRequest:
-        """Name the normalisation direction on a copy of the request.
-
-        The direction is read from the log: a log that quotes a chr-prefixed
-        contig means the reference/header has to gain the prefix, while a log
-        that quotes a bare contig means the "chr" prefix has to be stripped.
-        """
-        strategy, reason = _contig_direction(failure)
-        plan = {"strategy": strategy, "reason": reason}
-        logger.info(
-            "healing strategy 'chromosome_naming': normalize_contigs=%s (before metadata=%s)",
-            plan,
-            request.metadata,
-        )
-        return dataclasses.replace(
-            request,
-            metadata={**request.metadata, "normalize_contigs": plan},
-        )
-
-
-def _contig_direction(failure: FailureContext | None) -> tuple[str, str]:
-    """``(strategy, reason)`` for the contig normalisation the log implies."""
-    tail = failure.stderr_tail if failure is not None else ""
-    lowered = tail.lower()
-    marker = next(
-        (pattern for pattern in ChromosomeNamingStrategy.PATTERNS if pattern in lowered), ""
-    )
-    if not marker:
-        marker = next(
-            (weak for weak in ChromosomeNamingStrategy.WEAK_PATTERNS if weak in lowered), ""
-        )
-    evidence = f"the log matches {marker!r}" if marker else "the log carries no marker"
-    if _CHR_TOKEN_RE.search(tail):
-        return "add_chr_prefix", (
-            f"{evidence} and quotes a chr-prefixed contig; the reference/header must"
-            " gain the 'chr' prefix"
-        )
-    return "strip_chr_prefix", (
-        f"{evidence} and quotes no chr-prefixed contig; the reference names are bare"
-        " accessions/numbers, so the 'chr' prefix is stripped"
-    )
-
-
-class ParameterAdjustmentStrategy:
-    """Parametric failure → conservative parameter deltas (WP4)."""
-
-    name = "parameter_adjustment"
-    intervention_type = InterventionType.PARAMETRIC
-
-    #: Log patterns of a parametric failure; matched case-insensitively.
-    PATTERNS = (
-        "minimum read length",
-        "too few reads",
-        "no reads left",
-        "not enough reads",
-        "min-length",
-        "min_length",
-        "out of memory for sorting",
-        "max_memory",
-        "sorted too large",
-    )
-
-    def matches(self, failure: FailureContext) -> bool:
-        """Any parametric-failure pattern in the (lowercased) log tail."""
-        tail = failure.stderr_tail.lower()
-        return any(pattern in tail for pattern in self.PATTERNS)
-
-    def apply(
-        self, request: PipelineRunRequest, failure: FailureContext | None = None
-    ) -> PipelineRunRequest:
-        """Lower the read filters and raise the sort memory on a copy.
-
-        ``apply`` gets no failure from the v0 call sites, so it states the whole
-        conservative delta of this failure class: each filter is halved and the
-        sort memory doubled, from the value the request declares or from the
-        documented default. Every value only relaxes the run; none can make a
-        result look better than it is.
-        """
-        params = request.params
-        adjustments = {
-            "min_length": max(1, _int_param(params, "min_length", _DEFAULT_MIN_LENGTH) // 2),
-            "min_reads": max(1, _int_param(params, "min_reads", _DEFAULT_MIN_READS) // 2),
-            "max_memory": _int_param(params, "max_memory", _DEFAULT_MAX_MEMORY_MB) * 2,
-        }
-        logger.info(
-            "healing strategy 'parameter_adjustment': param_adjustments=%s (before params=%s)",
-            adjustments,
-            dict(params),
-        )
-        return dataclasses.replace(
-            request,
-            metadata={**request.metadata, "param_adjustments": adjustments},
-        )
-
-
-def _int_param(params: Mapping[str, Any], name: str, default: int) -> int:
-    """``params[name]`` as an int, or the default when absent or not numeric."""
-    raw = params.get(name, default)
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return default
-
-
-class VersionMismatchStrategy:
-    """Tool/container version mismatch → mark for version pinning (WP4)."""
-
-    name = "version_mismatch"
-    intervention_type = InterventionType.INFRASTRUCTURAL
-
-    #: Log patterns of a version mismatch (plan §2 WP4); case-insensitive.
-    PATTERNS = ("version mismatch", "incompatible", "unsupported class file version")
-
-    def matches(self, failure: FailureContext) -> bool:
-        """Any version-mismatch pattern in the (lowercased) log tail."""
-        tail = failure.stderr_tail.lower()
-        return any(pattern in tail for pattern in self.PATTERNS)
-
-    def apply(
-        self, request: PipelineRunRequest, failure: FailureContext | None = None
-    ) -> PipelineRunRequest:
-        """Mark the request for pinning the container version (marker only)."""
-        logger.info(
-            "healing strategy 'version_mismatch': marking request for container "
-            "version pinning (before metadata=%s)",
-            request.metadata,
-        )
-        return dataclasses.replace(
-            request,
-            metadata={**request.metadata, "pin_container_version": True},
-        )
-
-
-#: Strategy loop order (WP4): OOM first (exit code is the strongest signal),
-#: then the missing index, then the naming mismatch, then the parametric class,
-#: and version mismatch last (the weakest, most generic marker).
-DEFAULT_STRATEGIES: tuple[Strategy, ...] = (
-    OOMStrategy(),
-    MissingIndexStrategy(),
-    ChromosomeNamingStrategy(),
-    ParameterAdjustmentStrategy(),
-    VersionMismatchStrategy(),
-)
+#: Strategy loop order (WP4): OOM only. A second deterministic strategy would
+#: have to prove its remedy from the log tail; the semantic failures (contig
+#: names, samplesheet layout, adapter length) cannot be proven that way and go
+#: to the agent instead.
+DEFAULT_STRATEGIES: tuple[Strategy, ...] = (OOMStrategy(),)
 
 
 def match_strategy(
     failure: FailureContext, strategies: tuple[Strategy, ...] = DEFAULT_STRATEGIES
 ) -> Strategy | None:
-    """First strategy matching the failure, or ``None`` (WP4 loop step)."""
+    """First strategy matching the failure, or ``None`` (WP4 loop step).
+
+    ``None`` is a normal outcome, not an error: the failure has no
+    deterministic remedy, and the caller hands the structured tail to the agent
+    (:func:`build_failure_payload`).
+    """
     return next((strategy for strategy in strategies if strategy.matches(failure)), None)

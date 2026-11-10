@@ -1,0 +1,19 @@
+{
+  "expression_rows": 40,
+  "annotation_rows": 36,
+  "versioned_expression_rows": 30,
+  "annotation_versioned_rows": 0,
+  "naive_matched_rows": 2,
+  "naive_lost_fraction": 0.95,
+  "normalized_matched_rows": 32,
+  "truly_missing_ids": [
+    "ENSG00000000031",
+    "ENSG00000000032",
+    "ENSG00000000033",
+    "ENSG00000000034",
+    "ENSG00000000035",
+    "ENSG00000000036",
+    "ENSG00000000037",
+    "ENSG00000000038"
+  ]
+}

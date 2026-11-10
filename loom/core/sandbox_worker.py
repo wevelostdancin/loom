@@ -28,7 +28,10 @@ from typing import Any
 MAX_OUTPUT_CHARS = 10_000
 _STDOUT_CAP_CHARS = MAX_OUTPUT_CHARS * 4
 
-_BLOCKED_EVENTS = frozenset(
+#: Audit events that start a process or signal one. This is the Python-level
+#: process block: without an OS boundary it is the only thing between
+#: model-written code and the host, so it is relaxed only in native mode.
+_PROCESS_EVENTS = frozenset(
     {
         "subprocess.Popen",
         "os.system",
@@ -50,9 +53,19 @@ _BLOCKED_EVENTS = frozenset(
         "os.forkpty",
         "os.kill",
         "os.killpg",
-        "ctypes.dlopen",
-        "ctypes.dlsym",
-        "ctypes.call_function",
+    }
+)
+
+#: Audit events that load or call native code. A C extension walks straight
+#: past every Python-level check, so blocking it here only works while the
+#: interpreter itself is the boundary (no wrapper, no container).
+_NATIVE_EVENTS = frozenset({"ctypes.dlopen", "ctypes.dlsym", "ctypes.call_function"})
+
+#: Network audit events. Never relaxed: an OS wrapper denies the network as
+#: well, but two independent layers cost nothing and a forgotten rule is a
+#: silent hole (the wrapper profile is configuration, not a proof).
+_NET_EVENTS = frozenset(
+    {
         "socket.__new__",
         "socket.connect",
         "socket.bind",
@@ -65,6 +78,8 @@ _BLOCKED_EVENTS = frozenset(
         "telnetlib.Telnet.open",
     }
 )
+
+_BLOCKED_EVENTS = _PROCESS_EVENTS | _NATIVE_EVENTS | _NET_EVENTS
 
 _BLOCKED_MODULES = frozenset(
     {
@@ -79,6 +94,33 @@ _BLOCKED_MODULES = frozenset(
         "asyncio",
     }
 )
+
+#: Module roots native mode releases: the OS boundary already contains the
+#: processes they spawn. concurrent.futures is absent on purpose — it is not
+#: blocked in the first place, and a thread pool needs no relaxation.
+_NATIVE_MODULES = frozenset({"multiprocessing", "asyncio"})
+
+
+def _blocked_sets(native: bool) -> tuple[frozenset[str], frozenset[str]]:
+    """The audit events and module roots this worker refuses.
+
+    The split is the whole point of the native mode. Without an OS boundary
+    the audit hook is the only layer between model-written code and the host,
+    so process creation, native calls and the network stack are refused. With
+    one (a container, or sandbox-exec/bwrap around the worker) the kernel
+    contains the child, and the Python-level block would only break the
+    scientific stack: joblib, asyncio-based clients and R bindings fork on
+    their own. The network and the file rules are never relaxed.
+
+    Pure and total, so the mode can be tested without starting a worker.
+    """
+    if not native:
+        return _BLOCKED_EVENTS, _BLOCKED_MODULES
+    return (
+        _BLOCKED_EVENTS - _PROCESS_EVENTS - _NATIVE_EVENTS,
+        _BLOCKED_MODULES - _NATIVE_MODULES,
+    )
+
 
 _SECRET_NAMES = frozenset({".env", ".env.local", ".env.production", "id_rsa", "id_ed25519"})
 
@@ -286,25 +328,28 @@ def _importer_is_library() -> bool:
     return True
 
 
-def _purge_blocked_modules() -> None:
+def _purge_blocked_modules(blocked: frozenset[str] = _BLOCKED_MODULES) -> None:
     """Drop blocked modules the preload pulled in transitively.
 
     The audit hook only fires on imports that miss the cache, so a cached
     ``multiprocessing``/``urllib`` would make ``import multiprocessing`` succeed
     for user code. Installed library code may re-import them lazily
     (:func:`_importer_is_library`); user code cannot (:func:`_install_import_gate`).
+    ``blocked`` is the mode's set (:func:`_blocked_sets`): in native mode
+    ``multiprocessing``/``asyncio`` are allowed and must stay cached.
     """
-    for name in [name for name in sys.modules if name.split(".")[0] in _BLOCKED_MODULES]:
+    for name in [name for name in sys.modules if name.split(".")[0] in blocked]:
         del sys.modules[name]
 
 
-def _install_import_gate() -> None:
+def _install_import_gate(blocked: frozenset[str] = _BLOCKED_MODULES) -> None:
     """Keep the module block honest when a library re-imports a blocked module.
 
     After a preloaded package lazily imports ``multiprocessing``, the module is
     cached again and ``import multiprocessing`` would be a cache hit that never
     reaches the audit hook. Every ``import`` statement goes through
     ``builtins.__import__``, so the same rule is applied there as well.
+    ``blocked`` is the mode's set, so the gate and the hook never disagree.
     """
     import builtins
 
@@ -318,7 +363,7 @@ def _install_import_gate() -> None:
         level: int = 0,
     ) -> Any:
         top = str(name).split(".", 1)[0]
-        if level == 0 and top in _BLOCKED_MODULES and not _importer_is_library():
+        if level == 0 and top in blocked and not _importer_is_library():
             raise PermissionError(f"sandbox: module is blocked: {top}")
         return real_import(name, globals, locals, fromlist, level)
 
@@ -367,13 +412,24 @@ class _Policy:
             raise PermissionError(f"sandbox: read outside the allowed roots: {path}")
 
 
-def _make_audit_hook(policy: _Policy) -> Callable[[str, tuple[Any, ...]], None]:
+def _make_audit_hook(
+    policy: _Policy,
+    blocked_events: frozenset[str] = _BLOCKED_EVENTS,
+    blocked_modules: frozenset[str] = _BLOCKED_MODULES,
+) -> Callable[[str, tuple[Any, ...]], None]:
+    """The hook that enforces the mode's blocks for user code.
+
+    The sets are arguments rather than globals so the native decision is made
+    once, in :func:`main`, and every layer of the worker (hook, import gate,
+    cache purge) is guaranteed to use the same answer.
+    """
+
     def hook(event: str, args: tuple[Any, ...]) -> None:
-        if event in _BLOCKED_EVENTS:
+        if event in blocked_events:
             raise PermissionError(f"sandbox: operation is blocked: {event}")
         if event == "import":
             name = str(args[0]).split(".", 1)[0]
-            if name in _BLOCKED_MODULES and not _importer_is_library():
+            if name in blocked_modules and not _importer_is_library():
                 raise PermissionError(f"sandbox: module is blocked: {name}")
             return
         if event == "open":
@@ -461,7 +517,9 @@ def _respond(stream: Any, payload: dict[str, Any]) -> None:
     stream.flush()
 
 
-def _preload_scientific_stack(packages: tuple[str, ...]) -> None:
+def _preload_scientific_stack(
+    packages: tuple[str, ...], blocked: frozenset[str] = _BLOCKED_MODULES
+) -> None:
     """Import C-extension libraries before the audit hook is installed.
 
     Their extension modules legitimately call ctypes.dlopen; importing them
@@ -479,13 +537,37 @@ def _preload_scientific_stack(packages: tuple[str, ...]) -> None:
     # (scikit-learn → multiprocessing/asyncio, seaborn → urllib). Dropping the
     # cache entries keeps the module block honest for user code; installed
     # library code may import them again lazily, user code may not.
-    _purge_blocked_modules()
+    _purge_blocked_modules(blocked)
+
+
+#: Environment mirror of the --native flag: the process backend sets it from
+#: the resolved policy, so a policy that answers "auto" through the wrapper
+#: probe needs no argv change.
+_NATIVE_ENV = "LOOM_SANDBOX_NATIVE_EXTENSIONS"
+
+#: Argv flag for an explicit native decision (see loom.core.sandbox).
+_NATIVE_FLAG = "--native"
+
+
+def _native_requested() -> bool:
+    """Whether the parent asked for native extensions.
+
+    Two spellings because the flag belongs to the command line and the
+    variable to the process environment: the process backend can use either
+    (it sets both), while a launcher that builds its own argv (the container
+    backend) can pass one without touching the other.
+    """
+    if _NATIVE_FLAG in sys.argv:
+        return True
+    return os.environ.get(_NATIVE_ENV, "") == "1"
 
 
 def main() -> None:
     if len(sys.argv) < 2:
         raise SystemExit("sandbox worker: missing config path")
     config = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    native = _native_requested()
+    blocked_events, blocked_modules = _blocked_sets(native)
     _limit_resources(config)
     policy = _Policy(config)
 
@@ -500,9 +582,9 @@ def main() -> None:
     # user code cannot run ahead of the environment it was promised.
     _respond(responses, {"ready": True, "pid": os.getpid()})
     _install_module_recorder()
-    _preload_scientific_stack(tuple(config.get("packages") or ()))
-    _install_import_gate()
-    sys.addaudithook(_make_audit_hook(policy))
+    _preload_scientific_stack(tuple(config.get("packages") or ()), blocked_modules)
+    _install_import_gate(blocked_modules)
+    sys.addaudithook(_make_audit_hook(policy, blocked_events, blocked_modules))
     os.chdir(policy.workspace)
     _respond(responses, {"preloaded": True})
 
@@ -519,7 +601,7 @@ def main() -> None:
         code = str(message.get("code") or "")
         # Each execution starts without blocked modules in the cache, so user
         # code never gets a cache hit for one a previous execution left behind.
-        _purge_blocked_modules()
+        _purge_blocked_modules(blocked_modules)
         stdout = _CappedBuffer()
         stderr = _CappedBuffer()
         error: str | None = None

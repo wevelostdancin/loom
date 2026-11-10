@@ -29,9 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from loom.execution.compiler import (
-    _validated_params,
     compile_agent_proposal,
-    compile_chain,
     compile_single_pipeline,
     validate_plan,
 )
@@ -254,22 +252,6 @@ class PlanService:
         ]
 
     # -- compile -------------------------------------------------------------
-
-    def compile_chain(
-        self, chain: Any, *, inputs: Mapping[str, str] | None = None
-    ) -> ExecutionPlan:
-        """Compile an explicit chain into this session next revision."""
-        plan = compile_chain(
-            chain,
-            self._registry,
-            self._session_id,
-            self._workspace,
-            self._read_roots,
-            self._limits,
-            inputs=inputs,
-            reference=self._needed_session_entry([step.pipeline for step in chain.steps]),
-        )
-        return self._at_revision(plan, self.next_revision())
 
     def compile_single(
         self,
@@ -963,11 +945,10 @@ class PlanService:
             # revision.
             logger.debug("healing delta unavailable", exc_info=True)
             return unchanged
-        return (
-            self._healed_resources(step, after, memory_budget_gb),
-            self._adjusted_params(step, after),
-            _index_pre_commands(after),
-        )
+        # The only deterministic repair left is OOM: it changes resources and
+        # nothing else. Parameter and index deltas belonged to the removed
+        # strategies, so the manifest's params and pre-commands stand.
+        return self._healed_resources(step, after, memory_budget_gb), dict(step.params), ()
 
     def _healed_resources(
         self, step: PlanStep, after: Mapping[str, Any], memory_budget_gb: float
@@ -987,37 +968,6 @@ class PlanService:
         if capped <= step.resources.memory_gb:
             return step.resources
         return ResourceRequest(memory_gb=capped, measured=False)
-
-    def _adjusted_params(self, step: PlanStep, after: Mapping[str, Any]) -> dict[str, ScalarParam]:
-        """The step's params with the strategy's parameter delta applied.
-
-        A parameter the manifest does not declare is skipped: the manifest is
-        the contract, and a repair that silently extended it would launch with
-        a value the pipeline never modelled. A value the schema refuses (type,
-        range) is skipped for the same reason, one parameter at a time, so a
-        partially applicable delta still relaxes what it can.
-        """
-        adjustments = (after.get("metadata") or {}).get("param_adjustments")
-        if not isinstance(adjustments, Mapping):
-            return dict(step.params)
-        spec = self._spec_for(step)
-        if spec is None:
-            return dict(step.params)
-        declared = {parameter.name for parameter in spec.parameters}
-        params = dict(step.params)
-        for name, value in adjustments.items():
-            if name not in declared or not isinstance(value, (bool, int, float, str)):
-                continue
-            try:
-                params = _validated_params(spec, {**params, name: value})
-            except ValueError:
-                logger.info(
-                    "session %s: healing parameter %r=%r is refused by the manifest; skipped",
-                    self._session_id,
-                    name,
-                    value,
-                )
-        return params
 
     def _failure_for(self, step_run: StepRun | None) -> Any:
         """The failure context of one failed step run, or None without a work dir.
@@ -1143,32 +1093,6 @@ def _carries_change(step: PlanStep, repaired: PlanStep) -> bool:
         or repaired.pre_commands != step.pre_commands
         or repaired.resources != step.resources
     )
-
-
-def _index_pre_commands(after: Mapping[str, Any]) -> tuple[tuple[str, ...], ...]:
-    """The index build plan a strategy proposed, as argv pre-commands.
-
-    A malformed plan yields no command at all: an invented or half-parsed
-    build would run a tool nobody asked for, which is worse than a repair that
-    admits it cannot prepare the index.
-    """
-    planned = (after.get("metadata") or {}).get("index_commands")
-    if not isinstance(planned, list):
-        return ()
-    commands: list[tuple[str, ...]] = []
-    for item in planned:
-        if not isinstance(item, Mapping):
-            return ()
-        tool = item.get("tool")
-        arguments = item.get("args")
-        if not isinstance(tool, str) or not tool:
-            return ()
-        if not isinstance(arguments, list):
-            return ()
-        if not all(isinstance(argument, str) and argument for argument in arguments):
-            return ()
-        commands.append((tool, *arguments))
-    return tuple(commands)
 
 
 def _record_step_run_plain(record: RunRecord, optional: bool) -> StepRun:

@@ -289,7 +289,7 @@ class TestEndToEnd:
             store.add_artifact(session_id, "report", report)
             return ProvenanceResult(crate_key=crate, report_key=report)
 
-        monkeypatch.setattr("loom.server.runner_service.finalize_provenance", fake_finalize)
+        monkeypatch.setattr("loom.server.manifest_driver.finalize_provenance", fake_finalize)
         store.create_session(
             session_id,
             source="interactive",

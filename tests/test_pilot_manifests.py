@@ -7,11 +7,10 @@ from pathlib import Path
 import pytest
 import yaml
 
-from loom.chains.loader import load_chain
-from loom.chains.pack import load_pack
 from loom.registry.enums import AnalysisType
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import PipelineSpec
+from loom.registry.pack import load_pack
 
 REPO = Path(__file__).resolve().parents[1]
 PILOT_PIPELINES = ("bacass", "funcscan", "mlst")
@@ -72,13 +71,3 @@ def test_pack_rejects_a_bad_hash(tmp_path) -> None:
 
     with pytest.raises(ValueError, match="sha256"):
         load_pack(path)
-
-
-def test_ecoli_chain_matches_the_pilot_definition() -> None:
-    chain = load_chain(REPO / "pipelines" / "chains" / "ecoli_wgs.yaml")
-
-    assert chain.id == "ecoli_wgs"
-    assert chain.data_kind.value == "wgs"
-    assert [step.pipeline for step in chain.steps] == ["bacass", "mlst", "funcscan"]
-    assert chain.steps[1].inputs["assembly"] == "$steps.assemble.assembly"
-    assert chain.steps[2].optional is True

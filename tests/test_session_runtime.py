@@ -30,11 +30,6 @@ def test_an_explicit_pipeline_is_a_planned_session(tmp_path) -> None:
     assert SessionRunnerService._planned_session({"analysis_yaml": manifest}) is True
 
 
-def test_a_chain_is_a_planned_session(tmp_path) -> None:
-    manifest = "schema_version: 1\nchain: demo\nsession: s\ninputs: {}\nfollow_up: null\n"
-    assert SessionRunnerService._planned_session({"analysis_yaml": manifest}) is True
-
-
 def test_a_pipeline_null_manifest_is_a_conversation(tmp_path) -> None:
     manifest = analysis_yaml(None, session="s", pipeline="")
     assert SessionRunnerService._planned_session({"analysis_yaml": manifest}) is False

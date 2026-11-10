@@ -20,7 +20,6 @@ from pydantic import ValidationError
 from loom.core.config import NextflowConfig
 from loom.execution.compiler import (
     compile_agent_proposal,
-    compile_chain,
     compile_explicit_pipeline,
     compile_single_pipeline,
     pipeline_content_hash,
@@ -46,7 +45,6 @@ from loom.execution.models import (
 )
 from loom.execution.nextflow_runner import NextflowStepRunner, _script_pipeline
 from loom.execution.service import PlanService
-from loom.explore.models import ChainSpec, ChainStep, DataKind
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import PipelineSpec
 from loom.registry.references import ReferenceEntry
@@ -149,10 +147,6 @@ def limits() -> PlanLimits:
     return PlanLimits(max_parallel=2, memory_budget_gb=4.0)
 
 
-def _chain(*steps: ChainStep) -> ChainSpec:
-    return ChainSpec(id="demo-chain", data_kind=DataKind.WGS, steps=list(steps))
-
-
 def _proposal(
     *steps: ProposalStep,
     goal: str = "analyse the demo data",
@@ -222,93 +216,6 @@ def test_output_contract_matches_are_sorted_with_a_canonical_first(tmp_path: Pat
     matches = contract.resolve_matches(work_dir)
     assert [path.name for path in matches] == ["a.tsv", "b.tsv"]
     assert matches[0] == (results / "a.tsv").resolve()
-
-
-# --------------------------------------------------------------------------
-# compile_chain: resolution, inheritance and validation
-# --------------------------------------------------------------------------
-
-
-def test_compile_chain_resolves_inputs_and_inherits_contracts(
-    registry: RegistryIndex, workspace: Path, limits: PlanLimits
-) -> None:
-    (workspace / "reads.fastq").write_text("ACGT")
-    chain = _chain(
-        ChainStep(
-            id="trim",
-            pipeline="demo",
-            params={"min_quality": 30},
-            inputs={"fastq": "reads.fastq"},
-        ),
-        ChainStep(
-            id="qc",
-            pipeline="other",
-            needs=["trim"],
-            optional=True,
-            inputs={"counts": "$steps.trim.summary"},
-        ),
-    )
-
-    plan = compile_chain(chain, registry, "sess-1", workspace, (), limits)
-
-    assert [step.id for step in plan.steps] == ["trim", "qc"]
-    assert plan.steps[0].inputs == {"fastq": str((workspace / "reads.fastq").resolve())}
-    assert plan.steps[0].params == {"min_quality": 30}
-    assert plan.steps[0].outputs == (
-        OutputContract(name="summary", glob="results/summary.tsv", kind="file", min_bytes=1),
-    )
-    assert plan.steps[0].resources == ResourceRequest(memory_gb=1.0, measured=False)
-    assert plan.steps[1].inputs == {"counts": "$steps.trim.summary"}
-    assert plan.steps[1].needs == ("trim",)
-    assert plan.steps[1].optional is True
-    assert plan.session_id == "sess-1"
-    assert plan.created_by == "chain"
-    assert plan.revision == 1
-    assert plan.limits == limits
-    assert PLAN_ID.match(plan.plan_id)
-    assert SHA256.match(plan.plan_hash)
-    assert validate_plan(plan, registry, workspace, ()) is None
-
-
-def test_compile_chain_normalizes_params_and_data_dir_placeholder(
-    registry: RegistryIndex, workspace: Path, limits: PlanLimits
-) -> None:
-    (workspace / "reads.fastq").write_text("ACGT")
-    chain = _chain(
-        ChainStep(id="trim", pipeline="demo", inputs={"fastq": "{data_dir}/reads.fastq"})
-    )
-
-    plan = compile_chain(chain, registry, "sess-1", workspace, (), limits)
-
-    assert plan.steps[0].params == {"min_quality": 20}
-    assert plan.steps[0].inputs == {"fastq": str((workspace / "reads.fastq").resolve())}
-
-
-def test_compile_chain_carries_base_inputs(
-    registry: RegistryIndex, workspace: Path, limits: PlanLimits
-) -> None:
-    (workspace / "reads.fastq").write_text("ACGT")
-    (workspace / "extra.fastq").write_text("ACGT")
-    chain = _chain(
-        ChainStep(id="trim", pipeline="demo", inputs={"fastq": "extra.fastq"}),
-        ChainStep(id="qc", pipeline="other"),
-    )
-
-    plan = compile_chain(
-        chain,
-        registry,
-        "sess-1",
-        workspace,
-        (),
-        limits,
-        inputs={"reads": "reads.fastq"},
-    )
-
-    assert plan.steps[0].inputs == {
-        "reads": str((workspace / "reads.fastq").resolve()),
-        "fastq": str((workspace / "extra.fastq").resolve()),
-    }
-    assert plan.steps[1].inputs == {"reads": str((workspace / "reads.fastq").resolve())}
 
 
 def test_duplicate_step_ids_are_rejected(
@@ -672,26 +579,29 @@ def test_real_trim_pipeline_compiles_a_directory_output(
 # --------------------------------------------------------------------------
 
 
-def _input_chain(workspace: Path, *, quality: int = 30) -> ChainSpec:
-    (workspace / "reads.fastq").write_text("ACGT")
-    return _chain(
-        ChainStep(
+def _input_proposal(*, quality: int = 30, extra: bool = False) -> PlanProposal:
+    steps = [
+        ProposalStep(
             id="trim",
             pipeline="demo",
             params={"min_quality": quality},
             inputs={"fastq": "reads.fastq"},
         ),
-        ChainStep(id="qc", pipeline="other", needs=["trim"]),
-    )
+        ProposalStep(id="qc", pipeline="other", needs=("trim",)),
+    ]
+    if extra:
+        steps.append(ProposalStep(id="extra", pipeline="demo", needs=("qc",)))
+    return _proposal(*steps)
 
 
 def test_recompiling_identical_logic_yields_the_same_plan_id(
     registry: RegistryIndex, workspace: Path, limits: PlanLimits
 ) -> None:
-    chain = _input_chain(workspace)
+    (workspace / "reads.fastq").write_text("ACGT")
+    proposal = _input_proposal()
 
-    first = compile_chain(chain, registry, "sess-1", workspace, (), limits)
-    second = compile_chain(chain, registry, "sess-1", workspace, (), limits)
+    first = compile_agent_proposal(proposal, registry, "sess-1", workspace, (), limits)
+    second = compile_agent_proposal(proposal, registry, "sess-1", workspace, (), limits)
 
     assert first.plan_id == second.plan_id
     assert first.plan_hash == second.plan_hash
@@ -700,21 +610,14 @@ def test_recompiling_identical_logic_yields_the_same_plan_id(
 def test_changed_steps_yield_a_new_plan_id(
     registry: RegistryIndex, workspace: Path, limits: PlanLimits
 ) -> None:
-    base = compile_chain(_input_chain(workspace), registry, "sess-1", workspace, (), limits)
-    changed_child = compile_chain(
-        _input_chain(workspace, quality=10), registry, "sess-1", workspace, (), limits
+    (workspace / "reads.fastq").write_text("ACGT")
+
+    base = compile_agent_proposal(_input_proposal(), registry, "sess-1", workspace, (), limits)
+    changed_child = compile_agent_proposal(
+        _input_proposal(quality=10), registry, "sess-1", workspace, (), limits
     )
-    extra_step = compile_chain(
-        _chain(
-            ChainStep(id="trim", pipeline="demo", inputs={"fastq": "reads.fastq"}),
-            ChainStep(id="qc", pipeline="other", needs=["trim"]),
-            ChainStep(id="extra", pipeline="demo", needs=["qc"]),
-        ),
-        registry,
-        "sess-1",
-        workspace,
-        (),
-        limits,
+    extra_step = compile_agent_proposal(
+        _input_proposal(extra=True), registry, "sess-1", workspace, (), limits
     )
 
     assert base.plan_id != changed_child.plan_id
@@ -724,10 +627,11 @@ def test_changed_steps_yield_a_new_plan_id(
 def test_changing_only_limits_keeps_the_plan_id(
     registry: RegistryIndex, workspace: Path, limits: PlanLimits
 ) -> None:
-    chain = _input_chain(workspace)
-    narrow = compile_chain(chain, registry, "sess-1", workspace, (), limits)
-    wide = compile_chain(
-        chain,
+    (workspace / "reads.fastq").write_text("ACGT")
+    proposal = _input_proposal()
+    narrow = compile_agent_proposal(proposal, registry, "sess-1", workspace, (), limits)
+    wide = compile_agent_proposal(
+        proposal,
         registry,
         "sess-1",
         workspace,
@@ -1011,14 +915,6 @@ def test_limits_are_present_in_every_compile_entry_point(
     (registry_dir / "local" / "entrypoint.nf").write_text("// e\n", encoding="utf-8")
 
     plans = [
-        compile_chain(
-            _chain(ChainStep(id="trim", pipeline="demo", inputs={"fastq": "reads.fastq"})),
-            registry,
-            "sess-1",
-            workspace,
-            (),
-            limits,
-        ),
         compile_agent_proposal(
             _proposal(ProposalStep(id="trim", pipeline="demo")),
             registry,
@@ -1042,7 +938,7 @@ def test_limits_are_present_in_every_compile_entry_point(
     ]
 
     assert all(plan.limits == limits for plan in plans)
-    assert len({plan.created_by for plan in plans}) == 4
+    assert len({plan.created_by for plan in plans}) == 3
 
 
 def test_compilers_never_call_a_runner(
@@ -1070,14 +966,6 @@ def test_compilers_never_call_a_runner(
     spec = make_spec("side-effect-free")
     (registry_dir / "local" / "side-effect-free.nf").write_text("// s\n", encoding="utf-8")
 
-    compile_chain(
-        _chain(ChainStep(id="trim", pipeline="demo", inputs={"fastq": "reads.fastq"})),
-        registry,
-        "sess-1",
-        workspace,
-        (),
-        limits,
-    )
     compile_agent_proposal(
         _proposal(ProposalStep(id="trim", pipeline="demo")),
         registry,

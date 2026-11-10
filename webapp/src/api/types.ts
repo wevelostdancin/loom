@@ -435,7 +435,6 @@ export interface PipelineEstimate {
   resources?: { cpus: number; memory_gb: number } | null;
 }
 
-
 export interface TaskAcceptance {
   status: string;
 }

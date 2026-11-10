@@ -76,6 +76,10 @@ class JobRecord:
     finished_at: str | None = None
     #: The persistent log in durable mode; None when the log was a temp file.
     log_path: str | None = None
+    #: True for a job whose lifecycle the caller owns instead of a child process
+    #: (a background plan run): it has no pid, no log file and no waiter thread,
+    #: and only :meth:`JobRegistry.finish` can move it out of "running".
+    external: bool = False
     _output_path: Path | None = field(default=None, repr=False)
 
 
@@ -108,6 +112,7 @@ class JobRegistry:
         timeout_s: int,
         argv: list[str] | None = None,
         env: dict[str, str] | None = None,
+        preexec_fn: Callable[[], None] | None = None,
     ) -> JobRecord:
         """Launch one background command; the waiter owns its lifecycle.
 
@@ -136,6 +141,7 @@ class JobRegistry:
                     stderr=subprocess.STDOUT,
                     env=env,
                     start_new_session=True,
+                    preexec_fn=preexec_fn,
                 )
             except OSError:
                 os.close(output_fd)
@@ -162,6 +168,79 @@ class JobRegistry:
         thread.start()
         return job
 
+    def start_external(self, *, session_id: str | None, label: str) -> JobRecord:
+        """Register a job whose lifecycle the caller owns (a background plan run).
+
+        A plan run executes on its own thread inside this process, so there is
+        no child process to wait for and no log file to tail. The record exists
+        so the same registry, the same read_job status and the same completion
+        hooks serve both kinds of work: `finish` is what moves it to done or
+        failed. A restart reports it as orphaned exactly like a process job.
+
+        Args:
+            session_id: Session the job wakes when it finishes.
+            label: One-line description (the command column of the record).
+
+        Raises:
+            JobLimitError: The concurrent-job limit is reached.
+
+        """
+        with self._lock:
+            running = sum(1 for job in self._jobs.values() if job.status == "running")
+            if running >= self._max_jobs:
+                raise JobLimitError(f"at most {self._max_jobs} background jobs at once")
+            job = JobRecord(
+                job_id=uuid.uuid4().hex[:12],
+                session_id=session_id,
+                command=str(label),
+                cwd="",
+                started_at=datetime.now(UTC).isoformat(),
+                external=True,
+            )
+            self._jobs[job.job_id] = job
+            self._write_manifest_locked()
+        return job
+
+    def finish(
+        self,
+        job_id: str,
+        *,
+        exit_code: int | None = None,
+        tail: str = "",
+        timed_out: bool = False,
+    ) -> JobRecord | None:
+        """Close an external job and fire the completion hooks exactly once.
+
+        Idempotent: a job that is already done or failed is returned untouched,
+        so a late duplicate completion (a retry, a shutdown race) can never wake
+        the session twice.
+
+        Args:
+            job_id: Job returned by `start_external`.
+            exit_code: 0 for success; None or non-zero for a failure.
+            tail: What the job produced, bounded to the read_job budget.
+            timed_out: Whether the job was stopped by its deadline.
+
+        Returns:
+            The closed record, or None for an unknown id.
+
+        """
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job.status != "running":
+                return job
+            job.status = "done" if exit_code == 0 and not timed_out else "failed"
+            job.exit_code = exit_code
+            job.timed_out = timed_out
+            job.output_tail = str(tail)[-OUTPUT_TAIL_CHARS:]
+            job.finished_at = datetime.now(UTC).isoformat()
+            self._write_manifest_locked()
+        self._fire(job, self._on_done, "on_done")
+        self._fire(job, self._on_finished, "on_finished")
+        return job
+
     def get(self, job_id: str) -> JobRecord | None:
         """One job record, or None when unknown."""
         with self._lock:
@@ -183,6 +262,12 @@ class JobRegistry:
             "exit_code": job.exit_code,
             "output_tail": self.tail(job_id) or "",
             "log_path": job.log_path,
+            "external": job.external,
+            # Waiting on live work is progress: a poll of a running job returns
+            # a different observation each second, so the no-progress ladder
+            # does not kill an agent that is correctly waiting. Polling a
+            # FINISHED job returns the same text, which is a real stall.
+            "elapsed_s": _elapsed_s(job),
         }
 
     def tail(self, job_id: str, limit: int = OUTPUT_TAIL_CHARS) -> str | None:
@@ -307,6 +392,17 @@ class JobRegistry:
         return records
 
 
+def _elapsed_s(job: JobRecord) -> float:
+    """Seconds since the job started, rounded to one decimal (status payload)."""
+    try:
+        started = datetime.fromisoformat(job.started_at)
+    except ValueError:
+        return 0.0
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    return round((datetime.now(UTC) - started).total_seconds(), 1)
+
+
 def _manifest_entry(job: JobRecord) -> dict[str, Any]:
     """The JSON shape of one record in the durable manifest."""
     return {
@@ -321,6 +417,7 @@ def _manifest_entry(job: JobRecord) -> dict[str, Any]:
         "output_tail": job.output_tail,
         "finished_at": job.finished_at,
         "log_path": job.log_path,
+        "external": job.external,
     }
 
 
@@ -347,6 +444,7 @@ def _record_from_manifest(entry: Any) -> JobRecord | None:
         output_tail=str(entry.get("output_tail") or ""),
         finished_at=finished_at if isinstance(finished_at, str) else None,
         log_path=log_path if isinstance(log_path, str) else None,
+        external=bool(entry.get("external")),
     )
 
 

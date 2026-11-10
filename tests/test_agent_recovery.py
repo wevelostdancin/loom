@@ -377,7 +377,6 @@ def test_recovery_loads_the_stored_plan_and_never_recompiles(
         raise AssertionError("recovery must never recompile a stored plan")
 
     monkeypatch.setattr(PlanService, "compile_proposal", boom)
-    monkeypatch.setattr(PlanService, "compile_chain", boom)
     monkeypatch.setattr(PlanService, "compile_single", boom)
 
     result = run_recovery(service)

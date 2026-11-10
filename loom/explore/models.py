@@ -14,14 +14,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 __all__ = [
     "POLICY_VERSION",
-    "ChainSpec",
-    "ChainStep",
     "CheckStatus",
     "DataKind",
     "DataProfile",
     "Decision",
     "DecisionAction",
-    "Envelope",
     "Evidence",
     "OrganismMatch",
     "OrganismRef",
@@ -30,7 +27,6 @@ __all__ = [
     "ReferenceChoice",
     "ReferenceTier",
     "ResultsDigest",
-    "SequenceCompatibility",
     "ValidationStatus",
     "Verification",
     "VerificationCheck",
@@ -184,22 +180,6 @@ class ReferenceChoice(_Strict):
 POLICY_VERSION = "pilot-v2.1"
 
 
-class SequenceCompatibility(StrEnum):
-    """Outcome of the pinned sequence probe (docs/pilot.md D2, §7.4)."""
-
-    COMPATIBLE = "compatible"
-    INCOMPATIBLE = "incompatible"
-    AMBIGUOUS = "ambiguous"
-    NOT_RUN = "not_run"
-
-
-class Envelope(StrEnum):
-    """Which autonomy envelope an ExecutionPlan claims (docs/pilot.md D4)."""
-
-    ECOLI_WGS_VALIDATED = "ecoli_wgs_validated"
-    BACTERIAL_WGS_EXPERIMENTAL = "bacterial_wgs_experimental"
-
-
 class Decision(_Strict):
     """auto / ask / refuse for one gate, with the evidence that drove it.
 
@@ -214,7 +194,6 @@ class Decision(_Strict):
     options: list[str] = Field(default_factory=list)
     policy: str = POLICY_VERSION
     declared_organism: str | None = None
-    sequence_compatibility: SequenceCompatibility | None = None
     attestation_id: str | None = None
     snapshot_id: str | None = None
     reference_tier: ReferenceTier | None = None
@@ -278,38 +257,6 @@ class Verification(_Strict):
         expected = derive_verification_status(self.checks)
         if self.status is not expected:
             raise ValueError(f"status {self.status} does not match checks ({expected})")
-        return self
-
-
-class ChainStep(_Strict):
-    """One named step of an analysis chain.
-
-    ``needs`` declares extra ordering; inputs that reference
-    ``$steps.<id>.<key>`` add their dependency implicitly
-    (docs/agent-auto.md §3.5).
-    """
-
-    id: str
-    pipeline: str
-    params: dict[str, Any] = Field(default_factory=dict)
-    inputs: dict[str, str] = Field(default_factory=dict)
-    optional: bool = False
-    needs: list[str] = Field(default_factory=list)
-
-
-class ChainSpec(_Strict):
-    """A data-kind chain: named steps, each a pipeline run."""
-
-    id: str
-    data_kind: DataKind
-    organism_scope: list[str] = Field(default_factory=list)
-    steps: list[ChainStep] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def _unique_step_ids(self) -> ChainSpec:
-        ids = [step.id for step in self.steps]
-        if len(ids) != len(set(ids)):
-            raise ValueError("chain step ids must be unique")
         return self
 
 

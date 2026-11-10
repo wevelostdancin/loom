@@ -22,12 +22,9 @@ import pytest
 
 from loom.agent.loop import ModelDecision
 from loom.core.config import LoomConfig, NextflowConfig
-from loom.decision.preflight import admission_decision
 from loom.execution import PlanStore, RunState, VerificationState
-from loom.explore.models import DecisionAction
 from loom.intake.profiling import profile_dataset
 from loom.intake.report import RiskLevel
-from loom.intake.snapshot import build_snapshot
 from loom.provenance.agent_facts import AgentFacts, build_agent_facts
 from loom.provenance.outputs import extract_metric_outputs
 from loom.provenance.report import generate_report, render_agent_report
@@ -164,7 +161,7 @@ def _run_fixture(tmp_path: Path):
 
 
 def test_the_fixture_reads_profile_to_metrics_and_an_admission_verdict(tmp_path: Path) -> None:
-    """Scenario: the synthetic FASTQs are profiled and decided before compute.
+    """Scenario: the synthetic FASTQs are profiled before any compute.
 
     The profile report carries the read metrics; the admission verdict is
     obtained in both directions (a multi-sample study asks, a single-sample
@@ -181,19 +178,15 @@ def test_the_fixture_reads_profile_to_metrics_and_an_admission_verdict(tmp_path:
     assert report.gc_fraction is not None and report.duplication is not None
     assert not [risk for risk in report.risks if risk.level is RiskLevel.BLOCKING]
 
-    # The admission verdict: the fixture is a six-sample study, so the gate
-    # asks before spending compute instead of silently running one of them.
-    decision = admission_decision(build_snapshot(reads, task_text=TASK), profile.profile)
-    assert decision is not None
-    assert decision.action is DecisionAction.ASK
-    assert decision.code == "multiple_samples"
-
-    # One synthetic sample on its own is admitted.
+    # The cohort is visible before any compute: a six-sample study, and a
+    # one-sample cut of it. The profile is the evidence a human acts on, so the
+    # probe asserts the counts the picker shows, not an internal gate verdict.
     single = tmp_path / "one-sample"
     single.mkdir()
     (single / "C1.fastq").write_bytes((reads / "C1.fastq").read_bytes())
     solo = profile_dataset(single, task_text=TASK)
-    assert admission_decision(build_snapshot(single, task_text=TASK), solo.profile) is None
+    assert len(profile.qualities) == 6
+    assert len(solo.qualities) == 1
 
     # The quality verdict over the same reads: the platform's deterministic QC
     # pipeline measures them, and the verdict carries its metric evidence.

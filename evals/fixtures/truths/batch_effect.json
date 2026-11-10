@@ -1,0 +1,11 @@
+{
+  "seed": 20261110,
+  "batches": ["B1", "B2", "B3"],
+  "samples": 12,
+  "genes": 240,
+  "misassigned_samples": ["S05"],
+  "inferred_batches": ["B1"],
+  "recorded_batches": {"S05": "B2"},
+  "true_batches": {"S05": "B1"},
+  "min_batch_variance_explained": 0.6
+}

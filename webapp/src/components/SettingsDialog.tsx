@@ -381,7 +381,6 @@ export function SettingsDialog({
             {batchStatus ? <div className="settings-text">{batchStatus}</div> : null}
           </section>
 
-
           <section className="settings-section settings-section-danger">
             <div className="settings-label">Сессия</div>
             <p className="settings-help">Выйти из Loom на этом устройстве.</p>

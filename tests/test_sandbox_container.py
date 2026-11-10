@@ -187,3 +187,22 @@ def test_unavailable_docker_is_a_hard_error(
         executor.run("print(1)", timeout_s=5)
     with pytest.raises(SandboxStartError, match="SANDBOX_UNAVAILABLE"):
         executor.run_command("echo hi", timeout_s=5)
+
+
+def test_a_native_policy_passes_the_mode_into_the_container(tmp_path: Path) -> None:
+    """The container is the OS boundary: the worker may load native libraries."""
+    policy = SandboxPolicy(workspace=tmp_path / "workspace", native_extensions=True)
+    executor = DockerExecutor(policy, image="img:1")
+
+    argv = executor.docker_run(["python3"], name="loom-sbx-native")
+
+    assert "LOOM_SANDBOX_NATIVE_EXTENSIONS=1" in argv
+    assert _flag(argv, "--network") == "none"  # the network rule stays
+
+
+def test_a_plain_policy_keeps_the_container_blocks(tmp_path: Path) -> None:
+    executor = DockerExecutor(_policy(tmp_path), image="img:1")
+
+    argv = executor.docker_run(["python3"], name="loom-sbx-plain")
+
+    assert "LOOM_SANDBOX_NATIVE_EXTENSIONS=1" not in argv

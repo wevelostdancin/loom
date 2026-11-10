@@ -163,20 +163,6 @@ class TestLoomConfigEnvOverrides:
 
         assert config.reference_policy == "curated"
 
-    def test_pilot_admission_is_off_by_default(self):
-        config = LoomConfig()
-
-        assert config.pilot_admission is False
-        assert config.to_dict()["pilot_admission"] is False
-
-    def test_pilot_admission_env_override(self, monkeypatch):
-        monkeypatch.setenv("LOOM_PILOT_ADMISSION", "1")
-
-        config = LoomConfig()
-
-        assert config.pilot_admission is True
-        assert config.to_dict()["pilot_admission"] is True
-
     def test_reference_policy_tofu_override(self, monkeypatch):
         monkeypatch.setenv("LOOM_REFERENCE_POLICY", "TOFU")
 

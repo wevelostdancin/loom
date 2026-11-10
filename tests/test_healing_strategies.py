@@ -1,295 +1,150 @@
-"""WP4 strategies v1: an executable index plan and the naming/parameter classes.
+"""WP4 strategies (T10b): only OOM heals itself; the rest is the agent's job.
 
-The v0 strategies only marked the request with a metadata flag nobody read, so
-the only intervention that ever changed a run was the OOM one. These tests pin
-the v1 contract: a strategy that recognises a failure returns an explicit,
-shell-free plan (argv lists) or a conservative parameter delta, and it still
-returns a *copy* of the request.
+Most bioinformatics failures are semantic — a contig called ``chr1`` in one
+file and ``1`` in the other, a samplesheet whose columns disagree with the
+pipeline, an adapter longer than the reads. A log tail cannot prove the fix,
+so the module keeps one deterministic strategy (memory is arithmetic) and hands
+everything else to the agent as a structured failure tail. These tests pin that
+boundary: the OOM class matches and doubles memory with a cap, every semantic
+class matches nothing, the request is never mutated, and ``-resume`` stays a
+runner mode rather than a marker no launcher reads.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import inspect
 import re
 from pathlib import Path
 
 import pytest
 
+from loom.healing import strategies as strategies_module
 from loom.healing.interventions import InterventionType
 from loom.healing.strategies import (
     DEFAULT_STRATEGIES,
-    ChromosomeNamingStrategy,
     FailureContext,
-    MissingIndexStrategy,
     OOMStrategy,
-    ParameterAdjustmentStrategy,
-    VersionMismatchStrategy,
     match_strategy,
 )
 from loom.registry.loader import PipelineSpec
-from loom.registry.references import ReferenceEntry
-from loom.runner.nextflow import PipelineRunRequest
-
-#: Shell metacharacters a plan must never contain: the plan is argv, not a line.
-_SHELL_CHARS = (";", "|", "&", "$", "`", ">", "<", "\n", "&&")
+from loom.runner.nextflow import PipelineRunRequest, run_pipeline
 
 
-def make_pipeline_spec() -> PipelineSpec:
+def make_pipeline_spec(resources: dict | None = None) -> PipelineSpec:
     """Minimal in-memory pipeline.yaml spec (rnaseq-de-rice shape)."""
-    return PipelineSpec.model_validate(
-        {
-            "schema_version": 1,
-            "name": "rnaseq-de-rice",
-            "version": "1.0.0",
-            "description": "test pipeline",
-            "analysis_type": "rnaseq_de",
-            "organism_scope": ["Oryza_sativa"],
-            "input_types": ["fastq"],
-            "reference_required": True,
-            "nextflow": {"pipeline": "nf-core/rnaseq", "revision": "3.14.0"},
-            "thresholds": {"overlap_de_genes": 0.8},
-            "expected_outputs": [{"name": "de_table", "path": "results/de.tsv", "format": "tsv"}],
-        }
-    )
+    data: dict = {
+        "schema_version": 1,
+        "name": "rnaseq-de-rice",
+        "version": "1.0.0",
+        "description": "test pipeline",
+        "analysis_type": "rnaseq_de",
+        "organism_scope": ["Oryza_sativa"],
+        "input_types": ["fastq"],
+        "reference_required": True,
+        "nextflow": {"pipeline": "nf-core/rnaseq", "revision": "3.14.0"},
+        "thresholds": {"overlap_de_genes": 0.8},
+        "expected_outputs": [{"name": "de_table", "path": "results/de.tsv", "format": "tsv"}],
+    }
+    if resources is not None:
+        data["resources"] = resources
+    return PipelineSpec.model_validate(data)
 
 
-def make_reference(fasta: str) -> ReferenceEntry:
-    """A resolved reference whose Nextflow params name the FASTA path."""
-    return ReferenceEntry(
-        organism="Oryza_sativa",
-        assembly="IRGSP-1.0",
-        source="test",
-        source_release="1",
-        sha256="a" * 64,
-        annotation_quality="high",
-        params={"fasta": fasta},
-    )
-
-
-def make_request(
-    *,
-    reference: ReferenceEntry | None = None,
-    params: dict | None = None,
-    metadata: dict | None = None,
-) -> PipelineRunRequest:
-    """Run request with an optional reference, params and metadata."""
+def make_request(resources: dict | None = None, params: dict | None = None) -> PipelineRunRequest:
+    """Run request with an optional resources block and parameters."""
     return PipelineRunRequest(
-        pipeline=make_pipeline_spec(),
+        pipeline=make_pipeline_spec(resources),
         params=dict(params or {"contrast": "stress_vs_control"}),
         inputs={"fastq_dir": "/data/raw/"},
-        reference=reference,
+        reference=None,
         session_id="sess-heal",
-        metadata=dict(metadata or {}),
     )
 
 
-def make_failure(tail: str = "", exit_code: int = 1) -> FailureContext:
-    """Failure context carrying a log tail."""
+def make_failure(tail: str = "", exit_code: int | None = 1) -> FailureContext:
+    """Failure context carrying a log tail and an exit code."""
     return FailureContext(exit_code=exit_code, stderr_tail=tail, trace_events=[])
 
 
-def assert_shell_free(commands: list[dict]) -> None:
-    """Every command is argv: no shell metacharacter inside any argument."""
-    for command in commands:
-        assert set(command) == {"tool", "args"}
-        assert isinstance(command["tool"], str) and command["tool"]
-        assert isinstance(command["args"], list) and command["args"]
-        for argument in command["args"]:
-            assert isinstance(argument, str)
-            for char in _SHELL_CHARS:
-                assert char not in argument, f"shell metacharacter {char!r} in {argument!r}"
+# --- OOM is the only class with a deterministic remedy ---------------------------
 
 
-# --- MissingIndexStrategy: an explicit, executable build plan -------------------
-
-
-class TestMissingIndexPlan:
+class TestOOMMatching:
     @pytest.mark.parametrize(
-        ("tail", "tool", "first_arg", "target_suffix"),
+        ("exit_code", "tail"),
         [
-            ("bwa index: reference not found", "bwa", "index", ".bwt"),
-            ("samtools faidx: could not open genome.fa.fai", "samtools", "faidx", ".fai"),
-            ("bowtie2-build failed: no such file", "bowtie2-build", "-f", ".1.bt2"),
-            ("hisat2-build: index not found", "hisat2-build", "-p", ".1.ht2"),
-            ("salmon index: transcriptome not found", "salmon", "index", ".salmon_index"),
-            ("STAR --genomeGenerate: genome not found", "STAR", "--runMode", ".star_index"),
-            (
-                "picard CreateSequenceDictionary: reference not found",
-                "picard",
-                "CreateSequenceDictionary",
-                ".dict",
-            ),
+            (137, ""),  # SIGKILL after the OOM killer
+            (104, ""),  # Nextflow's own kill of a task over its resource limit
+            (1, "Killed"),
+            (1, "process killed by OOM killer"),
+            (1, "Cannot allocate memory"),
+            (1, "java.lang.OutOfMemoryError: Java heap space"),
         ],
     )
-    def test_each_tool_gets_its_own_build_plan(
-        self, tail: str, tool: str, first_arg: str, target_suffix: str
-    ) -> None:
-        failure = make_failure(f"ERROR: {tail}\nReference: /refs/oryza/genome.fa")
-        healed = MissingIndexStrategy().apply(make_request(), failure)
+    def test_memory_kills_match(self, exit_code: int, tail: str) -> None:
+        assert isinstance(match_strategy(make_failure(tail, exit_code)), OOMStrategy)
 
-        commands = healed.metadata["index_commands"]
-        assert isinstance(commands, list)
-        assert [command["tool"] for command in commands] == [tool]
-        assert commands[0]["args"][0] == first_arg
-        assert_shell_free(commands)
-        target = healed.metadata["index_target"]
-        assert isinstance(target, str)
-        assert target.startswith("/refs/oryza/genome.fa")
-        assert target.endswith(target_suffix)
-
-    def test_the_plan_carries_the_reference_path_from_the_log(self) -> None:
-        failure = make_failure("bwa index not found: /refs/maize/Zm-B73.fa")
-        healed = MissingIndexStrategy().apply(make_request(), failure)
-
-        commands = healed.metadata["index_commands"]
-        assert any("/refs/maize/Zm-B73.fa" in argument for argument in commands[0]["args"])
-        assert healed.metadata["index_target"] == "/refs/maize/Zm-B73.fa.bwt"
-
-    def test_the_resolved_reference_is_the_fallback_path(self) -> None:
-        failure = make_failure("bwa index: reference not found")
-        healed = MissingIndexStrategy().apply(
-            make_request(reference=make_reference("/refs/oryza/IRGSP-1.0.fa")), failure
-        )
-
-        commands = healed.metadata["index_commands"]
-        assert commands[0]["args"] == ["index", "/refs/oryza/IRGSP-1.0.fa"]
-        assert healed.metadata["index_target"] == "/refs/oryza/IRGSP-1.0.fa.bwt"
-
-    def test_an_unrecognised_tool_does_not_invent_a_plan(self) -> None:
-        """A generic "reference not found" names no tool: no guessed command."""
-        healed = MissingIndexStrategy().apply(make_request(), make_failure("Reference not found"))
-
-        assert healed.metadata["build_index"] is True
-        assert "index_commands" not in healed.metadata
-
-    def test_without_the_failure_the_request_keeps_the_v0_marker(self) -> None:
-        """The plan is a fact about the log: no log, no invented commands."""
-        request = make_request()
-        healed = MissingIndexStrategy().apply(request)
-
-        assert healed.metadata["build_index"] is True
-        assert "index_commands" not in healed.metadata
-        assert request.metadata == {}
-
-    def test_the_input_request_is_never_mutated(self) -> None:
-        request = make_request()
-        MissingIndexStrategy().apply(request, make_failure("bwa index: reference not found"))
-        assert request.metadata == {}
-
-
-# --- ChromosomeNamingStrategy ----------------------------------------------------
-
-
-class TestChromosomeNaming:
     @pytest.mark.parametrize(
         "tail",
         [
+            # The semantic classes the removed strategies used to guess at.
+            "Reference not found: /refs/genome.fa",
+            "bwa index not found",
             "Sequence name 'chr1' not found in the sequence dictionary",
-            "Chromosome not found: chr1",
-            "No sequences found in the reference",
-            "different number of sequences between the BAM and the reference",
-            "samtools: contig 'chr1' mismatch in the header",
-        ],
-    )
-    def test_naming_mismatch_markers_match(self, tail: str) -> None:
-        assert isinstance(match_strategy(make_failure(tail)), ChromosomeNamingStrategy)
-
-    def test_a_plain_contig_count_is_not_a_naming_mismatch(self) -> None:
-        """The bare word "contig" appears in ordinary assembly logs."""
-        assert match_strategy(make_failure("12000 contigs assembled")) is None
-
-    def test_the_log_names_a_chr_contig_so_the_prefix_is_added(self) -> None:
-        healed = ChromosomeNamingStrategy().apply(
-            make_request(),
-            make_failure("Sequence name 'chr1' not found in the sequence dictionary"),
-        )
-
-        plan = healed.metadata["normalize_contigs"]
-        assert plan["strategy"] == "add_chr_prefix"
-        assert isinstance(plan["reason"], str) and plan["reason"]
-
-    def test_the_log_names_a_bare_contig_so_the_prefix_is_stripped(self) -> None:
-        healed = ChromosomeNamingStrategy().apply(
-            make_request(), make_failure("Sequence name '1' not found in the sequence dictionary")
-        )
-
-        plan = healed.metadata["normalize_contigs"]
-        assert plan["strategy"] == "strip_chr_prefix"
-        assert isinstance(plan["reason"], str) and plan["reason"]
-
-    def test_the_request_is_not_mutated(self) -> None:
-        request = make_request()
-        ChromosomeNamingStrategy().apply(request, make_failure("Chromosome not found: chr1"))
-        assert request.metadata == {}
-
-
-# --- ParameterAdjustmentStrategy --------------------------------------------------
-
-
-class TestParameterAdjustment:
-    @pytest.mark.parametrize(
-        "tail",
-        [
-            "Error: reads shorter than the minimum read length were discarded",
             "too few reads after trimming",
-            "no reads left after quality filtering",
-            "not enough reads for the requested analysis",
-            "cutadapt: min-length filter removed every read",
-            "java.lang.OutOfMemoryError: out of memory for sorting",
-            "samtools sort: max_memory too small",
-            "the sorted file is too large to merge (sorted too large)",
+            "version mismatch: tool 1.2 vs workflow 2.0",
+            # The T4 false positive the bare word "index" once produced.
+            "column index out of range",
+            "some random failure",
         ],
     )
-    def test_parameter_markers_match(self, tail: str) -> None:
-        assert isinstance(match_strategy(make_failure(tail)), ParameterAdjustmentStrategy)
+    def test_semantic_failures_have_no_strategy(self, tail: str) -> None:
+        """No deterministic fix exists: the agent reads the tail and decides."""
+        assert match_strategy(make_failure(tail, exit_code=1)) is None
 
-    def test_conservative_deltas_halve_filters_and_double_sort_memory(self) -> None:
-        request = make_request(params={"min_length": 40, "min_reads": 1000, "max_memory": 1024})
-        healed = ParameterAdjustmentStrategy().apply(
-            request, make_failure("too few reads after trimming")
-        )
+    def test_no_log_and_no_exit_code_matches_nothing(self) -> None:
+        assert match_strategy(make_failure("", exit_code=None)) is None
 
-        assert healed.metadata["param_adjustments"] == {
-            "min_length": 20,
-            "min_reads": 500,
-            "max_memory": 2048,
-        }
 
-    def test_defaults_are_used_when_the_request_declares_no_parameter(self) -> None:
-        healed = ParameterAdjustmentStrategy().apply(make_request())
+class TestOOMApply:
+    def test_doubles_resources_without_mutating_input(self) -> None:
+        request = make_request({"cpus": 8, "memory_gb": 32})
+        healed = OOMStrategy().apply(request)
 
-        assert healed.metadata["param_adjustments"] == {
-            "min_length": 25,
-            "min_reads": 500,
-            "max_memory": 2048,
-        }
+        assert healed.pipeline.resources.cpus == 8
+        assert healed.pipeline.resources.memory_gb == 64
+        # The input request is never mutated (WP4 contract).
+        assert request.pipeline.resources.cpus == 8
+        assert request.pipeline.resources.memory_gb == 32
+        assert healed is not request
 
-    def test_a_non_numeric_parameter_falls_back_to_the_default(self) -> None:
-        healed = ParameterAdjustmentStrategy().apply(
-            make_request(params={"min_length": "auto", "max_memory": "8G"})
-        )
+    def test_apply_caps_memory_at_max(self) -> None:
+        healed = OOMStrategy().apply(make_request({"cpus": 2, "memory_gb": 48}))
+        assert healed.pipeline.resources.cpus == 2
+        assert healed.pipeline.resources.memory_gb == 64
 
-        assert healed.metadata["param_adjustments"]["min_length"] == 25
-        assert healed.metadata["param_adjustments"]["max_memory"] == 2048
+    def test_apply_without_resources_sets_baseline(self) -> None:
+        healed = OOMStrategy().apply(make_request(None))
+        assert healed.pipeline.resources is not None
+        assert healed.pipeline.resources.cpus == 1
+        assert healed.pipeline.resources.memory_gb == 4
 
-    def test_the_request_is_not_mutated(self) -> None:
-        request = make_request(params={"min_length": 40})
-        ParameterAdjustmentStrategy().apply(request, make_failure("too few reads"))
-        assert request.metadata == {}
-        assert request.params["min_length"] == 40
+    def test_metadata_and_params_are_left_alone(self) -> None:
+        """OOM is a resource change: no marker is written for the agent to read."""
+        request = make_request({"cpus": 4, "memory_gb": 16}, params={"min_length": 40})
+        healed = OOMStrategy().apply(request, make_failure("Killed", 137))
+
+        assert healed.metadata == {}
+        assert healed.params == request.params
 
 
 # --- the strategy loop ------------------------------------------------------------
 
 
-class TestStrategyRegistry:
-    def test_default_order_is_deterministic(self) -> None:
-        assert [type(strategy) for strategy in DEFAULT_STRATEGIES] == [
-            OOMStrategy,
-            MissingIndexStrategy,
-            ChromosomeNamingStrategy,
-            ParameterAdjustmentStrategy,
-            VersionMismatchStrategy,
-        ]
+class TestStrategyLoop:
+    def test_default_strategies_is_oom_only(self) -> None:
+        assert [type(strategy) for strategy in DEFAULT_STRATEGIES] == [OOMStrategy]
 
     def test_every_strategy_keeps_the_protocol(self) -> None:
         for strategy in DEFAULT_STRATEGIES:
@@ -299,35 +154,54 @@ class TestStrategyRegistry:
             assert callable(strategy.matches)
             assert callable(strategy.apply)
 
-    def test_only_parameter_adjustment_lowers_the_verdict(self) -> None:
-        types = {strategy.name: strategy.intervention_type for strategy in DEFAULT_STRATEGIES}
-        assert types["parameter_adjustment"] is InterventionType.PARAMETRIC
-        for name in ("oom", "missing_index", "chromosome_naming", "version_mismatch"):
-            assert types[name] is InterventionType.INFRASTRUCTURAL
-
     def test_apply_always_returns_a_copy(self) -> None:
-        request = make_request(reference=make_reference("/refs/genome.fa"))
-        failure = make_failure("bwa index: reference not found")
+        request = make_request({"cpus": 4, "memory_gb": 16})
         for strategy in DEFAULT_STRATEGIES:
-            healed = strategy.apply(request, failure)
-            assert healed is not request
-            # A strategy that changes metadata writes a new dict, never the input's.
-            if healed.metadata != request.metadata:
-                assert healed.metadata is not request.metadata
-            assert request.metadata == {}
+            assert strategy.apply(request, make_failure("Killed", 137)) is not request
+            assert request.pipeline.resources.memory_gb == 16
 
-    def test_the_missing_index_failure_beats_the_parameter_class(self) -> None:
-        failure = make_failure("bwa index: reference not found", exit_code=1)
-        assert isinstance(match_strategy(failure), MissingIndexStrategy)
-
-    def test_oom_still_wins_over_everything(self) -> None:
+    def test_a_memory_kill_wins_even_when_the_log_names_another_class(self) -> None:
+        """Exit 137 is the strongest signal: the run was killed, not misnamed."""
         failure = make_failure("Killed bwa index: reference not found", exit_code=137)
         assert isinstance(match_strategy(failure), OOMStrategy)
+
+    def test_the_module_exports_only_the_kept_api(self) -> None:
+        """The removed strategies must not creep back as an unused public name."""
+        assert set(strategies_module.__all__) == {
+            "DEFAULT_STRATEGIES",
+            "FailureContext",
+            "OOMStrategy",
+            "Strategy",
+            "build_failure_context",
+            "build_failure_observation",
+            "build_failure_payload",
+            "describe_request",
+            "intended_request_change",
+            "match_strategy",
+        }
+
+
+# --- -resume belongs to the runner, not to a strategy -----------------------------
+
+
+class TestResumeBelongsToTheRunner:
+    """A resume marker in the request would be a flag the launcher never reads."""
+
+    def test_the_request_model_has_no_resume_flag(self) -> None:
+        fields = {field.name for field in dataclasses.fields(PipelineRunRequest)}
+        assert "resume" not in fields
+
+    def test_the_runner_owns_the_resume_mode(self) -> None:
+        signature = inspect.signature(run_pipeline)
+        assert signature.parameters["resume"].default is False
+
+    def test_a_transient_failure_does_not_invent_a_resume(self) -> None:
+        """Recovery decides the resume from the previous process' liveness."""
+        failure = make_failure("Connection reset by peer while fetching the container")
+        assert match_strategy(failure) is None
 
 
 def test_the_module_documents_that_strategies_never_launch_processes() -> None:
     """A strategy describes an intent; it must not spawn anything."""
-    import loom.healing.strategies as module
-
-    source = Path(module.__file__).read_text(encoding="utf-8")
+    source = Path(strategies_module.__file__).read_text(encoding="utf-8")
     assert not re.search(r"\b(subprocess|os\.system|Popen|check_output)\b", source)

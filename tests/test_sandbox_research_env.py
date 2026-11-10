@@ -432,8 +432,12 @@ class _Channel:
         while b"\n" not in self._buffer:
             remaining = deadline - time.monotonic()
             assert remaining > 0, "the sandbox worker did not answer in time"
-            readable, _, _ = select.select([self._fd], [], [], remaining)
-            assert readable, "the sandbox worker did not answer in time"
+            # poll, not select: the full suite can hand this helper an fd above
+            # FD_SETSIZE (1024), and select() refuses those with a ValueError.
+            poller = select.poll()
+            poller.register(self._fd, select.POLLIN)
+            events = poller.poll(max(1, int(remaining * 1000)))
+            assert events, "the sandbox worker did not answer in time"
             chunk = os.read(self._fd, 4096)
             assert chunk, "the sandbox worker closed the protocol channel"
             self._buffer += chunk

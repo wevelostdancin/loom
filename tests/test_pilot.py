@@ -15,11 +15,7 @@ from langchain_core.messages import AIMessage
 
 import loom.server.api as api_module
 from loom.core.config import LoomConfig, NextflowConfig
-from loom.pilot import (
-    browse,
-    validate_analysis_inputs,
-    validate_data_dir,
-)
+from loom.intake.roots import browse, validate_analysis_inputs, validate_data_dir
 from loom.provenance.report import mode_notice
 from loom.queue.worker import run_once
 from loom.server.api import create_app
@@ -226,30 +222,6 @@ def test_export_package_contains_evidence(pilot_app) -> None:
         assert manifest["files"]["report.md"]["sha256"]
         readme = archive.read("README.txt").decode()
         assert "Exploratory run" in readme
-
-
-def test_pipeline_estimate_is_honest(pilot_app) -> None:
-    app, _ = pilot_app
-    client = TestClient(app)
-    empty = client.get("/pipelines/rnaseq-de-rice/estimate").json()
-    assert empty["available"] is False
-    assert empty["samples"] == 0
-    assert client.get("/pipelines/does-not-exist/estimate").status_code == 404
-
-    session_id = "estimate-1"
-    app.state.store.create_session(
-        session_id,
-        source="interactive",
-        task_text="t",
-        mode="reproduce",
-        pipeline_name="rnaseq-de-rice",
-    )
-    app.state.store.update_status(session_id, "done")
-    app.state.store.add_cost(session_id, "compute", 0, 0, 120.0)
-    estimate = client.get("/pipelines/rnaseq-de-rice/estimate").json()
-    assert estimate["available"] is True
-    assert estimate["samples"] == 1
-    assert estimate["seconds_median"] == 120.0
 
 
 def test_demo_creates_reproduce_session(pilot_app) -> None:

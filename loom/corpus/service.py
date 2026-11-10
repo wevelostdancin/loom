@@ -9,6 +9,7 @@ a failure leaves no partial knowledge behind.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -27,6 +28,7 @@ from loom.execution.ledger import RunLedger
 from loom.server.store import SessionStore
 
 __all__ = [
+    "CLOSING_STATUSES",
     "EVIDENCE_KINDS",
     "HYPOTHESIS_STATUSES",
     "REL_CLAIM_PAPER",
@@ -221,6 +223,106 @@ HYPOTHESIS_STATUSES = frozenset({"open", "supported", "refuted"})
 #: Corpus kinds that can support or refute a hypothesis.
 EVIDENCE_KINDS = frozenset({"experiment_note", "claim", "algorithm"})
 
+#: Statuses that close a hypothesis: they assert what the data showed, so they
+#: must carry the statistics that produced them, not just a pointer to a note.
+CLOSING_STATUSES = frozenset({"supported", "refuted"})
+
+#: Fields a closing status requires; named here so the refusal can list exactly
+#: what is missing instead of a generic "invalid statistics".
+_STATISTICS_FIELDS = (
+    "test",
+    "n",
+    "effect_size",
+    "p_value or padj",
+    "confounders_checked",
+    "negative_control",
+)
+
+
+def _probability(value: object) -> float | None:
+    """A p-value or padj in (0, 1], or None when the value is not one.
+
+    Zero and negative values are refused: they are a formatting slip or a
+    saturated float, never a probability the test actually reported.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or not 0.0 < number <= 1.0:
+        return None
+    return number
+
+
+def _effect_size(value: object) -> float | str | None:
+    """A numeric effect size or a non-empty label (log2FC=1.4), else None.
+
+    Some tests report a number (Cohen's d, log2 fold change), others only a
+    named direction; both are an effect size, an empty string is not.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _normalize_statistics(statistics: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """The canonical statistics dict and the fields that are missing or invalid.
+
+    The pair is returned instead of raising so the caller can name every
+    missing field in one refusal: a model that sends four of six fields learns
+    all of them at once, not one per retry.
+    """
+    missing: list[str] = []
+    raw_test = statistics.get("test")
+    test = raw_test.strip() if isinstance(raw_test, str) else ""
+    if not test:
+        missing.append("test")
+    raw_n = statistics.get("n")
+    n = raw_n if isinstance(raw_n, int) and not isinstance(raw_n, bool) else 0
+    if n <= 0:
+        missing.append("n")
+    effect_size = _effect_size(statistics.get("effect_size"))
+    if effect_size is None:
+        missing.append("effect_size")
+    p_value = _probability(statistics.get("p_value"))
+    padj = _probability(statistics.get("padj"))
+    if p_value is None and padj is None:
+        missing.append("p_value or padj")
+    raw_confounders = statistics.get("confounders_checked")
+    confounders = (
+        [item.strip() for item in raw_confounders if isinstance(item, str) and item.strip()]
+        if isinstance(raw_confounders, (list, tuple))
+        else []
+    )
+    if not confounders:
+        missing.append("confounders_checked")
+    raw_control = statistics.get("negative_control")
+    negative_control = raw_control.strip() if isinstance(raw_control, str) else ""
+    if not negative_control:
+        missing.append("negative_control")
+    normalized: dict[str, Any] = {
+        "test": test,
+        "n": n,
+        "effect_size": effect_size,
+        "p_value": p_value,
+        "padj": padj,
+        "confounders_checked": confounders,
+        "negative_control": negative_control,
+    }
+    return normalized, missing
+
+
+def _statistics_audit(statistics: Mapping[str, Any]) -> str:
+    """The one-line statistics trace of an audit entry: test, n, padj/p."""
+    padj = statistics.get("padj")
+    label = "padj" if padj is not None else "p"
+    value = padj if padj is not None else statistics.get("p_value")
+    return f"{statistics.get('test')}, n={statistics.get('n')}, {label}={value:g}"
+
 
 def list_entities(
     store: SessionStore,
@@ -304,20 +406,38 @@ def update_hypothesis(
     status: str,
     evidence_ids: Sequence[str] = (),
     note: str | None = None,
+    statistics: Mapping[str, Any] | None = None,
     session_id: str,
     actor: str = "agent",
 ) -> dict[str, Any]:
-    """Move a hypothesis to a status, with the evidence that justifies it.
+    """Move a hypothesis to a status, with the evidence and statistics behind it.
 
     A status other than open requires at least one evidence id: an experiment
     note, a claim read from a paper, an algorithm artifact, or a run of this
-    session. The change, its links, the audit entry and the session fact commit
-    in one transaction, so a reader never sees a supported hypothesis without
-    the evidence behind it.
+    session. A status that closes the hypothesis (supported, refuted) also
+    requires the statistics that decided it: a named test with its n, an effect
+    size, a p-value or an adjusted padj, the confounders that were checked and
+    the negative control. A conclusion without them is a guess, and a guess is
+    not knowledge — the change is refused instead of recorded.
+
+    The change, its links, the audit entry and the session fact commit in one
+    transaction, so a reader never sees a supported hypothesis without the
+    evidence and the numbers behind it.
+
+    Args:
+        store: Durable store owning the corpus tables.
+        hypothesis_id: Hypothesis entity to move.
+        status: One of HYPOTHESIS_STATUSES (open, supported, refuted).
+        evidence_ids: Corpus ids or run ids that justify the status.
+        note: One line saying what decided the status.
+        statistics: Required to close; validated whenever it is given.
+        session_id: Session whose run ids count as evidence.
+        actor: Audit actor (agent, unless a human decided).
 
     Raises:
-        ValidationError: Unknown hypothesis, unknown status, no evidence for a
-            supported/refuted status, or evidence that does not exist.
+        ValidationError: Unknown hypothesis, unknown status, no evidence or
+            incomplete statistics for a supported/refuted status, evidence that
+            does not exist, or malformed statistics.
     """
     corpus = SqliteCorpusStore(store)
     entity = corpus.get(hypothesis_id)
@@ -328,6 +448,21 @@ def update_hypothesis(
             f"unknown hypothesis status {status!r}: expected one of "
             f"{', '.join(sorted(HYPOTHESIS_STATUSES))}"
         )
+    statistics_payload: dict[str, Any] | None = None
+    if statistics is None:
+        if status in CLOSING_STATUSES:
+            raise ValidationError(
+                f"a {status} hypothesis needs statistics: missing {', '.join(_STATISTICS_FIELDS)}"
+            )
+    elif not isinstance(statistics, Mapping):
+        raise ValidationError(f"statistics must be a mapping with {', '.join(_STATISTICS_FIELDS)}")
+    else:
+        statistics_payload, missing = _normalize_statistics(statistics)
+        if missing:
+            raise ValidationError(
+                f"statistics for a {status} hypothesis is incomplete: missing or invalid "
+                f"{', '.join(missing)}"
+            )
     evidence = _resolve_evidence(store, evidence_ids, session_id)
     if status != "open" and not evidence:
         raise ValidationError(
@@ -341,21 +476,26 @@ def update_hypothesis(
     payload = {**entity.payload, "status": status, "links": links}
     if note is not None:
         payload["note"] = note
+    if statistics_payload is not None:
+        payload["statistics"] = statistics_payload
+    audit = f"{hypothesis_id} -> {status} evidence={len(evidence)}"
+    if statistics_payload is not None:
+        audit += f" stats={_statistics_audit(statistics_payload)}"
     with store.write_transaction():
         corpus.update_payload(hypothesis_id, payload)
         for item in evidence:
             if item["kind"] != "run":
                 corpus.link(hypothesis_id, item["id"], REL_HYPOTHESIS_EVIDENCE)
-        store.add_audit(
-            actor,
-            "corpus.hypothesis",
-            session_id,
-            f"{hypothesis_id} -> {status} evidence={len(evidence)}",
-        )
+        store.add_audit(actor, "corpus.hypothesis", session_id, audit)
         store.set_fact(
             session_id,
             "corpus_hypothesis",
-            {"hypothesis_id": hypothesis_id, "status": status, "evidence": evidence},
+            {
+                "hypothesis_id": hypothesis_id,
+                "status": status,
+                "evidence": evidence,
+                "statistics": statistics_payload,
+            },
         )
     return {
         "hypothesis_id": hypothesis_id,
@@ -363,6 +503,7 @@ def update_hypothesis(
         "evidence": evidence,
         "links": links,
         "note": note,
+        "statistics": statistics_payload,
     }
 
 

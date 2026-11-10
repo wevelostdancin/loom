@@ -46,7 +46,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from loom import __version__
 from loom.agent import goals
 from loom.agent.skills_service import SkillError, SkillsService
-from loom.chains.registry import load_chain_by_id
 from loom.core.config import LoomConfig
 from loom.core.hitl import interaction_type_of
 from loom.corpus import topics as corpus_topics
@@ -60,15 +59,14 @@ from loom.corpus.promote import (
 )
 from loom.corpus.store import SqliteCorpusStore
 from loom.explore.models import (
-    ChainSpec,
     DataProfile,
     Decision,
     ReferenceChoice,
     Verification,
 )
+from loom.intake.roots import validate_analysis_inputs, validate_data_dir
 from loom.llm.cost import detect_provider
 from loom.llm.settings import LlmSettings, load_llm_settings, mask_key, save_llm_settings
-from loom.pilot import validate_analysis_inputs, validate_data_dir
 from loom.provenance.artifacts import ArtifactStore, LocalStore
 from loom.provenance.report_sections import render_explore_report, render_research_report
 from loom.queue.batch import (
@@ -100,7 +98,6 @@ from loom.server.auth import (
 )
 from loom.server.events import format_sse
 from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
-from loom.server.pilot import build_pilot_router
 from loom.server.runner_service import STEERABLE_STATUSES, SessionRunnerService, _agent_mode_of
 from loom.server.skill_models import (
     SkillCreateRequest,
@@ -112,6 +109,7 @@ from loom.server.skill_models import (
 )
 from loom.server.skills_api import build_skills_router
 from loom.server.store import SessionStore
+from loom.server.system import build_system_router
 from loom.server.uploads_api import build_uploads_router
 from loom.server.web_ui import (
     LOGIN_COOKIE,
@@ -905,21 +903,6 @@ def _parse_analysis_yaml(text: str) -> AnalysisSpec:
         raise HTTPException(status_code=422, detail=f"invalid analysis_yaml: {exc}") from exc
 
 
-def _validated_chain(config: LoomConfig, analysis: AnalysisSpec) -> None:
-    """Reject a manifest naming an unknown chain with a clear 422 (S6a).
-
-    The service resolves the same id again when the session runs (the CLI path
-    has no HTTP layer); failing here turns a typo into an immediate, explicit
-    error instead of a session that dies mid-run.
-    """
-    if analysis.chain is None:
-        return
-    try:
-        load_chain_by_id(config.registry_path, analysis.chain)
-    except (FileNotFoundError, ValueError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-
 def _validated_data_dir(config: LoomConfig, value: str | None) -> str | None:
     """Validate a picked data folder, turning the policy error into a 422."""
     try:
@@ -1225,7 +1208,7 @@ def create_app(
     )
     # Pilot surface (modes, data roots, inbox, export, audit, demo).
     app.include_router(
-        build_pilot_router(
+        build_system_router(
             app.state.config,
             app.state.store,
             app.state.artifacts,
@@ -1605,7 +1588,6 @@ def create_app(
             pipeline_name = analysis.pipeline
             if request.mode == "reproduce" and data_dir:
                 _validate_expected_files(analysis, data_dir)
-            _validated_chain(app.state.config, analysis)
         session_id = uuid.uuid4().hex
         app.state.store.create_session(
             session_id,
@@ -1681,12 +1663,7 @@ def create_app(
                         "(or use the CLI/reproduce path, or inline ground_truth)"
                     ),
                 )
-            _validated_chain(app.state.config, analysis)
-            if (
-                analysis.pipeline is None
-                and analysis.chain is None
-                and not (request.task_text or session.get("task_text"))
-            ):
+            if analysis.pipeline is None and not (request.task_text or session.get("task_text")):
                 # Agent path without any natural-language task.
                 raise HTTPException(
                     status_code=422,
@@ -2317,7 +2294,6 @@ def create_app(
                 if facts.get("reference")
                 else None
             )
-            chain = ChainSpec.model_validate(facts["chain"]) if facts.get("chain") else None
             verification = (
                 Verification.model_validate(facts["verification"])
                 if facts.get("verification")
@@ -2330,7 +2306,6 @@ def create_app(
             profile=profile,
             decision=decision,
             reference=reference,
-            chain=chain,
             verification=verification,
         )
         return Response(content=text, media_type="text/markdown")
@@ -2493,9 +2468,6 @@ def create_app(
                 actor=app.state.config.actor,
                 skills_root=app.state.config.skills_path,
                 registry_root=app.state.config.registry_path,
-                # Fallback when the path recorded at proposal time is gone; the
-                # approval still verifies the bytes against the corpus digest.
-                artifact_roots=(Path(app.state.config.artifact_root),),
             )
         except PromoteNotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

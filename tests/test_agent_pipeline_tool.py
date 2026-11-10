@@ -9,8 +9,10 @@ launch path.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
+from loom.agent.jobs import JobRegistry
 from loom.agent.tools.base import ToolDispatcher, ToolRegistry, ToolResult
 from loom.agent.tools.pipeline import MAX_LOG_CHARS, PipelineTools
 from loom.execution.service import PlanService
@@ -31,13 +33,32 @@ PROPOSAL = {
 
 
 def tools_for(
-    tmp_path: Path, runner: StepRunner | None = None
+    tmp_path: Path,
+    runner: StepRunner | None = None,
+    *,
+    jobs: JobRegistry | None = None,
+    session_id: str | None = None,
 ) -> tuple[PipelineTools, PlanService, StepRunner]:
     """The plan tools bound to a real PlanService over a tmp registry."""
     registry = write_registry(tmp_path / "pipelines")
     step_runner = runner or StepRunner()
     service = make_service(tmp_path, registry, step_runner)
-    return PipelineTools(plan_service=service), service, step_runner
+    return (
+        PipelineTools(plan_service=service, jobs=jobs, session_id=session_id),
+        service,
+        step_runner,
+    )
+
+
+def wait_for_job(jobs: JobRegistry, job_id: str, *, deadline_s: float = 10) -> dict:
+    """Poll one background job until it leaves 'running'."""
+    limit = time.time() + deadline_s
+    while time.time() < limit:
+        status = jobs.status(job_id)
+        if status["status"] != "running":
+            return status
+        time.sleep(0.02)
+    raise AssertionError(f"job {job_id} is still running")
 
 
 def call(tools: PipelineTools, name: str, arguments: dict) -> ToolResult:
@@ -287,3 +308,52 @@ def test_read_run_reports_a_failed_step_with_its_error(tmp_path: Path) -> None:
     assert result.data["outputs"] == []
     assert result.data["steps"][0]["state"] == "failed"
     assert result.data["session_id"] == SESSION_ID
+
+
+# --- background execution -----------------------------------------------------
+
+
+def test_run_plan_background_returns_a_job_and_finishes_it(tmp_path: Path) -> None:
+    """A long plan detaches: the turn gets a job id, the job closes on completion."""
+    jobs = JobRegistry()
+    tools, service, runner = tools_for(tmp_path, jobs=jobs, session_id=SESSION_ID)
+
+    result = call(tools, "run_plan", {"proposal": PROPOSAL, "background": True})
+
+    assert result.ok
+    assert result.data["background"] is True
+    job_id = result.data["job_id"]
+    assert job_id in result.output
+    status = wait_for_job(jobs, job_id)
+    assert status["status"] == "done"
+    assert status["exit_code"] == 0
+    assert "succeeded" in status["output_tail"]
+    # The plan really ran off the caller's thread: one RunRecord per step.
+    assert len({record.plan_id for record in runs(service)}) == 1
+    assert [call["step"] for call in runner.calls] == ["a", "b"]
+
+
+def test_run_plan_background_without_a_registry_is_refused(tmp_path: Path) -> None:
+    """No job registry: the honest answer is a refusal, not a silent sync run."""
+    tools, _service, runner = tools_for(tmp_path)
+
+    result = call(tools, "run_plan", {"proposal": PROPOSAL, "background": True})
+
+    assert not result.ok
+    assert result.error_code == "background_unavailable"
+    assert runner.calls == []  # nothing started behind the model's back
+
+
+def test_run_plan_background_closes_the_job_as_failed(tmp_path: Path) -> None:
+    """A failed run is a failed job, so the wake turn can say what happened."""
+    jobs = JobRegistry()
+    tools, _service, _runner = tools_for(
+        tmp_path, StepRunner(fail=frozenset({"step-b"})), jobs=jobs, session_id=SESSION_ID
+    )
+
+    result = call(tools, "run_plan", {"proposal": PROPOSAL, "background": True})
+    status = wait_for_job(jobs, result.data["job_id"])
+
+    assert status["status"] == "failed"
+    assert status["exit_code"] == 1
+    assert "failed" in status["output_tail"].lower()

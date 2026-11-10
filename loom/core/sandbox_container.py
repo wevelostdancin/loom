@@ -128,6 +128,11 @@ class DockerExecutor:
             "MPLBACKEND=Agg",
             "--env",
             "LANG=C.UTF-8",
+            # The container IS the OS boundary, so the worker may load native
+            # libraries and start processes (scanpy/pydeseq2/umap need ctypes
+            # and multiprocessing). The file and network rules stay: the run is
+            # --network none and only the workspace is writable.
+            *(["--env", "LOOM_SANDBOX_NATIVE_EXTENSIONS=1"] if self.policy.native_isolated else []),
             "-v",
             f"{workspace}:/workspace",
             # The host path too: in-code absolute paths (data references, the

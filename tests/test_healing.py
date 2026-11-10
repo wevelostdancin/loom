@@ -1,10 +1,12 @@
-"""WP4 tests: self-healing strategies, intervention log, healing loop limits.
+"""WP4 tests: the OOM strategy, the intervention log, healing loop limits.
 
-Covers plan §2 WP4 acceptance: failure patterns → strategy selection; OOM →
-resources raised (before/after in the Intervention); intervention limit (2)
-→ agent retry → waiting_hitl (manual_review); InterventionType
-classification; integration — a failing session logs interventions into the
-state and publishes ``intervention`` events on the SSE stream.
+Covers plan §2 WP4 acceptance: a memory kill selects the only deterministic
+strategy; an unrecognised (semantic) failure selects none and the structured
+payload says ``unknown`` honestly; OOM raises resources (before/after in the
+Intervention); intervention limit (2) → agent retry → waiting_hitl
+(manual_review); InterventionType classification; integration — a failing
+session logs interventions into the state and publishes ``intervention``
+events on the SSE stream.
 """
 
 from __future__ import annotations
@@ -24,14 +26,11 @@ from loom.execution.service import PlanService
 from loom.healing.interventions import Intervention, InterventionType
 from loom.healing.strategies import (
     DEFAULT_STRATEGIES,
-    ChromosomeNamingStrategy,
     FailureContext,
-    MissingIndexStrategy,
     OOMStrategy,
-    ParameterAdjustmentStrategy,
-    VersionMismatchStrategy,
     build_failure_context,
     build_failure_observation,
+    build_failure_payload,
     match_strategy,
 )
 from loom.registry.loader import AnalysisSpec, PipelineSpec
@@ -103,7 +102,8 @@ class TestStrategySelection:
     @pytest.mark.parametrize(
         ("exit_code", "tail"),
         [
-            (137, ""),
+            (137, ""),  # SIGKILL after the OOM killer
+            (104, ""),  # Nextflow's own kill of a task over its resource limit
             (1, "Killed"),
             (1, "process killed by OOM killer"),
             (1, "Cannot allocate memory"),
@@ -116,43 +116,26 @@ class TestStrategySelection:
     @pytest.mark.parametrize(
         "tail",
         [
-            "Reference not found: /refs/genome",
+            # Semantic classes: a log tail does not prove the fix, so the agent
+            # reads the structured failure and decides (T10b).
+            "Reference not found: /refs/genome.fa",
             "bwa index not found",
-            "salmon index missing",
-            "index not found: /refs/genome.fa",
-            "index not found: /refs/genome.fa",
+            "Sequence name 'chr1' not found in the sequence dictionary",
+            "too few reads after trimming",
+            "version mismatch: tool 1.2 vs workflow 2.0",
+            # The T4 false positive the bare word "index" once produced.
+            "column index out of range",
+            "some random failure",
         ],
     )
-    def test_missing_index_patterns(self, tail: str) -> None:
-        assert isinstance(match_strategy(make_failure(1, tail)), MissingIndexStrategy)
-
-    def test_index_word_in_unrelated_context_does_not_match(self) -> None:
-        """T4: the bare word "index" must not trigger MissingIndexStrategy."""
-        assert match_strategy(make_failure(1, "column index out of range")) is None
-
-    @pytest.mark.parametrize(
-        "tail",
-        ["version mismatch: tool 1.2 vs workflow 2.0", "Unsupported class file version"],
-    )
-    def test_version_mismatch_patterns(self, tail: str) -> None:
-        assert isinstance(match_strategy(make_failure(1, tail)), VersionMismatchStrategy)
+    def test_semantic_failures_match_no_strategy(self, tail: str) -> None:
+        assert match_strategy(make_failure(1, tail)) is None
 
     def test_unrecognised_failure_matches_nothing(self) -> None:
-        assert match_strategy(make_failure(1, "some random failure")) is None
         assert match_strategy(make_failure(None, "")) is None
 
-    def test_oom_has_priority_over_index(self) -> None:
-        failure = make_failure(137, "bwa index not found")
-        assert isinstance(match_strategy(failure), OOMStrategy)
-
     def test_default_strategies_order(self) -> None:
-        assert [type(s) for s in DEFAULT_STRATEGIES] == [
-            OOMStrategy,
-            MissingIndexStrategy,
-            ChromosomeNamingStrategy,
-            ParameterAdjustmentStrategy,
-            VersionMismatchStrategy,
-        ]
+        assert [type(strategy) for strategy in DEFAULT_STRATEGIES] == [OOMStrategy]
 
 
 # --- strategies: apply() ----------------------------------------------------------
@@ -181,18 +164,6 @@ class TestOOMStrategy:
         assert healed.pipeline.resources.memory_gb == 4
 
 
-class TestMarkerStrategies:
-    def test_missing_index_marks_request(self) -> None:
-        request = make_request({"cpus": 4, "memory_gb": 16})
-        healed = MissingIndexStrategy().apply(request)
-        assert healed.metadata["build_index"] is True
-        assert request.metadata == {}  # input not mutated
-
-    def test_version_mismatch_marks_request(self) -> None:
-        healed = VersionMismatchStrategy().apply(make_request())
-        assert healed.metadata["pin_container_version"] is True
-
-
 class TestInterventionClassification:
     def test_intervention_type_values(self) -> None:
         assert InterventionType.INFRASTRUCTURAL.value == "infrastructural"
@@ -201,25 +172,24 @@ class TestInterventionClassification:
         assert InterventionType.STRUCTURAL.value == "structural"
 
     def test_builtin_strategy_classification(self) -> None:
-        # §2.6: only a parametric change lowers the verdict; the rest are
-        # infrastructural and leave it untouched.
+        # §2.6: only a parametric change lowers the verdict. No built-in
+        # strategy is parametric any more — a parameter change is the agent's
+        # proposal, classified where it is reviewed, not guessed from a log.
         types = {strategy.name: strategy.intervention_type for strategy in DEFAULT_STRATEGIES}
-        assert types["parameter_adjustment"] is InterventionType.PARAMETRIC
-        for name in ("oom", "missing_index", "chromosome_naming", "version_mismatch"):
-            assert types[name] is InterventionType.INFRASTRUCTURAL
+        assert types == {"oom": InterventionType.INFRASTRUCTURAL}
 
     def test_intervention_as_dict(self) -> None:
         record = Intervention(
-            type=InterventionType.PARAMETRIC,
+            type=InterventionType.INFRASTRUCTURAL,
             strategy="oom",
             before={"resources": {"memory_gb": 32}},
-            after={"resources": {"memory_gb": 16}},
+            after={"resources": {"memory_gb": 64}},
         )
         data = record.as_dict()
-        assert data["type"] == "parametric"
+        assert data["type"] == "infrastructural"
         assert data["strategy"] == "oom"
         assert data["before"] == {"resources": {"memory_gb": 32}}
-        assert data["after"] == {"resources": {"memory_gb": 16}}
+        assert data["after"] == {"resources": {"memory_gb": 64}}
         assert data["timestamp"]  # ISO timestamp filled
 
 
@@ -429,13 +399,20 @@ class TestFailureObservation:
         assert len(observation) < 2000
 
     def test_unknown_error_class_without_matching_strategy(self, tmp_path: Path) -> None:
-        (tmp_path / "runner.log").write_text("some random failure\n", encoding="utf-8")
+        """A semantic failure has no strategy, and the payload says so."""
+        (tmp_path / "runner.log").write_text(
+            "ERROR: samplesheet column 'sample' is missing\n", encoding="utf-8"
+        )
         failure = build_failure_context(tmp_path, 1)
 
-        payload = json.loads(build_failure_observation(failure, tmp_path, []))
-
+        assert match_strategy(failure) is None
+        payload = build_failure_payload(failure, tmp_path, [])
         assert payload["error_class"] == "unknown"
         assert payload["interventions"] == []
+        assert payload["suggested_next"] == "manual_review"
+        # The agent gets the log's path, not a guessed strategy name.
+        assert payload["raw_log_path"] == str(tmp_path / "runner.log")
+        assert json.loads(build_failure_observation(failure, tmp_path, [])) == payload
 
     def test_the_review_carries_the_json_failure_without_log_text(self, tmp_path: Path) -> None:
         """Integration: the manual-review content carries the JSON observation only."""
@@ -535,38 +512,14 @@ class TestRunState:
 
 # --- the repair revision carries the strategy delta (not just a marker) ---------------
 
-#: A manifest whose parameter schema declares the parametric deltas, so the
-#: repair can carry them and validate_plan can re-check them.
-PARAM_PIPELINE = {
-    **HEAL_PIPELINE,
-    "parameters": [
-        {"name": "min_length", "type": "int", "default": 50, "range": [1, 200]},
-        {"name": "min_reads", "type": "int", "default": 1000, "range": [1, 10000]},
-        {"name": "max_memory", "type": "int", "default": 1024, "range": [256, 8192]},
-    ],
-}
 
-
-def assert_revision_validates(tmp_path: Path, repair, manifest: dict | None = None) -> None:
-    """The repair revision must survive the execution-time re-validation."""
-    from loom.execution.compiler import validate_plan
-
-    registry = healing_registry(tmp_path, manifest)
-    data = tmp_path / "data"
-    validate_plan(repair, registry, data, (data, registry.path))
-
-
-class TestAppliedDeltas:
+class TestAppliedOOMDelta:
     """A repair revision carries the strategy delta, not just an intention."""
 
-    def test_a_parameter_repair_carries_the_adjusted_params(self, tmp_path: Path) -> None:
-        runner = FakeHealingStepRunner(
-            fail_times=1,
-            log_text="Error: too few reads after trimming\n",
-            exit_code=1,
-        )
+    def test_an_oom_repair_carries_the_raised_memory(self, tmp_path: Path) -> None:
+        runner = FakeHealingStepRunner(fail_times=1)  # OOM once, then succeeds
         _config, store, service, session_id = healing_session(
-            tmp_path, runner, session="sess-param", manifest=PARAM_PIPELINE
+            tmp_path, runner, session="sess-oom-delta"
         )
 
         assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
@@ -574,73 +527,31 @@ class TestAppliedDeltas:
         assert repair is not None and repair.created_by == "repair"
         step = repair.steps[0]
         assert step.kind == "repair"
-        # The conservative delta: filters halved, the sort memory doubled.
-        assert step.params == {"min_length": 25, "min_reads": 500, "max_memory": 2048}
-        assert step.pre_commands == ()
-        record = interventions_of(service, session_id)[0]
-        assert record["strategy"] == "parameter_adjustment"
-        assert record["after"]["applied"] is True
-        assert_revision_validates(tmp_path, repair, PARAM_PIPELINE)
-
-    def test_a_missing_index_repair_carries_the_index_commands(self, tmp_path: Path) -> None:
-        runner = FakeHealingStepRunner(
-            fail_times=1,
-            log_text="ERROR: bwa index: reference not found: /refs/oryza/genome.fa\n",
-            exit_code=1,
-        )
-        _config, store, service, session_id = healing_session(
-            tmp_path, runner, session="sess-index"
-        )
-
-        assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
-        repair = active_plan(service, session_id).active()
-        assert repair is not None
-        step = repair.steps[0]
-        assert step.pre_commands == (("bwa", "index", "/refs/oryza/genome.fa"),)
-        record = interventions_of(service, session_id)[0]
-        assert record["strategy"] == "missing_index"
-        assert record["after"]["applied"] is True
-        assert_revision_validates(tmp_path, repair)
-
-    def test_a_marker_only_strategy_is_not_reported_as_applied(self, tmp_path: Path) -> None:
-        """Chromosome naming has no expression in the plan: applied stays False."""
-        runner = FakeHealingStepRunner(
-            fail_times=1,
-            log_text="Sequence name 'chr1' not found in the sequence dictionary\n",
-            exit_code=1,
-        )
-        _config, store, service, session_id = healing_session(
-            tmp_path, runner, session="sess-marker"
-        )
-
-        assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
-        repair = active_plan(service, session_id).active()
-        assert repair is not None
-        step = repair.steps[0]
+        # The manifest declares 32 GB, so the repair asks for double.
+        assert step.resources.memory_gb == 64
         assert step.params == {}
         assert step.pre_commands == ()
         record = interventions_of(service, session_id)[0]
-        assert record["strategy"] == "chromosome_naming"
-        assert record["after"]["applied"] is False
+        assert record["strategy"] == "oom"
+        assert record["before"]["resources"]["memory_gb"] == 32
+        assert record["after"]["resources"]["memory_gb"] == 64
+        assert record["after"]["applied"] is True
 
-    def test_an_undeclared_parameter_delta_is_skipped_not_faked(self, tmp_path: Path) -> None:
-        """The default manifest declares no parameters: the delta cannot apply."""
+    def test_a_semantic_failure_gets_no_repair_and_no_intervention(self, tmp_path: Path) -> None:
+        """No deterministic remedy: no repair revision, no invented record."""
         runner = FakeHealingStepRunner(
             fail_times=1,
-            log_text="Error: too few reads after trimming\n",
+            log_text="ERROR: adapter longer than the reads\n",
             exit_code=1,
         )
         _config, store, service, session_id = healing_session(
-            tmp_path, runner, session="sess-param-undeclared"
+            tmp_path, runner, session="sess-agent-owns"
         )
 
-        assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
-        repair = active_plan(service, session_id).active()
-        assert repair is not None
-        assert repair.steps[0].params == {}
-        record = interventions_of(service, session_id)[0]
-        assert record["after"]["applied"] is False
-        assert_revision_validates(tmp_path, repair)
+        assert wait_for_status(store, session_id, {"failed", "done"}) == "failed"
+        assert [call["kind"] for call in runner.calls] == ["pipeline"]
+        assert interventions_of(service, session_id) == []
+        assert store.get_pending(session_id) is None
 
 
 # --- integration: session lifecycle --------------------------------------------------

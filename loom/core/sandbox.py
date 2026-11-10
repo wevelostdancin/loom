@@ -5,6 +5,10 @@ This is the safety boundary around the generate/execute loop:
 - Python runs in a separate interpreter with a persistent namespace, resource
   limits, a private workspace and an audit hook that denies network access,
   process creation and file access outside the configured read roots;
+- the audit-hook blocks on process creation and native code (ctypes) are
+  relaxed only when an OS boundary — the container backend or a live platform
+  wrapper — contains them instead (LOOM_SANDBOX_NATIVE); network and file rules
+  stay in the hook either way;
 - shell and R are disabled by default; when explicitly enabled they run through
   the platform sandbox if one is available (macOS sandbox-exec / Linux bwrap),
   otherwise they fail closed;
@@ -44,6 +48,18 @@ __all__ = [
 #: (default) or the docker container sandbox (loom.core.sandbox_container).
 BACKEND_ENV = "LOOM_SANDBOX_BACKEND"
 BACKENDS = ("process", "container")
+
+#: Env switch for native extensions: may the worker call ctypes and start
+#: processes? "auto" (default) says yes only where an OS boundary already
+#: contains them; "on"/"off" pin the answer for an operator who knows the host.
+NATIVE_ENV = "LOOM_SANDBOX_NATIVE"
+NATIVE_MODES = ("auto", "on", "off")
+
+#: Env switch for the platform wrapper around the worker (opt-in, probed).
+OS_WRAPPER_ENV = "LOOM_SANDBOX_OS_WRAPPER"
+
+#: Worker argv flag mirroring an explicit native decision (see worker_command).
+NATIVE_FLAG = "--native"
 
 #: The worker script this executor starts (a test seam: a fake worker pins the
 #: handshake without paying for the real research stack).
@@ -103,6 +119,12 @@ class SandboxPolicy:
             SANDBOX_UNAVAILABLE when docker is unavailable — never a silent
             fallback). None reads LOOM_SANDBOX_BACKEND at construction time;
             an unset variable counts as "process".
+        native_extensions: Allow the worker to call ctypes and to create
+            processes. None reads LOOM_SANDBOX_NATIVE ("auto" when unset): "on"
+            is True, "off" is False, and "auto" is True for the container
+            backend (the container is the boundary) while the process backend
+            stays undecided until :attr:`native_isolated` asks the wrapper.
+            An explicit value wins over the environment.
     """
 
     read_roots: tuple[Path, ...] = ()
@@ -113,6 +135,7 @@ class SandboxPolicy:
     packages: tuple[str, ...] = DEFAULT_SANDBOX_PACKAGES
     enabled: bool = True
     backend: str | None = None
+    native_extensions: bool | None = None
 
     def __post_init__(self) -> None:
         backend = self.backend or (os.environ.get(BACKEND_ENV, "") or "process").strip().lower()
@@ -120,6 +143,44 @@ class SandboxPolicy:
             raise ValueError(f"{BACKEND_ENV} must be one of {'/'.join(BACKENDS)}, got {backend!r}")
         # frozen dataclass: resolve the env default once, at construction.
         object.__setattr__(self, "backend", backend)
+        if self.native_extensions is not None:
+            # An explicit decision is the operator's: the environment only
+            # fills in the default, it does not override a policy that was
+            # built with an answer already.
+            return
+        mode = (os.environ.get(NATIVE_ENV, "") or "auto").strip().lower()
+        if mode not in NATIVE_MODES:
+            raise ValueError(f"{NATIVE_ENV} must be one of {'/'.join(NATIVE_MODES)}, got {mode!r}")
+        if mode == "on":
+            object.__setattr__(self, "native_extensions", True)
+        elif mode == "off":
+            object.__setattr__(self, "native_extensions", False)
+        elif backend == "container":
+            # The container already is the OS boundary: the worker inside it
+            # may call ctypes and fork without asking the audit hook, and no
+            # host probe can answer for the image. Deciding here (not in the
+            # property) keeps the container path free of subprocess probes.
+            object.__setattr__(self, "native_extensions", True)
+        # "auto" on the process backend stays undecided: see native_isolated.
+
+    @property
+    def native_isolated(self) -> bool:
+        """Whether an OS boundary contains native code for this policy.
+
+        "auto" cannot be answered at construction for the process backend: it
+        depends on whether the platform wrapper actually runs on this host, and
+        answering that costs a subprocess probe. Policies are built per request
+        and per tool call, so the probe is deferred to the one caller that needs
+        the answer — the worker start — and sandbox_available caches the verdict
+        per workspace. An explicit True (env "on") deliberately skips the probe:
+        it is the operator's documented escape hatch, not a host fact.
+        """
+        if self.native_extensions is not None:
+            return self.native_extensions
+        if os.environ.get(OS_WRAPPER_ENV, "0") != "1":
+            # No wrapper requested: the audit hook is the only boundary left.
+            return False
+        return sandbox_available(self)
 
     def resolved_read_roots(self) -> tuple[Path, ...]:
         roots = {Path(item).resolve(strict=False) for item in self.read_roots}
@@ -198,6 +259,12 @@ class SandboxedPython:
             "PYTHONDONTWRITEBYTECODE": "1",
             "LANG": "C.UTF-8",
         }
+        if self.policy.native_isolated:
+            # The environment carries the *resolved* answer, the argv flag only
+            # mirrors an explicit decision (worker_command): "auto" is decided
+            # by the wrapper probe, which a test can pin without a probe only
+            # through this variable.
+            env["LOOM_SANDBOX_NATIVE_EXTENSIONS"] = "1"
         (self.workspace / "tmp").mkdir(parents=True, exist_ok=True)
         worker = _WORKER_PATH
         # An environment kernel runs on the prefix's own python: that is where
@@ -459,12 +526,20 @@ def worker_command(argv: list[str], policy: SandboxPolicy) -> list[str]:
     validated on a host where the wrapper actually runs, the default stays
     the audit-hook-only worker: a silent, unstartable sandbox would be worse
     than a documented gap.
+
+    An explicit native decision (env "on", or the container backend) appends
+    "--native" so the worker drops its process/native blocks. "auto" is not
+    mirrored here: it depends on the wrapper probe, and the resolved answer
+    travels through LOOM_SANDBOX_NATIVE_EXTENSIONS in the worker's environment
+    (see SandboxedPython._start), which keeps this argv contract stable for the
+    hosts that never opt in.
     """
-    if os.environ.get("LOOM_SANDBOX_OS_WRAPPER", "0") != "1":
-        return argv
-    wrapped = sandboxed_command(argv, policy)
+    command = [*argv, NATIVE_FLAG] if policy.native_extensions is True else argv
+    if os.environ.get(OS_WRAPPER_ENV, "0") != "1":
+        return command
+    wrapped = sandboxed_command(command, policy)
     if wrapped is None or not sandbox_available(policy):
-        return argv
+        return command
     return wrapped
 
 
@@ -497,6 +572,25 @@ def _probe_platform_wrapper(policy: SandboxPolicy) -> bool:
     return completed.returncode == 0
 
 
+def _native_flag(native: str | None) -> bool | None:
+    """Translate the config spelling into the policy field.
+
+    None (and "auto") means "let the policy resolve it": the environment or the
+    backend answers, never this function. An unknown spelling is a config error,
+    not a silent default — the two mistakes cost very different amounts.
+    """
+    if native is None:
+        return None
+    value = native.strip().lower()
+    if value == "auto":
+        return None
+    if value == "on":
+        return True
+    if value == "off":
+        return False
+    raise ValueError(f"{NATIVE_ENV} must be one of {'/'.join(NATIVE_MODES)}, got {native!r}")
+
+
 def sandbox_policy_for(
     *,
     read_roots: tuple[str | Path, ...] = (),
@@ -505,8 +599,13 @@ def sandbox_policy_for(
     memory_mb: int = 4096,
     packages: tuple[str, ...] = DEFAULT_SANDBOX_PACKAGES,
     enabled: bool = True,
+    native: str | None = None,
 ) -> SandboxPolicy:
-    """Build a policy from app config without importing the server layer."""
+    """Build a policy from app config without importing the server layer.
+
+    ``native`` is the LoomConfig.sandbox_native spelling; None leaves the
+    decision to the policy (env LOOM_SANDBOX_NATIVE, then the backend).
+    """
     return SandboxPolicy(
         read_roots=tuple(Path(item) for item in read_roots),
         workspace=Path(workspace) if workspace is not None else None,
@@ -514,4 +613,5 @@ def sandbox_policy_for(
         memory_mb=memory_mb,
         packages=packages,
         enabled=enabled,
+        native_extensions=_native_flag(native),
     )

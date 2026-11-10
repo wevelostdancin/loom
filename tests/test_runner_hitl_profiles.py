@@ -31,7 +31,7 @@ from loom.agent.transcript import (
 from loom.corpus.models import Algorithm
 from loom.corpus.service import attach_algorithm
 from loom.corpus.topics import create_topic, get_topic, list_topics, set_session_topic
-from loom.server import runner_service
+from loom.server import agent_driver, runner_service
 from loom.server.api import create_app
 from loom.server.runner_service import (
     SessionRunnerService,
@@ -101,7 +101,7 @@ class Harness:
             )
 
         self._monkeypatch.setattr(self.service, "_build_decider", build_decider)
-        self._monkeypatch.setattr(runner_service, "run_agent_session", fake_run_agent_session)
+        self._monkeypatch.setattr(agent_driver, "run_agent_session", fake_run_agent_session)
         self.service._run_agent(session_id)
         return captured
 
@@ -219,14 +219,14 @@ def test_explore_probes_the_platform_sandbox_before_free_shell(
     operator's approval instead of an unwrapped host process.
     """
     harness = make_harness()
-    monkeypatch.setattr(runner_service, "sandbox_available", lambda policy: False)
+    monkeypatch.setattr(agent_driver, "sandbox_available", lambda policy: False)
     no_sandbox = harness.drive(harness.session("no-sandbox", agent_mode="explore"))["policy"]
 
     assert no_sandbox.shell_mode == "ask"
     assert no_sandbox.sandbox_available is False
     assert no_sandbox.ask_effects == frozenset()
 
-    monkeypatch.setattr(runner_service, "sandbox_available", lambda policy: True)
+    monkeypatch.setattr(agent_driver, "sandbox_available", lambda policy: True)
     sandboxed = harness.drive(harness.session("sandboxed", agent_mode="explore"))["policy"]
 
     assert sandboxed.shell_mode == "on"
@@ -496,7 +496,7 @@ def test_an_unreadable_corpus_is_an_explicit_journal_line(
         def by_session(self, session_id: str) -> list[Any]:
             raise RuntimeError("corpus unavailable")
 
-    monkeypatch.setattr(runner_service, "SqliteCorpusStore", BrokenCorpus)
+    monkeypatch.setattr(agent_driver, "SqliteCorpusStore", BrokenCorpus)
 
     harness.drive(session_id)
 

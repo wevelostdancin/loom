@@ -95,6 +95,7 @@ def make_tools(
         "notebook_read": "compute",
         "notebook_edit": "compute",
         "notebook_run": "compute",
+        "notebook_verify": "compute",
     }
     return tools
 

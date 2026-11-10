@@ -507,6 +507,11 @@ def test_the_pipeline_guide_lists_every_manifest_with_its_state(tmp_path: Path) 
     )
     store = SessionStore(config.db_path)
     service = SessionRunnerService(store, config)
+    # The guide reflects THIS host. Pin a host without Nextflow or a container
+    # engine so the expectation does not depend on what the test machine has.
+    from loom.execution.container_runtime import ContainerRuntime
+
+    service._runtime_capability = ContainerRuntime()
     try:
         guide = service._pipeline_guide()
     finally:
@@ -1369,124 +1374,3 @@ def test_the_delegate_tool_runs_a_child_loop_and_returns_only_its_answer(
     assert "delegate:" in body
     # ...and nothing the child was asked or read lands in the session history.
     assert "перечисли файлы в data" not in body
-
-
-def test_a_ptc_gate_blocks_until_the_human_approves(tmp_path: Path) -> None:
-    """The sandbox thread waits on the gate; approve wakes it with a grant."""
-    import threading
-
-    from loom.agent.policy import PolicyAction, PolicyDecision
-
-    _config, store, service = make_service(tmp_path, step_runner=FakeStepRunner())
-    store.create_session(
-        "s1",
-        source="test",
-        task_text="t",
-        data_dir=str(tmp_path),
-        mode="explore",
-        agent_mode="auto",
-    )
-    verdict = PolicyDecision(action=PolicyAction.ASK, risk="medium", findings=("writes",))
-    answer: dict[str, bool] = {}
-
-    def waiter() -> None:
-        answer["granted"] = service._wait_for_ptc_approval(
-            "s1", "shell", {"command": "mkdir build"}, None, verdict
-        )
-
-    thread = threading.Thread(target=waiter, daemon=True)
-    thread.start()
-    try:
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and store.get_pending("s1") is None:
-            time.sleep(0.02)
-        assert store.get_pending("s1") is not None
-
-        service.approve("s1", "effect_approval")
-
-        thread.join(timeout=5.0)
-        assert answer == {"granted": True}
-        # The gate is gone and the session runs again: the drive never unwound.
-        assert store.get_pending("s1") is None
-        assert store.get_session("s1")["status"] == "running"
-    finally:
-        service.shutdown()
-
-
-def test_a_ptc_gate_times_out_instead_of_wedging_the_sandbox(tmp_path: Path, monkeypatch) -> None:
-    from loom.agent.policy import PolicyAction, PolicyDecision
-
-    _config, store, service = make_service(tmp_path, step_runner=FakeStepRunner())
-    store.create_session(
-        "s1",
-        source="test",
-        task_text="t",
-        data_dir=str(tmp_path),
-        mode="explore",
-        agent_mode="auto",
-    )
-    monkeypatch.setattr(service, "_PTC_WAIT_TIMEOUT_S", 0.05)
-    verdict = PolicyDecision(action=PolicyAction.ASK)
-
-    granted = service._wait_for_ptc_approval("s1", "shell", {"command": "ls"}, None, verdict)
-
-    assert granted is False
-    service.shutdown()
-
-
-def test_a_ptc_gate_timeout_removes_the_durable_gate(tmp_path: Path, monkeypatch) -> None:
-    """A gate nobody waits on must not stay visible to the operator."""
-    from loom.agent.policy import PolicyAction, PolicyDecision
-
-    _config, store, service = make_service(tmp_path, step_runner=FakeStepRunner())
-    store.create_session(
-        "s1",
-        source="test",
-        task_text="t",
-        data_dir=str(tmp_path),
-        mode="explore",
-        agent_mode="auto",
-    )
-    monkeypatch.setattr(service, "_PTC_WAIT_TIMEOUT_S", 0.05)
-
-    granted = service._wait_for_ptc_approval(
-        "s1", "shell", {"command": "ls"}, None, PolicyDecision(action=PolicyAction.ASK)
-    )
-
-    assert granted is False
-    assert store.get_pending("s1") is None
-    assert store.get_session("s1")["status"] == "running"
-    assert service._ptc_waits == {}
-    service.shutdown()
-
-
-def test_answering_an_expired_ptc_gate_is_refused(tmp_path: Path, monkeypatch) -> None:
-    """A late approve must be an error, not a silent 200 that does nothing."""
-    import pytest
-
-    from loom.agent.policy import PolicyAction, PolicyDecision
-
-    _config, store, service = make_service(tmp_path, step_runner=FakeStepRunner())
-    store.create_session(
-        "s1",
-        source="test",
-        task_text="t",
-        data_dir=str(tmp_path),
-        mode="explore",
-        agent_mode="auto",
-    )
-    monkeypatch.setattr(service, "_PTC_WAIT_TIMEOUT_S", 0.05)
-    service._wait_for_ptc_approval(
-        "s1", "shell", {"command": "ls"}, None, PolicyDecision(action=PolicyAction.ASK)
-    )
-    # Re-create the row the way a stuck client would see it, then answer it.
-    service.store.set_pending(
-        "s1", "effect_approval", json.dumps({"ptc": True, "call_id": "ptc-dead"})
-    )
-    service.store.update_status("s1", "waiting_hitl")
-
-    with pytest.raises(ValueError, match="expired"):
-        service.approve("s1", "effect_approval")
-
-    assert service.store.get_pending("s1") is None
-    service.shutdown()

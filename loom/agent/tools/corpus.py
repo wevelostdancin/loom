@@ -95,6 +95,19 @@ class CorpusUpdateHypothesisArgs(ToolArgs):
         ),
     )
     note: str = Field(default="", max_length=2000, description="One line: what decided the status.")
+    statistics: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Required for supported/refuted. Fields: test (non-empty string, e.g. "
+            "'Welch t-test', 'DESeq2 Wald'); n (int > 0); effect_size (number or a "
+            "non-empty string such as 'log2FC=1.4'); p_value or padj (a number in "
+            "(0, 1]; padj is preferred when both are given); confounders_checked "
+            "(a non-empty list of strings; ['none identified'] is allowed); "
+            "negative_control (a non-empty string: the control or null model that "
+            "shows the effect is not an artifact). A status change is refused while "
+            "any of them is missing or invalid."
+        ),
+    )
 
 
 class CorpusListArgs(ToolArgs):
@@ -167,10 +180,14 @@ class CorpusTools:
                 name="corpus_update_hypothesis",
                 description=(
                     "Move a hypothesis to open/supported/refuted. A supported or "
-                    "refuted status REQUIRES evidence_ids: corpus ids "
-                    "(experiment_note, claim, algorithm) or run ids of this session. "
-                    "An id that does not exist is refused, and the evidence is linked "
-                    "to the hypothesis, so the claim can always be traced back."
+                    "refuted status REQUIRES evidence_ids (corpus ids experiment_note/"
+                    "claim/algorithm, or run ids of this session) AND statistics: "
+                    "test, n > 0, effect_size, p_value or padj, confounders_checked "
+                    "(non-empty; ['none identified'] allowed) and negative_control. "
+                    "The change is refused while any of them is missing or invalid. An "
+                    "evidence id that does not exist is refused too, and the evidence "
+                    "is linked to the hypothesis, so the conclusion can always be "
+                    "traced back and re-checked."
                 ),
                 effect=ToolEffect.READ,
                 args_model=CorpusUpdateHypothesisArgs,
@@ -201,6 +218,8 @@ class CorpusTools:
         raw_ids = args.get("evidence_ids")
         evidence_ids = [str(item) for item in raw_ids] if isinstance(raw_ids, list) else []
         note = str(args.get("note") or "").strip() or None
+        raw_statistics = args.get("statistics")
+        statistics = dict(raw_statistics) if isinstance(raw_statistics, Mapping) else None
         try:
             result = update_hypothesis_status(
                 self._store,
@@ -208,6 +227,7 @@ class CorpusTools:
                 status=status,
                 evidence_ids=evidence_ids,
                 note=note,
+                statistics=statistics,
                 session_id=self._session_id,
             )
         except ValidationError as exc:
@@ -223,11 +243,12 @@ class CorpusTools:
                 error_code="hypothesis_update_failed",
                 error="corpus_update_hypothesis: the change could not be recorded",
             )
+        recorded = ", statistics recorded" if result.get("statistics") else ""
         return ToolResult(
             ok=True,
             output=(
                 f"hypothesis {hypothesis_id} -> {status}"
-                f" (evidence: {len(result['evidence'])}, links: {len(result['links'])})"
+                f" (evidence: {len(result['evidence'])}, links: {len(result['links'])}{recorded})"
             ),
             summary=f"corpus: hypothesis {status}",
             data=result,

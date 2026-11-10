@@ -347,7 +347,10 @@ def test_run_plan_takes_only_a_plan_proposal() -> None:
 
     properties = spec.args_model.model_json_schema()["properties"]
 
-    assert set(properties) == {"proposal"}
+    # background is a scheduling flag, not a plan field: it cannot change what
+    # the plan is, only whether the turn waits for it.
+    assert set(properties) == {"proposal", "background"}
+    assert properties["background"]["type"] == "boolean"
     # A legacy caller's arguments are refused outright.
     result = ToolDispatcher().run(spec, {"pipeline": "qc-fastq", "params": {}})
     assert result.ok is False

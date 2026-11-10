@@ -85,10 +85,17 @@ class GuardrailConfig:
 DEFAULT_GUARDRAILS = GuardrailConfig()
 
 #: The Explore (free) ladder (spec §5.2): loop protection stays, but a research
-#: drive may legitimately repeat an action for a while, so the repeated-action
-#: warn/halt pair is set directly to 6/12. The loop's legacy ``max_repeats``
-#: stop is a floor under the ladder, never above it.
-FREE_GUARDRAILS = replace(DEFAULT_GUARDRAILS, repeated_action=_thresholds(6, 12))
+#: drive legitimately repeats actions and results while it converges -- a
+#: parameter sweep, a script debugged three times, a job polled while it runs.
+#: All three pairs are widened, not only repeated-action: the 2/3 defaults
+#: killed an investigation that was still making progress on a third similar
+#: read. The loop's legacy ``max_repeats`` stop stays a floor under the ladder.
+FREE_GUARDRAILS = replace(
+    DEFAULT_GUARDRAILS,
+    repeated_action=_thresholds(6, 12),
+    repeated_result=_thresholds(4, 8),
+    no_progress=_thresholds(4, 8),
+)
 
 
 @dataclass(frozen=True)

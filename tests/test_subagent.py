@@ -48,7 +48,9 @@ def _recon(task: str, registry: ToolRegistry) -> Any:
 def test_the_subset_is_read_only_and_never_reaches_a_forbidden_tool() -> None:
     subset = subagent_registry(_parent())
 
-    assert sorted(subset.all()) == ["grep", "read_file"]
+    # recon keeps the sandboxed REPL (it writes only inside the workspace) and
+    # still never reaches a mutating or planning tool.
+    assert sorted(subset.all()) == ["grep", "read_file", "run_python"]
     assert not (set(subset.all()) & FORBIDDEN_TOOLS)
 
 

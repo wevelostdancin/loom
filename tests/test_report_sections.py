@@ -5,8 +5,6 @@ from __future__ import annotations
 import pytest
 
 from loom.explore.models import (
-    ChainSpec,
-    ChainStep,
     CheckStatus,
     DataKind,
     DataProfile,
@@ -66,14 +64,6 @@ def test_report_has_all_five_sections_and_trust_label() -> None:
             sha256="a" * 64,
             verified=True,
         ),
-        chain=ChainSpec(
-            id="ecoli_wgs",
-            data_kind=DataKind.WGS,
-            steps=[
-                ChainStep(id="assemble", pipeline="bacass"),
-                ChainStep(id="screen", pipeline="funcscan", optional=True),
-            ],
-        ),
         verification=Verification(
             status=VerificationStatus.PASS,
             checks=[
@@ -91,7 +81,7 @@ def test_report_has_all_five_sections_and_trust_label() -> None:
     for heading in (
         "## What I understood about the data",
         "## Decision",
-        "## Chain and reference",
+        "## Reference",
         "## Self-check",
         "## Applicability limits",
     ):
@@ -102,7 +92,7 @@ def test_report_has_all_five_sections_and_trust_label() -> None:
     assert "Escherichia coli" in text
     assert "4.62e+06" in text
     assert "busco" in text
-    assert "bacass" in text and "funcscan (optional)" in text
+    assert "chain" not in text.lower()
 
 
 def _verification(status: VerificationStatus) -> Verification:
@@ -142,7 +132,7 @@ def test_trust_label_is_derived_from_verification(
     assert "self-verified" not in text
 
 
-def test_refusal_is_explicit_and_has_no_chain() -> None:
+def test_refusal_is_explicit_and_has_no_pipeline_section() -> None:
     text = render_explore_report(
         session_id="s2",
         profile=_profile(),
@@ -156,7 +146,7 @@ def test_refusal_is_explicit_and_has_no_chain() -> None:
     assert "action: refuse" in text
     assert "blocked on: reference" in text
     assert "No pipeline was run for this session." in text
-    assert "chain: none" in text
+    assert "## Reference" in text
     assert "Self-check" in text and "Not run." in text
 
 

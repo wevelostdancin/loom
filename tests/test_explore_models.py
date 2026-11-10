@@ -6,10 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from loom.explore.models import (
-    ChainSpec,
-    ChainStep,
     CheckStatus,
-    DataKind,
     Decision,
     DecisionAction,
     ReferenceChoice,
@@ -88,25 +85,3 @@ def test_verification_rejects_a_status_that_contradicts_its_checks() -> None:
 
     verification = Verification(status=VerificationStatus.REVIEW, checks=checks)
     assert verification.scope == "routine"
-
-
-def test_chain_step_ids_must_be_unique() -> None:
-    with pytest.raises(ValidationError):
-        ChainSpec(
-            id="ecoli_wgs",
-            data_kind=DataKind.WGS,
-            steps=[
-                ChainStep(id="assemble", pipeline="bacass"),
-                ChainStep(id="assemble", pipeline="funcscan"),
-            ],
-        )
-
-
-def test_chain_roundtrip() -> None:
-    spec = ChainSpec(
-        id="ecoli_wgs",
-        data_kind=DataKind.WGS,
-        organism_scope=["Escherichia coli"],
-        steps=[ChainStep(id="assemble", pipeline="bacass")],
-    )
-    assert ChainSpec.model_validate_json(spec.model_dump_json()) == spec

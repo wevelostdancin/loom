@@ -23,7 +23,7 @@ from loom.agent.policy import DiskBudget, PolicyAction
 from loom.agent.tools.network import NetworkTools
 from loom.corpus.models import payload_size
 from loom.corpus.store import SqliteCorpusStore
-from loom.server import runner_service
+from loom.server import agent_driver
 from loom.server.runner_service import (
     SessionRunnerService,
     _hitl_profile_of,
@@ -75,7 +75,7 @@ class Harness:
                 super().__init__(**kwargs)
                 handed.append(kwargs.get("disk_budget"))
 
-        monkeypatch.setattr(runner_service, "NetworkTools", SpyNetworkTools)
+        monkeypatch.setattr(agent_driver, "NetworkTools", SpyNetworkTools)
         # The decider is built before the loop: it needs a provider key in
         # production and the loop is stubbed here, so a no-op decider is enough.
         monkeypatch.setattr(
@@ -119,7 +119,7 @@ class Harness:
                 state=LoopState(steps=1),
             )
 
-        self._monkeypatch.setattr(runner_service, "run_agent_session", fake_run_agent_session)
+        self._monkeypatch.setattr(agent_driver, "run_agent_session", fake_run_agent_session)
         self.service._run_agent(session_id)
         return self.loop_kwargs
 
@@ -175,7 +175,7 @@ def test_explore_reaches_the_loop_as_the_free_profile(
 ) -> None:
     # The free shell is free only behind a working platform sandbox (spec §5);
     # the fallback without one is pinned in test_runner_hitl_profiles.
-    monkeypatch.setattr(runner_service, "sandbox_available", lambda policy: True)
+    monkeypatch.setattr(agent_driver, "sandbox_available", lambda policy: True)
     harness = make_harness(agent_max_steps=10)
     session_id = harness.session("sess-wire-free", agent_mode="explore")
 

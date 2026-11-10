@@ -37,11 +37,13 @@ from loom.agent.loop import AgentRun, AgentStop, ModelDecision, run_loop
 from loom.agent.model import ChatModelDecider
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.agent.tools.research import (
+    CRITIC_SYSTEM,
     MAX_DEPTH,
     MAX_STEPS_CAP,
     NEVER_DELEGATED,
     RESEARCH_SYSTEM,
     child_budget,
+    critic_registry,
     research_registry,
 )
 
@@ -66,12 +68,19 @@ FORBIDDEN_TOOLS = frozenset(
     {
         *NEVER_DELEGATED,
         "run_plan",
-        "run_python",
         "corpus_add",
         "write_file",
         "edit_file",
     }
 )
+
+#: Compute a recon child may use although its effect is not READ.
+#:
+#: "Inspect the dirty data" without pandas/duckdb/pysam is reading raw headers
+#: blind: run_python is the sandboxed REPL (read-only data roots, writes only
+#: inside the session workspace, no network, no subprocesses), so it cannot
+#: widen the recon envelope beyond the workspace the parent already owns.
+RECON_COMPUTE_TOOLS = frozenset({"run_python"})
 
 #: Characters of the delegated answer kept in the parent observation.
 MAX_ANSWER_CHARS = 8_000
@@ -88,15 +97,21 @@ class SubagentResult:
     error: str | None = None
 
 
-def subagent_registry(parent: ToolRegistry) -> ToolRegistry:
+def subagent_registry(parent: ToolRegistry, *, allow_compute: bool = True) -> ToolRegistry:
     """A read-only subset of `parent` for one delegated recon run.
 
     The subset is a copy: registering into it never touches the parent, and
-    the parent keeps seeing the tools it registered.
+    the parent keeps seeing the tools it registered. `allow_compute` adds the
+    sandboxed run_python: a recon child that cannot read a parquet or a BAM
+    header is guessing, and the REPL stays inside the session workspace.
     """
     subset = ToolRegistry()
     for name, spec in parent.all().items():
-        if name in FORBIDDEN_TOOLS or spec.effect is not ToolEffect.READ:
+        if name in FORBIDDEN_TOOLS:
+            continue
+        if spec.effect is not ToolEffect.READ and not (
+            allow_compute and name in RECON_COMPUTE_TOOLS
+        ):
             continue
         subset.register(spec)
     return subset
@@ -143,13 +158,14 @@ class DelegateArgs(ToolArgs):
     """One delegated task: what to do and which envelope it runs in."""
 
     task: str = Field(min_length=1)
-    #: recon — read-only data reconnaissance; research — literature/databases.
-    mode: Literal["recon", "research"]
-    #: research only: narrow the child registry to these tool names.
+    #: recon — data reconnaissance; research — literature/databases;
+    #: critic — a cold-context statistical review of one claim and its evidence.
+    mode: Literal["recon", "research", "critic"]
+    #: research/critic only: narrow the child registry to these tool names.
     sources: list[str] | None = None
     #: The model may ask for a longer run, but never an unbounded one: an
     #: argument without a ceiling lets a delegation spend the whole session.
-    max_steps: int = Field(default=8, ge=1, le=12)
+    max_steps: int = Field(default=8, ge=1, le=24)
 
 
 #: A recon decider factory: task + the subset registry -> the loop's decide callable.
@@ -182,6 +198,7 @@ class DelegateTool:
         should_stop: Callable[[], bool] | None = None,
         depth: int = 0,
         allow_compute: bool = False,
+        on_review: Callable[[str], None] | None = None,
     ) -> None:
         self._parent = parent
         self._recon_factory = recon_factory
@@ -200,6 +217,10 @@ class DelegateTool:
         # Explore (the free preset) hands the research child the sandboxed
         # run_python; the asking presets keep the read-only registry.
         self._allow_compute = allow_compute
+        #: Called with the critic's verdict text. The runner records it as the
+        #: session's critic_review fact, which is what the goal driver checks
+        #: before it lets an investigation close.
+        self._on_review = on_review
 
     def register(self, registry: ToolRegistry) -> None:
         registry.register(
@@ -207,11 +228,12 @@ class DelegateTool:
                 name="delegate",
                 description=(
                     "Delegate one bounded task to an isolated subagent and get only "
-                    'its conclusion back. mode="recon" is read-only data '
-                    'reconnaissance (many files, unknown headers); mode="research" '
-                    "is a literature/database sweep. The child's raw tool traffic "
-                    "never enters this conversation; it cannot run plans, write "
-                    "files or ask the operator."
+                    'its conclusion back. mode="recon" is data reconnaissance '
+                    '(many files, unknown headers); mode="research" is a '
+                    'literature/database sweep; mode="critic" is a cold-context '
+                    "statistical review of a claim, its code and its numbers. The "
+                    "child's raw tool traffic never enters this conversation; it "
+                    "cannot run plans, write files or ask the operator."
                 ),
                 # A delegation reads data and returns text: it never mutates the
                 # workspace, and it must not run in parallel with a mutating call.
@@ -231,9 +253,11 @@ class DelegateTool:
             return self._run_recon(task, args)
         if mode == "research":
             return self._run_research(task, args)
+        if mode == "critic":
+            return self._run_critic(task, args)
         return ToolResult(
             ok=False,
-            error='delegate: mode must be "recon" or "research"',
+            error='delegate: mode must be "recon", "research" or "critic"',
             error_code="invalid_mode",
         )
 
@@ -242,7 +266,7 @@ class DelegateTool:
     def _run_recon(self, task: str, args: Mapping[str, Any]) -> ToolResult:
         if self._recon_factory is None:
             return ToolResult(ok=False, error="delegate: recon mode is not configured")
-        registry = subagent_registry(self._parent)
+        registry = subagent_registry(self._parent, allow_compute=True)
         if not registry.all():
             return ToolResult(
                 ok=False, error="delegate: no read-only tools are available for a recon run"
@@ -356,6 +380,76 @@ class DelegateTool:
             data={"steps": run.steps, "tools": sorted(child.all()), "mode": "research"},
         )
 
+    # -- critic: a cold-context statistical review --------------------------------
+
+    def _run_critic(self, task: str, args: Mapping[str, Any]) -> ToolResult:
+        """One independent review: same loop, a reviewer's envelope and prompt.
+
+        The critic is a fresh child with no parent history, so it cannot be
+        anchored by the author's reasoning. It gets no corpus writes and no
+        plan execution: it reviews the evidence, it does not repair it.
+        """
+        if self._depth >= MAX_DEPTH:
+            return ToolResult(
+                ok=False,
+                error_code="max_depth",
+                error=(
+                    f"delegate: nesting is limited to {MAX_DEPTH} levels; "
+                    f"this run is already at level {self._depth}"
+                ),
+                data={"depth": self._depth},
+            )
+        if self._model_factory is None:
+            return ToolResult(ok=False, error="delegate: critic mode is not configured")
+        max_steps = min(int(args.get("max_steps") or self._max_steps), MAX_STEPS_CAP)
+        try:
+            budget = child_budget(self._budget_source, max_steps)
+        except BudgetExceeded as exc:
+            return ToolResult(
+                ok=False,
+                error_code="budget_exhausted",
+                error=f"delegate refused: {exc.reason}",
+            )
+        sources = args.get("sources")
+        child = critic_registry(
+            self._parent,
+            nested=self._nested_registrar(sources, budget),
+        )
+        if not child.all():
+            return ToolResult(ok=False, error="delegate: no tools are available to the critic")
+        decider = ChatModelDecider(
+            self._model_factory(),
+            task=task,
+            tools=child.specs(),
+            system=CRITIC_SYSTEM,
+            cost_of=self._cost_of,
+            on_usage=self._on_usage,
+        )
+        parent = self._budget_source() if self._budget_source is not None else None
+        try:
+            run = run_loop(
+                decide=decider.decide,
+                registry=child,
+                budget=budget,
+                should_stop=self._should_stop,
+            )
+        finally:
+            _charge(parent, budget)
+        if run.stop.value != "final" or not run.final:
+            return ToolResult(
+                ok=False,
+                error=f"delegate(critic) stopped: {run.stop.value} ({run.reason})",
+                data={"steps": run.steps},
+            )
+        if self._on_review is not None:
+            self._on_review(run.final)
+        return ToolResult(
+            ok=True,
+            output=run.final,
+            summary=f"delegate(critic): {run.steps} steps",
+            data={"steps": run.steps, "mode": "critic", "tools": sorted(child.all())},
+        )
+
     def _nested_registrar(
         self, sources: object, budget: Budget
     ) -> Callable[[ToolRegistry], None] | None:
@@ -389,4 +483,5 @@ class DelegateTool:
             should_stop=self._should_stop,
             depth=self._depth + 1,
             allow_compute=self._allow_compute,
+            on_review=self._on_review,
         )

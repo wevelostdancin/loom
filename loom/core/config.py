@@ -192,12 +192,6 @@ class LoomConfig:
     disk_budget_mb: int = 2048
     download_limit_mb: int = 500
 
-    #: Pilot admission (docs/pilot.md D1): build a DatasetSnapshot before any
-    #: compute and refuse a folder that has nothing to analyse. Off by default:
-    #: hashing every dataset is the pilot's price of provability, but the
-    #: legacy explore path must opt in until the pilot envelope is wired.
-    pilot_admission: bool = False
-
     #: Agent profiling (docs/agent-auto.md §3.1): measure the input folder and
     #: publish a report before the drive. Off by default.
     agent_profiling: bool = False
@@ -250,9 +244,6 @@ class LoomConfig:
     agent_deny_globs: str = ""
     #: Comma-separated path globs that skip an otherwise-required approval.
     agent_allow_globs: str = ""
-    #: Optional LLM risk assessment for an approval payload. The assessor only
-    #: adds findings; the deterministic floors stay final.
-    agent_approval_llm: bool = False
     #: NCBI E-utilities credentials (optional). A key raises the rate limit;
     #: the email is sent as the polite pool identity.
     ncbi_api_key: str = ""
@@ -286,6 +277,12 @@ class LoomConfig:
     #: Modules preloaded in the sandbox before the audit hook (spec §7.2);
     #: comma-separated in ``LOOM_SANDBOX_PACKAGES``, which replaces the default.
     sandbox_packages: tuple[str, ...] = DEFAULT_SANDBOX_PACKAGES
+    #: May agent code call ctypes and create processes? "auto" (default)
+    #: trusts an OS boundary — the container backend, or the platform wrapper
+    #: when it is enabled and probed — and keeps the Python-level blocks
+    #: otherwise. "on"/"off" pin the decision; the sandbox policy re-reads
+    #: ``LOOM_SANDBOX_NATIVE`` only when this is "auto".
+    sandbox_native: str = "auto"
 
     #: Optional pre-flight QC gate before the main pipeline (off by default:
     #: it adds a QC run and a human decision for borderline data).
@@ -448,14 +445,6 @@ class LoomConfig:
                     f"got {env_reference_policy!r}"
                 )
             self.reference_policy = policy
-        env_admission = os.getenv("LOOM_PILOT_ADMISSION")
-        if env_admission is not None:
-            self.pilot_admission = env_admission.strip().lower() not in {
-                "0",
-                "false",
-                "no",
-                "off",
-            }
         env_max_steps = os.getenv("LOOM_AGENT_MAX_STEPS")
         if env_max_steps:
             self.agent_max_steps = int(env_max_steps)
@@ -498,14 +487,6 @@ class LoomConfig:
         env_allow_globs = os.getenv("LOOM_AGENT_ALLOW_GLOBS")
         if env_allow_globs is not None:
             self.agent_allow_globs = env_allow_globs.strip()
-        env_approval_llm = os.getenv("LOOM_AGENT_APPROVAL_LLM")
-        if env_approval_llm is not None:
-            self.agent_approval_llm = env_approval_llm.strip().lower() not in {
-                "0",
-                "false",
-                "no",
-                "off",
-            }
         env_ncbi_key = os.getenv("LOOM_NCBI_API_KEY") or os.getenv("NCBI_API_KEY")
         if env_ncbi_key is not None:
             self.ncbi_api_key = env_ncbi_key.strip()
@@ -564,6 +545,16 @@ class LoomConfig:
         if env_sandbox_packages is not None:
             self.sandbox_packages = tuple(
                 item.strip() for item in env_sandbox_packages.split(",") if item.strip()
+            )
+        env_sandbox_native = os.getenv("LOOM_SANDBOX_NATIVE")
+        if env_sandbox_native is not None:
+            self.sandbox_native = env_sandbox_native
+        # A typo here would silently pick an isolation mode; refuse it at
+        # config load, where the operator still sees the message.
+        self.sandbox_native = self.sandbox_native.strip().lower()
+        if self.sandbox_native not in {"auto", "on", "off"}:
+            raise ValueError(
+                f"LOOM_SANDBOX_NATIVE must be 'auto', 'on' or 'off', got {self.sandbox_native!r}"
             )
         env_preflight_qc = os.getenv("LOOM_PREFLIGHT_QC")
         if env_preflight_qc is not None:
@@ -639,7 +630,6 @@ class LoomConfig:
             "explore_requires_pipeline_approval": self.explore_requires_pipeline_approval,
             "disk_budget_mb": self.disk_budget_mb,
             "download_limit_mb": self.download_limit_mb,
-            "pilot_admission": self.pilot_admission,
             "agent_profiling": self.agent_profiling,
             "agent_max_steps": self.agent_max_steps,
             "agent_max_usd": self.agent_max_usd,
@@ -655,12 +645,12 @@ class LoomConfig:
             "agent_ask_effects": self.agent_ask_effects,
             "agent_deny_globs": self.agent_deny_globs,
             "agent_allow_globs": self.agent_allow_globs,
-            "agent_approval_llm": self.agent_approval_llm,
             "agent_mode": self.agent_mode,
             "reference_policy": self.reference_policy,
             "sandbox_enabled": self.sandbox_enabled,
             "sandbox_allow_shell": self.sandbox_allow_shell,
             "sandbox_memory_mb": self.sandbox_memory_mb,
             "sandbox_packages": list(self.sandbox_packages),
+            "sandbox_native": self.sandbox_native,
             "preflight_qc": self.preflight_qc,
         }
