@@ -15,6 +15,7 @@ reason to launch again. nextflow.pid remains a legacy fallback only.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -30,7 +31,8 @@ from loom.core.config import NextflowConfig
 from loom.execution.compiler import DEFAULT_MEMORY_GB
 from loom.execution.executor import CancellationToken, StepExecution
 from loom.execution.models import PlanStep, RunState
-from loom.registry.loader import PipelineSpec, load_pipeline
+from loom.registry.enums import AnalysisType
+from loom.registry.loader import NextflowSpec, PipelineSpec, load_pipeline
 from loom.registry.references import (
     ReferenceEntry,
     load_reference_entries,
@@ -444,6 +446,42 @@ def _append_pre_command_log(work_dir: Path, text: str) -> None:
                 handle.write(text)
         except OSError:
             logger.warning("cannot append the pre-command log in %s", work_dir, exc_info=True)
+
+
+def _script_pipeline(step: PlanStep) -> PipelineSpec:
+    """The executable spec of a step carrying the agent's own Nextflow script.
+
+    A local script has no registry manifest, so the runner synthesizes the
+    minimum spec the launcher needs: the absolute script path (Nextflow gets
+    it as the project argument, without `-revision`), free-form passthrough
+    parameters and no reference block. The bytes are re-hashed first: a plan
+    compiled against one script must not launch a file edited afterwards.
+    """
+    script = Path(str(step.script))
+    try:
+        digest = hashlib.sha256(script.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise ValueError(f"local script is unreadable: {script}: {exc}") from exc
+    if step.script_sha256 is not None and digest != step.script_sha256:
+        raise ValueError(f"local script changed since the plan was compiled: {script}")
+    return PipelineSpec.model_construct(
+        schema_version=1,
+        name=step.pipeline,
+        version="0.0.0",
+        description=f"local Nextflow script {script.name}",
+        analysis_type=AnalysisType.PREPROCESSING,
+        organism_scope=[],
+        input_types=[],
+        reference_required=False,
+        tier="optional",
+        status="approved",
+        nextflow=NextflowSpec.model_construct(pipeline=str(script), revision="local", profile=None),
+        parameters=[],
+        thresholds={},
+        expected_outputs=[],
+        resources=None,
+        passthrough_params=True,
+    )
 
 
 def _manifest_memory(spec: PipelineSpec) -> float:
@@ -956,6 +994,8 @@ class NextflowStepRunner:
         not even YAML is not provenance: the parser error propagates and the
         attempt fails before any launch intent exists.
         """
+        if step.script is not None:
+            return _script_pipeline(step)
         if step.source:
             try:
                 return load_pipeline(step.source)

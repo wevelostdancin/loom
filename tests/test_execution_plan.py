@@ -8,6 +8,7 @@ refused here, before a RunRecord exists.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ from loom.execution.models import (
     PlanRun,
     PlanStatus,
     PlanStep,
+    ProposalOutput,
     ProposalStep,
     ReferenceSelector,
     ResourceRequest,
@@ -42,7 +44,7 @@ from loom.execution.models import (
     StepStatus,
     seal_plan,
 )
-from loom.execution.nextflow_runner import NextflowStepRunner
+from loom.execution.nextflow_runner import NextflowStepRunner, _script_pipeline
 from loom.execution.service import PlanService
 from loom.explore.models import ChainSpec, ChainStep, DataKind
 from loom.registry.index import RegistryIndex
@@ -468,7 +470,6 @@ def test_proposal_rejects_plan_level_fields(field: str) -> None:
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("outputs", []),
         ("resources", {"memory_gb": 1}),
         ("pipeline_content_hash", "0" * 64),
         ("reference_sha256", "0" * 64),
@@ -1943,3 +1944,161 @@ def test_plan_service_picks_up_a_reference_pinned_mid_session(
     plan = service.compile_proposal(proposal)
 
     assert plan.steps[0].reference_sha256 == "a" * 64
+
+
+# --------------------------------------------------------------------------
+# Local script proposals: the agent's own .nf through run_plan
+# --------------------------------------------------------------------------
+
+
+def _write_script(
+    workspace: Path, name: str = "scripts/analysis.nf", body: str = "process A {}\n"
+) -> Path:
+    path = workspace / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def _script_proposal(script: str = "scripts/analysis.nf", **overrides: Any) -> PlanProposal:
+    return _proposal(
+        ProposalStep(
+            id="custom",
+            pipeline="local-run",
+            script=script,
+            outputs=(ProposalOutput(name="summary", glob="results/summary.tsv"),),
+            **overrides,
+        )
+    )
+
+
+def test_a_local_script_step_compiles_with_verified_outputs(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    path = _write_script(workspace)
+
+    plan = compile_agent_proposal(_script_proposal(), registry, "sess-1", workspace, (), limits)
+
+    step = plan.steps[0]
+    assert step.script == str(path.resolve())
+    assert step.script_sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert step.outputs == (
+        OutputContract(name="summary", glob="results/summary.tsv", kind="file", min_bytes=1),
+    )
+    assert step.pipeline == "local-run"
+    assert step.resources == ResourceRequest(memory_gb=1.0, measured=False)
+    assert step.reference_sha256 is None
+    assert validate_plan(plan, registry, workspace, ()) is None
+
+
+def test_script_bytes_change_the_plan_identity(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    path = _write_script(workspace)
+    first = compile_agent_proposal(_script_proposal(), registry, "sess-1", workspace, (), limits)
+
+    path.write_text("process B {}\n", encoding="utf-8")
+    second = compile_agent_proposal(_script_proposal(), registry, "sess-1", workspace, (), limits)
+
+    assert first.plan_id != second.plan_id
+    assert first.steps[0].pipeline_content_hash != second.steps[0].pipeline_content_hash
+    # The stored first plan no longer describes the file on disk.
+    with pytest.raises(ValueError, match="changed"):
+        validate_plan(first, registry, workspace, ())
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "/etc/analysis.nf",
+        "../outside.nf",
+        "scripts/../analysis.nf",
+        "scripts/notes.txt",
+        "scripts/helper.py",
+        "",
+    ],
+)
+def test_a_script_path_outside_the_contract_is_refused(script: str) -> None:
+    with pytest.raises(ValidationError):
+        ProposalStep(
+            id="custom",
+            pipeline="local-run",
+            script=script,
+            outputs=(ProposalOutput(name="summary", glob="results/summary.tsv"),),
+        )
+
+
+def test_a_missing_local_script_is_refused(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    with pytest.raises(ValueError, match="missing"):
+        compile_agent_proposal(
+            _script_proposal("scripts/missing.nf"), registry, "sess-1", workspace, (), limits
+        )
+
+
+def test_a_symlinked_script_cannot_escape_the_workspace(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside.nf"
+    outside.write_text("process B {}\n", encoding="utf-8")
+    (workspace / "scripts").mkdir()
+    (workspace / "scripts" / "escape.nf").symlink_to(outside)
+
+    with pytest.raises(ValueError, match="inside the session workspace"):
+        compile_agent_proposal(
+            _script_proposal("scripts/escape.nf"), registry, "sess-1", workspace, (), limits
+        )
+
+
+def test_a_script_step_must_declare_outputs() -> None:
+    with pytest.raises(ValidationError, match="outputs"):
+        ProposalStep(id="custom", pipeline="local-run", script="scripts/analysis.nf")
+
+
+def test_a_registry_step_cannot_declare_outputs() -> None:
+    with pytest.raises(ValidationError, match="compiler-owned"):
+        ProposalStep(
+            id="demo",
+            pipeline="demo",
+            outputs=(ProposalOutput(name="summary", glob="results/summary.tsv"),),
+        )
+
+
+def test_a_script_step_cannot_select_a_reference(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    _write_script(workspace)
+    proposal = _script_proposal(
+        reference=ReferenceSelector(organism="Oryza_sativa", assembly="IRGSP-1.0")
+    )
+
+    with pytest.raises(ValueError, match="reference"):
+        compile_agent_proposal(proposal, registry, "sess-1", workspace, (), limits)
+
+
+def test_the_runner_builds_a_local_script_launch_spec(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    path = _write_script(workspace)
+    plan = compile_agent_proposal(_script_proposal(), registry, "sess-1", workspace, (), limits)
+
+    spec = _script_pipeline(plan.steps[0])
+
+    assert spec.nextflow.pipeline == str(path.resolve())
+    assert spec.nextflow.profile is None
+    assert spec.reference_required is False
+    assert spec.passthrough_params is True
+    assert spec.parameters == []
+
+
+def test_the_runner_refuses_a_script_edited_after_compilation(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    path = _write_script(workspace)
+    plan = compile_agent_proposal(_script_proposal(), registry, "sess-1", workspace, (), limits)
+
+    path.write_text("process B {}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="changed"):
+        _script_pipeline(plan.steps[0])

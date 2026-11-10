@@ -13,9 +13,11 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
+import time
 import uuid
 import webbrowser
 from pathlib import Path
@@ -351,19 +353,15 @@ def _resolve_hitl_interactively(store: Any, service: Any, session_id: str) -> No
     Approve resumes the graph via :meth:`SessionRunnerService.approve`;
     reject writes the comment via :meth:`SessionRunnerService.reject` (the
     approve node turns it into a HumanMessage and the flow returns to the
-    previous stage). A ``pipeline_choice`` HITL card prompts
-    for the human's choice — the service requires it in ``content``.
+    previous stage).
     """
     pending = store.get_pending(session_id) or {}
     hitl_type = pending.get("type") or "unknown"
     typer.echo(f"[hitl] awaiting approval: {hitl_type}")
     if pending.get("content"):
         typer.echo(str(pending["content"]))
-    content = None
-    if hitl_type == "pipeline_choice":
-        content = {"pipeline": typer.prompt("Pipeline choice (registry name)")}
     if typer.confirm("Approve?"):
-        service.approve(session_id, hitl_type, content)
+        service.approve(session_id, hitl_type)
     else:
         comment = typer.prompt("Rejection comment")
         service.reject(session_id, hitl_type, comment)
@@ -792,6 +790,95 @@ def worker(
         store.close()
 
 
+def _dev_commands(root: Path, host: str, port: int) -> list[list[str]]:
+    """The two long-running commands of `loom dev`: API autoreload and the SPA.
+
+    The API is started as `python -m uvicorn` with the application factory, so
+    uvicorn's own reloader watches the checkout. The SPA runs through
+    `npm --prefix webapp run dev` (the Vite dev server proxies /api to the API).
+    """
+    return [
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "loom.server.api:create_app",
+            "--factory",
+            "--reload",
+            "--host",
+            host,
+            "--port",
+            str(port),
+        ],
+        ["npm", "--prefix", str(root / "webapp"), "run", "dev"],
+    ]
+
+
+def _run_dev_commands(commands: list[list[str]], *, cwd: Path) -> int:
+    """Run the commands side by side; Ctrl-C stops both. Returns the exit code.
+
+    The first process that exits on its own ends the session (a crashed API
+    should not leave a dev server running unnoticed). On Ctrl-C every child is
+    terminated, then killed if it does not stop within the grace period.
+    """
+    processes = [subprocess.Popen(argv, cwd=str(cwd)) for argv in commands]
+    try:
+        while True:
+            for process in processes:
+                code = process.poll()
+                if code is not None:
+                    return code
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.terminate()
+        for process in processes:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
+@app.command()
+def dev(
+    host: str = typer.Option("127.0.0.1", help="Bind host for the API."),
+    port: int = typer.Option(8000, help="Bind port for the API."),
+) -> None:
+    """Run the API with autoreload and the SPA dev server side by side.
+
+    One command for development: uvicorn --reload watches the Python code and
+    `npm --prefix webapp run dev` serves the SPA with hot reload. A missing
+    piece (npm, webapp/node_modules, uvicorn) is a warning with the fix, not a
+    failure. Ctrl-C stops both processes.
+    """
+    if _refuse_native_windows():
+        raise typer.Exit(code=1)
+    root = Path(__file__).resolve().parents[2]
+    webapp = root / "webapp"
+    if not (webapp / "package.json").is_file():
+        typer.echo(
+            f"warning: no {webapp / 'package.json'}: the SPA dev server will not start",
+            err=True,
+        )
+    elif not (webapp / "node_modules").is_dir():
+        typer.echo(
+            "warning: webapp/node_modules is missing: run `npm --prefix webapp ci`",
+            err=True,
+        )
+    if shutil.which("npm") is None:
+        typer.echo("warning: npm is not installed: the SPA dev server will not start", err=True)
+    try:
+        import uvicorn  # noqa: F401
+    except ImportError:
+        typer.echo("warning: uvicorn is not installed: the API will not start", err=True)
+    typer.echo(f"API  http://{host}:{port}/ (autoreload)")
+    typer.echo("SPA  http://127.0.0.1:5173/ (vite)")
+    raise typer.Exit(code=_run_dev_commands(_dev_commands(root, host, port), cwd=root))
+
+
 @app.command()
 def gc(
     days: int = typer.Option(7, "--days", help="Only finished runs older than this many days."),
@@ -799,16 +886,26 @@ def gc(
         False, "--apply", help="Delete for real; without it this is a dry run."
     ),
     json_output: bool = typer.Option(False, "--json", help="Machine-readable plan."),
+    envs: bool = typer.Option(
+        False,
+        "--envs",
+        help="Reclaim unused dynamic environments (<artifact_root>/envs) instead of run work dirs.",
+    ),
 ) -> None:
-    """Reclaim the intermediate files of finished runs (dry run unless --apply).
+    """Reclaim finished-run work dirs or unused environments (dry run unless --apply).
 
-    Deletes only the Nextflow work directories of terminal sessions: the
-    session, its report, its RO-Crate, the corpus, the notebooks and the
-    transcript are never touched. Every pruned run is recorded, so a later
-    projection reports the recorded outcome instead of invalidating a success
-    whose bytes were archived on purpose.
+    By default it deletes only the Nextflow work directories of terminal
+    sessions: the session, its report, its RO-Crate, the corpus, the notebooks
+    and the transcript are never touched. Every pruned run is recorded, so a
+    later projection reports the recorded outcome instead of invalidating a
+    success whose bytes were archived on purpose.
+
+    With --envs it sweeps <artifact_root>/envs instead: an environment no
+    session fact names (key "env:<name>") and older than --days is removed; a
+    symlink is never followed or deleted.
     """
     from loom.gc import apply as gc_apply
+    from loom.gc import apply_envs
     from loom.server.store import SessionStore
 
     if days < 1:
@@ -816,117 +913,46 @@ def gc(
     config = LoomConfig()
     # Opening the store creates it: a dry run must not leave a database behind.
     if not Path(config.db_path).is_file():
-        typer.echo(f"no database at {config.db_path}: nothing to reclaim")
+        if envs:
+            typer.echo(
+                f"no database at {config.db_path}: cannot tell which environments are in use"
+            )
+        else:
+            typer.echo(f"no database at {config.db_path}: nothing to reclaim")
         return
     store = SessionStore(config.db_path)
     try:
-        plan = gc_apply(store, config, older_than_days=days, confirm=apply_now)
+        if envs:
+            plan = apply_envs(store, config, older_than_days=days, confirm=apply_now)
+        else:
+            plan = gc_apply(store, config, older_than_days=days, confirm=apply_now)
     finally:
         store.close()
     if json_output:
         typer.echo(json.dumps(plan, ensure_ascii=False, indent=2))
         return
     if not plan["items"]:
-        typer.echo("nothing to reclaim: no finished run is old enough")
+        typer.echo(
+            "nothing to reclaim: every environment is referenced or recent"
+            if envs
+            else "nothing to reclaim: no finished run is old enough"
+        )
         return
+    label = "environment" if envs else "run"
     for item in plan["items"]:
         state = f"keep ({item['reason']})" if item["protected"] else "reclaimable"
-        typer.echo(
-            f"  {state:<24} {item['run_id']}  {item['size_bytes']} byte(s)  {item['work_dir']}"
-        )
+        name = item["name"] if envs else item["run_id"]
+        where = item["path"] if envs else item["work_dir"]
+        typer.echo(f"  {state:<24} {name}  {item['size_bytes']} byte(s)  {where}")
     typer.echo(
-        f"{plan['total']} run(s), {plan['protected']} protected, "
+        f"{plan['total']} {label}(s), {plan['protected']} protected, "
         f"{plan['reclaimable_bytes']} byte(s) reclaimable"
     )
     if plan["dry_run"]:
         typer.echo("nothing was deleted; re-run with --apply to reclaim")
     else:
-        typer.echo(f"deleted {len(plan['deleted'])} run(s), {len(plan['failed'])} failed")
+        typer.echo(f"deleted {len(plan['deleted'])} {label}(s), {len(plan['failed'])} failed")
     if plan.get("failed"):
-        raise typer.Exit(1)
-
-
-@app.command()
-def cleanup(
-    days: int | None = typer.Option(
-        None, "--days", help="Override the retention window (defaults to the config)."
-    ),
-    confirm: bool = typer.Option(
-        False, "--confirm", help="Delete for real; without it this is a dry run."
-    ),
-    actor: str = typer.Option("loom-cli", "--actor", help="Who applies the policy (audit)."),
-    json_output: bool = typer.Option(False, "--json", help="Machine-readable manifest."),
-) -> None:
-    """Prune expired sessions and their artifacts (dry run unless --confirm).
-
-    The same policy the HTTP surface applies: a session under legal hold, with
-    an active share link, an open RunRecord or a live execution lease is
-    reported as protected and never deleted. Exit code 1 means at least one
-    confirmed deletion failed.
-    """
-    import logging
-
-    from loom.pilot.retention import sweep
-    from loom.server.store import SessionStore
-
-    logger = logging.getLogger(__name__)
-
-    if days is not None and days < 1:
-        raise typer.BadParameter("--days must be at least 1", param_hint="--days")
-    config = LoomConfig()
-    # Opening the store CREATES it (schema, migrations, FTS rebuild): a dry run
-    # on a machine without a database must not leave one behind.
-    if not Path(config.db_path).is_file():
-        typer.echo(f"no database at {config.db_path}: nothing to clean")
-        return
-    store = SessionStore(config.db_path)
-    try:
-        manifest = sweep(
-            store,
-            config,
-            actor=actor,
-            older_than_days=days,
-            confirm=confirm,
-            dry_run=not confirm,
-        )
-        if not manifest.get("dry_run"):
-            # The HTTP surface records the sweep; a cron-driven run must leave
-            # the same trace, including one that deleted nothing.
-            try:
-                store.add_audit(
-                    actor,
-                    "retention.sweep",
-                    "cli",
-                    f"deleted={len(manifest.get('deleted') or [])}"
-                    f" failed={len(manifest.get('failed') or [])}"
-                    f" older_than_days={manifest.get('older_than_days')}",
-                )
-            except Exception:
-                logger.exception("cleanup: audit record failed")
-    finally:
-        store.close()
-
-    if json_output:
-        typer.echo(json.dumps(manifest, ensure_ascii=False, indent=2))
-    else:
-        mode = "dry run" if manifest.get("dry_run") else "sweep"
-        typer.echo(
-            f"{mode}: {manifest['total']} candidate(s) older than "
-            f"{manifest['older_than_days']} day(s), "
-            f"{manifest['protected']} protected, "
-            f"{manifest['reclaimable_bytes']} byte(s) reclaimable"
-        )
-        for item in manifest["items"]:
-            if item["protected"]:
-                typer.echo(f"  keep {item['session_id']}: {', '.join(item['reasons'])}")
-        for session_id in manifest.get("deleted") or []:
-            typer.echo(f"  deleted {session_id}")
-        for failure in manifest.get("failed") or []:
-            typer.echo(f"  failed {failure['session_id']}: {failure['error']}")
-        if manifest.get("dry_run") and manifest["total"]:
-            typer.echo("nothing was deleted; re-run with --confirm to apply")
-
-    if manifest.get("failed"):
         raise typer.Exit(1)
 
 

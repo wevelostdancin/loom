@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -350,3 +355,96 @@ def test_run_param_mismatch_fails(tmp_path: Path) -> None:
     result = runner.invoke(app, ["run", str(path)])
     assert result.exit_code == 1
     assert "expected str" in result.output and "'contrast'" in result.output
+
+
+# ---------------------------------------------------------------------------
+# loom gc --envs and loom dev
+# ---------------------------------------------------------------------------
+
+
+def test_gc_envs_dry_run_reports_the_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOOM_DB_PATH", str(tmp_path / "loom.db"))
+    SessionStore(str(tmp_path / "loom.db")).close()
+    env = tmp_path / "runs" / "envs" / "old-env"
+    (env / "bin").mkdir(parents=True)
+    (env / "bin" / "tool").write_text("x", encoding="utf-8")
+    stamp = (datetime.now(UTC) - timedelta(days=30)).timestamp()
+    os.utime(env, (stamp, stamp))
+
+    result = runner.invoke(app, ["gc", "--envs", "--json"])
+
+    assert result.exit_code == 0, result.output
+    plan = json.loads(result.output)
+    assert plan["dry_run"] is True
+    assert [item["name"] for item in plan["items"]] == ["old-env"]
+    assert env.is_dir(), "a dry run never deletes"
+
+
+def test_gc_envs_without_a_database_refuses_to_guess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LOOM_DB_PATH", str(tmp_path / "absent.db"))
+
+    result = runner.invoke(app, ["gc", "--envs"])
+
+    assert result.exit_code == 0, result.output
+    assert "cannot tell which environments are in use" in result.output
+
+
+class _FakeProcess:
+    """Stand-in for subprocess.Popen: records the argv and exits immediately."""
+
+    def __init__(self, argv: list[str], cwd: str | None = None) -> None:
+        self.argv = argv
+        self.cwd = cwd
+        self.terminated = False
+
+    def poll(self) -> int:
+        return 0
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+
+def test_dev_starts_the_api_with_reload_and_the_spa(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[list[str], str | None]] = []
+
+    def fake_popen(argv: list[str], cwd: str | None = None) -> _FakeProcess:
+        calls.append((list(argv), cwd))
+        return _FakeProcess(argv, cwd)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    result = runner.invoke(app, ["dev"])
+
+    assert result.exit_code == 0, result.output
+    root = Path(__file__).resolve().parents[1]
+    assert len(calls) == 2
+    api, api_cwd = calls[0]
+    assert api[0] == sys.executable
+    assert api[1:4] == ["-m", "uvicorn", "loom.server.api:create_app"]
+    assert "--factory" in api
+    assert "--reload" in api
+    assert api[api.index("--host") + 1] == "127.0.0.1"
+    assert api[api.index("--port") + 1] == "8000"
+    assert api_cwd == str(root)
+    spa, spa_cwd = calls[1]
+    assert spa == ["npm", "--prefix", str(root / "webapp"), "run", "dev"]
+    assert spa_cwd == str(root)
+
+
+def test_dev_warns_but_still_starts_when_npm_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("loom.cli.main.shutil.which", lambda name: None)
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, cwd=None: _FakeProcess(argv, cwd))
+
+    result = runner.invoke(app, ["dev"])
+
+    assert result.exit_code == 0, result.output
+    assert "warning: npm is not installed" in result.output

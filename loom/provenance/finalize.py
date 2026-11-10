@@ -67,6 +67,13 @@ def _manifest_dir(values: Mapping[str, Any], explicit: str | Path | None) -> Pat
     )
 
 
+#: Hints the runtime writes about the run itself, not about a divergence. A
+#: successful exit explains nothing about a metric that missed its threshold,
+#: and calling it an explanation would make not_reproduced_unexplained
+#: unreachable for exactly the case the report calls the interesting one.
+_NOT_AN_EXPLANATION = frozenset({"run completed (exit 0)", "no pipeline run"})
+
+
 def _explained(values: Mapping[str, Any]) -> str | None:
     """Failure explanation from the interpret node, if it recorded one.
 
@@ -74,14 +81,24 @@ def _explained(values: Mapping[str, Any]) -> str | None:
     (plus ``key_findings``); a hint is preferred, and the findings are joined
     when only those are available. ``None`` keeps the verdict
     ``not_reproduced_unexplained`` (§12).
+
+    A deterministic runtime note ("run completed", "no pipeline run") is not an
+    explanation: the run finishing is the premise of comparing metrics, not a
+    reason for them to disagree.
     """
     hint = values.get("verdict_hint")
     if isinstance(hint, str) and hint.strip():
-        return hint.strip()
+        stripped = hint.strip()
+        if stripped in _NOT_AN_EXPLANATION:
+            # The runtime explained the run, not a divergence: the output
+            # listing under key_findings is evidence, not a cause, so it must
+            # not be promoted to an explanation either.
+            return None
+        return stripped
     findings = values.get("key_findings")
     if isinstance(findings, Sequence) and not isinstance(findings, (str, bytes)):
         joined = "; ".join(str(item).strip() for item in findings if str(item).strip())
-        if joined:
+        if joined and joined not in _NOT_AN_EXPLANATION:
             return joined
     return None
 

@@ -610,6 +610,44 @@ def compute_qc_verdict(
     )
 
 
+def _declared_metrics(
+    ground_truth: Mapping[str, Any],
+    outputs: Mapping[str, Any],
+    thresholds: Mapping[str, float],
+) -> list[MetricResult]:
+    """Metrics a pipeline declares by name instead of registering in code.
+
+    A paper can report a bar for a number no built-in metric knows (an AUC, a
+    contamination fraction). The name travels in `thresholds` (the caller
+    merges `analysis.expected_results.metrics`) and the measured value in
+    `outputs["metrics"]`. Only names no registered metric claims are read
+    here; an unknown name without data is reported as `n/a` and not passed,
+    never skipped into a passing verdict.
+    """
+    declared = ground_truth.get("metrics")
+    produced = outputs.get("metrics")
+    if not isinstance(declared, Mapping) or not isinstance(produced, Mapping):
+        return []
+    claimed = {metric.name for metric in _METRICS.values()}
+    claimed.update(metric.threshold_key for metric in _METRICS.values())
+    results: list[MetricResult] = []
+    for name in sorted(thresholds):
+        if name in claimed:
+            continue
+        threshold = float(thresholds[name])
+        value = _as_float(produced.get(name))
+        results.append(
+            MetricResult(
+                name=str(name),
+                value=value,
+                threshold=threshold,
+                passed=value is not None and value >= threshold,
+                direction="min",
+            )
+        )
+    return results
+
+
 def compute_verdict(
     ground_truth: Mapping[str, Any],
     outputs: Mapping[str, Any],
@@ -694,6 +732,10 @@ def compute_verdict(
                 passed=value is not None and value >= threshold,
             )
         )
+
+    # A pipeline may declare its own metric names (expected_results.metrics)
+    # without a code change; they are compared with the same min direction.
+    results.extend(_declared_metrics(ground_truth, outputs, effective_thresholds))
 
     all_met = bool(results) and all(result.passed for result in results)
     count = len(interventions or [])

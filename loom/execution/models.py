@@ -38,6 +38,7 @@ __all__ = [
     "PlanRun",
     "PlanStatus",
     "PlanStep",
+    "ProposalOutput",
     "ProposalStep",
     "ReferenceSelector",
     "ResourceRequest",
@@ -275,6 +276,13 @@ class PlanStep(_Strict):
     parent_run_id: str | None = Field(default=None, pattern=_NAME_PATTERN)
     #: Manifest provenance for a reproduce pipeline outside the registry.
     source: str | None = None
+    #: Absolute path of the agent's own Nextflow script (a proposal with
+    #: ``script`` set). The step's pipeline name is then a label, not a
+    #: registry lookup; the bytes are pinned by pipeline_content_hash.
+    script: str | None = None
+    #: sha256 of the script bytes, so a launch can refuse a file edited after
+    #: the plan was compiled.
+    script_sha256: str | None = Field(default=None, pattern=_SHA256_PATTERN)
 
     @field_validator("source")
     @classmethod
@@ -338,6 +346,17 @@ class PlanStep(_Strict):
             raise ValueError(f"step {self.id!r}: a pipeline step must not set parent_run_id")
         if self.kind != "repair" and self.pre_commands:
             raise ValueError(f"step {self.id!r}: only a repair step may declare pre-commands")
+        if (self.script is None) != (self.script_sha256 is None):
+            raise ValueError(f"step {self.id!r}: a local script needs both its path and its sha256")
+        if self.script is not None:
+            if "\x00" in self.script:
+                raise ValueError(f"step {self.id!r}: the script path must not contain NUL")
+            if not Path(self.script).is_absolute():
+                raise ValueError(f"step {self.id!r}: the compiled script path must be absolute")
+            if Path(self.script).suffix != ".nf":
+                raise ValueError(f"step {self.id!r}: a local script must be a .nf file")
+            if not self.outputs:
+                raise ValueError(f"step {self.id!r}: a local script step must declare its outputs")
         names = [contract.name for contract in self.outputs]
         duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
         if duplicates:
@@ -377,12 +396,41 @@ class ReferenceSelector(_Strict):
         return stripped or None
 
 
-class ProposalStep(_Strict):
-    """A step as proposed by a model: only declarative fields, no hashes.
+class ProposalOutput(_Strict):
+    """One output a local-script proposal promises the verifier.
 
-    Outputs, resources, content hashes and provenance are compiler-owned: a
-    proposal can describe *what* to run and on *which* inputs, never how the
-    result is verified or which manifest is claimed.
+    A registry pipeline's outputs are compiled from its manifest; a script has
+    no manifest, so the model must name what the run will produce. The glob is
+    relative to the run dir and cannot escape it, exactly like an
+    :class:`OutputContract`.
+    """
+
+    name: str = Field(pattern=_NAME_PATTERN)
+    glob: str = Field(min_length=1)
+    kind: Literal["file", "dir"] = "file"
+
+    @field_validator("glob")
+    @classmethod
+    def _relative_glob(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("output glob must not contain NUL")
+        path = Path(value)
+        if path.is_absolute():
+            raise ValueError(f"output glob must be relative to the run dir: {value!r}")
+        if ".." in path.parts:
+            raise ValueError(f"output glob must not escape the run dir: {value!r}")
+        if path in (Path(""), Path(".")):
+            raise ValueError("output glob must name a path inside the run dir, not the run dir")
+        return value
+
+
+class ProposalStep(_Strict):
+    """A step as proposed by a model: declarative fields, no hashes.
+
+    Resources, content hashes and provenance are compiler-owned. Outputs are
+    compiler-owned too, except for a step that names its own ``script``: a
+    local Nextflow script has no registry manifest to declare them, so the
+    proposal must name the outputs the verifier will check.
     """
 
     id: str = Field(pattern=_NAME_PATTERN)
@@ -396,6 +444,12 @@ class ProposalStep(_Strict):
     #: The reference this step consumes, by identity; resolved against the
     #: registry at compile time. None keeps the session's resolved reference.
     reference: ReferenceSelector | None = None
+    #: Path of the agent's own Nextflow script, relative to the session
+    #: workspace. Only ``.nf`` files inside the workspace are accepted; the
+    #: compiler resolves and hashes them and the runner launches them directly.
+    script: str | None = None
+    #: Outputs of a local script (required for a script step, refused otherwise).
+    outputs: tuple[ProposalOutput, ...] = ()
 
     @field_validator("params")
     @classmethod
@@ -406,6 +460,39 @@ class ProposalStep(_Strict):
             if isinstance(item, float) and not math.isfinite(item):
                 raise ValueError(f"parameter {key!r} must be finite")
         return value
+
+    @field_validator("script")
+    @classmethod
+    def _script_is_workspace_relative(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        raw = value.strip()
+        if not raw:
+            raise ValueError("a local script path must not be blank")
+        if "\x00" in raw:
+            raise ValueError("a local script path must not contain NUL")
+        path = Path(raw)
+        if path.is_absolute():
+            raise ValueError("a local script must be relative to the session workspace")
+        if ".." in path.parts:
+            raise ValueError("a local script must not escape the session workspace")
+        if path.suffix != ".nf":
+            raise ValueError("a local script must be a .nf Nextflow script")
+        return raw
+
+    @model_validator(mode="after")
+    def _outputs_belong_to_a_script(self) -> ProposalStep:
+        if self.script is None and self.outputs:
+            raise ValueError(
+                f"step {self.id!r}: outputs are compiler-owned for a registry pipeline; "
+                "name a local script to declare them"
+            )
+        if self.script is not None and not self.outputs:
+            raise ValueError(
+                f"step {self.id!r}: a local script step must declare its outputs "
+                "(a run without declared outputs cannot become a successful step)"
+            )
+        return self
 
 
 class PlanProposal(_Strict):

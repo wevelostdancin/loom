@@ -21,6 +21,7 @@ from loom.execution.models import (
     PlanLimits,
     PlanProposal,
     PlanStep,
+    ProposalOutput,
     ProposalStep,
     ReferenceSelector,
     ResourceRequest,
@@ -70,6 +71,73 @@ def _resolve_local_script(source: str, registry_root: str | Path) -> Path:
         if script.is_file():
             return script
     raise ValueError(f"local Nextflow script is missing: {source}")
+
+
+def _local_script(script: str, workspace: Path) -> tuple[str, str]:
+    """Resolve a proposal's workspace-relative `.nf` script and hash its bytes.
+
+    The path must stay inside the session workspace (no absolute path, no
+    `..`, no symlink escape) and name a Nextflow script. A `.py` helper is
+    data for the script, not the script itself: only `.nf` is launchable.
+
+    Args:
+        script: Workspace-relative path from the proposal.
+        workspace: The session workspace, already resolved.
+
+    Returns:
+        `(absolute path, sha256 of its bytes)`.
+
+    Raises:
+        ValueError: The path is absolute, escapes the workspace, is not a
+            `.nf` file, is missing, or cannot be read.
+
+    """
+    raw = str(script)
+    path = Path(raw)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"a local script must stay inside the session workspace: {raw!r}")
+    if path.suffix != ".nf":
+        raise ValueError(f"a local script must be a .nf Nextflow script: {raw!r}")
+    try:
+        resolved = (workspace / path).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"cannot resolve local script {raw!r}: {exc}") from exc
+    if resolved != workspace and workspace not in resolved.parents:
+        raise ValueError(f"a local script must stay inside the session workspace: {raw!r}")
+    if not resolved.is_file():
+        raise ValueError(f"local script is missing: {raw!r}")
+    try:
+        digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise ValueError(f"cannot read local script {raw!r}: {exc}") from exc
+    return str(resolved), digest
+
+
+def _script_content_hash(script: str, digest: str, pipeline: str) -> str:
+    """sha256 of the same payload shape a manifest pins, for a local script.
+
+    The path is the workspace-relative one, so the digest does not depend on
+    where the session workspace lives; the bytes make the identity change when
+    the script changes.
+    """
+    payload = {
+        "pipeline": {"name": pipeline},
+        "local_script": {"path": script, "sha256": digest},
+    }
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _script_contracts(outputs: Sequence[ProposalOutput]) -> tuple[OutputContract, ...]:
+    """The verifier contracts of a local-script proposal (non-empty files)."""
+    return tuple(
+        OutputContract(
+            name=output.name,
+            glob=output.glob,
+            kind=output.kind,
+            min_bytes=1 if output.kind == "file" else 0,
+        )
+        for output in outputs
+    )
 
 
 def pipeline_content_hash(pipeline: PipelineSpec, *, registry_root: str | Path) -> str:
@@ -496,6 +564,49 @@ def _proposal_reference(
     return entry
 
 
+def _build_script_step(
+    proposed: ProposalStep,
+    *,
+    workspace: Path,
+    read_roots: tuple[Path, ...],
+) -> PlanStep:
+    """Compile a proposal step that carries the agent's own Nextflow script.
+
+    The script is resolved inside the session workspace, its bytes are hashed
+    into the step's content hash and the declared outputs become the verifier
+    contracts. The pipeline name is a label: there is no manifest to look up.
+    """
+    if proposed.script is None:  # pragma: no cover - the caller checks first
+        raise ValueError(f"step {proposed.id!r}: no local script was proposed")
+    if proposed.reference is not None:
+        raise ValueError(
+            f"step {proposed.id!r}: a local script has no manifest to declare a "
+            "reference requirement; remove the reference selector"
+        )
+    if proposed.kind == "repair" and proposed.parent_run_id is None:
+        raise ValueError(f"repair step {proposed.id!r} needs parent_run_id")
+    if proposed.kind == "pipeline" and proposed.parent_run_id is not None:
+        raise ValueError(f"pipeline step {proposed.id!r} must not set parent_run_id")
+    script, digest = _local_script(proposed.script, workspace)
+    return PlanStep(
+        id=proposed.id,
+        kind=proposed.kind,
+        pipeline=proposed.pipeline,
+        needs=tuple(proposed.needs),
+        inputs=_compile_inputs(proposed.inputs, workspace=workspace, read_roots=read_roots),
+        params=dict(proposed.params),
+        outputs=_script_contracts(proposed.outputs),
+        optional=proposed.optional,
+        resources=ResourceRequest(memory_gb=DEFAULT_MEMORY_GB, measured=False),
+        retry_policy=RetryPolicy(),
+        pipeline_content_hash=_script_content_hash(proposed.script, digest, proposed.pipeline),
+        parent_run_id=proposed.parent_run_id,
+        source=None,
+        script=script,
+        script_sha256=digest,
+    )
+
+
 def compile_agent_proposal(
     proposal: PlanProposal,
     registry: RegistryIndex,
@@ -517,6 +628,9 @@ def compile_agent_proposal(
     ws, roots = _roots(workspace, read_roots)
     steps: list[PlanStep] = []
     for proposed in proposal.steps:
+        if proposed.script is not None:
+            steps.append(_build_script_step(proposed, workspace=ws, read_roots=roots))
+            continue
         spec = _require_runnable(registry, proposed.pipeline)
         if proposed.kind == "repair" and proposed.parent_run_id is None:
             raise ValueError(f"repair step {proposed.id!r} needs parent_run_id")
@@ -634,6 +748,33 @@ def compile_explicit_pipeline(
     )
 
 
+def _verify_script(step: PlanStep, workspace: Path) -> None:
+    """Re-check a stored script step against the file on disk.
+
+    A stored plan is hash-sealed, but the script is a file outside the plan:
+    a plan re-read after a restart must not launch bytes the compiler never
+    hashed, and the file must still live inside the session workspace.
+    """
+    raw = str(step.script or "")
+    path = Path(raw)
+    if "\x00" in raw or not path.is_absolute() or path.suffix != ".nf":
+        raise ValueError(f"step {step.id!r}: local script path is not a canonical .nf path")
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"step {step.id!r}: cannot resolve local script: {exc}") from exc
+    if resolved != workspace and workspace not in resolved.parents:
+        raise ValueError(f"step {step.id!r}: local script is outside the session workspace")
+    if not resolved.is_file():
+        raise ValueError(f"step {step.id!r}: local script is missing: {raw}")
+    try:
+        digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise ValueError(f"step {step.id!r}: cannot read local script: {exc}") from exc
+    if digest != step.script_sha256:
+        raise ValueError(f"step {step.id!r}: local script changed since the plan was compiled")
+
+
 def validate_plan(
     plan: ExecutionPlan,
     registry: RegistryIndex,
@@ -660,6 +801,9 @@ def validate_plan(
                     raise ValueError(
                         f"step {step.id!r}: input is not a canonical resolved path: {value!r}"
                     )
+        if step.script is not None:
+            _verify_script(step, ws)
+            continue
         try:
             spec = registry.require_runnable(step.pipeline)
         except KeyError:

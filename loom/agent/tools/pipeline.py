@@ -77,7 +77,11 @@ class RunPlanArgs(ToolArgs):
             "optional, reference}]}. Inputs are paths (the data dir or an earlier "
             "run's output); params are manifest parameters. A step of a "
             "reference-required pipeline names reference {organism, assembly, "
-            "source_release?}; the compiler resolves it against the registry."
+            "source_release?}; the compiler resolves it against the registry. "
+            "A step may instead name your own Nextflow script with script "
+            "(workspace-relative .nf) plus outputs [{name, glob, kind}]: the run "
+            "is verified against those outputs exactly like a registry pipeline, "
+            "and promote can then turn it into a registry entry."
         )
     )
 

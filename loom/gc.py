@@ -14,9 +14,11 @@ outside the Nextflow work root and a symlinked directory are never pruned.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,9 +32,14 @@ from loom.server.store import SessionStore
 
 __all__ = [
     "DEFAULT_DAYS",
+    "ENVS_DIRNAME",
+    "EnvGcItem",
     "GcItem",
     "apply",
+    "apply_envs",
+    "build_env_plan",
     "build_plan",
+    "env_root",
     "pruned_run_ids",
 ]
 
@@ -44,6 +51,9 @@ DEFAULT_DAYS = 7
 
 #: Session statuses whose runs are finished for good.
 TERMINAL_STATUSES = ("done", "failed", "cancelled", "refused")
+
+#: Sub-directory of the artifact root that holds the agent's dynamic environments.
+ENVS_DIRNAME = "envs"
 
 
 def pruned_run_ids(store: SessionStore, session_id: str) -> frozenset[str]:
@@ -262,6 +272,205 @@ def apply(
         merged = sorted(pruned_run_ids(store, session_id) | set(run_ids))
         store.set_fact(session_id, WORKDIR_PRUNED_FACT, {"run_ids": merged})
         store.add_audit(actor, "gc.prune", session_id, f"runs={len(run_ids)}")
+    plan["dry_run"] = False
+    plan["deleted"] = deleted
+    plan["failed"] = failed
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Dynamic environments: <artifact_root>/envs
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EnvGcItem:
+    """One environment directory and whether a sweep may remove it."""
+
+    name: str
+    path: str
+    size_bytes: int
+    protected: bool
+    reason: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "path": self.path,
+            "size_bytes": self.size_bytes,
+            "protected": self.protected,
+            "reason": self.reason,
+        }
+
+
+def env_root(config: LoomConfig) -> Path:
+    """The directory the agent's dynamic environments live in."""
+    return Path(config.artifact_root).expanduser() / ENVS_DIRNAME
+
+
+def _environment_references(store: SessionStore) -> tuple[set[str], set[Path]]:
+    """Names and resolved paths of every environment a session fact names.
+
+    The fact is one flat str->str mapping per session; each environment is one
+    JSON value under the key "env:<name>". The recorded path is read as well,
+    so an environment renamed on disk is still protected.
+    """
+    names: set[str] = set()
+    paths: set[Path] = set()
+    for session in store.list_sessions():
+        stored = store.get_fact(str(session["session_id"]), "environment")
+        if not isinstance(stored, Mapping):
+            continue
+        for key, value in stored.items():
+            text = str(key)
+            if text.startswith("env:"):
+                names.add(text[len("env:") :])
+            if not isinstance(value, str):
+                continue
+            try:
+                payload = json.loads(value)
+            except json.JSONDecodeError:
+                continue
+            raw = payload.get("path") if isinstance(payload, Mapping) else None
+            if isinstance(raw, str) and raw.strip():
+                paths.add(Path(raw).expanduser().resolve(strict=False))
+    return names, paths
+
+
+def _env_item(
+    entry: Path,
+    *,
+    names: set[str],
+    paths: set[Path],
+    cutoff: datetime,
+) -> EnvGcItem | None:
+    """One directory under the environment root, or None when it is not one.
+
+    A symlink is reported as protected and never followed: removing the link's
+    target would delete a directory outside the root. An environment that is
+    referenced by any session, or younger than the cutoff, is protected too.
+    """
+    base = {"name": entry.name, "path": str(entry)}
+    if entry.is_symlink():
+        return EnvGcItem(**base, size_bytes=0, protected=True, reason="symlink")
+    if not entry.is_dir():
+        return None
+    try:
+        resolved = entry.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return EnvGcItem(**base, size_bytes=0, protected=True, reason="unresolvable")
+    if entry.name in names or resolved in paths:
+        return EnvGcItem(**base, size_bytes=0, protected=True, reason="referenced")
+    try:
+        modified = datetime.fromtimestamp(entry.stat().st_mtime, UTC)
+    except OSError:
+        return None
+    if modified > cutoff:
+        return EnvGcItem(**base, size_bytes=0, protected=True, reason="recent")
+    return EnvGcItem(**base, size_bytes=_dir_size(entry), protected=False)
+
+
+def build_env_plan(
+    store: SessionStore,
+    config: LoomConfig,
+    *,
+    older_than_days: int = DEFAULT_DAYS,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Describe the unused dynamic environments a sweep would delete.
+
+    An environment is a candidate only when no session fact names it and its
+    directory was not modified for the sweep window. Nothing is deleted here.
+
+    Args:
+        store: Durable session store (the environment facts live there).
+        config: Application config (artifact root).
+        older_than_days: Only environments older than this are candidates.
+        now: Evaluation moment; defaults to the current UTC time (tests pin it).
+
+    Returns:
+        The manifest: per-environment items, protected reasons, reclaimable and
+        protected byte totals.
+    """
+    if older_than_days < 1:
+        raise ValueError("the sweep window must be at least one day")
+    moment = now or _now()
+    cutoff = moment - timedelta(days=older_than_days)
+    root = env_root(config)
+    names, paths = _environment_references(store)
+    items: list[EnvGcItem] = []
+    if root.is_dir():
+        for entry in sorted(root.iterdir()):
+            if entry.name.startswith("."):
+                continue
+            item = _env_item(entry, names=names, paths=paths, cutoff=cutoff)
+            if item is not None:
+                items.append(item)
+    reclaimable = sum(item.size_bytes for item in items if not item.protected)
+    protected_bytes = sum(item.size_bytes for item in items if item.protected)
+    return {
+        "dry_run": True,
+        "older_than_days": older_than_days,
+        "cutoff": cutoff.isoformat(),
+        "env_root": str(root),
+        "items": [item.as_dict() for item in items],
+        "total": len(items),
+        "protected": sum(1 for item in items if item.protected),
+        "reclaimable_bytes": reclaimable,
+        "protected_bytes": protected_bytes,
+    }
+
+
+def apply_envs(
+    store: SessionStore,
+    config: LoomConfig,
+    *,
+    older_than_days: int = DEFAULT_DAYS,
+    confirm: bool = False,
+    actor: str = "loom-gc",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Delete the unused environments of the plan, or return it when not confirmed.
+
+    Args:
+        store: Durable session store.
+        config: Application config.
+        older_than_days: Sweep window.
+        confirm: Must be true for an actual deletion.
+        actor: Who applied the sweep (audit attribution).
+        now: Evaluation moment (tests pin it).
+
+    Returns:
+        The manifest plus deleted environment names and failed items. A failed
+        deletion is reported and does not abort the remaining sweep.
+    """
+    plan = build_env_plan(store, config, older_than_days=older_than_days, now=now)
+    if not confirm:
+        plan["deleted"] = []
+        plan["failed"] = []
+        return plan
+    root = env_root(config).resolve(strict=False)
+    deleted: list[str] = []
+    failed: list[dict[str, str]] = []
+    for item in plan["items"]:
+        if item["protected"]:
+            continue
+        entry = Path(item["path"])
+        # The plan refused a symlink; a directory swapped for a link since is
+        # refused again here. rmtree never follows the link itself.
+        if entry.is_symlink():
+            failed.append({"name": item["name"], "error": "the entry is now a symlink"})
+            continue
+        try:
+            if not _is_under(root, entry.resolve(strict=False)):
+                raise ValueError("the environment is outside the environment root")
+            shutil.rmtree(entry)
+        except (OSError, RuntimeError, ValueError) as exc:
+            failed.append({"name": item["name"], "error": str(exc)})
+            continue
+        deleted.append(item["name"])
+    if deleted:
+        store.add_audit(actor, "gc.envs", "cli", f"deleted={len(deleted)}")
     plan["dry_run"] = False
     plan["deleted"] = deleted
     plan["failed"] = failed

@@ -144,3 +144,74 @@ def test_an_incomputable_metric_is_never_counted_as_met() -> None:
     assert result.verdict is Verdict.NOT_REPRODUCED_UNEXPLAINED
     assert result.metrics[0].value is None
     assert result.metrics[0].passed is False
+
+
+# ---------------------------------------------------------------------------
+# Declared metrics: expected_results.metrics without a code change
+# ---------------------------------------------------------------------------
+
+
+def test_a_declared_metric_is_compared_with_the_min_direction() -> None:
+    ground_truth = {"metrics": {"custom_auc": 0.9}}
+    outputs = {"metrics": {"custom_auc": 0.95}}
+
+    result = compute_verdict(ground_truth, outputs, {"custom_auc": 0.9})
+
+    assert result.verdict is Verdict.REPRODUCED
+    row = result.metrics[0]
+    assert row.name == "custom_auc"
+    assert row.value == pytest.approx(0.95)
+    assert row.threshold == pytest.approx(0.9)
+    assert row.passed is True
+    assert row.direction == "min"
+
+
+def test_a_declared_metric_below_its_threshold_fails() -> None:
+    ground_truth = {"metrics": {"custom_auc": 0.9}}
+    outputs = {"metrics": {"custom_auc": 0.5}}
+
+    result = compute_verdict(ground_truth, outputs, {"custom_auc": 0.9})
+
+    assert result.verdict is Verdict.NOT_REPRODUCED_UNEXPLAINED
+    assert result.metrics[0].passed is False
+
+
+def test_a_declared_metric_without_data_is_not_passed() -> None:
+    ground_truth = {"metrics": {"custom_auc": 0.9}}
+    outputs = {"metrics": {}}
+
+    result = compute_verdict(ground_truth, outputs, {"custom_auc": 0.9})
+
+    assert result.metrics[0].value is None
+    assert result.metrics[0].passed is False
+    assert result.verdict is Verdict.NOT_REPRODUCED_UNEXPLAINED
+
+
+def test_a_registered_metric_is_not_repeated_as_declared() -> None:
+    ground_truth = {"de_genes": "A,B", "metrics": {"overlap_de_genes": 1.0}}
+    outputs = {"de_genes": "A,B", "metrics": {"overlap_de_genes": 1.0}}
+
+    result = compute_verdict(
+        ground_truth,
+        outputs,
+        {"overlap_de_genes": 0.9},
+        analysis_type=AnalysisType.RNASEQ_DE,
+    )
+
+    assert [row.name for row in result.metrics] == ["overlap_de_genes"]
+    assert result.verdict is Verdict.REPRODUCED
+
+
+def test_declared_and_registered_metrics_must_both_pass() -> None:
+    ground_truth = {"de_genes": "A,B", "metrics": {"custom_auc": 0.9}}
+    outputs = {"de_genes": "A,B", "metrics": {"custom_auc": 0.5}}
+
+    result = compute_verdict(
+        ground_truth,
+        outputs,
+        {"overlap_de_genes": 0.9, "custom_auc": 0.9},
+        analysis_type=AnalysisType.RNASEQ_DE,
+    )
+
+    assert result.verdict is Verdict.NOT_REPRODUCED_UNEXPLAINED
+    assert {row.name for row in result.metrics} == {"overlap_de_genes", "custom_auc"}
