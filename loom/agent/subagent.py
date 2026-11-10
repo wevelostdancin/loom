@@ -26,6 +26,7 @@ from pydantic import Field
 from loom.agent.budget import Budget
 from loom.agent.loop import AgentRun, AgentStop, ModelDecision, run_loop
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.agent.tools.research import NEVER_DELEGATED
 
 __all__ = [
     "FORBIDDEN_TOOLS",
@@ -38,21 +39,20 @@ __all__ = [
 
 #: Tools a delegated run may never call.
 #:
-#: run_plan/run_python spend compute or run code; subagent would recurse;
-#: ask_user would block on an operator who is waiting for the parent; the
-#: rest mutate durable state while declaring a read effect.
+#: The shared part is literally the research deny-list (``NEVER_DELEGATED``),
+#: so the two cannot drift: a name added there is forbidden here too. On top of
+#: it, this registry keeps what a plain subagent cannot bound or must not do:
+#: run_plan/run_python spend compute or run code, delegate_research would be
+#: copied from the ROOT registry without a depth of its own (unbounded nesting),
+#: and write_file/edit_file mutate the workspace while declaring a read effect.
 FORBIDDEN_TOOLS = frozenset(
     {
+        *NEVER_DELEGATED,
         "run_plan",
         "run_python",
-        "subagent",
-        # Research delegation is another delegated run: nesting it would put no
-        # bound on the depth, and its child registry is built from the parent.
+        # Research delegation carries a depth counter; a plain subagent's child
+        # registry is built from the root registry and carries none.
         "delegate_research",
-        "ask_user",
-        "memory_add",
-        "todo_write",
-        "skill_write",
         "write_file",
         "edit_file",
     }
