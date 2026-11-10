@@ -676,8 +676,10 @@ def _step_body(step: PlanStep) -> dict[str, Any]:
         "reference_sha256": step.reference_sha256,
         "parent_run_id": step.parent_run_id,
         # A step that runs in another environment is another experiment: the
-        # toolchain is part of the plan's identity, not of the server's.
-        "env": step.env,
+        # toolchain is part of the plan's identity, not of the server's. The
+        # key is absent when no environment is named, so every plan persisted
+        # before env existed keeps its plan_id and plan_hash.
+        **({"env": step.env} if step.env is not None else {}),
     }
 
 

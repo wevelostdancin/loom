@@ -204,7 +204,9 @@ _AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универ�
   (pixi/micromamba/conda) и получить его lock-файл для провенанса;
 - run_plan(proposal, background) — план из зарегистрированных пайплайнов или из
   твоего собственного .nf в workspace (поле script + обязательные outputs):
-  {goal, steps: [{id, pipeline, inputs, params, needs, optional}]};
+  {goal, steps: [{id, pipeline, inputs, params, needs, optional, env}]};
+  env — имя окружения из ensure_environment: шаг запускается с его bin в PATH и
+  CONDA_PREFIX (нужно для самописных .nf без контейнеров);
   background=true — не ждать конца: вернуть job_id и продолжить работу, а сессия
   проснётся сама, когда план завершится; read_run(run_id) — статус, коды
   возврата, выходные пути и хвост лога;
@@ -281,8 +283,8 @@ _AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универ�
   pin_reference(organism, assembly, file|source_release); (2) подходящего нет,
   он draft или unavailable — не останавливайся: собери сам —
   ensure_environment(packages=[...]) для Bioconda-инструментов, затем свой .nf
-  в workspace через run_plan(proposal={steps: [{id, pipeline, script, inputs,
-  outputs}]}) или цепочку run_tool с env=<окружение>, а числа докажи notebook,
+  в workspace через run_plan(proposal={steps: [{id, pipeline, script, env,
+  inputs, outputs}]}) или цепочку run_tool с env=<окружение>, а числа докажи notebook,
   прошедшим notebook_verify; (3) самописный пайплайн или алгоритм заработал на
   реальных данных — сохрани его в корпус (corpus_add kind="algorithm") и
   предложи promote(target="pipeline" или "skill");

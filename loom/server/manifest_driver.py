@@ -489,6 +489,9 @@ class ManifestMixin(_RunnerBase):
                     # Re-read on every launch: a reference pinned after this
                     # runner was built must still be found by _reference_for.
                     references_path=references_path,
+                    # Where ensure_environment puts its prefixes: a step that
+                    # names env=<name> runs with that environment on PATH.
+                    env_root=Path(self.config.artifact_root) / "envs",
                 ),
                 session_id,
             ),
