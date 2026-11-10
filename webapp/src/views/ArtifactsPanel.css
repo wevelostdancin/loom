@@ -181,6 +181,21 @@
   margin: 0 auto;
 }
 
+.nb-run {
+  margin: 0;
+  padding: 6px 10px;
+  border: var(--loom-hairline) solid var(--loom-border-1);
+  border-radius: var(--loom-r-sm);
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.nb-run[data-clean="true"] {
+  border-color: var(--loom-success-border, var(--loom-border-1));
+  color: var(--loom-success-text);
+}
+
 .nb-cell {
   min-width: 0;
 }

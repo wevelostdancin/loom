@@ -1138,6 +1138,11 @@ class OrchestrationMixin(_RunnerBase):
             # another round on top of it.
             if self._drain_wake(session_id):
                 return
+            # A job still running owns the next turn: its finish hook wakes the
+            # session with the result, so a goal round now would only park
+            # again and burn a round planning on top of an unfinished run.
+            if self._jobs.running_for_session(session_id):
+                return
             goal = take_round(self.store, session_id)
             if goal is None:
                 return

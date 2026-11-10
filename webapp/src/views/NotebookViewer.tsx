@@ -26,16 +26,31 @@ interface NotebookCell {
   outputs?: NotebookOutput[];
 }
 
+/** The run record the platform writes into the notebook (NotebookTools). */
+export interface NotebookRun {
+  clean_run?: boolean;
+  cells?: number;
+  schema?: number;
+}
+
 export interface NotebookDocument {
   cells: NotebookCell[];
+  run?: NotebookRun;
 }
 
 /** Parse the JSON of an .ipynb; anything else is "not a notebook", not a crash. */
 export function parseNotebook(source: string): NotebookDocument | null {
   try {
-    const parsed = JSON.parse(source) as { cells?: unknown };
+    const parsed = JSON.parse(source) as { cells?: unknown; metadata?: unknown };
     if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.cells)) return null;
-    return { cells: parsed.cells as NotebookCell[] };
+    const metadata = parsed.metadata;
+    const loom =
+      metadata && typeof metadata === "object" ? (metadata as { loom?: unknown }).loom : undefined;
+    const run =
+      loom && typeof loom === "object" && typeof (loom as NotebookRun).clean_run === "boolean"
+        ? (loom as NotebookRun)
+        : undefined;
+    return { cells: parsed.cells as NotebookCell[], run };
   } catch {
     return null;
   }
@@ -117,6 +132,13 @@ export function NotebookViewer({ source }: { source: string }) {
   }
   return (
     <article className="nb" aria-label="Ноутбук">
+      <p className="nb-run" data-clean={notebook.run?.clean_run === true ? "true" : "false"}>
+        {notebook.run?.clean_run === true
+          ? "✓ Clean Run (Restart & Run All)"
+          : notebook.run
+            ? "Прогон без Restart & Run All: числа могли прийти из состояния прошлых ячеек"
+            : "Чистый прогон не зафиксирован в ноутбуке"}
+      </p>
       {notebook.cells.map((cell, index) => (
         <CellView key={index} cell={cell} index={index} />
       ))}

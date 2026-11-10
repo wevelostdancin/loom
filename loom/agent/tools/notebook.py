@@ -832,11 +832,21 @@ class NotebookTools:
             atexit.unregister(notebook_client._cleanup_kernel)
             client.stop()
 
-        self._write(path, notebook)
-        artifact_key, digest = self._store_artifact(path)
         run_id = f"nb-{uuid.uuid4().hex[:12]}"
         errors = self._outputs(notebook, indexes, "error")
         clean_run = fresh and not errors
+        # The notebook itself says whether it ever passed a clean run: a reader
+        # who opens the .ipynb (in JupyterLab or in the SPA viewer) must be able
+        # to tell evidence from a scratch run without consulting the corpus.
+        # Only deterministic fields land here: a timestamp would make the same
+        # experiment byte-different on every run.
+        notebook.metadata["loom"] = {
+            "schema": 1,
+            "clean_run": bool(clean_run),
+            "cells": len(indexes),
+        }
+        self._write(path, notebook)
+        artifact_key, digest = self._store_artifact(path)
         stdout = "\n".join(
             str(output.get("text") or "") for output in self._outputs(notebook, indexes, "stream")
         ).strip()

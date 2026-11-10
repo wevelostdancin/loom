@@ -51,6 +51,30 @@ describe("notebook viewer", () => {
     expect(html).toContain("data:image/png;base64,iVBORw0KGgo=");
   });
 
+  it("shows the clean-run badge the platform writes into the notebook", () => {
+    const clean = JSON.stringify({
+      cells: [{ cell_type: "code", execution_count: 1, source: "x = 1", outputs: [] }],
+      metadata: { loom: { schema: 1, clean_run: true, cells: 1 } },
+    });
+    const dirty = JSON.stringify({
+      cells: [{ cell_type: "code", execution_count: 1, source: "x = 1", outputs: [] }],
+      metadata: { loom: { schema: 1, clean_run: false, cells: 1 } },
+    });
+
+    expect(parseNotebook(clean)?.run?.clean_run).toBe(true);
+    expect(parseNotebook(dirty)?.run?.clean_run).toBe(false);
+    expect(parseNotebook(NOTEBOOK)?.run).toBeUndefined();
+    expect(renderToStaticMarkup(createElement(NotebookViewer, { source: clean }))).toContain(
+      "✓ Clean Run",
+    );
+    expect(renderToStaticMarkup(createElement(NotebookViewer, { source: dirty }))).toContain(
+      "Прогон без Restart",
+    );
+    expect(renderToStaticMarkup(createElement(NotebookViewer, { source: NOTEBOOK }))).toContain(
+      "Чистый прогон не зафиксирован",
+    );
+  });
+
   it("says the file is not a notebook instead of rendering an empty page", () => {
     const html = renderToStaticMarkup(createElement(NotebookViewer, { source: "nope" }));
     expect(html).toContain("не .ipynb");
