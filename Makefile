@@ -1,7 +1,7 @@
 # Loom pilot: one-time init, then up. No manual Nextflow/JVM setup.
 SHELL := /bin/bash
 
-.PHONY: init up down logs check open demo test lint eval
+.PHONY: init up down logs check open demo test lint eval hooks
 
 init:
 	@if [ ! -f .env ]; then \
@@ -51,3 +51,9 @@ lint:
 	python3 -m ruff check loom tests ci benchmarks examples
 	python3 -m ruff format --check loom tests ci benchmarks examples
 	npm --prefix webapp run typecheck
+
+# Install the hooks once per clone: they run the same checks as CI (ruff,
+# biome, EOF/whitespace, large files, no commit on main).
+hooks:
+	uv run --frozen pre-commit install --install-hooks
+	uv run --frozen pre-commit install --hook-type pre-push

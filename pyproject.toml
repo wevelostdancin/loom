@@ -50,6 +50,7 @@ dev = [
     "pytest-timeout>=2,<3",
     "pytest-cov>=5,<8",
     "mypy>=1.11,<2",
+    "pre-commit>=3.7,<5",
     "types-PyYAML",
     "ruff>=0.6,<1",
 ]
@@ -130,3 +131,4 @@ branch = true
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
+
