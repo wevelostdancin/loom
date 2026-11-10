@@ -218,7 +218,7 @@ was started.
 **Packaging**
 
 - Multi-stage Docker image with a headless JVM, Nextflow 24.10.0 and the built SPA baked in.
-- Compose stack (API + worker), opt-in legacy Gradio profile and a paper-reproduction overlay.
+- Compose stack (API + worker) and a paper-reproduction overlay.
 - Reproducible dependency install from the committed `uv.lock`.
 - Offline selector accuracy benchmark and CI guards.
 
@@ -409,7 +409,7 @@ exits so the restart wrapper starts the new code. Run the server from the checko
 the restarted process is the new code, and put that virtualenv first on `PATH` for the wrapper:
 
 ```bash
-uv sync --frozen --extra dev --extra web --extra llm-openai --extra llm-anthropic --extra provenance
+uv sync --frozen --extra dev --extra llm-openai --extra llm-anthropic --extra provenance
 PATH="$PWD/.venv/bin:$PATH" scripts/loom-serve.sh --host 0.0.0.0 --no-open
 ```
 
@@ -563,7 +563,6 @@ both sides.
 services:
   api:      # loom serve --host 0.0.0.0 --port 8000 --no-worker, published on :8000
   worker:   # loom worker, waits for api to become healthy, no published port
-  ui:       # legacy Gradio UI, profile "legacy" only, published on :7860
 volumes:
   loom-data:       # /data: sqlite db, artifacts (runs/), Nextflow work dir
   loom-pipelines:  # /app/pipelines: writable registry (drafts, approvals, promotions)
@@ -576,7 +575,6 @@ volumes:
 | Restart policy | `unless-stopped` for all services |
 | Registry volume | shared by API and worker so an approval survives a restart and the worker sees it |
 | Artifacts | `loom-data` volume, mounted at `/data` |
-| Legacy UI | `docker compose --profile legacy up -d`; requires `LOOM_UI_PASSWORD` (and optionally `LOOM_UI_USER`) because it exposes an unauthenticated UI in front of the authenticated API |
 | Docker socket | deliberately **not** mounted in the default stack; only the reproduce overlay adds it |
 
 The runtime image runs as UID `10001` (`loom`), not root. When you bind-mount host directories instead
@@ -690,8 +688,6 @@ list is in [`loom/core/config.py`](loom/core/config.py).
 | `LOOM_AUTH_FILE` | single-user password file (scrypt hash, written by `loom set-password`) | `~/.loom/auth.json` |
 | `LOOM_OPEN_BROWSER` | open the web UI on start (`1/true/yes/on`); `0` is the server-deployment opt-out | unset (only the bare `loom` launcher opens) |
 | `LOOM_ALLOW_INSECURE_BIND` | opt out of the fail-closed bind check (`1/true/yes/on`); a warning is logged | `false` |
-| `LOOM_UI_USER` / `LOOM_UI_PASSWORD` | basic auth for the legacy Gradio UI (both required for a non-loopback bind) | unset; compose defaults the user to `loom` |
-| `LOOM_API_URL` | target API for `loom ui` | `http://127.0.0.1:8000` |
 
 ### Updates
 
@@ -907,7 +903,6 @@ release and whether one is installed, and never selects one automatically.
 | `loom update [--skip-drain]` | pull, back up and sync this checkout from `origin` (see [Updates](#updates-button-and-cli)) |
 | `loom set-password [--username]` | set the single-user web password (`~/.loom/auth.json`) |
 | `loom worker [--interval-s 1.0]` | queue worker loop without the HTTP API |
-| `loom ui [--api-url URL] [--host] [--port] [--share]` | legacy Gradio demo (needs `loom[web]`) |
 
 Examples:
 
@@ -1283,14 +1278,13 @@ python -m venv .venv
 source .venv/bin/activate
 
 pip install -e ".[dev,llm-anthropic]"       # dev + Anthropic provider
-# add "web" for Gradio (legacy):            pip install -e ".[dev,web]"
 # add "provenance" for RO-Crate validation: pip install -e ".[dev,provenance]"
 ```
 
 Or with `uv` (the lockfile is committed and is what the image and CI use):
 
 ```bash
-uv sync --frozen --extra dev --extra web --extra llm-openai --extra llm-anthropic --extra provenance
+uv sync --frozen --extra dev --extra llm-openai --extra llm-anthropic --extra provenance
 uv run loom --version
 ```
 
@@ -1303,8 +1297,8 @@ reproduces the exact CI environment and `uv lock --check` fails when it drifts f
 
 ```bash
 uv run pytest                       # offline; no API keys needed
-uv run ruff check loom web tests ci benchmarks examples
-uv run ruff format --check loom web tests ci benchmarks examples
+uv run ruff check loom tests ci benchmarks examples
+uv run ruff format --check loom tests ci benchmarks examples
 uv run mypy loom
 
 # also covered by the pre-commit hooks
@@ -1347,10 +1341,6 @@ The visual system (tokens, hairlines, elevation, composer) is documented in
 [`web/design/preview.html`](web/design/preview.html). The SPA imports a generated copy of the tokens;
 the sync check fails on drift.
 
-The Gradio UI (`loom ui`, port 7860) is a **legacy** view of the same API, kept for one release. It is
-not part of the pilot surface; compose starts it only with the `legacy` profile, and it needs
-`loom[web]` plus `LOOM_API_TOKEN` and basic-auth credentials for a non-loopback bind.
-
 ### Continuous integration
 
 [`.github/workflows/regression.yml`](.github/workflows/regression.yml) runs on `ubuntu-latest` with
@@ -1387,7 +1377,7 @@ loom/                       # Python package
   selector/                 # LLM selector and keyword fallback
   server/                   # FastAPI app, store, SSE, metrics, pilot routes
 webapp/                     # React SPA served by loom serve
-web/                        # legacy Gradio UI and the design-token source
+web/design/                 # design-token source (tokens.css, preview.html)
 pipelines/                  # curated pipeline registry entries
 references/                 # reference registry (registry.yaml)
 examples/                   # synthetic RNA-seq fixture + minimal nf-core dataset
@@ -1397,7 +1387,7 @@ benchmarks/                 # selector accuracy benchmark (cases + runner)
 ci/                         # standalone guard scripts used by CI
 tests/                      # pytest suite
 Dockerfile                  # multi-stage image: SPA build, JVM + Nextflow, Python runtime
-docker-compose.yml          # api + worker (+ opt-in legacy UI)
+docker-compose.yml          # api + worker
 docker-compose.reproduce.yml# overlay for paper reproduction (Docker socket, path parity)
 Makefile                    # init / up / down / logs / check / open / demo / test / lint
 ```
@@ -1435,8 +1425,7 @@ Makefile                    # init / up / down / logs / check / open / demo / te
   registry, an embedding-retrieval selector, OAuth, DOI minting, diagnostic reports, threshold
   calibration, an R SDK, Postgres-backed workflows, MCP wired into the graph, and cloud executors
   with a cloud work dir (AWS Batch/S3 — Slurm on a shared FS works, see the
-  [nf-core runbook](docs/nf-core-runbook.md)). The Gradio provider/model/API-key fields are
-  display-only.
+  [nf-core runbook](docs/nf-core-runbook.md)).
 
 ---
 
