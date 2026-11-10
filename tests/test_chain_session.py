@@ -360,57 +360,6 @@ def test_re_entry_reuses_the_finished_steps_instead_of_relaunching(tmp_path: Pat
     restarted.shutdown()
 
 
-def test_the_params_gate_pauses_before_the_plan_is_compiled(tmp_path: Path) -> None:
-    """The manifest's params approval is a pause, not a graph node."""
-    from loom.registry.loader import HitlSpec
-
-    config, store, service, runner, data = make_service(tmp_path)
-    gated = ANALYSIS.model_copy(update={"hitl": HitlSpec(approve_params=True)})
-    manifest = CHAIN_MANIFEST.replace(
-        "follow_up: null", "hitl:\n  approve_params: true\nfollow_up: null"
-    )
-
-    session_id = run_chain(config, store, service, data, manifest=manifest, analysis=gated)
-
-    assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
-    pending = store.get_pending(session_id)
-    assert pending is not None and pending["type"] == "params"
-    assert json.loads(pending["content"])["params"] == {}
-    # Nothing was compiled or launched before the human approved.
-    state = store.get_fact(session_id, STATE_FACT) or {}
-    assert state.get("active_plan") is None
-    assert runner.calls == []
-
-    service.approve(session_id, "params")
-
-    assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
-    assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
-
-
-def test_the_conclusion_gate_pauses_after_the_report_is_rendered(tmp_path: Path) -> None:
-    from loom.registry.loader import HitlSpec
-
-    config, store, service, _runner, data = make_service(tmp_path)
-    gated = ANALYSIS.model_copy(update={"hitl": HitlSpec(approve_conclusion=True)})
-    manifest = CHAIN_MANIFEST.replace(
-        "follow_up: null", "hitl:\n  approve_conclusion: true\nfollow_up: null"
-    )
-
-    session_id = run_chain(config, store, service, data, manifest=manifest, analysis=gated)
-
-    assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
-    pending = store.get_pending(session_id)
-    assert pending is not None and pending["type"] == "conclusion"
-    content = json.loads(pending["content"])
-    assert "## Chain steps" in content["report"]
-
-    service.approve(session_id, "conclusion")
-
-    assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
-    # The approved report is the one the run finalized with.
-    assert "## Chain steps" in report_text(config, store, session_id)
-
-
 def test_finalize_aggregates_every_step_trace_into_one_crate(tmp_path: Path) -> None:
     registry = write_registry(tmp_path / "pipelines")
     pipeline = registry.require_runnable("step-a")

@@ -1,4 +1,4 @@
-"""Delegated reconnaissance: a read-only subset, its own budget, one answer."""
+"""Delegated runs: one `delegate` tool, a read-only subset, one answer."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Any
 from loom.agent.loop import ModelDecision
 from loom.agent.subagent import (
     FORBIDDEN_TOOLS,
-    SubagentTool,
+    DelegateTool,
     run_subagent,
     subagent_registry,
 )
@@ -36,8 +36,13 @@ def _parent() -> ToolRegistry:
     registry.register(_tool("run_python", ToolEffect.COMPUTE))
     # Declares READ but must still be unreachable from a delegated run.
     registry.register(_tool("run_plan", ToolEffect.READ))
-    registry.register(_tool("subagent", ToolEffect.READ))
+    registry.register(_tool("delegate", ToolEffect.READ))
     return registry
+
+
+def _recon(task: str, registry: ToolRegistry) -> Any:
+    """A recon decider factory that answers without reading anything."""
+    return lambda observations: ModelDecision(thought="", final=f"report for {task}")
 
 
 def test_the_subset_is_read_only_and_never_reaches_a_forbidden_tool() -> None:
@@ -85,67 +90,75 @@ def test_a_delegated_run_stops_on_its_own_budget() -> None:
     assert result.error
 
 
-def test_the_tool_returns_the_delegated_answer() -> None:
+def test_recon_mode_returns_the_delegated_answer() -> None:
     seen: list[str] = []
 
     def factory(task: str, registry: ToolRegistry) -> Any:
         seen.append(task)
         return lambda observations: ModelDecision(thought="", final=f"report for {task}")
 
-    tool = SubagentTool(parent=_parent(), factory=factory)
+    tool = DelegateTool(parent=_parent(), recon_factory=factory)
 
-    result = tool.run({"task": "inspect /data/run42", "max_steps": 3})
+    result = tool.run({"task": "inspect /data/run42", "mode": "recon", "max_steps": 3})
 
     assert result.ok is True
     assert result.observation == "report for inspect /data/run42"
-    assert "subagent" in result.summary
+    assert result.summary.startswith("delegate(recon)")
     assert seen == ["inspect /data/run42"]
 
 
 def test_the_tool_refuses_an_empty_task() -> None:
-    tool = SubagentTool(parent=_parent(), factory=lambda task, registry: lambda obs: None)
+    tool = DelegateTool(parent=_parent(), recon_factory=_recon)
 
-    result = tool.run({"task": "   "})
+    result = tool.run({"task": "   ", "mode": "recon"})
 
     assert result.ok is False
     assert "task" in (result.error or "")
+
+
+def test_the_tool_refuses_an_unknown_mode() -> None:
+    tool = DelegateTool(parent=_parent(), recon_factory=_recon)
+
+    result = tool.run({"task": "look", "mode": "browse"})
+
+    assert result.ok is False
+    assert "mode" in (result.error or "")
 
 
 def test_the_tool_reports_a_factory_that_cannot_start() -> None:
     def factory(task: str, registry: ToolRegistry) -> Any:
         raise RuntimeError("no model configured")
 
-    tool = SubagentTool(parent=_parent(), factory=factory)
+    tool = DelegateTool(parent=_parent(), recon_factory=factory)
 
-    result = tool.run({"task": "look"})
+    result = tool.run({"task": "look", "mode": "recon"})
 
     assert result.ok is False
     assert "no model configured" in (result.error or "")
 
 
-def test_a_delegated_run_cannot_delegate_again() -> None:
-    """subagent -> research -> subagent would have no depth bound."""
+def test_a_recon_child_cannot_delegate_again() -> None:
+    """A recon child has no depth counter, so it gets no delegation at all."""
     from loom.agent.tools.research import NEVER_DELEGATED
 
     subset = subagent_registry(_parent())
 
-    assert "delegate_research" in FORBIDDEN_TOOLS
-    assert "delegate_research" not in subset.all()
+    assert "delegate" in FORBIDDEN_TOOLS
+    assert "delegate" not in subset.all()
     # The research child registry is built from the parent, so it must refuse
     # the same names on its own side.
-    assert "subagent" in NEVER_DELEGATED
+    assert "delegate" in NEVER_DELEGATED
     assert "memory_add" in NEVER_DELEGATED
 
 
 def test_a_research_child_cannot_queue_promotion_proposals() -> None:
     """promote declares READ; a recon child must not queue operator decisions."""
-    from loom.agent.tools.research import NEVER_DELEGATED, ResearchTools
+    from loom.agent.tools.research import NEVER_DELEGATED, research_registry
 
     parent = _parent()
     parent.register(_tool("promote", ToolEffect.READ))
-    tools = ResearchTools(model_factory=lambda: None, registry=parent)
 
-    child = tools._child_registry(None)
+    child = research_registry(parent)
 
     assert "promote" in NEVER_DELEGATED
     assert "promote" not in child.all()
@@ -156,10 +169,10 @@ def test_the_model_cannot_ask_for_an_unbounded_run() -> None:
     import pytest as pytest_module
     from pydantic import ValidationError
 
-    from loom.agent.subagent import SubagentArgs
+    from loom.agent.subagent import DelegateArgs
 
     with pytest_module.raises(ValidationError):
-        SubagentArgs(task="look", max_steps=10_000)
+        DelegateArgs(task="look", mode="recon", max_steps=10_000)
 
 
 def test_a_long_answer_is_marked_as_truncated() -> None:

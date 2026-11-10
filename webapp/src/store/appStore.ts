@@ -1147,12 +1147,8 @@ export const actions = {
     if (!currentId || !pending) return;
     try {
       if (decision === "approve") {
-        // The gate names the body it needs (the accept route is explicit); a
-        // pipeline choice is the one gate whose content comes from the card.
-        const content =
-          pending.type === "pipeline_choice"
-            ? { pipeline: options.choice ?? firstCandidate(pending) }
-            : { ...(options.content ?? {}) };
+        // The gate names the body it needs (the accept route is explicit).
+        const content = { ...(options.content ?? {}) };
         await api.approve(currentId, pending.type, content);
       } else {
         await api.reject(

@@ -13,15 +13,22 @@ import { INTERACTION_LABEL } from "../lib/format";
 import { Icon } from "./Icons";
 import { CopyButton, payloadText } from "./transcript/PayloadBlock";
 
+/**
+ * The four HITL primitives, by the type the server sends.
+ *
+ * - agent_question: the agent needs a decision or a missing fact;
+ * - effect_approval: a tool would leave the sandbox contour;
+ * - run_recovery: an open run, a lost exit code or a run that needs a human;
+ * - the intake gate (admission) and the QC preflight, which only exist when the
+ *   deployment asks for them.
+ *
+ * A manifest has no design gates: a plan, its parameters and its conclusion are
+ * not things the operator approves.
+ */
 const TITLES: Record<string, string> = {
-  pipeline_choice: "Выберите пайплайн",
-  plan: "Утвердить план анализа?",
-  params: "Утвердить параметры запуска?",
-  conclusion: "Утвердить вывод анализа?",
   manual_review: "Нужна ручная проверка",
   qc_gate: "QC не пройден: продолжить?",
   admission: "Проверьте данные перед запуском",
-  profile_report: "Профиль данных готов: продолжать?",
   agent_step: "Агент ждёт продолжения",
   agent_question: "Агент задаёт вопрос",
   interrupted_run: "Прогон прерван",
@@ -51,18 +58,11 @@ const TYPE_ACTIONS: Record<string, TypeActions> = {
 };
 
 const HINTS: Record<string, string> = {
-  pipeline_choice:
-    "Подтвердите пайплайн: selector не уверен или включён explore-режим — решение за вами.",
-  plan: "Агент составил план; выполнение начнётся после подтверждения.",
-  params: "Проверьте параметры и образцы перед запуском Nextflow.",
-  conclusion: "Проверьте итоговый отчёт перед публикацией.",
   manual_review: "Пайплайн требует решения оператора.",
   qc_gate:
     "Данные не прошли pre-flight QC. Продолжить основной анализ можно, но риск потратить compute на плохие данные.",
   admission:
     "Данные требуют правки: исправьте папку и подтвердите — снапшот будет пересчитан. Отказ завершит сессию без запуска.",
-  profile_report:
-    "Платформа измерила данные до запуска: тип, качество, риски и варианты. Подтвердите, чтобы продолжить; отказ завершит сессию без compute.",
   agent_step:
     "Агент выполнил очередной шаг и остановился по настройке manual. Подтвердите, чтобы он пошёл дальше; отказ завершит сессию.",
   interrupted_run:
@@ -75,15 +75,13 @@ const HINTS: Record<string, string> = {
     "Агенту не хватает решения или факта. Ответьте на вопросы — он продолжит с вашим ответом; «Пропустить» заставит его действовать с явными допущениями.",
 };
 
-/** Keys with their own UI (radio cards) — never repeated in the value grid. */
+/** Keys with their own UI — never repeated in the value grid. */
 const HIDDEN_KEYS = new Set([
-  "candidates",
-  "candidate_details",
   "outputs",
   "work_dir",
   // A machine directive for the API, not a fact to read back at the operator.
   "options",
-  // GatePreview renders these with their own shape (command, path, risk, plan):
+  // GatePreview renders these with their own shape (command, path, risk):
   // the key-value grid must not repeat the dump the preview replaced.
   "tool",
   "arguments",
@@ -92,11 +90,10 @@ const HIDDEN_KEYS = new Set([
   "provenance",
   "choices",
   "call_id",
-  "plan",
   "summary",
 ]);
 
-/** A gate's own preview: a shell command, a path, a plan — not a key-value dump. */
+/** A gate's own preview: a shell command or a path — not a key-value dump. */
 function GatePreview({ pending }: { pending: Pending }) {
   const content = pending.content;
   if (!content || typeof content !== "object" || Array.isArray(content)) return null;
@@ -147,16 +144,6 @@ function GatePreview({ pending }: { pending: Pending }) {
       </div>
     );
   }
-  if (pending.type === "plan") {
-    const plan =
-      typeof data.plan === "string"
-        ? data.plan
-        : typeof data.summary === "string"
-          ? data.summary
-          : null;
-    if (!plan) return null;
-    return <pre className="tx-gate-plan">{plan}</pre>;
-  }
   return null;
 }
 
@@ -196,67 +183,8 @@ export function approveContent(pending: Pending): Record<string, unknown> {
   return pending.type === "verified_without_exit_code" ? { accept_unverified_exit: true } : {};
 }
 
-interface Candidate {
-  name: string;
-  confidence: number | null;
-  warnings: string[];
-}
-
 function str(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function num(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function readWarnings(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === "string" && item.length > 0);
-}
-
-/** Candidates are either names, `{name|pipeline, confidence}` objects or a map. */
-function readCandidates(content: unknown): Candidate[] {
-  if (!content || typeof content !== "object" || Array.isArray(content)) return [];
-  const top = num((content as Record<string, unknown>).confidence);
-  const raw = (content as Record<string, unknown>).candidates;
-  const details = new Map<string, string[]>();
-  const detailRows = (content as Record<string, unknown>).candidate_details;
-  if (Array.isArray(detailRows)) {
-    for (const row of detailRows) {
-      if (!row || typeof row !== "object") continue;
-      const record = row as Record<string, unknown>;
-      const name = str(record.name);
-      if (name) details.set(name, readWarnings(record.warnings));
-    }
-  }
-  if (Array.isArray(raw)) {
-    const out: Candidate[] = [];
-    for (const entry of raw) {
-      if (typeof entry === "string" && entry.length > 0) {
-        out.push({ name: entry, confidence: top, warnings: details.get(entry) ?? [] });
-      } else if (entry && typeof entry === "object") {
-        const record = entry as Record<string, unknown>;
-        const name = str(record.name) ?? str(record.pipeline) ?? str(record.id);
-        if (name) {
-          out.push({
-            name,
-            confidence: num(record.confidence) ?? top,
-            warnings: readWarnings(record.warnings).length
-              ? readWarnings(record.warnings)
-              : (details.get(name) ?? []),
-          });
-        }
-      }
-    }
-    return out;
-  }
-  if (raw && typeof raw === "object") {
-    return Object.entries(raw as Record<string, unknown>).flatMap(([name, value]) =>
-      name ? [{ name, confidence: num(value), warnings: details.get(name) ?? [] }] : [],
-    );
-  }
-  return [];
 }
 
 export interface QuestionSpec {
@@ -382,7 +310,6 @@ export function HitlCard({
   const headingRef = useRef<HTMLHeadingElement>(null);
   const commentRef = useRef<HTMLTextAreaElement>(null);
 
-  const options = useMemo(() => readCandidates(pending.content), [pending.content]);
   const entries = useMemo(() => readEntries(pending.content), [pending.content]);
   const raw = useMemo(() => payloadText(pending.content).trim(), [pending.content]);
   const questions = useMemo(
@@ -390,7 +317,6 @@ export function HitlCard({
     [pending],
   );
 
-  const [choice, setChoice] = useState(() => options[0]?.name ?? "");
   const [answers, setAnswers] = useState<Record<string, QuestionDraft>>({});
   const [skipped, setSkipped] = useState<Record<string, true>>({});
   const [questionIndex, setQuestionIndex] = useState(0);
@@ -435,14 +361,13 @@ export function HitlCard({
   useEffect(() => {
     submittedRef.current = false;
     setLocked(false);
-    setChoice(options[0]?.name ?? "");
     setAnswers({});
     setSkipped({});
     setQuestionIndex(0);
     setComment("");
     setRejecting(false);
     if (timerRef.current != null) window.clearTimeout(timerRef.current);
-  }, [options, pending]);
+  }, [pending]);
 
   // Focus only when the user is not already busy elsewhere: a gate arriving
   // mid-typing must not yank the caret out of the search field.
@@ -495,21 +420,9 @@ export function HitlCard({
       onApprove(undefined, { answers: questionAnswers(questions, answers) });
       return;
     }
-    if (options.length > 0 && !choice) return;
     if (!guard()) return;
-    onApprove(options.length > 0 ? choice : undefined, approveContent(pending));
-  }, [
-    answers,
-    canApprove,
-    choice,
-    disabled,
-    guard,
-    onApprove,
-    options.length,
-    pending,
-    questions,
-    questionsComplete,
-  ]);
+    onApprove(undefined, approveContent(pending));
+  }, [answers, canApprove, disabled, guard, onApprove, pending, questions, questionsComplete]);
 
   const reject = useCallback(() => {
     if (disabled) return;
@@ -739,39 +652,6 @@ export function HitlCard({
         </>
       ) : (
         <>
-          {options.length > 0 ? (
-            <div className="tx-hitl-cands" role="radiogroup" aria-label="Кандидаты">
-              {options.map((option) => (
-                <label
-                  key={option.name}
-                  className="tx-hitl-cand"
-                  data-selected={choice === option.name ? "true" : undefined}
-                >
-                  <input
-                    type="radio"
-                    name={`hitl-${pending.type}`}
-                    value={option.name}
-                    checked={choice === option.name}
-                    onChange={() => setChoice(option.name)}
-                  />
-                  <span className="tx-mono tx-hitl-cand-name">{option.name}</span>
-                  {option.confidence != null ? (
-                    <span className="tx-hitl-cand-conf">{option.confidence.toFixed(2)}</span>
-                  ) : null}
-                  {option.warnings.length > 0 ? (
-                    <span className="tx-hitl-cand-warnings">
-                      {option.warnings.map((warning) => (
-                        <span className="tx-hitl-cand-warning" key={warning}>
-                          {warning}
-                        </span>
-                      ))}
-                    </span>
-                  ) : null}
-                </label>
-              ))}
-            </div>
-          ) : null}
-
           <GatePreview pending={pending} />
 
           {entries.length > 0 ? (
@@ -785,7 +665,7 @@ export function HitlCard({
                 </div>
               ))}
             </dl>
-          ) : raw && options.length === 0 ? (
+          ) : raw ? (
             <div className="tx-hitl-raw">
               <div className="tx-hitl-raw-head">
                 <span className="tx-hitl-raw-label">payload</span>
@@ -840,12 +720,7 @@ export function HitlCard({
               <button
                 type="button"
                 className="tx-btn tx-btn-primary"
-                disabled={
-                  disabled ||
-                  (pending.type === "agent_question"
-                    ? !questionsComplete
-                    : options.length > 0 && !choice)
-                }
+                disabled={disabled || (pending.type === "agent_question" && !questionsComplete)}
                 onClick={approve}
                 aria-keyshortcuts="Y"
               >

@@ -2,59 +2,71 @@
 
 Reconnaissance is the work that ruins a main transcript: forty FASTQ files,
 three metadata tables with broken headers, a reference of unknown build. The
-parent needs the conclusion, not the forty reads that produced it.
+parent needs the conclusion, not the forty reads that produced it. Literature
+and database sweeps are the same shape: the parent wants the synthesis, not
+the page fetch.
 
-A subagent runs the same bounded loop as the parent, on a narrower registry,
-with its own budget and its own transcript, and returns the final answer plus
-a step count. The parent keeps a clean context and a small bill; the durable
-transcript of the session never grows by the delegated reads.
+`delegate(task, mode)` is the one tool for both:
 
-The subset is built from the parent registry: read-only effects only, and a
-deny-list for the tools a delegated run must never reach (compute, another
-subagent, an operator question nobody is waiting for, and the write-shaped
-tools that declare a read effect).
+- `recon` — a read-only subset of the parent registry (read/network effects
+  only) and the session model bound to its own history;
+- `research` — the literature/database envelope of
+  `loom/agent/tools/research.py`: the corpus attachment tool, the sandboxed
+  `run_python` in Explore, the research prompt and one more nesting level.
+
+Either way the child runs the same bounded loop as the parent, with its own
+budget and its own transcript, and returns the final answer plus a step count.
+The parent keeps a clean context and a small bill; the durable transcript of
+the session never grows by the delegated reads.
+
+The recon subset carries a deny-list for the tools a delegated run must never
+reach (compute, another delegation, an operator question nobody is waiting
+for, and the write-shaped tools that declare a read effect).
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field
 
-from loom.agent.budget import Budget
+from loom.agent.budget import Budget, BudgetExceeded
 from loom.agent.loop import AgentRun, AgentStop, ModelDecision, run_loop
+from loom.agent.model import ChatModelDecider
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
-from loom.agent.tools.research import NEVER_DELEGATED
+from loom.agent.tools.research import (
+    MAX_DEPTH,
+    MAX_STEPS_CAP,
+    NEVER_DELEGATED,
+    RESEARCH_SYSTEM,
+    child_budget,
+    research_registry,
+)
 
 __all__ = [
     "FORBIDDEN_TOOLS",
-    "SubagentArgs",
+    "DelegateArgs",
+    "DelegateTool",
     "SubagentResult",
-    "SubagentTool",
     "run_subagent",
     "subagent_registry",
 ]
 
-#: Tools a delegated run may never call.
+#: Tools a delegated recon run may never call.
 #:
-#: The shared part is literally the research deny-list (``NEVER_DELEGATED``),
-#: so the two cannot drift: a name added there is forbidden here too. On top of
-#: it, this registry keeps what a plain subagent cannot bound or must not do:
-#: run_plan/run_python spend compute or run code, delegate_research would be
-#: copied from the ROOT registry without a depth of its own (unbounded nesting),
-#: and write_file/edit_file mutate the workspace while declaring a read effect.
+#: The shared part is literally the research deny-list (`NEVER_DELEGATED`), so
+#: the two modes cannot drift: a name added there is forbidden here too. On top
+#: of it, this registry keeps what a recon child cannot bound or must not do:
+#: run_plan/run_python spend compute or run code, corpus_add writes durable
+#: entities/audit facts, and write_file/edit_file mutate the workspace while
+#: declaring a read effect.
 FORBIDDEN_TOOLS = frozenset(
     {
         *NEVER_DELEGATED,
         "run_plan",
         "run_python",
-        # Research delegation carries a depth counter; a plain subagent's child
-        # registry is built from the root registry and carries none.
-        "delegate_research",
-        # corpus_add writes durable entities/audit facts: a plain subagent is a
-        # read-only recon run and must not mutate the corpus.
         "corpus_add",
         "write_file",
         "edit_file",
@@ -63,8 +75,6 @@ FORBIDDEN_TOOLS = frozenset(
 
 #: Characters of the delegated answer kept in the parent observation.
 MAX_ANSWER_CHARS = 8_000
-#: Hard ceiling of one delegated run, whatever the model asked for.
-MAX_STEPS_CAP = 12
 
 
 @dataclass(frozen=True)
@@ -79,7 +89,7 @@ class SubagentResult:
 
 
 def subagent_registry(parent: ToolRegistry) -> ToolRegistry:
-    """A read-only subset of ``parent`` for one delegated run.
+    """A read-only subset of `parent` for one delegated recon run.
 
     The subset is a copy: registering into it never touches the parent, and
     the parent keeps seeing the tools it registered.
@@ -129,100 +139,141 @@ def run_subagent(
     )
 
 
-class SubagentArgs(ToolArgs):
-    task: str
+class DelegateArgs(ToolArgs):
+    """One delegated task: what to do and which envelope it runs in."""
+
+    task: str = Field(min_length=1)
+    #: recon — read-only data reconnaissance; research — literature/databases.
+    mode: Literal["recon", "research"]
+    #: research only: narrow the child registry to these tool names.
+    sources: list[str] | None = None
     #: The model may ask for a longer run, but never an unbounded one: an
     #: argument without a ceiling lets a delegation spend the whole session.
     max_steps: int = Field(default=8, ge=1, le=12)
 
 
-#: A decider factory: task + the subset registry -> the loop's decide callable.
+#: A recon decider factory: task + the subset registry -> the loop's decide callable.
 DeciderFactory = Callable[[str, ToolRegistry], Callable[[list[str]], ModelDecision]]
 
 
-class SubagentTool:
-    """The ``subagent`` tool: delegate reconnaissance, get a summary back."""
+def _charge(parent: Budget | None, child: Budget) -> None:
+    """The child's usage is the session's usage: no fresh ceiling per call."""
+    if parent is None:
+        return
+    parent.steps += child.steps
+    parent.spent_usd += child.spent_usd
+    parent.tool_calls += child.tool_calls
+
+
+class DelegateTool:
+    """The `delegate` tool: one bounded child loop, two envelopes."""
 
     def __init__(
         self,
         *,
         parent: ToolRegistry,
-        factory: DeciderFactory,
+        recon_factory: DeciderFactory | None = None,
+        model_factory: Callable[[], Any] | None = None,
+        cost_of: Callable[[Mapping[str, Any] | None], float] | None = None,
+        on_usage: Callable[[Mapping[str, Any] | None], None] | None = None,
+        max_steps: int = 8,
+        allowed: frozenset[str] | None = None,
         budget_source: Callable[[], Budget | None] | None = None,
         should_stop: Callable[[], bool] | None = None,
+        depth: int = 0,
+        allow_compute: bool = False,
     ) -> None:
         self._parent = parent
-        self._factory = factory
+        self._recon_factory = recon_factory
+        self._model_factory = model_factory
+        self._cost_of = cost_of
+        self._on_usage = on_usage
+        self._max_steps = max_steps
+        self._allowed = allowed
         # The session budget, read lazily: the tool is registered before the
-        # drive builds its budget, and the child spends from what is left of
-        # it rather than from a fresh copy of the ceiling.
+        # drive builds its budget, and the child spends from what is left of it
+        # rather than from a fresh copy of the ceiling.
         self._budget_source = budget_source
         self._should_stop = should_stop
+        # How many delegations separate this tool from the root drive.
+        self._depth = max(0, int(depth))
+        # Explore (the free preset) hands the research child the sandboxed
+        # run_python; the asking presets keep the read-only registry.
+        self._allow_compute = allow_compute
 
     def register(self, registry: ToolRegistry) -> None:
         registry.register(
             ToolSpec(
-                name="subagent",
+                name="delegate",
                 description=(
-                    "Delegate reconnaissance to an isolated read-only agent and get "
-                    "only its conclusion back. Use it to inspect a large or messy "
-                    "dataset (many files, unknown headers) without spending this "
-                    "transcript on the reads; it cannot run pipelines or code."
+                    "Delegate one bounded task to an isolated subagent and get only "
+                    'its conclusion back. mode="recon" is read-only data '
+                    'reconnaissance (many files, unknown headers); mode="research" '
+                    "is a literature/database sweep. The child's raw tool traffic "
+                    "never enters this conversation; it cannot run plans, write "
+                    "files or ask the operator."
                 ),
                 # A delegation reads data and returns text: it never mutates the
                 # workspace, and it must not run in parallel with a mutating call.
                 effect=ToolEffect.READ,
-                args_model=SubagentArgs,
+                args_model=DelegateArgs,
                 run=self.run,
                 parallel_safe=False,
             )
         )
 
-    def _child_budget(self, max_steps: int) -> Budget:
-        """The delegated run's budget: what is LEFT of the session's.
-
-        The child gets its own Budget object (the loop rewrites counters of
-        the one it is given), but its limits are the parent's remainder, so a
-        delegation cannot multiply the ceiling by calling itself twice.
-        """
-        limit = max(1, min(int(max_steps), MAX_STEPS_CAP))
-        parent = self._budget_source() if self._budget_source is not None else None
-        if parent is None:
-            return Budget(max_steps=limit)
-        if parent.max_steps > 0:
-            limit = max(1, min(limit, parent.max_steps - parent.steps))
-        remaining_usd = 0.0
-        if parent.max_usd > 0:
-            remaining_usd = max(0.0, parent.max_usd - parent.spent_usd)
-        return Budget(
-            max_steps=limit,
-            max_usd=remaining_usd,
-            max_wall_minutes=parent.max_wall_minutes,
-            absolute_deadline_epoch=parent.absolute_deadline_epoch,
-        )
-
-    def run(self, args: Any) -> ToolResult:
+    def run(self, args: Mapping[str, Any]) -> ToolResult:
         task = str(args.get("task") or "").strip()
         if not task:
-            return ToolResult(ok=False, error="task is required")
+            return ToolResult(ok=False, error="delegate: task is required")
+        mode = str(args.get("mode") or "")
+        if mode == "recon":
+            return self._run_recon(task, args)
+        if mode == "research":
+            return self._run_research(task, args)
+        return ToolResult(
+            ok=False,
+            error='delegate: mode must be "recon" or "research"',
+            error_code="invalid_mode",
+        )
+
+    # -- recon: a read-only subset of the parent registry ------------------------
+
+    def _run_recon(self, task: str, args: Mapping[str, Any]) -> ToolResult:
+        if self._recon_factory is None:
+            return ToolResult(ok=False, error="delegate: recon mode is not configured")
         registry = subagent_registry(self._parent)
         if not registry.all():
             return ToolResult(
-                ok=False,
-                error="no read-only tools are available for a delegated run",
+                ok=False, error="delegate: no read-only tools are available for a recon run"
             )
         try:
-            decide = self._factory(task, registry)
+            decide = self._recon_factory(task, registry)
         except Exception as exc:  # a factory that cannot build costs the hint
-            return ToolResult(ok=False, error=f"cannot start a subagent: {exc}")
-        result = run_subagent(
-            registry=registry,
-            decide=decide,
-            max_steps=int(args.get("max_steps") or 8),
-            budget=self._child_budget(int(args.get("max_steps") or 8)),
-            should_stop=self._should_stop,
-        )
-        summary = f"subagent: {result.steps} step(s), {result.stop}"
+            return ToolResult(ok=False, error=f"cannot start a delegated run: {exc}")
+        max_steps = min(int(args.get("max_steps") or self._max_steps), MAX_STEPS_CAP)
+        try:
+            budget = child_budget(self._budget_source, max_steps)
+        except BudgetExceeded as exc:
+            # An exhausted parent refuses the delegation: the child would run
+            # with no cost gate otherwise (Budget's 0.0 is "unlimited").
+            return ToolResult(
+                ok=False,
+                error_code="budget_exhausted",
+                error=f"delegate refused: {exc.reason}",
+            )
+        parent = self._budget_source() if self._budget_source is not None else None
+        try:
+            result = run_subagent(
+                registry=registry,
+                decide=decide,
+                max_steps=max_steps,
+                budget=budget,
+                should_stop=self._should_stop,
+            )
+        finally:
+            _charge(parent, budget)
+        summary = f"delegate(recon): {result.steps} step(s), {result.stop}"
         if not result.ok:
             return ToolResult(
                 ok=False,
@@ -233,5 +284,109 @@ class SubagentTool:
             ok=True,
             output=result.final or "",
             summary=summary,
-            data={"steps": result.steps, "stop": result.stop},
+            data={"steps": result.steps, "stop": result.stop, "mode": "recon"},
+        )
+
+    # -- research: the literature/database envelope ------------------------------
+
+    def _run_research(self, task: str, args: Mapping[str, Any]) -> ToolResult:
+        if self._depth >= MAX_DEPTH:
+            return ToolResult(
+                ok=False,
+                error_code="max_depth",
+                error=(
+                    f"delegate: nesting is limited to {MAX_DEPTH} levels; "
+                    f"this run is already at level {self._depth}"
+                ),
+                data={"depth": self._depth},
+            )
+        if self._model_factory is None:
+            return ToolResult(ok=False, error="delegate: research mode is not configured")
+        max_steps = min(int(args.get("max_steps") or self._max_steps), MAX_STEPS_CAP)
+        try:
+            budget = child_budget(self._budget_source, max_steps)
+        except BudgetExceeded as exc:
+            return ToolResult(
+                ok=False,
+                error_code="budget_exhausted",
+                error=f"delegate refused: {exc.reason}",
+            )
+        sources = args.get("sources")
+        child = research_registry(
+            self._parent,
+            allowed=self._allowed,
+            sources=list(sources) if isinstance(sources, list) else None,
+            allow_compute=self._allow_compute,
+            nested=self._nested_registrar(sources, budget),
+        )
+        if not child.all():
+            return ToolResult(
+                ok=False, error="delegate: no read-only tools are available to delegate"
+            )
+        decider = ChatModelDecider(
+            self._model_factory(),
+            task=task,
+            tools=child.specs(),
+            system=RESEARCH_SYSTEM,
+            cost_of=self._cost_of,
+            on_usage=self._on_usage,
+        )
+        parent = self._budget_source() if self._budget_source is not None else None
+        try:
+            run = run_loop(
+                decide=decider.decide,
+                registry=child,
+                budget=budget,
+                should_stop=self._should_stop,
+            )
+        finally:
+            # The child's usage is the session's usage: a delegation must not
+            # hand the parent a fresh ceiling (spec §9).
+            _charge(parent, budget)
+        if run.stop.value != "final" or not run.final:
+            return ToolResult(
+                ok=False,
+                error=f"delegate stopped: {run.stop.value} ({run.reason})",
+                data={"steps": run.steps},
+            )
+        return ToolResult(
+            ok=True,
+            output=run.final,
+            summary=f"delegate(research): {run.steps} steps",
+            data={"steps": run.steps, "tools": sorted(child.all()), "mode": "research"},
+        )
+
+    def _nested_registrar(
+        self, sources: object, budget: Budget
+    ) -> Callable[[ToolRegistry], None] | None:
+        """The depth-scoped delegation a research child may itself use.
+
+        Only when this drive actually exposes the tool and the caller did not
+        narrow it away: a child that was denied delegation must not get it back.
+        """
+        if "delegate" not in self._parent.all():
+            return None
+        wanted = set(sources) if isinstance(sources, list) and sources else None
+        if wanted is not None and "delegate" not in wanted:
+            return None
+        if self._allowed is not None and "delegate" not in self._allowed:
+            return None
+        return lambda registry: self._nested(registry, budget).register(registry)
+
+    def _nested(self, registry: ToolRegistry, budget: Budget) -> DelegateTool:
+        """The same tool one level deeper, bound to the child's own registry."""
+        return DelegateTool(
+            parent=registry,
+            recon_factory=self._recon_factory,
+            model_factory=self._model_factory,
+            cost_of=self._cost_of,
+            on_usage=self._on_usage,
+            max_steps=self._max_steps,
+            allowed=self._allowed,
+            # A nested run spends what is LEFT of this run's budget and charges
+            # back into it; this run then charges the session.
+            budget_source=lambda: budget,
+            should_stop=self._should_stop,
+            depth=self._depth + 1,
+            allow_compute=self._allow_compute,
         )

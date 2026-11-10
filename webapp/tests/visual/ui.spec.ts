@@ -52,7 +52,7 @@ const SCENES: Scene[] = [
   scene("welcome", ".main .content", "С чего начнём?"),
   scene("welcome-auto", ".main .content", "Что проанализируем?", { card: "Auto" }),
   scene("transcript", ".tx", TASK, { hash: hash("transcript") }),
-  scene("transcript-hitl", ".tx-hitl", "Утвердить параметры", {
+  scene("transcript-hitl", ".tx-hitl", "Нужна ручная проверка", {
     hash: hash("transcript", WAIT_ID),
   }),
   scene("report", ".report", "Значимых генов", { hash: hash("report") }),

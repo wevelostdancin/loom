@@ -120,29 +120,38 @@ export interface FoldResult {
   answerDraft: string | null;
 }
 
-/** Static topology: `[id, label, kind, layer]` in execution order. */
+/**
+ * Static topology: `[id, label, kind, layer]` in execution order.
+ *
+ * A manifest carries no design gates: the plan, its parameters and its
+ * conclusion are not approved by a human, so the graph has no nodes for them.
+ * What is left is the run itself and the two pauses that remain — the QC
+ * preflight and a run that needs a person.
+ */
 const TOPOLOGY: ReadonlyArray<readonly [string, string, GraphNode["kind"], number]> = [
   ["select_pipeline", "Выбор пайплайна", "stage", 0],
-  ["approve_pipeline_choice", "Утверждение выбора", "gate", 1],
-  ["plan", "План", "stage", 2],
-  ["approve_plan", "Утверждение плана", "gate", 3],
-  ["prepare_params", "Параметры", "stage", 4],
-  ["approve_params", "Утверждение параметров", "gate", 5],
-  ["run_pipeline", "Запуск пайплайна", "stage", 6],
-  ["manual_review", "Ручная проверка", "gate", 7],
-  ["generate", "Генерация", "stage", 8],
-  ["execute", "Выполнение кода", "stage", 9],
-  ["interpret", "Интерпретация", "stage", 10],
-  ["approve_conclusion", "Утверждение вывода", "gate", 11],
+  ["plan", "План", "stage", 1],
+  ["prepare_params", "Параметры", "stage", 2],
+  ["qc_gate", "QC-контроль", "gate", 3],
+  ["run_pipeline", "Запуск пайплайна", "stage", 4],
+  ["manual_review", "Ручная проверка", "gate", 5],
+  ["generate", "Генерация", "stage", 6],
+  ["execute", "Выполнение кода", "stage", 7],
+  ["interpret", "Интерпретация", "stage", 8],
 ];
 
-/** HITL gate type → graph node id. Unknown types fall back to `manual_review`. */
+/**
+ * HITL gate type → graph node id.
+ *
+ * The four primitives: a question and an effect approval interrupt an agent
+ * step, run recovery (an open run, a lost exit code, a failed repair) and the
+ * QC preflight park the run itself. Unknown types fall back to `manual_review`.
+ */
 export const GATE_NODES: Record<string, string> = {
-  pipeline_choice: "approve_pipeline_choice",
-  plan: "approve_plan",
-  params: "approve_params",
-  conclusion: "approve_conclusion",
+  qc_gate: "qc_gate",
   manual_review: "manual_review",
+  interrupted_run: "manual_review",
+  verified_without_exit_code: "manual_review",
 };
 
 /** Nextflow process status → node status (the trace file uses these words). */

@@ -48,11 +48,6 @@ analysis:
     metrics:
       overlap_de_genes: 0.8
 
-  hitl:
-    approve_plan: false
-    approve_params: false
-    approve_conclusion: false
-
 notes: >
   Чем именно ограничена эта проверка: какие параметры статьи не удалось
   воспроизвести, какие данные недоступны, какие пороги пришлось изменить.

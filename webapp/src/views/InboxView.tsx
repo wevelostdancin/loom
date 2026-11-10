@@ -4,7 +4,6 @@ import { INTERACTION_LABEL, formatRelative, taskTitle } from "../lib/format";
 import { MODE_FULL_LABEL, modeOf } from "../lib/mode";
 
 const PENDING_LABEL: Record<string, string> = {
-  pipeline_choice: "Выбор пайплайна",
   plan: "План",
   params: "Параметры",
   conclusion: "Вывод",

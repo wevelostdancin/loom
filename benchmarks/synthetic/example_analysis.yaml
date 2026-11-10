@@ -15,8 +15,4 @@ parameters:
 ground_truth:                       # заглушка для синтетического бенчмарка
   de_genes_table: /data/lab/rice_stress/expected_de.tsv
   source: "DOI:10.xxxx/xxxxx"
-hitl:
-  approve_plan: true
-  approve_params: true
-  approve_conclusion: true
 follow_up: null                     # pipeline chaining: MVP = null (§6.3)

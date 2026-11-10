@@ -26,7 +26,6 @@ function detail(
       actor: "tester",
       pipeline_name: null,
       data_dir: null,
-      legal_hold: false,
     },
     analysis_yaml: null,
     pending: null,
@@ -560,7 +559,7 @@ describe("HITL candidate names", () => {
   it("reads object candidates by name or pipeline, not only strings", async () => {
     const { candidates, firstCandidate } = await import("./appStore");
     const pending = {
-      type: "pipeline_choice",
+      type: "manual_review",
       content: {
         candidates: [
           { name: "rnaseq-de", confidence: 0.91 },

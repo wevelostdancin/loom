@@ -1,4 +1,4 @@
-"""delegate_research in Explore: the wider child registry, nesting and corpus.
+"""`delegate(mode="research")` in Explore: the wider child registry, nesting, corpus.
 
 Spec §9 gives the Explore research child more than the read-only core: the
 sandboxed ``run_python``, the corpus attachment tool, and the right to delegate
@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from loom.agent.budget import Budget
+from loom.agent.subagent import DelegateTool
 from loom.agent.tools.base import (
     ToolArgs,
     ToolDispatcher,
@@ -25,7 +26,7 @@ from loom.agent.tools.base import (
     ToolSpec,
 )
 from loom.agent.tools.corpus import CorpusTools
-from loom.agent.tools.research import MAX_DEPTH, ResearchTools
+from loom.agent.tools.research import MAX_DEPTH, child_budget, research_registry
 from loom.corpus.store import SqliteCorpusStore
 from loom.server.store import SessionStore
 
@@ -89,23 +90,23 @@ def test_child_registry_includes_run_python_and_corpus_in_free(tmp_path: Path) -
         _register(parent, "echo", ToolEffect.READ)
         _register(parent, "run_python", ToolEffect.COMPUTE)
         CorpusTools(store=store, session_id="s1").register(parent)
-        tools = ResearchTools(
+        tools = DelegateTool(
             model_factory=_factory([_final("synthesis")]),
-            registry=parent,
+            parent=parent,
             allow_compute=True,
         )
         tools.register(parent)
 
-        result = tools.delegate({"task": "read the data"})
+        result = tools.run({"task": "read the data", "mode": "research"})
 
         assert result.ok
         assert {"run_python", "corpus_add"} <= set(result.data["tools"])
         # The wider registry is the Explore (free) envelope: the default child
         # keeps the read-only contract the other presets had.
-        narrow = ResearchTools(
+        narrow = DelegateTool(
             model_factory=_factory([_final("synthesis")]),
-            registry=parent,
-        ).delegate({"task": "read the data"})
+            parent=parent,
+        ).run({"task": "read the data", "mode": "research"})
         assert "run_python" not in narrow.data["tools"]
         assert "corpus_add" in narrow.data["tools"]
     finally:
@@ -118,14 +119,14 @@ def test_child_registry_excludes_run_plan_and_ask_user() -> None:
     _register(parent, "run_python", ToolEffect.COMPUTE)
     _register(parent, "run_plan", ToolEffect.COMPUTE)
     _register(parent, "ask_user", ToolEffect.READ)
-    tools = ResearchTools(
+    tools = DelegateTool(
         model_factory=_factory([_final("synthesis")]),
-        registry=parent,
+        parent=parent,
         allow_compute=True,
     )
     tools.register(parent)
 
-    result = tools.delegate({"task": "read the data"})
+    result = tools.run({"task": "read the data", "mode": "research"})
 
     assert result.ok
     assert "run_python" in result.data["tools"]
@@ -137,22 +138,23 @@ def test_nested_delegation_depth_two_allowed_three_rejected() -> None:
     parent = ToolRegistry()
     _register(parent, "echo", ToolEffect.READ)
     factory = _factory([_final("synthesis")])
-    root = ResearchTools(model_factory=factory, registry=parent)
+    root = DelegateTool(model_factory=factory, parent=parent)
     root.register(parent)
 
-    child = root._child_registry(None)
-    assert "delegate_research" in child.all()
-    nested = child.get("delegate_research")
-    # The child sees a delegate_research one level deeper, not the root tool.
+    budget = child_budget(None, 8)
+    child = research_registry(parent, nested=root._nested_registrar(None, budget))
+    assert "delegate" in child.all()
+    nested = child.get("delegate")
+    # The child sees a delegate one level deeper, not the root tool.
     assert nested.run.__self__._depth == 1
 
     # Level 1 delegating again is level 2: allowed.
-    level_one = ResearchTools(model_factory=factory, registry=parent, depth=1)
-    assert level_one.delegate({"task": "look"}).ok
+    level_one = DelegateTool(model_factory=factory, parent=parent, depth=1)
+    assert level_one.run({"task": "look", "mode": "research"}).ok
 
     # A delegation from level 2 would be level 3: refused, not silently dropped.
-    level_two = ResearchTools(model_factory=factory, registry=parent, depth=MAX_DEPTH)
-    refused = level_two.delegate({"task": "look"})
+    level_two = DelegateTool(model_factory=factory, parent=parent, depth=MAX_DEPTH)
+    refused = level_two.run({"task": "look", "mode": "research"})
 
     assert refused.ok is False
     assert refused.error_code == "max_depth"
@@ -163,17 +165,17 @@ def test_child_budget_counts_into_session_budget() -> None:
     _register(parent, "echo", ToolEffect.READ)
     budget = Budget(max_steps=10)
     usage = {"input_tokens": 100, "output_tokens": 50}
-    tools = ResearchTools(
+    tools = DelegateTool(
         model_factory=_factory(
             [_tool_turn("echo", {"text": "x"}, usage=usage), _final("synthesis", usage=usage)]
         ),
-        registry=parent,
+        parent=parent,
         budget_source=lambda: budget,
         cost_of=lambda metadata: 0.5 if metadata else 0.0,
     )
     tools.register(parent)
 
-    result = tools.delegate({"task": "look"})
+    result = tools.run({"task": "look", "mode": "research"})
 
     assert result.ok
     assert result.data["steps"] == 2
@@ -195,14 +197,14 @@ def test_delegation_refuses_when_parent_budget_is_spent(spent_usd: float) -> Non
     _register(parent, "echo", ToolEffect.READ)
     budget = Budget(max_usd=1.0, spent_usd=spent_usd)
     model = _ScriptedModel([_final("synthesis")])
-    tools = ResearchTools(
+    tools = DelegateTool(
         model_factory=lambda: model,
-        registry=parent,
+        parent=parent,
         budget_source=lambda: budget,
     )
     tools.register(parent)
 
-    result = ToolDispatcher().run(parent.get("delegate_research"), {"task": "look"})
+    result = ToolDispatcher().run(parent.get("delegate"), {"task": "look", "mode": "research"})
 
     assert result.ok is False
     assert result.error_code == "budget_exhausted"
@@ -232,7 +234,7 @@ def test_child_attaches_corpus_before_returning_synthesis(tmp_path: Path) -> Non
         parent = ToolRegistry()
         _register(parent, "echo", ToolEffect.READ)
         CorpusTools(store=store, session_id="s1").register(parent)
-        tools = ResearchTools(
+        tools = DelegateTool(
             model_factory=_factory(
                 [
                     _tool_turn(
@@ -248,11 +250,11 @@ def test_child_attaches_corpus_before_returning_synthesis(tmp_path: Path) -> Non
                     _final("synthesis: suberin induction"),
                 ]
             ),
-            registry=parent,
+            parent=parent,
         )
         tools.register(parent)
 
-        result = tools.delegate({"task": "read the paper"})
+        result = tools.run({"task": "read the paper", "mode": "research"})
 
         assert result.ok
         assert result.output == "synthesis: suberin induction"

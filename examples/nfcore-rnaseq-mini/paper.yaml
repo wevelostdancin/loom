@@ -31,11 +31,6 @@ analysis:
     skip_dupradar: true
     skip_deseq2_qc: true
     skip_bigwig: true
-  hitl:
-    approve_plan: false
-    approve_params: false
-    approve_conclusion: false
-
 notes: >
   Two paired-end samples (WT_REP1 and RAP1_IAA_30M_REP1) from the public
   nf-core test dataset, with the tiny genome/GTF shipped alongside this

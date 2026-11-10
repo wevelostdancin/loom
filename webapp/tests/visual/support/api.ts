@@ -50,7 +50,6 @@ const CONVERSATION: SessionSummary = {
   actor: "pilot",
   pipeline_name: null,
   data_dir: null,
-  legal_hold: false,
 };
 
 const EXPLORE_SESSION: SessionSummary = {
@@ -69,7 +68,6 @@ const EXPLORE_SESSION: SessionSummary = {
   actor: "pilot",
   pipeline_name: null,
   data_dir: "/data/rice",
-  legal_hold: false,
 };
 
 const read = (name: string): string =>
@@ -96,25 +94,76 @@ const SKILLS = [
     name: "fastq-qc",
     description: "Read-level QC of FASTQ before assembly",
     when: "Short reads",
+    category: "qc",
     pipelines: ["fastq-qc-local"],
     version: "1",
     source: "bundled" as const,
     path: "/app/skills/fastq-qc/SKILL.md",
     enabled: true,
+    pinned: true,
+    required: true,
     unknown_pipelines: [],
   },
   {
     name: "my-qc",
     description: "My own QC recipe",
     when: "FASTQ arrives",
+    category: "qc",
     pipelines: [],
     version: "1",
     source: "user" as const,
     path: "/home/loom/.loom/skills/my-qc/SKILL.md",
     enabled: false,
+    pinned: false,
+    required: false,
     unknown_pipelines: [],
   },
 ];
+
+/** Uploads of the finished session (the file viewer scene). */
+const UPLOADS = [
+  { name: "counts.csv", size: 2048, mtime: 1761000000, kind: "table" as const },
+  { name: "variants.vcf", size: 8192, mtime: 1761000100, kind: "vcf" as const },
+  { name: "reads.fastq.gz", size: 1048576, mtime: 1761000200, kind: "binary" as const },
+];
+
+const PREVIEWS: Record<string, unknown> = {
+  "counts.csv": {
+    kind: "table",
+    name: "counts.csv",
+    size: 2048,
+    truncated: false,
+    table: {
+      columns: ["gene", "control", "treated"],
+      rows: [
+        ["Os01g0100100", "128", "412"],
+        ["Os01g0100200", "87", "95"],
+        ["Os01g0100300", "12", "9"],
+      ],
+    },
+  },
+  "variants.vcf": {
+    kind: "vcf",
+    name: "variants.vcf",
+    size: 8192,
+    truncated: true,
+    vcf: {
+      meta: ["##fileformat=VCFv4.2", "##contig=<ID=chr1,length=43270923>"],
+      columns: ["CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"],
+      rows: [
+        ["chr1", "10177", ".", "A", "AC", "31.4", "PASS", "DP=12"],
+        ["chr1", "10235", ".", "T", "C", "44.9", "PASS", "DP=18"],
+      ],
+    },
+  },
+  "reads.fastq.gz": {
+    kind: "binary",
+    name: "reads.fastq.gz",
+    size: 1048576,
+    truncated: false,
+    note: "gzip: распаковать, чтобы посмотреть",
+  },
+};
 
 /** Goal / todos (Task 6): small enough to inline like skills. */
 const GOAL = {
@@ -302,6 +351,41 @@ export async function stubApi(
       return json(route, view);
     }
     if (pathname === "/pipelines") return json(route, { entries: data.pipelines, errors: [] });
+    if (pathname === "/uploads") {
+      if (method === "DELETE") {
+        return json(route, {
+          deleted: new URL(route.request().url()).searchParams.get("name") ?? "",
+        });
+      }
+      if (method === "POST") {
+        return json(route, {
+          name: "counts.csv",
+          path: "/data/uploads/demo-done-0001/counts.csv",
+          size: 2048,
+          sha256: "0".repeat(64),
+          kind: "table",
+        });
+      }
+      return json(route, {
+        session_id: new URL(route.request().url()).searchParams.get("session_id") ?? DONE_ID,
+        root: "/data/uploads",
+        files: UPLOADS,
+      });
+    }
+    const uploadPreview = /^\/uploads\/([^/]+)\/([^/]+)\/preview$/.exec(pathname);
+    if (uploadPreview) {
+      const name = decodeURIComponent(uploadPreview[2] ?? "");
+      return json(
+        route,
+        PREVIEWS[name] ?? {
+          kind: "binary",
+          name,
+          size: 0,
+          truncated: false,
+          note: "нет превью",
+        },
+      );
+    }
     if (pathname === "/skills") {
       return json(route, {
         skills: SKILLS,
@@ -406,6 +490,15 @@ export async function stubApi(
           return json(route, method === "POST" ? GOAL : sessionId === DONE_ID ? GOAL : null);
         case "todos":
           return json(route, sessionId === DONE_ID ? TODOS : { items: [] });
+        case "skills":
+          return json(route, {
+            session_id: sessionId,
+            skills: SKILLS.map((item) => ({
+              ...item,
+              effective_enabled: item.enabled,
+              session_override: null,
+            })),
+          });
         case "task":
           return json(route, { status: "accepted" });
         case "cancel":

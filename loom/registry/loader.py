@@ -258,16 +258,6 @@ class ReferenceKey(BaseModel):
     source_release: str
 
 
-class HitlSpec(BaseModel):
-    """Human-in-the-loop gates for a run (§6.2)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    approve_plan: bool = False
-    approve_params: bool = False
-    approve_conclusion: bool = False
-
-
 class ExpectedResults(BaseModel):
     """Machine-readable expected results for a reproducibility verdict (§12).
 
@@ -322,7 +312,6 @@ class AnalysisSpec(BaseModel):
     parameters: dict[str, Any] = Field(default_factory=dict)
     ground_truth: dict[str, str] | None = None
     expected_results: ExpectedResults | None = None
-    hitl: HitlSpec = Field(default_factory=HitlSpec)
     follow_up: None = None  # pipeline chaining — v1.0 (§6.3)
 
     @field_validator("schema_version")
@@ -402,7 +391,6 @@ __all__ = [
     "AnalysisSpec",
     "AnalysisType",
     "ExpectedOutput",
-    "HitlSpec",
     "NextflowSpec",
     "ParamSpec",
     "PipelineSpec",

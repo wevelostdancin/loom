@@ -29,11 +29,6 @@ analysis:
     metrics:
       overlap_de_genes: 0.8
       log2fc_correlation: 0.9
-  hitl:
-    approve_plan: false
-    approve_params: false
-    approve_conclusion: false
-
 notes: >
   Twelve synthetic genes, six samples, exact 31-mer quantification. The
   pipeline exercises the Loom runner, reference pinning, outputs, metrics,

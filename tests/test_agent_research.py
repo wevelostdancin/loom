@@ -1,11 +1,11 @@
-"""delegate_research: an isolated, read-only child loop (frontier audit A7)."""
+"""`delegate(mode="research")`: an isolated, read-only child loop (audit A7)."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
 
+from loom.agent.subagent import DelegateTool
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
-from loom.agent.tools.research import ResearchTools
 
 
 class _EchoArgs(ToolArgs):
@@ -61,22 +61,22 @@ def _parent_registry() -> ToolRegistry:
     return registry
 
 
-def test_delegate_returns_the_child_synthesis_and_hides_mutating_tools() -> None:
+def test_research_returns_the_child_synthesis_and_hides_mutating_tools() -> None:
     parent = _parent_registry()
-    ResearchTools(model_factory=_ScriptedModel, registry=parent).register(parent)
+    tool = DelegateTool(parent=parent, model_factory=_ScriptedModel)
+    tool.register(parent)
 
-    result = ResearchTools(model_factory=_ScriptedModel, registry=parent).delegate(
-        {"task": "find x"}
-    )
+    result = tool.run({"task": "find x", "mode": "research"})
 
     assert result.ok
     assert result.output == "synthesis: x"
     assert result.data["steps"] == 2
+    assert result.data["mode"] == "research"
     assert "echo" in result.data["tools"]
     assert "write" not in result.data["tools"]
 
 
-def test_delegate_refuses_when_no_read_only_tools_exist() -> None:
+def test_research_refuses_when_no_read_only_tools_exist() -> None:
     parent = ToolRegistry()
     parent.register(
         ToolSpec(
@@ -87,9 +87,9 @@ def test_delegate_refuses_when_no_read_only_tools_exist() -> None:
             run=lambda args: ToolResult(ok=True, output="wrote"),
         )
     )
-    tools = ResearchTools(model_factory=_ScriptedModel, registry=parent)
+    tool = DelegateTool(parent=parent, model_factory=_ScriptedModel)
 
-    result = tools.delegate({"task": "find x"})
+    result = tool.run({"task": "find x", "mode": "research"})
 
     assert not result.ok
     assert "no read-only tools" in (result.error or "")

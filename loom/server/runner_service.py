@@ -66,8 +66,8 @@ from loom.agent.policy import (
     hitl_profile,
 )
 from loom.agent.session import run_agent_session
-from loom.agent.skills_service import SkillsService, make_skill_write_tool
-from loom.agent.subagent import SubagentTool
+from loom.agent.skills_service import SkillsService, make_skill_write_tool, overrides_from_store
+from loom.agent.subagent import DelegateTool
 from loom.agent.tools.ask import AskUserTool, QuestionRequired
 from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry
 from loom.agent.tools.cite import CiteTools
@@ -82,7 +82,6 @@ from loom.agent.tools.notebook import NotebookTools
 from loom.agent.tools.pipeline import PipelineTools
 from loom.agent.tools.promote import PromoteTools
 from loom.agent.tools.references import ReferenceTools
-from loom.agent.tools.research import ResearchTools
 from loom.agent.tools.run_tool import CliTools
 from loom.agent.tools.shell import ShellTools
 from loom.agent.tools.tasks import TaskTools
@@ -101,7 +100,7 @@ from loom.agent.transcript import (
 )
 from loom.app.references import resolve_reference, resolve_reference_inputs
 from loom.chains.registry import load_chain_by_id
-from loom.core.config import LoomConfig, NextflowConfig
+from loom.core.config import LoomConfig
 from loom.core.execution import ExecutionContext
 from loom.core.hitl import pending_payload
 from loom.core.sandbox import sandbox_available, sandbox_policy_for
@@ -298,7 +297,8 @@ _AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универ�
 - env_info — фактические версии Python-пакетов и CLI, а также уже собранные
   окружения; ensure_environment(packages) — поднять изолированное окружение
   (pixi/micromamba/conda) и получить его lock-файл для провенанса;
-- run_plan(proposal) — план из зарегистрированных пайплайнов:
+- run_plan(proposal) — план из зарегистрированных пайплайнов или из твоего
+  собственного .nf в workspace (поле script + обязательные outputs):
   {goal, steps: [{id, pipeline, inputs, params, needs, optional}]};
   read_run(run_id) — статус, коды возврата, выходные пути и хвост лога;
 - notebook_create / notebook_append / notebook_run / notebook_read — лабораторный
@@ -324,11 +324,11 @@ _AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универ�
 - ncbi / uniprot / ensembl / pdb / literature / kegg — публичные базы: поиск,
   записи, последовательности, статьи; web_fetch — страница/API как текст;
   download — файл или запись базы в workspace;
-- delegate_research(task) — изолированный поиск по литературе и базам: сырой
-  трафик статей не попадает в этот контекст, возвращается только выжимка;
-  полный текст статьи читается по PMC id (literature action=fulltext);
-- subagent(task) — изолированная read-only разведка данных (много файлов,
-  незнакомые заголовки) без засорения этого контекста;
+- delegate(task, mode) — изолированный подагент, сырой трафик которого не
+  попадает в этот контекст, возвращается только выжимка: mode="recon" —
+  read-only разведка данных (много файлов, незнакомые заголовки), mode="research"
+  — литература и базы (полный текст статьи по PMC id: literature
+  action=fulltext);
 - ask_user(questions) — 1-4 вопроса оператору, если без решения нельзя двигаться;
   варианты — в options, свободный ответ — без options;
 - todo_write(todos) — план работы, который видит человек.
@@ -359,8 +359,8 @@ _AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универ�
 - если задача — приветствие, вопрос или уточнение, ничего не запускай: ответь по
   существу (при наличии данных — коротко скажи, что видишь) и спроси, что нужно;
 - спрашивай только то, что нельзя выяснить из данных или литературы; 1-4
-  вопроса за раз; сначала profile_data/read_file/delegate_research, и только
-  если ответа всё равно нет — ask_user;
+  вопроса за раз; сначала profile_data/read_file/delegate(mode="recon"|"research"),
+  и только если ответа всё равно нет — ask_user;
 - когда ответ готов, верни ФИНАЛЬНЫЙ ответ на русском: что сделано, какие числа
   и идентификаторы, что осталось неизвестным и какие ограничения.
 """
@@ -673,35 +673,6 @@ def _plan_exit_code(run: PlanRun) -> int:
         if step.exit_code:
             return int(step.exit_code)
     return 1
-
-
-def _manifest_plan_text(
-    pipeline: PipelineSpec | None,
-    chain: ChainSpec | None,
-    nextflow: NextflowConfig,
-    feedback: object = None,
-) -> str:
-    """The human-readable plan the ``plan`` gate asks the operator to approve."""
-    if chain is not None:
-        text = f"Plan for chain '{chain.id}':\n" + "\n".join(
-            f"{index}. {step.id}: {step.pipeline}"
-            for index, step in enumerate(chain.steps, start=1)
-        )
-    else:
-        if pipeline is None:
-            raise ValueError("no pipeline to plan for this manifest session")
-        text = (
-            f"Plan for pipeline '{pipeline.name}' {pipeline.version}:\n"
-            f"1. Validate inputs and parameters against the pipeline schema.\n"
-            f"2. Launch {pipeline.nextflow.pipeline}@{pipeline.nextflow.revision} "
-            f"via the runner (profile: {nextflow.profile}).\n"
-            f"3. Interpret the outputs against the expected outputs."
-        )
-    if isinstance(feedback, str) and feedback:
-        # A rejected plan is re-rendered with the operator's feedback, so the
-        # human approves exactly what they asked for.
-        text = f"{text}\n\nUser feedback: {feedback}"
-    return text
 
 
 def _manifest_params(
@@ -1214,18 +1185,13 @@ class SessionRunnerService:
     def approve(self, session_id: str, type: str, content: dict | None = None) -> None:
         """Resume a paused session (approve semantics, §4).
 
-        For ``pipeline_choice`` after a selector fallback (WP1) the content
-        must fix the human's choice — ``{"pipeline": "<registry name>"}`` —
-        which is written into the checkpointed state before the resume.
-
         The whole check → clear → update_status → _submit sequence is atomic
         per session (T5.2): a second concurrent approve sees the session no
         longer in ``waiting_hitl`` and fails.
 
         Raises:
             ValueError: The session is not in ``waiting_hitl``, nothing is
-                pending, the pending type does not match, or a fallback
-                ``pipeline_choice`` approved without a choice.
+                pending, or the pending type does not match.
 
         """
         with self._session_lock(session_id):
@@ -1250,16 +1216,6 @@ class SessionRunnerService:
                 # instead of success (the exit code is unknown).
                 self._accept_unverified_exit(session_id, pending, content)
                 return
-            if type == "pipeline_choice" and pending is not None:
-                try:
-                    stored = json.loads(pending.get("content") or "{}")
-                except json.JSONDecodeError:
-                    stored = {}
-                if "candidates" in stored and not (content or {}).get("pipeline"):
-                    raise ValueError(
-                        "approving a pipeline_choice fallback requires content "
-                        "{'pipeline': '<name from candidates>'}"
-                    )
             if type == "effect_approval" and pending is not None:
                 # The operator's decision is a durable fact; the resumed drive
                 # executes (or refuses) the still-unanswered tool call once.
@@ -1304,12 +1260,11 @@ class SessionRunnerService:
                 # Human override: the QC gate is acknowledged, the main run
                 # proceeds even when the QC verdict was warn/fail.
                 payload["qc_approved"] = True
-            # Pauses that happen before a drive starts (admission, the profile
-            # report, an agent step) re-enter the start path, which is
-            # idempotent: facts already recorded are not recomputed.
+            # Pauses that happen before a drive starts (admission, an agent
+            # step) re-enter the start path, which is idempotent: facts already
+            # recorded are not recomputed.
             pre_drive = {
                 "admission",
-                "profile_report",
                 "agent_step",
                 "effect_approval",
                 "agent_question",
@@ -1604,7 +1559,7 @@ class SessionRunnerService:
                 self.store.update_status(session_id, "running")
                 self._refuse_admission(session_id, comment)
                 return
-            if type in {"profile_report", "agent_step"}:
+            if type == "agent_step":
                 # A pre-drive pause has no plan to resume: rejecting it is a
                 # refusal, not a trip through a removed runtime.
                 self._refuse(
@@ -2875,7 +2830,9 @@ class SessionRunnerService:
         guide = self._pipeline_guide(session)
         if guide:
             task = f"{task}\n\nПайплайны этой сборки (run_plan):\n{guide}"
-        skills = self.skills_service().registry()
+        skills = self.skills_service().registry(
+            overrides=overrides_from_store(self.store, session_id)
+        )
         catalog = skills.catalog()
         if catalog:
             lines = []
@@ -3131,22 +3088,6 @@ class SessionRunnerService:
             tokens = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
             return tokens / 1000.0 * self.config.agent_price_per_1k_tokens
 
-        ResearchTools(
-            model_factory=research_model,
-            registry=registry,
-            cost_of=research_cost,
-            on_usage=research_usage,
-            # The session budget is built further down; the tool reads it
-            # lazily and charges the child's steps and dollars back into it
-            # (spec §9: a delegation cannot multiply the ceiling).
-            budget_source=lambda: session_budget.get("budget"),
-            # Explore (the free preset) hands the child the sandboxed
-            # run_python; the asking presets keep the read-only registry.
-            allow_compute=hitl.name == "free",
-            # Both kinds of delegation stop with the session.
-            should_stop=lambda: self._is_cancelled(session_id),
-        ).register(registry)
-
         # Experiment design and data profiling on the agent's own surface: the
         # same bounded LLM calls the UI button makes, so a text-only session can
         # profile the data, draft a design and turn it into a run_plan proposal
@@ -3158,8 +3099,8 @@ class SessionRunnerService:
             pipeline_lookup=registry_index.get,
         ).register(registry)
 
-        # A general delegated run (read-only subset, own history, own budget):
-        # dirty-data reconnaissance that must not spend the main transcript.
+        # A delegated run (read-only subset, own history, own budget): dirty-data
+        # reconnaissance that must not spend the main transcript.
         def subagent_decider(task: str, sub_registry: ToolRegistry) -> Any:
             history: list[TranscriptEntry] = []
 
@@ -3180,10 +3121,23 @@ class SessionRunnerService:
         # state first); the tool reads it lazily so a delegated run spends what
         # is LEFT of it instead of a fresh copy of the ceiling.
         session_budget: dict[str, Budget] = {}
-        SubagentTool(
+        # One delegation tool, two envelopes: recon reads the data, research
+        # sweeps literature and databases. Both keep their raw traffic out of
+        # this transcript and charge the child's usage to the session budget.
+        DelegateTool(
             parent=registry,
-            factory=subagent_decider,
+            recon_factory=subagent_decider,
+            model_factory=research_model,
+            cost_of=research_cost,
+            on_usage=research_usage,
+            # The session budget is built further down; the tool reads it
+            # lazily and charges the child's steps and dollars back into it
+            # (spec §9: a delegation cannot multiply the ceiling).
             budget_source=lambda: session_budget.get("budget"),
+            # Explore (the free preset) hands the research child the sandboxed
+            # run_python; the asking presets keep the read-only registry.
+            allow_compute=hitl.name == "free",
+            # Every delegation stops with the session.
             should_stop=lambda: self._is_cancelled(session_id),
         ).register(registry)
         pipeline_tools = PipelineTools(
@@ -3381,6 +3335,9 @@ class SessionRunnerService:
             effect_policy=policy,
             on_tool_call=journal_ptc,
             context=compute_context,
+            # Where ensure_environment puts its prefixes: without this the
+            # kernel's env=<name> argument has nothing to resolve.
+            env_root=env_root,
         )
         code_tools.register(registry)
 
@@ -3395,6 +3352,7 @@ class SessionRunnerService:
             # The shared kernel bootstrap: a cell must be able to call
             # tools.<name>() even when run_python never ran before it.
             prepare=code_tools.prepare,
+            env_root=env_root,
             artifacts=LocalStore(self.config.artifact_root),
             corpus=self.store,
             session_id=session_id,
@@ -4334,19 +4292,6 @@ class SessionRunnerService:
         if buffer is not None:
             buffer.flush()
 
-    def _pause_for_profile(self, session_id: str, report: ProfileReport) -> None:
-        """Manual mode: show the profile report and wait for the human (§3.3)."""
-        content = {
-            "report": report.model_dump(mode="json"),
-            "options": [option.model_dump(mode="json") for option in report.options],
-        }
-        self.store.set_pending(
-            session_id, "profile_report", json.dumps(content, ensure_ascii=False)
-        )
-        self._stop_session(session_id, "waiting_hitl")
-        self.events.publish(session_id, "hitl_pending", pending_payload("profile_report", content))
-        logger.info("session %s: profile report waits for the human", session_id)
-
     def _pause_for_runtime(self, session_id: str) -> None:
         """Fail closed when a session has no recorded runtime (spec 4.2).
 
@@ -4624,23 +4569,12 @@ class SessionRunnerService:
             self._fail_session(session_id, exc)
             return
         # Agent profiling (docs/agent-auto.md §3.1): measure the input and show
-        # the report before the graph. Manual mode stops here for the human.
+        # the report before the graph. The report is information, not a
+        # decision: the manual preset stops at step boundaries, never here.
         try:
-            report = self._profile(session_id)
+            self._profile(session_id)
         except Exception as exc:
             self._fail_session(session_id, exc)
-            return
-        # The run mode is a per-session decision (docs/agent-auto.md §4): the
-        # operator picks auto/explore in the composer, the deployment default
-        # only fills a session that carries none. The per-step stop is the
-        # manual HITL preset (spec §3.2), including a legacy ``manual`` row.
-        session = self.store.get_session(session_id) or {}
-        if (
-            report is not None
-            and mode == _MODE_START
-            and HITL_PROFILES[hitl_profile_name(self.store, session_id, session)].pause_each_step
-        ):
-            self._pause_for_profile(session_id, report)
             return
         # The durable manifest decides the path, on start and on resume alike
         # (spec section 4.2): an explicit pipeline or chain is a plan, anything
@@ -4716,9 +4650,11 @@ class SessionRunnerService:
 
             select -> compile -> save/publish -> (qc) -> execute -> (review) -> finalize
 
-        The manifest's HITL gates are ordinary pauses: the pending row parks the
-        session and an approve/reject resumes the same revision. The durable
-        fact keeps only where the drive is (phase, run id, work dir and the plan
+        The manifest carries no design gates: an explicit pipeline or chain is
+        already the decision, so only recovery pauses — the QC preflight
+        (config.preflight_qc) and a run that needs a human — park the session,
+        and an approve/reject resumes the same revision. The durable fact keeps
+        only where the drive is (phase, run id, work dir and the plan
         revisions); the run itself is read back from PlanStore and the RunLedger,
         so a restart neither recompiles a plan nor relaunches a step.
         """
@@ -4741,18 +4677,12 @@ class SessionRunnerService:
                         )
                     state["pipeline"] = name
                     self._manifest_stage(session_id, "select_pipeline", mode)
-                    state["plan"] = _manifest_plan_text(
-                        pipeline, chain, run_config.nextflow, state.get("plan_feedback")
-                    )
                     self._manifest_stage(session_id, "plan", mode)
                     state["phase"] = "plan_ready"
                     self._persist_manifest(session_id, state)
                     phase = "plan_ready"
 
                 if phase == "plan_ready":
-                    if analysis.hitl.approve_plan and not state.get("plan_approved"):
-                        self._manifest_pause(session_id, state, "plan", {"plan": state.get("plan")})
-                        return
                     state["params"] = _manifest_params(pipeline, chain, analysis)
                     self._manifest_stage(session_id, "prepare_params", mode)
                     state["phase"] = "params_ready"
@@ -4760,11 +4690,6 @@ class SessionRunnerService:
                     phase = "params_ready"
 
                 if phase == "params_ready":
-                    if analysis.hitl.approve_params and not state.get("params_approved"):
-                        self._manifest_pause(
-                            session_id, state, "params", {"params": state.get("params")}
-                        )
-                        return
                     self._compile_manifest(
                         session_id, state, service, registry, analysis, pipeline, chain, session
                     )
@@ -4851,9 +4776,6 @@ class SessionRunnerService:
                         self._manifest_stage(session_id, "interpret", mode)
                         state["phase"] = "interpreted"
                         self._persist_manifest(session_id, state)
-                    if analysis.hitl.approve_conclusion and not state.get("conclusion_approved"):
-                        self._manifest_pause(session_id, state, "conclusion", {"report": report})
-                        return
                     state["phase"] = "done"
                     self._persist_manifest(session_id, state)
                     if qc_preflight is None:
@@ -4905,14 +4827,7 @@ class SessionRunnerService:
         state = dict(stored) if isinstance(stored, Mapping) else {}
         gate = str(state.pop("pending_gate", "") or "")
         if mode == _MODE_REJECT and reject_comment is not None:
-            if gate == "plan":
-                state["plan_feedback"] = reject_comment
-                state["phase"] = "start"
-            elif gate == "params":
-                state["phase"] = "params_ready"
-            elif gate == "conclusion":
-                state["phase"] = "executed"
-            elif gate == "qc_gate":
+            if gate == "qc_gate":
                 # Declining the gate is not a refusal of the session: the
                 # operator acknowledged the QC result and the run proceeds.
                 state["qc_approved"] = True
@@ -4920,12 +4835,7 @@ class SessionRunnerService:
                 state["review_approved"] = True
         elif mode == _MODE_RESUME and approve_content:
             approved = str(approve_content.get("_approved_type") or "")
-            flag = {
-                "plan": "plan_approved",
-                "params": "params_approved",
-                "conclusion": "conclusion_approved",
-                "manual_review": "review_approved",
-            }.get(approved)
+            flag = {"manual_review": "review_approved"}.get(approved)
             if flag is not None:
                 state[flag] = True
             if approved == "qc_gate" or approve_content.get("qc_approved"):

@@ -251,7 +251,7 @@ export function ReportView({ state, onReload }: { state: AppState; onReload: () 
             description={
               hasReport
                 ? "Отчёт сформирован на сервере. Загрузите его, чтобы прочитать."
-                : "Отчёт появится после утверждения вывода (approve_conclusion)."
+                : "Отчёт появится, когда прогон завершится."
             }
             action={
               hasReport ? (
