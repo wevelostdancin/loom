@@ -75,20 +75,25 @@ def test_orphan_mates_are_refused(tmp_path) -> None:
     assert decision.options
 
 
-def test_several_samples_are_an_ask_with_options(tmp_path) -> None:
+def test_a_cohort_passes_admission_without_asking(tmp_path) -> None:
+    """A folder of several samples is a normal dataset, not an ambiguity.
+
+    The single-isolate rule belonged to the pilot: it stopped every RNA-seq
+    comparison and every set of isolates for a human who could only delete
+    files. The cohort is planned from the profile instead.
+    """
     dataset = tmp_path / "dataset"
     dataset.mkdir()
-    for sample in ("A", "B"):
+    for sample in ("A", "B", "C"):
         (dataset / f"{sample}_R1.fastq").write_text(FASTQ, encoding="utf-8")
         (dataset / f"{sample}_R2.fastq").write_text(FASTQ, encoding="utf-8")
 
-    decision = admission_decision(build_snapshot(dataset), build_profile(dataset))
+    snapshot = build_snapshot(dataset)
+    profile = build_profile(dataset)
 
-    assert decision is not None
-    assert decision.action is DecisionAction.ASK
-    assert decision.blocked_on is None
-    assert decision.options
-    assert "one isolate per run" in decision.reasons[0]
+    assert len(snapshot.sample_ids) == 3
+    assert profile.n_samples == 3
+    assert admission_decision(snapshot, profile) is None
 
 
 def test_a_mixed_layout_is_an_ask(tmp_path) -> None:

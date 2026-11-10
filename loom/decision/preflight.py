@@ -5,7 +5,13 @@ and the profile alone, before any heavy work:
 
 - refuse when there is nothing to analyse (empty or unreadable files, missing
   mates, no sample);
-- ask when a human can fix the ambiguity (several samples, mixed layout).
+- ask when a human can fix the ambiguity (mixed read layout).
+
+Several samples in one folder are not an ambiguity: a cohort (an RNA-seq
+comparison, a set of isolates, an amplicon study) is the normal shape of a
+bioinformatics dataset, and the agent plans it from the profile. The old
+"one isolate per run" rule belonged to the single-genome pilot and made every
+real experiment stop for a human who could only delete files.
 
 A folder of reads is not the only analysable dataset: genomes, alignments,
 variants and matrices are first-class inputs too. The caller therefore says
@@ -79,17 +85,6 @@ def admission_decision(
             "no_samples",
             "the snapshot contains no sample",
             snapshot,
-        )
-    if len(snapshot.sample_ids) > 1:
-        return _decision(
-            DecisionAction.ASK,
-            "multiple_samples",
-            f"the folder holds {len(snapshot.sample_ids)} samples: one isolate per run",
-            snapshot,
-            options=(
-                "isolate one sample and confirm to re-check the folder",
-                "cancel the session",
-            ),
         )
     if "mixed_layout" in blockers:
         return _decision(

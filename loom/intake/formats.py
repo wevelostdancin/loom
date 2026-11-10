@@ -27,6 +27,8 @@ from loom.intake.quality import measure_reads
 __all__ = ["FormatSummary", "detect_format", "summarize_file"]
 
 _GZIP_MAGIC = b"\x1f\x8b"
+#: HDF5 container of AnnData (h5ad); a matrix, not a text format.
+_HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
 _BOM = b"\xef\xbb\xbf"
 #: Bytes read from one file before the summary stops: a genome is not read whole.
 _MAX_BYTES = 64 * 1024 * 1024
@@ -63,6 +65,7 @@ _EXTENSION_FORMATS: dict[str, str] = {
     ".csv": "csv",
     ".tsv": "tsv",
     ".parquet": "parquet",
+    ".h5ad": "h5ad",
 }
 
 _DNA = frozenset("ACGTN")
@@ -139,6 +142,8 @@ def _sniff(head: bytes) -> str | None:
         return "bcf"
     if head.startswith(b"PAR1"):
         return "parquet"
+    if head.startswith(_HDF5_MAGIC):
+        return "h5ad"
     text = head.removeprefix(_BOM)
     if text.startswith(b"##fileformat=VCF"):
         return "vcf"
@@ -294,6 +299,9 @@ def _summarize_fasta(path: Path) -> FormatSummary:
         "min_length": min(lengths),
         "max_length": max(lengths),
         "first_ids": ids[:_MAX_IDS],
+        # Contig names for the cross-file naming check: the display list above
+        # is five names, which is too short to compare two naming schemes.
+        "first_contigs": ids[:_MAX_CONTIGS],
         "truncated": reader.truncated,
     }
     return FormatSummary(path=path, fmt="fasta", ok=True, metrics=metrics)
@@ -355,9 +363,21 @@ def _summarize_alignment(path: Path, fmt: str) -> FormatSummary:
         "first_contigs": references[:_MAX_CONTIGS],
         "mapped": mapped,
         "unmapped": unmapped,
+        # Only an indexed file knows its read count without a full pass.
+        "n_reads": None if mapped is None or unmapped is None else mapped + unmapped,
         "indexed": indexed,
     }
     return FormatSummary(path=path, fmt=fmt, ok=True, metrics=metrics)
+
+
+def _vcf_contig_id(line: str) -> str | None:
+    """ID of a ##contig=<ID=chr1,length=...> meta line, if it has one."""
+    body = line.partition("<")[2].rstrip(">\r\n")
+    for part in body.split(","):
+        key, _, value = part.partition("=")
+        if key.strip() == "ID":
+            return value.strip() or None
+    return None
 
 
 def _summarize_vcf(path: Path) -> FormatSummary:
@@ -368,6 +388,17 @@ def _summarize_vcf(path: Path) -> FormatSummary:
     try:
         for line in reader.lines():
             if line.startswith("##"):
+                # The header declares the contigs a VCF was called against;
+                # reading it is cheaper and more complete than waiting for a
+                # variant on every chromosome.
+                if line.startswith("##contig="):
+                    identifier = _vcf_contig_id(line)
+                    if (
+                        identifier is not None
+                        and identifier not in contigs
+                        and len(contigs) < _MAX_CONTIGS
+                    ):
+                        contigs.append(identifier)
                 continue
             if line.startswith("#CHROM"):
                 samples = line.rstrip("\r\n").split("\t")[9:]
@@ -419,6 +450,48 @@ def _summarize_bcf(path: Path) -> FormatSummary:
         "truncated": truncated,
     }
     return FormatSummary(path=path, fmt="bcf", ok=True, metrics=metrics)
+
+
+def _summarize_h5ad(path: Path) -> FormatSummary:
+    """Matrix shape and obs columns of an AnnData file; h5py reads headers only."""
+    try:
+        import h5py
+    except ImportError:
+        return FormatSummary(path=path, fmt="h5ad", error="h5py unavailable")
+    try:
+        with h5py.File(str(path), "r") as handle:
+            obs = handle.get("obs")
+            var = handle.get("var")
+            n_obs = len(obs) if obs is not None else None
+            n_vars = len(var) if var is not None else None
+            columns = [str(name) for name in list(obs.keys())[:_MAX_COLUMNS]] if obs else []
+            shape = _h5ad_shape(handle.get("X"))
+    except PermissionError:
+        return FormatSummary(path=path, fmt="h5ad", error="unreadable")
+    except (OSError, KeyError, ValueError, TypeError):
+        return FormatSummary(path=path, fmt="h5ad", error="malformed")
+    metrics: dict[str, Any] = {
+        "n_obs": n_obs,
+        "n_vars": n_vars,
+        "shape": shape,
+        "obs_columns": columns,
+    }
+    return FormatSummary(path=path, fmt="h5ad", ok=True, metrics=metrics)
+
+
+def _h5ad_shape(matrix: Any) -> list[int] | None:
+    """(n_obs, n_vars) of X: a dataset, or a sparse group carrying attrs["shape"]."""
+    if matrix is None:
+        return None
+    raw = getattr(matrix, "shape", None)
+    if raw is None:
+        raw = matrix.attrs.get("shape")
+    if raw is None:
+        return None
+    try:
+        return [int(value) for value in raw]
+    except (TypeError, ValueError):
+        return None
 
 
 def _summarize_gff(path: Path, fmt: str) -> FormatSummary:
@@ -552,6 +625,8 @@ def summarize_file(path: str | Path) -> FormatSummary:
             return _summarize_bcf(target)
         if fmt in ("gff", "gtf"):
             return _summarize_gff(target, fmt)
+        if fmt == "h5ad":
+            return _summarize_h5ad(target)
         if fmt == "parquet":
             return _summarize_parquet(target)
         if fmt in ("csv", "tsv", "table"):

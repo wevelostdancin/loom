@@ -11,6 +11,7 @@ from pathlib import Path
 
 from loom.explore.models import DataProfile
 from loom.intake.discover import discover_dataset
+from loom.intake.inspection import inspect_files, inspection_paths
 from loom.intake.persist import persist_profile
 from loom.intake.profile import build_profile
 from loom.intake.quality import ReadQuality, measure_reads
@@ -48,11 +49,14 @@ def profile_dataset(
     same function serves the runner and read-only callers.
     """
     files = discover_dataset(data_dir)
-    profile = build_profile(data_dir, task_text=task_text)
+    # One header pass: the profile keeps the structure as evidence and the
+    # report turns a contig naming mismatch into a risk.
+    inspection = inspect_files(inspection_paths(files))
+    profile = build_profile(data_dir, task_text=task_text, inspection=inspection)
     qualities = tuple(
         measure_reads(path, sample_reads=sample_reads) for path in files.fastqs[:MAX_PROBED_FILES]
     )
-    report = build_report(profile, qualities)
+    report = build_report(profile, qualities, inspection=inspection)
     artifacts: tuple[str, ...] = ()
     if session_id is not None and artifact_store is not None:
         artifacts = persist_profile(

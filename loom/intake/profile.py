@@ -20,7 +20,14 @@ from loom.explore.models import (
 )
 from loom.intake.discover import DatasetFiles, discover_dataset, sample_stem
 from loom.intake.formats import FormatSummary, summarize_file
+from loom.intake.inspection import (
+    FormatInspection,
+    inspect_files,
+    inspection_from_summaries,
+    inspection_paths,
+)
 from loom.intake.probe import probe_fastq
+from loom.intake.report import contig_risk
 
 __all__ = ["build_profile", "build_universal_profile"]
 
@@ -36,13 +43,14 @@ _FORMAT_GROUPS: dict[str, tuple[str, ...]] = {
     "variants": ("vcf", "bcf"),
     "annotations": ("gff", "gtf"),
     "tables": ("csv", "tsv", "parquet", "table"),
+    "matrices": ("h5ad",),
     "other": ("unknown",),
 }
 _FORMAT_CATEGORY: dict[str, str] = {
     fmt: category for category, formats in _FORMAT_GROUPS.items() for fmt in formats
 }
 #: Errors caused by the environment, not by the file: never a dataset blocker.
-_ENVIRONMENT_ERRORS = frozenset({"pysam unavailable", "duckdb unavailable"})
+_ENVIRONMENT_ERRORS = frozenset({"pysam unavailable", "duckdb unavailable", "h5py unavailable"})
 
 #: Header spellings real samplesheets use for the columns the profiler reads.
 #: Folded to the canonical names, so a sheet that calls the sample column
@@ -334,15 +342,23 @@ def build_profile(
     *,
     panel: Sequence[OrganismRef] = (),
     task_text: str | None = None,
+    inspection: FormatInspection | None = None,
 ) -> DataProfile:
     """Profile a dataset directory: kind, layout, samples, organism matches.
 
     Kind is inferred in priority order: task-text keywords, a samplesheet
     `condition` column, fastq filenames, then unknown. All findings are
     metadata-only; no pipeline is launched and no network is used.
+
+    The header-level structure of genomes, annotations, alignments, variants
+    and matrices is appended to the evidence, so the agent sees the contigs and
+    the matrix shape before it plans a run. Pass a precomputed inspection to
+    avoid reading the same headers twice; without one it is computed here.
     """
     root = Path(data_dir)
     files = discover_dataset(root)
+    if inspection is None:
+        inspection = inspect_files(inspection_paths(files))
     sheet = find_samplesheet(files.samplesheets)
 
     # Probe once: the read length, the sampled count and the amplicon signal
@@ -376,6 +392,9 @@ def build_profile(
                 detail=f"median {read_length} bp over {probed} probed file(s)",
             )
         )
+    evidence.extend(
+        Evidence(source=source, detail=detail) for source, detail in inspection.evidence()
+    )
 
     blockers: list[str] = []
     if not files.fastqs:
@@ -424,10 +443,14 @@ def build_universal_profile(data_dir: str | Path, task_text: str | None = None) 
     """Profile any folder: formats, per-group summaries, samplesheet, blockers.
 
     Unlike build_profile this does not require FASTQ or a samplesheet: FASTA,
-    BAM, VCF, GFF and tables are first-class datasets. A file blocks only when
-    it cannot be read at all (empty, unreadable, malformed); an unavailable
-    optional reader (pysam/duckdb) is reported inside the summary, because the
-    file itself may be perfectly fine.
+    BAM, VCF, GFF, tables and h5ad matrices are first-class datasets. A file
+    blocks only when it cannot be read at all (empty, unreadable, malformed);
+    an unavailable optional reader (pysam/h5py/duckdb) is reported inside the
+    summary, because the file itself may be perfectly fine.
+
+    The returned mapping also carries the header-level inspection (contig names
+    per source, matrix shapes) and the risks derived from it -- today the
+    contig naming mismatch that would only surface inside the pipeline.
 
     task_text is accepted for symmetry with build_profile; format detection is
     deterministic and metadata-only, so the text cannot change it.
@@ -435,6 +458,11 @@ def build_universal_profile(data_dir: str | Path, task_text: str | None = None) 
     root = Path(data_dir)
     files = discover_dataset(root)
     summaries = [summarize_file(path) for path in _all_dataset_files(files)]
+    # The same headers the summaries above already read: no second pass.
+    by_path = {summary.path: summary for summary in summaries}
+    inspection = inspection_from_summaries(
+        by_path[path] for path in inspection_paths(files) if path in by_path
+    )
 
     formats: dict[str, int] = {}
     grouped: dict[str, list[FormatSummary]] = {category: [] for category in _FORMAT_GROUPS}
@@ -448,9 +476,12 @@ def build_universal_profile(data_dir: str | Path, task_text: str | None = None) 
         for summary in summaries
         if not summary.ok and summary.error is not None and summary.error not in _ENVIRONMENT_ERRORS
     ]
+    risk = contig_risk(inspection)
     return {
         "formats": formats,
         "files": grouped,
+        "inspection": inspection,
+        "risks": [risk.model_dump(mode="json")] if risk is not None else [],
         "samplesheet": str(sheet.path) if sheet is not None else None,
         "blockers": blockers,
     }
