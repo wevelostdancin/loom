@@ -32,11 +32,7 @@ class InteractionType(StrEnum):
 
 
 _BY_TYPE: dict[str, InteractionType] = {
-    "pipeline_choice": InteractionType.CHOICE,
     "admission": InteractionType.APPROVAL,
-    "plan": InteractionType.APPROVAL,
-    "params": InteractionType.APPROVAL,
-    "conclusion": InteractionType.APPROVAL,
     "qc_gate": InteractionType.CORRECTION,
     "manual_review": InteractionType.CORRECTION,
     # An open run needs a decision (continue after a confirmed death, or stop it).

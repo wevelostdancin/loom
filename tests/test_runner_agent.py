@@ -340,11 +340,6 @@ def test_manual_mode_pauses_after_each_agent_step(tmp_path: Path, monkeypatch) -
     try:
         service._execute_inner("s1", "start")
         pending = store.get_pending("s1")
-        assert pending is not None and pending["type"] == "profile_report"
-
-        service.approve("s1", "profile_report")
-        service.wait("s1", timeout=5)
-        pending = store.get_pending("s1")
         assert pending is not None and pending["type"] == "agent_step"
         assert "write_file" in [row["action"] for row in store.decisions("s1")]
 
@@ -686,11 +681,6 @@ def test_a_manual_resume_reconciles_an_unanswered_plan_call_from_the_ledger(
     try:
         service._execute_inner("s1", "start")
         pending = store.get_pending("s1")
-        assert pending is not None and pending["type"] == "profile_report"
-
-        service.approve("s1", "profile_report")
-        service.wait("s1", timeout=5)
-        pending = store.get_pending("s1")
         assert pending is not None and pending["type"] == "agent_step"
         assert len(runner.calls) == 1
 
@@ -944,8 +934,6 @@ def test_a_resumed_session_after_two_plans_projects_the_ledger_truth(
     monkeypatch.setattr("loom.llm.factory.get_llm", lambda **kwargs: model)
     try:
         service._execute_inner("s1", "start")
-        service.approve("s1", "profile_report")
-        service.wait("s1", timeout=5)
         service.approve("s1", "agent_step")
         service.wait("s1", timeout=5)
         pending = store.get_pending("s1")
@@ -992,8 +980,6 @@ def test_a_resumed_session_after_a_repaired_plan_projects_the_ledger_truth(
     monkeypatch.setattr("loom.llm.factory.get_llm", lambda **kwargs: model)
     try:
         service._execute_inner("s1", "start")
-        service.approve("s1", "profile_report")
-        service.wait("s1", timeout=5)
         pending = store.get_pending("s1")
         assert pending is not None and pending["type"] == "agent_step"
         service.approve("s1", "agent_step")
@@ -1034,8 +1020,6 @@ def test_a_resumed_session_whose_only_plan_was_invalid_is_not_failed(
     monkeypatch.setattr("loom.llm.factory.get_llm", lambda **kwargs: model)
     try:
         service._execute_inner("s1", "start")
-        service.approve("s1", "profile_report")
-        service.wait("s1", timeout=5)
         pending = store.get_pending("s1")
         assert pending is not None and pending["type"] == "agent_step"
         service.approve("s1", "agent_step")
@@ -1322,7 +1306,7 @@ def test_run_plan_publishes_the_compiled_plan(tmp_path: Path, monkeypatch) -> No
     assert published[0]["revision"] == 1
 
 
-def test_the_subagent_tool_runs_a_child_loop_and_returns_only_its_answer(
+def test_the_delegate_tool_runs_a_child_loop_and_returns_only_its_answer(
     tmp_path: Path, monkeypatch
 ) -> None:
     """The delegation seam, end to end: own history, read-only tools, one answer."""
@@ -1335,8 +1319,8 @@ def test_the_subagent_tool_runs_a_child_loop_and_returns_only_its_answer(
         [
             ModelDecision(
                 thought="осмотрю данные через разведчика",
-                tool="subagent",
-                arguments={"task": "перечисли файлы в data", "max_steps": 3},
+                tool="delegate",
+                arguments={"task": "перечисли файлы в data", "mode": "recon", "max_steps": 3},
                 tool_call_id="call-1",
             ),
             ModelDecision(thought="готово", final="в каталоге два файла"),
@@ -1371,7 +1355,7 @@ def test_the_subagent_tool_runs_a_child_loop_and_returns_only_its_answer(
     # The child ran on a read-only subset of the real registry.
     assert child_registries, "the subagent decider was never built"
     names = set(child_registries[0].all())
-    assert "subagent" not in names and "run_plan" not in names and "write_file" not in names
+    assert "delegate" not in names and "run_plan" not in names and "write_file" not in names
     assert "read_file" in names
 
     # Only the parent answer is durable: the delegated reads never entered the
@@ -1382,7 +1366,7 @@ def test_the_subagent_tool_runs_a_child_loop_and_returns_only_its_answer(
     body = "\n".join(entry.content for entry in entries)
     # The parent sees the child report as one tool answer...
     assert "a_R1.fastq.gz" in body
-    assert "subagent:" in body
+    assert "delegate:" in body
     # ...and nothing the child was asked or read lands in the session history.
     assert "перечисли файлы в data" not in body
 

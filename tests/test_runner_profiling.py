@@ -73,18 +73,24 @@ def test_profiling_is_off_by_default(tmp_path: Path) -> None:
     assert store.decisions("s1") == []
 
 
-def test_manual_mode_pauses_before_the_graph(tmp_path: Path) -> None:
+def test_the_profile_report_is_not_a_gate(tmp_path: Path, monkeypatch) -> None:
+    """The report is information: manual mode stops at step boundaries, not here.
+
+    A profile is a measurement, not a design decision, so it is neither one of
+    the four HITL primitives nor a pause of its own.
+    """
     _, store, service = make_service(tmp_path)
     seed_session(store, tmp_path, agent_mode="manual")
+    monkeypatch.setattr(
+        service, "_load_context", lambda *args: (_ for _ in ()).throw(ValueError("graph"))
+    )
     try:
         service._execute_inner("s1", "start")
     finally:
         service.shutdown()
 
-    session = store.get_session("s1")
-    assert session is not None and session["status"] == "waiting_hitl"
-    pending = store.get_pending("s1")
-    assert pending is not None and pending["type"] == "profile_report"
+    assert store.get_pending("s1") is None
+    assert store.get_fact("s1", "profile_report") is not None
 
 
 def test_auto_mode_does_not_pause(tmp_path: Path, monkeypatch) -> None:
@@ -108,18 +114,13 @@ def test_auto_mode_does_not_pause(tmp_path: Path, monkeypatch) -> None:
     assert session is not None and session["status"] == "failed"
 
 
-def test_profile_is_idempotent_after_approval(tmp_path: Path, monkeypatch) -> None:
-    """Approving the report re-enters start: profiling must not run twice."""
+def test_profile_is_idempotent(tmp_path: Path) -> None:
+    """A re-entered start (a resume) must not pay for a second pass."""
     _, store, service = make_service(tmp_path)
     seed_session(store, tmp_path, agent_mode="manual")
     try:
-        service._execute_inner("s1", "start")
-        assert store.get_pending("s1") is not None
-        monkeypatch.setattr(
-            service, "_load_context", lambda *args: (_ for _ in ()).throw(ValueError("graph"))
-        )
-        service.approve("s1", "profile_report")
-        service.wait("s1", timeout=5)
+        service._profile("s1")
+        service._profile("s1")
     finally:
         service.shutdown()
 

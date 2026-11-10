@@ -102,7 +102,17 @@ from loom.server.events import format_sse
 from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
 from loom.server.pilot import build_pilot_router
 from loom.server.runner_service import STEERABLE_STATUSES, SessionRunnerService, _agent_mode_of
+from loom.server.skill_models import (
+    SkillCreateRequest,
+    SkillDetail,
+    SkillListResponse,
+    SkillToggleRequest,
+    SkillUpdateRequest,
+    SkillView,
+)
+from loom.server.skills_api import build_skills_router
 from loom.server.store import SessionStore
+from loom.server.uploads_api import build_uploads_router
 from loom.server.web_ui import (
     LOGIN_COOKIE,
     MAX_SEQ,
@@ -377,56 +387,6 @@ class PipelineMutationResponse(BaseModel):
     """Updated registry entry after approve/promote."""
 
     entry: dict
-
-
-class SkillView(BaseModel):
-    """One skill as the management UI lists it (no body)."""
-
-    name: str
-    description: str
-    when: str
-    pipelines: list[str]
-    version: str
-    source: str
-    path: str
-    enabled: bool
-    unknown_pipelines: list[str] = Field(default_factory=list)
-
-
-class SkillDetail(SkillView):
-    body: str
-
-
-class SkillListResponse(BaseModel):
-    skills: list[SkillView]
-    roots: dict[str, str]
-
-
-class SkillCreateRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: str
-    description: str
-    when: str = ""
-    pipelines: list[str] = Field(default_factory=list)
-    version: str = "1"
-    body: str
-
-
-class SkillUpdateRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    description: str | None = None
-    when: str | None = None
-    pipelines: list[str] | None = None
-    version: str | None = None
-    body: str | None = None
-
-
-class SkillToggleRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    enabled: bool
 
 
 class SessionCreated(BaseModel):
@@ -1263,7 +1223,7 @@ def create_app(
             service=app.state.service,
         )
     )
-    # Pilot surface (modes, data roots, inbox, export, retention, audit, demo).
+    # Pilot surface (modes, data roots, inbox, export, audit, demo).
     app.include_router(
         build_pilot_router(
             app.state.config,
@@ -1273,6 +1233,11 @@ def create_app(
             service=app.state.service,
         )
     )
+    # Per-session skills (project toggles) and browser uploads/previews.
+    app.include_router(
+        build_skills_router(app.state.config, app.state.store, app.state.service, verify_token)
+    )
+    app.include_router(build_uploads_router(app.state.config, app.state.store, verify_token))
 
     # -- request-id middleware (T15) ------------------------------------------
     # Every request gets an id (incoming ``X-Request-ID`` or a fresh uuid4
@@ -1538,20 +1503,24 @@ def create_app(
 
     @app.patch("/skills/{name}", response_model=SkillDetail, dependencies=secure)
     async def toggle_skill(name: str, request: SkillToggleRequest) -> SkillDetail:
+        if request.enabled is None and request.pinned is None and request.required is None:
+            raise HTTPException(
+                status_code=422, detail="one of enabled/pinned/required is required"
+            )
         try:
-            detail = _skill_service().set_enabled(name, request.enabled)
+            detail, action = _skill_service().set_policy(
+                name,
+                enabled=request.enabled,
+                pinned=request.pinned,
+                required=request.required,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (SkillError, ValueError) as exc:
             raise HTTPException(
                 status_code=exc.status if isinstance(exc, SkillError) else 422, detail=str(exc)
             ) from exc
-        app.state.store.add_audit(
-            app.state.config.actor,
-            "skill.enable" if request.enabled else "skill.disable",
-            None,
-            f"name={name}",
-        )
+        app.state.store.add_audit(app.state.config.actor, action, None, f"name={name}")
         return SkillDetail(**detail)
 
     @app.post("/skills", response_model=SkillDetail, status_code=201, dependencies=secure)
@@ -1561,6 +1530,7 @@ def create_app(
                 name=request.name,
                 description=request.description,
                 when=request.when,
+                category=request.category,
                 pipelines=request.pipelines,
                 version=request.version,
                 body=request.body,
@@ -1579,6 +1549,7 @@ def create_app(
                 name,
                 description=request.description,
                 when=request.when,
+                category=request.category,
                 pipelines=request.pipelines,
                 version=request.version,
                 body=request.body,

@@ -346,3 +346,93 @@
 .inspector-step[data-tone="skip"] .status-dot {
   background: var(--loom-label-dimmed);
 }
+
+/* ---- uploads: the session's own files, above the run's artifacts ------ */
+
+.files-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.files-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.files-title {
+  margin: 0;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  font-weight: 600;
+}
+
+.files-refresh {
+  margin-left: auto;
+}
+
+.files-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.files-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--loom-control-sm);
+  font-size: var(--loom-fs-caption);
+}
+
+/* The name is the control: a whole row of chrome around a filename would
+   turn a dense list into a stack of buttons. */
+.files-open {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  border-radius: var(--loom-r-xs);
+  background: transparent;
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-caption);
+  text-align: left;
+  cursor: pointer;
+}
+
+.files-open:hover {
+  color: var(--loom-accent-text);
+}
+
+.files-open:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: 2px;
+}
+
+.files-name {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.files-size {
+  flex: none;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+}
+
+.files-hint,
+.files-error {
+  margin: 0;
+  font-size: var(--loom-fs-micro);
+}
+
+.files-hint {
+  color: var(--loom-label-caption);
+}

@@ -11,32 +11,7 @@ import {
   readQuestions,
 } from "./HitlCard";
 
-describe("HitlCard pipeline choice", () => {
-  it("renders candidate readiness warnings from candidate_details", () => {
-    const html = renderToStaticMarkup(
-      createElement(HitlCard, {
-        pending: {
-          type: "pipeline_choice",
-          content: {
-            candidates: ["sarek"],
-            candidate_details: [
-              {
-                name: "sarek",
-                warnings: ["Нужен запиненный референс — иначе pre-flight остановит запуск."],
-              },
-            ],
-          },
-        },
-        busy: false,
-        onApprove: () => {},
-        onReject: () => {},
-      }),
-    );
-
-    expect(html).toContain("Нужен запиненный референс");
-    expect(html).not.toContain("candidate_details");
-  });
-
+describe("HitlCard", () => {
   it("shows what the human is asked to do", () => {
     const correction = renderToStaticMarkup(
       createElement(HitlCard, {
@@ -50,7 +25,7 @@ describe("HitlCard pipeline choice", () => {
 
     const approval = renderToStaticMarkup(
       createElement(HitlCard, {
-        pending: { type: "plan", interaction_type: "approval", content: {} },
+        pending: { type: "effect_approval", interaction_type: "approval", content: {} },
         busy: false,
         onApprove: () => {},
         onReject: () => {},
@@ -62,7 +37,7 @@ describe("HitlCard pipeline choice", () => {
   it("defaults to approval for pending rows that predate the field", () => {
     const legacy = renderToStaticMarkup(
       createElement(HitlCard, {
-        pending: { type: "plan", content: {} },
+        pending: { type: "manual_review", content: {} },
         busy: false,
         onApprove: () => {},
         onReject: () => {},
@@ -148,7 +123,7 @@ describe("HitlCard verified without exit code", () => {
 
   it("sends the explicit accept body and nothing else", () => {
     expect(approveContent(pending)).toEqual({ accept_unverified_exit: true });
-    expect(approveContent({ type: "plan", content: {} })).toEqual({});
+    expect(approveContent({ type: "manual_review", content: {} })).toEqual({});
   });
 });
 

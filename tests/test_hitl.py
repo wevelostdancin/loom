@@ -23,13 +23,14 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
 
 
 def test_every_known_hitl_type_has_an_interaction_kind() -> None:
-    assert interaction_type_for("pipeline_choice") is InteractionType.CHOICE
+    # The four primitives: a question, an effect approval, run recovery and the
+    # intake gate. A promotion approval is a proposal, not a pause.
     assert interaction_type_for("admission") is InteractionType.APPROVAL
-    assert interaction_type_for("plan") is InteractionType.APPROVAL
-    assert interaction_type_for("params") is InteractionType.APPROVAL
-    assert interaction_type_for("conclusion") is InteractionType.APPROVAL
     assert interaction_type_for("qc_gate") is InteractionType.CORRECTION
     assert interaction_type_for("manual_review") is InteractionType.CORRECTION
+    assert interaction_type_for("interrupted_run") is InteractionType.CORRECTION
+    assert interaction_type_for("verified_without_exit_code") is InteractionType.APPROVAL
+    assert interaction_type_for("agent_question") is InteractionType.CHOICE
 
 
 def test_an_unknown_hitl_type_defaults_to_approval() -> None:
@@ -37,14 +38,17 @@ def test_an_unknown_hitl_type_defaults_to_approval() -> None:
 
 
 def test_the_pending_payload_carries_the_interaction_kind() -> None:
-    payload = pending_payload("pipeline_choice", {"candidates": ["bacass"]})
+    payload = pending_payload("qc_gate", {"verdict": "warn"})
 
     assert payload == {
-        "type": "pipeline_choice",
-        "interaction_type": "choice",
-        "content": {"candidates": ["bacass"]},
+        "type": "qc_gate",
+        "interaction_type": "correction",
+        "content": {"verdict": "warn"},
     }
-    assert pending_payload("plan", None)["content"] == {}
+    # One type can ask for different things: admission may be a choice.
+    choice = pending_payload("admission", {"decision": {}}, interaction_type="choice")
+    assert choice["interaction_type"] == "choice"
+    assert pending_payload("agent_question", None)["content"] == {}
 
 
 def test_the_pending_endpoint_exposes_the_interaction_kind(client: TestClient) -> None:

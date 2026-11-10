@@ -42,7 +42,7 @@ const TOOL_ICON: Record<string, IconName> = {
   ensembl: "search",
   pdb: "search",
   kegg: "search",
-  delegate_research: "search",
+  delegate: "search",
   skill: "list",
   memory_search: "archive",
   memory_add: "archive",

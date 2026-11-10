@@ -13,6 +13,7 @@ import { actions, useAppState } from "../store/appStore";
 import { DataPicker } from "./DataPicker";
 import { Icon } from "./Icons";
 import { SessionCards } from "./SessionCards";
+import { UploadZone } from "./UploadZone";
 
 export interface ComposerSuggestion {
   kind: "path" | "skill";
@@ -372,6 +373,9 @@ export function Composer({
                 </button>
               </>
             )}
+            {/* Uploads belong to a session: without one the zone says why it is
+                disabled instead of hiding. */}
+            <UploadZone sessionId={app.currentId} />
           </div>
           <span className="composer-hint" id="composer-hint">
             {driveActive ? "приму на следующем шаге · ↵ отправить" : "↵ отправить · ⇧↵ строка"}

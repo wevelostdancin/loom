@@ -39,7 +39,9 @@ describe("foldEvents", () => {
   });
   it("starts with the full static topology and every node idle", () => {
     const fold = foldEvents([]);
-    expect(fold.graph.nodes).toHaveLength(12);
+    // Nine nodes: the run's stages and the two pauses that remain (QC and
+    // recovery). The plan/params/conclusion gates are not HITL any more.
+    expect(fold.graph.nodes).toHaveLength(9);
     expect(fold.graph.nodes.every((node) => node.status === "idle")).toBe(true);
     expect(fold.pending).toBeNull();
     expect(fold.finished).toBe(false);
@@ -98,20 +100,20 @@ describe("foldEvents", () => {
   });
 
   it("maps a HITL type to its gate node and keeps the content", () => {
-    const content = { candidates: ["rnaseq-de-rice", "ampliseq-16s-soil"] };
-    const fold = foldEvents([event(3, "hitl_pending", { type: "pipeline_choice", content })]);
-    const gate = fold.graph.nodes.find((node) => node.id === GATE_NODES.pipeline_choice);
+    const content = { verdict: "warn", metrics: [] };
+    const fold = foldEvents([event(3, "hitl_pending", { type: "qc_gate", content })]);
+    const gate = fold.graph.nodes.find((node) => node.id === GATE_NODES.qc_gate);
     expect(gate?.status).toBe("waiting_hitl");
-    expect(fold.pending?.type).toBe("pipeline_choice");
+    expect(fold.pending?.type).toBe("qc_gate");
     expect(fold.pending?.content).toEqual(content);
   });
 
   it("prefers the authoritative pending gate over a stale event", () => {
-    const fold = foldEvents([event(3, "hitl_pending", { type: "plan" })], {
-      type: "params",
+    const fold = foldEvents([event(3, "hitl_pending", { type: "manual_review" })], {
+      type: "interrupted_run",
       content: null,
     });
-    expect(fold.pending?.type).toBe("params");
+    expect(fold.pending?.type).toBe("interrupted_run");
   });
 
   it("adds Nextflow processes as subprocess nodes and deduplicates them", () => {
@@ -156,12 +158,12 @@ describe("foldEvents", () => {
   it("keeps the HITL interaction kind from the event payload", () => {
     const fold = foldEvents([
       event(1, "hitl_pending", {
-        type: "pipeline_choice",
+        type: "admission",
         interaction_type: "choice",
-        content: { candidates: ["bacass"] },
+        content: { decision: { action: "ask" } },
       }),
     ]);
-    expect(fold.pending?.type).toBe("pipeline_choice");
+    expect(fold.pending?.type).toBe("admission");
     expect(fold.pending?.interaction_type).toBe("choice");
   });
 
@@ -201,7 +203,7 @@ describe("foldEvents", () => {
 describe("appendEvents", () => {
   it("is equivalent to folding the concatenation", () => {
     const first = [event(1, "stage", { node: "select_pipeline" })];
-    const second = [event(2, "hitl_pending", { type: "pipeline_choice" })];
+    const second = [event(2, "hitl_pending", { type: "manual_review" })];
     const appended = appendEvents(first, second);
     expect(appended).toEqual(foldEvents([...first, ...second]));
   });

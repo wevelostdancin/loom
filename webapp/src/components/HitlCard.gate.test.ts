@@ -41,14 +41,4 @@ describe("HitlCard gate preview", () => {
     expect(html).toContain("notes/a.txt");
     expect(html).toContain("средний риск");
   });
-
-  it("shows the plan text instead of a key-value grid", () => {
-    const html = render({
-      type: "plan",
-      content: { plan: "1. qc-fastq\n2. rnaseq-de-rice" },
-    });
-
-    expect(html).toContain("1. qc-fastq");
-    expect(html).toContain("2. rnaseq-de-rice");
-  });
 });

@@ -1,0 +1,147 @@
+/* Upload affordance in the composer (spec: docs/skills-uploads-spec.md §B).
+ * The button sits next to the data picker; the progress list floats above the
+ * composer so a running upload never pushes the draft text around.
+ */
+
+.upload-zone {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.upload-zone-hint {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.upload-zone-warn {
+  margin: 0;
+  color: var(--loom-warn-text);
+  font-size: var(--loom-fs-micro);
+}
+
+/* The drag state belongs to the whole composer: that is the drop target. */
+.composer[data-upload-drop] {
+  box-shadow:
+    var(--loom-elev-prominent),
+    0 0 0 2px var(--loom-accent);
+}
+
+.upload-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border-radius: var(--loom-r-panel);
+  background: var(--loom-accent-weak);
+  color: var(--loom-accent-text);
+  font-size: var(--loom-fs-caption);
+  /* A drop lands on the composer; the overlay itself must not eat the event. */
+  pointer-events: none;
+}
+
+/* ---- one row per file -------------------------------------------------- */
+
+.upload-tasks {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 240px;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l1);
+  box-shadow: var(--loom-elev-prominent);
+  list-style: none;
+}
+
+.upload-task {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.upload-task-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--loom-fs-micro);
+}
+
+.upload-task-name {
+  overflow: hidden;
+  color: var(--loom-label-1);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.upload-task-size {
+  flex: none;
+  margin-left: auto;
+  color: var(--loom-label-caption);
+}
+
+.upload-progress {
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--loom-r-pill);
+  background: var(--loom-bg-l2);
+  box-shadow: var(--loom-elev-stroke);
+}
+
+.upload-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--loom-accent);
+  transition: width var(--loom-t-fast) linear;
+}
+
+.upload-task-meta {
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+}
+
+.upload-task-ok {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--loom-success-text);
+  font-size: var(--loom-fs-micro);
+}
+
+.upload-task-error {
+  color: var(--loom-error-text);
+  font-size: var(--loom-fs-micro);
+}
+
+.upload-task-cancelled {
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-micro);
+}
+
+@media (max-width: 719.98px) {
+  .upload-zone-hint {
+    display: none;
+  }
+
+  .upload-tasks {
+    right: -8px;
+    left: -8px;
+  }
+}

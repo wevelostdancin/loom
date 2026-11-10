@@ -113,8 +113,21 @@ def test_load_analysis_example_is_valid():
     assert spec.reference is not None
     assert spec.reference.source_release == "release 59"
     assert spec.parameters == {"contrast": "stress_vs_control"}
-    assert spec.hitl.approve_plan is True
     assert spec.follow_up is None
+
+
+def test_a_manifest_cannot_declare_design_gates():
+    """HITL is not a manifest knob any more.
+
+    The four primitives are runtime decisions (a question, an effect approval,
+    run recovery, a promotion): a manifest names what runs and cannot ask a
+    human to approve its plan, its parameters or its conclusion.
+    """
+    data = _analysis_dict()
+    data["hitl"] = {"approve_plan": True}
+
+    with pytest.raises(ValidationError):
+        AnalysisSpec.model_validate(data)
 
 
 def test_analysis_pipeline_null_allowed():

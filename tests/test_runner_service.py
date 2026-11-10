@@ -52,11 +52,6 @@ parameters:
 follow_up: null
 """
 
-ANALYSIS_HITL_YAML = ANALYSIS_YAML.replace(
-    "follow_up: null",
-    "hitl:\n  approve_plan: true\nfollow_up: null",
-)
-
 
 class FakeRunner(FakeStepRunner):
     """The shared fake StepRunner with the WP2 knobs this file needs.
@@ -512,25 +507,50 @@ class TestVerdictFromOutputs:
 
 
 class TestHitlApproveReject:
-    def test_approve_resumes_to_done(self, tmp_path) -> None:
-        config, store, service, runner, _llm, _analysis = make_service(tmp_path, ANALYSIS_HITL_YAML)
+    """Approve/reject resolve recovery pauses; the manifest has no design gates.
+
+    The audit removed ``plan``/``params``/``conclusion`` from the manifest: an
+    explicit pipeline is already the operator's decision. What is left is
+    recovery — a run that needs a human (``manual_review``) and the QC preflight
+    (``qc_gate``) — plus the intake ``admission`` gate.
+    """
+
+    @staticmethod
+    def _park(store, session_id: str, hitl_type: str = "manual_review") -> None:
+        """Park a session at one recovery gate, the way the drive would."""
+        store.update_status(session_id, "waiting_hitl")
+        store.set_pending(session_id, hitl_type, json.dumps({"reason": "run_interrupted"}))
+
+    def test_a_manifest_without_design_gates_never_pauses(self, tmp_path) -> None:
+        config, store, service, runner, _llm, _analysis = make_service(tmp_path)
         app = create_app(config, service=service)
         client = TestClient(app)
 
         session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
         client.post(
             f"/sessions/{session_id}/task",
-            json={"analysis_yaml": ANALYSIS_HITL_YAML, "data_dir": str(tmp_path / "data")},
+            json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
         )
         # T5.1: the task is queued — the worker dispatches it.
         dispatch(store, service, config)
 
-        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
-        pending = client.get(f"/sessions/{session_id}/pending").json()["pending"]
-        assert pending["type"] == "plan"
-        assert "Plan for pipeline 'rnaseq-de-rice'" in pending["content"]["plan"]
+        assert wait_for_status(store, session_id, {"done"}) == "done"
+        assert client.get(f"/sessions/{session_id}/pending").json()["pending"] is None
+        assert len(runner.calls) == 1
 
-        response = client.post(f"/sessions/{session_id}/approve", json={"type": "plan"})
+    def test_approve_resumes_a_recovery_pause(self, tmp_path) -> None:
+        config, store, service, runner, _llm, _analysis = make_service(tmp_path)
+        app = create_app(config, service=service)
+        client = TestClient(app)
+
+        session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+        client.post(
+            f"/sessions/{session_id}/task",
+            json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
+        )
+        self._park(store, session_id)
+
+        response = client.post(f"/sessions/{session_id}/approve", json={"type": "manual_review"})
         assert response.status_code == 200
         assert response.json() == {"status": "resumed"}
 
@@ -538,58 +558,19 @@ class TestHitlApproveReject:
         assert client.get(f"/sessions/{session_id}/pending").json()["pending"] is None
         assert len(runner.calls) == 1
 
-    def test_reject_reroutes_back_with_comment(self, tmp_path) -> None:
-        config, store, service, _runner, _llm, _analysis = make_service(
-            tmp_path, ANALYSIS_HITL_YAML
-        )
-        app = create_app(config, service=service)
-        client = TestClient(app)
-
-        session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
-        client.post(
-            f"/sessions/{session_id}/task",
-            json={"analysis_yaml": ANALYSIS_HITL_YAML, "data_dir": str(tmp_path / "data")},
-        )
-        # T5.1: the task is queued — the worker dispatches it.
-        dispatch(store, service, config)
-        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
-
-        response = client.post(
-            f"/sessions/{session_id}/reject",
-            json={"type": "plan", "comment": "use drought contrast"},
-        )
-        assert response.status_code == 200
-
-        # The plan stage re-runs and pauses for approval again (§4 reject flow).
-        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
-
-        client.post(f"/sessions/{session_id}/approve", json={"type": "plan"})
-        assert wait_for_status(store, session_id, {"done"}) == "done"
-
-        # The driver re-rendered the plan with the operator's feedback: the
-        # comment is part of the plan the human approves next.
-        pending = client.get(f"/sessions/{session_id}/pending").json()["pending"]
-        assert pending is None  # approved, so the plan is not pending any more
-        plan_fact = store.get_fact(session_id, "planned_state")
-        assert "use drought contrast" in str(plan_fact["plan"])
-
     def test_approve_type_mismatch_409(self, tmp_path) -> None:
-        config, store, service, _runner, _llm, _analysis = make_service(
-            tmp_path, ANALYSIS_HITL_YAML
-        )
+        config, store, service, _runner, _llm, _analysis = make_service(tmp_path)
         app = create_app(config, service=service)
         client = TestClient(app)
 
         session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
         client.post(
             f"/sessions/{session_id}/task",
-            json={"analysis_yaml": ANALYSIS_HITL_YAML, "data_dir": str(tmp_path / "data")},
+            json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
         )
-        # T5.1: the task is queued — the worker dispatches it.
-        dispatch(store, service, config)
-        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
+        self._park(store, session_id)
 
-        response = client.post(f"/sessions/{session_id}/approve", json={"type": "params"})
+        response = client.post(f"/sessions/{session_id}/approve", json={"type": "qc_gate"})
         assert response.status_code == 409
         # The session stays paused.
         assert store.get_session(session_id)["status"] == "waiting_hitl"
@@ -598,20 +579,22 @@ class TestHitlApproveReject:
 class TestHitlConcurrency:
     """T5.2: approve/reject are atomic per session and only resume from HITL."""
 
+    @staticmethod
+    def _park(store, session_id: str) -> None:
+        store.update_status(session_id, "waiting_hitl")
+        store.set_pending(session_id, "manual_review", json.dumps({"reason": "run_interrupted"}))
+
     def test_concurrent_approve_only_one_succeeds(self, tmp_path) -> None:
-        config, store, service, _runner, _llm, _analysis = make_service(
-            tmp_path, ANALYSIS_HITL_YAML
-        )
+        config, store, service, _runner, _llm, _analysis = make_service(tmp_path)
         app = create_app(config, service=service)
         client = TestClient(app)
 
         session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
         client.post(
             f"/sessions/{session_id}/task",
-            json={"analysis_yaml": ANALYSIS_HITL_YAML, "data_dir": str(tmp_path / "data")},
+            json={"analysis_yaml": ANALYSIS_YAML, "data_dir": str(tmp_path / "data")},
         )
-        dispatch(store, service, config)
-        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
+        self._park(store, session_id)
 
         barrier = threading.Barrier(2)
         outcomes: list[str] = []
@@ -620,7 +603,7 @@ class TestHitlConcurrency:
         def _approve() -> None:
             barrier.wait(timeout=10)
             try:
-                service.approve(session_id, "plan")
+                service.approve(session_id, "manual_review")
                 outcome = "ok"
             except ValueError:
                 outcome = "error"
@@ -647,10 +630,10 @@ class TestHitlConcurrency:
             data_dir=str(tmp_path / "data"),
         )
         # A pending record exists, so only the status guard can reject this.
-        store.set_pending(session_id, "plan", "{}")
+        store.set_pending(session_id, "manual_review", "{}")
 
         with pytest.raises(ValueError, match="waiting_hitl"):
-            service.approve(session_id, "plan")
+            service.approve(session_id, "manual_review")
         # The session is untouched: still pending, pending record intact.
         assert store.get_session(session_id)["status"] == "pending"
         assert store.get_pending(session_id) is not None
@@ -664,10 +647,10 @@ class TestHitlConcurrency:
             analysis_yaml=ANALYSIS_YAML,
             data_dir=str(tmp_path / "data"),
         )
-        store.set_pending(session_id, "plan", "{}")
+        store.set_pending(session_id, "manual_review", "{}")
 
         with pytest.raises(ValueError, match="waiting_hitl"):
-            service.reject(session_id, "plan", "nope")
+            service.reject(session_id, "manual_review", "nope")
         assert store.get_session(session_id)["status"] == "pending"
 
 
@@ -726,7 +709,7 @@ class TestSessionConcurrency:
         def _approve() -> None:
             started.set()
             try:
-                service.approve("sess-a", "plan")
+                service.approve("sess-a", "manual_review")
             except ValueError as exc:
                 errors.append(exc)
             finally:
@@ -749,18 +732,16 @@ class TestCancelSession:
     """T5.3: cancelling a session clears its dangling HITL pending record."""
 
     def test_cancel_clears_pending_hitl_record(self, tmp_path) -> None:
-        _config, store, service, _runner, _llm, _analysis = make_service(
-            tmp_path, ANALYSIS_HITL_YAML
-        )
+        _config, store, service, _runner, _llm, _analysis = make_service(tmp_path)
         session_id = "sess-cancel-hitl"
         store.create_session(
             session_id,
             source="interactive",
-            analysis_yaml=ANALYSIS_HITL_YAML,
+            analysis_yaml=ANALYSIS_YAML,
             data_dir=str(tmp_path / "data"),
         )
         store.update_status(session_id, "waiting_hitl")
-        store.set_pending(session_id, "plan", "{}")
+        store.set_pending(session_id, "manual_review", "{}")
         assert store.get_pending(session_id) is not None
 
         assert service.cancel_session(session_id) == "cancelled"
@@ -927,26 +908,19 @@ class TestGracefulShutdown:
 
 
 class TestStatusTransitions:
-    def test_full_lifecycle_pending_running_waiting_hitl_done(self, tmp_path) -> None:
-        _config, store, service, _runner, _llm, analysis = make_service(
-            tmp_path, ANALYSIS_HITL_YAML
-        )
+    def test_full_lifecycle_pending_running_done(self, tmp_path) -> None:
+        """A manifest run has no design pause: pending -> running -> done."""
+        _config, store, service, _runner, _llm, analysis = make_service(tmp_path)
         session_id = "sess-lifecycle"
         store.create_session(
             session_id,
             source="interactive",
-            analysis_yaml=ANALYSIS_HITL_YAML,
+            analysis_yaml=ANALYSIS_YAML,
             data_dir=str(tmp_path / "data"),
         )
         assert store.get_session(session_id)["status"] == "pending"
 
         service.start_session(session_id, analysis)
-        wait_for_status(store, session_id, {"waiting_hitl"})
-        # running was visited before waiting_hitl (start_session sets it).
-        assert store.get_session(session_id)["status"] == "waiting_hitl"
-
-        service.approve(session_id, "plan")
-        assert store.get_session(session_id)["status"] == "running"
         assert wait_for_status(store, session_id, {"done"}) == "done"
 
 
@@ -987,18 +961,17 @@ class TestResourceCleanup:
         assert session_id not in service._step_log
 
     def test_cancel_paused_session_does_not_accumulate_cancelled(self, tmp_path) -> None:
-        _config, store, service, _runner, _llm, analysis = make_service(
-            tmp_path, ANALYSIS_HITL_YAML
-        )
+        _config, store, service, _runner, _llm, _analysis = make_service(tmp_path)
         session_id = "sess-cleanup-paused"
         store.create_session(
             session_id,
             source="interactive",
-            analysis_yaml=ANALYSIS_HITL_YAML,
+            analysis_yaml=ANALYSIS_YAML,
             data_dir=str(tmp_path / "data"),
         )
-        service.start_session(session_id, analysis)
-        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
+        # A session parked at a recovery gate is not being driven here.
+        store.update_status(session_id, "waiting_hitl")
+        store.set_pending(session_id, "manual_review", "{}")
 
         assert service.cancel_session(session_id) == "cancelled"
         # T5.8: a paused session never drains through _finish, so it must not

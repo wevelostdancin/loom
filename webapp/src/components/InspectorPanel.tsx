@@ -1,21 +1,31 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useMediaQuery } from "../lib/useMediaQuery";
 import { MODE_LABEL, modeOf } from "../lib/mode";
 
-import type { SessionEvent, VerdictMetric } from "../api/types";
+import { api } from "../api/client";
+import type { ArtifactItem, SessionEvent, UploadItem, VerdictMetric } from "../api/types";
 import type { FoldResult } from "../lib/events";
+import { formatBytes } from "../lib/format";
 import type { AppState } from "../store/appStore";
+import { Badge } from "../ui/Badge";
+import { Button } from "../ui/Button";
+import { EmptyState } from "../ui/EmptyState";
 import { ArtifactsPanel } from "../views/ArtifactsPanel";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { FileViewer, UPLOAD_KIND_LABEL } from "./FileViewer";
 import { Icon } from "./Icons";
+import { SessionSkillsPanel } from "./SessionSkillsPanel";
+import { UPLOADS_CHANGED_EVENT } from "./UploadZone";
 
 import "./inspectorPanel.css";
 
-type InspectorTab = "plan" | "files" | "metrics" | "report";
+type InspectorTab = "plan" | "files" | "skills" | "metrics" | "report";
 
 const TABS: { key: InspectorTab; label: string }[] = [
   { key: "plan", label: "План" },
   { key: "files", label: "Файлы" },
+  { key: "skills", label: "Скиллы" },
   { key: "metrics", label: "Метрики" },
   { key: "report", label: "Отчёт" },
 ];
@@ -279,6 +289,180 @@ function ReportTab({ state, onOpenReport }: { state: AppState; onOpenReport: () 
 }
 
 /**
+ * The session's uploaded files, above the run's artifacts.
+ *
+ * Uploads and artifacts are different things: a file the researcher dropped
+ * into the composer is an input, an artifact is an output of the run. The list
+ * refreshes on its own when the composer reports a finished upload, and a click
+ * opens the preview modal instead of navigating away.
+ */
+function FilesTab({
+  sessionId,
+  artifacts,
+}: {
+  sessionId: string | null;
+  artifacts: ArtifactItem[];
+}) {
+  const [files, setFiles] = useState<UploadItem[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [viewing, setViewing] = useState<string | null>(null);
+  const [confirmName, setConfirmName] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
+  // A slow answer from the session the user left must not overwrite the list
+  // of the one they opened next.
+  const request = useRef(0);
+
+  const load = useCallback(async () => {
+    if (!sessionId) {
+      setFiles(null);
+      setError(null);
+      return;
+    }
+    request.current += 1;
+    const current = request.current;
+    setLoading(true);
+    try {
+      const response = await api.uploads(sessionId);
+      if (request.current !== current) return;
+      setFiles(response.files);
+      setError(null);
+    } catch (reason) {
+      if (request.current !== current) return;
+      setError(reason instanceof Error ? reason.message : "не удалось прочитать список файлов");
+    } finally {
+      if (request.current === current) setLoading(false);
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  // A list and a dialog belong to the session they were opened in: keeping
+  // them across a switch showed the old session's files under the new one.
+  useEffect(() => {
+    setFiles(null);
+    setViewing(null);
+    setConfirmName(null);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!sessionId) return;
+    const onChanged = () => void load();
+    window.addEventListener(UPLOADS_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(UPLOADS_CHANGED_EVENT, onChanged);
+  }, [sessionId, load]);
+
+  const remove = async (name: string) => {
+    if (!sessionId) return;
+    setDeleting(name);
+    try {
+      await api.deleteUpload(sessionId, name);
+      await load();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "не удалось удалить файл");
+    } finally {
+      setDeleting(null);
+    }
+  };
+
+  return (
+    <>
+      <section className="files-section" aria-labelledby="files-uploads-title">
+        <div className="files-head">
+          <h3 className="files-title" id="files-uploads-title">
+            Файлы сессии
+          </h3>
+          {files && files.length > 0 ? <Badge tone="idle">{files.length}</Badge> : null}
+          <Button
+            variant="ghost"
+            size="sm"
+            className="files-refresh"
+            disabled={!sessionId || loading}
+            onClick={() => void load()}
+            aria-label="Обновить список файлов"
+            title="Обновить список файлов"
+          >
+            <Icon name="refresh" size={14} /> Обновить
+          </Button>
+        </div>
+        {!sessionId ? (
+          <EmptyState
+            compact
+            title="Нет открытой сессии"
+            description="Откройте анализ, чтобы загружать и смотреть файлы."
+          />
+        ) : null}
+        {sessionId && error ? (
+          <p className="form-error files-error" role="alert">
+            {error}
+          </p>
+        ) : null}
+        {sessionId && !error && files === null ? (
+          <p className="files-hint" role="status">
+            Читаю список файлов…
+          </p>
+        ) : null}
+        {sessionId && files !== null && files.length === 0 ? (
+          <EmptyState
+            compact
+            title="Файлов пока нет"
+            description="Перетащите файл в поле ввода задачи — он появится здесь."
+          />
+        ) : null}
+        {files !== null && files.length > 0 ? (
+          <ul className="files-list">
+            {files.map((file) => (
+              <li className="files-item" key={file.name}>
+                <button
+                  type="button"
+                  className="files-open"
+                  onClick={() => setViewing(file.name)}
+                  title={`Открыть ${file.name}`}
+                >
+                  <span className="files-name">{file.name}</span>
+                </button>
+                <span className="files-size mono">{formatBytes(file.size)}</span>
+                <Badge tone="neutral">{UPLOAD_KIND_LABEL[file.kind]}</Badge>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label={`Удалить ${file.name}`}
+                  title="Удалить файл"
+                  disabled={deleting === file.name}
+                  onClick={() => setConfirmName(file.name)}
+                >
+                  <Icon name="close" size={12} />
+                </Button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </section>
+      <ArtifactsPanel sessionId={sessionId} artifacts={artifacts} />
+      {viewing && sessionId ? (
+        <FileViewer sessionId={sessionId} name={viewing} onClose={() => setViewing(null)} />
+      ) : null}
+      {confirmName && sessionId ? (
+        <ConfirmDialog
+          title="Удалить файл?"
+          body={`Файл «${confirmName}» будет удалён из сессии. Артефакты прогона не затрагиваются.`}
+          confirmLabel="Удалить"
+          danger
+          onCancel={() => setConfirmName(null)}
+          onConfirm={() => {
+            const name = confirmName;
+            setConfirmName(null);
+            void remove(name);
+          }}
+        />
+      ) : null}
+    </>
+  );
+}
+
+/**
  * The session inspector: the plan, the artifacts, the metrics and the report
  * one click away, next to the transcript rather than replacing it.
  */
@@ -404,8 +588,9 @@ export function InspectorPanel({
         >
           {activeTab === "plan" ? <PlanTab fold={fold} events={state.events} /> : null}
           {activeTab === "files" ? (
-            <ArtifactsPanel sessionId={state.currentId} artifacts={state.artifacts} />
+            <FilesTab sessionId={state.currentId} artifacts={state.artifacts} />
           ) : null}
+          {activeTab === "skills" ? <SessionSkillsPanel sessionId={state.currentId ?? ""} /> : null}
           {activeTab === "metrics" ? <MetricsTab verdict={state.current?.verdict ?? null} /> : null}
           {activeTab === "report" ? <ReportTab state={state} onOpenReport={onOpenReport} /> : null}
         </div>
