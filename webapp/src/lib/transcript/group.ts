@@ -58,10 +58,6 @@ const TOOL_LABEL: Record<string, string> = {
   // The current plan tools: a run is planned and read back, never driven by hand.
   run_plan: "Запуск плана",
   read_run: "Чтение прогона",
-  // Legacy replays of a pre-plan session still carry the old tool ids.
-  run_pipeline: "Запуск пайплайна",
-  wait_run: "Ожидание прогона",
-  read_logs: "Чтение лога",
 };
 
 function toolLabel(tool: string): string {

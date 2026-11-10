@@ -277,10 +277,8 @@ YAML field. Invalid manifests are rejected synchronously with `422`.
 ### Agent run mode and the HITL preset
 
 `agent_mode` is the run mode: `auto` (the agent works on its own) or `explore` (the research path).
-The old `manual` mode is no longer a mode — it is Auto plus the `manual` HITL preset, so an
-`agent_mode: "manual"` input is stored as Auto with the preset in the `hitl_profile` session fact.
-Session responses carry both values (`{"agent_mode": "auto", "hitl_profile": "manual"}`), and a legacy
-row whose `agent_mode` column still says `manual` reads the same way without a migration.
+The deprecated `agent_mode: "manual"` input is removed: the manual preset is a `hitl_profile` of Auto,
+switched with `PATCH /sessions/{id}/hitl`.
 
 `PATCH /sessions/{id}/hitl` switches the preset of an Auto session while it runs: the fact is written
 immediately and a drive reads it at every step boundary, so the change applies from the next step.
@@ -298,14 +296,12 @@ Session statuses: `pending`, `running`, `waiting_hitl`, `done`, `failed`, `cance
 |---|---|
 | `auto` | the agent works on its own; the HITL toggle says how much it asks |
 | `explore` | a Loom Explore research session (autonomy profile `free`) |
-| `manual` | **deprecated alias**: stored and answered as `auto` plus `hitl_profile: "manual"` |
 
-`manual` used to be a separate mode ("По шагам"). It is now a preset of Auto, so no client needs a
-third mode: send `agent_mode: "auto"` and toggle the profile instead. Session payloads expose the
-current preset as `hitl_profile` (`smart` by default, `manual` after the operator turns the toggle on);
-`PATCH /sessions/{id}/hitl` writes the new preset as a session fact, effective from the next step.
-An Explore session runs the `free` profile and refuses the toggle with `400`. Sessions stored before
-this change still carry `agent_mode: "manual"` and read back unchanged — no data migration.
+`manual` is a preset of Auto, not a mode: send `agent_mode: "auto"` and toggle the profile instead.
+Session payloads expose the current preset as `hitl_profile` (`smart` by default, `manual` after the
+operator turns the toggle on); `PATCH /sessions/{id}/hitl` writes the new preset as a session fact,
+effective from the next step. An Explore session runs the `free` profile and refuses the toggle with
+`400`.
 
 ---
 

@@ -100,13 +100,11 @@ describe("hitl toggle", () => {
     expect(hitlOf("free")).toBe("smart");
   });
 
-  it("sends manual as the legacy agent_mode alias (spec §3.4)", () => {
-    expect(agentModeRequest("auto", "smart")).toBe("auto");
-    expect(agentModeRequest("auto", "manual")).toBe("manual");
-    expect(agentModeRequest(undefined, "manual")).toBe("manual");
-    expect(agentModeRequest(undefined, undefined)).toBe("auto");
+  it("sends the run mode, never the hitl preset, on the wire (spec §3.4)", () => {
+    expect(agentModeRequest("auto")).toBe("auto");
+    expect(agentModeRequest(undefined)).toBe("auto");
     // An Explore session keeps its own profile: the toggle does not apply.
-    expect(agentModeRequest("explore", "manual")).toBe("explore");
+    expect(agentModeRequest("explore")).toBe("explore");
   });
 });
 

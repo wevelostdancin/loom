@@ -1444,7 +1444,7 @@ describe("hitl toggle (spec §3.2)", () => {
     expect(getState().current?.session.hitl_profile).toBe("manual");
   });
 
-  it("sends manual as the legacy agent_mode alias on a new session", async () => {
+  it("writes the manual profile with the hitl route, not as a mode", async () => {
     const { actions } = await import("./appStore");
     const calls: { method: string; url: string; body: string }[] = [];
     vi.stubGlobal("fetch", sessionStubs("H2", calls));
@@ -1453,8 +1453,11 @@ describe("hitl toggle (spec §3.2)", () => {
 
     const created = calls.find((call) => call.method === "POST" && call.url === "/sessions");
     const submitted = calls.find((call) => call.url.endsWith("/sessions/H2/task"));
-    expect(JSON.parse(created?.body ?? "{}")).toMatchObject({ agent_mode: "manual" });
-    expect(JSON.parse(submitted?.body ?? "{}")).toMatchObject({ agent_mode: "manual" });
+    expect(JSON.parse(created?.body ?? "{}")).toMatchObject({ agent_mode: "auto" });
+    expect(JSON.parse(submitted?.body ?? "{}")).toMatchObject({ agent_mode: "auto" });
+    const patch = calls.find((call) => call.method === "PATCH");
+    expect(patch?.url).toBe("/sessions/H2/hitl");
+    expect(JSON.parse(patch?.body ?? "{}")).toEqual({ profile: "manual" });
   });
 
   it("keeps smart as plain auto and leaves an Explore session alone", async () => {

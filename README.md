@@ -850,9 +850,7 @@ Explore is built around a **topic** — a durable thread over a series of sessio
 
 In Auto, the HITL toggle under the composer chooses how the agent works: **Сам** (`smart`, the
 default — it asks only when genuinely blocked) or **По шагам** (`manual` — it stops after every step).
-The toggle can be switched mid-session and is stored as a session fact. The old `agent_mode: "manual"`
-input is kept as a deprecated alias (`auto` + `hitl_profile: "manual"`); `docs/api.md` documents the
-migration.
+The toggle can be switched mid-session and is stored as a session fact.
 
 ### Pipeline registry
 
@@ -1429,8 +1427,7 @@ Makefile                    # init / up / down / logs / check / open / demo / te
   Every executed command is journaled into the run record and the RO-Crate. R execution is not
   implemented.
 - **One execution path** — there is no runtime switch: interactive sessions run the agent loop and
-  an explicit manifest or chain runs the deterministic PlanService driver. A stored `graph` marker
-  from an older release is migrated to `agent` on open.
+  an explicit manifest or chain runs the deterministic PlanService driver.
 - **Not implemented** — pipeline chaining (`follow_up` must be `null`), a real-paper tool-defaults
   registry, an embedding-retrieval selector, OAuth, DOI minting, diagnostic reports, threshold
   calibration, an R SDK, Postgres-backed workflows, MCP wired into the graph, and cloud executors

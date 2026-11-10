@@ -73,8 +73,7 @@ SESSION_STATUSES = frozenset(
 
 #: Runtime marker of a session (spec §4.2). It is written once, before a drive:
 #: recovery routes on it instead of guessing from the presence of a plan.
-#: The one runtime a session can declare. The legacy ``graph`` marker is
-#: migrated to this value (see ``_migrate_runtime_marker_to_agent``).
+#: The one runtime a session can declare.
 SESSION_RUNTIMES = frozenset({"agent"})
 
 #: Attempts for the WAL switch, which SQLite does not retry on its own.
@@ -684,17 +683,6 @@ def _migrate_sessions_add_execution_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} {declaration}")
 
 
-def _migrate_runtime_marker_to_agent(conn: sqlite3.Connection) -> None:
-    """Rewrite the stored ``runtime='graph'`` rows of the removed runtime.
-
-    The graph runtime is gone: a session created before this release must not be
-    re-routed into a module that no longer exists, so its marker becomes the
-    only runtime there is. Idempotent; NULL markers stay NULL (a creator that
-    never declared a runtime is still a row the drive refuses to guess about).
-    """
-    conn.execute("UPDATE sessions SET runtime = 'agent' WHERE runtime = 'graph'")
-
-
 def _migrate_memories_add_run_id(conn: sqlite3.Connection) -> None:
     """Add memories.run_id for evidence-backed domain memories."""
     columns = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
@@ -729,8 +717,6 @@ _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     # v2: evidence-backed memories. Existing v1 databases must run it too,
     # so it cannot share the v1 version number (migrations are version-gated).
     (2, _migrate_memories_add_run_id),
-    # v3: the legacy graph runtime is gone; its stored markers become 'agent'.
-    (3, _migrate_runtime_marker_to_agent),
     # v4: per-metric verdict evidence, drawn as bullet charts in the inspector.
     (4, _migrate_verdicts_add_metrics),
     # v5: the topic keeps the closing attachment summary of its sessions (§8.4).
@@ -1131,11 +1117,7 @@ class SessionStore:
             raise ValueError(
                 f"invalid runtime {runtime!r}: expected one of {sorted(SESSION_RUNTIMES)}"
             )
-        # The legacy "manual" mode is Auto plus the manual preset: the column
-        # stays auto and the preset is a fact (spec §3.2), so a response can
-        # report {agent_mode: "auto", hitl_profile: "manual"}.
-        requested_mode = str(agent_mode or "").strip().lower()
-        run_mode = AGENT_MODE_ALIASES.get(requested_mode, requested_mode)
+        run_mode = str(agent_mode or "").strip().lower()
         now = _now()
         with self._lock:
             self._conn.execute(
@@ -1162,10 +1144,6 @@ class SessionStore:
                 ),
             )
             self._commit()
-        if requested_mode in AGENT_MODE_ALIASES:
-            self.set_fact(
-                session_id, HITL_PROFILE_FACT, {"profile": MODE_HITL_PROFILES[requested_mode]}
-            )
 
     def get_session(self, session_id: str) -> dict | None:
         """Return the session row as a dict, or ``None`` if unknown."""
@@ -1972,21 +1950,18 @@ class SessionStore:
     def set_agent_mode(self, session_id: str, agent_mode: str) -> None:
         """Fix the run mode of a still-pending session (docs/agent-auto.md §4).
 
-        The legacy ``manual`` mode is accepted as an alias: it is written as
-        Auto plus the manual HITL preset fact (spec §3.2), never as a mode. An
-        explicit mode also refreshes the preset fact, so re-picking Auto after
-        a manual run does not leave the per-step pause behind.
+        An explicit mode also refreshes the preset fact, so re-picking Auto
+        after a manual run does not leave the per-step pause behind.
         """
         requested = str(agent_mode or "").strip().lower()
-        run_mode = AGENT_MODE_ALIASES.get(requested, requested)
-        if run_mode not in AGENT_MODES:
+        if requested not in AGENT_MODES:
             raise ValueError(
                 f"invalid agent mode {agent_mode!r}: expected one of {sorted(AGENT_MODES)}"
             )
         with self._lock:
             cursor = self._conn.execute(
                 "UPDATE sessions SET agent_mode = ?, updated_at = ? WHERE session_id = ?",
-                (run_mode, _now(), session_id),
+                (requested, _now(), session_id),
             )
             self._commit()
         if cursor.rowcount == 0:

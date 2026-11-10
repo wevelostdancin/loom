@@ -492,9 +492,9 @@ class TaskRequest(BaseModel):
     analysis_yaml: str | None = None
     mode: Literal["reproduce", "explore"] = "explore"
     #: How the agent runs the task (docs/agent-auto.md §4): auto runs to the
-    #: end, manual pauses after every step, explore keeps the human in front of
-    #: the pipeline choice. Omitted keeps the deployment default.
-    agent_mode: Literal["auto", "manual", "explore"] | None = None
+    #: end, explore keeps the human in front of the pipeline choice. Omitted
+    #: keeps the deployment default.
+    agent_mode: Literal["auto", "explore"] | None = None
     #: Folder picked from a configured data root (never a free-form host path).
     data_dir: str | None = None
 
