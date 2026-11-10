@@ -291,7 +291,7 @@ function logTone(kind: string, payload: Record<string, unknown>): LogEntry["tone
 /**
  * Fold events into UI state.
  *
- * Rules mirror `web/ui/graph_model.py` (the Gradio view): a stage that emitted
+ * Rules: a stage that emitted
  * an event is `done`, the last one seen is `running`, a pending gate is
  * `waiting_hitl`, an error marks the current node, and a terminal verdict/done
  * closes every node that was reached.

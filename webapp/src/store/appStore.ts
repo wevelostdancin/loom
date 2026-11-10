@@ -1392,7 +1392,7 @@ export const actions = {
   },
 };
 
-/** First candidate of a `pipeline_choice` gate (the Gradio default too). */
+/** First candidate of a `pipeline_choice` gate. */
 function candidateName(item: unknown): string | null {
   if (typeof item === "string" && item.length > 0) return item;
   if (!item || typeof item !== "object") return null;
