@@ -349,34 +349,6 @@ def test_todos_written_by_the_agent_are_readable_through_the_api(
     }
 
 
-def test_schedule_endpoints_create_list_and_delete(client: TestClient) -> None:
-    created = client.post(
-        "/schedules",
-        json={"kind": "at", "at": "2026-11-08T10:00:00+00:00", "task_text": "прогони qc"},
-    )
-
-    assert created.status_code == 201
-    row = created.json()
-    assert row["kind"] == "at"
-    assert row["next_run_at"] == "2026-11-08T10:00:00+00:00"
-    assert client.get("/schedules").json() == {"items": [row]}
-
-    deleted = client.delete(f"/schedules/{row['id']}")
-
-    assert deleted.status_code == 200
-    assert deleted.json() == {"ok": True}
-    assert client.get("/schedules").json() == {"items": []}
-    assert client.delete(f"/schedules/{row['id']}").status_code == 404
-    # Bodies that do not match their kind are refused.
-    assert client.post("/schedules", json={"kind": "at", "task_text": "x"}).status_code == 422
-    assert (
-        client.post(
-            "/schedules", json={"kind": "every", "every_minutes": 30, "task_text": "x"}
-        ).status_code
-        == 201
-    )
-
-
 # -- regressions from the server/web code review (2026-11-07) ------------------
 
 

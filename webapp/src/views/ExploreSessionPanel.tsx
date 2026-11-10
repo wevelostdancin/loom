@@ -7,17 +7,18 @@
  * the API on demand — a pane is one request, not a page load.
  */
 
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import { ApiError, api } from "../api/client";
-import type { CorpusEntity, TabKey } from "../api/types";
+import type { CorpusEntity, PromotionView, TabKey } from "../api/types";
 import { formatClock } from "../lib/format";
 import { CORPUS_FILTERS, corpusSections, hypothesisStatus } from "../lib/corpus";
 import type { AppState } from "../store/appStore";
 import { ArtifactsPanel } from "./ArtifactsPanel";
 import { Badge } from "../ui/Badge";
+import { Button } from "../ui/Button";
 import { EmptyState } from "../ui/EmptyState";
 
 import "./ExploreSessionPanel.css";
@@ -196,6 +197,61 @@ function ReportPane({ sessionId, tab }: { sessionId: string | null; tab: TabKey 
   );
 }
 
+/** Promotions waiting for a human: the one mandatory decision of the loop. */
+function PromotionsSection({ sessionId }: { sessionId: string }) {
+  const [items, setItems] = useState<PromotionView[]>([]);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(() => {
+    void api
+      .promotions(sessionId)
+      .then((response) => setItems(response.items ?? []))
+      .catch(() => setItems([]));
+  }, [sessionId]);
+
+  useEffect(load, [load]);
+
+  const approve = async (proposalId: string) => {
+    setBusy(proposalId);
+    setError(null);
+    try {
+      await api.approvePromotion(proposalId);
+      load();
+    } catch (failure: unknown) {
+      setError(errorText(failure));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  if (items.length === 0) return null;
+
+  return (
+    <section className="esp-promotions" aria-label="Ожидают одобрения">
+      <h2 className="esp-section-title">Ожидают одобрения</h2>
+      <ul className="esp-rows">
+        {items.map((item) => (
+          <li key={item.proposal_id} className="esp-row">
+            <span className="esp-row-title">{item.name}</span>
+            <Badge tone="wait">{item.target}</Badge>
+            <span className="esp-row-note mono">{item.target_path}</span>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={busy === item.proposal_id}
+              onClick={() => void approve(item.proposal_id)}
+            >
+              Одобрить и добавить
+            </Button>
+          </li>
+        ))}
+      </ul>
+      {error ? <p className="esp-note esp-error">{error}</p> : null}
+    </section>
+  );
+}
+
 export function ExploreSessionPanel({
   state,
   tab,
@@ -254,6 +310,9 @@ export function ExploreSessionPanel({
           title="Сессия не привязана к теме"
           description="Корпус и гипотезы живут в теме. Начните сессию из темы на Loom Explore — и она будет пополнять её корпус."
         />
+      ) : null}
+      {sessionId && (tab === "corpus" || tab === "hypotheses") ? (
+        <PromotionsSection sessionId={sessionId} />
       ) : null}
       {readsCorpus && topicId ? (
         paneError ? (

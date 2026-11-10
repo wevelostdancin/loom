@@ -1,30 +1,23 @@
 """End-to-end tests for ``scripts/update.sh`` (spec §2.2).
 
 Every test builds a real local checkout with a bare ``origin`` and runs the real
-script through bash. ``uv`` is stubbed on PATH (no network, no dependency sync)
-and drain is skipped: the script's step ordering, fail-closed preflight and
-pull/sync behaviour are what these tests pin.
+script through bash. ``uv`` and ``npm`` are stubbed on PATH (no network, no
+dependency sync, no real SPA build) and drain is skipped: the script's step
+ordering, fail-closed preflight and pull/sync/webapp behaviour are what these
+tests pin.
 """
 
 from __future__ import annotations
 
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
-import loom.server.api as api_module
-from loom.server.api import create_app
 from loom.server.store import SessionStore
-from loom.server.update import parse_steps
-from tests.support.fake_step_runner import graph_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 UPDATE_SCRIPT = REPO_ROOT / "scripts" / "update.sh"
@@ -50,6 +43,26 @@ def _push_remote_commit(work: Path) -> str:
     return _git(other, "rev-parse", "HEAD")
 
 
+def _parse_steps(stdout: str) -> list[tuple[str, bool]]:
+    """Read the script's ``::step`` markers: (name, ok) for every closed step."""
+    steps: list[tuple[str, bool]] = []
+    current: str | None = None
+    for raw in stdout.splitlines():
+        line = raw.rstrip()
+        if line.startswith("::step "):
+            current = line[len("::step ") :].strip()
+        elif line.startswith("::step-ok "):
+            steps.append((line[len("::step-ok ") :].strip(), True))
+            current = None
+        elif line.startswith("::step-fail "):
+            name = line[len("::step-fail ") :].strip().partition(" ")[0]
+            steps.append((name, False))
+            current = None
+    if current is not None:
+        steps.append((current, False))
+    return steps
+
+
 @pytest.fixture()
 def update_checkout(tmp_path: Path) -> Path:
     """A clean clone of a bare origin that already contains the update script."""
@@ -65,6 +78,8 @@ def update_checkout(tmp_path: Path) -> Path:
     _git(seed, "config", "user.name", "T")
     (seed / "scripts").mkdir()
     shutil.copy2(UPDATE_SCRIPT, seed / "scripts" / "update.sh")
+    (seed / "webapp").mkdir()
+    (seed / "webapp" / "package.json").write_text('{"name": "webapp"}\n')
     (seed / "README.md").write_text("one\n")
     _git(seed, "add", "-A")
     _git(seed, "commit", "-m", "init")
@@ -78,18 +93,35 @@ def update_checkout(tmp_path: Path) -> Path:
     return work
 
 
+def _stub_toolchain(tmp_path: Path) -> Path:
+    """No-op ``uv`` and ``npm`` (the build writes webapp/dist like the real one)."""
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir(exist_ok=True)
+    uv = stub_bin / "uv"
+    uv.write_text('#!/usr/bin/env bash\necho "stub uv $*"\nexit 0\n')
+    uv.chmod(0o755)
+    npm = stub_bin / "npm"
+    npm.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "run" ] && [ "$2" = "build" ]; then\n'
+        "  mkdir -p dist\n"
+        '  echo "built" > dist/index.html\n'
+        "fi\n"
+        'echo "stub npm $*"\n'
+        "exit 0\n"
+    )
+    npm.chmod(0o755)
+    return stub_bin
+
+
 def _run_script(
     work: Path,
     tmp_path: Path,
     *args: str,
     env_overrides: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run the checkout's own script with a stubbed ``uv`` and a tmp database."""
-    stub_bin = tmp_path / "bin"
-    stub_bin.mkdir(exist_ok=True)
-    uv = stub_bin / "uv"
-    uv.write_text('#!/usr/bin/env bash\necho "stub uv $*"\nexit 0\n')
-    uv.chmod(0o755)
+    """Run the checkout's own script with a stubbed toolchain and a tmp database."""
+    stub_bin = _stub_toolchain(tmp_path)
     environment = {
         **os.environ,
         "PATH": f"{stub_bin}{os.pathsep}{os.environ['PATH']}",
@@ -120,7 +152,7 @@ def _make_database(path: Path) -> None:
         store.close()
 
 
-def test_script_pulls_and_syncs_on_clean_repo(update_checkout: Path, tmp_path: Path) -> None:
+def test_script_pulls_syncs_and_builds_the_webapp(update_checkout: Path, tmp_path: Path) -> None:
     work = update_checkout
     remote_head = _push_remote_commit(work)
     _make_database(tmp_path / "loom.db")
@@ -133,14 +165,22 @@ def test_script_pulls_and_syncs_on_clean_repo(update_checkout: Path, tmp_path: P
     assert "::step-ok pull" in output
     assert "::step sync" in output
     assert "::step-ok sync" in output
+    assert "::step webapp" in output
+    assert "::step-ok webapp" in output
+    assert "::step webapp-dist" in output
+    assert "::step-ok webapp-dist" in output
     assert _git(work, "rev-parse", "HEAD") == remote_head
-    # The server parses exactly these markers into the update response.
-    assert [(step.name, step.ok) for step in parse_steps(completed.stdout)] == [
+    assert (work / "webapp" / "dist" / "index.html").is_file()
+    # The script reports exactly these markers; nothing parses them server-side
+    # any more, so the test reads them itself.
+    assert _parse_steps(completed.stdout) == [
         ("preflight", True),
         ("backup", True),
         ("drain", True),
         ("pull", True),
         ("sync", True),
+        ("webapp", True),
+        ("webapp-dist", True),
     ]
     # The backup step ran before the pull and left one snapshot plus its metadata.
     backups = list((tmp_path / "runs" / "backups").glob("loom-*.db"))
@@ -195,7 +235,7 @@ def test_script_fails_closed_without_a_database(update_checkout: Path, tmp_path:
 def test_script_writes_snapshots_to_the_configured_backups_dir(
     update_checkout: Path, tmp_path: Path
 ) -> None:
-    """LOOM_BACKUPS_DIR wins over the artifact-root default (server-supplied path)."""
+    """LOOM_BACKUPS_DIR wins over the artifact-root default (operator-supplied path)."""
     work = update_checkout
     _push_remote_commit(work)
     _make_database(tmp_path / "loom.db")
@@ -225,114 +265,45 @@ def test_script_refuses_without_a_database_path(update_checkout: Path, tmp_path:
 
     output = completed.stdout + completed.stderr
     assert completed.returncode == 2, output
-    # The refusal names the knob and the command that supplies it.
+    # The refusal names the knob the server's configuration supplies.
     assert "LOOM_DB_PATH" in output
-    assert "loom update" in output
     # Fail-closed: nothing ran before the check, nothing was touched.
     assert "::step" not in output
     assert _git(work, "rev-parse", "HEAD") == before
     assert not (tmp_path / "runs" / "backups").exists()
 
 
-# ---------------------------------------------------------------------------
-# POST /system/update running the real script
-# ---------------------------------------------------------------------------
-
-
-class _IdleService:
-    """Just enough service for the in-process drain: no active runs."""
-
-    def active_session_ids(self) -> list[str]:
-        return []
-
-    def cancel_session(self, session_id: str) -> str:
-        return "cancelled"
-
-    def shutdown(self, wait: bool = True) -> None:
-        return None
-
-
-def _update_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_path: Path) -> FastAPI:
-    """The real app with the real script wired to ``db_path`` as its database."""
-    monkeypatch.setenv("LOOM_PYTHON", sys.executable)
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("LOOM_SOURCE", "OpenAI")
-    # No dependency sync in the endpoint tests: stub ``uv`` on PATH.
-    stub_bin = tmp_path / "bin"
-    stub_bin.mkdir(exist_ok=True)
-    uv = stub_bin / "uv"
-    uv.write_text('#!/usr/bin/env bash\necho "stub uv $*"\nexit 0\n')
-    uv.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{stub_bin}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0")
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    app = create_app(graph_config(tmp_path, db_path=str(db_path)))
-    app.state.service = _IdleService()
-    app.state.update_shutdown_delay_s = 0.0
-    return app
-
-
-def test_endpoint_backs_up_the_served_database_before_pulling(
-    update_checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_script_fails_closed_when_the_webapp_has_no_dist(
+    update_checkout: Path, tmp_path: Path
 ) -> None:
-    """The endpoint's own database is snapshotted before the pull (not an env default)."""
-    work = update_checkout
-    remote_head = _push_remote_commit(work)
-    db_path = tmp_path / "server" / "loom.db"
-    app = _update_app(tmp_path, monkeypatch, db_path)
-    app.state.store.create_session("s1", source="test")
-    app.state.update_script = work / "scripts" / "update.sh"
-    exits: list[bool] = []
-    app.state.update_exit = lambda: exits.append(True)
-
-    response = TestClient(app).post("/system/update")
-
-    payload = response.json()
-    assert response.status_code == 200, payload
-    assert payload["ok"] is True, payload
-    # The pull happened only after a snapshot of the database this process serves.
-    assert _git(work, "rev-parse", "HEAD") == remote_head
-    snapshots = list((tmp_path / "runs" / "backups").glob("loom-*.db"))
-    assert len(snapshots) == 1
-    copy = sqlite3.connect(snapshots[0])
-    try:
-        assert copy.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
-    finally:
-        copy.close()
-    # The restart timer runs in the background: wait for it instead of racing it.
-    deadline = time.monotonic() + 5.0
-    while not exits and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert exits == [True]
-    app.state.store.close()
-
-
-def test_endpoint_refuses_to_update_without_a_backup(
-    update_checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A database path that does not point at a file stops the pipeline before the pull."""
+    """A build that leaves no webapp/dist is a failed update, not a served shell."""
     work = update_checkout
     _push_remote_commit(work)
-    before = _git(work, "rev-parse", "HEAD")
-    db_path = tmp_path / "server" / "loom.db"
-    app = _update_app(tmp_path, monkeypatch, db_path)
-    app.state.update_script = work / "scripts" / "update.sh"
-    # The path no longer points at the live database (moved/removed after start).
-    db_path.unlink()
+    _make_database(tmp_path / "loom.db")
+    # An npm that does nothing: the build step succeeds but dist never appears.
+    stub_bin = _stub_toolchain(tmp_path)
+    (stub_bin / "npm").write_text('#!/usr/bin/env bash\necho "stub npm $*"\nexit 0\n')
+    environment = {
+        **os.environ,
+        "PATH": f"{stub_bin}{os.pathsep}{os.environ['PATH']}",
+        "LOOM_PYTHON": sys.executable,
+        "LOOM_URL": "http://127.0.0.1:9",
+        "LOOM_DB_PATH": str(tmp_path / "loom.db"),
+        "LOOM_ARTIFACT_ROOT": str(tmp_path / "runs"),
+    }
 
-    response = TestClient(app).post("/system/update")
+    completed = subprocess.run(
+        ["bash", str(work / "scripts" / "update.sh"), "--skip-drain"],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        env=environment,
+        timeout=120,
+        check=False,
+    )
 
-    payload = response.json()
-    assert response.status_code == 200, payload
-    assert payload["ok"] is False
-    assert "backup" in payload["error"]
-    assert "nothing was updated" in payload["error"]
-    assert [(step["name"], step["ok"]) for step in payload["steps"]] == [
-        ("preflight", True),
-        ("backup", False),
-    ]
-    # Fail-closed: no pull, no restart, maintenance lifted, the server keeps serving.
-    assert _git(work, "rev-parse", "HEAD") == before
-    assert not (tmp_path / "runs" / "backups").exists()
-    assert app.state.draining is False
-    app.state.store.close()
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 1, output
+    assert "::step-ok webapp" in output
+    assert "::step-fail webapp-dist" in output
+    assert "webapp/dist/index.html is missing" in output

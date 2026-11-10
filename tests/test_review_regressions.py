@@ -5,7 +5,6 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
-from datetime import UTC, datetime
 from pathlib import Path
 
 from loom.agent.tools.base import (
@@ -18,7 +17,6 @@ from loom.agent.tools.base import (
 )
 from loom.agent.tools.files import WorkspaceFiles
 from loom.execution.ptc_bridge import ToolBridge
-from loom.server.scheduler import create, run_due
 from loom.server.store import SessionStore
 
 
@@ -132,15 +130,3 @@ def test_parallel_serializes_tools_that_are_not_parallel_safe(tmp_path: Path) ->
     assert reply["ok"] is True
     assert [item["ok"] for item in reply["results"]] == [True, True]
     assert peak == 1
-
-
-def test_a_fired_schedule_records_the_runtime(tmp_path: Path) -> None:
-    store = SessionStore(str(tmp_path / "loom.db"))
-    try:
-        create(store, kind="at", at="2026-11-08T10:00:00+00:00", task_text="x")
-        fired = run_due(store, now=datetime(2026, 11, 8, 10, 0, 1, tzinfo=UTC))
-        session = store.get_session(fired[0]["session_id"])
-        assert session is not None
-        assert session["runtime"] == "agent"
-    finally:
-        store.close()

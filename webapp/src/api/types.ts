@@ -160,6 +160,26 @@ export interface TopicEntitiesResponse {
   entities: CorpusEntity[];
 }
 
+/** One promotion proposal waiting for a human decision (corpus §11). */
+export interface PromotionView {
+  proposal_id: string;
+  algorithm_id: string;
+  session_id: string | null;
+  target: string;
+  status: string;
+  name: string;
+  target_path: string;
+  created_at: string;
+  approved_at: string | null;
+  approved_by: string | null;
+  payload: Record<string, unknown>;
+}
+
+/** `GET /corpus/promotions`: the approval queue of one session. */
+export interface PromotionListResponse {
+  items: PromotionView[];
+}
+
 /** `POST /sessions/{id}/topic`: the session→topic link that was stored. */
 export interface SessionTopicView {
   session_id: string;
@@ -364,10 +384,6 @@ export interface PilotStatus {
   actor: string;
   data_roots: DataRoot[];
   retention_days: number;
-  share_ttl_days: number;
-  hitl_reminder_hours: number;
-  hitl_timeout_hours: number;
-  hitl_auto_cancel_hours: number | null;
   preflight_qc: boolean;
   sandbox: {
     enabled: boolean;
@@ -387,15 +403,11 @@ export interface InboxItem {
   content: unknown;
   waiting_since: string | null;
   age_hours: number;
-  escalation: "ok" | "reminder" | "overdue";
 }
 
 export interface InboxResponse {
   items: InboxItem[];
   waiting: number;
-  overdue: number;
-  reminder_after_hours: number;
-  timeout_after_hours: number;
 }
 
 export interface DataRoot {
@@ -423,13 +435,6 @@ export interface PipelineEstimate {
   note: string;
   version?: string;
   resources?: { cpus: number; memory_gb: number } | null;
-}
-
-export interface ShareLink {
-  created_at: string;
-  expires_at: string;
-  actor: string | null;
-  active: boolean;
 }
 
 export interface RetentionItem {
@@ -510,29 +515,6 @@ export interface JobInfo {
   output_tail: string;
 }
 
-export type ScheduleKind = "at" | "every";
-
-/** One schedule as `GET /schedules` lists it (`{items: Schedule[]}`). */
-export interface Schedule {
-  id: string;
-  kind: ScheduleKind;
-  /** ISO datetime — kind "at". */
-  at: string | null;
-  /** Minutes between runs — kind "every". */
-  every_minutes: number | null;
-  task_text: string;
-  next_run_at: string;
-  created_at: string;
-}
-
-/** POST /schedules body: `at` for kind "at", `every_minutes` for kind "every". */
-export interface ScheduleInput {
-  kind: ScheduleKind;
-  at?: string;
-  every_minutes?: number;
-  task_text: string;
-}
-
 /** One skill in the management list (the body is loaded on demand). */
 export interface SkillItem {
   name: string;
@@ -570,30 +552,6 @@ export interface SkillUpdateInput {
   pipelines?: string[];
   version?: string;
   body?: string;
-}
-
-/** `GET /system/update-check`: what the update banner above the content shows. */
-export interface UpdateCheck {
-  update_available: boolean;
-  behind_count: number;
-  /** Date of the newest remote commit, `YYYY-MM-DD`; null when unknown. */
-  remote_date: string | null;
-  /** Docker deploys cannot restart themselves: the banner shows a host command. */
-  ui_update_supported: boolean;
-}
-
-/** One step of `scripts/update.sh`, as `POST /system/update` reports it. */
-export interface UpdateStep {
-  name: string;
-  ok: boolean;
-  log: string;
-}
-
-export interface UpdateResult {
-  ok: boolean;
-  steps: UpdateStep[];
-  /** Operator-facing failure text with the manual instruction; null on success. */
-  error: string | null;
 }
 
 /**

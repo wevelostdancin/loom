@@ -3,12 +3,6 @@ import { Icon } from "../components/Icons";
 import { INTERACTION_LABEL, formatRelative, taskTitle } from "../lib/format";
 import { MODE_FULL_LABEL, modeOf } from "../lib/mode";
 
-const ESCALATION_LABEL: Record<InboxItem["escalation"], string> = {
-  ok: "Ждёт вас",
-  reminder: "Напоминание",
-  overdue: "Просрочено",
-};
-
 const PENDING_LABEL: Record<string, string> = {
   pipeline_choice: "Выбор пайплайна",
   plan: "План",
@@ -30,15 +24,11 @@ function isNotice(pendingType: string | null): boolean {
 export function InboxView({
   items,
   loading,
-  reminderHours,
-  timeoutHours,
   onOpen,
   onRefresh,
 }: {
   items: InboxItem[];
   loading: boolean;
-  reminderHours: number;
-  timeoutHours: number;
   onOpen: (id: string) => void;
   onRefresh: () => void;
 }) {
@@ -49,10 +39,7 @@ export function InboxView({
           <h1 id="inbox-title" className="page-title">
             Ждут меня
           </h1>
-          <p className="page-sub">
-            Запуски, остановленные на решении человека. Напоминание через {reminderHours} ч, пометка
-            «просрочено» через {timeoutHours} ч.
-          </p>
+          <p className="page-sub">Запуски, остановленные на решении человека.</p>
         </div>
         <button
           type="button"
@@ -84,7 +71,6 @@ export function InboxView({
               <li
                 key={`${item.session_id}-${item.pending_type ?? "hitl"}-${index}`}
                 className="inbox-row"
-                data-escalation={item.escalation}
               >
                 <span
                   className="status-dot"
@@ -114,20 +100,6 @@ export function InboxView({
                     )}
                   </div>
                 </div>
-                {notice ? null : (
-                  <span
-                    className="chip inbox-escalation"
-                    data-tone={
-                      item.escalation === "overdue"
-                        ? "err"
-                        : item.escalation === "reminder"
-                          ? "wait"
-                          : "idle"
-                    }
-                  >
-                    {ESCALATION_LABEL[item.escalation]}
-                  </span>
-                )}
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"

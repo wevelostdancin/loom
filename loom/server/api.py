@@ -27,9 +27,7 @@ import ipaddress
 import json
 import logging
 import os
-import signal
 import subprocess
-import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -58,6 +56,7 @@ from loom.corpus.promote import (
     PromoteNotFound,
     PromoteStateError,
     approve_proposal,
+    list_proposals,
 )
 from loom.corpus.store import SqliteCorpusStore
 from loom.explore.models import (
@@ -92,7 +91,6 @@ from loom.registry.on_demand import (
     request_pipeline,
 )
 from loom.runner.nextflow import check_nextflow
-from loom.server import scheduler
 from loom.server.auth import (
     RateLimiter,
     auth_configured,
@@ -102,18 +100,9 @@ from loom.server.auth import (
 )
 from loom.server.events import format_sse
 from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
-from loom.server.pilot import build_pilot_public_router, build_pilot_router
+from loom.server.pilot import build_pilot_router
 from loom.server.runner_service import STEERABLE_STATUSES, SessionRunnerService, _agent_mode_of
 from loom.server.store import SessionStore
-from loom.server.update import (
-    UpdateCheck,
-    UpdateOps,
-    UpdateStep,
-    check_for_update,
-    drain,
-    parse_steps,
-    update_env,
-)
 from loom.server.web_ui import (
     LOGIN_COOKIE,
     MAX_SEQ,
@@ -321,44 +310,12 @@ class VersionResponse(BaseModel):
     deploy: str
 
 
-class UpdateCheckResponse(BaseModel):
-    """Result of the read-only ``git ls-remote`` probe (spec §2.1); no secrets."""
-
-    update_available: bool
-    #: None when the remote commit stayed unreadable (lazy fetch failed): the
-    #: UI then shows the banner without "N commits from <date>", never "0".
-    behind_count: int | None = None
-    remote_commit: str | None = None
-    local_commit: str | None = None
-    remote_date: str | None = None
-    checked_at: str
-    #: False in a container deployment: the UI shows the command instead.
-    ui_update_supported: bool
-
-
 class DrainResponse(BaseModel):
     """``POST /system/drain``: maintenance is on and active work was drained."""
 
     draining: bool
     #: Sessions still running when the timeout expired; they were cancelled.
     active_sessions: int
-
-
-class UpdateStepModel(BaseModel):
-    """One executed step of ``scripts/update.sh`` (spec §2.2)."""
-
-    name: str
-    ok: bool
-    log: str
-
-
-class UpdateResponse(BaseModel):
-    """``POST /system/update``: the script's steps and the overall outcome."""
-
-    ok: bool
-    steps: list[UpdateStepModel]
-    #: Why the pipeline refused or failed; None on success.
-    error: str | None = None
 
 
 class PipelineListResponse(BaseModel):
@@ -591,31 +548,6 @@ class TodosResponse(BaseModel):
     """GET /sessions/{id}/todos: the todo_state fact projection."""
 
     items: list[TodoItemView]
-
-
-class ScheduleRequest(BaseModel):
-    """Body of POST /schedules: one-shot 'at' or fixed-rate 'every' (Task 6a)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    kind: str
-    at: str | None = None
-    every_minutes: int | None = None
-    task_text: str = Field(min_length=1, max_length=2000)
-
-
-class ScheduleView(BaseModel):
-    id: str
-    kind: str
-    at: str | None = None
-    every_minutes: int | None = None
-    task_text: str
-    next_run_at: str
-    created_at: str
-
-
-class ScheduleListResponse(BaseModel):
-    items: list[ScheduleView]
 
 
 class LlmSettingsRequest(BaseModel):
@@ -878,6 +810,28 @@ class TopicEntitiesResponse(BaseModel):
     entities: list[CorpusEntityView]
 
 
+class PromotionView(BaseModel):
+    """One promotion proposal as the approval queue shows it."""
+
+    proposal_id: str
+    algorithm_id: str
+    session_id: str | None = None
+    target: str
+    status: str
+    name: str
+    target_path: str
+    created_at: str
+    approved_at: str | None = None
+    approved_by: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class PromotionListResponse(BaseModel):
+    """Pending promotions of one session (the human decision queue)."""
+
+    items: list[PromotionView]
+
+
 class PromoteApproveResponse(BaseModel):
     """The file a human approval created, and the chain it certifies (spec §11)."""
 
@@ -1089,37 +1043,47 @@ def _resume_on_start_default() -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-#: How long ``POST /system/update`` lets the script run (pull + ``uv sync``).
-_UPDATE_TIMEOUT_S = 1800
+def _drain(service: Any, timeout_s: float, *, poll_s: float = 0.1) -> int:
+    """Wait for active sessions, cancelling whatever runs at the deadline.
 
+    Args:
+        service: Session runner service (``active_session_ids`` and
+            ``cancel_session`` — the normal cancel path, not a kill).
+        timeout_s: How long to wait before cancelling; 0 cancels immediately.
+        poll_s: Poll interval while waiting.
 
-def _terminate_process() -> None:
-    """Ask this process to stop (SIGTERM): uvicorn shuts down, lifespan closes.
+    Returns:
+        How many sessions had to be cancelled at the deadline (0 = clean drain).
 
-    A replacement process is not started here — ``scripts/loom-serve.sh`` or
-    systemd owns the restart (spec §2.2.5).
     """
-    os.kill(os.getpid(), signal.SIGTERM)
+    deadline = time.monotonic() + max(timeout_s, 0.0)
+    while True:
+        active = list(service.active_session_ids())
+        if not active:
+            return 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            for session_id in active:
+                service.cancel_session(session_id)
+            return len(active)
+        time.sleep(min(poll_s, remaining))
 
 
-def _restart_after_update(app: FastAPI) -> None:
-    """Stop the service, then terminate so the wrapper starts the new code."""
+def _git_head() -> str | None:
+    """Full SHA of the checked-out commit; None outside a git checkout."""
     try:
-        app.state.service.shutdown()
-    finally:
-        app.state.update_exit()
-
-
-def _update_error(completed: subprocess.CompletedProcess[str], steps: list[UpdateStep]) -> str:
-    """The failing step's last log line, else the script's stderr."""
-    for step in reversed(steps):
-        if not step.ok:
-            tail = step.log.strip().splitlines()
-            return f"{step.name}: {tail[-1]}" if tail else f"{step.name} failed"
-    stderr = (completed.stderr or "").strip().splitlines()
-    if stderr:
-        return stderr[-1]
-    return f"update script exited with {completed.returncode}"
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.strip() or None
 
 
 def create_app(
@@ -1167,15 +1131,10 @@ def create_app(
     app.state.service = service or SessionRunnerService(app.state.store, app.state.config)
     # When this process came up — "/system/version" answers "what do I run".
     app.state.started_at = datetime.now(UTC).isoformat()
-    # Read-only git probes for /system/*; tests replace this with a fake.
-    app.state.update_ops = UpdateOps(ui_update_supported=app_config.deploy_kind != "docker")
-    # Managed update (spec §2.2): maintenance flag, one-update-at-a-time lock,
-    # the script to run and the seams tests replace (no real pull, no signal).
+    # The commit /system/version reports; tests replace this with a fake.
+    app.state.git_head = _git_head
+    # Managed drain (spec §2.2.3): maintenance flag for POST /system/drain.
     app.state.draining = False
-    app.state.update_lock = threading.Lock()
-    app.state.update_script = Path("scripts/update.sh")
-    app.state.update_shutdown_delay_s = 1.0
-    app.state.update_exit = _terminate_process
 
     # Optional bearer-token auth (audit fix #1): the token is read once at app
     # creation from ``LoomConfig.api_token`` (env override ``LOOM_API_TOKEN``).
@@ -1304,9 +1263,7 @@ def create_app(
             service=app.state.service,
         )
     )
-    # Pilot surface (modes, data roots, inbox, sharing, export, retention,
-    # audit, demo). Public share pages are separate and read-only.
-    app.include_router(build_pilot_public_router(app.state.store, app.state.artifacts))
+    # Pilot surface (modes, data roots, inbox, export, retention, audit, demo).
     app.include_router(
         build_pilot_router(
             app.state.config,
@@ -1333,16 +1290,10 @@ def create_app(
             request_id_var.reset(token)
         response.headers["X-Request-ID"] = request_id
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        # A share token is a bearer secret: never write it to the access log.
-        log_path = (
-            "/share/<redacted>"
-            if request.url.path == "/share" or request.url.path.startswith("/share/")
-            else request.url.path
-        )
         logger.info(
             "http_request method=%s path=%s status=%s duration_ms=%.1f",
             request.method,
-            log_path,
+            request.url.path,
             response.status_code,
             (time.perf_counter() - started) * 1000.0,
         )
@@ -1391,37 +1342,16 @@ def create_app(
         """
         return Response(content=render_metrics(app.state.store), media_type=METRICS_CONTENT_TYPE)
 
-    # -- system: version and update check (spec §2.1) -------------------------
+    # -- system: version and drain (spec §2.1) --------------------------------
 
     @app.get("/system/version", response_model=VersionResponse, dependencies=secure)
     def system_version() -> VersionResponse:
         """Which build this process runs, and how it is deployed."""
         return VersionResponse(
             version=__version__,
-            commit=app.state.update_ops.local_head(),
+            commit=app.state.git_head(),
             started_at=app.state.started_at,
             deploy=app.state.config.deploy_kind,
-        )
-
-    @app.get("/system/update-check", response_model=UpdateCheckResponse, dependencies=secure)
-    def system_update_check() -> UpdateCheckResponse:
-        """Whether ``origin/main`` has moved ahead of this checkout.
-
-        The probe is cached for ``update_check_interval_s`` so the UI can poll
-        it on open without one ``git ls-remote`` (plus the lazy ``git fetch``
-        that supplies the commit count and date) per request.
-        """
-        check: UpdateCheck = check_for_update(
-            app.state.update_ops, app.state.config.update_check_interval_s
-        )
-        return UpdateCheckResponse(
-            update_available=check.update_available,
-            behind_count=check.behind_count,
-            remote_commit=check.remote_commit,
-            local_commit=check.local_commit,
-            remote_date=check.remote_date,
-            checked_at=check.checked_at,
-            ui_update_supported=check.ui_update_supported,
         )
 
     @app.post("/system/drain", response_model=DrainResponse, dependencies=secure)
@@ -1435,7 +1365,7 @@ def create_app(
         """
         app.state.draining = True
         try:
-            cancelled = drain(app.state.service, app.state.config.drain_timeout_s)
+            cancelled = _drain(app.state.service, app.state.config.drain_timeout_s)
         except Exception as exc:
             # The flag stays on only after a successful drain: an unexpected
             # error would otherwise refuse new sessions until a restart.
@@ -1448,94 +1378,6 @@ def create_app(
                 ),
             ) from exc
         return DrainResponse(draining=True, active_sessions=cancelled)
-
-    @app.post("/system/update", response_model=UpdateResponse, dependencies=secure)
-    def system_update() -> UpdateResponse:
-        """Update through ``scripts/update.sh``, then exit for the wrapper.
-
-        Drain runs in-process first (the script is told ``--skip-drain``), the
-        script's steps are reported verbatim, and on success the service stops
-        and the process asks to be replaced — ``scripts/loom-serve.sh`` or
-        systemd starts the new code (spec §2.2.5). A refusal or a failing step
-        leaves the process running and reports which step failed.
-        """
-        if app.state.config.deploy_kind == "docker":
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "this deployment runs in a container and cannot rebuild itself: "
-                    "run `docker compose build --pull && docker compose up -d` on the host"
-                ),
-            )
-        if not app.state.update_lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="an update is already running")
-        updated = False
-        try:
-            app.state.draining = True
-            drain(app.state.service, app.state.config.drain_timeout_s)
-            script = Path(app.state.update_script)
-            if not script.is_file():
-                app.state.draining = False
-                return UpdateResponse(
-                    ok=False,
-                    steps=[],
-                    error=(
-                        f"update script not found: {script}: start the server from the "
-                        "repository checkout"
-                    ),
-                )
-            try:
-                completed = subprocess.run(
-                    ["bash", str(script), "--skip-drain"],
-                    capture_output=True,
-                    text=True,
-                    timeout=_UPDATE_TIMEOUT_S,
-                    check=False,
-                    env=update_env(app.state.config.db_path, app.state.config.backups_dir),
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                app.state.draining = False
-                return UpdateResponse(ok=False, steps=[], error=f"cannot run the update: {exc}")
-            steps = parse_steps(completed.stdout)
-            ok = completed.returncode == 0 and bool(steps) and all(step.ok for step in steps)
-            if not ok:
-                # Nothing was updated: leave maintenance so the server keeps serving.
-                app.state.draining = False
-                return UpdateResponse(
-                    ok=False,
-                    steps=[UpdateStepModel(name=s.name, ok=s.ok, log=s.log) for s in steps],
-                    error=_update_error(completed, steps),
-                )
-            updated = True
-            threading.Timer(
-                app.state.update_shutdown_delay_s, _restart_after_update, args=(app,)
-            ).start()
-            return UpdateResponse(
-                ok=True,
-                steps=[UpdateStepModel(name=s.name, ok=s.ok, log=s.log) for s in steps],
-            )
-        except Exception as exc:
-            # Never leave maintenance on after an unexpected error: new sessions
-            # would be refused until the process restarts, with no reset endpoint.
-            app.state.draining = False
-            if updated:
-                raise HTTPException(
-                    status_code=500,
-                    detail=(
-                        f"the update completed but the restart could not be scheduled: {exc}; "
-                        "restart the server manually (scripts/loom-serve.sh or systemd)"
-                    ),
-                ) from exc
-            raise HTTPException(
-                status_code=500,
-                detail=(
-                    f"the update failed: {exc}; nothing was updated, maintenance was "
-                    "lifted and the server keeps serving — retry, or run scripts/update.sh "
-                    "manually"
-                ),
-            ) from exc
-        finally:
-            app.state.update_lock.release()
 
     # -- registry ------------------------------------------------------------
 
@@ -2134,47 +1976,6 @@ def create_app(
         ]
         return TodosResponse(items=items)
 
-    @app.post(
-        "/schedules",
-        response_model=ScheduleView,
-        status_code=201,
-        dependencies=secure,
-    )
-    async def create_schedule(request: ScheduleRequest) -> ScheduleView:
-        """Register one schedule: kind='at' once, or 'every' fixed-rate."""
-        try:
-            row = scheduler.create(
-                app.state.store,
-                kind=request.kind,
-                task_text=request.task_text,
-                at=request.at,
-                every_minutes=request.every_minutes,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        app.state.store.add_audit(
-            app.state.config.actor,
-            "schedule.create",
-            None,
-            f"{request.kind}: {request.task_text[:200]}",
-        )
-        return ScheduleView(**row)
-
-    @app.get("/schedules", response_model=ScheduleListResponse, dependencies=secure)
-    async def list_schedules() -> ScheduleListResponse:
-        """Every scheduled task, soonest fire first."""
-        return ScheduleListResponse(
-            items=[ScheduleView(**row) for row in app.state.store.list_schedules()]
-        )
-
-    @app.delete("/schedules/{schedule_id}", dependencies=secure)
-    async def delete_schedule(schedule_id: str) -> dict[str, bool]:
-        """Remove one schedule; a deleted schedule never fires."""
-        if not app.state.store.delete_schedule(schedule_id):
-            raise HTTPException(status_code=404, detail="unknown schedule")
-        app.state.store.add_audit(app.state.config.actor, "schedule.delete", None, schedule_id)
-        return {"ok": True}
-
     @app.get("/events/global", dependencies=secure)
     async def global_events() -> StreamingResponse:
         """SSE stream of inbox-worthy events across every session.
@@ -2682,6 +2483,24 @@ def create_app(
 
     # -- promotion: the one mandatory human decision of the loop (§11) --------
 
+    @app.get(
+        "/corpus/promotions",
+        response_model=PromotionListResponse,
+        dependencies=secure,
+    )
+    async def list_corpus_promotions(
+        session_id: str | None = None,
+        status: str | None = "pending",
+    ) -> PromotionListResponse:
+        """The promotions waiting for a human, for one session by default.
+
+        The agent's promote tool only proposes; this is the queue the session
+        panel renders so the human decides from the research screen instead of
+        calling the approval endpoint by hand.
+        """
+        rows = list_proposals(app.state.store, session_id=session_id, status=status or None)
+        return PromotionListResponse(items=[PromotionView(**row.as_dict()) for row in rows])
+
     @app.post(
         "/corpus/promote/{proposal_id}/approve",
         response_model=PromoteApproveResponse,
@@ -2703,6 +2522,9 @@ def create_app(
                 actor=app.state.config.actor,
                 skills_root=app.state.config.skills_path,
                 registry_root=app.state.config.registry_path,
+                # Fallback when the path recorded at proposal time is gone; the
+                # approval still verifies the bytes against the corpus digest.
+                artifact_roots=(Path(app.state.config.artifact_root),),
             )
         except PromoteNotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

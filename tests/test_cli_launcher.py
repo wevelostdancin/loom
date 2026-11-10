@@ -144,7 +144,7 @@ def test_serve_help_still_lists_subcommands() -> None:
     result = runner.invoke(app, ["--help"])
 
     assert result.exit_code == 0, result.output
-    for command in ("serve", "doctor", "run", "update", "set-password"):
+    for command in ("serve", "doctor", "run", "set-password"):
         assert command in result.output
 
 
@@ -171,16 +171,6 @@ def test_serve_on_windows_prints_wsl2_instruction(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(sys, "platform", "win32")
 
     result = runner.invoke(app, ["serve"])
-
-    assert result.exit_code == 1, result.output
-    assert "WSL2" in result.output
-    assert "Traceback" not in result.output
-
-
-def test_update_on_windows_prints_wsl2_instruction(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sys, "platform", "win32")
-
-    result = runner.invoke(app, ["update"])
 
     assert result.exit_code == 1, result.output
     assert "WSL2" in result.output

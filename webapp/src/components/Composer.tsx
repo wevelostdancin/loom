@@ -49,7 +49,6 @@ export function Composer({
   autoFocus = false,
   hitlProfile = "smart",
   onHitl,
-  onSchedule,
 }: {
   /** Sends the input; resolves to an inline error message (or null on success). */
   onSend: (input: ComposerInput) => Promise<string | null>;
@@ -60,8 +59,6 @@ export function Composer({
   /** null hides the toggle: an Explore session runs its own `free` profile. */
   hitlProfile?: HitlProfile | null;
   onHitl?: (profile: HitlProfile) => void;
-  /** Opens the schedule dialog: a task can be run later, not only now. */
-  onSchedule?: () => void;
 }) {
   const [value, setValue] = useState(initialValue);
   const [dataDir, setDataDir] = useState<string | null>(null);
@@ -373,16 +370,6 @@ export function Composer({
                 >
                   <Icon name="folder" size={14} /> Данные
                 </button>
-                {onSchedule ? (
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={onSchedule}
-                    title="Запустить эту задачу по расписанию"
-                  >
-                    <Icon name="clock" size={14} /> Расписание
-                  </button>
-                ) : null}
               </>
             )}
           </div>

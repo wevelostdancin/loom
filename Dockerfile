@@ -32,9 +32,9 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /uvx /bin/
 # ARG NEXTFLOW_VERSION) and NXF_HOME is fixed (instead of ~/.nextflow) so the
 # framework lives at a predictable path shared by every runtime user.
 # Deployment shape (spec §2.1): the image cannot rebuild itself — it ships no
-# `scripts/update.sh` — so /system/version must report "docker", the banner
-# shows the host command instead of the update button and POST /system/update
-# answers 409. docker-compose.yml passes the same value in each service's
+# `scripts/update.sh` — so /system/version must report "docker" and `loom
+# update` refuses with the host command (`docker compose build && docker
+# compose up -d`). docker-compose.yml passes the same value in each service's
 # `environment:` block, where it takes precedence over a stale `.env`.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

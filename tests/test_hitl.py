@@ -86,7 +86,7 @@ def test_the_hitl_inbox_exposes_the_interaction_kind(tmp_path) -> None:
     store.set_pending("s1", "plan", json.dumps({"plan": "p"}))
     store.update_status("s1", "waiting_hitl")
 
-    items = inbox_items(store, config)
+    items = inbox_items(store)
 
     assert items[0]["interaction_type"] == "approval"
 
@@ -116,6 +116,6 @@ def test_the_hitl_inbox_kind_can_come_from_the_stored_content(tmp_path) -> None:
     store.set_pending("s3", "admission", json.dumps({"interaction_type": "correction"}))
     store.update_status("s3", "waiting_hitl")
 
-    items = inbox_items(store, config)
+    items = inbox_items(store)
 
     assert items[0]["interaction_type"] == "correction"

@@ -1,14 +1,11 @@
-"""Experiment design and data profiling on the agent's own surface.
+"""Data profiling on the agent's own surface.
 
-The on-demand assistant (loom/assistant) is a pair of bounded LLM calls wired
-to a button in the UI. That is exactly what a model needs to answer "design the
-experiment and run it" without a human opening the panel: these tools put the
-profiler and the design/interpretation calls into the session registry, so a
-text-only session can profile the data, draft a design and turn the draft into
-a run_plan proposal in one conversation.
+A model answering "what is in this dataset?" needs the same measurement a human
+sees in the intake panel: this tool puts the profiler into the session registry,
+so a text-only session can profile the data before any compute is spent.
 
 Everything here is read-only: the profiler writes nothing (no session, no
-artifact store) and the two LLM calls return structured drafts, never a plan.
+artifact store).
 """
 
 from __future__ import annotations
@@ -21,20 +18,15 @@ from typing import Any
 from pydantic import Field
 
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
-from loom.assistant.service import AssistantError, design_experiment, interpret_biology
 from loom.intake.profiling import profile_dataset
 
 __all__ = [
-    "DesignExperimentArgs",
     "DesignTools",
-    "InterpretResultsArgs",
     "ProfileDataArgs",
 ]
 
 #: Characters of the profile JSON the model sees (the report stays on disk).
 MAX_PROFILE_CHARS = 8_000
-#: Characters of the results context an interpretation may read.
-MAX_RESULTS_CHARS = 12_000
 
 
 class ProfileDataArgs(ToolArgs):
@@ -44,26 +36,8 @@ class ProfileDataArgs(ToolArgs):
     task: str = ""
 
 
-class DesignExperimentArgs(ToolArgs):
-    """One design request: hypothesis, assay and the pipeline it should feed."""
-
-    task: str = Field(min_length=1)
-    question: str = ""
-    pipeline: str = ""
-    data_dir: str = ""
-
-
-class InterpretResultsArgs(ToolArgs):
-    """One interpretation request over the evidence a run already produced."""
-
-    results: str = Field(min_length=1)
-    task: str = ""
-    pipeline: str = ""
-    verdict: dict[str, Any] | None = None
-
-
 class DesignTools:
-    """profile_data, design_experiment and interpret_results for one session."""
+    """profile_data for one session."""
 
     def __init__(
         self,
@@ -93,33 +67,6 @@ class DesignTools:
                 effect=ToolEffect.READ,
                 args_model=ProfileDataArgs,
                 run=self.profile_data,
-                parallel_safe=False,
-            )
-        )
-        registry.register(
-            ToolSpec(
-                name="design_experiment",
-                description=(
-                    "Draft an experimental design (hypothesis, groups, replicates, contrasts, "
-                    "controls, sequencing depth, randomization, confounders, risks) for a task, "
-                    "optionally against one registry pipeline. Returns a draft, never a run."
-                ),
-                effect=ToolEffect.READ,
-                args_model=DesignExperimentArgs,
-                run=self.design,
-                parallel_safe=False,
-            )
-        )
-        registry.register(
-            ToolSpec(
-                name="interpret_results",
-                description=(
-                    "Interpret the evidence a run produced (metrics, verdict, tables): "
-                    "separates observations from hypotheses and cites the evidence."
-                ),
-                effect=ToolEffect.READ,
-                args_model=InterpretResultsArgs,
-                run=self.interpret,
                 parallel_safe=False,
             )
         )
@@ -173,62 +120,4 @@ class DesignTools:
                 f"{payload['n_samples']} sample(s), {len(risks)} risk(s)"
             ),
             data=payload,
-        )
-
-    # -- design_experiment ---------------------------------------------------
-
-    def _pipeline(self, name: str) -> Any:
-        if not name or self._pipeline_lookup is None:
-            return None
-        try:
-            return self._pipeline_lookup(name)
-        except (KeyError, ValueError):
-            return None
-
-    def design(self, args: Mapping[str, Any]) -> ToolResult:
-        task = str(args.get("task") or "").strip()
-        if not task:
-            return ToolResult(ok=False, error="design_experiment: task is required")
-        pipeline_name = str(args.get("pipeline") or "").strip()
-        try:
-            design = design_experiment(
-                self._llm_factory(),
-                task=task,
-                pipeline=self._pipeline(pipeline_name),
-                data_dir=str(args.get("data_dir") or "") or None,
-                question=str(args.get("question") or "") or None,
-            )
-        except AssistantError as exc:
-            return ToolResult(ok=False, error=f"design_experiment: {exc}")
-        return ToolResult(
-            ok=True,
-            output=json.dumps(design, ensure_ascii=False, indent=2)[:MAX_PROFILE_CHARS],
-            summary=f"design_experiment: {design.get('design_type') or 'draft'}",
-            data={"design": design, "pipeline": pipeline_name or None},
-        )
-
-    # -- interpret_results ---------------------------------------------------
-
-    def interpret(self, args: Mapping[str, Any]) -> ToolResult:
-        results = str(args.get("results") or "").strip()
-        if not results:
-            return ToolResult(ok=False, error="interpret_results: results is required")
-        verdict = args.get("verdict")
-        try:
-            interpretation = interpret_biology(
-                self._llm_factory(),
-                task=str(args.get("task") or "") or "interpret the results",
-                pipeline_name=str(args.get("pipeline") or "") or None,
-                verdict=verdict if isinstance(verdict, Mapping) else None,
-                results_context=results[:MAX_RESULTS_CHARS],
-            )
-        except AssistantError as exc:
-            return ToolResult(ok=False, error=f"interpret_results: {exc}")
-        findings = interpretation.get("key_findings")
-        count = len(findings) if isinstance(findings, list) else 0
-        return ToolResult(
-            ok=True,
-            output=json.dumps(interpretation, ensure_ascii=False, indent=2)[:MAX_PROFILE_CHARS],
-            summary=f"interpret_results: {count} finding(s)",
-            data={"interpretation": interpretation},
         )

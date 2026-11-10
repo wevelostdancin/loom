@@ -1,19 +1,17 @@
 #!/usr/bin/env bash
-# Managed update pipeline (spec §2.2): preflight -> backup -> drain -> pull -> sync.
-#
-# Fail-closed: every step refuses with an instruction instead of guessing, and
-# nothing is touched before the preflight passes. Restarting is the caller's job
-# (scripts/loom-serve.sh or systemd); this script never merges or reboots.
+# Managed update pipeline (spec §2.2): preflight -> backup -> drain -> pull ->
+# sync -> webapp build. Fail-closed: every step refuses with an instruction
+# instead of guessing, and nothing is touched before the preflight passes.
+# Restarting is the caller's job (scripts/loom-serve.sh or systemd); this script
+# never merges or reboots.
 #
 # Usage: scripts/update.sh [--skip-drain]
-#   --skip-drain  the caller already drained (POST /system/update does that)
+#   --skip-drain  the server is not running (or was already drained)
 #
 # Environment: LOOM_DB_PATH (required: the live database — the script never
 # guesses one), LOOM_BACKUPS_DIR (default <artifact_root>/backups),
 # LOOM_ARTIFACT_ROOT, LOOM_URL (default http://127.0.0.1:8000) and LOOM_PYTHON
-# (interpreter for the inline helpers; the checkout's .venv is preferred).
-# `loom update` and POST /system/update pass LOOM_DB_PATH/LOOM_BACKUPS_DIR
-# themselves, absolute, from the configuration they run with.
+# (interpreter for the inline backup helper; the checkout's .venv is preferred).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,7 +35,7 @@ done
 # Fail closed before anything runs: without the path there is no database to
 # snapshot, and falling back to a default file would back up the wrong one.
 if [ -z "${LOOM_DB_PATH:-}" ]; then
-  echo "LOOM_DB_PATH is not set: point it at the live database, or run \`loom update\` (it passes the configured path)" >&2
+  echo "LOOM_DB_PATH is not set: point it at the live database (the server's configured LOOM_DB_PATH)" >&2
   exit 2
 fi
 
@@ -56,47 +54,114 @@ fail() {  # fail <step> <message>
   exit 1
 }
 
-# The pipeline helpers live in loom.server.update — one implementation, covered
-# by pytest. The inline snippets only run them and print the verdict for the
-# step markers (the server parses those markers into its response).
 run_python() {  # run_python <code> [args...]
   local code="$1"
   shift
-  PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -c "$code" "$@"
+  "$PYTHON_BIN" -c "$code" "$@"
 }
 
 # -- preflight: a clean checkout that can fast-forward -----------------------
 step preflight
-preflight_out="$(run_python '
-from pathlib import Path
-
-from loom.server.update import UpdateError, preflight
-
-try:
-    preflight(Path("."))
-except UpdateError as exc:
-    print(exc)
-    raise SystemExit(1)
-print("the checkout is clean and fast-forwardable")
-' 2>&1)" || fail preflight "$preflight_out"
+preflight() {
+  local status local_head remote_head merge_base
+  if ! git rev-parse --git-dir >/dev/null 2>&1; then
+    echo "$ROOT is not a git checkout: update manually (clone again)"
+    return 1
+  fi
+  if ! git remote get-url origin >/dev/null 2>&1; then
+    echo "$ROOT has no 'origin' remote: add it or update manually"
+    return 1
+  fi
+  if ! git symbolic-ref -q HEAD >/dev/null 2>&1; then
+    echo "HEAD is detached: check out a branch, then update manually"
+    return 1
+  fi
+  if ! status="$(git status --porcelain)"; then
+    echo "cannot read the working tree status: update manually"
+    return 1
+  fi
+  if [ -n "$status" ]; then
+    echo "the working tree has uncommitted changes: commit or stash them, then update manually (nothing was touched)"
+    return 1
+  fi
+  if ! git fetch --quiet --no-tags origin main >/dev/null 2>&1; then
+    echo "cannot fetch origin/main (network, credentials or a missing branch): update manually"
+    return 1
+  fi
+  local_head="$(git rev-parse HEAD)"
+  remote_head="$(git rev-parse FETCH_HEAD)"
+  if [ -z "$local_head" ] || [ -z "$remote_head" ]; then
+    echo "cannot resolve HEAD or origin/main: update manually"
+    return 1
+  fi
+  if [ "$local_head" = "$remote_head" ]; then
+    return 0
+  fi
+  merge_base="$(git merge-base HEAD FETCH_HEAD)" || merge_base=""
+  if [ "$merge_base" != "$local_head" ] && [ "$merge_base" != "$remote_head" ]; then
+    echo "the local branch and origin/main have diverged: update manually (this pipeline never merges or rebases)"
+    return 1
+  fi
+  return 0
+}
+preflight_out="$(preflight 2>&1)" || fail preflight "$preflight_out"
 printf '%s\n' "$preflight_out"
 step_ok preflight
 
 # -- backup: consistent SQLite snapshot, rotation keeps the last 5 -----------
 step backup
 backup_out="$(run_python '
+import json
+import sqlite3
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
-from loom.server.update import UpdateError, backup_sqlite
-
 db = Path(sys.argv[1])
-try:
-    target = backup_sqlite(db, Path(sys.argv[2]))
-except UpdateError as exc:
-    print(exc)
+backups_dir = Path(sys.argv[2])
+keep = 5
+
+if not db.is_file():
+    print(
+        f"no database at {db.resolve()}: point the update pipeline at the "
+        "database the server uses (LOOM_DB_PATH); nothing was updated"
+    )
     raise SystemExit(1)
-print(f"backup: {target}")
+
+stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+candidate = backups_dir / f"loom-{stamp}.db"
+index = 1
+while candidate.exists() or candidate.with_suffix(".meta").exists():
+    candidate = backups_dir / f"loom-{stamp}_{index}.db"
+    index += 1
+backups_dir.mkdir(parents=True, exist_ok=True)
+try:
+    source = sqlite3.connect(db, timeout=30.0)
+    try:
+        destination = sqlite3.connect(candidate)
+        try:
+            source.backup(destination)
+            destination.commit()
+            try:
+                row = destination.execute(
+                    "SELECT version FROM schema_version WHERE id = 1"
+                ).fetchone()
+            except sqlite3.Error:
+                row = None
+        finally:
+            destination.close()
+    finally:
+        source.close()
+except sqlite3.Error as exc:
+    print(f"cannot back up {db}: {exc}")
+    raise SystemExit(1)
+meta = {"schema_version": int(row[0]) if row is not None else None, "database": str(db)}
+candidate.with_suffix(".meta").write_text(json.dumps(meta, indent=2) + "\n")
+ordered = sorted(backups_dir.glob("loom-*.db"), key=lambda path: (path == candidate, path.name))
+for old in ordered[:-keep]:
+    old.unlink(missing_ok=True)
+    old.with_suffix(".meta").unlink(missing_ok=True)
+print(f"backup: {candidate}")
 ' "$LOOM_DB_PATH" "$LOOM_BACKUPS_DIR" 2>&1)" || fail backup "$backup_out"
 printf '%s\n' "$backup_out"
 step_ok backup
@@ -134,5 +199,27 @@ if ! sync_out="$(uv sync --frozen 2>&1)"; then
 fi
 printf '%s\n' "$sync_out"
 step_ok sync
+
+# -- webapp: the SPA the server serves is built from the new code -----------
+step webapp
+if [ ! -f webapp/package.json ]; then
+  fail webapp "webapp/package.json is missing: this checkout has no SPA to build"
+fi
+if ! command -v npm >/dev/null 2>&1; then
+  fail webapp "npm is not installed: install Node.js and re-run"
+fi
+if ! webapp_out="$(cd webapp && { npm ci --no-audit --no-fund && npm run build; } 2>&1)"; then
+  fail webapp "the webapp build failed: $webapp_out"
+fi
+printf '%s\n' "$webapp_out"
+step_ok webapp
+
+# -- verify: the server has a built SPA to serve ---------------------------
+step webapp-dist
+if [ ! -f webapp/dist/index.html ]; then
+  fail webapp-dist "webapp/dist/index.html is missing after the build: the server would serve no UI"
+fi
+printf 'webapp/dist is present\n'
+step_ok webapp-dist
 
 printf 'update complete: restart the server (scripts/loom-serve.sh or systemd)\n'

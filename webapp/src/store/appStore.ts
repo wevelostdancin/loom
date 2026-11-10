@@ -22,16 +22,12 @@ import type {
   Pending,
   PilotStatus,
   RunMode,
-  Schedule,
-  ScheduleInput,
   SessionDetail,
   SessionEvent,
   SessionStatus,
   SessionSummary,
   TabKey,
   TodoItem,
-  UpdateResult,
-  UpdateStep,
 } from "../api/types";
 import { appendDraft, resetDraft } from "../lib/draft";
 import { agentModeRequest, tabForSession } from "../lib/mode";
@@ -79,38 +75,6 @@ function storedNumber(key: string, fallback: number, min: number, max: number): 
   }
 }
 
-/**
- * Update banner state.
- *
- * The server answers `/system/update-check`; a managed update then runs
- * `scripts/update.sh`, streams its steps back and restarts the process. Docker
- * deploys cannot restart themselves (`uiSupported: false`), so the banner shows
- * the host command instead of the button.
- */
-export interface UpdateState {
-  available: boolean;
-  behindCount: number;
-  remoteDate: string | null;
-  uiSupported: boolean;
-  running: boolean;
-  /** The server accepted the update and is restarting; the page reloads itself. */
-  restarting: boolean;
-  steps: UpdateStep[];
-  /** Failure text from the server (dirty tree, diverged branch) with instructions. */
-  error: string | null;
-}
-
-const NO_UPDATE: UpdateState = {
-  available: false,
-  behindCount: 0,
-  remoteDate: null,
-  uiSupported: true,
-  running: false,
-  restarting: false,
-  steps: [],
-  error: null,
-};
-
 export interface AppState {
   booted: boolean;
   auth: AuthMe | null;
@@ -148,10 +112,6 @@ export interface AppState {
   goal: Goal | null;
   /** Agent-written checklist (`todo_write`); read-only checkboxes in the UI. */
   todos: TodoItem[];
-  /** Scheduled runs; managed from the settings section. */
-  schedules: Schedule[];
-  /** Update banner: one check when the shell opens, then every six hours. */
-  update: UpdateState;
 }
 
 const initial: AppState = {
@@ -187,8 +147,6 @@ const initial: AppState = {
   steerQueued: 0,
   goal: null,
   todos: [],
-  schedules: [],
-  update: NO_UPDATE,
 };
 
 let state: AppState = initial;
@@ -346,13 +304,6 @@ let listGeneration = 0;
 /** Page size for the session browser; "load more" appends the next page. */
 const SESSIONS_PAGE_SIZE = 60;
 
-/** How long the restarted server may stay down before the reload gives up. */
-const RESTART_GRACE_MS = 1500;
-const RESTART_PROBE_MS = 1000;
-const RESTART_PROBES = 60;
-
-const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-
 const BOOTSTRAP_PREFIX = "#token=";
 
 /** Read ``#token=…`` once, clear it from the address bar, and return the value.
@@ -366,28 +317,6 @@ function takeBootstrapToken(): string | null {
   const token = safeDecode(hash.slice(BOOTSTRAP_PREFIX.length));
   window.history.replaceState(null, "", window.location.pathname + window.location.search);
   return token || null;
-}
-
-/** Poll `/health` until the updated server answers, then reload the page. */
-async function awaitRestart(): Promise<void> {
-  // The old process keeps answering for a moment after the update returns.
-  await wait(RESTART_GRACE_MS);
-  for (let attempt = 0; attempt < RESTART_PROBES; attempt += 1) {
-    try {
-      await api.health();
-      window.location.reload();
-      return;
-    } catch {
-      await wait(RESTART_PROBE_MS);
-    }
-  }
-  set((previous) => ({
-    update: {
-      ...previous.update,
-      restarting: false,
-      error: "Сервер не ответил после перезапуска — обновите страницу вручную.",
-    },
-  }));
 }
 
 /** Fetch everything the shell needs once access is granted. */
@@ -452,7 +381,7 @@ export const actions = {
       set({ auth, booted: true });
       // The open-mode card waits for "Продолжить": the server already accepts
       // loopback requests, so no shell data is fetched behind a sign-in
-      // screen (only the App-level update check and inbox stream run).
+      // screen (only the App-level inbox stream runs).
       if (authMode(auth) !== "session") return;
       await actions.refreshSessions();
       void actions.refreshInbox();
@@ -1102,9 +1031,9 @@ export const actions = {
     }
   },
 
-  // -- goal / todos / schedules (Task 6) ----------------------------------
-  // Mutations return an error message (or null) so the bar and the settings
-  // section can show it inline at the point of action — never as a toast.
+  // -- goal / todos (Task 6) ---------------------------------------------
+  // Mutations return an error message (or null) so the bar can show it inline
+  // at the point of action — never as a toast.
 
   async refreshGoal(): Promise<void> {
     const sessionId = getState().currentId;
@@ -1154,96 +1083,6 @@ export const actions = {
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
     }
-  },
-
-  async refreshSchedules(): Promise<void> {
-    try {
-      set({ schedules: await api.schedules() });
-    } catch {
-      // The settings section keeps the last known list; a failed create/delete
-      // reports through its own inline error.
-    }
-  },
-
-  async createSchedule(input: ScheduleInput): Promise<string | null> {
-    try {
-      await api.createSchedule(input);
-      await actions.refreshSchedules();
-      return null;
-    } catch (error) {
-      return error instanceof Error ? error.message : String(error);
-    }
-  },
-
-  async deleteSchedule(id: string): Promise<string | null> {
-    try {
-      await api.deleteSchedule(id);
-      set((previous) => ({ schedules: previous.schedules.filter((item) => item.id !== id) }));
-      return null;
-    } catch (error) {
-      return error instanceof Error ? error.message : String(error);
-    }
-  },
-
-  // -- system update (Task 6) ---------------------------------------------
-  // One check on open and every six hours; a failure is silent (an old server
-  // without `/system/*` must not nag), while a failed *update* is shown in the
-  // dialog with the instruction the server sent.
-
-  async refreshUpdateCheck(): Promise<void> {
-    try {
-      const check = await api.updateCheck();
-      set((previous) => ({
-        update: {
-          ...previous.update,
-          available: check.update_available,
-          behindCount: check.behind_count,
-          remoteDate: check.remote_date,
-          uiSupported: check.ui_update_supported,
-        },
-      }));
-    } catch {
-      // No banner: the endpoint may predate this SPA.
-    }
-  },
-
-  /** Run the managed update, then wait for the restart and reload the SPA. */
-  async startUpdate(): Promise<void> {
-    if (getState().update.running) return;
-    set((previous) => ({
-      update: {
-        ...previous.update,
-        running: true,
-        restarting: false,
-        steps: [],
-        error: null,
-      },
-    }));
-    let result: UpdateResult;
-    try {
-      result = await api.runUpdate();
-    } catch (error) {
-      // The process may die before it can answer (a restart raced the response).
-      set((previous) => ({
-        update: {
-          ...previous.update,
-          running: false,
-          error: error instanceof Error ? error.message : String(error),
-        },
-      }));
-      return;
-    }
-    set((previous) => ({
-      update: {
-        ...previous.update,
-        running: false,
-        restarting: result.ok,
-        steps: result.steps,
-        error: result.error,
-      },
-    }));
-    if (!result.ok) return;
-    await awaitRestart();
   },
 
   async refreshReady(): Promise<void> {

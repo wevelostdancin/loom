@@ -29,7 +29,6 @@ export function Rail({
   live,
   onOpenSettings,
   inboxCount,
-  overdueCount,
 }: {
   view: ShellView;
   onView: (view: ShellView) => void;
@@ -38,7 +37,6 @@ export function Rail({
   live: boolean;
   onOpenSettings: () => void;
   inboxCount: number;
-  overdueCount: number;
 }) {
   return (
     <nav className="rail" aria-label="Основная навигация">
@@ -54,9 +52,7 @@ export function Rail({
         >
           <Icon name={item.icon} size={18} />
           {item.view === "inbox" && inboxCount > 0 ? (
-            <span className="rail-badge" data-overdue={overdueCount > 0 || undefined}>
-              {inboxCount}
-            </span>
+            <span className="rail-badge">{inboxCount}</span>
           ) : null}
         </button>
       ))}

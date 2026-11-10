@@ -27,9 +27,9 @@ services:
     environment:
       - LOOM_ARTIFACT_ROOT=/data/runs
       # The container cannot rebuild itself (the image ships no
-      # scripts/update.sh): /system/version reports "docker" and the banner
-      # shows the host command instead of the button. This block wins over
-      # `.env`, where a stale LOOM_DEPLOY=native would re-enable the button.
+      # scripts/update.sh): /system/version reports "docker" and `loom update`
+      # refuses with the host `docker compose build` command. This block wins
+      # over `.env`, where a stale LOOM_DEPLOY=native would claim otherwise.
       - LOOM_DEPLOY=docker
       # Nextflow intermediates on the shared volume: a container restart must
       # find the run markers and attach via -resume instead of starting over.

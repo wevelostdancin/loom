@@ -20,20 +20,18 @@ import type {
   PipelineListResponse,
   PipelineMutationResult,
   PipelineRequestInput,
+  PromotionListResponse,
   PipelineRequestResult,
   PilotStatus,
   PauseResult,
   RewindResult,
   SteerResult,
   RetentionManifest,
-  Schedule,
-  ScheduleInput,
   SessionDetail,
   SessionFactsResponse,
   SessionTopicView,
   DataListing,
   DataRoot,
-  ShareLink,
   SessionListResponse,
   SessionState,
   SessionStatus,
@@ -48,8 +46,6 @@ import type {
   TopicEntitiesResponse,
   TopicListResponse,
   TopicView,
-  UpdateCheck,
-  UpdateResult,
   Verdict,
 } from "./types";
 
@@ -126,15 +122,6 @@ export const api = {
     }),
 
   logout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),
-
-  /** Update check the banner reads: one call on open, then every six hours. */
-  updateCheck: () => request<UpdateCheck>("/system/update-check"),
-
-  /** Runs the managed update (`scripts/update.sh`); the server restarts after it. */
-  runUpdate: () => request<UpdateResult>("/system/update", { method: "POST" }),
-
-  /** Liveness probe: polled while the updated server restarts. */
-  health: () => request<{ status: string }>("/health"),
 
   sessions: (params: SessionQuery = {}) =>
     request<SessionListResponse>(`/sessions${query({ ...params })}`),
@@ -233,20 +220,6 @@ export const api = {
     request<PipelineEstimate>("/pipelines/" + encodeURIComponent(name) + "/estimate"),
 
   demo: () => request<{ session_id: string }>("/demo", { method: "POST" }),
-
-  createShare: (id: string, ttlDays = 0) =>
-    request<{ token: string; url_path: string; expires_at: string; ttl_days: number }>(
-      "/sessions/" + encodeURIComponent(id) + "/share",
-      { method: "POST", body: JSON.stringify({ ttl_days: ttlDays }) },
-    ),
-
-  shares: (id: string) =>
-    request<{ items: ShareLink[] }>("/sessions/" + encodeURIComponent(id) + "/shares"),
-
-  revokeShares: (id: string) =>
-    request<{ revoked: number }>("/sessions/" + encodeURIComponent(id) + "/shares", {
-      method: "DELETE",
-    }),
 
   exportUrl: (id: string) => "/sessions/" + encodeURIComponent(id) + "/export",
 
@@ -374,11 +347,22 @@ export const api = {
   sessionFacts: (id: string) =>
     request<SessionFactsResponse>(`/sessions/${encodeURIComponent(id)}/facts`),
 
+  /** Promotions of one session waiting for a human decision. */
+  promotions: (sessionId: string, status = "pending") =>
+    request<PromotionListResponse>(`/corpus/promotions${query({ session_id: sessionId, status })}`),
+
+  /** Approve one promotion: writes the skill/manifest and its provenance. */
+  approvePromotion: (proposalId: string) =>
+    request<{ proposal_id: string; status: string; target: string; target_path: string }>(
+      `/corpus/promote/${encodeURIComponent(proposalId)}/approve`,
+      { method: "POST" },
+    ),
+
   /** The rendered research report of an Explore session (markdown text). */
   researchReport: (id: string) =>
     request<string>(`/sessions/${encodeURIComponent(id)}/report/research`),
 
-  // -- goal / todos / schedules (Task 6) ----------------------------------
+  // -- goal / todos (Task 6) ---------------------------------------------
 
   goal: (id: string) => request<Goal | null>(`/sessions/${encodeURIComponent(id)}/goal`),
 
@@ -394,14 +378,6 @@ export const api = {
     }),
 
   todos: (id: string) => request<TodosResponse>(`/sessions/${encodeURIComponent(id)}/todos`),
-
-  schedules: async () => (await request<{ items: Schedule[] }>("/schedules")).items,
-
-  createSchedule: (body: ScheduleInput) =>
-    request<Schedule>("/schedules", { method: "POST", body: JSON.stringify(body) }),
-
-  deleteSchedule: (id: string) =>
-    request<{ ok: true }>("/schedules/" + encodeURIComponent(id), { method: "DELETE" }),
 };
 
 export type { SessionSummary };

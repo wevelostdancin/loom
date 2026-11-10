@@ -934,10 +934,6 @@ textarea::placeholder {
   text-align: center;
 }
 
-.rail-badge[data-overdue="true"] {
-  background: var(--loom-error);
-}
-
 .rail-btn {
   position: relative;
 }
@@ -1216,10 +1212,6 @@ textarea::placeholder {
   background: var(--loom-bg-l1);
 }
 
-.inbox-row[data-escalation="overdue"] {
-  border-color: var(--loom-error);
-}
-
 .inbox-main {
   flex: 1;
   min-width: 0;
@@ -1267,39 +1259,6 @@ textarea::placeholder {
   color: var(--loom-label-caption);
   font-size: var(--loom-fs-caption);
   line-height: 1.5;
-}
-
-.share-result {
-  margin-top: 12px;
-  padding: 12px;
-  border: var(--loom-hairline) solid var(--loom-border-1);
-  border-radius: var(--loom-r-md);
-  background: var(--loom-bg-l2);
-}
-
-.share-url {
-  overflow-wrap: anywhere;
-  font-size: var(--loom-fs-caption);
-}
-
-.share-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 8px;
-}
-
-.share-list {
-  margin-top: 16px;
-}
-
-.share-row {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 4px 0;
-  font-size: var(--loom-fs-caption);
-  color: var(--loom-label-2);
 }
 
 .settings-row select {
@@ -1460,101 +1419,4 @@ textarea::placeholder {
 }
 .welcome-status-more {
   color: var(--loom-label-3);
-}
-
-/* Update banner: a deploy that can update itself says so above the content. */
-.update-banner {
-  display: flex;
-  flex: 0 0 auto;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 20px;
-  border-bottom: var(--loom-hairline) solid var(--loom-border-1);
-  background: var(--loom-warn-weak);
-  color: var(--loom-label-1);
-  font-size: var(--loom-fs-caption);
-}
-
-.update-banner > svg {
-  flex: none;
-  color: var(--loom-warn-text);
-}
-
-.update-banner-text {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-/* One primary action: 44px tall so it is a touch target, not a link. */
-.update-banner-action {
-  flex: none;
-  min-height: 44px;
-  padding: 0 16px;
-}
-
-.update-banner-hint {
-  flex: 1 1 100%;
-  color: var(--loom-label-2);
-}
-
-.update-banner-hint code {
-  font-family: var(--loom-font-code);
-  color: var(--loom-label-1);
-}
-
-.dialog-update {
-  width: min(720px, calc(100vw - 32px));
-}
-
-.update-steps {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.update-step {
-  padding: 8px 10px;
-  border: var(--loom-hairline) solid var(--loom-border-1);
-  border-radius: var(--loom-r-sm);
-}
-
-.update-step-name {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--loom-fs-caption);
-  font-weight: 600;
-  color: var(--loom-label-1);
-}
-
-.update-step[data-ok="true"] .update-step-name svg {
-  color: var(--loom-success);
-}
-
-.update-step[data-ok="false"] .update-step-name svg {
-  color: var(--loom-error);
-}
-
-.update-step-log {
-  margin: 6px 0 0;
-  max-height: 160px;
-  overflow: auto;
-  color: var(--loom-label-2);
-  font-family: var(--loom-font-code);
-  font-size: var(--loom-fs-micro);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.update-error {
-  margin-top: 12px;
-}
-
-.update-restarting {
-  margin-top: 12px;
-  color: var(--loom-label-2);
 }

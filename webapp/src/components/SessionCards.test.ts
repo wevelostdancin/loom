@@ -20,7 +20,6 @@ function notice(
     content: { job_id: jobId, command: "sleep 30", exit_code: exitCode },
     waiting_since: null,
     age_hours: 0,
-    escalation: "ok",
     ...overrides,
   };
 }

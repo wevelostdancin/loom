@@ -183,15 +183,6 @@ class LoomConfig:
     #: a dry-run manifest first; shared/held runs are never candidates.
     retention_days: int = 30
 
-    #: Lifetime of a read-only share link (days).
-    share_ttl_days: int = 7
-
-    #: HITL inbox escalation: remind after N hours, flag overdue after M.
-    hitl_reminder_hours: float = 2.0
-    hitl_timeout_hours: float = 24.0
-    #: Auto-cancel a waiting run after N hours (0/None disables). Off by
-    #: default: dropping a run is a human decision unless explicitly configured.
-    hitl_auto_cancel_hours: float | None = None
     #: Explore's opt-in gate for ``run_plan`` (spec §5.2): off by default, so
     #: the free profile runs a plan without a forced question; ``true`` restores
     #: the operator gate for conservative deployments.
@@ -307,8 +298,6 @@ class LoomConfig:
     #: The shipped image sets ``LOOM_DEPLOY=docker`` and docker-compose.yml
     #: passes it to every service; any other container must set it itself.
     deploy_kind: str = "native"
-    #: How long ``/system/update-check`` caches its git probe (seconds).
-    update_check_interval_s: int = 21600
     #: How long ``POST /system/drain`` waits for active runs before cancelling
     #: them through the normal cancel path (spec §2.2.3).
     drain_timeout_s: int = 300
@@ -425,19 +414,6 @@ class LoomConfig:
         env_retention = os.getenv("LOOM_RETENTION_DAYS")
         if env_retention:
             self.retention_days = int(env_retention)
-        env_share_ttl = os.getenv("LOOM_SHARE_TTL_DAYS")
-        if env_share_ttl:
-            self.share_ttl_days = int(env_share_ttl)
-        env_hitl_reminder = os.getenv("LOOM_HITL_REMINDER_HOURS")
-        if env_hitl_reminder:
-            self.hitl_reminder_hours = float(env_hitl_reminder)
-        env_hitl_timeout = os.getenv("LOOM_HITL_TIMEOUT_HOURS")
-        if env_hitl_timeout:
-            self.hitl_timeout_hours = float(env_hitl_timeout)
-        env_hitl_cancel = os.getenv("LOOM_HITL_AUTO_CANCEL_HOURS")
-        if env_hitl_cancel is not None:
-            value = float(env_hitl_cancel)
-            self.hitl_auto_cancel_hours = value if value > 0 else None
         env_explore_approval = os.getenv("LOOM_EXPLORE_REQUIRE_APPROVAL")
         if env_explore_approval is not None:
             self.explore_requires_pipeline_approval = env_explore_approval.strip().lower() in {
@@ -592,9 +568,6 @@ class LoomConfig:
             if deploy_kind not in {"native", "docker"}:
                 raise ValueError(f"LOOM_DEPLOY must be 'native' or 'docker', got {env_deploy!r}")
             self.deploy_kind = deploy_kind
-        env_update_interval = os.getenv("LOOM_UPDATE_CHECK_INTERVAL_S")
-        if env_update_interval:
-            self.update_check_interval_s = int(env_update_interval)
         env_drain_timeout = os.getenv("LOOM_DRAIN_TIMEOUT_S")
         if env_drain_timeout:
             self.drain_timeout_s = int(env_drain_timeout)
@@ -651,10 +624,6 @@ class LoomConfig:
             "actor": self.actor,
             "data_roots": list(self.data_roots),
             "retention_days": self.retention_days,
-            "share_ttl_days": self.share_ttl_days,
-            "hitl_reminder_hours": self.hitl_reminder_hours,
-            "hitl_timeout_hours": self.hitl_timeout_hours,
-            "hitl_auto_cancel_hours": self.hitl_auto_cancel_hours,
             "explore_requires_pipeline_approval": self.explore_requires_pipeline_approval,
             "disk_budget_mb": self.disk_budget_mb,
             "download_limit_mb": self.download_limit_mb,

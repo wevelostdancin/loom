@@ -6,7 +6,6 @@ import { api, artifactPath } from "../api/client";
 import type { ArtifactItem, SessionSummary, Verdict } from "../api/types";
 import { MODE_FULL_LABEL, modeOf } from "../lib/mode";
 import { Icon } from "../components/Icons";
-import { ShareDialog } from "../components/ShareDialog";
 import type { AppState } from "../store/appStore";
 import { Button, buttonClassName } from "../ui/Button";
 import { EmptyState } from "../ui/EmptyState";
@@ -29,7 +28,6 @@ type HeadingProps = ComponentProps<"h2"> & ExtraProps;
 export function ReportView({ state, onReload }: { state: AppState; onReload: () => void }) {
   const [copyState, setCopyState] = useState<CopyState>("idle");
   const [sectionCopy, setSectionCopy] = useState<{ id: string; ok: boolean } | null>(null);
-  const [shareOpen, setShareOpen] = useState(false);
   const report = state.report;
   const sessionId = state.current?.session.session_id ?? null;
   const hasReport = state.current?.session.has_report ?? false;
@@ -162,12 +160,6 @@ export function ReportView({ state, onReload }: { state: AppState; onReload: () 
               </a>
             ) : null}
 
-            {sessionId ? (
-              <Button variant="ghost" size="sm" onClick={() => setShareOpen(true)}>
-                <Icon name="share" size={14} />
-                Поделиться
-              </Button>
-            ) : null}
             {downloadHref ? (
               <a
                 className={buttonClassName({ variant: "ghost", size: "sm" })}
@@ -271,9 +263,6 @@ export function ReportView({ state, onReload }: { state: AppState; onReload: () 
           />
         )}
       </div>
-      {shareOpen && sessionId ? (
-        <ShareDialog sessionId={sessionId} onClose={() => setShareOpen(false)} />
-      ) : null}
     </section>
   );
 }

@@ -25,7 +25,6 @@ import type {
   SessionEvent,
   SessionSummary,
   TopicSummary,
-  UpdateStep,
 } from "../../../src/api/types";
 
 export const DONE_ID = "demo-done-0001";
@@ -117,7 +116,7 @@ const SKILLS = [
   },
 ];
 
-/** Goal / todos / schedules (Task 6): small enough to inline like skills. */
+/** Goal / todos (Task 6): small enough to inline like skills. */
 const GOAL = {
   id: "goal-1",
   objective: "Собрать rnaseq-отчёт по 12 образцам",
@@ -132,30 +131,9 @@ const TODOS = {
     { text: "Проверить отчёт перед отправкой", status: "pending" },
   ],
 };
-const SCHEDULES = [
-  {
-    id: "sch-1",
-    kind: "every",
-    at: null,
-    every_minutes: 30,
-    task_text: "Проверять новые FASTQ во входящих",
-    next_run_at: "2026-11-07T18:00:00Z",
-    created_at: "2026-11-07T09:00:00Z",
-  },
-  {
-    id: "sch-2",
-    kind: "at",
-    at: "2026-11-08T09:30:00Z",
-    every_minutes: null,
-    task_text: "Утренний обзор результатов",
-    next_run_at: "2026-11-08T09:30:00Z",
-    created_at: "2026-11-07T09:00:00Z",
-  },
-];
-
 /** Paths the SPA owns; everything else is a static asset. */
 const API_PATH =
-  /^\/(auth|sessions|corpus|pipelines|batches|batch|settings|health|ready|metrics|skills|schedules|system)\b/;
+  /^\/(auth|sessions|corpus|pipelines|batches|batch|settings|health|ready|metrics|skills)\b/;
 
 const BATCH_ID = data.batches[0]?.batch_id ?? "batch-7f21";
 
@@ -253,14 +231,6 @@ export async function stubApi(
     conversation?: boolean;
     /** Adds a finished Explore session (research panes) to the fixtures. */
     explore?: boolean;
-    /** Update banner scene: what `GET /system/update-check` and `POST /system/update` answer. */
-    update?: {
-      available?: boolean;
-      behindCount?: number;
-      remoteDate?: string | null;
-      supported?: boolean;
-      result?: { ok: boolean; steps: UpdateStep[]; error: string | null };
-    };
   } = {},
 ): Promise<Stub> {
   const unhandled: string[] = [];
@@ -308,29 +278,6 @@ export async function stubApi(
       });
     }
     if (pathname === "/health") return json(route, { status: "ok" });
-    if (pathname === "/system/update-check") {
-      return json(route, {
-        update_available: options.update?.available ?? false,
-        behind_count: options.update?.behindCount ?? 0,
-        remote_date: options.update?.remoteDate ?? null,
-        ui_update_supported: options.update?.supported ?? true,
-      });
-    }
-    if (pathname === "/system/update") {
-      return json(
-        route,
-        options.update?.result ?? {
-          ok: true,
-          steps: [
-            { name: "preflight", ok: true, log: "рабочее дерево чистое" },
-            { name: "backup", ok: true, log: "loom-20261109-120000.db" },
-            { name: "pull", ok: true, log: "origin/main: 3 коммита" },
-            { name: "sync", ok: true, log: "uv sync --frozen" },
-          ],
-          error: null,
-        },
-      );
-    }
     if (pathname.startsWith("/settings/llm")) {
       // The settings dialog reads the provider on open; save/test answer with
       // the same view so the scene never depends on a provider being reachable.
@@ -397,6 +344,10 @@ export async function stubApi(
       }
       return json(route, { topics: data.topics });
     }
+    if (pathname === "/corpus/promotions") {
+      // The approval queue of the Explore session panel: no proposals in scenes.
+      return json(route, { items: [] });
+    }
     const corpus = /^\/corpus\/topics\/([^/]+)\/entities$/.exec(pathname);
     if (corpus) {
       const topicId = decodeURIComponent(corpus[1] ?? "");
@@ -407,11 +358,6 @@ export async function stubApi(
       return json(route, { topic_id: topicId, entities });
     }
 
-    if (pathname === "/schedules") {
-      if (method === "POST") return json(route, { ...SCHEDULES[0], id: "sch-new" }, 201);
-      return json(route, { items: SCHEDULES });
-    }
-    if (pathname.startsWith("/schedules/")) return json(route, { ok: true });
     // Two-segment session routes the leaf regex below cannot see.
     if (pathname.endsWith("/goal/close")) return json(route, { phase: "complete" });
     if (pathname.endsWith("/report/research")) {

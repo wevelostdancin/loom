@@ -11,14 +11,11 @@ import { InspectorPanel } from "./components/InspectorPanel";
 import { Icon } from "./components/Icons";
 import { MobileNav } from "./components/MobileNav";
 import { Rail, type ShellView } from "./components/Rail";
-import { ScheduleDialog } from "./components/ScheduleDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { Toasts } from "./components/Toasts";
 import { Transcript } from "./components/Transcript";
-import { UpdateBanner } from "./components/UpdateBanner";
-import { UpdateDialog } from "./components/UpdateDialog";
 import { ChainBar } from "./components/transcript/ChainBar";
 import { SessionTimeline } from "./components/transcript/SessionTimeline";
 import { activeNode, foldEvents } from "./lib/events";
@@ -172,7 +169,6 @@ export function App() {
   const [theme, setTheme] = useTheme();
   const [view, setView] = useState<ShellView>("sessions");
   const [settings, setSettings] = useState(false);
-  const [scheduleOpen, setScheduleOpen] = useState(false);
   const [shortcuts, setShortcuts] = useState(false);
   const [sending, setSending] = useState(false);
   const [answering, setAnswering] = useState(false);
@@ -185,7 +181,6 @@ export function App() {
   const [seedKey, setSeedKey] = useState(0);
   const [announcement, setAnnouncement] = useState("");
   const [confirmStop, setConfirmStop] = useState(false);
-  const [updateOpen, setUpdateOpen] = useState(false);
   // Filled by Transcript while the log is mounted; the header chip calls it.
   const transcriptJump = useRef<(() => void) | null>(null);
 
@@ -213,15 +208,6 @@ export function App() {
       stop();
       window.clearInterval(timer);
     };
-  }, [unlocked]);
-
-  // Update check: once when the shell opens, then every six hours. A failed
-  // check is silent — an older server has no `/system/*` and shows no banner.
-  useEffect(() => {
-    if (!unlocked) return;
-    void actions.refreshUpdateCheck();
-    const timer = window.setInterval(() => void actions.refreshUpdateCheck(), 6 * 60 * 60 * 1000);
-    return () => window.clearInterval(timer);
   }, [unlocked]);
 
   useEffect(() => {
@@ -350,13 +336,6 @@ export function App() {
   const navigate = (next: ShellView) => {
     setView(next);
     actions.toggleSidebar(false);
-  };
-
-  // One button: the dialog is the receipt (steps, logs, the restart), so it
-  // opens before the request leaves and stays open if the update fails.
-  const startUpdate = () => {
-    setUpdateOpen(true);
-    void actions.startUpdate();
   };
 
   const send = async (input: ComposerInput): Promise<string | null> => {
@@ -516,14 +495,6 @@ export function App() {
         run: () => setTheme(theme === "dark" ? "light" : "dark"),
       },
       {
-        id: "schedule",
-        group: "Действия",
-        label: "Запуск по расписанию",
-        icon: "clock",
-        run: () => setScheduleOpen(true),
-      },
-
-      {
         id: "settings",
         group: "Настройки",
         label: "Настройки",
@@ -652,13 +623,7 @@ export function App() {
           </div>
         </div>
       ) : (
-        <Composer
-          onSend={send}
-          busy={sending}
-          hitlProfile={activeHitl}
-          onHitl={changeHitl}
-          onSchedule={() => setScheduleOpen(true)}
-        />
+        <Composer onSend={send} busy={sending} hitlProfile={activeHitl} onHitl={changeHitl} />
       )
     ) : null;
 
@@ -668,8 +633,6 @@ export function App() {
         <InboxView
           items={state.inbox}
           loading={state.inboxLoading}
-          reminderHours={state.pilot?.hitl_reminder_hours ?? 2}
-          timeoutHours={state.pilot?.hitl_timeout_hours ?? 24}
           onOpen={(id) => {
             setView("sessions");
             void actions.openSession(id);
@@ -793,7 +756,6 @@ export function App() {
         live={state.connected}
         onOpenSettings={openSettings}
         inboxCount={state.inbox.length}
-        overdueCount={state.inbox.filter((item) => item.escalation === "overdue").length}
       />
       {overlay && state.sidebarOpen ? (
         <button
@@ -859,7 +821,6 @@ export function App() {
           phase={phase}
           pending={Boolean(fold.pending)}
         />
-        <UpdateBanner update={state.update} onUpdate={startUpdate} />
         {fold.chain ? (
           <ChainBar
             label="План"
@@ -901,10 +862,6 @@ export function App() {
       />
       <ShortcutsDialog open={shortcuts} onClose={() => setShortcuts(false)} />
 
-      {scheduleOpen ? <ScheduleDialog open onClose={() => setScheduleOpen(false)} /> : null}
-      {updateOpen ? (
-        <UpdateDialog update={state.update} onClose={() => setUpdateOpen(false)} />
-      ) : null}
       {settings ? (
         <SettingsDialog
           state={state}

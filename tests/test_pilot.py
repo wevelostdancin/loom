@@ -1,4 +1,4 @@
-"""Pilot-mode contracts: data roots, modes, shares, inbox, retention, export, demo."""
+"""Pilot-mode contracts: data roots, modes, inbox, retention, export, demo."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ import loom.server.api as api_module
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.pilot import (
     browse,
-    enforce_hitl_timeouts,
     validate_analysis_inputs,
     validate_data_dir,
 )
@@ -201,48 +200,13 @@ follow_up: null
     assert "expected_results.de_genes" in rejected.json()["detail"]
 
 
-def test_share_link_is_read_only_and_expires(pilot_app) -> None:
-    app, _ = pilot_app
-    client = TestClient(app)
-    session_id = client.post("/sessions", json={"task_text": "share me"}).json()["session_id"]
-    key = app.state.artifacts.put_bytes(session_id, "report.md", b"# Report body")
-    app.state.store.add_artifact(session_id, "report", key)
-    app.state.store.save_verdict(session_id, "reproduced", "{}", 0)
-
-    created = client.post(f"/sessions/{session_id}/share", json={"ttl_days": 7})
-    assert created.status_code == 201
-    payload = created.json()
-    assert payload["url_path"].startswith("/share/")
-    assert len(payload["token"]) >= 32
-
-    page = client.get(payload["url_path"])
-    assert page.status_code == 200
-    assert "Report body" in page.text
-    assert "noindex" in page.headers.get("x-robots-tag", "")
-    assert payload["token"] not in page.text
-
-    markdown = client.get(f"{payload['url_path']}/report.md")
-    assert markdown.status_code == 200
-    assert markdown.text == "# Report body"
-
-    # Expired and unknown tokens are indistinguishable 404s.
-    assert client.get("/share/unknown-token").status_code == 404
-
-
-def test_retention_manifest_protects_shared_and_held(pilot_app) -> None:
+def test_retention_manifest_protects_held_runs(pilot_app) -> None:
     app, _ = pilot_app
     client = TestClient(app)
     session_id = client.post("/sessions", json={"task_text": "old run"}).json()["session_id"]
     app.state.artifacts.put_bytes(session_id, "report.md", b"# old")
     _age_session(app, session_id, status="done")
 
-    shared = client.post(f"/sessions/{session_id}/share", json={"ttl_days": 7}).json()
-    manifest = client.get("/retention?older_than_days=1").json()
-    item = next(row for row in manifest["items"] if row["session_id"] == session_id)
-    assert item["protected"] is True
-    assert item["reasons"] == ["active_share_link"]
-
-    client.delete(f"/sessions/{session_id}/shares")
     client.post(f"/sessions/{session_id}/hold", json={"held": True})
     manifest = client.get("/retention?older_than_days=1").json()
     item = next(row for row in manifest["items"] if row["session_id"] == session_id)
@@ -260,10 +224,9 @@ def test_retention_manifest_protects_shared_and_held(pilot_app) -> None:
     ).json()
     assert applied["deleted"] == [session_id]
     assert client.get(f"/sessions/{session_id}").status_code == 404
-    assert client.get(shared["url_path"]).status_code == 404
 
 
-def test_inbox_reports_age_and_timeout_cancels(pilot_app) -> None:
+def test_inbox_reports_the_waiting_age(pilot_app) -> None:
     app, _ = pilot_app
     client = TestClient(app)
     session_id = client.post("/sessions", json={"task_text": "needs me"}).json()["session_id"]
@@ -278,18 +241,10 @@ def test_inbox_reports_age_and_timeout_cancels(pilot_app) -> None:
 
     inbox = client.get("/inbox").json()
     item = next(row for row in inbox["items"] if row["session_id"] == session_id)
-    assert item["escalation"] == "overdue"
-    assert inbox["overdue"] == 1
-
-    config = app.state.config
-    config.hitl_auto_cancel_hours = 24
-    cancelled = enforce_hitl_timeouts(app.state.store, app.state.service, config)
-    assert cancelled == [session_id]
-    assert app.state.store.get_session(session_id)["status"] == "cancelled"
-    assert any(
-        row["action"] == "hitl.timeout_cancel"
-        for row in app.state.store.list_audit(session_id=session_id)
-    )
+    assert item["age_hours"] >= 29
+    assert inbox["waiting"] == len(inbox["items"])
+    # No SLA timer: the run keeps waiting for a human.
+    assert app.state.store.get_session(session_id)["status"] == "waiting_hitl"
 
 
 def test_export_package_contains_evidence(pilot_app) -> None:

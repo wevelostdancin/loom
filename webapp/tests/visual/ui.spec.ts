@@ -30,8 +30,6 @@ interface Scene {
   card?: string; // welcome chooser card opened before the screen is captured
   theme?: "dark" | "light";
   authenticated?: boolean;
-  /** An update is waiting: the banner above the content is part of the screen. */
-  update?: boolean;
   /** Adds the Explore session: its research panes are part of the screen. */
   explore?: boolean;
 }
@@ -54,10 +52,6 @@ const SCENES: Scene[] = [
   scene("welcome", ".main .content", "С чего начнём?"),
   scene("welcome-auto", ".main .content", "Что проанализируем?", { card: "Auto" }),
   scene("transcript", ".tx", TASK, { hash: hash("transcript") }),
-  scene("update", ".update-banner", "Доступно обновление", {
-    hash: hash("transcript"),
-    update: true,
-  }),
   scene("transcript-hitl", ".tx-hitl", "Утвердить параметры", {
     hash: hash("transcript", WAIT_ID),
   }),
@@ -111,9 +105,6 @@ for (const item of SCENES) {
     const { unhandled } = await stubApi(page, {
       authenticated: item.authenticated ?? true,
       explore: item.explore,
-      update: item.update
-        ? { available: true, behindCount: 3, remoteDate: "2026-11-08", supported: true }
-        : undefined,
     });
     if (item.theme) {
       await page.addInitScript(
