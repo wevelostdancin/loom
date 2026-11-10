@@ -343,7 +343,7 @@ function ProvenancePassport({
         </div>
         <div>
           <dt>Режим</dt>
-          <dd>{authoritative ? "Reproduce" : "Explore"}</dd>
+          <dd>{authoritative ? "Авторитетно" : "Без вердикта"}</dd>
         </div>
         <div>
           <dt>Доказательства</dt>

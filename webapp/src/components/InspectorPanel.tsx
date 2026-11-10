@@ -258,7 +258,7 @@ function ReportTab({ state, onOpenReport }: { state: AppState; onOpenReport: () 
       </p>
       <p className="inspector-kv">
         <span>Режим</span>
-        <b>{session?.mode === "reproduce" ? "Reproduce" : "Explore"}</b>
+        <b>{session?.mode === "reproduce" ? "Авторитетно" : "Без вердикта"}</b>
       </p>
       <p className="inspector-kv">
         <span>Пайплайн</span>
