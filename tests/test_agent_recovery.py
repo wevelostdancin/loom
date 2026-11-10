@@ -239,7 +239,7 @@ def test_an_explicit_manifest_routes_to_the_deterministic_driver(
     planned: list[str] = []
     monkeypatch.setattr(
         service,
-        "_run_planned",
+        "_run_manifest",
         lambda session_id, *args, **kwargs: planned.append(session_id),
     )
     try:

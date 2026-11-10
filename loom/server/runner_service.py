@@ -4,8 +4,8 @@ Two execution paths, one execution core:
 
 - an interactive session runs the agent loop ([loom/agent/loop.py](loom/agent/loop.py));
 - a session whose durable manifest names an explicit pipeline or a chain runs
-  the deterministic driver ([loom/app/plan_driver.py](loom/app/plan_driver.py)),
-  which compiles a plan and executes it through this session's PlanService.
+  its manifest linearly (select -> compile -> save -> execute -> finalize)
+  through the same PlanService the agent's run_plan uses.
 
 This service owns the session lifecycle in the durable
 [loom/server/store.py](loom/server/store.py)
@@ -99,16 +99,9 @@ from loom.agent.transcript import (
     reconcile,
     rewind_keep_seq,
 )
-from loom.app.plan_driver import (
-    STATE_FACT,
-    DriverOutcome,
-    Gates,
-    PlanDriver,
-    progress_payload,
-)
 from loom.app.references import resolve_reference, resolve_reference_inputs
 from loom.chains.registry import load_chain_by_id
-from loom.core.config import LoomConfig
+from loom.core.config import LoomConfig, NextflowConfig
 from loom.core.execution import ExecutionContext
 from loom.core.hitl import pending_payload
 from loom.core.sandbox import sandbox_available, sandbox_policy_for
@@ -117,15 +110,18 @@ from loom.corpus.store import SqliteCorpusStore
 from loom.corpus.topics import set_topic_summary
 from loom.decision.preflight import admission_decision
 from loom.execution.compiler import DEFAULT_MEMORY_GB
-from loom.execution.executor import StepRunner
+from loom.execution.executor import CancellationToken, StepExecution, StepRunner
 from loom.execution.ledger import RunLedger, RunNotFound, RunRecord, new_boot_id
 from loom.execution.models import (
     OPEN_RUN_STATES,
     TERMINAL_RUN_STATES,
     ExecutionPlan,
     PlanLimits,
+    PlanRun,
     PlanStatus,
+    PlanStep,
     RunState,
+    StepStatus,
     VerificationState,
 )
 from loom.execution.nextflow_runner import (
@@ -143,8 +139,9 @@ from loom.execution.recovery import (
     recover_session,
 )
 from loom.execution.service import PlanService, load_reference_entries
-from loom.explore.models import POLICY_VERSION, Decision, DecisionAction
+from loom.explore.models import POLICY_VERSION, ChainSpec, Decision, DecisionAction
 from loom.healing.patterns import recall_failures, record_failure
+from loom.healing.strategies import build_failure_context, build_failure_payload
 from loom.intake.discover import discover_dataset
 from loom.intake.profile import build_profile
 from loom.intake.profiling import profile_dataset
@@ -162,6 +159,10 @@ from loom.provenance.finalize import (
     finalize_agent_run,
     finalize_provenance,
 )
+from loom.provenance.outputs import extract_metric_outputs
+from loom.provenance.report import render_interpretation_report
+from loom.provenance.verdict import Verdict, compute_qc_verdict
+from loom.registry.enums import AnalysisType
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import SCHEMA_VERSION, AnalysisSpec, PipelineSpec
 from loom.registry.references import ReferenceEntry
@@ -253,7 +254,6 @@ class _DeltaBuffer:
 
 #: Interaction kind of an admission ask, by its blocker (docs/pilot.md D10).
 _ADMISSION_KINDS = {
-    "multiple_samples": "choice",
     "mixed_layout": "correction",
 }
 
@@ -295,9 +295,9 @@ _AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универ�
   инструментов;
 - run_tool(tool, args) — любой CLI-бинарь по имени с argv, cwd=workspace,
   лимитами времени/памяти/диска; полная команда уходит в журнал;
-- env_info — фактические версии Python-пакетов и CLI; ensure_environment(packages)
-  — поднять изолированное окружение (pixi/micromamba) и получить его lock-файл
-  для провенанса;
+- env_info — фактические версии Python-пакетов и CLI, а также уже собранные
+  окружения; ensure_environment(packages) — поднять изолированное окружение
+  (pixi/micromamba/conda) и получить его lock-файл для провенанса;
 - run_plan(proposal) — план из зарегистрированных пайплайнов:
   {goal, steps: [{id, pipeline, inputs, params, needs, optional}]};
   read_run(run_id) — статус, коды возврата, выходные пути и хвост лога;
@@ -307,6 +307,10 @@ _AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универ�
 - corpus_add(kind, payload) — корпус: paper, claim (нужны paper_id и locator
   цитаты), dataset, method, algorithm (нужен sha256 артефакта), hypothesis,
   experiment_note (числа — только со ссылкой на run_id/artifact_path);
+- corpus_list(kind?) — что уже известно в теме: гипотезы со статусом, алгоритмы,
+  claim'ы, заметки; corpus_update_hypothesis(hypothesis_id, status, evidence_ids)
+  — перевести гипотезу в supported/refuted ТОЛЬКО с доказательством (сущность
+  корпуса experiment_note/claim/algorithm или run_id этой сессии);
 - memory_add / memory_search — durable знания между сессиями;
 - promote(algorithm_id, target) — предложить превратить алгоритм корпуса в
   скилл/пайплайн/шаг цепочки; файл появится после одобрения человеком;
@@ -314,8 +318,9 @@ _AGENT_SYSTEM_PROMPT = """Ты агент платформы Loom: универ�
   ловушки; каталог скиллов уже в задании;
 - profile_data(path) — измерить каталог данных до compute: формат, layout, число
   образцов, Q30/GC/дупликация, риски; дешевле, чем читать FASTQ;
-- design_experiment / interpret_results — черновик дизайна и интерпретация
-  полученных результатов: наблюдения отдельно от гипотез;
+- ensure_environment(packages) — поднять изолированное окружение conda/bioconda
+  и получить его lock; дальше run_tool или bash с env=<имя окружения> запускают
+  инструменты и python из него; env_info показывает, что уже собрано;
 - ncbi / uniprot / ensembl / pdb / literature / kegg — публичные базы: поиск,
   записи, последовательности, статьи; web_fetch — страница/API как текст;
   download — файл или запись базы в workspace;
@@ -571,6 +576,313 @@ def _plan_reference(payload: object) -> tuple[str, int] | None:
     if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
         return None
     return plan_id, revision
+
+
+#: Session fact holding the durable state of an explicit-manifest drive.
+STATE_FACT = "planned_state"
+
+#: Marker in the ``check_reference`` ValueError raised when a pipeline requires
+#: a reference whose ``sha256`` is still ``PLACEHOLDER`` (see
+#: [loom/runner/params.py](loom/runner/params.py) ``check_reference``). Only
+#: this specific ValueError becomes a manual-review pause.
+_UNPINNED_REFERENCE_MARKER = "reference hash not pinned"
+
+#: Message surfaced to the API/UI when a run pauses for manual review because
+#: the reference is unpinned (``sha256 == PLACEHOLDER``).
+_UNPINNED_REFERENCE_MESSAGE = "reference unpinned — заполните sha256 или выберите agent-only путь"
+
+#: PlanRun/StepStatus values mapped onto the legacy ``run_result`` step statuses
+#: the UI and the provenance report already understand.
+_LEGACY_STEP_STATUS: dict[StepStatus, str] = {
+    StepStatus.SUCCEEDED: "ok",
+    StepStatus.SUCCEEDED_WITH_WARNINGS: "ok",
+    StepStatus.FAILED: "failed",
+    StepStatus.FAILED_OPTIONAL: "failed",
+    StepStatus.SKIPPED: "skipped",
+    StepStatus.CANCELLED: "cancelled",
+    StepStatus.INTERRUPTED: "interrupted",
+    StepStatus.PLANNED: "planned",
+    StepStatus.RUNNING: "running",
+}
+
+
+def _progress_status(execution: StepExecution) -> str:
+    """Legacy progress status of one finished step attempt (UI contract).
+
+    A step that never ran because a dependency failed has no execution state:
+    it reports ``skipped`` and still counts as completed, so the progress bar
+    reaches 100 even when the plan failed.
+    """
+    if execution.state is None:
+        return "skipped"
+    if execution.state is RunState.SUCCEEDED:
+        return "ok"
+    if execution.state is RunState.ACCEPTED_WITHOUT_EXIT_CODE:
+        return "ok"
+    if execution.state is RunState.CANCELLED:
+        return "cancelled"
+    if execution.state is RunState.INTERRUPTED:
+        return "interrupted"
+    return "failed"
+
+
+def progress_payload(
+    step: PlanStep, execution: StepExecution, completed: int, total: int
+) -> dict[str, Any]:
+    """One ``pipeline_progress`` payload — the existing UI field contract.
+
+    Both runtimes project it: the explicit-manifest drive and the agent's
+    run_plan step callback publish the same fields (step, status,
+    completed_steps, total_steps, percent).
+    """
+    return {
+        "step": step.id,
+        "status": _progress_status(execution),
+        "completed_steps": completed,
+        "total_steps": total,
+        "percent": 100 if completed >= total else (completed * 100) // total,
+    }
+
+
+def _project_plan_steps(run: PlanRun) -> list[dict[str, Any]]:
+    """Every root step of a plan lineage in the legacy ``run_result`` shape.
+
+    The keys are the ones the UI, the report and the provenance finalizer
+    already read (``id``, ``status``, ``run_id``, ``work_dir``,
+    ``exit_code``); nothing is renamed.
+    """
+    return [
+        {
+            "id": step.step_id,
+            "status": _LEGACY_STEP_STATUS[step.status],
+            "run_id": step.run_id,
+            "work_dir": step.work_dir,
+            "exit_code": step.exit_code,
+        }
+        for step in run.steps
+    ]
+
+
+def _plan_exit_code(run: PlanRun) -> int:
+    """The exit code a failing plan reports: the step's own code when known.
+
+    A lost or missing code is never 0: a plan that did not succeed is a
+    failure with an unknown code, reported as 1.
+    """
+    for step in run.steps:
+        if step.exit_code:
+            return int(step.exit_code)
+    return 1
+
+
+def _manifest_plan_text(
+    pipeline: PipelineSpec | None,
+    chain: ChainSpec | None,
+    nextflow: NextflowConfig,
+    feedback: object = None,
+) -> str:
+    """The human-readable plan the ``plan`` gate asks the operator to approve."""
+    if chain is not None:
+        text = f"Plan for chain '{chain.id}':\n" + "\n".join(
+            f"{index}. {step.id}: {step.pipeline}"
+            for index, step in enumerate(chain.steps, start=1)
+        )
+    else:
+        if pipeline is None:
+            raise ValueError("no pipeline to plan for this manifest session")
+        text = (
+            f"Plan for pipeline '{pipeline.name}' {pipeline.version}:\n"
+            f"1. Validate inputs and parameters against the pipeline schema.\n"
+            f"2. Launch {pipeline.nextflow.pipeline}@{pipeline.nextflow.revision} "
+            f"via the runner (profile: {nextflow.profile}).\n"
+            f"3. Interpret the outputs against the expected outputs."
+        )
+    if isinstance(feedback, str) and feedback:
+        # A rejected plan is re-rendered with the operator's feedback, so the
+        # human approves exactly what they asked for.
+        text = f"{text}\n\nUser feedback: {feedback}"
+    return text
+
+
+def _manifest_params(
+    pipeline: PipelineSpec | None, chain: ChainSpec | None, analysis: AnalysisSpec
+) -> dict[str, Any]:
+    """Validate the manifest parameters (each chain step validates its own)."""
+    if chain is not None or pipeline is None:
+        return dict(analysis.parameters)
+    from loom.runner.params import validate_params
+
+    return dict(validate_params(pipeline, dict(analysis.parameters)))
+
+
+def _manifest_chain_inputs(analysis: AnalysisSpec, data_dir: str | None) -> dict[str, str]:
+    """The manifest inputs as the chain compiler resolves them."""
+    return {
+        key: value.replace("{data_dir}", data_dir or "") for key, value in analysis.inputs.items()
+    }
+
+
+def _manifest_interpretation(
+    run_result: Mapping[str, Any], outputs: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The deterministic interpretation payload of one manifest run."""
+    exit_code = run_result.get("exit_code")
+    if run_result.get("chain"):
+        steps = run_result.get("steps") or []
+        findings = [
+            f"step {step.get('id')}: {step.get('status')} (exit {step.get('exit_code')})"
+            for step in steps
+            if isinstance(step, Mapping)
+        ]
+        hint = "chain completed" if exit_code == 0 else f"chain failed (exit {exit_code})"
+        return {
+            "verdict_hint": hint,
+            "key_findings": findings,
+            "caveats": ["Deterministic chain run: no model interpretation was requested."],
+        }
+    if exit_code is None:
+        return {
+            "verdict_hint": "no pipeline run",
+            "key_findings": [],
+            "caveats": ["The session paused before a pipeline could run."],
+        }
+    if exit_code != 0:
+        return {
+            "verdict_hint": f"pipeline failed (exit {exit_code})",
+            "key_findings": [],
+            "caveats": ["The pipeline did not complete; no metric was evaluated."],
+        }
+    findings = [
+        f"{name} = {value}"
+        if isinstance(value, (bool, int, float, str))
+        else f"{name}: {len(value)} entries"
+        for name, value in sorted(outputs.items())
+    ]
+    return {
+        "verdict_hint": "run completed (exit 0)",
+        "key_findings": findings,
+        "caveats": ["Deterministic run: no model interpretation was requested."],
+    }
+
+
+def _manifest_run_result(
+    run: PlanRun, state: Mapping[str, Any], chain: ChainSpec | None
+) -> dict[str, Any]:
+    """Project one plan lineage into the legacy run_result shape.
+
+    The keys are the ones the UI, the provenance report and the finalizer
+    already read; a chain names its steps, a single-pipeline run keeps the
+    single-run shape (no "Chain steps" section) while still recording its step.
+    """
+    steps = _project_plan_steps(run)
+    succeeded = run.status in (PlanStatus.SUCCEEDED, PlanStatus.SUCCEEDED_WITH_WARNINGS)
+    if chain is not None:
+        chain_root = Path(str(state.get("work_dir")))
+        steps = [
+            {
+                **step,
+                "work_dir": step["work_dir"] or str(chain_root / str(step["id"])),
+            }
+            for step in steps
+        ]
+        return {
+            "run_id": state.get("run_id"),
+            "work_dir": str(chain_root),
+            "exit_code": 0 if succeeded else 1,
+            "chain": chain.id,
+            "steps": steps,
+            "plan_id": run.plan_id,
+            "plan_revision": run.revision,
+            "plan_status": run.status.value,
+        }
+    # The attempt work dir holds params.yaml, runner.log, the trace and the
+    # declared outputs: the run result points at the real run.
+    root_work_dir = (
+        steps[0]["work_dir"] if steps and steps[0]["work_dir"] else state.get("work_dir")
+    )
+    return {
+        "run_id": state.get("run_id"),
+        "work_dir": root_work_dir,
+        "exit_code": 0 if succeeded else _plan_exit_code(run),
+        "resumed": False,
+        "steps": steps,
+        "plan_id": run.plan_id,
+        "plan_revision": run.revision,
+        "plan_status": run.status.value,
+    }
+
+
+def _manifest_review_content(
+    state: Mapping[str, Any],
+    run_result: Mapping[str, Any],
+    run: PlanRun | None,
+    interventions: Sequence[dict],
+) -> dict[str, Any] | None:
+    """The manual-review payload of a paused manifest run, or None.
+
+    A run needs a human when it was deliberately not launched (an unpinned
+    reference is a policy pause, not a failure), when a restart left an open
+    run behind, or when a failed run exhausted its repairs.
+    """
+    exit_code = run_result.get("exit_code")
+    if state.get("skip_run") and not run_result.get("plan_status"):
+        return {
+            "reason": "reference_unpinned",
+            "message": _UNPINNED_REFERENCE_MESSAGE,
+            "run_id": state.get("run_id"),
+        }
+    if run_result.get("plan_status") == PlanStatus.INTERRUPTED.value and run is not None:
+        return {
+            "reason": "run_interrupted",
+            "run_id": state.get("run_id"),
+            "plan_id": run.plan_id,
+            "revision": run.revision,
+            "steps": [{"id": step.step_id, "status": step.status.value} for step in run.steps],
+        }
+    if exit_code in (None, 0):
+        return None
+    if not interventions:
+        # A failure the healing strategies do not recognise is reported by the
+        # terminal status and the report; it does not ask a human to repair it.
+        return None
+    content: dict[str, Any] = {
+        "run_id": run_result.get("run_id"),
+        "exit_code": exit_code,
+        "interventions": list(interventions),
+    }
+    failed = next(
+        (
+            step
+            for step in run_result.get("steps") or []
+            if isinstance(step, Mapping) and step.get("status") == "failed"
+        ),
+        None,
+    )
+    work_dir = (failed or {}).get("work_dir")
+    if work_dir:
+        failure = build_failure_context(Path(str(work_dir)), (failed or {}).get("exit_code"))
+        content["log_tail"] = failure.stderr_tail
+        content["failure"] = build_failure_payload(failure, str(work_dir), list(interventions))
+    return content
+
+
+def _manifest_interventions(store: SessionStore, session_id: str) -> list[dict]:
+    """The durable self-healing log of a session (SSE ``intervention`` rows).
+
+    The repairs are already published as events; a resumed drive reads them
+    back instead of keeping a second copy in the session fact.
+    """
+    records: list[dict] = []
+    for event in store.get_events(session_id):
+        if event["kind"] != "intervention":
+            continue
+        try:
+            payload = json.loads(event["payload"])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict):
+            records.append(payload)
+    return records
 
 
 #: Trace polling interval during a run (§8: 5 s).
@@ -1566,6 +1878,32 @@ class SessionRunnerService:
         """
         return environment_facts(self.config)
 
+    def _record_environment(self, session_id: str, data: Mapping[str, Any]) -> None:
+        """Record a dynamic environment as a session fact for provenance.
+
+        The report names the exact package set and lock digest a run used, so a
+        reader can rebuild it. The fact is a flat str->str mapping because
+        EnvironmentFact.value is a string: each environment is one JSON value
+        under its own key.
+        """
+        raw_path = str(data.get("path") or "")
+        name = str(data.get("name") or (Path(raw_path).name if raw_path else ""))
+        if not name:
+            return
+        stored = dict(self.store.get_fact(session_id, "environment") or {})
+        stored[f"env:{name}"] = json.dumps(
+            {
+                "manager": data.get("manager"),
+                "packages": list(data.get("packages") or []),
+                "path": data.get("path"),
+                "lock_path": data.get("lock_path"),
+                "lock_sha256": data.get("lock_sha256"),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        self.store.set_fact(session_id, "environment", stored)
+
     def _hitl_run_id(
         self, pending: Mapping[str, Any] | None, content: Mapping[str, Any] | None
     ) -> str:
@@ -2134,14 +2472,6 @@ class SessionRunnerService:
             return None
         return self._resolve_reference(analysis, session.get("manifest_dir"))
 
-    def _gates(self, analysis: AnalysisSpec) -> Gates:
-        """The manifest's HITL pauses for the deterministic driver."""
-        return Gates(
-            approve_plan=analysis.hitl.approve_plan,
-            approve_params=analysis.hitl.approve_params,
-            approve_conclusion=analysis.hitl.approve_conclusion,
-        )
-
     def _run_config(self) -> LoomConfig:
         """The config a plan run sees: the wall-clock cap on the Nextflow config.
 
@@ -2615,7 +2945,11 @@ class SessionRunnerService:
         configured_roots = tuple(
             Path(item).resolve() for item in self.config.data_roots if Path(item).is_dir()
         )
-        read_roots = (*configured_roots, *read_roots)
+        # Environments the agent builds with ensure_environment live outside the
+        # workspace: without them on the read roots the sandbox denies the very
+        # binaries the environment was created to provide.
+        env_root = Path(self.config.artifact_root) / "envs"
+        read_roots = (*configured_roots, *read_roots, env_root)
         registry_index = RegistryIndex(self.config.registry_path)
         plan_service = self._plan_service(
             session_id,
@@ -2681,6 +3015,10 @@ class SessionRunnerService:
             session_id=session_id,
             skills_root=self.config.skills_path,
             registry_root=self.config.registry_path,
+            # The promoted code is read from where the agent wrote it (the
+            # session workspace) or from the artifact store a notebook run
+            # published it to; the approval re-verifies its sha256 either way.
+            artifact_roots=(workspace, self.config.artifact_root),
         ).register(registry)
         MemoryTools(self.store).register(registry)
         # The research memory of the session (spec §8): a claim always names its
@@ -2702,6 +3040,7 @@ class SessionRunnerService:
             session_id=session_id,
             jobs=self._jobs,
             policy=agent_sandbox,
+            env_root=env_root,
         ).register(registry)
         # The bioinformatics CLI (spec §7.3): an allowlisted binary with an argv,
         # cwd in the workspace and timeout/memory/disk limits, plus the measured
@@ -2712,13 +3051,17 @@ class SessionRunnerService:
             workspace=workspace,
             packages=self.config.sandbox_packages,
             policy=agent_sandbox,
+            env_root=env_root,
         ).register(registry)
         # A tool the base environment lacks (mafft, iqtree2, spades) is not a
         # dead end: the agent raises a cached environment and records its lock
         # file, so the run stays reproducible without shipping every package.
         EnvironmentTools(
             workspace=workspace,
-            env_root=Path(self.config.artifact_root) / "envs",
+            env_root=env_root,
+            # Provenance: the environment a run built (packages + lock digest)
+            # becomes a session fact the report and the crate carry.
+            on_ready=lambda data: self._record_environment(session_id, data),
         ).register(registry)
         TaskTools(store=self.store, session_id=session_id, jobs=self._jobs).register(registry)
         NetworkTools(
@@ -3021,6 +3364,11 @@ class SessionRunnerService:
             packages=self.config.sandbox_packages,
             enabled=self.config.sandbox_enabled,
         )
+        # One kernel per session (spec §7.1): run_python and the notebook cells
+        # share one namespace, so a dataframe loaded in the REPL is usable in a
+        # cell and a cell can call tools.<name>() exactly like run_python does.
+        # A single context also means a single sandbox worker per session.
+        compute_context = ExecutionContext(compute_policy)
         code_tools = CodeTools(
             # A tools.* call from inside run_python that the policy answers
             # ASK pauses the sandbox until the operator decides; the hook
@@ -3032,6 +3380,7 @@ class SessionRunnerService:
             dispatcher=ToolDispatcher(),
             effect_policy=policy,
             on_tool_call=journal_ptc,
+            context=compute_context,
         )
         code_tools.register(registry)
 
@@ -3042,7 +3391,10 @@ class SessionRunnerService:
         notebook_tools = NotebookTools(
             registry,
             workspace=workspace,
-            sandbox_factory=lambda: ExecutionContext(compute_policy),
+            sandbox_factory=lambda: compute_context,
+            # The shared kernel bootstrap: a cell must be able to call
+            # tools.<name>() even when run_python never ran before it.
+            prepare=code_tools.prepare,
             artifacts=LocalStore(self.config.artifact_root),
             corpus=self.store,
             session_id=session_id,
@@ -3154,6 +3506,9 @@ class SessionRunnerService:
             self._flush_deltas(session_id)
             code_tools.close()
             notebook_tools.close()
+            # The shared kernel is owned by the session: the tools do not close
+            # it (the notebook would lose its namespace to a run_python close).
+            compute_context.close()
         if result.stop.value == "paused":
             self._persist_agent_state(
                 session_id,
@@ -4291,7 +4646,7 @@ class SessionRunnerService:
         # (spec section 4.2): an explicit pipeline or chain is a plan, anything
         # else is a conversation. Nothing is inferred from a transcript.
         if self._planned_session(session):
-            self._run_planned(session_id, session, mode, reject_comment, approve_content)
+            self._run_manifest(session_id, session, mode, reject_comment, approve_content)
             return
         try:
             self._run_agent(session_id)
@@ -4307,7 +4662,7 @@ class SessionRunnerService:
         """Whether the durable manifest names an explicit pipeline or a chain.
 
         This is the one non-agent path: an explicit manifest has nothing to
-        decide, so it runs the deterministic driver. A text-only or
+        decide, so it is compiled and executed as one plan. A text-only or
         pipeline-null manifest is a conversation and runs the agent loop.
         """
         stored = (session or {}).get("analysis_yaml")
@@ -4344,7 +4699,7 @@ class SessionRunnerService:
             )
         return analysis.model_copy(update={"inputs": {**reference_inputs, **analysis.inputs}})
 
-    def _run_planned(
+    def _run_manifest(
         self,
         session_id: str,
         session: Mapping[str, Any],
@@ -4352,89 +4707,482 @@ class SessionRunnerService:
         reject_comment: str | None,
         approve_content: dict | None,
     ) -> None:
-        """Drive an explicit manifest deterministically (see loom/app/plan_driver.py).
+        """Run an explicit manifest on the one plan path (spec 4.2).
 
-        The driver owns select -> plan -> params -> prepare -> execute ->
-        interpret on this session's PlanService; its HITL gates are pauses in
-        the durable ``planned_state`` fact, so an approve/reject resumes the
-        same revision instead of a checkpoint.
+        A manifest that names a pipeline or a chain has nothing to decide: the
+        plan is a function of the manifest. The drive is linear over the
+        session's PlanService — the same compile -> save -> execute path the
+        agent's run_plan uses:
+
+            select -> compile -> save/publish -> (qc) -> execute -> (review) -> finalize
+
+        The manifest's HITL gates are ordinary pauses: the pending row parks the
+        session and an approve/reject resumes the same revision. The durable
+        fact keeps only where the drive is (phase, run id, work dir and the plan
+        revisions); the run itself is read back from PlanStore and the RunLedger,
+        so a restart neither recompiles a plan nor relaunches a step.
         """
         try:
             analysis, pipeline, reference, registry = self._load_context(session_id)
             analysis = self._with_reference_inputs(analysis, reference)
             chain = load_chain_by_id(registry.path, analysis.chain) if analysis.chain else None
             run_config = self._run_config()
-            plan_service = self._plan_service(session_id, session, registry, reference, run_config)
-            stored = self.store.get_fact(session_id, STATE_FACT)
-            state = stored if isinstance(stored, Mapping) else None
-            approved_type: str | None = None
-            qc_approved = False
-            if mode == _MODE_RESUME and approve_content:
-                raw = approve_content.get("_approved_type")
-                approved_type = str(raw) if raw else None
-                qc_approved = bool(approve_content.get("qc_approved"))
-
-            def on_state(values: dict[str, Any]) -> None:
-                """Persist the driver state after every durable transition."""
-                self.store.set_fact(session_id, STATE_FACT, values)
-
-            def on_progress(payload: dict[str, Any]) -> None:
-                """One finished plan step -> SSE event ``pipeline_progress``."""
-                self._publish_pipeline_progress(session_id, payload)
-
-            def on_intervention(record: dict) -> None:
-                """One repair revision -> SSE event ``intervention`` (WP4)."""
-                self.events.publish(session_id, "intervention", record)
-
-            def publish_plan(saved: ExecutionPlan) -> None:
-                """One saved revision of the deterministic runtime."""
-                self.events.publish(session_id, "plan_compiled", plan_compiled_payload(saved))
-
-            driver = PlanDriver(
-                session_id=session_id,
-                analysis=analysis,
-                pipeline=pipeline,
-                reference=reference,
-                registry=registry,
-                chain=chain,
-                nextflow_config=run_config.nextflow,
-                plan_service=plan_service,
-                gates=self._gates(analysis),
-                preflight_qc=self.config.preflight_qc,
-                data_dir=session.get("data_dir"),
-                state=state,
-                on_progress=on_progress,
-                on_intervention=on_intervention,
-                on_plan_saved=publish_plan,
-                on_state=on_state,
-            )
-            # The per-session lock makes a concurrent approve/reject wait for
-            # the drive instead of racing it on the same durable state (T5.2,
-            # T5.9) — the same serialization the graph stream had.
+            service = self._plan_service(session_id, session, registry, reference, run_config)
             with self._session_lock(session_id):
-                outcome: DriverOutcome = driver.run(
-                    reject_comment=reject_comment if mode == _MODE_REJECT else None,
-                    approved_type=approved_type,
-                    qc_approved=qc_approved,
-                )
+                state = self._manifest_state(session_id, mode, reject_comment, approve_content)
+                phase = str(state.get("phase") or "start")
+
+                # select: the manifest already names what runs, so only render it.
+                if phase == "start":
+                    name = chain.id if chain is not None else analysis.pipeline
+                    if not name:
+                        raise ValueError(
+                            "a planned session needs an explicit pipeline or chain in analysis.yaml"
+                        )
+                    state["pipeline"] = name
+                    self._manifest_stage(session_id, "select_pipeline", mode)
+                    state["plan"] = _manifest_plan_text(
+                        pipeline, chain, run_config.nextflow, state.get("plan_feedback")
+                    )
+                    self._manifest_stage(session_id, "plan", mode)
+                    state["phase"] = "plan_ready"
+                    self._persist_manifest(session_id, state)
+                    phase = "plan_ready"
+
+                if phase == "plan_ready":
+                    if analysis.hitl.approve_plan and not state.get("plan_approved"):
+                        self._manifest_pause(session_id, state, "plan", {"plan": state.get("plan")})
+                        return
+                    state["params"] = _manifest_params(pipeline, chain, analysis)
+                    self._manifest_stage(session_id, "prepare_params", mode)
+                    state["phase"] = "params_ready"
+                    self._persist_manifest(session_id, state)
+                    phase = "params_ready"
+
+                if phase == "params_ready":
+                    if analysis.hitl.approve_params and not state.get("params_approved"):
+                        self._manifest_pause(
+                            session_id, state, "params", {"params": state.get("params")}
+                        )
+                        return
+                    self._compile_manifest(
+                        session_id, state, service, registry, analysis, pipeline, chain, session
+                    )
+                    self._manifest_stage(session_id, "prepare_run", mode)
+                    state["phase"] = "prepared"
+                    self._persist_manifest(session_id, state)
+                    phase = "prepared"
+
+                qc_preflight: dict[str, Any] | None = None
+                if phase == "prepared" and not state.get("skip_run"):
+                    if self._manifest_qc_applies(pipeline, state) and not state.get("qc_approved"):
+                        qc_preflight = self._manifest_qc(
+                            session_id, state, service, registry, pipeline, mode, stage=True
+                        )
+                        if qc_preflight is not None and (
+                            qc_preflight.get("verdict") != Verdict.QC_PASS.value
+                        ):
+                            self._manifest_pause(session_id, state, "qc_gate", qc_preflight)
+                            return
+                    # An unpinned reference is a policy pause, not a launch: the
+                    # runner would refuse it (check_reference) and the plan would
+                    # fail, so the drive pauses before the first side effect.
+                    review = self._manifest_reference_pause(chain, pipeline, reference, state)
+                    if review is not None:
+                        state["skip_run"] = True
+                        state["phase"] = "review_gate"
+                        self._persist_manifest(session_id, state)
+                        self._manifest_pause(session_id, state, "manual_review", review)
+                        return
+                    root = _plan_reference(state["active_plan"])
+                    if root is None:
+                        raise ValueError("no active plan in state: compile must run first")
+                    plan = service.load(*root)
+                    service.execute_with_repairs(
+                        plan,
+                        token=CancellationToken(),
+                        on_step_done=self._manifest_step_sink(session_id),
+                        interventions=_manifest_interventions(self.store, session_id),
+                        on_intervention=self._manifest_intervention_sink(session_id),
+                    )
+                    self._manifest_stage(session_id, "run_pipeline", mode)
+                    state["phase"] = "executed"
+                    self._persist_manifest(session_id, state)
+                    phase = "executed"
+
+                if phase == "review_gate":
+                    if not state.get("review_approved"):
+                        run, run_result, interventions = self._manifest_outcome(
+                            session_id, state, service, chain
+                        )
+                        review = _manifest_review_content(state, run_result, run, interventions)
+                        if review is not None:
+                            self._manifest_pause(session_id, state, "manual_review", review)
+                            return
+                    state["phase"] = "executed"
+                    self._persist_manifest(session_id, state)
+                    phase = "executed"
+
+                if phase in {"executed", "interpreted"}:
+                    run, run_result, interventions = self._manifest_outcome(
+                        session_id, state, service, chain
+                    )
+                    outputs = self._manifest_outputs(session_id, pipeline, run_result, chain)
+                    interpretation = _manifest_interpretation(run_result, outputs)
+                    report = render_interpretation_report(
+                        interpretation,
+                        pipeline=state.get("pipeline"),
+                        run_id=run_result.get("run_id"),
+                        exit_code=run_result.get("exit_code"),
+                        resumed=run_result.get("resumed"),
+                        steps=run_result.get("steps") if run_result.get("chain") else None,
+                    )
+                    if phase == "executed":
+                        review = (
+                            None
+                            if state.get("review_approved")
+                            else _manifest_review_content(state, run_result, run, interventions)
+                        )
+                        if review is not None:
+                            state["phase"] = "review_gate"
+                            self._persist_manifest(session_id, state)
+                            self._manifest_pause(session_id, state, "manual_review", review)
+                            return
+                        self._manifest_stage(session_id, "interpret", mode)
+                        state["phase"] = "interpreted"
+                        self._persist_manifest(session_id, state)
+                    if analysis.hitl.approve_conclusion and not state.get("conclusion_approved"):
+                        self._manifest_pause(session_id, state, "conclusion", {"report": report})
+                        return
+                    state["phase"] = "done"
+                    self._persist_manifest(session_id, state)
+                    if qc_preflight is None:
+                        qc_preflight = self._manifest_qc(
+                            session_id, state, service, registry, pipeline, mode, stage=False
+                        )
+                    values: dict[str, Any] = {
+                        "pipeline": state.get("pipeline"),
+                        "params": state.get("params") or {},
+                        "run_id": state.get("run_id"),
+                        "work_dir": state.get("work_dir"),
+                        "active_plan": state.get("active_plan"),
+                        "run_result": run_result,
+                        "interventions": interventions,
+                        "outputs": outputs,
+                        "verdict_hint": interpretation["verdict_hint"],
+                        "key_findings": list(interpretation["key_findings"]),
+                        "report": report,
+                    }
+                    if qc_preflight is not None:
+                        values["qc_preflight"] = qc_preflight
+                    self._finish(session_id, values, (analysis, pipeline, registry))
+                    return
+
+                if phase == "done":
+                    return  # a stale dispatch of a finished drive: nothing left to do
+                raise ValueError(f"planned session {session_id}: unknown phase {phase!r}")
         except SessionAbort as abort:
             # A session-level abort escaped the plan executor on purpose (it
             # derives from BaseException): the drive, not the step, decides.
             self._fail_session(session_id, abort.cause)
-            return
         except Exception as exc:
             self._fail_session(session_id, exc)
-            return
-        steps = self._step_log.setdefault(session_id, [])
-        for node in outcome.stages:
-            steps.append(node)
-            # WP3 (§8): every stage is an event, with the same node names the
-            # UI already maps (select_pipeline, plan, run_pipeline, interpret).
-            self.events.publish(session_id, "stage", {"node": node, "mode": mode})
-        if outcome.pending is not None:
-            self._record_pending(session_id, outcome.pending)
-            return
-        self._finish(session_id, outcome.values, (analysis, pipeline, registry))
+
+    def _manifest_state(
+        self,
+        session_id: str,
+        mode: str,
+        reject_comment: str | None,
+        approve_content: dict | None,
+    ) -> dict[str, Any]:
+        """The durable fact of this drive plus the operator's answer, if any.
+
+        The open gate is remembered in the fact (the pending row is cleared
+        before a reject reaches the drive), so a resume knows which stage to
+        rewind and which pause the human just confirmed.
+        """
+        stored = self.store.get_fact(session_id, STATE_FACT)
+        state = dict(stored) if isinstance(stored, Mapping) else {}
+        gate = str(state.pop("pending_gate", "") or "")
+        if mode == _MODE_REJECT and reject_comment is not None:
+            if gate == "plan":
+                state["plan_feedback"] = reject_comment
+                state["phase"] = "start"
+            elif gate == "params":
+                state["phase"] = "params_ready"
+            elif gate == "conclusion":
+                state["phase"] = "executed"
+            elif gate == "qc_gate":
+                # Declining the gate is not a refusal of the session: the
+                # operator acknowledged the QC result and the run proceeds.
+                state["qc_approved"] = True
+            elif gate == "manual_review":
+                state["review_approved"] = True
+        elif mode == _MODE_RESUME and approve_content:
+            approved = str(approve_content.get("_approved_type") or "")
+            flag = {
+                "plan": "plan_approved",
+                "params": "params_approved",
+                "conclusion": "conclusion_approved",
+                "manual_review": "review_approved",
+            }.get(approved)
+            if flag is not None:
+                state[flag] = True
+            if approved == "qc_gate" or approve_content.get("qc_approved"):
+                state["qc_approved"] = True
+        self._persist_manifest(session_id, state)
+        return state
+
+    def _persist_manifest(self, session_id: str, state: Mapping[str, Any]) -> None:
+        """Persist the compact drive fact (phase, ids, plan revisions)."""
+        self.store.set_fact(session_id, STATE_FACT, dict(state))
+
+    def _manifest_stage(self, session_id: str, node: str, mode: str) -> None:
+        """One executed stage -> the existing stage event (UI contract)."""
+        self._step_log.setdefault(session_id, []).append(node)
+        self.events.publish(session_id, "stage", {"node": node, "mode": mode})
+
+    def _manifest_pause(
+        self,
+        session_id: str,
+        state: dict[str, Any],
+        hitl_type: str,
+        content: Mapping[str, Any],
+    ) -> None:
+        """Park the drive at one manifest gate (durable fact + pending row)."""
+        state["pending_gate"] = hitl_type
+        self._persist_manifest(session_id, state)
+        self._record_pending(session_id, {"type": hitl_type, "content": dict(content)})
+
+    def _compile_manifest(
+        self,
+        session_id: str,
+        state: dict[str, Any],
+        service: PlanService,
+        registry: RegistryIndex,
+        analysis: AnalysisSpec,
+        pipeline: PipelineSpec | None,
+        chain: ChainSpec | None,
+        session: Mapping[str, Any],
+    ) -> ExecutionPlan:
+        """Compile and save the manifest revision (the QC preflight first)."""
+        run_id = f"{session_id}-{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+        state["run_id"] = run_id
+        state["work_dir"] = str(Path(self._run_config().nextflow.work_dir) / run_id)
+        qc_plan = self._manifest_qc_plan(service, registry, analysis, pipeline)
+        if qc_plan is not None:
+            service.save(qc_plan)
+            # Deliberately not announced: the QC plan is superseded by the main
+            # one before it reports progress, and the client REPLACES its macro
+            # plan on every plan_compiled — announcing both would leave a plan
+            # whose steps never move.
+            state["qc_plan"] = {"plan_id": qc_plan.plan_id, "revision": qc_plan.revision}
+        if chain is not None:
+            plan = service.compile_chain(
+                chain,
+                inputs=_manifest_chain_inputs(analysis, session.get("data_dir")),
+            )
+        else:
+            name = pipeline.name if pipeline is not None else state.get("pipeline")
+            if not name:
+                raise ValueError("no pipeline to compile for this planned session")
+            plan = service.compile_single(
+                str(name),
+                inputs=dict(analysis.inputs),
+                params=dict(state.get("params") or analysis.parameters),
+            )
+        service.save(plan)
+        self._publish_plan_compiled(session_id, plan)
+        state["active_plan"] = {"plan_id": plan.plan_id, "revision": plan.revision}
+        return plan
+
+    def _publish_plan_compiled(self, session_id: str, plan: ExecutionPlan) -> None:
+        """Report one saved revision; a broken sink never fails the drive."""
+        try:
+            self.events.publish(session_id, "plan_compiled", plan_compiled_payload(plan))
+        except Exception:  # an observer must not stop the run it observes
+            logger.exception("session %s: plan_compiled sink failed", session_id)
+
+    def _manifest_qc_plan(
+        self,
+        service: PlanService,
+        registry: RegistryIndex,
+        analysis: AnalysisSpec,
+        pipeline: PipelineSpec | None,
+    ) -> ExecutionPlan | None:
+        """The QC preflight as its own one-step plan, or None when not gated."""
+        if not self.config.preflight_qc or pipeline is None:
+            return None
+        if pipeline.analysis_type == AnalysisType.QC_ASSESSMENT:
+            return None
+        try:
+            qc_spec = registry.get("qc-fastq")
+        except KeyError:
+            # The preflight reports qc_unverifiable with the actionable reason;
+            # preparing the run must not fail the session over it.
+            return None
+        params = {
+            parameter.name: parameter.default
+            for parameter in qc_spec.parameters
+            if parameter.default is not None
+        }
+        return service.compile_preflight("qc-fastq", inputs=dict(analysis.inputs), params=params)
+
+    def _manifest_qc_applies(self, pipeline: PipelineSpec | None, state: Mapping[str, Any]) -> bool:
+        """Whether this manifest carries a compiled QC preflight to run."""
+        if not self.config.preflight_qc or pipeline is None:
+            return False
+        if pipeline.analysis_type == AnalysisType.QC_ASSESSMENT:
+            return False
+        return _plan_reference(state.get("qc_plan")) is not None
+
+    def _manifest_qc(
+        self,
+        session_id: str,
+        state: Mapping[str, Any],
+        service: PlanService,
+        registry: RegistryIndex,
+        pipeline: PipelineSpec | None,
+        mode: str,
+        *,
+        stage: bool,
+    ) -> dict[str, Any] | None:
+        """Execute the stored preflight revision and project its verdict."""
+        if not self._manifest_qc_applies(pipeline, state):
+            return None
+        try:
+            qc_spec = registry.get("qc-fastq")
+        except KeyError:
+            return None
+        ref = _plan_reference(state.get("qc_plan"))
+        if ref is None:
+            return None
+        qc_plan = service.load(*ref)
+        # The preflight revision is activated before the main plan, so it is
+        # superseded by design: replay it explicitly instead of bypassing the
+        # ledger. The main lineage keeps the active-pointer guard.
+        plan_run = service.execute(qc_plan, allow_superseded=True)
+        step_run = plan_run.steps[0] if plan_run.steps else None
+        qc_work_dir = (
+            Path(step_run.work_dir)
+            if step_run is not None and step_run.work_dir
+            else Path(str(state.get("work_dir"))) / "qc_preflight"
+        )
+        outputs: dict[str, Any] = {}
+        qc_error: str | None = None
+        if plan_run.status in (PlanStatus.SUCCEEDED, PlanStatus.SUCCEEDED_WITH_WARNINGS):
+            outputs = extract_metric_outputs(qc_spec, qc_work_dir)
+        elif step_run is not None:
+            # A zero-byte summary is an empty_output failure: the step never
+            # counts as a passing preflight, whatever exit code it reported.
+            qc_error = step_run.error or f"QC step {step_run.status.value}"
+        else:
+            qc_error = "QC plan produced no step result"
+        verdict = compute_qc_verdict(outputs, qc_spec.thresholds)
+        content: dict[str, Any] = {
+            "verdict": verdict.verdict.value,
+            "category": verdict.category.value,
+            "metrics": [
+                {
+                    "name": item.name,
+                    "value": item.value,
+                    "threshold": item.threshold,
+                    "passed": item.passed,
+                    "direction": item.direction,
+                }
+                for item in verdict.metrics
+            ],
+            "outputs": {
+                key: value
+                for key, value in outputs.items()
+                if isinstance(value, (bool, int, float, str))
+            },
+            "work_dir": str(qc_work_dir),
+        }
+        if qc_error:
+            content["error"] = qc_error
+        if stage:
+            self._manifest_stage(session_id, "qc_preflight", mode)
+        return content
+
+    def _manifest_reference_pause(
+        self,
+        chain: ChainSpec | None,
+        pipeline: PipelineSpec | None,
+        reference: ReferenceEntry | None,
+        state: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        """The manual-review content for an unpinned reference, or None."""
+        if chain is not None or pipeline is None:
+            return None
+        from loom.runner.params import check_reference
+
+        try:
+            check_reference(pipeline, reference)
+        except ValueError as exc:
+            if _UNPINNED_REFERENCE_MARKER not in str(exc):
+                raise
+            return {
+                "reason": "reference_unpinned",
+                "message": _UNPINNED_REFERENCE_MESSAGE,
+                "run_id": state.get("run_id"),
+            }
+        return None
+
+    def _manifest_outcome(
+        self,
+        session_id: str,
+        state: Mapping[str, Any],
+        service: PlanService,
+        chain: ChainSpec | None,
+    ) -> tuple[PlanRun | None, dict[str, Any], list[dict]]:
+        """The plan outcome of this lineage, read back from the ledger."""
+        run = service.session_outcome(_plan_reference(state.get("active_plan")))
+        interventions = _manifest_interventions(self.store, session_id)
+        if run is None:
+            return None, {}, interventions
+        return run, _manifest_run_result(run, state, chain), interventions
+
+    def _manifest_outputs(
+        self,
+        session_id: str,
+        pipeline: PipelineSpec | None,
+        run_result: Mapping[str, Any],
+        chain: ChainSpec | None,
+    ) -> dict[str, Any]:
+        """Extract the declared metric outputs of a successful single run."""
+        if chain is not None or pipeline is None:
+            return {}
+        if run_result.get("exit_code") != 0 or not run_result.get("work_dir"):
+            return {}
+        try:
+            return dict(extract_metric_outputs(pipeline, Path(str(run_result["work_dir"]))))
+        except Exception:
+            # Best-effort extraction: a malformed produced file must not fail
+            # the session — the verdict then honestly reports the missing
+            # metrics.
+            logger.exception("session %s: metric output extraction failed", session_id)
+            return {}
+
+    def _manifest_step_sink(
+        self, session_id: str
+    ) -> Callable[[int, int, PlanStep, StepExecution], None]:
+        """One finished plan step -> SSE event pipeline_progress."""
+
+        def publish(completed: int, total: int, step: PlanStep, execution: StepExecution) -> None:
+            self._publish_pipeline_progress(
+                session_id, progress_payload(step, execution, completed, total)
+            )
+
+        return publish
+
+    def _manifest_intervention_sink(self, session_id: str) -> Callable[[dict], None]:
+        """One repair revision -> SSE event intervention (WP4)."""
+
+        def publish(record: dict) -> None:
+            self.events.publish(session_id, "intervention", record)
+
+        return publish
 
     def _fail_session(self, session_id: str, exc: Exception) -> None:
         """Terminal status for a failed drive, honouring a concurrent cancel.

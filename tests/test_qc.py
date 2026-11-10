@@ -7,13 +7,17 @@ import subprocess
 import sys
 from pathlib import Path
 
+import yaml
+from langchain_core.messages import AIMessage
+
 from loom.provenance.outputs import extract_metric_outputs
 from loom.provenance.verdict import (
     Verdict,
     VerdictCategory,
     compute_qc_verdict,
 )
-from loom.registry.loader import load_pipeline
+from loom.registry.loader import AnalysisSpec, load_pipeline
+from tests.test_runner_service import wait_for_status
 
 ROOT = Path(__file__).resolve().parents[1]
 PIPELINE = ROOT / "pipelines" / "qc-fastq" / "pipeline.yaml"
@@ -122,86 +126,114 @@ def test_qc_verdicts_are_separate_from_reproducibility() -> None:
     assert missing.verdict is Verdict.QC_UNVERIFIABLE
 
 
-def _preflight_driver(tmp_path: Path, metrics: dict, *, calls: list | None = None):
-    from loom.app.plan_driver import PlanDriver
-    from loom.core.config import NextflowConfig
+def _preflight_session(tmp_path: Path, metrics: dict, *, calls: list | None = None):
+    """A session service whose QC preflight runs before the main pipeline.
+
+    The real pipelines registry is used: the preflight compiles qc-fastq into
+    its own revision, executes it through the one PlanExecutor and turns its
+    metrics into the gate verdict.
+    """
+    from loom.core.config import LoomConfig, NextflowConfig
     from loom.execution.executor import StepExecution
-    from loom.execution.models import PlanLimits, RunState
-    from loom.execution.service import PlanService
-    from loom.registry.index import RegistryIndex
-    from loom.registry.loader import AnalysisSpec, load_pipeline
+    from loom.execution.models import RunState
+    from loom.server.runner_service import SessionRunnerService
     from loom.server.store import SessionStore
+    from tests.conftest import FakeLLM
 
     calls = calls if calls is not None else []
 
     class QCRunner:
-        """Writes the QC summary the preflight reads; records every launch."""
+        """Writes each step's declared outputs; records every launch."""
 
         def run(self, step, inputs, token, *, run_id, work_dir):
             work_dir = Path(work_dir)
             work_dir.mkdir(parents=True, exist_ok=True)
             calls.append((step.pipeline, str(work_dir)))
+            # A verified success must leave its trace, or the done gate refuses
+            # the session as un-auditable.
+            (work_dir / "trace.txt").write_text(
+                "task_id\thash\tprocess\ttag\tstatus\t%cpu\tpeak_rss\ttime\n"
+                f"1\t0x1\t{step.pipeline.upper()}\t-\tCOMPLETED\t100.0%\t16 MB\t1s\n",
+                encoding="utf-8",
+            )
             results = work_dir / "results"
             results.mkdir(parents=True, exist_ok=True)
-            (results / "qc_summary.json").write_text(json.dumps(metrics), encoding="utf-8")
-            (results / "qc_report.html").write_text("<html>qc</html>", encoding="utf-8")
+            if step.pipeline == "qc-fastq":
+                (results / "qc_summary.json").write_text(json.dumps(metrics), encoding="utf-8")
+                (results / "qc_report.html").write_text("<html>qc</html>", encoding="utf-8")
+            else:
+                de = results / "differential"
+                de.mkdir(parents=True, exist_ok=True)
+                (de / "de_genes.tsv").write_text("gene\tlog2fc\nGENE1\t1.0\n", encoding="utf-8")
+                multiqc = results / "multiqc"
+                multiqc.mkdir(parents=True, exist_ok=True)
+                (multiqc / "multiqc.html").write_text("<html>mqc</html>", encoding="utf-8")
             return StepExecution(state=RunState.SUCCEEDED, exit_code=0, work_dir=work_dir, pid=4242)
 
-    analysis = AnalysisSpec.model_validate(
-        {
-            "schema_version": 1,
-            "pipeline": "rnaseq-de-rice",
-            "session": "qc-gate",
-            "inputs": {"samplesheet": "data/samplesheet.csv"},
-            "parameters": {"contrast": "stress_vs_control"},
-            "follow_up": None,
-        }
-    )
-    pipeline = load_pipeline(ROOT / "pipelines" / "rnaseq-de-rice" / "pipeline.yaml")
+    data = tmp_path / "data"
+    data.mkdir(parents=True, exist_ok=True)
     # The manifest input must exist: the executor hashes literal inputs before
     # any launch and refuses a path it cannot resolve.
-    sheet = tmp_path / "data" / "samplesheet.csv"
-    sheet.parent.mkdir(parents=True, exist_ok=True)
-    sheet.write_text("sample,fastq_1\nS1,reads/S1.fastq\n", encoding="utf-8")
-    registry = RegistryIndex(str(ROOT / "pipelines"))
-    config = NextflowConfig(work_dir=str(tmp_path / "nextflow"))
-    store = SessionStore(str(tmp_path / "loom.db"))
-    store.create_session("qc-gate", source="interactive")
-    service = PlanService(
-        store,
-        registry,
-        session_id="qc-gate",
-        workspace=tmp_path,
-        read_roots=(tmp_path, registry.path),
-        limits=PlanLimits(max_parallel=1, memory_budget_gb=64.0),
-        step_runner=QCRunner(),
-        base_work_dir=config.work_dir,
-        owner_instance_id="owner-qc",
-        boot_id="boot-qc",
-    )
-    from loom.registry.references import ReferenceEntry
-
-    driver = PlanDriver(
-        session_id="qc-gate",
-        analysis=analysis,
-        pipeline=pipeline,
-        # The main pipeline requires a reference; a pinned one keeps the policy
-        # check out of the way (the fake runner never reads the reference).
-        reference=ReferenceEntry(
-            organism="Oryza_sativa",
-            assembly="IRGSP-1.0",
-            source="Ensembl Plants",
-            source_release="release 59",
-            sha256="a" * 64,
-            annotation_quality="high",
+    (data / "samplesheet.csv").write_text("sample,fastq_1\nS1,reads/S1.fastq\n", encoding="utf-8")
+    # The main pipeline requires a reference; a pinned one keeps the policy
+    # check out of the way (the fake runner never reads the reference).
+    (tmp_path / "references.yaml").write_text(
+        "\n".join(
+            [
+                "- organism: Oryza_sativa",
+                "  assembly: IRGSP-1.0",
+                "  source: Ensembl Plants",
+                '  source_release: "release 59"',
+                f"  sha256: {'a' * 64}",
+                "  annotation_quality: high",
+            ]
         ),
-        registry=registry,
-        chain=None,
-        nextflow_config=config,
-        plan_service=service,
+        encoding="utf-8",
+    )
+    config = LoomConfig(
+        db_path=str(tmp_path / "loom.db"),
+        registry_path=str(ROOT / "pipelines"),
+        references_path=str(tmp_path / "references.yaml"),
+        artifact_root=str(tmp_path / "runs"),
+        data_roots=[str(data)],
+        nextflow=NextflowConfig(work_dir=str(tmp_path / "nextflow")),
+        explore_requires_pipeline_approval=False,
         preflight_qc=True,
     )
-    return driver, calls
+    store = SessionStore(config.db_path)
+    runner = QCRunner()
+    service = SessionRunnerService(
+        store,
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>done</solution>")]),
+        step_runner=runner,
+    )
+    manifest = "\n".join(
+        [
+            "schema_version: 1",
+            "pipeline: rnaseq-de-rice",
+            "session: qc-gate",
+            "inputs:",
+            "  samplesheet: data/samplesheet.csv",
+            "parameters:",
+            "  contrast: stress_vs_control",
+            "reference:",
+            "  organism: Oryza_sativa",
+            "  assembly: IRGSP-1.0",
+            "  source: Ensembl Plants",
+            '  source_release: "release 59"',
+            "follow_up: null",
+        ]
+    )
+    analysis = AnalysisSpec.model_validate(yaml.safe_load(manifest))
+    store.create_session(
+        "qc-gate",
+        source="interactive",
+        analysis_yaml=manifest,
+        data_dir=str(data),
+        manifest_dir=str(tmp_path),
+    )
+    return config, store, service, analysis, calls
 
 
 def test_preflight_qc_passes_without_a_gate(tmp_path: Path) -> None:
@@ -212,13 +244,15 @@ def test_preflight_qc_passes_without_a_gate(tmp_path: Path) -> None:
         "duplication_rate": 0.2,
         "adapter_contamination": 0.01,
     }
-    driver, calls = _preflight_driver(tmp_path, metrics)
+    _config, store, service, analysis, calls = _preflight_session(tmp_path, metrics)
 
-    outcome = driver.run()
+    service.start_session("qc-gate", analysis)
 
-    assert outcome.pending is None
-    assert outcome.values["qc_preflight"]["verdict"] == "qc_pass"
-    assert calls and calls[0][0] == "qc-fastq"
+    assert wait_for_status(store, "qc-gate", {"done", "failed", "waiting_hitl"}) == "done"
+    assert [pipeline for pipeline, _ in calls] == ["qc-fastq", "rnaseq-de-rice"]
+    # The preflight verdict is a recorded artifact of the session.
+    kinds = [row["kind"] for row in store.get_artifacts("qc-gate")]
+    assert "qc_preflight" in kinds
 
 
 def test_preflight_qc_pauses_for_bad_data_and_human_override_skips(tmp_path: Path) -> None:
@@ -229,19 +263,21 @@ def test_preflight_qc_pauses_for_bad_data_and_human_override_skips(tmp_path: Pat
         "duplication_rate": 0.9,
         "adapter_contamination": 0.2,
     }
-    driver, calls = _preflight_driver(tmp_path, metrics)
+    _config, store, service, analysis, calls = _preflight_session(tmp_path, metrics)
 
-    outcome = driver.run()
+    service.start_session("qc-gate", analysis)
 
-    assert outcome.pending is not None
-    assert outcome.pending["type"] == "qc_gate"
-    assert outcome.pending["content"]["verdict"] == "qc_fail"
+    assert wait_for_status(store, "qc-gate", {"waiting_hitl", "failed"}) == "waiting_hitl"
+    pending = store.get_pending("qc-gate")
+    assert pending is not None
+    assert pending["type"] == "qc_gate"
+    assert json.loads(pending["content"])["verdict"] == "qc_fail"
     # The main pipeline never started while the gate was open.
     assert [pipeline for pipeline, _ in calls] == ["qc-fastq"]
 
-    approved = driver.run(approved_type="qc_gate", qc_approved=True)
+    service.approve("qc-gate", "qc_gate")
 
-    assert approved.pending is None
+    assert wait_for_status(store, "qc-gate", {"done", "failed"}) == "done"
     # The preflight ran once; the approved gate lets the main pipeline run.
     assert [pipeline for pipeline, _ in calls] == ["qc-fastq", "rnaseq-de-rice"]
 

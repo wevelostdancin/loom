@@ -19,7 +19,6 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
 from loom.agent.loop import ModelDecision
-from loom.app.plan_driver import STATE_FACT
 from loom.core.config import LoomConfig
 from loom.execution.ledger import RunLedger
 from loom.provenance.artifacts import LocalStore
@@ -27,7 +26,11 @@ from loom.provenance.finalize import ProvenanceResult
 from loom.queue.worker import run_once
 from loom.registry.loader import AnalysisSpec
 from loom.server.api import create_app
-from loom.server.runner_service import SessionRunnerService, _resolve_manifest_inputs
+from loom.server.runner_service import (
+    STATE_FACT,
+    SessionRunnerService,
+    _resolve_manifest_inputs,
+)
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
 from tests.support.fake_step_runner import FakeStepRunner, graph_config, make_data_dir

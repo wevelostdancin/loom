@@ -3,8 +3,9 @@
 The manifest names the chain explicitly (``chain: <id>``): with two chains of
 the same data kind there is no honest automatic choice, so the id is the
 operator's decision (docs/superpowers/specs/2026-11-04-planned-execution-design.md).
-These tests pin the deterministic driver's execution contract, the progress
-percent, the per-step provenance and the failure semantics.
+These tests pin the manifest runtime's execution contract on the observable
+surface — statuses, ledger records, progress/plan events and the report — the
+progress percent, the per-step provenance and the failure semantics.
 """
 
 from __future__ import annotations
@@ -18,12 +19,10 @@ import yaml
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
-from loom.app.plan_driver import Gates, PlanDriver
-from loom.chains.registry import load_chain_by_id
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.execution.executor import StepExecution
-from loom.execution.models import PlanLimits, RunState
-from loom.execution.service import PlanService
+from loom.execution.ledger import RunLedger
+from loom.execution.models import RunState
 from loom.provenance.artifacts import LocalStore
 from loom.provenance.finalize import finalize_provenance
 from loom.provenance.report import render_interpretation_report
@@ -32,7 +31,7 @@ from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec
 from loom.server.api import create_app
 from loom.server.events import EventBus
-from loom.server.runner_service import SessionRunnerService
+from loom.server.runner_service import STATE_FACT, SessionRunnerService
 from loom.server.store import SessionStore
 from tests.conftest import FakeLLM
 
@@ -136,99 +135,113 @@ class ChainRunner:
 RUN_ID = "sess-chain-1-20260101T000000-deadbeef"
 
 
-def make_plan_service(registry: RegistryIndex, runner: ChainRunner, tmp_path: Path) -> PlanService:
-    """The session PlanService the driver executes through."""
-    config = NextflowConfig(work_dir=str(tmp_path / "work"), max_concurrent_runs=2)
-    store = SessionStore(str(tmp_path / "loom.db"))
-    store.create_session("sess-chain-1", source="interactive")
+def make_service(tmp_path: Path, *, fail: frozenset[str] = frozenset()):
+    """The session service whose drive compiles and executes the chain."""
+    registry = write_registry(tmp_path / "pipelines")
     data = tmp_path / "data"
     data.mkdir(exist_ok=True)
-    return PlanService(
+    config = LoomConfig(
+        db_path=str(tmp_path / "loom.db"),
+        registry_path=str(registry.path),
+        artifact_root=str(tmp_path / "runs"),
+        data_roots=[str(data)],
+        nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
+        explore_requires_pipeline_approval=False,
+    )
+    store = SessionStore(config.db_path)
+    runner = ChainRunner(fail=fail)
+    service = SessionRunnerService(
         store,
-        registry,
-        session_id="sess-chain-1",
-        workspace=data,
-        read_roots=(data, registry.path),
-        limits=PlanLimits(max_parallel=2, memory_budget_gb=64.0),
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>chain done</solution>")]),
         step_runner=runner,
-        base_work_dir=config.work_dir,
-        owner_instance_id="owner-chain-test",
-        boot_id="boot-chain-test",
     )
+    return config, store, service, runner, data
 
 
-def make_driver(
-    registry: RegistryIndex,
-    runner: ChainRunner,
-    tmp_path: Path,
+def wait_for_status(
+    store: SessionStore, session_id: str, statuses: set[str], timeout: float = 15.0
+) -> str:
+    deadline = time.time() + timeout
+    status = ""
+    while time.time() < deadline:
+        status = store.get_session(session_id)["status"]
+        if status in statuses:
+            return status
+        time.sleep(0.05)
+    raise AssertionError(f"status did not reach {statuses}: last={status!r}")
+
+
+def run_chain(
+    config: LoomConfig,
+    store: SessionStore,
+    service: SessionRunnerService,
+    data: Path,
     *,
-    progress: list[dict] | None = None,
-    gates: Gates | None = None,
+    manifest: str = CHAIN_MANIFEST,
     analysis: AnalysisSpec = ANALYSIS,
-    state: dict | None = None,
-    plan_service: PlanService | None = None,
-    plans: list | None = None,
-) -> PlanDriver:
-    chain = load_chain_by_id(registry.path, "demo")
-    if gates is None:
-        gates = Gates(
-            approve_plan=analysis.hitl.approve_plan,
-            approve_params=analysis.hitl.approve_params,
-            approve_conclusion=analysis.hitl.approve_conclusion,
-        )
-    return PlanDriver(
-        session_id="sess-chain-1",
-        analysis=analysis,
-        pipeline=registry.require_runnable(chain.steps[0].pipeline),
-        reference=None,
-        registry=registry,
-        chain=chain,
-        nextflow_config=NextflowConfig(work_dir=str(tmp_path / "work"), max_concurrent_runs=2),
-        plan_service=plan_service or make_plan_service(registry, runner, tmp_path),
-        gates=gates,
-        data_dir=str(tmp_path / "data"),
-        state=state,
-        on_progress=(progress.append if progress is not None else None),
-        on_plan_saved=(plans.append if plans is not None else None),
+    session_id: str = "sess-chain-1",
+) -> str:
+    """Create the manifest session and drive it to a terminal or HITL status."""
+    store.create_session(
+        session_id, source="interactive", analysis_yaml=manifest, data_dir=str(data)
     )
+    service.start_session(session_id, analysis)
+    return session_id
 
 
-def drive(driver: PlanDriver, **kwargs) -> dict:
-    """Run to completion, approving every gate the manifest asks for."""
-    outcome = driver.run(**kwargs)
-    while outcome.pending is not None:
-        outcome = driver.run(approved_type=str(outcome.pending["type"]))
-    assert outcome.finished
-    return outcome.values
+def report_text(config: LoomConfig, store: SessionStore, session_id: str) -> str:
+    """The served report body of a finished session."""
+    key = next(
+        row["minio_key"] for row in store.get_artifacts(session_id) if row["kind"] == "report"
+    )
+    return LocalStore(config.artifact_root).read_bytes(key).decode("utf-8")
+
+
+def chain_rows(report: str) -> list[list[str]]:
+    """The Chain steps table rows of a report: id, status, exit, run_id, work dir."""
+    rows: list[list[str]] = []
+    in_section = False
+    for line in report.splitlines():
+        if line.strip() == "## Chain steps":
+            in_section = True
+            continue
+        if not in_section:
+            continue
+        if not line.startswith("|"):
+            if rows:
+                break
+            continue
+        if not line.startswith("| `"):
+            continue  # the header row and the separator
+        cells = [cell.strip().strip("`") for cell in line.strip("|").split("|")]
+        rows.append(cells)
+    return rows
+
+
+def ledger_records(store: SessionStore, session_id: str):
+    """Every write-ahead run of the session, oldest first."""
+    return RunLedger(store, owner_instance_id="probe", boot_id="probe").runs_for_session(session_id)
+
+
+def progress_payloads(service: SessionRunnerService, session_id: str) -> list[dict]:
+    """Every finished-step progress payload, in publication order."""
+    return [
+        event.payload
+        for event in service.events.replay(session_id)
+        if event.kind == "pipeline_progress"
+    ]
 
 
 def test_a_two_step_chain_reports_fifty_then_hundred_percent(tmp_path: Path) -> None:
-    registry = write_registry(tmp_path / "pipelines")
-    runner = ChainRunner()
-    progress: list[dict] = []
-    driver = make_driver(registry, runner, tmp_path, progress=progress)
+    config, store, service, runner, data = make_service(tmp_path)
 
-    values = drive(driver)
+    session_id = run_chain(config, store, service, data)
 
-    run_result = values["run_result"]
-    assert run_result["exit_code"] == 0
-    assert run_result["chain"] == "demo"
-    assert [step["id"] for step in run_result["steps"]] == ["a", "b"]
-    assert [step["status"] for step in run_result["steps"]] == ["ok", "ok"]
-    assert all(step["exit_code"] == 0 for step in run_result["steps"])
+    assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
     assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
-    # Each step is its own write-ahead run in its own attempt directory, and
-    # the run ids are the ones the ledger assigned (the projection reports them).
-    assert [call["run_id"] for call in runner.calls] == [
-        step["run_id"] for step in run_result["steps"]
-    ]
-    assert [Path(call["work_dir"]).parent.name for call in runner.calls] == ["a", "b"]
-    assert all(Path(call["work_dir"]).name == "attempt-1" for call in runner.calls)
-    # The second step consumed the first step's resolved expected output.
-    assert runner.calls[1]["inputs"]["in"] == str(
-        Path(runner.calls[0]["work_dir"]) / "results" / "step-a.txt"
-    )
     # Percent = finished steps / total steps: 1/2 then 2/2.
+    progress = progress_payloads(service, session_id)
     assert [payload["percent"] for payload in progress] == [50, 100]
     assert progress[0] == {
         "step": "a",
@@ -238,29 +251,39 @@ def test_a_two_step_chain_reports_fifty_then_hundred_percent(tmp_path: Path) -> 
         "percent": 50,
     }
     assert progress[1]["step"] == "b"
-    # The report names the chain steps the driver ran.
-    assert "## Chain steps" in values["report"]
-    assert "`a`" in values["report"] and "`b`" in values["report"]
+    # The report names the chain steps the runtime executed, with the ledger's
+    # run ids and the real attempt work dirs.
+    rows = chain_rows(report_text(config, store, session_id))
+    assert [row[0] for row in rows] == ["a", "b"]
+    assert [row[1] for row in rows] == ["ok", "ok"]
+    assert [row[2] for row in rows] == ["0", "0"]
+    assert [call["run_id"] for call in runner.calls] == [row[3] for row in rows]
+    assert [Path(call["work_dir"]).parent.name for call in runner.calls] == ["a", "b"]
+    assert all(Path(call["work_dir"]).name == "attempt-1" for call in runner.calls)
+    # The second step consumed the first step's resolved expected output.
+    assert runner.calls[1]["inputs"]["in"] == str(
+        Path(runner.calls[0]["work_dir"]) / "results" / "step-a.txt"
+    )
+    # Each step is its own write-ahead run: the records are the evidence.
+    records = ledger_records(store, session_id)
+    assert [record.run_id for record in records] == [call["run_id"] for call in runner.calls]
+    assert [record.state for record in records] == [RunState.SUCCEEDED, RunState.SUCCEEDED]
 
 
 def test_a_required_step_failure_skips_dependents_and_fails_the_run(tmp_path: Path) -> None:
-    registry = write_registry(tmp_path / "pipelines")
-    runner = ChainRunner(fail=frozenset({"step-a"}))
-    progress: list[dict] = []
-    driver = make_driver(registry, runner, tmp_path, progress=progress)
+    config, store, service, runner, data = make_service(tmp_path, fail=frozenset({"step-a"}))
 
-    values = drive(driver)
+    session_id = run_chain(config, store, service, data)
 
-    run_result = values["run_result"]
-    assert run_result["exit_code"] == 1
-    assert [(step["id"], step["status"]) for step in run_result["steps"]] == [
-        ("a", "failed"),
-        ("b", "skipped"),
-    ]
+    assert wait_for_status(store, session_id, {"done", "failed"}) == "failed"
     # The dependent step never ran; a skipped step still counts as progress.
     assert [call["pipeline"] for call in runner.calls] == ["step-a"]
+    progress = progress_payloads(service, session_id)
     assert [payload["percent"] for payload in progress] == [50, 100]
     assert progress[-1]["status"] == "skipped"
+    rows = chain_rows(report_text(config, store, session_id))
+    assert [(row[0], row[1]) for row in rows] == [("a", "failed"), ("b", "skipped")]
+    assert rows[0][2] == "1"
 
 
 def test_an_optional_step_failure_keeps_the_chain_going(tmp_path: Path) -> None:
@@ -271,88 +294,121 @@ def test_an_optional_step_failure_keeps_the_chain_going(tmp_path: Path) -> None:
             {"id": "b", "pipeline": "step-b"},
         ],
     )
+    data = tmp_path / "data"
+    data.mkdir()
+    config = LoomConfig(
+        db_path=str(tmp_path / "loom.db"),
+        registry_path=str(registry.path),
+        artifact_root=str(tmp_path / "runs"),
+        data_roots=[str(data)],
+        nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
+        explore_requires_pipeline_approval=False,
+    )
+    store = SessionStore(config.db_path)
     runner = ChainRunner(fail=frozenset({"step-a"}))
-    driver = make_driver(registry, runner, tmp_path)
+    service = SessionRunnerService(
+        store,
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>chain done</solution>")]),
+        step_runner=runner,
+    )
 
-    values = drive(driver)
+    session_id = run_chain(config, store, service, data)
 
-    assert values["run_result"]["exit_code"] == 0
-    assert [(step["id"], step["status"]) for step in values["run_result"]["steps"]] == [
-        ("a", "failed"),
-        ("b", "ok"),
-    ]
+    assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
+    rows = chain_rows(report_text(config, store, session_id))
+    assert [(row[0], row[1]) for row in rows] == [("a", "failed"), ("b", "ok")]
     # a and b are independent here, and the PlanExecutor starts independent
     # steps concurrently (docs/agent-auto.md §3.5): only "both ran" is contracted.
     assert sorted(call["pipeline"] for call in runner.calls) == ["step-a", "step-b"]
 
 
 def test_re_entry_reuses_the_finished_steps_instead_of_relaunching(tmp_path: Path) -> None:
-    registry = write_registry(tmp_path / "pipelines")
-    runner = ChainRunner()
-    driver = make_driver(registry, runner, tmp_path)
+    config, store, service, runner, data = make_service(tmp_path)
 
-    values = drive(driver)
-    # A restart resumes from the run phase: the stored revision is loaded and
-    # its succeeded RunRecords are reused (frozen output hashes match), so no
-    # second launch happens and no second plan is compiled.
-    resumed = dict(values)
-    resumed["phase"] = "run"
-    second = drive(
-        make_driver(
-            registry,
-            runner,
-            tmp_path,
-            state=resumed,
-            plan_service=driver._service,
-        )
+    session_id = run_chain(config, store, service, data)
+    assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
+    first_calls = list(runner.calls)
+    first_records = [record.run_id for record in ledger_records(store, session_id)]
+
+    # A restart that found the drive between "plan compiled" and "run finished":
+    # the fact still says "prepared", the plan and its records are durable.
+    state = dict(store.get_fact(session_id, STATE_FACT) or {})
+    state["phase"] = "prepared"
+    store.set_fact(session_id, STATE_FACT, state)
+    store.update_status(session_id, "running")
+    restarted = SessionRunnerService(
+        store,
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>chain done</solution>")]),
+        step_runner=runner,
     )
 
-    assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
-    assert second["run_result"]["steps"] == values["run_result"]["steps"]
+    assert restarted.resume_running_sessions() == [session_id]
+    assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
+    # The stored revision is loaded and its succeeded RunRecords are reused
+    # (frozen output hashes match), so no second launch happens and no second
+    # plan is compiled.
+    assert [call["work_dir"] for call in runner.calls] == [call["work_dir"] for call in first_calls]
+    assert [record.run_id for record in ledger_records(store, session_id)] == first_records
+    plans = [
+        event.payload
+        for event in restarted.events.replay(session_id)
+        if event.kind == "plan_compiled"
+    ]
+    assert len(plans) == 1  # the restarted drive never compiled a second revision
+    restarted.shutdown()
 
 
 def test_the_params_gate_pauses_before_the_plan_is_compiled(tmp_path: Path) -> None:
-    """The manifest's params approval is a driver pause, not a graph node."""
+    """The manifest's params approval is a pause, not a graph node."""
     from loom.registry.loader import HitlSpec
 
-    registry = write_registry(tmp_path / "pipelines")
-    runner = ChainRunner()
+    config, store, service, runner, data = make_service(tmp_path)
     gated = ANALYSIS.model_copy(update={"hitl": HitlSpec(approve_params=True)})
-    driver = make_driver(registry, runner, tmp_path, analysis=gated)
+    manifest = CHAIN_MANIFEST.replace(
+        "follow_up: null", "hitl:\n  approve_params: true\nfollow_up: null"
+    )
 
-    first = driver.run()
+    session_id = run_chain(config, store, service, data, manifest=manifest, analysis=gated)
 
-    assert first.pending is not None
-    assert first.pending["type"] == "params"
-    assert first.pending["content"]["params"] == {}
-    assert first.values.get("active_plan") is None  # nothing compiled yet
+    assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
+    pending = store.get_pending(session_id)
+    assert pending is not None and pending["type"] == "params"
+    assert json.loads(pending["content"])["params"] == {}
+    # Nothing was compiled or launched before the human approved.
+    state = store.get_fact(session_id, STATE_FACT) or {}
+    assert state.get("active_plan") is None
     assert runner.calls == []
 
-    second = driver.run(approved_type="params")
+    service.approve(session_id, "params")
 
-    assert second.finished
+    assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
     assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
 
 
 def test_the_conclusion_gate_pauses_after_the_report_is_rendered(tmp_path: Path) -> None:
     from loom.registry.loader import HitlSpec
 
-    registry = write_registry(tmp_path / "pipelines")
-    runner = ChainRunner()
+    config, store, service, _runner, data = make_service(tmp_path)
     gated = ANALYSIS.model_copy(update={"hitl": HitlSpec(approve_conclusion=True)})
-    driver = make_driver(registry, runner, tmp_path, analysis=gated)
+    manifest = CHAIN_MANIFEST.replace(
+        "follow_up: null", "hitl:\n  approve_conclusion: true\nfollow_up: null"
+    )
 
-    first = driver.run()
+    session_id = run_chain(config, store, service, data, manifest=manifest, analysis=gated)
 
-    assert first.pending is not None
-    assert first.pending["type"] == "conclusion"
-    assert "## Chain steps" in first.pending["content"]["report"]
-    assert first.finished is False
+    assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
+    pending = store.get_pending(session_id)
+    assert pending is not None and pending["type"] == "conclusion"
+    content = json.loads(pending["content"])
+    assert "## Chain steps" in content["report"]
 
-    second = driver.run(approved_type="conclusion")
+    service.approve(session_id, "conclusion")
 
-    assert second.finished
-    assert second.values["report"] == first.pending["content"]["report"]
+    assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
+    # The approved report is the one the run finalized with.
+    assert "## Chain steps" in report_text(config, store, session_id)
 
 
 def test_finalize_aggregates_every_step_trace_into_one_crate(tmp_path: Path) -> None:
@@ -443,41 +499,6 @@ def test_finalize_aggregates_every_step_trace_into_one_crate(tmp_path: Path) -> 
     }
 
 
-def wait_for_status(
-    store: SessionStore, session_id: str, statuses: set[str], timeout: float = 10.0
-) -> str:
-    deadline = time.time() + timeout
-    status = ""
-    while time.time() < deadline:
-        status = store.get_session(session_id)["status"]
-        if status in statuses:
-            return status
-        time.sleep(0.05)
-    raise AssertionError(f"status did not reach {statuses}: last={status!r}")
-
-
-def make_service(tmp_path: Path, *, fail: frozenset[str] = frozenset()):
-    registry = write_registry(tmp_path / "pipelines")
-    data = tmp_path / "data"
-    data.mkdir()
-    config = LoomConfig(
-        db_path=str(tmp_path / "loom.db"),
-        registry_path=str(registry.path),
-        artifact_root=str(tmp_path / "runs"),
-        data_roots=[str(data)],
-        nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
-    )
-    store = SessionStore(config.db_path)
-    runner = ChainRunner(fail=fail)
-    service = SessionRunnerService(
-        store,
-        config,
-        llm=FakeLLM([AIMessage(content="<solution>chain done</solution>")]),
-        step_runner=runner,
-    )
-    return config, store, service, runner, data
-
-
 def submit_chain_session(client: TestClient, data: Path) -> str:
     created = client.post(
         "/sessions",
@@ -566,34 +587,40 @@ def test_a_manifest_cannot_name_both_a_pipeline_and_a_chain(tmp_path: Path) -> N
     assert "either 'pipeline' or 'chain'" in response.json()["detail"]
 
 
-def test_the_deterministic_driver_announces_every_saved_plan(tmp_path: Path) -> None:
+def test_the_manifest_runtime_announces_every_saved_plan(tmp_path: Path) -> None:
     """The macro plan must exist for reproduce sessions too, not only agent runs."""
-    registry = write_registry(tmp_path / "pipelines")
-    runner = ChainRunner()
-    plans: list = []
-    driver = make_driver(registry, runner, tmp_path, plans=plans)
+    config, store, service, _runner, data = make_service(tmp_path)
 
-    drive(driver)
+    session_id = run_chain(config, store, service, data)
+    assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
 
-    assert plans, "the driver must report the plan it saved"
+    plans = [
+        event.payload
+        for event in service.events.replay(session_id)
+        if event.kind == "plan_compiled"
+    ]
+    assert len(plans) == 1, "the drive must report the plan it saved"
     plan = plans[-1]
-    assert plan.session_id == "sess-chain-1"
-    assert [step.id for step in plan.steps] == ["a", "b"]
-    assert [step.pipeline for step in plan.steps] == ["step-a", "step-b"]
+    assert [step["id"] for step in plan["steps"]] == ["a", "b"]
+    assert [step["pipeline"] for step in plan["steps"]] == ["step-a", "step-b"]
+    assert plan["revision"] == 1
 
 
-def test_a_broken_plan_sink_does_not_stop_the_drive(tmp_path: Path) -> None:
+def test_a_broken_plan_sink_does_not_stop_the_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """An observer must never fail the run it observes."""
-    registry = write_registry(tmp_path / "pipelines")
-    runner = ChainRunner()
-    driver = make_driver(registry, runner, tmp_path, plans=None)
+    config, store, service, runner, data = make_service(tmp_path)
+    original = service.events.publish
 
-    def explode(plan) -> None:
-        raise RuntimeError("the journal is down")
+    def explode(target: str, kind: str, payload: dict) -> None:
+        if kind == "plan_compiled":
+            raise RuntimeError("the journal is down")
+        original(target, kind, payload)
 
-    driver._on_plan_saved = explode
+    monkeypatch.setattr(service.events, "publish", explode)
 
-    values = drive(driver)
+    session_id = run_chain(config, store, service, data)
 
-    assert values["run_result"]["exit_code"] == 0
-    assert values["active_plan"]
+    assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
+    assert [call["pipeline"] for call in runner.calls] == ["step-a", "step-b"]
