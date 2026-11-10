@@ -680,7 +680,29 @@ def validate_plan(
             raise ValueError(
                 f"step {step.id!r}: output contracts do not match the registry manifest"
             )
-        if dict(step.params) != _validated_params(spec, dict(step.params)):
+        if step.pre_commands and step.kind != "repair":
+            # PlanStep already refuses this on construction; a stored plan is
+            # re-checked here too, because the runner would otherwise execute
+            # preparation commands a normal launch never declared.
+            raise ValueError(f"step {step.id!r}: only a repair step may declare pre-commands")
+        if step.kind == "repair":
+            # A repair may carry a strategy delta (relaxed read filters, a
+            # doubled sort memory) instead of the manifest defaults. The delta
+            # is allowed only when the manifest declares the parameter and the
+            # value passes its schema: an unknown name, a wrong type or a value
+            # outside the declared range is refused before anything launches.
+            try:
+                repair_params = _validated_params(spec, dict(step.params))
+            except ValueError as exc:
+                raise ValueError(
+                    f"step {step.id!r}: repair parameters do not fit the registry manifest: {exc}"
+                ) from exc
+            if dict(step.params) != repair_params:
+                raise ValueError(
+                    f"step {step.id!r}: repair parameters are not canonical for the "
+                    "registry manifest"
+                )
+        elif dict(step.params) != _validated_params(spec, dict(step.params)):
             raise ValueError(f"step {step.id!r}: parameters do not match the registry manifest")
         manifest_resources = _resources_for(spec)
         if step.resources != manifest_resources:

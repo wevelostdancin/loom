@@ -54,6 +54,8 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "LAUNCH_JSON",
     "LAUNCH_LOCK",
+    "PRE_COMMANDS_LOG",
+    "PRE_COMMANDS_MARKER",
     "LaunchState",
     "NextflowStepRunner",
     "PipelineRegistry",
@@ -71,6 +73,12 @@ LAUNCH_LOCK = "launch.lock"
 LAUNCH_JSON = "launch.json"
 #: Legacy liveness marker written by run_pipeline (fallback/diagnostic only).
 LEGACY_PID = "nextflow.pid"
+#: Records which preparation commands a resume must NOT run again.
+PRE_COMMANDS_MARKER = "pre_commands.done"
+#: Durable copy of the preparation output: a fresh launch truncates runner.log.
+PRE_COMMANDS_LOG = "pre_commands.log"
+#: Wall-clock cap for one preparation command (an index build is minutes long).
+_PRE_COMMAND_TIMEOUT_S = 3600.0
 #: A process ended by a signal: abnormal, never retried as a plain failure.
 SIGNALLED = "signalled"
 _POLL_S = 0.05
@@ -380,6 +388,64 @@ def cancel_work_dir(
     return True
 
 
+def _completed_pre_commands(work_dir: Path) -> tuple[tuple[int, tuple[str, ...]], ...]:
+    """The preparation commands a previous attempt in this work dir completed.
+
+    A corrupt or unreadable marker yields nothing: re-running an idempotent
+    index build is harmless, while trusting a half-written record is not.
+    """
+    try:
+        data = json.loads((work_dir / PRE_COMMANDS_MARKER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    if not isinstance(data, list):
+        return ()
+    completed: list[tuple[int, tuple[str, ...]]] = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        index = entry.get("index")
+        argv = entry.get("argv")
+        if not isinstance(index, int) or isinstance(index, bool):
+            continue
+        if not isinstance(argv, list) or not all(isinstance(item, str) for item in argv):
+            continue
+        completed.append((index, tuple(argv)))
+    return tuple(completed)
+
+
+def _record_pre_command(work_dir: Path, index: int, argv: tuple[str, ...]) -> None:
+    """Append one completed preparation command to the resume marker."""
+    completed = (*_completed_pre_commands(work_dir), (index, argv))
+    payload = [
+        {"index": item_index, "argv": list(item_argv)} for item_index, item_argv in completed
+    ]
+    target = work_dir / PRE_COMMANDS_MARKER
+    temporary = work_dir / f"{PRE_COMMANDS_MARKER}.tmp"
+    try:
+        temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        os.replace(temporary, target)
+    except OSError:
+        # The marker only spares a resume a repeated (idempotent) build: losing
+        # it never fails the step.
+        logger.warning("cannot record the completed pre-command in %s", work_dir, exc_info=True)
+
+
+def _append_pre_command_log(work_dir: Path, text: str) -> None:
+    """Append one preparation block to the run log and a durable copy.
+
+    run_pipeline opens runner.log with "w" for a fresh launch, so the block is
+    mirrored into pre_commands.log: the evidence of what was prepared must
+    survive the launcher truncating the run log.
+    """
+    for name in ("runner.log", PRE_COMMANDS_LOG):
+        try:
+            with (work_dir / name).open("a", encoding="utf-8") as handle:
+                handle.write(text)
+        except OSError:
+            logger.warning("cannot append the pre-command log in %s", work_dir, exc_info=True)
+
+
 def _manifest_memory(spec: PipelineSpec) -> float:
     """The memory the manifest pins (the compiler's default when it pins none)."""
     if spec.resources is not None:
@@ -494,6 +560,103 @@ class NextflowStepRunner:
             )
         return matches[0]
 
+    # -- preparation commands -------------------------------------------------
+
+    def _run_pre_commands(
+        self,
+        step: PlanStep,
+        work_dir: Path,
+        token: CancellationToken,
+        *,
+        resume: bool,
+    ) -> StepExecution | None:
+        """Run the step's argv preparation commands; None when all succeeded.
+
+        The commands run in the attempt work dir BEFORE Nextflow starts (a
+        repair step's index build). A resume skips the commands an earlier
+        attempt already completed, recorded in PRE_COMMANDS_MARKER: the
+        preparation of a dead attempt is not repeated, just like the launch it
+        belonged to. A non-zero exit (or a timeout) is a distinct failure, so
+        the pipeline is never started on an unprepared work dir.
+        """
+        if not step.pre_commands:
+            return None
+        completed = _completed_pre_commands(work_dir) if resume else ()
+        for index, argv in enumerate(step.pre_commands):
+            if token.cancelled:
+                return StepExecution(
+                    state=RunState.CANCELLED, work_dir=work_dir, error_code="cancelled"
+                )
+            if (index, argv) in completed:
+                continue
+            outcome = self._run_pre_command(argv, work_dir, token)
+            if outcome is not None:
+                return outcome
+            _record_pre_command(work_dir, index, argv)
+        return None
+
+    def _run_pre_command(
+        self, argv: tuple[str, ...], work_dir: Path, token: CancellationToken
+    ) -> StepExecution | None:
+        """Run one preparation command in the work dir; None on success."""
+        label = " ".join(argv)
+        header = f"[pre-command] {label}\n"
+        try:
+            process = subprocess.Popen(
+                list(argv),
+                cwd=str(work_dir),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                # Own session, like the launcher: a timeout can end the whole
+                # group instead of a wrapper whose children keep writing.
+                start_new_session=True,
+            )
+        except OSError as exc:
+            _append_pre_command_log(work_dir, header + f"[pre-command] cannot start: {exc}\n")
+            return StepExecution(
+                state=RunState.FAILED,
+                work_dir=work_dir,
+                error_code="pre_command_failed",
+                error=f"pre-command {label!r} cannot start: {exc}",
+            )
+
+        def on_cancel() -> None:
+            with contextlib.suppress(OSError):
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+
+        token.on_cancel(on_cancel)
+        try:
+            try:
+                raw, _ = process.communicate(timeout=_PRE_COMMAND_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                on_cancel()
+                process.communicate()
+                message = f"pre-command {label!r} timed out after {_PRE_COMMAND_TIMEOUT_S:g}s"
+                _append_pre_command_log(work_dir, header + f"[pre-command] {message}\n")
+                return StepExecution(
+                    state=RunState.FAILED,
+                    work_dir=work_dir,
+                    error_code="pre_command_failed",
+                    error=message,
+                )
+        finally:
+            token.remove_callback(on_cancel)
+        output = (raw or b"").decode("utf-8", errors="replace")
+        code = process.returncode
+        _append_pre_command_log(work_dir, header + output + f"[pre-command] exit {code}\n")
+        if token.cancelled:
+            return StepExecution(
+                state=RunState.CANCELLED, work_dir=work_dir, error_code="cancelled"
+            )
+        if code != 0:
+            return StepExecution(
+                state=RunState.FAILED,
+                work_dir=work_dir,
+                error_code="pre_command_failed",
+                error=f"pre-command {label!r} exited with {code}",
+            )
+        return None
+
     def run(
         self,
         step: PlanStep,
@@ -599,6 +762,12 @@ class NextflowStepRunner:
                     error_code="existing_run",
                     error="this work dir already contains a finished run",
                 )
+            # Preparation happens before the launch intent exists: a command
+            # that fails leaves no phantom run behind, and the step never
+            # starts Nextflow on an unprepared work dir.
+            prepared = self._run_pre_commands(step, work_dir, token, resume=resume)
+            if prepared is not None:
+                return prepared
             try:
                 # Durable intent before the process exists: a crash between the
                 # lock and the pid write leaves a record recovery can read.

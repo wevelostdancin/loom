@@ -18,7 +18,9 @@ import yaml
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
-from loom.core.config import NextflowConfig
+from loom.core.config import LoomConfig, NextflowConfig
+from loom.execution.ledger import RunLedger
+from loom.execution.service import PlanService
 from loom.healing.interventions import Intervention, InterventionType
 from loom.healing.strategies import (
     DEFAULT_STRATEGIES,
@@ -274,10 +276,11 @@ HEAL_PIPELINE = {
 
 
 class FakeHealingStepRunner:
-    """StepRunner writing an OOM failure log into the attempt work dir (WP4).
+    """StepRunner writing a failure log into the attempt work dir (WP4).
 
-    Fails with exit 137 while `fail_times` is not exhausted (None = always
-    fail), then succeeds. Records every launch.
+    Fails while `fail_times` is not exhausted (None = always fail), then
+    succeeds. Records every launch. The log text and the exit code decide the
+    healing strategy that matches, so a test can drive any failure class.
     """
 
     LOG_TEXT = "Error: Cannot allocate memory\nKilled\n"
@@ -287,9 +290,17 @@ class FakeHealingStepRunner:
         "1\tNFCORE_RNASEQ:FASTQC\tsample\tFAILED\t0.0\t512 MB\t0:00:10\n"
     )
 
-    def __init__(self, fail_times: int | None = None) -> None:
+    def __init__(
+        self,
+        fail_times: int | None = None,
+        *,
+        log_text: str | None = None,
+        exit_code: int = 137,
+    ) -> None:
         self.calls: list[dict] = []
         self.fail_times = fail_times
+        self.log_text = log_text if log_text is not None else self.LOG_TEXT
+        self.exit_code = exit_code
 
     def run(self, step, inputs, token, *, run_id, work_dir):
         from loom.execution.executor import StepExecution
@@ -298,13 +309,13 @@ class FakeHealingStepRunner:
         work_dir = Path(work_dir)
         work_dir.mkdir(parents=True, exist_ok=True)
         self.calls.append({"run_id": run_id, "kind": step.kind})
-        (work_dir / "runner.log").write_text(self.LOG_TEXT, encoding="utf-8")
+        (work_dir / "runner.log").write_text(self.log_text, encoding="utf-8")
         (work_dir / "trace.txt").write_text(self.TRACE_TSV, encoding="utf-8")
         failed = self.fail_times is None or len(self.calls) <= self.fail_times
         if failed:
             return StepExecution(
                 state=RunState.FAILED,
-                exit_code=137,
+                exit_code=self.exit_code,
                 work_dir=work_dir,
                 error_code="runner_failed",
                 error="the pipeline was killed",
@@ -315,62 +326,75 @@ class FakeHealingStepRunner:
         return StepExecution(state=RunState.SUCCEEDED, exit_code=0, work_dir=work_dir, pid=4242)
 
 
-def healing_registry(tmp_path: Path):
+def healing_registry(tmp_path: Path, manifest: dict | None = None):
     """A one-pipeline registry with the healing manifest."""
     from loom.registry.index import RegistryIndex
 
     root = tmp_path / "pipelines"
     directory = root / "rnaseq-de-rice"
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "pipeline.yaml").write_text(yaml.safe_dump(HEAL_PIPELINE), encoding="utf-8")
+    (directory / "pipeline.yaml").write_text(
+        yaml.safe_dump(manifest or HEAL_PIPELINE), encoding="utf-8"
+    )
     return RegistryIndex(root)
 
 
-def healing_driver(
+def healing_session(
     tmp_path: Path,
     runner: FakeHealingStepRunner,
     *,
     session: str,
-    on_intervention=None,
-    state: dict | None = None,
+    manifest: dict | None = None,
 ):
-    """The deterministic driver on a PlanService over the tmp registry."""
-    from loom.app.plan_driver import PlanDriver
-    from loom.execution.models import PlanLimits
-    from loom.execution.service import PlanService
-    from loom.server.store import SessionStore
-
-    registry = healing_registry(tmp_path)
+    """The manifest session driven on the one plan path over a tmp registry."""
+    registry = healing_registry(tmp_path, manifest)
     data = tmp_path / "data"
     data.mkdir(exist_ok=True)
-    store = SessionStore(str(tmp_path / "loom.db"))
-    store.create_session(session, source="interactive")
-    service = PlanService(
+    config = LoomConfig(
+        db_path=str(tmp_path / "loom.db"),
+        registry_path=str(registry.path),
+        artifact_root=str(tmp_path / "runs"),
+        data_roots=[str(data)],
+        nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
+        explore_requires_pipeline_approval=False,
+    )
+    store = SessionStore(config.db_path)
+    service = SessionRunnerService(
         store,
-        registry,
-        session_id=session,
-        workspace=data,
-        read_roots=(data, registry.path),
-        limits=PlanLimits(max_parallel=1, memory_budget_gb=64.0),
+        config,
+        llm=FakeLLM([AIMessage(content="<solution>done</solution>")]),
         step_runner=runner,
-        base_work_dir=tmp_path / "work",
-        owner_instance_id="owner-heal",
-        boot_id="boot-heal",
     )
     analysis = AnalysisSpec.model_validate(yaml.safe_load(HEAL_ANALYSIS))
-    driver = PlanDriver(
-        session_id=session,
-        analysis=analysis,
-        pipeline=registry.require_runnable("rnaseq-de-rice"),
-        reference=None,
-        registry=registry,
-        chain=None,
-        nextflow_config=NextflowConfig(work_dir=str(tmp_path / "work")),
-        plan_service=service,
-        state=state,
-        on_intervention=on_intervention,
+    store.create_session(
+        session, source="interactive", analysis_yaml=HEAL_ANALYSIS, data_dir=str(data)
     )
-    return driver, service
+    service.start_session(session, analysis)
+    return config, store, service, session
+
+
+def active_plan(service: SessionRunnerService, session_id: str) -> PlanService:
+    """The plan revision the session last activated (the repair, after healing)."""
+    return service.recovery_plan_service(session_id)
+
+
+def interventions_of(service: SessionRunnerService, session_id: str) -> list[dict]:
+    """The durable intervention log published on the event stream."""
+    return [
+        event.payload for event in service.events.replay(session_id) if event.kind == "intervention"
+    ]
+
+
+def pending_content(store: SessionStore, session_id: str) -> dict:
+    """The parsed content of the session's HITL row."""
+    pending = store.get_pending(session_id)
+    assert pending is not None
+    return json.loads(pending["content"])
+
+
+def ledger_records(store: SessionStore, session_id: str):
+    """Every write-ahead run of the session, oldest first."""
+    return RunLedger(store, owner_instance_id="probe", boot_id="probe").runs_for_session(session_id)
 
 
 # --- structured failure observation (plan §1.2) ---------------------------------------
@@ -416,12 +440,12 @@ class TestFailureObservation:
     def test_the_review_carries_the_json_failure_without_log_text(self, tmp_path: Path) -> None:
         """Integration: the manual-review content carries the JSON observation only."""
         runner = FakeHealingStepRunner()  # always fails with OOM
-        driver, _service = healing_driver(tmp_path, runner, session="sess-fail-obs")
+        _config, store, _service, session_id = healing_session(
+            tmp_path, runner, session="sess-fail-obs"
+        )
 
-        outcome = driver.run()
-
-        assert outcome.pending is not None
-        failure = outcome.pending["content"]["failure"]
+        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
+        failure = pending_content(store, session_id)["failure"]
         assert failure["type"] == "pipeline_failure"
         assert failure["error_class"] == "oom"
         assert failure["exit_code"] == 137
@@ -433,40 +457,42 @@ class TestFailureObservation:
         assert "Killed" not in rendered
 
 
-# --- integration: the driver accumulates interventions in its state -------------------
+# --- integration: the durable event stream keeps the intervention log -----------------
 
 
 class TestRunState:
-    def test_the_driver_accumulates_interventions_in_state(self, tmp_path: Path) -> None:
+    def test_the_drive_accumulates_interventions(self, tmp_path: Path) -> None:
         runner = FakeHealingStepRunner()  # always fails with OOM
-        driver, service = healing_driver(tmp_path, runner, session="sess-heal-unit")
+        _config, store, service, session_id = healing_session(
+            tmp_path, runner, session="sess-heal-unit"
+        )
 
-        outcome = driver.run()
-
+        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
         # Two repair revisions, each one a new immutable plan revision.
         assert [call["kind"] for call in runner.calls] == ["pipeline", "repair", "repair"]
-        values = outcome.values
-        assert len(values["interventions"]) == 2
-        assert values["interventions"][0]["strategy"] == "oom"
+        records = interventions_of(service, session_id)
+        assert len(records) == 2
+        assert records[0]["strategy"] == "oom"
         # The repair revision carries the raised memory request, so the
         # intervention says the change was applied — not just intended.
-        assert values["interventions"][0]["after"]["applied"] is True
-        assert values["interventions"][0]["after"]["resources"]["memory_gb"] > 1
-        assert outcome.pending is not None
-        assert outcome.pending["type"] == "manual_review"
-        assert outcome.pending["content"]["interventions"] == values["interventions"]
-        assert values["run_result"]["exit_code"] == 137
-        assert service.active() is not None and service.active().created_by == "repair"
+        assert records[0]["after"]["applied"] is True
+        assert records[0]["after"]["resources"]["memory_gb"] > 1
+        content = pending_content(store, session_id)
+        assert content["exit_code"] == 137
+        assert content["interventions"] == records
+        repair = active_plan(service, session_id).active()
+        assert repair is not None and repair.created_by == "repair"
 
-    def test_a_successful_run_projects_its_run_result(self, tmp_path: Path) -> None:
+    def test_a_successful_run_reaches_done_with_exit_zero(self, tmp_path: Path) -> None:
         runner = FakeHealingStepRunner(fail_times=0)  # succeeds on the first launch
-        driver, _service = healing_driver(tmp_path, runner, session="sess-run-obs")
+        _config, store, _service, session_id = healing_session(
+            tmp_path, runner, session="sess-run-obs"
+        )
 
-        outcome = driver.run()
-
-        assert outcome.finished
-        assert outcome.values["run_result"]["exit_code"] == 0
-        assert outcome.values["run_result"]["run_id"] == outcome.values["run_id"]
+        assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
+        assert store.get_pending(session_id) is None
+        records = ledger_records(store, session_id)
+        assert [record.exit_code for record in records] == [0]
 
     def test_the_failure_observation_lands_once(self, tmp_path: Path) -> None:
         """T11.3: the failure text lands once, however many attempts failed.
@@ -476,38 +502,145 @@ class TestRunState:
         observation, never a duplicate — is unchanged.
         """
         runner = FakeHealingStepRunner()  # always fails with OOM → identical log tail
-        driver, _service = healing_driver(tmp_path, runner, session="sess-retry-dedup")
+        _config, store, service, session_id = healing_session(
+            tmp_path, runner, session="sess-retry-dedup"
+        )
 
-        outcome = driver.run()
-
-        assert outcome.pending is not None
-        assert len(outcome.values["interventions"]) == 2
-        assert "failure" in outcome.pending["content"]
+        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
+        assert len(interventions_of(service, session_id)) == 2
+        assert "failure" in pending_content(store, session_id)
         assert len(runner.calls) == 3
 
-    def test_successful_heal_resets_error_count(self, tmp_path: Path) -> None:
-        """Audit №5: a healed run (exit_code=0) resets the error counter."""
+    def test_successful_heal_leaves_no_failure_state(self, tmp_path: Path) -> None:
+        """A healed run ends done: no pending gate, no error frame."""
         runner = FakeHealingStepRunner(fail_times=1)
-        driver, _service = healing_driver(
-            tmp_path, runner, session="sess-heal-reset", state={"error_count": 2}
+        _config, store, service, session_id = healing_session(
+            tmp_path, runner, session="sess-heal-reset"
         )
 
-        outcome = driver.run()
+        assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
+        assert store.get_pending(session_id) is None
+        assert [event for event in service.events.replay(session_id) if event.kind == "error"] == []
 
-        assert outcome.values["run_result"]["exit_code"] == 0
-        assert outcome.values["error_count"] == 0
-
-    def test_failed_run_keeps_error_count(self, tmp_path: Path) -> None:
-        """A still-failing run must not reset the error counter."""
+    def test_a_still_failing_run_keeps_the_failure_visible(self, tmp_path: Path) -> None:
+        """A run that never healed is not reported as done."""
         runner = FakeHealingStepRunner()  # always fails with OOM
-        driver, _service = healing_driver(
-            tmp_path, runner, session="sess-heal-nofail", state={"error_count": 2}
+        _config, store, _service, session_id = healing_session(
+            tmp_path, runner, session="sess-heal-nofail"
         )
 
-        outcome = driver.run()
+        assert wait_for_status(store, session_id, {"waiting_hitl"}) == "waiting_hitl"
+        assert pending_content(store, session_id)["exit_code"] == 137
 
-        assert outcome.values["run_result"]["exit_code"] == 137
-        assert outcome.values["error_count"] == 2
+
+# --- the repair revision carries the strategy delta (not just a marker) ---------------
+
+#: A manifest whose parameter schema declares the parametric deltas, so the
+#: repair can carry them and validate_plan can re-check them.
+PARAM_PIPELINE = {
+    **HEAL_PIPELINE,
+    "parameters": [
+        {"name": "min_length", "type": "int", "default": 50, "range": [1, 200]},
+        {"name": "min_reads", "type": "int", "default": 1000, "range": [1, 10000]},
+        {"name": "max_memory", "type": "int", "default": 1024, "range": [256, 8192]},
+    ],
+}
+
+
+def assert_revision_validates(tmp_path: Path, repair, manifest: dict | None = None) -> None:
+    """The repair revision must survive the execution-time re-validation."""
+    from loom.execution.compiler import validate_plan
+
+    registry = healing_registry(tmp_path, manifest)
+    data = tmp_path / "data"
+    validate_plan(repair, registry, data, (data, registry.path))
+
+
+class TestAppliedDeltas:
+    """A repair revision carries the strategy delta, not just an intention."""
+
+    def test_a_parameter_repair_carries_the_adjusted_params(self, tmp_path: Path) -> None:
+        runner = FakeHealingStepRunner(
+            fail_times=1,
+            log_text="Error: too few reads after trimming\n",
+            exit_code=1,
+        )
+        _config, store, service, session_id = healing_session(
+            tmp_path, runner, session="sess-param", manifest=PARAM_PIPELINE
+        )
+
+        assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
+        repair = active_plan(service, session_id).active()
+        assert repair is not None and repair.created_by == "repair"
+        step = repair.steps[0]
+        assert step.kind == "repair"
+        # The conservative delta: filters halved, the sort memory doubled.
+        assert step.params == {"min_length": 25, "min_reads": 500, "max_memory": 2048}
+        assert step.pre_commands == ()
+        record = interventions_of(service, session_id)[0]
+        assert record["strategy"] == "parameter_adjustment"
+        assert record["after"]["applied"] is True
+        assert_revision_validates(tmp_path, repair, PARAM_PIPELINE)
+
+    def test_a_missing_index_repair_carries_the_index_commands(self, tmp_path: Path) -> None:
+        runner = FakeHealingStepRunner(
+            fail_times=1,
+            log_text="ERROR: bwa index: reference not found: /refs/oryza/genome.fa\n",
+            exit_code=1,
+        )
+        _config, store, service, session_id = healing_session(
+            tmp_path, runner, session="sess-index"
+        )
+
+        assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
+        repair = active_plan(service, session_id).active()
+        assert repair is not None
+        step = repair.steps[0]
+        assert step.pre_commands == (("bwa", "index", "/refs/oryza/genome.fa"),)
+        record = interventions_of(service, session_id)[0]
+        assert record["strategy"] == "missing_index"
+        assert record["after"]["applied"] is True
+        assert_revision_validates(tmp_path, repair)
+
+    def test_a_marker_only_strategy_is_not_reported_as_applied(self, tmp_path: Path) -> None:
+        """Chromosome naming has no expression in the plan: applied stays False."""
+        runner = FakeHealingStepRunner(
+            fail_times=1,
+            log_text="Sequence name 'chr1' not found in the sequence dictionary\n",
+            exit_code=1,
+        )
+        _config, store, service, session_id = healing_session(
+            tmp_path, runner, session="sess-marker"
+        )
+
+        assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
+        repair = active_plan(service, session_id).active()
+        assert repair is not None
+        step = repair.steps[0]
+        assert step.params == {}
+        assert step.pre_commands == ()
+        record = interventions_of(service, session_id)[0]
+        assert record["strategy"] == "chromosome_naming"
+        assert record["after"]["applied"] is False
+
+    def test_an_undeclared_parameter_delta_is_skipped_not_faked(self, tmp_path: Path) -> None:
+        """The default manifest declares no parameters: the delta cannot apply."""
+        runner = FakeHealingStepRunner(
+            fail_times=1,
+            log_text="Error: too few reads after trimming\n",
+            exit_code=1,
+        )
+        _config, store, service, session_id = healing_session(
+            tmp_path, runner, session="sess-param-undeclared"
+        )
+
+        assert wait_for_status(store, session_id, {"done", "failed"}) == "done"
+        repair = active_plan(service, session_id).active()
+        assert repair is not None
+        assert repair.steps[0].params == {}
+        record = interventions_of(service, session_id)[0]
+        assert record["after"]["applied"] is False
+        assert_revision_validates(tmp_path, repair)
 
 
 # --- integration: session lifecycle --------------------------------------------------

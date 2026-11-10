@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from loom.execution.compiler import (
+    _validated_params,
     compile_agent_proposal,
     compile_chain,
     compile_single_pipeline,
@@ -45,6 +46,7 @@ from loom.execution.models import (
     PlanStep,
     ResourceRequest,
     RunState,
+    ScalarParam,
     StepRun,
     StepStatus,
     VerificationState,
@@ -60,7 +62,7 @@ from loom.healing.strategies import (
     match_strategy,
 )
 from loom.registry.index import RegistryIndex
-from loom.registry.loader import load_pipeline
+from loom.registry.loader import PipelineSpec, load_pipeline
 from loom.registry.references import (
     ReferenceEntry,
     load_reference_entries,
@@ -75,6 +77,22 @@ __all__ = ["MAX_REPAIRS_PER_RUN", "PlanService", "load_reference_entries"]
 
 #: Repairs attempted after one failed plan run (the WP4 intervention budget).
 MAX_REPAIRS_PER_RUN = 2
+
+
+#: Session fact recording the runs whose intermediate work dirs were archived
+#: by `loom gc`. The frozen output hashes stay the evidence: a later projection
+#: reports the recorded outcome instead of invalidating a success whose bytes
+#: were deleted on purpose.
+WORKDIR_PRUNED_FACT = "workdir_pruned"
+
+
+def pruned_run_ids(store: Any, session_id: str) -> frozenset[str]:
+    """Runs of one session whose work dirs were archived by the disk sweep."""
+    stored = store.get_fact(session_id, WORKDIR_PRUNED_FACT) or {}
+    run_ids = stored.get("run_ids") if isinstance(stored, Mapping) else None
+    if not isinstance(run_ids, list):
+        return frozenset()
+    return frozenset(str(item) for item in run_ids if item)
 
 
 class PlanService:
@@ -522,7 +540,12 @@ class PlanService:
             # claim a change reached Nextflow when the revision may not even
             # have started.
             for record in records:
-                record["after"]["applied"] = self._repair_ran(repair, run, record)
+                # Applied needs BOTH: the revision carries the delta, and the
+                # repaired step actually ran. A carried delta of a step that
+                # never launched changed nothing.
+                record["after"]["applied"] = bool(
+                    record["after"].get("applied")
+                ) and self._repair_ran(repair, run, record)
             log.extend(records)
             if on_intervention is not None:
                 for record in records:
@@ -594,6 +617,11 @@ class PlanService:
                     "unverified_success",
                     "a succeeded record without frozen hashes cannot be reused",
                 )
+            if record.run_id in pruned_run_ids(self.store, self._session_id):
+                # The operator archived the intermediates on purpose (loom gc):
+                # re-verifying bytes that were deliberately deleted must not
+                # turn a finished, verified success into a failure.
+                return _record_step_run_plain(record, step.optional)
             check = verify_frozen(step, Path(record.work_dir), record.outputs or {})
             if not check.ok:
                 # Fail closed and make the invalidation durable: invalid is
@@ -894,19 +922,56 @@ class PlanService:
             if not matches:
                 return None
             inputs[name] = str(matches[0])
+        resources, params, pre_commands = self._repair_deltas(
+            step, runs.get(step.id), memory_budget_gb
+        )
         return step.model_copy(
             update={
                 "kind": "repair",
                 "parent_run_id": parent_run_id,
                 "needs": tuple(dep for dep in step.needs if dep in repair_ids),
                 "inputs": inputs,
-                "resources": self._healed_resources(step, runs.get(step.id), memory_budget_gb),
+                "resources": resources,
+                "params": params,
+                "pre_commands": pre_commands,
             }
         )
 
-    def _healed_resources(
+    def _repair_deltas(
         self, step: PlanStep, step_run: StepRun | None, memory_budget_gb: float
-    ) -> Any:
+    ) -> tuple[ResourceRequest, dict[str, ScalarParam], tuple[tuple[str, ...], ...]]:
+        """The deltas this repair can carry: resources, params, pre-commands.
+
+        The manifest hint is the floor and the plan budget the ceiling for
+        memory; a parameter delta is applied only when the manifest declares
+        the parameter and the value passes its schema; an index plan becomes
+        the step's argv preparation commands. A delta the plan cannot express
+        is dropped rather than faked: the intervention record then says the
+        change was not applied, and the step still gets its repair revision.
+        """
+        unchanged = (step.resources, dict(step.params), step.pre_commands)
+        if step_run is None:
+            return unchanged
+        try:
+            strategy = self._matched_strategy(step_run)
+            if strategy is None:
+                return unchanged
+            _before, after = self._intended_change(step, strategy, self._failure_for(step_run))
+        except Exception:
+            # The delta is an optimisation of the repair, not its reason: a
+            # manifest this code cannot read must not cost the step its repair
+            # revision.
+            logger.debug("healing delta unavailable", exc_info=True)
+            return unchanged
+        return (
+            self._healed_resources(step, after, memory_budget_gb),
+            self._adjusted_params(step, after),
+            _index_pre_commands(after),
+        )
+
+    def _healed_resources(
+        self, step: PlanStep, after: Mapping[str, Any], memory_budget_gb: float
+    ) -> ResourceRequest:
         """The resource request this repair carries, after the strategy.
 
         The manifest hint is the floor; a matched strategy may raise it (an
@@ -915,26 +980,44 @@ class PlanService:
         the budget is a safety bound, and a repair that cannot fit keeps the
         manifest request instead of failing the whole revision.
         """
-        if step_run is None:
-            return step.resources
-        try:
-            strategy = self._matched_strategy(step_run)
-            if strategy is None:
-                return step.resources
-            _before, after = self._intended_change(step, strategy, self._failure_for(step_run))
-            requested = (after.get("resources") or {}).get("memory_gb")
-        except Exception:
-            # The resource hint is an optimisation of the repair, not its
-            # reason: a manifest this code cannot read must not cost the step
-            # its repair revision.
-            logger.debug("healing resource hint unavailable", exc_info=True)
-            return step.resources
-        if not isinstance(requested, (int, float)):
+        requested = (after.get("resources") or {}).get("memory_gb")
+        if not isinstance(requested, (int, float)) or isinstance(requested, bool):
             return step.resources
         capped = min(float(requested), float(memory_budget_gb))
         if capped <= step.resources.memory_gb:
             return step.resources
         return ResourceRequest(memory_gb=capped, measured=False)
+
+    def _adjusted_params(self, step: PlanStep, after: Mapping[str, Any]) -> dict[str, ScalarParam]:
+        """The step's params with the strategy's parameter delta applied.
+
+        A parameter the manifest does not declare is skipped: the manifest is
+        the contract, and a repair that silently extended it would launch with
+        a value the pipeline never modelled. A value the schema refuses (type,
+        range) is skipped for the same reason, one parameter at a time, so a
+        partially applicable delta still relaxes what it can.
+        """
+        adjustments = (after.get("metadata") or {}).get("param_adjustments")
+        if not isinstance(adjustments, Mapping):
+            return dict(step.params)
+        spec = self._spec_for(step)
+        if spec is None:
+            return dict(step.params)
+        declared = {parameter.name for parameter in spec.parameters}
+        params = dict(step.params)
+        for name, value in adjustments.items():
+            if name not in declared or not isinstance(value, (bool, int, float, str)):
+                continue
+            try:
+                params = _validated_params(spec, {**params, name: value})
+            except ValueError:
+                logger.info(
+                    "session %s: healing parameter %r=%r is refused by the manifest; skipped",
+                    self._session_id,
+                    name,
+                    value,
+                )
+        return params
 
     def _failure_for(self, step_run: StepRun | None) -> Any:
         """The failure context of one failed step run, or None without a work dir.
@@ -956,18 +1039,20 @@ class PlanService:
     ) -> list[dict]:
         """One truthful intervention per matched failure of the repaired run.
 
-        The repair revision re-runs the sealed step: validate_plan pins its
-        params and resources to the manifest, so a strategy resource change
-        cannot be applied inside the plan. The record therefore publishes the
-        change the strategy intended and states explicitly that this revision
-        does not apply it (the plan model cannot express it; Task 6b owns that).
+        The record publishes the change the strategy intended AND whether the
+        repair revision actually carries it: a strategy delta becomes step
+        params, pre-commands or a raised memory request (see _repair_deltas),
+        and a strategy that only names an intent (a contig normalisation, a
+        container pin) has no expression in the plan. "applied" is True only
+        for the former, and only once the repaired step has run.
         """
         runs = {step.step_id: step for step in run.steps}
-        repair_ids = {step.id for step in repair.steps}
+        repaired = {step.id: step for step in repair.steps}
         records: list[dict] = []
         for step in plan.steps:
             step_run = runs.get(step.id)
-            if step_run is None or step.id not in repair_ids:
+            repair_step = repaired.get(step.id)
+            if step_run is None or repair_step is None:
                 continue
             if step_run.status not in (StepStatus.FAILED, StepStatus.FAILED_OPTIONAL):
                 continue
@@ -975,8 +1060,6 @@ class PlanService:
             if strategy is None:
                 continue
             before, after = self._intended_change(step, strategy, self._failure_for(step_run))
-            # Provisional: the caller sets it once the repair actually runs.
-            applied = False
             record = Intervention(
                 type=strategy.intervention_type,
                 strategy=strategy.name,
@@ -994,11 +1077,8 @@ class PlanService:
                     "steps": [item.id for item in repair.steps],
                     "kind": "repair",
                     "parent_run_id": step_run.run_id,
-                    # True when the repair revision carries the raised request
-                    # (an OOM repair); False when the strategy has no expression
-                    # in the plan (a missing index is built by the pipeline, not
-                    # by a resource request).
-                    "applied": applied,
+                    # Provisional: the caller keeps it only if the step ran.
+                    "applied": _carries_change(step, repair_step),
                 },
             ).as_dict()
             records.append(record)
@@ -1007,10 +1087,9 @@ class PlanService:
     def _repair_ran(self, repair: ExecutionPlan, run: PlanRun, record: dict) -> bool:
         """Whether the repaired step of this record actually launched.
 
-        The raise is carried by the repair step, and the launcher turns it
-        into a Nextflow directive — but only if that step ran. A revision that
-        was saved and never executed, or a step skipped because a dependency
-        failed, must not claim the change was applied.
+        A carried change is only applied if the step ran: a revision that was
+        saved and never executed, or a step skipped because a dependency
+        failed, must not claim the change reached the runner.
         """
         parent = (record.get("before") or {}).get("run_id")
         ids = {item.id for item in repair.steps if item.parent_run_id == parent}
@@ -1038,15 +1117,58 @@ class PlanService:
             "resources": {"memory_gb": step.resources.memory_gb},
             "metadata": {},
         }
-        try:
-            spec = (
-                load_pipeline(step.source)
-                if step.source
-                else self._registry.require_runnable(step.pipeline)
-            )
-        except (KeyError, OSError, ValueError):
+        spec = self._spec_for(step)
+        if spec is None:
             return dict(fallback), dict(fallback)
         return intended_request_change(strategy, spec, step.params, failure)
+
+    def _spec_for(self, step: PlanStep) -> PipelineSpec | None:
+        """The executable manifest of the step, or None when it cannot be read."""
+        try:
+            if step.source:
+                return load_pipeline(step.source)
+            return self._registry.require_runnable(step.pipeline)
+        except (KeyError, OSError, ValueError):
+            return None
+
+
+def _carries_change(step: PlanStep, repaired: PlanStep) -> bool:
+    """Whether a repair step actually carries a strategy delta.
+
+    Compared against the failed step, so a repair that only re-runs the same
+    parameters is honestly reported as "the plan cannot express this change".
+    """
+    return (
+        repaired.params != step.params
+        or repaired.pre_commands != step.pre_commands
+        or repaired.resources != step.resources
+    )
+
+
+def _index_pre_commands(after: Mapping[str, Any]) -> tuple[tuple[str, ...], ...]:
+    """The index build plan a strategy proposed, as argv pre-commands.
+
+    A malformed plan yields no command at all: an invented or half-parsed
+    build would run a tool nobody asked for, which is worse than a repair that
+    admits it cannot prepare the index.
+    """
+    planned = (after.get("metadata") or {}).get("index_commands")
+    if not isinstance(planned, list):
+        return ()
+    commands: list[tuple[str, ...]] = []
+    for item in planned:
+        if not isinstance(item, Mapping):
+            return ()
+        tool = item.get("tool")
+        arguments = item.get("args")
+        if not isinstance(tool, str) or not tool:
+            return ()
+        if not isinstance(arguments, list):
+            return ()
+        if not all(isinstance(argument, str) and argument for argument in arguments):
+            return ()
+        commands.append((tool, *arguments))
+    return tuple(commands)
 
 
 def _record_step_run_plain(record: RunRecord, optional: bool) -> StepRun:

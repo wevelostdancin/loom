@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -88,30 +89,34 @@ def fake_launch(
     script: str = "raise SystemExit(0)",
     seen: list | None = None,
     gate: threading.Event | None = None,
+    probe: Callable[[Path], dict] | None = None,
 ):
     """A run_pipeline look-alike: asserts the lock, starts a real subprocess."""
 
     def launch(request, cfg, *, run_id: str, work_dir, resume: bool) -> RunHandle:
         work_dir = Path(work_dir)
         if seen is not None:
-            seen.append(
-                {
-                    "run_id": run_id,
-                    "work_dir": work_dir,
-                    "resume": resume,
-                    "profile": cfg.profile,
-                    "params": dict(request.params),
-                    "inputs": dict(request.inputs),
-                    "reference": request.reference,
-                    "metadata": dict(request.metadata),
-                    "lock_exists": (work_dir / "launch.lock").exists(),
-                    "launch_json": (
-                        json.loads((work_dir / "launch.json").read_text(encoding="utf-8"))
-                        if (work_dir / "launch.json").exists()
-                        else None
-                    ),
-                }
-            )
+            record = {
+                "run_id": run_id,
+                "work_dir": work_dir,
+                "resume": resume,
+                "profile": cfg.profile,
+                "params": dict(request.params),
+                "inputs": dict(request.inputs),
+                "reference": request.reference,
+                "metadata": dict(request.metadata),
+                "lock_exists": (work_dir / "launch.lock").exists(),
+                "launch_json": (
+                    json.loads((work_dir / "launch.json").read_text(encoding="utf-8"))
+                    if (work_dir / "launch.json").exists()
+                    else None
+                ),
+            }
+            if probe is not None:
+                # Snapshot the work dir at launch time: what a pre-command
+                # wrote must already be there before Nextflow starts.
+                record.update(probe(work_dir))
+            seen.append(record)
         if gate is not None:
             # Hold the launch so the test can read the intent record first.
             assert gate.wait(timeout=10), "the test never released the launch"
@@ -741,3 +746,128 @@ def test_a_normal_step_passes_no_memory_override(tmp_path: Path, monkeypatch) ->
     )
 
     assert seen and seen[0]["metadata"] == {}
+
+
+# --- preparation commands (a repair step's index builds) -----------------------
+
+#: Writes a marker into the work dir: proof the command ran there, before launch.
+_PREPARE = "import pathlib; pathlib.Path('prepared.txt').write_text('ready')"
+
+
+def test_pre_commands_run_before_the_nextflow_launch(tmp_path: Path, monkeypatch) -> None:
+    """A repair step prepares its inputs in the attempt dir, then launches."""
+    seen: list[dict] = []
+    monkeypatch.setattr(
+        "loom.execution.nextflow_runner.run_pipeline",
+        fake_launch(
+            seen=seen,
+            probe=lambda work_dir: {
+                "prepared": (
+                    (work_dir / "prepared.txt").read_text(encoding="utf-8")
+                    if (work_dir / "prepared.txt").exists()
+                    else None
+                )
+            },
+        ),
+    )
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+    step = make_step(
+        kind="repair",
+        parent_run_id="run-parent",
+        pre_commands=((sys.executable, "-c", _PREPARE),),
+    )
+    work_dir = tmp_path / "work"
+
+    result = run_step(runner, work_dir, step=step)
+
+    assert result.state is RunState.SUCCEEDED
+    # The command ran in the work dir, before Nextflow was started.
+    assert seen and seen[0]["prepared"] == "ready"
+    log = (work_dir / "pre_commands.log").read_text(encoding="utf-8")
+    assert "[pre-command]" in log
+    assert _PREPARE in log
+    assert "exit 0" in log
+
+
+def test_a_failing_pre_command_fails_the_step_before_any_launch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+    step = make_step(
+        kind="repair",
+        parent_run_id="run-parent",
+        pre_commands=((sys.executable, "-c", "raise SystemExit(7)"),),
+    )
+    work_dir = tmp_path / "work"
+
+    result = run_step(runner, work_dir, step=step)
+
+    assert result.state is RunState.FAILED
+    assert result.error_code == "pre_command_failed"
+    assert "exited with 7" in (result.error or "")
+    assert seen == []  # Nextflow was never started
+    assert not (work_dir / "launch.lock").exists()
+    assert not (work_dir / "launch.json").exists()
+    # The command and its output are in the run log (nothing truncated it).
+    log = (work_dir / "runner.log").read_text(encoding="utf-8")
+    assert "[pre-command]" in log
+    assert "exit 7" in log
+
+
+def test_a_resume_does_not_rerun_a_completed_pre_command(tmp_path: Path, monkeypatch) -> None:
+    """-resume keeps the preparation a dead attempt already completed."""
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+    counter = tmp_path / "counter.txt"
+    step = make_step(
+        kind="repair",
+        parent_run_id="run-parent",
+        pre_commands=(
+            (
+                sys.executable,
+                "-c",
+                "import pathlib;"
+                f" p = pathlib.Path({str(counter)!r});"
+                " p.write_text((p.read_text() if p.exists() else '') + 'x')",
+            ),
+        ),
+    )
+    work_dir = tmp_path / "work"
+
+    first = run_step(runner, work_dir, step=step)
+    second = runner.run(
+        step,
+        {"in": "/data/s.fastq"},
+        CancellationToken(),
+        run_id="run-2",
+        work_dir=work_dir,
+        resume=True,
+    )
+
+    assert first.state is RunState.SUCCEEDED
+    assert second.state is RunState.SUCCEEDED
+    assert counter.read_text(encoding="utf-8") == "x"  # prepared once, not twice
+    assert (work_dir / "pre_commands.done").is_file()
+    assert len(seen) == 2
+
+
+def test_a_pre_command_that_hangs_is_a_bounded_failure(tmp_path: Path, monkeypatch) -> None:
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    monkeypatch.setattr("loom.execution.nextflow_runner._PRE_COMMAND_TIMEOUT_S", 0.2)
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+    step = make_step(
+        kind="repair",
+        parent_run_id="run-parent",
+        pre_commands=((sys.executable, "-c", "import time; time.sleep(30)"),),
+    )
+
+    result = run_step(runner, tmp_path / "work", step=step)
+
+    assert result.state is RunState.FAILED
+    assert result.error_code == "pre_command_failed"
+    assert "timed out" in (result.error or "")
+    assert seen == []

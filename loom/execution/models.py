@@ -6,8 +6,9 @@ registry and the allowed filesystem roots and returns an immutable
 touches persistence — those are later tasks.
 
 Determinism is structural: ``plan_id`` is ``plan-<sha256(body)>`` over the
-canonical session id, goal and ordered steps (resolved inputs/params, pipeline
-content hashes, output contracts, ``parent_run_id``). It deliberately excludes
+canonical session id, goal and ordered steps (resolved inputs/params,
+preparation commands, pipeline content hashes, output contracts,
+``parent_run_id``). It deliberately excludes
 ``plan_id``, ``plan_hash``, ``revision``, ``limits``, ``created_at``,
 ``created_by`` and manifest ``source`` provenance: recompiling identical
 logic yields the same id. ``plan_hash`` covers the whole stored plan except
@@ -258,6 +259,10 @@ class PlanStep(_Strict):
     needs: tuple[str, ...] = ()
     inputs: dict[str, str] = Field(default_factory=dict)
     params: dict[str, ScalarParam] = Field(default_factory=dict)
+    #: argv preparation commands (bwa index, samtools faidx) run in the attempt
+    #: work dir BEFORE Nextflow starts. Repair-only: a normal launch prepares
+    #: nothing. Each command is an argv, never a shell line.
+    pre_commands: tuple[tuple[str, ...], ...] = ()
     outputs: tuple[OutputContract, ...] = ()
     optional: bool = False
     resources: ResourceRequest = Field(default_factory=lambda: ResourceRequest(memory_gb=1.0))
@@ -304,6 +309,25 @@ class PlanStep(_Strict):
                 raise ValueError(f"parameter {key!r} must be finite")
         return value
 
+    @field_validator("pre_commands")
+    @classmethod
+    def _argv_commands(cls, value: tuple[tuple[str, ...], ...]) -> tuple[tuple[str, ...], ...]:
+        """Every preparation command is a non-empty argv of non-empty strings.
+
+        argv is the contract: the runner passes the list to exec, so no shell
+        ever parses it and a quoted argument stays one argument. An empty
+        command or argument names nothing runnable, and a NUL cannot reach exec.
+        """
+        for command in value:
+            if not command:
+                raise ValueError("a pre-command must be a non-empty argv")
+            for argument in command:
+                if not argument:
+                    raise ValueError("pre-command arguments must be non-empty strings")
+                if "\x00" in argument:
+                    raise ValueError("pre-command arguments must not contain NUL")
+        return value
+
     @model_validator(mode="after")
     def _step_contract(self) -> PlanStep:
         if len(set(self.needs)) != len(self.needs):
@@ -312,6 +336,8 @@ class PlanStep(_Strict):
             raise ValueError(f"step {self.id!r}: a repair step needs parent_run_id")
         if self.kind == "pipeline" and self.parent_run_id is not None:
             raise ValueError(f"step {self.id!r}: a pipeline step must not set parent_run_id")
+        if self.kind != "repair" and self.pre_commands:
+            raise ValueError(f"step {self.id!r}: only a repair step may declare pre-commands")
         names = [contract.name for contract in self.outputs]
         duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
         if duplicates:
@@ -506,6 +532,7 @@ def _step_body(step: PlanStep) -> dict[str, Any]:
         "needs": sorted(step.needs),
         "inputs": dict(step.inputs),
         "params": dict(step.params),
+        "pre_commands": [list(command) for command in step.pre_commands],
         "outputs": [
             {
                 "name": contract.name,

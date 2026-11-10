@@ -513,6 +513,103 @@ def test_pipeline_steps_reject_a_parent_run_id(
 
 
 # --------------------------------------------------------------------------
+# Repair preparation commands: argv, repair-only and part of the identity
+# --------------------------------------------------------------------------
+
+
+def _repair_step(step: PlanStep, **update: Any) -> PlanStep:
+    """A repair copy of a compiled step, the way compose_repair builds it."""
+    return step.model_copy(update={"kind": "repair", "parent_run_id": "run-1", **update})
+
+
+def test_a_pipeline_step_cannot_declare_pre_commands() -> None:
+    """Preparation commands are a repair-only delta, never a normal launch."""
+    with pytest.raises(ValidationError, match="pre-commands"):
+        PlanStep(
+            id="trim",
+            pipeline="demo",
+            pipeline_content_hash="a" * 64,
+            pre_commands=(("bwa", "index", "ref.fa"),),
+        )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        (),  # an empty argv names no executable
+        ("bwa", ""),  # an empty argument is not an argument
+        ("bwa", None),  # argv is strings only
+        ("bwa\x00", "index"),  # a NUL cannot reach exec
+    ],
+)
+def test_a_pre_command_is_a_non_empty_argv_of_non_empty_strings(
+    command: tuple[Any, ...],
+) -> None:
+    with pytest.raises(ValidationError):
+        PlanStep(
+            id="fix",
+            kind="repair",
+            parent_run_id="run-1",
+            pipeline="demo",
+            pipeline_content_hash="a" * 64,
+            pre_commands=(command,),
+        )
+
+
+def test_a_repair_step_carries_changed_params_and_pre_commands_through_validate_plan(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    plan = compile_single_pipeline("demo", registry, "sess-1", workspace, (), limits)
+    repaired_step = _repair_step(
+        plan.steps[0],
+        params={"min_quality": 10},
+        pre_commands=(("bwa", "index", "ref.fa"),),
+    )
+    repaired = _reescalate(plan, repaired_step)
+
+    carried = repaired.steps[0]
+    assert carried.params == {"min_quality": 10}
+    assert carried.pre_commands == (("bwa", "index", "ref.fa"),)
+    assert repaired.plan_id != plan.plan_id  # the delta is part of the identity
+    assert validate_plan(repaired, registry, workspace, ()) is None
+
+
+def test_pre_commands_are_part_of_the_plan_identity(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    """Two revisions that prepare differently are two different plans."""
+    plan = compile_single_pipeline("demo", registry, "sess-1", workspace, (), limits)
+    first = _reescalate(
+        plan, _repair_step(plan.steps[0], pre_commands=(("samtools", "faidx", "a.fa"),))
+    )
+    second = _reescalate(
+        plan, _repair_step(plan.steps[0], pre_commands=(("samtools", "faidx", "b.fa"),))
+    )
+
+    assert first.plan_id != second.plan_id
+
+
+def test_validate_plan_refuses_a_repair_param_the_manifest_does_not_declare(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    plan = compile_single_pipeline("demo", registry, "sess-1", workspace, (), limits)
+    repaired = _reescalate(plan, _repair_step(plan.steps[0], params={"min_reads": 10}))
+
+    with pytest.raises(ValueError, match="param"):
+        validate_plan(repaired, registry, workspace, ())
+
+
+def test_validate_plan_refuses_a_repair_param_outside_the_manifest_schema(
+    registry: RegistryIndex, workspace: Path, limits: PlanLimits
+) -> None:
+    plan = compile_single_pipeline("demo", registry, "sess-1", workspace, (), limits)
+    repaired = _reescalate(plan, _repair_step(plan.steps[0], params={"min_quality": 900}))
+
+    with pytest.raises(ValueError, match="param"):
+        validate_plan(repaired, registry, workspace, ())
+
+
+# --------------------------------------------------------------------------
 # Outputs: manifest inheritance, directories and duplicates
 # --------------------------------------------------------------------------
 
