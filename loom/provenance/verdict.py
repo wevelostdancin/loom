@@ -38,11 +38,15 @@ from loom.registry.enums import AnalysisType
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "AssemblyN50RatioMetric",
+    "ConcordantDirectionMetric",
     "Log2FcCorrelationMetric",
     "Metric",
     "MetricResult",
     "OverlapDeGenesMetric",
+    "SpearmanLog2FcMetric",
     "TaxonGenusOverlapMetric",
+    "VariantF1Metric",
     "Verdict",
     "VerdictCategory",
     "VerdictResult",
@@ -341,9 +345,142 @@ def _pearson(xs: list[float], ys: list[float]) -> float | None:
     return cov / math.sqrt(var_x * var_y)
 
 
+def _ranks(values: Sequence[float]) -> list[float]:
+    """Average ranks (1-based) of a sequence; ties share their mean rank."""
+    order = sorted(range(len(values)), key=lambda index: values[index])
+    ranks = [0.0] * len(values)
+    index = 0
+    while index < len(order):
+        end = index
+        while end + 1 < len(order) and values[order[end + 1]] == values[order[index]]:
+            end += 1
+        average = (index + end) / 2.0 + 1.0
+        for position in range(index, end + 1):
+            ranks[order[position]] = average
+        index = end + 1
+    return ranks
+
+
+def _spearman(xs: Sequence[float], ys: Sequence[float]) -> float | None:
+    """Spearman rank correlation; None when either side has no variance."""
+    return _pearson(_ranks(list(xs)), _ranks(list(ys)))
+
+
+class SpearmanLog2FcMetric:
+    """Rank correlation of log2FC over common genes (§12 extension).
+
+    Pearson on log2FC is dominated by a handful of extreme genes; the rank
+    correlation asks whether the ORDER of effects agrees, which is what a
+    reproduction of a differential-expression result actually claims.
+    """
+
+    name = "spearman_log2fc"
+    threshold_key = "spearman_log2fc"
+
+    def compute(self, ground_truth: Mapping[str, Any], outputs: Mapping[str, Any]) -> float | None:
+        """Spearman rho over common genes; None with fewer than 2 points."""
+        expected = ground_truth.get("log2fc")
+        produced = outputs.get("log2fc")
+        if not isinstance(expected, Mapping) or not isinstance(produced, Mapping):
+            return None
+        common = sorted(set(expected) & set(produced))
+        if len(common) < 2:
+            return None
+        try:
+            xs = [float(expected[gene]) for gene in common]
+            ys = [float(produced[gene]) for gene in common]
+        except (TypeError, ValueError):
+            return None
+        return _spearman(xs, ys)
+
+
+class ConcordantDirectionMetric:
+    """Fraction of common genes whose log2FC keeps its sign (§12 extension).
+
+    A reproduction that finds the same genes but flips their direction is not
+    a reproduction of the biology: this metric catches exactly that case,
+    which neither the overlap nor the correlation can express on its own.
+    """
+
+    name = "concordant_direction_fraction"
+    threshold_key = "concordant_direction_fraction"
+
+    def compute(self, ground_truth: Mapping[str, Any], outputs: Mapping[str, Any]) -> float | None:
+        """Agreeing signs over genes with a non-zero effect; None without data."""
+        expected = ground_truth.get("log2fc")
+        produced = outputs.get("log2fc")
+        if not isinstance(expected, Mapping) or not isinstance(produced, Mapping):
+            return None
+        common = sorted(set(expected) & set(produced))
+        pairs: list[tuple[float, float]] = []
+        for gene in common:
+            try:
+                left = float(expected[gene])
+                right = float(produced[gene])
+            except (TypeError, ValueError):
+                continue
+            if left == 0.0 or right == 0.0:
+                continue
+            pairs.append((left, right))
+        if not pairs:
+            return None
+        agree = sum(1 for left, right in pairs if (left > 0.0) == (right > 0.0))
+        return agree / len(pairs)
+
+
+class VariantF1Metric:
+    """F1 of called variants against the expected set (§12 extension).
+
+    Precision and recall matter differently to a caller; the F1 is the single
+    number a threshold can carry, and the caller keeps both sides in the
+    metric evidence (the report shows the value it was computed from).
+    """
+
+    name = "variant_f1"
+    threshold_key = "variant_f1"
+
+    def compute(self, ground_truth: Mapping[str, Any], outputs: Mapping[str, Any]) -> float | None:
+        """F1 over variant identities (chrom:pos:ref:alt); None without data."""
+        expected = _as_labels(ground_truth.get("variants"))
+        produced = _as_labels(outputs.get("variants"))
+        if not expected or produced is None:
+            return None
+        if not produced:
+            return 0.0
+        true_positive = len(expected & produced)
+        if true_positive == 0:
+            return 0.0
+        precision = true_positive / len(produced)
+        recall = true_positive / len(expected)
+        return 2 * precision * recall / (precision + recall)
+
+
+class AssemblyN50RatioMetric:
+    """Agreement of the assembly N50 with the published value (§12 extension).
+
+    A ratio (smaller / larger) is scale-free: assemblies of different
+    completeness are compared on how close they are, and 1.0 is exact.
+    """
+
+    name = "assembly_n50_ratio"
+    threshold_key = "assembly_n50_ratio"
+
+    def compute(self, ground_truth: Mapping[str, Any], outputs: Mapping[str, Any]) -> float | None:
+        """min(n50) / max(n50); None when either side is missing or non-positive."""
+        expected = _as_float(ground_truth.get("n50"))
+        produced = _as_float(outputs.get("n50"))
+        if expected is None or produced is None or expected <= 0.0 or produced <= 0.0:
+            return None
+        return min(expected, produced) / max(expected, produced)
+
+
 register_metric(OverlapDeGenesMetric(), (AnalysisType.RNASEQ_DE,))
 register_metric(Log2FcCorrelationMetric(), (AnalysisType.RNASEQ_DE,))
+register_metric(SpearmanLog2FcMetric(), (AnalysisType.RNASEQ_DE,))
+register_metric(ConcordantDirectionMetric(), (AnalysisType.RNASEQ_DE,))
 register_metric(TaxonGenusOverlapMetric(), (AnalysisType.METAGENOMICS_16S,))
+register_metric(VariantF1Metric(), (AnalysisType.VARIANT_CALLING,))
+register_metric(AssemblyN50RatioMetric(), (AnalysisType.GENOME_ASSEMBLY,))
 register_metric(
     Q30FractionMetric(),
     (AnalysisType.QC_ASSESSMENT,),

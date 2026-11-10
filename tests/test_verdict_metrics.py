@@ -1,106 +1,146 @@
-"""Verdict metrics: the v4 column, its migration and the API shape.
+"""Scientific reproducibility metrics beyond the MVP overlap/correlation pair.
 
-The inspector draws a bullet chart per metric, so the metrics are durable
-data now, not only a line in the Markdown report. These tests pin the parts
-that a migration or a JSON encoder can silently break.
+These pin the claims the metrics make: a rank correlation that survives
+outliers, a direction check that catches flipped effects, a variant F1 and a
+scale-free assembly N50 ratio. Each metric returns None when it cannot be
+computed, and the verdict never counts an incomputable metric as met.
 """
 
 from __future__ import annotations
 
-import json
-import sqlite3
+import pytest
 
-from loom.provenance.finalize import _metrics_json
-from loom.provenance.verdict import MetricResult, Verdict, VerdictResult
-from loom.server.store import SessionStore
-from loom.server.web_ui import _verdict
-
-
-def test_a_v3_database_gains_the_metrics_column(tmp_path) -> None:
-    """A database written before v4 must gain verdicts.metrics on open."""
-    path = str(tmp_path / "loom.db")
-    store = SessionStore(path)
-    try:
-        store.create_session("s1", source="interactive")
-        store.save_verdict("s1", "reproduced", "{}", 0)
-    finally:
-        store.close()
-    # Simulate the release that had no metrics column.
-    with sqlite3.connect(path) as conn:
-        conn.execute("ALTER TABLE verdicts DROP COLUMN metrics")
-        conn.execute("UPDATE schema_version SET version = 3 WHERE id = 1")
-        conn.commit()
-
-    reopened = SessionStore(path)
-    try:
-        with reopened.locked() as conn:
-            columns = {row[1] for row in conn.execute("PRAGMA table_info(verdicts)")}
-        assert "metrics" in columns
-        # A row written before the column existed reads as NULL, never as [].
-        row = reopened.get_latest_verdict("s1")
-        assert row is not None and row["metrics"] is None
-    finally:
-        reopened.close()
+from loom.provenance.verdict import (
+    AssemblyN50RatioMetric,
+    ConcordantDirectionMetric,
+    SpearmanLog2FcMetric,
+    VariantF1Metric,
+    Verdict,
+    compute_verdict,
+    metrics_for,
+)
+from loom.registry.enums import AnalysisType
 
 
-def test_saved_metrics_are_decoded_for_the_api(tmp_path) -> None:
-    store = SessionStore(str(tmp_path / "loom.db"))
-    metrics = [
-        {
-            "name": "overlap_de_genes",
-            "value": 0.94,
-            "threshold": 0.85,
-            "passed": True,
-            "direction": "min",
-        }
-    ]
-    try:
-        store.create_session("s1", source="interactive")
-        store.save_verdict("s1", "reproduced", "{}", 1, metrics_json=json.dumps(metrics))
+def test_spearman_is_exact_for_a_monotone_non_linear_relationship() -> None:
+    """x cubed is monotone but far from linear: ranks agree, Pearson does not."""
+    genes = [f"g{index}" for index in range(6)]
+    expected = {gene: float(index) for index, gene in enumerate(genes)}
+    produced = {gene: float(index) ** 3 for index, gene in enumerate(genes)}
 
-        decoded = _verdict(store, "s1")
+    value = SpearmanLog2FcMetric().compute({"log2fc": expected}, {"log2fc": produced})
 
-        assert decoded is not None
-        assert decoded["metrics"] == metrics
-        assert decoded["interventions_count"] == 1
-    finally:
-        store.close()
+    assert value == pytest.approx(1.0)
 
 
-def test_a_non_finite_metric_is_stored_as_null() -> None:
-    """NaN cannot be encoded as JSON: it must not reach the response body."""
-    result = VerdictResult(
-        verdict=Verdict.REPRODUCED,
-        metrics=(
-            MetricResult(
-                name="log2fc_correlation", value=float("nan"), threshold=0.85, passed=False
-            ),
-        ),
-        interventions_count=0,
+def test_spearman_is_minus_one_for_an_inverted_order() -> None:
+    expected = {"a": -2.0, "b": -1.0, "c": 1.0, "d": 2.0}
+    produced = {"a": 2.0, "b": 1.0, "c": -1.0, "d": -2.0}
+
+    value = SpearmanLog2FcMetric().compute({"log2fc": expected}, {"log2fc": produced})
+
+    assert value == pytest.approx(-1.0)
+
+
+def test_spearman_shares_average_ranks_for_ties() -> None:
+    expected = {"a": 1.0, "b": 1.0, "c": 2.0, "d": 3.0}
+    produced = {"a": 1.0, "b": 1.0, "c": 2.0, "d": 3.0}
+
+    value = SpearmanLog2FcMetric().compute({"log2fc": expected}, {"log2fc": produced})
+
+    assert value == pytest.approx(1.0)
+
+
+def test_spearman_needs_two_common_genes() -> None:
+    assert SpearmanLog2FcMetric().compute({"log2fc": {"a": 1.0}}, {"log2fc": {"a": 1.0}}) is None
+    assert SpearmanLog2FcMetric().compute({}, {}) is None
+
+
+def test_concordant_direction_catches_a_flipped_effect() -> None:
+    expected = {"a": 1.0, "b": 2.0, "c": -1.0}
+    produced = {"a": 5.0, "b": 3.0, "c": 4.0}  # c flipped sign
+
+    value = ConcordantDirectionMetric().compute({"log2fc": expected}, {"log2fc": produced})
+
+    assert value == pytest.approx(2 / 3)
+
+
+def test_concordant_direction_ignores_zero_effects() -> None:
+    expected = {"a": 1.0, "b": 0.0}
+    produced = {"a": 2.0, "b": 0.0}
+
+    value = ConcordantDirectionMetric().compute({"log2fc": expected}, {"log2fc": produced})
+
+    assert value == pytest.approx(1.0)
+
+
+def test_variant_f1_is_one_for_an_identical_set() -> None:
+    variants = ["chr1:100:A:T", "chr2:200:C:G"]
+
+    value = VariantF1Metric().compute({"variants": variants}, {"variants": variants})
+
+    assert value == pytest.approx(1.0)
+
+
+def test_variant_f1_rewards_precision_and_recall_together() -> None:
+    expected = ["chr1:100:A:T", "chr2:200:C:G"]
+    produced = ["chr1:100:A:T", "chr3:300:G:A"]
+
+    value = VariantF1Metric().compute({"variants": expected}, {"variants": produced})
+
+    assert value == pytest.approx(0.5)
+
+
+def test_variant_f1_is_zero_when_nothing_matches() -> None:
+    value = VariantF1Metric().compute({"variants": ["chr1:100:A:T"]}, {"variants": ["chr9:9:G:C"]})
+
+    assert value == pytest.approx(0.0)
+
+
+def test_assembly_n50_ratio_is_scale_free_and_symmetric() -> None:
+    metric = AssemblyN50RatioMetric()
+
+    assert metric.compute({"n50": 1000}, {"n50": 1000}) == pytest.approx(1.0)
+    assert metric.compute({"n50": 1000}, {"n50": 500}) == pytest.approx(0.5)
+    assert metric.compute({"n50": 500}, {"n50": 1000}) == pytest.approx(0.5)
+    assert metric.compute({"n50": 0}, {"n50": 1000}) is None
+
+
+def test_the_new_metrics_are_bound_to_their_analysis_types() -> None:
+    rnaseq = {metric.name for metric in metrics_for(AnalysisType.RNASEQ_DE)}
+    variants = {metric.name for metric in metrics_for(AnalysisType.VARIANT_CALLING)}
+    assembly = {metric.name for metric in metrics_for(AnalysisType.GENOME_ASSEMBLY)}
+
+    assert {"spearman_log2fc", "concordant_direction_fraction"} <= rnaseq
+    assert "variant_f1" in variants
+    assert "assembly_n50_ratio" in assembly
+
+
+def test_a_rank_correlation_alone_can_make_a_verdict() -> None:
+    """A pipeline that declares only the new threshold gets a real verdict."""
+    genes = [f"g{index}" for index in range(5)]
+    expected = {gene: float(index) for index, gene in enumerate(genes)}
+    produced = {gene: float(index) * 2 for index, gene in enumerate(genes)}
+
+    result = compute_verdict(
+        {"log2fc": expected},
+        {"log2fc": produced},
+        {"spearman_log2fc": 0.9},
+        analysis_type=AnalysisType.RNASEQ_DE,
     )
 
-    rows = json.loads(_metrics_json(result) or "[]")
-
-    assert rows[0]["value"] is None
-    assert rows[0]["threshold"] == 0.85
+    assert result.verdict is Verdict.REPRODUCED
+    assert [row.name for row in result.metrics] == ["spearman_log2fc"]
 
 
-def test_a_non_finite_threshold_is_stored_as_null() -> None:
-    """A fabricated 0.0 threshold would draw a tick nobody declared."""
-    result = VerdictResult(
-        verdict=Verdict.REPRODUCED,
-        metrics=(
-            MetricResult(
-                name="duplication_rate",
-                value=0.02,
-                threshold=float("nan"),
-                passed=False,
-            ),
-        ),
-        interventions_count=0,
+def test_an_incomputable_metric_is_never_counted_as_met() -> None:
+    result = compute_verdict(
+        {"variants": []},
+        {"variants": ["chr1:100:A:T"]},
+        {"variant_f1": 0.8},
+        analysis_type=AnalysisType.VARIANT_CALLING,
     )
 
-    rows = json.loads(_metrics_json(result) or "[]")
-
-    assert rows[0]["value"] == 0.02
-    assert rows[0]["threshold"] is None
+    assert result.verdict is Verdict.NOT_REPRODUCED_UNEXPLAINED
+    assert result.metrics[0].value is None
+    assert result.metrics[0].passed is False

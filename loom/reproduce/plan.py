@@ -80,7 +80,17 @@ class ReproducePlan:
 _SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 #: Threshold keys a paper may override in ``expected_results.metrics``.
-KNOWN_THRESHOLD_KEYS = frozenset({"overlap_de_genes", "log2fc_correlation", "overlap_taxa_genus"})
+KNOWN_THRESHOLD_KEYS = frozenset(
+    {
+        "overlap_de_genes",
+        "log2fc_correlation",
+        "spearman_log2fc",
+        "concordant_direction_fraction",
+        "overlap_taxa_genus",
+        "variant_f1",
+        "assembly_n50_ratio",
+    }
+)
 
 
 def _check_reference(
