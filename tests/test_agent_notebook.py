@@ -395,3 +395,120 @@ def test_corpus_attachment_failure_is_reported(tmp_path: Path, store: SessionSto
     assert "corpus attachment failed" in result.summary
     assert result.data["attach_error"]
     assert result.data["attached"] == []
+
+
+def test_a_cell_value_and_stderr_land_in_separate_outputs(
+    tmp_path: Path, store: SessionStore
+) -> None:
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit(
+        {
+            "path": "lab.ipynb",
+            "op": "add",
+            "source": "import sys\nsys.stderr.write('W: a warning\\n')\n{'answer': 42}",
+        }
+    )
+
+    result = tools.run_notebook({"path": "lab.ipynb"})
+
+    assert result.ok, result.error
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    outputs = nb.cells[0].outputs
+    results = [output for output in outputs if output.output_type == "execute_result"]
+    assert results
+    # The marker bounds the value and nothing else: the warning is not part
+    # of the result, and the record carries no transport marker.
+    assert results[0].data["text/plain"] == "{'answer': 42}"
+    stderr = [
+        output
+        for output in outputs
+        if output.output_type == "stream" and output.get("name") == "stderr"
+    ]
+    assert stderr and "W: a warning" in stderr[0].text
+    stdout = [
+        output
+        for output in outputs
+        if output.output_type == "stream" and output.get("name") == "stdout"
+    ]
+    assert all("W: a warning" not in output.text for output in stdout)
+    assert "__loom" not in results[0].data["text/plain"]
+    # The warning is still visible to whoever reads the run back.
+    assert "W: a warning" in tools.read({"path": "lab.ipynb"}).output
+
+
+def test_a_value_that_mentions_a_timeout_is_not_an_error(
+    tmp_path: Path, store: SessionStore
+) -> None:
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "{'status': 'the job timed out'}"})
+
+    result = tools.run_notebook({"path": "lab.ipynb"})
+
+    # A timeout is a worker status, not a word in the cell's own data.
+    assert result.ok, result.error
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    outputs = nb.cells[0].outputs
+    assert all(output.output_type != "error" for output in outputs)
+    results = [output for output in outputs if output.output_type == "execute_result"]
+    assert results
+    assert results[0].data["text/plain"] == "{'status': 'the job timed out'}"
+    assert "__loom" not in results[0].data["text/plain"]
+
+    # The same holds for a cell whose output is only a printed line.
+    tools.edit(
+        {"path": "lab.ipynb", "op": "replace", "cell_index": 0, "source": "print('timed out')"}
+    )
+    printed = tools.run_notebook({"path": "lab.ipynb"})
+
+    assert printed.ok, printed.error
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    assert all(output.output_type != "error" for output in nb.cells[0].outputs)
+    assert any(
+        output.output_type == "stream" and "timed out" in output.text
+        for output in nb.cells[0].outputs
+    )
+
+
+def test_a_real_timeout_is_still_a_timeout(tmp_path: Path, store: SessionStore) -> None:
+    tools = make_tools(tmp_path, store=store, timeout_s=1)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "import time\ntime.sleep(30)"})
+
+    result = tools.run_notebook({"path": "lab.ipynb"})
+
+    assert not result.ok
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    errors = [output for output in nb.cells[0].outputs if output.output_type == "error"]
+    assert errors
+    assert errors[0].ename == "TimeoutError"
+
+
+def test_a_failed_cell_leaves_no_helper_names_in_the_namespace(
+    tmp_path: Path, store: SessionStore
+) -> None:
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "value = 1\n1 / 0"})
+
+    failed = tools.run_notebook({"path": "lab.ipynb", "cell_index": 0})
+
+    assert not failed.ok
+    # A cell with a trailing non-expression statement is sent to the sandbox
+    # unwrapped, so it sees the namespace exactly as the failing cell left it.
+    tools.edit(
+        {
+            "path": "lab.ipynb",
+            "op": "add",
+            "source": (
+                "leaked = sorted(name for name in globals() if name.startswith('__loom'))\n"
+                "assert not leaked, leaked"
+            ),
+        }
+    )
+    checked = tools.run_notebook({"path": "lab.ipynb", "cell_index": 1})
+
+    assert checked.ok, checked.error
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    assert all(output.output_type != "error" for output in nb.cells[1].outputs)

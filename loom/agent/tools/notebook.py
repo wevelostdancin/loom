@@ -67,8 +67,15 @@ MAX_READ_CHARS = 20_000
 #: How much of a cell's last expression value the notebook keeps.
 MAX_RESULT_CHARS = 8_000
 
-#: Prefix the sandbox echoes before the repr of a cell's last expression.
+#: Prefix the sandbox echoes before the repr of a cell's last expression; the
+#: payload length follows it on the same line, so the value is delimited by
+#: count and not by whatever the cell (or its stderr) writes after it.
 _DISPLAY_MARKER = "__loom_execute_result_9f2c__:"
+
+#: A sandbox failure leads with its own error line (the worker and the timeout
+#: path both do); the core additionally flags any output *containing* "timed
+#: out", which a cell's own value or print can trip by accident.
+_FAILURE_PREFIXES = ("Error", "ERROR")
 
 #: Kernel magic or shell escape at the start of a line (``%pip``, ``%%bash``, ``!ls``).
 _MAGIC = re.compile(r"^\s*(%{1,2}[\w.]+|!\S+)", re.MULTILINE)
@@ -137,7 +144,9 @@ def _error_fields(text: str) -> tuple[str, str, list[str]]:
     """Split a sandbox error into the (ename, evalue, traceback) nbformat wants."""
     lines = [line for line in text.splitlines() if line.strip()]
     first = lines[0] if lines else "Error"
-    if "timed out" in text:
+    # The sandbox names a failure on its first line; a traceback line (or a
+    # value quoted in one) mentioning "timed out" does not relabel the cell.
+    if "timed out" in first:
         return "TimeoutError", first, lines
     body = first.removeprefix("Error: ").removeprefix("ERROR: ")
     name, _, value = body.partition(":")
@@ -159,6 +168,9 @@ class _CellRun:
 
     result: ExecutionResult
     execute_result: str | None = None
+    #: The cell's stderr, which the sandbox appends after the whole stdout
+    #: buffer; the marker payload is what tells it apart from the value.
+    stderr: str = ""
 
 
 def _wrap_for_display(code: str) -> str:
@@ -172,6 +184,11 @@ def _wrap_for_display(code: str) -> str:
     compiled units keep the cell's own line numbers, so a traceback still
     points at the line the user wrote. A cell that is not plain Python is sent
     unchanged and fails exactly as before.
+
+    The marker carries the payload length, so a warning the cell writes to
+    stderr (the sandbox appends it after the whole stdout buffer) stays out of
+    the value. The helper names are dropped in a ``finally``: a cell that
+    raises must not leave ``__loom_*`` behind in the notebook's namespace.
     """
     try:
         tree = ast.parse(code)
@@ -186,34 +203,57 @@ def _wrap_for_display(code: str) -> str:
                 f"__loom_source = {code!r}",
                 "__loom_tree = __loom_ast.parse(__loom_source)",
                 "__loom_last = __loom_tree.body.pop()",
-                "exec(compile(__loom_tree, '<cell>', 'exec'), globals())",
-                "__loom_value = eval(",
-                "    compile(__loom_ast.Expression(__loom_last.value), '<cell>', 'eval'), globals()",
-                ")",
-                "__loom_text = None if __loom_value is None else repr(__loom_value)",
-                f"__loom_limit = {MAX_RESULT_CHARS}",
-                "if __loom_text is not None and len(__loom_text) > __loom_limit:",
-                "    __loom_text = (",
-                "        __loom_text[:__loom_limit]",
-                "        + f'\\n[... {len(__loom_text) - __loom_limit} more characters]'",
+                "try:",
+                "    exec(compile(__loom_tree, '<cell>', 'exec'), globals())",
+                "    __loom_value = eval(",
+                "        compile(__loom_ast.Expression(__loom_last.value), '<cell>', 'eval'),",
+                "        globals(),",
                 "    )",
-                "del __loom_value, __loom_last, __loom_tree, __loom_source, __loom_ast, __loom_limit",
-                "if __loom_text is not None:",
-                f"    print({_DISPLAY_MARKER!r} + __loom_text)",
-                "del __loom_text",
+                "    __loom_text = None if __loom_value is None else repr(__loom_value)",
+                f"    __loom_limit = {MAX_RESULT_CHARS}",
+                "    if __loom_text is not None and len(__loom_text) > __loom_limit:",
+                "        __loom_text = (",
+                "            __loom_text[:__loom_limit]",
+                "            + f'\\n[... {len(__loom_text) - __loom_limit} more characters]'",
+                "        )",
+                "    if __loom_text is not None:",
+                f"        print({_DISPLAY_MARKER!r} + str(len(__loom_text)))",
+                "        print(__loom_text)",
+                "finally:",
+                "    for __loom_name in (",
+                "        '__loom_ast', '__loom_source', '__loom_tree', '__loom_last',",
+                "        '__loom_value', '__loom_text', '__loom_limit', '__loom_name',",
+                "    ):",
+                "        globals().pop(__loom_name, None)",
             )
         )
         + "\n"
     )
 
 
-def _split_display(output: str) -> tuple[str, str | None]:
-    """Take the display marker's payload out of the sandbox stdout."""
+def _split_display(output: str) -> tuple[str, str | None, str]:
+    """Split the sandbox output into (cell stdout, value, stderr).
+
+    The sandbox appends a cell's stderr after the whole stdout buffer, so the
+    length-prefixed marker is the boundary: what the cell printed before it is
+    stdout, the counted payload is the value, and the rest is stderr.
+    """
     index = output.rfind(_DISPLAY_MARKER)
     if index < 0:
-        return output, None
-    display = output[index + len(_DISPLAY_MARKER) :].strip("\n")
-    return output[:index].rstrip("\n"), display or None
+        return output, None, ""
+    header_end = output.find("\n", index)
+    if header_end < 0:
+        return output, None, ""
+    try:
+        length = int(output[index + len(_DISPLAY_MARKER) : header_end])
+    except ValueError:
+        return output, None, ""
+    start = header_end + 1
+    display = output[start : start + length]
+    if not display:
+        return output, None, ""
+    stderr = output[start + length :].removeprefix("\n")
+    return output[:index].rstrip("\n"), display, stderr
 
 
 class _Channel:
@@ -306,6 +346,10 @@ class _SandboxKernelClient:
         if result.output:
             self.iopub_channel.put(
                 _message("stream", msg_id, {"name": "stdout", "text": result.output})
+            )
+        if cell.stderr:
+            self.iopub_channel.put(
+                _message("stream", msg_id, {"name": "stderr", "text": cell.stderr})
             )
         for plot in result.plots:
             self.iopub_channel.put(
@@ -659,7 +703,7 @@ class NotebookTools:
             notebook,
             # Deliberately not a jupyter_client KernelManager: this manager
             # never starts a kernel, it hands nbclient the sandbox-backed client.
-            km=_SandboxKernelManager(client),
+            km=_SandboxKernelManager(client),  # type: ignore[arg-type]
             timeout=int(timeout_s) + 5,
             allow_errors=True,
             # Timing metadata would make the same experiment byte-different
@@ -757,12 +801,18 @@ class NotebookTools:
         # Figures belong to the cell that drew them, not to the next one.
         context.plots.clear()
         result = execute(_wrap_for_display(code), timeout_s=timeout_s, context=context)
+        # A timeout is a worker status, not a word in the cell's own output: the
+        # core also flags any output containing "timed out", so a cell printing
+        # that phrase (or returning it in a value) must not become an error.
+        # A real failure leads with the sandbox's own error line.
+        if result.error is not None and not result.output.lstrip().startswith(_FAILURE_PREFIXES):
+            result = replace(result, exit_code=0, error=None)
         if result.error is not None:
             return _CellRun(result)
-        output, display = _split_display(result.output)
+        output, display, stderr = _split_display(result.output)
         if display is not None:
             result = replace(result, output=output)
-        return _CellRun(result, display)
+        return _CellRun(result, display, stderr)
 
     def _context(self, path: Path) -> ExecutionContext:
         context = self._contexts.get(path)
