@@ -48,6 +48,6 @@ eval:
 	python3 -m pytest evals -q
 
 lint:
-	python3 -m ruff check loom web tests ci benchmarks examples
-	python3 -m ruff format --check loom web tests ci benchmarks examples
+	python3 -m ruff check loom tests ci benchmarks examples
+	python3 -m ruff format --check loom tests ci benchmarks examples
 	npm --prefix webapp run typecheck

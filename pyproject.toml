@@ -45,7 +45,6 @@ llm-openai = ["langchain-openai>=0.2,<2"]
 llm-anthropic = ["langchain-anthropic>=0.3,<2"]
 llm-ollama = ["langchain-ollama>=0.2,<2"]
 llm-bedrock = ["langchain-aws>=0.2,<2"]
-web = ["gradio>=5,<6", "plotly>=5,<6"]
 dev = [
     "pytest>=8,<10",
     "pytest-asyncio>=0.23,<2",
@@ -64,7 +63,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["loom*", "web*"]  # web* — Gradio demo (WP8), imported by `loom ui`
+include = ["loom*"]
 
 [tool.ruff]
 line-length = 100
@@ -88,14 +87,14 @@ ignore = ["E501", "RUF001", "RUF002", "RUF003"]
 "ci/*" = ["S101"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["loom", "web", "tests"]
+known-first-party = ["loom", "tests"]
 
 [tool.mypy]
 # Syntax level for the checker, not the supported runtime: numpy ships PEP 695
 # stubs that mypy refuses to parse below 3.12. Runtime support stays 3.11+
 # (requires-python) and ruff's target-version enforces 3.11-compatible syntax.
 python_version = "3.12"
-# The dependency surface (langchain/gradio/rocrate) ships partial or no
+# The dependency surface (langchain/rocrate) ships partial or no
 # annotations; their calls are checked loosely, our own modules are not.
 ignore_missing_imports = true
 disallow_untyped_defs = true
@@ -108,7 +107,7 @@ show_error_codes = true
 exclude = ["^\\.venv/", "^loom_work/", "^runs/"]
 
 [[tool.mypy.overrides]]
-module = ["web.*", "tests.*"]
+module = ["tests.*"]
 disallow_untyped_defs = false
 
 # Scientific/numeric stacks ship PEP 695 stub syntax (numpy) that mypy refuses to
@@ -128,7 +127,7 @@ asyncio_default_fixture_loop_scope = "function"
 [tool.coverage.run]
 source = ["loom"]
 branch = true
-omit = ["loom/mcp/*", "web/*"]
+omit = ["loom/mcp/*"]
 
 [tool.coverage.report]
 show_missing = true

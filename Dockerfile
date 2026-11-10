@@ -1,4 +1,4 @@
-# Loom runtime image: HTTP API, queue worker and the legacy Gradio UI.
+# Loom runtime image: HTTP API and queue worker.
 #
 # Dependencies are installed from the committed `uv.lock` with `uv sync --frozen`,
 # so the image contains exactly the versions that CI tested. A missing or stale
@@ -113,10 +113,9 @@ RUN curl -fsSL -o /usr/local/bin/nextflow \
 # Dependency layer first (cached): the lock is the single source of versions.
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project \
-        --extra web --extra llm-openai --extra llm-anthropic --extra provenance
+        --extra llm-openai --extra llm-anthropic --extra provenance
 
 COPY loom ./loom
-COPY web ./web
 COPY pipelines ./pipelines
 # Bundled skills (docs/agent-auto.md §7): the agent's catalog and the Skills UI.
 COPY skills ./skills
@@ -129,10 +128,9 @@ COPY examples ./examples
 COPY --from=webapp /webapp/dist ./webapp/dist
 
 # Second sync installs the project itself (editable-free) into /app/.venv.
-# Extras: web (gradio UI, `loom ui`), llm-openai/llm-anthropic (provider
-# clients; Anthropic is the default model) and provenance (rocrate — the
-# RO-Crate ETL needs it).
-RUN uv sync --frozen --extra web --extra llm-openai --extra llm-anthropic --extra provenance
+# Extras: llm-openai/llm-anthropic (provider clients; Anthropic is the
+# default model) and provenance (rocrate — the RO-Crate ETL needs it).
+RUN uv sync --frozen --extra llm-openai --extra llm-anthropic --extra provenance
 
 # Bioinformatics Python tooling on top of the locked set:
 #   pysam   — htslib bindings: BAM/CRAM I/O and FASTA reading (`pysam.FastaFile`)
@@ -165,7 +163,7 @@ RUN useradd --create-home --uid 10001 loom \
     && chown -R loom:loom /app /opt/nxf-home /data
 USER loom
 
-EXPOSE 8000 7860
+EXPOSE 8000
 
 # Liveness only (process + event loop); /ready stays a deliberate probe.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \

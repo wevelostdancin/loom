@@ -1,6 +1,5 @@
-# Loom deployment: API + browser SPA on :8000 and a queue worker. The legacy
-# Gradio UI is opt-in under the "legacy" profile and is not part of the pilot
-# surface. Paper reproduction uses the overlay in docker-compose.reproduce.yml.
+# Loom deployment: API + browser SPA on :8000 and a queue worker. Paper
+# reproduction uses the overlay in docker-compose.reproduce.yml.
 #
 # `docker compose up` requires the project-root `.env` (see `make init` and
 # `.env.example`). It is gitignored and never committed. Every service loads it
@@ -134,44 +133,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
-    restart: unless-stopped
-
-  # Legacy Gradio demo. Deliberately NOT started by the pilot quick start:
-  # `docker compose --profile legacy up -d` is required. The SPA is the UI.
-  ui:
-    profiles: ["legacy"]
-    build: .
-    ports:
-      - "7860:7860"
-    command:
-      - "loom"
-      - "ui"
-      - "--host"
-      - "0.0.0.0"
-      - "--port"
-      - "7860"
-      - "--api-url"
-      - "http://api:8000"
-    env_file: .env
-    environment:
-      # The UI proxies to the token-protected API, so it must hold the token.
-      - LOOM_API_TOKEN=${LOOM_API_TOKEN:?set LOOM_API_TOKEN in .env — the UI calls the authenticated API}
-      - LOOM_DEPLOY=docker  # the same container truth as the api service
-      # A non-loopback Gradio bind requires basic auth. Empty credentials are
-      # allowed at interpolation time (so the pilot quick start parses), and
-      # `loom ui` itself fails closed when the password is empty.
-      - LOOM_UI_USER=${LOOM_UI_USER:-loom}
-      - LOOM_UI_PASSWORD=${LOOM_UI_PASSWORD:-}
-    depends_on:
-      api:
-        condition: service_healthy
-    # Gradio serves its UI on / — a 200 there means the WSGI/ASGI app is up.
-    healthcheck:
-      test: [ "CMD-SHELL", "curl -fsS http://localhost:7860/ >/dev/null || exit 1" ]
-      interval: 20s
-      timeout: 5s
-      retries: 5
-      start_period: 40s
     restart: unless-stopped
 
 volumes:

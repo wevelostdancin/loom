@@ -5,15 +5,15 @@ Python 3.11/3.12 + uv, FastAPI backend, React SPA in `webapp/`.
 
 ## Окружение
 
-- Python-зависимости: `uv sync --frozen --extra dev --extra web --extra llm-openai --extra llm-anthropic --extra provenance`.
+- Python-зависимости: `uv sync --frozen --extra dev --extra llm-openai --extra llm-anthropic --extra provenance`.
 - Глобальный `pip install` запрещён; venv не коммитится (в `.gitignore`).
 - Webapp: `cd webapp && npm ci` (lockfile-exact).
 
 ## Проверки перед «готово»
 
 ```bash
-uv run --frozen ruff check loom web tests ci benchmarks examples
-uv run --frozen ruff format --check loom web tests ci benchmarks examples
+uv run --frozen ruff check loom tests ci benchmarks examples
+uv run --frozen ruff format --check loom tests ci benchmarks examples
 uv run --frozen mypy loom
 uv run --frozen pytest tests/ -q --cov=loom --cov-fail-under=82
 

@@ -20,7 +20,7 @@ on:
 env:
   UV_VERSION: "0.12.17"
   # Keep the dependency set identical to the lock file across every job.
-  SYNC_EXTRAS: "--extra dev --extra web --extra llm-openai --extra llm-anthropic --extra provenance"
+  SYNC_EXTRAS: "--extra dev --extra llm-openai --extra llm-anthropic --extra provenance"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -54,8 +54,8 @@ jobs:
 
       - name: Lint (ruff)
         run: |
-          uv run --frozen ruff check loom web tests ci benchmarks examples
-          uv run --frozen ruff format --check loom web tests ci benchmarks examples
+          uv run --frozen ruff check loom tests ci benchmarks examples
+          uv run --frozen ruff format --check loom tests ci benchmarks examples
 
       - name: Type check (mypy)
         run: uv run --frozen mypy loom
