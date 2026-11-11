@@ -1234,6 +1234,19 @@ textarea::placeholder {
   list-style: none;
 }
 
+.inbox-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.inbox-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .inbox-row {
   display: flex;
   align-items: center;

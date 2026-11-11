@@ -425,6 +425,8 @@ export interface InboxItem {
   task_text: string | null;
   actor: string | null;
   pending_type: string | null;
+  /** Set for a notice (job done, schedule fired), absent for a decision. */
+  notification_id?: number | null;
   interaction_type: InteractionType | null;
   content: unknown;
   waiting_since: string | null;
@@ -433,7 +435,9 @@ export interface InboxItem {
 
 export interface InboxResponse {
   items: InboxItem[];
+  /** Decisions only: notices are facts, not people waiting. */
   waiting: number;
+  notices?: number;
 }
 
 export interface DataRoot {
@@ -672,6 +676,8 @@ export const EVENT_KINDS = [
   "plan_compiled",
   "intervention",
   "hitl_pending",
+  // A gate was answered (by the operator, another tab or the Auto preset).
+  "hitl_resolved",
   "profile_report",
   "verdict",
   "error",

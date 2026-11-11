@@ -122,6 +122,14 @@ export function artifactPath(sessionId: string, key: string): string {
   return `/sessions/${encodeURIComponent(sessionId)}/${base}/${encoded}`;
 }
 
+/** One session's portable zip: report, verdict, artifacts, workspace, journal. */
+export function exportPath(sessionId: string): string {
+  return `/sessions/${encodeURIComponent(sessionId)}/export`;
+}
+
+/** Every session in one zip (the export page's "download all"). */
+export const EXPORT_ALL_PATH = "/export/all";
+
 export const api = {
   me: () => request<AuthMe>("/auth/me"),
 
@@ -241,6 +249,19 @@ export const api = {
   pilot: () => request<PilotStatus>("/pilot"),
 
   inbox: () => request<InboxResponse>("/inbox"),
+
+  dismissNotification: (id: number) =>
+    request<{ dismissed: number }>(
+      `/inbox/notifications/${encodeURIComponent(String(id))}/dismiss`,
+      {
+        method: "POST",
+      },
+    ),
+
+  clearNotifications: (sessionId?: string) =>
+    request<{ dismissed: number }>(`/inbox/clear${query({ session_id: sessionId })}`, {
+      method: "POST",
+    }),
 
   dataRoots: () => request<{ roots: DataRoot[]; enabled: boolean }>("/data/roots"),
 

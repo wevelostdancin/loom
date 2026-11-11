@@ -720,6 +720,59 @@ def test_stream_global_yields_events_and_heartbeats(tmp_path: Path, monkeypatch)
         store.close()
 
 
+def test_stream_global_sees_events_written_by_another_process(tmp_path: Path, monkeypatch) -> None:
+    """The split api/worker deployment publishes into the store, not the API queue."""
+    monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    try:
+        bus = EventBus(store)
+        calls = {"n": 0}
+
+        def stop() -> bool:
+            calls["n"] += 1
+            return calls["n"] > 6
+
+        stream = bus.stream_global(stop=stop)
+        assert next(stream) is None  # prime the generator
+        # Simulate the worker: write straight to the shared store, never
+        # through this process's bus.
+        store.append_event(
+            "worker-session", "hitl_pending", json.dumps({"type": "effect_approval"})
+        )
+
+        event = next(stream)
+        assert event is not None
+        assert event.kind == "hitl_pending"
+        assert event.session_id == "worker-session"
+    finally:
+        store.close()
+
+
+def test_stream_global_wakes_on_a_new_inbox_notice(tmp_path: Path, monkeypatch) -> None:
+    """A finished job is a notifications row, not a journal event: still wake."""
+    monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    try:
+        bus = EventBus(store)
+        calls = {"n": 0}
+
+        def stop() -> bool:
+            calls["n"] += 1
+            return calls["n"] > 6
+
+        stream = bus.stream_global(stop=stop)
+        assert next(stream) is None  # prime the generator
+        store.add_notification("worker-session", "job_done", {"job_id": "j1", "exit_code": 0})
+
+        event = next(stream)
+        assert event is not None
+        assert event.kind == "notification"
+        assert event.session_id == "worker-session"
+        assert event.payload["kind"] == "job_done"
+    finally:
+        store.close()
+
+
 def test_a_global_queue_drops_the_oldest_frame_when_it_fills(tmp_path: Path) -> None:
     """A wedged client must not grow the process by every session's events."""
     store = SessionStore(str(tmp_path / "loom.db"))

@@ -1,6 +1,13 @@
 import { Icon, type IconName } from "./Icons";
 
-export type ShellView = "sessions" | "explore" | "inbox" | "batch" | "pipelines" | "skills";
+export type ShellView =
+  | "sessions"
+  | "explore"
+  | "inbox"
+  | "batch"
+  | "export"
+  | "pipelines"
+  | "skills";
 
 const NAV: { view: ShellView; icon: IconName; label: string; hint: string }[] = [
   { view: "sessions", icon: "sessions", label: "Анализы", hint: "Анализы" },
@@ -16,6 +23,12 @@ const NAV: { view: ShellView; icon: IconName; label: string; hint: string }[] = 
     icon: "batch",
     label: "Партии",
     hint: "Партии — один запуск на несколько analysis.yaml",
+  },
+  {
+    view: "export",
+    icon: "download",
+    label: "Экспорт",
+    hint: "Экспорт: скачать результаты всех сессий",
   },
   { view: "pipelines", icon: "pipelines", label: "Пайплайны", hint: "Пайплайны" },
   { view: "skills", icon: "list", label: "Скиллы", hint: "Скиллы" },

@@ -47,7 +47,16 @@ export interface Toast {
 const MAX_LIVE_EVENTS = 5000;
 
 /** Event kinds that can only follow a resolved approval gate. */
-const GATE_CLEARING_KINDS = new Set(["stage", "agent_step", "done", "error"]);
+const GATE_CLEARING_KINDS = new Set([
+  "stage",
+  "agent_step",
+  "done",
+  "error",
+  // A resolved gate is not waiting: the drive may pause again before any
+  // stage/agent frame arrives, and keeping the old card would show a decision
+  // the agent (or another tab) already made.
+  "hitl_resolved",
+]);
 
 /**
  * Decide what the fold should treat as the authoritative pending gate.
@@ -64,7 +73,9 @@ export function nextPendingSeed(
 ): Pending | null | undefined {
   if (kind === "hitl_pending") return undefined;
   if (GATE_CLEARING_KINDS.has(kind)) return null;
-  return previous ?? undefined;
+  // Preserve the explicit null: "no gate" is a decision, not a reason to let
+  // the journal resurrect an old hitl_pending on the next frame.
+  return previous;
 }
 
 function storedNumber(key: string, fallback: number, min: number, max: number): number {
@@ -1024,6 +1035,9 @@ export const actions = {
       if (accepted.status === "queued") {
         // A live session takes the message at its next step: quiet, no toast.
         set((previous) => ({ steerQueued: previous.steerQueued + 1 }));
+        // The turn is already in the journal; follow it even if this tab was
+        // not streaming (a job wake can make a terminal session live).
+        if (!getState().connected) actions.connect(sessionId);
         return null;
       }
       await actions.refreshDetail();
@@ -1083,6 +1097,10 @@ export const actions = {
     try {
       await api.steerSession(sessionId, text);
       set((previous) => ({ steerQueued: previous.steerQueued + 1 }));
+      // A drive can be running without this tab following it (a goal round or
+      // a job wake started after the page loaded): the published user turn
+      // would sit in the journal unseen until a reload. Reconnect on demand.
+      if (!getState().connected) actions.connect(sessionId);
       return true;
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) expireSession();
@@ -1254,6 +1272,35 @@ export const actions = {
     } catch (error) {
       set({ inboxLoading: false });
       if (error instanceof ApiError && error.status === 401) expireSession();
+    }
+  },
+
+  async dismissNotification(id: number): Promise<void> {
+    // Optimistic: a notice is a fact, and the row disappearing is the feedback.
+    set((previous) => ({
+      inbox: previous.inbox.filter((item) => item.notification_id !== id),
+    }));
+    try {
+      await api.dismissNotification(id);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) expireSession();
+      void actions.refreshInbox();
+    }
+  },
+
+  async clearNotifications(sessionId?: string): Promise<void> {
+    // No sessionId = clear every notice; with one = only that session's rows.
+    set((previous) => ({
+      inbox: previous.inbox.filter(
+        (item) =>
+          item.notification_id == null || (sessionId != null && item.session_id !== sessionId),
+      ),
+    }));
+    try {
+      await api.clearNotifications(sessionId);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) expireSession();
+      void actions.refreshInbox();
     }
   },
 

@@ -12,7 +12,7 @@ Auth: `secure` means the route carries the bearer/cookie dependency — on the d
 (`dependencies=secure`) or on the router it is mounted on; `open` means no dependency is
 attached. The `/auth/*` routes are open on purpose: they establish the session.
 
-**96 routes in 5 modules.**
+**99 routes in 5 modules.**
 
 ## `loom/server/api.py` — 59 routes
 
@@ -85,7 +85,7 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | GET | `/sessions/{session_id}/skills` | `session_skills` | (no docstring) | secure |
 | PATCH | `/sessions/{session_id}/skills/{name}` | `toggle_session_skill` | (no docstring) | secure |
 
-## `loom/server/system.py` — 8 routes
+## `loom/server/system.py` — 11 routes
 
 | Method | Path | Handler | Summary | Auth |
 | --- | --- | --- | --- | --- |
@@ -94,9 +94,12 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | GET | `/data/browse` | `data_browse` | List subdirectories below one configured root. | secure |
 | GET | `/data/roots` | `data_roots` | Configured mounted directories; empty means the picker is disabled. | secure |
 | POST | `/demo` | `start_demo` | Create one authoritative synthetic reproduction from the bundled fixture. | secure |
+| GET | `/export/all` | `export_all` | Download one zip with every session's package (the export page). | secure |
 | GET | `/inbox` | `inbox` | Runs waiting for a human, oldest first, with their age. | secure |
+| POST | `/inbox/clear` | `clear_notifications` | Dismiss every notice, or the notices of one session. | secure |
+| POST | `/inbox/notifications/{notification_id}/dismiss` | `dismiss_notification` | Dismiss one Inbox notice (job done, schedule fired). | secure |
 | GET | `/pilot` | `pilot_status` | Explicit pilot contract: single user, not an admin role. | secure |
-| GET | `/sessions/{session_id}/export` | `export_session` | Download a portable zip package (report, verdict, crate, audit, manifest). | secure |
+| GET | `/sessions/{session_id}/export` | `export_session` | Download a portable zip package (report, verdict, crate, workspace, journal). | secure |
 
 ## `loom/server/uploads_api.py` — 9 routes
 
@@ -132,5 +135,5 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | GET | `/sessions/{session_id}/journal` | `session_journal` | Bounded event replay, oldest first (the SPA folds it into UI state). | secure |
 | GET | `/sessions/{session_id}/state` | `session_state` | Cheap status/last-seq poll for reconnecting clients. | secure |
 | GET | `/sessions/{session_id}/verdict` | `session_verdict` | Structured verdict or a 404 while the run has not produced one. | secure |
-| GET | `/sessions/{session_id}/workspace/{key:path}` | `workspace_image` | Serve one image from the session workspace (a plot a tool wrote). | secure |
+| GET | `/sessions/{session_id}/workspace/{key:path}` | `workspace_image` | Serve one file from the session workspace (a plot, log or output). | secure |
 | GET | `/{path:path}` | `spa_fallback` | Serve a real file when present, otherwise the SPA shell for GETs. | open |

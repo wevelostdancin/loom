@@ -6,16 +6,20 @@ the same bearer/cookie dependency as the rest of the browser API.
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 
 from loom.core.config import LoomConfig
 from loom.intake.roots import browse, configured_roots
 from loom.provenance.artifacts import LocalStore
-from loom.provenance.export import build_export
+from loom.provenance.export import write_export_all_file, write_export_file
 from loom.registry.paper import load_paper
 from loom.server.inbox import inbox_items
 from loom.store import SessionStore
@@ -36,6 +40,13 @@ def _session_or_404(store: SessionStore, session_id: str) -> dict:
     if session is None:
         raise HTTPException(status_code=404, detail=f"unknown session: {session_id}")
     return session
+
+
+def _temp_zip() -> Path:
+    """A private temp file for a streamed export (removed after the response)."""
+    handle, name = tempfile.mkstemp(prefix="loom-export-", suffix=".zip")
+    os.close(handle)
+    return Path(name)
 
 
 def build_system_router(
@@ -67,9 +78,36 @@ def build_system_router(
 
     @router.get("/inbox")
     def inbox(request: Request) -> dict[str, Any]:
-        """Runs waiting for a human, oldest first, with their age."""
+        """Runs waiting for a human, oldest first, with their age.
+
+        ``waiting`` counts decisions only: a finished-job notice is a fact, not
+        a person blocking the run, and it must not inflate the badge.
+        """
         items = inbox_items(store)
-        return {"items": items, "waiting": len(items)}
+        waiting = sum(1 for item in items if item.get("notification_id") is None)
+        return {"items": items, "waiting": waiting, "notices": len(items) - waiting}
+
+    @router.post("/inbox/notifications/{notification_id}/dismiss")
+    def dismiss_notification(notification_id: int, request: Request) -> dict[str, Any]:
+        """Dismiss one Inbox notice (job done, schedule fired).
+
+        Notices used to accumulate forever: the operator could open the session
+        but never clear the row. A dismissed notice is gone; the session and its
+        journal are untouched.
+        """
+        if not store.dismiss_notification(notification_id):
+            raise HTTPException(status_code=404, detail="unknown notification")
+        store.add_audit(_actor(config), "inbox.dismiss", None, f"notification={notification_id}")
+        return {"dismissed": 1}
+
+    @router.post("/inbox/clear")
+    def clear_notifications(
+        request: Request, session_id: str | None = Query(default=None)
+    ) -> dict[str, Any]:
+        """Dismiss every notice, or the notices of one session."""
+        dismissed = store.clear_notifications(session_id)
+        store.add_audit(_actor(config), "inbox.clear", session_id, f"dismissed={dismissed}")
+        return {"dismissed": dismissed}
 
     @router.get("/data/roots")
     def data_roots(request: Request) -> dict[str, Any]:
@@ -138,17 +176,55 @@ def build_system_router(
 
     @router.get("/sessions/{session_id}/export")
     def export_session(session_id: str, request: Request) -> Response:
-        """Download a portable zip package (report, verdict, crate, audit, manifest)."""
+        """Download a portable zip package (report, verdict, crate, workspace, journal).
+
+        The archive is written to a temp file and streamed: a workspace with a
+        multi-gigabyte BAM must not be held in the API process's memory.
+        """
         session = _session_or_404(store, session_id)
-        data = build_export(store, artifacts, config, session)
-        store.add_audit(_actor(config), "session.export", session_id, f"bytes={len(data)}")
-        return Response(
-            content=data,
+        target = _temp_zip()
+        try:
+            write_export_file(store, artifacts, config, session, target)
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
+        store.add_audit(
+            _actor(config), "session.export", session_id, f"bytes={target.stat().st_size}"
+        )
+        return FileResponse(
+            target,
             media_type="application/zip",
-            headers={
-                "Content-Disposition": f'attachment; filename="loom-{session_id}.zip"',
-                "Cache-Control": "no-store",
-            },
+            filename=f"loom-{session_id}.zip",
+            headers={"Cache-Control": "no-store"},
+            background=BackgroundTask(target.unlink, missing_ok=True),
+        )
+
+    @router.get("/export/all")
+    def export_all(request: Request) -> Response:
+        """Download one zip with every session's package (the export page).
+
+        Each session package is built in a temp file and copied into the outer
+        archive, so neither the per-session zips nor the outer one live in RAM.
+        """
+        sessions = store.list_sessions()
+        target = _temp_zip()
+        try:
+            write_export_all_file(store, artifacts, config, sessions, target)
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
+        store.add_audit(
+            _actor(config),
+            "sessions.export_all",
+            None,
+            f"count={len(sessions)} bytes={target.stat().st_size}",
+        )
+        return FileResponse(
+            target,
+            media_type="application/zip",
+            filename="loom-all-sessions.zip",
+            headers={"Cache-Control": "no-store"},
+            background=BackgroundTask(target.unlink, missing_ok=True),
         )
 
     @router.get("/audit")

@@ -197,8 +197,20 @@ describe("buildTranscript — gates", () => {
     const events = [ev(1, "hitl_pending", { type: "params", content: {} }, T0)];
     const items = buildTranscript(events, foldEvents(events, null), { status: "running" });
     expect(types(items)).toEqual(["stage"]);
-    expect(group(items).statusLabel).toBe("ожидает решения");
+    expect(group(items).statusLabel).toBe("готово");
     expect(group(items).steps[0]?.kind).toBe("hitl_pending");
+  });
+
+  it("marks a gate that was answered as a settled row, not a waiting card", () => {
+    const events = [
+      ev(1, "hitl_pending", { type: "effect_approval", content: { tool: "download" } }, T0),
+      ev(2, "hitl_resolved", { decision: "approve" }, T1),
+    ];
+    const items = buildTranscript(events, foldEvents(events, null), { status: "running" });
+
+    expect(types(items)).toEqual(["stage"]);
+    expect(group(items).statusLabel).toBe("готово");
+    expect(group(items).steps.map((step) => step.kind)).toEqual(["hitl_pending", "hitl_resolved"]);
   });
 
   it("appends a gate that only exists in the server snapshot", () => {
@@ -626,6 +638,20 @@ describe("buildTranscript — live conversation", () => {
       task,
       "и ещё прочитай отчёт",
     ]);
+  });
+
+  it("keeps a later operator message that repeats the task text", () => {
+    const task = "продолжай";
+    const events = [
+      ev(1, "user_message", { text: task }, T0),
+      ev(2, "user_message", { text: task, source: "operator" }, T1),
+    ];
+    const items = buildTranscript(events, foldEvents(events), {
+      status: "running",
+      task_text: task,
+    });
+
+    expect(types(items)).toEqual(["user", "user"]);
   });
 });
 

@@ -40,6 +40,9 @@ EVENT_KINDS = (
     "plan_compiled",
     "intervention",  # WP4 self-healing intervention record (§2.6)
     "hitl_pending",
+    # The gate was answered (operator, another tab, or the Auto preset): the
+    # badge and the transcript must stop showing a question nobody can answer.
+    "hitl_resolved",
     "profile_report",  # docs/agent-auto.md §3.2: the human-readable profile
     "verdict",
     "error",
@@ -247,19 +250,67 @@ class EventBus:
                 self._global_subscribers.remove(q)
 
     def stream_global(self, stop: Callable[[], bool] | None = None) -> Iterator[Event | None]:
-        """Live inbox events across sessions, with heartbeat ticks.
+        """Inbox events across sessions, from the live queue and the store.
 
-        Live only, by design: the badge is a "something changed" signal, and
-        a client that missed a frame refetches the inbox instead of replaying
-        a journal it never opened.
+        The queue only sees events published by THIS process. In the split
+        api/worker deployment a gate opened by the worker never reached the
+        API's badge, so the inbox stayed stale until its slow poll. The store
+        cursor (SQLite rowid) is shared by every process, so the stream polls
+        it next to the queue: live frames stay instant, cross-process frames
+        arrive within one poll interval.
         """
         should_stop = stop or (lambda: False)
         q = self.subscribe_all()
+        last_rowid = self._store.max_event_rowid()
+        last_notification_id = self._store.max_notification_id()
+        last_seq: dict[str, int] = {}
+        last_heartbeat = time.monotonic()
         try:
             while not should_stop():
+                delivered = False
+                # Same-process publish: deliver without waiting for the poll.
                 try:
-                    yield q.get(timeout=HEARTBEAT_INTERVAL_S)
+                    event = q.get(timeout=_POLL_INTERVAL_S)
                 except queue.Empty:
+                    pass
+                else:
+                    if event.seq > last_seq.get(event.session_id, 0):
+                        last_seq[event.session_id] = event.seq
+                        yield event
+                        delivered = True
+                # Other processes (worker) publish into the same store.
+                for row in self._store.inbox_events_after(last_rowid, self.INBOX_KINDS):
+                    last_rowid = max(last_rowid, int(row["event_rowid"]))
+                    session_id = str(row["session_id"])
+                    seq = int(row["seq"])
+                    if seq <= last_seq.get(session_id, 0):
+                        continue
+                    last_seq[session_id] = seq
+                    yield Event(
+                        session_id=session_id,
+                        seq=seq,
+                        kind=str(row["kind"]),
+                        payload=json.loads(row["payload"]),
+                        created_at=str(row["created_at"]),
+                    )
+                    delivered = True
+                # A notice (job done, schedule fired) is a table row, not a
+                # journal event: the badge still has to wake for it.
+                for notice in self._store.notifications_after(last_notification_id):
+                    last_notification_id = max(last_notification_id, int(notice["id"]))
+                    yield Event(
+                        session_id=str(notice["session_id"]),
+                        seq=0,
+                        kind="notification",
+                        payload={
+                            "id": int(notice["id"]),
+                            "kind": str(notice["kind"]),
+                        },
+                        created_at=str(notice["created_at"]),
+                    )
+                    delivered = True
+                if not delivered and time.monotonic() - last_heartbeat >= HEARTBEAT_INTERVAL_S:
+                    last_heartbeat = time.monotonic()
                     yield None
         finally:
             self.unsubscribe_all(q)

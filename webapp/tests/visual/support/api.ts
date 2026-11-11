@@ -202,7 +202,7 @@ const TODOS = {
 };
 /** Paths the SPA owns; everything else is a static asset. */
 const API_PATH =
-  /^\/(auth|sessions|corpus|pipelines|batches|batch|settings|health|ready|metrics|skills)\b/;
+  /^\/(auth|sessions|corpus|pipelines|batches|batch|settings|health|ready|metrics|skills|inbox|export)\b/;
 
 const BATCH_ID = data.batches[0]?.batch_id ?? "batch-7f21";
 
@@ -362,6 +362,17 @@ export async function stubApi(
     // depend on a live server (the header shows the LLM/Nextflow status).
     if (pathname === "/ready") {
       return json(route, { status: "ready", nextflow: "25.10", llm: "ok" });
+    }
+    if (pathname === "/inbox") {
+      return json(route, { items: [], waiting: 0, notices: 0 });
+    }
+    if (pathname.startsWith("/inbox/")) {
+      // Dismiss/clear: the visual scenes never assert the count, only that the
+      // request is part of the stubbed contract.
+      return json(route, { dismissed: method === "POST" ? 1 : 0 });
+    }
+    if (pathname === "/export/all") {
+      return route.fulfill({ status: 200, contentType: "application/zip", body: "" });
     }
     if (pathname === "/sessions") {
       if (method === "POST") return json(route, { session_id: DONE_ID });
@@ -530,6 +541,8 @@ export async function stubApi(
           return json(route, data.cost);
         case "artifacts":
           return json(route, { items: artifacts(sessionId) });
+        case "export":
+          return route.fulfill({ status: 200, contentType: "application/zip", body: "" });
         case "verdict":
           return json(route, data.verdict);
         case "goal":

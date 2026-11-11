@@ -857,9 +857,10 @@ created on the first visit — there is no token to put here.
 | Screen | Purpose |
 |---|---|
 | **Сессии** | session list and transcript with live SSE, HITL cards, composer with reproduce/explore modes and the mounted-root data picker |
-| **Ждут меня** | HITL inbox: every waiting run, oldest first, with its age |
+| **Ждут меня** | HITL inbox: every waiting run, oldest first, with its age; finished-job notices are facts and can be dismissed |
 | **Граф** | live node statuses derived from the event journal |
 | **Отчёт** | Markdown report, verdict, export zip |
+| **Экспорт** | one zip per session, or one zip with every session: report, artifacts, workspace files (plots, logs, notebooks) and the journal |
 | **Токены** | token and compute spend |
 | **Партии** | create/list batches, cancel, drill down into items |
 | **Пайплайны** | registry with loader errors, tiers, statuses and historical runtime ranges |
@@ -909,9 +910,11 @@ Explore is built around a **topic** — a durable thread over a series of sessio
   back into a standard `.ipynb` that opens in JupyterLab.
 - **Research tools** — `run_tool` starts an allowlisted bioinformatics binary (blast+, samtools,
   bcftools, seqkit, minimap2, fastqc, …) with bounded timeout/memory/disk; `env_info` reports the real
-  versions and lists the environments already built. `ensure_environment` builds an isolated
-  pixi/conda environment and `env_lock` records its lock file with a `sha256` in provenance; `run_tool`
-  and `bash` then take `env=<name>` to run inside that environment instead of the base one.
+  versions, the available environment managers and the environments already built. `ensure_environment`
+  builds an isolated pixi/conda environment (the runtime image ships `micromamba`) and `env_lock`
+  records its lock file with a `sha256` in provenance; `run_tool` and `bash` then take `env=<name>` to
+  run inside that environment instead of the base one. The same manager and tool registry serve Auto
+  and Explore, so a Bioconda tool is not a mode-specific privilege.
 - **Autonomy profile `free`** — no per-action approvals inside the session: containment comes from the
   sandbox, the budgets and the hardline floors (`rm -rf /`, deny-globs and read-only data stay
   impossible in every profile). The no-question shell needs that sandbox: on a host without

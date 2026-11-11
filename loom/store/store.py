@@ -14,7 +14,7 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -1344,6 +1344,50 @@ class SessionStore:
             self._commit()
             return int(cursor.lastrowid or 0)
 
+    @_rollback_on_error
+    def dismiss_notification(self, notification_id: int) -> bool:
+        """Remove one Inbox notice; False when it was already dismissed."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "DELETE FROM notifications WHERE id = ?", (int(notification_id),)
+            )
+            self._commit()
+        return int(cursor.rowcount or 0) > 0
+
+    @_rollback_on_error
+    def clear_notifications(self, session_id: str | None = None) -> int:
+        """Drop every Inbox notice (or one session's); returns the row count."""
+        with self._lock:
+            if session_id is None:
+                cursor = self._conn.execute("DELETE FROM notifications")
+            else:
+                cursor = self._conn.execute(
+                    "DELETE FROM notifications WHERE session_id = ?", (session_id,)
+                )
+            self._commit()
+        return int(cursor.rowcount or 0)
+
+    def max_notification_id(self) -> int:
+        """Highest Inbox-notice id (the global stream's notice cursor)."""
+        with self._lock:
+            row = self._conn.execute("SELECT MAX(id) AS last FROM notifications").fetchone()
+        last = row["last"] if row is not None else None
+        return int(last or 0)
+
+    def notifications_after(self, notification_id: int, *, limit: int = 64) -> list[dict]:
+        """Inbox notices inserted after ``notification_id``, oldest first.
+
+        A notice is a row in its own table, not a journal event, so the global
+        SSE stream needs this separate cursor to wake the badge when a job
+        finishes in another process.
+        """
+        rows = self._query(
+            "SELECT id, session_id, kind, content, created_at FROM notifications"
+            " WHERE id > ? ORDER BY id ASC LIMIT ?",
+            (int(notification_id), int(limit)),
+        )
+        return [dict(row) for row in rows]
+
     def list_hitl_inbox(self) -> list[dict]:
         """Every run waiting for a human, oldest first (pilot HITL inbox).
 
@@ -1351,9 +1395,9 @@ class SessionStore:
         are appended after the waiting runs so they light up the same Inbox.
         A notification row carries waiting_since=None on purpose: it is not a
         decision that ages, so it never escalates and the HITL auto-cancel
-        sweep (which keys on the age) never touches it. Notifications
-        accumulate (ponytail: no dismiss surface yet; a pruning/dismiss
-        endpoint comes with the UI that needs one).
+        sweep (which keys on the age) never touches it. Notices are dismissed
+        explicitly (:meth:`dismiss_notification`, :meth:`clear_notifications`):
+        opening the session or the Inbox's clear action is the acknowledgement.
 
         Returns:
             Session rows decorated with pending_type, pending_content
@@ -1369,7 +1413,7 @@ class SessionStore:
             ).fetchall()
             notices = self._conn.execute(
                 "SELECT s.session_id, s.status, s.mode, s.task_text, s.actor,"
-                " n.kind AS pending_type, n.content AS pending_content,"
+                " n.id AS notification_id, n.kind AS pending_type, n.content AS pending_content,"
                 " NULL AS waiting_since"
                 " FROM notifications n JOIN sessions s ON s.session_id = n.session_id"
                 " ORDER BY n.created_at ASC, n.id ASC"
@@ -2216,6 +2260,38 @@ class SessionStore:
         rows = self._query(
             "SELECT * FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC",
             (session_id, after_seq),
+        )
+        return [dict(row) for row in rows]
+
+    def max_event_rowid(self) -> int:
+        """Highest insertion rowid of the events table (the global cursor).
+
+        ``seq`` is per session, so the inbox stream needs a cross-session
+        cursor; SQLite's implicit rowid is that cursor and survives restarts.
+        """
+        with self._lock:
+            row = self._conn.execute("SELECT MAX(rowid) AS last FROM events").fetchone()
+        last = row["last"] if row is not None else None
+        return int(last or 0)
+
+    def inbox_events_after(
+        self, rowid: int, kinds: Collection[str], *, limit: int = 256
+    ) -> list[dict]:
+        """Inbox-worthy events inserted after ``rowid``, oldest first.
+
+        The global SSE stream used to be in-process only, so an event published
+        by the worker never woke the API's badge. This query is the shared
+        cursor both processes see.
+        """
+        wanted = tuple(kinds)
+        if not wanted:
+            return []
+        placeholders = ", ".join("?" for _ in wanted)
+        rows = self._query(
+            "SELECT rowid AS event_rowid, session_id, seq, kind, payload, created_at"
+            f" FROM events WHERE rowid > ? AND kind IN ({placeholders})"
+            " ORDER BY rowid ASC LIMIT ?",
+            (int(rowid), *wanted, int(limit)),
         )
         return [dict(row) for row in rows]
 

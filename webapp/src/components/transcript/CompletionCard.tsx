@@ -11,6 +11,8 @@ export interface CompletionCardProps {
   computeSeconds?: number | null;
   onOpenReport?: () => void;
   onRetry?: () => void;
+  /** Zip with the report, artifacts, workspace and journal. */
+  downloadHref?: string;
 }
 
 const TITLES: Record<CompletionItem["status"], string> = {
@@ -42,6 +44,7 @@ export const CompletionCard = memo(function CompletionCard({
   computeSeconds,
   onOpenReport,
   onRetry,
+  downloadHref,
 }: CompletionCardProps) {
   const title = TITLES[item.status];
   const meta = [
@@ -84,12 +87,17 @@ export const CompletionCard = memo(function CompletionCard({
         </details>
       ) : null}
       {item.error ? <p className="tx-done-error">{item.error}</p> : null}
-      {onOpenReport || onRetry ? (
+      {onOpenReport || onRetry || downloadHref ? (
         <div className="tx-done-actions">
           {onOpenReport ? (
             <button type="button" className="tx-btn tx-btn-primary" onClick={onOpenReport}>
               Открыть отчёт
             </button>
+          ) : null}
+          {downloadHref ? (
+            <a className="tx-btn" href={downloadHref} download>
+              <Icon name="download" size={14} /> Скачать результаты
+            </a>
           ) : null}
           {onRetry ? (
             <button type="button" className="tx-btn" onClick={onRetry}>

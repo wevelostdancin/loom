@@ -365,7 +365,7 @@ manifest plus the script itself beside it in the registry.
 | GET | `/sessions/{id}/cost` | token counts per provider + `compute_seconds` |
 | GET | `/sessions/{id}/artifacts` | artifact references with size and on-disk presence |
 | GET | `/sessions/{id}/artifacts/{key}` | download one artifact; keys are restricted to `runs/{id}/…` |
-| GET | `/sessions/{id}/export` | portable zip: report, verdict, session, analysis, audit, RO-Crate, trace, README, SHA-256 manifest |
+| GET | `/sessions/{id}/export` | portable zip: report, verdict, session, analysis, audit, RO-Crate, trace, workspace (plots/logs/outputs), journal, README, SHA-256 manifest; streamed from a temp file |
 
 Artifacts are written under `LOOM_ARTIFACT_ROOT` with keys `runs/<session_id>/<name>`:
 `report.md`, `ro-crate-metadata.json`, `verdict.jsonld`, `interventions.jsonld`, Nextflow trace and
@@ -415,7 +415,10 @@ Batch items run at lower priority than interactive sessions in the queue worker.
 | Method | Path | Description |
 |---|---|---|
 | GET | `/pilot` | pilot contract: actor, mode, data roots, sandbox and preflight-QC settings |
-| GET | `/inbox` | runs waiting for a human, oldest first, with their age |
+| GET | `/inbox` | runs waiting for a human (oldest first, with age) plus finished-job notices; `waiting` counts decisions only |
+| POST | `/inbox/notifications/{id}/dismiss` | dismiss one notice (job done, schedule fired); `404` when already gone |
+| POST | `/inbox/clear?session_id=` | dismiss every notice, or only one session's notices |
+| GET | `/export/all` | one zip with every session's package and an index; built from temp files, not RAM |
 | GET | `/audit` | attributed human actions, newest first (`session_id`, `limit`) |
 | GET | `/audit/verify` | verify the HMAC chain of the audit journal: `ok`, `checked`, `broken_at`, `reason`, `key_present` |
 | GET | `/data/roots` | configured mounted roots and their contents |

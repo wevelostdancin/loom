@@ -11,6 +11,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+import { exportPath } from "../api/client";
 import { useDraft } from "../lib/draft";
 import type { FoldResult } from "../lib/events";
 import { formatVerdict, plural } from "../lib/format";
@@ -317,6 +318,7 @@ export function Transcript({
               computeSeconds={computeSeconds}
               onOpenReport={onOpenReport}
               onRetry={onRetry}
+              downloadHref={state.currentId ? exportPath(state.currentId) : undefined}
             />
           );
         default:

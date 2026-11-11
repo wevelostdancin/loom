@@ -59,6 +59,7 @@ from loom.agent.tools.base import (
 )
 from loom.agent.tools.environments import (
     ENVIRONMENT_NOT_FOUND,
+    MANAGER_ORDER,
     environment_bin,
     environment_process_env,
     list_environments,
@@ -679,6 +680,16 @@ class CliTools:
                     ),
                 }
             environments = list_environments(self._env_root) if self._env_root is not None else []
+            managers = {name: shutil.which(name) for name in MANAGER_ORDER}
+            managers_info = {
+                name: {
+                    "path": path,
+                    "version": (
+                        _binary_version(path, self._version_timeout_s) if path is not None else None
+                    ),
+                }
+                for name, path in managers.items()
+            }
         except Exception as exc:  # the handler never raises (tool contract)
             logger.exception("env_info: unexpected failure")
             return ToolResult(ok=False, error_code=TOOL_ERROR, error=f"env_info: {exc}")
@@ -688,6 +699,9 @@ class CliTools:
         for name, info in tools.items():
             version = info["version"] or "missing"
             lines.append(f"  {name} {version}" + (f" ({info['path']})" if info["path"] else ""))
+        lines.append("environment managers:")
+        for name, info in managers_info.items():
+            lines.append(f"  {name} {info['version'] or info['path'] or 'missing'}")
         if environments:
             # What ensure_environment already built: asking for the same
             # packages twice costs a conda solve and a second copy on disk.
@@ -710,5 +724,6 @@ class CliTools:
                 "packages": packages,
                 "tools": tools,
                 "environments": environments,
+                "managers": managers_info,
             },
         )

@@ -225,7 +225,7 @@ class OrchestrationMixin(_RunnerBase):
             mode = _MODE_START if type in pre_drive else _MODE_RESUME
             self._submit(session_id, mode, approve_content=payload)
 
-    def continue_session(self, session_id: str, text: str) -> None:
+    def continue_session(self, session_id: str, text: str, *, operator: bool = True) -> None:
         """Append a user turn to a finished agent session and drive it again.
 
         The durable transcript is the conversation: a follow-up is one USER row,
@@ -279,6 +279,15 @@ class OrchestrationMixin(_RunnerBase):
             self.store.set_fact(session_id, "agent_state", payload)
             self.store.update_status(session_id, "running")
             self._cancelled.discard(session_id)
+            # Publish BEFORE the drive starts: a fast drive can publish `done`
+            # in the same instant, and the client stops its stream on `done`.
+            # A user turn published after it would be invisible until reload.
+            # Internal continuations (goal rounds, job wakes) are not operator
+            # messages and must not render as one.
+            if operator:
+                self.events.publish(
+                    session_id, "user_message", {"text": message, "source": "operator"}
+                )
             self._submit(session_id, _MODE_RESUME)
 
     #: How long a tools.* call waits for a human. Deliberately below the default
@@ -293,8 +302,12 @@ class OrchestrationMixin(_RunnerBase):
         without this, a second tab keeps showing "waiting for me" until the
         session reaches done/error or the fallback poll fires.
         """
+        pending = self.store.get_pending(session_id)
         self.store.clear_pending(session_id)
-        self.events.publish(session_id, "hitl_resolved", {"decision": decision})
+        # Rewind/cancel also call this helper when nothing was pending; an
+        # empty hitl_resolved would be journal noise, not a decision.
+        if pending is not None:
+            self.events.publish(session_id, "hitl_resolved", {"decision": decision})
 
     def reject(self, session_id: str, type: str, comment: str) -> None:
         """Reject the pending step: comment → HumanMessage → previous stage (§4).
@@ -344,11 +357,11 @@ class OrchestrationMixin(_RunnerBase):
                         "comment": comment,
                     },
                 )
-                self.store.clear_pending(session_id)
+                self._resolve_gate(session_id, "reject")
                 self.store.update_status(session_id, "running")
                 self._submit(session_id, _MODE_START)
                 return
-            self.store.clear_pending(session_id)
+            self._resolve_gate(session_id, "reject")
             if type == "agent_step":
                 # A pre-drive pause has no plan to resume: rejecting it is a
                 # refusal, not a trip through a removed runtime.
@@ -608,7 +621,7 @@ class OrchestrationMixin(_RunnerBase):
         if stored.get("disk") is not None:
             payload["disk"] = stored["disk"]
         self.store.set_fact(session_id, "agent_state", payload)
-        self.store.clear_pending(session_id)
+        self._resolve_gate(session_id, "rewind")
         self._cancelled.discard(session_id)
         self.store.update_status(session_id, "running")
         self._submit(session_id, _MODE_RESUME)
@@ -815,7 +828,7 @@ class OrchestrationMixin(_RunnerBase):
             stored = {}
         if not isinstance(stored, dict) or stored.get("run_id") != run_id:
             return
-        self.store.clear_pending(session_id)
+        self._resolve_gate(session_id, "resume")
         self.store.update_status(session_id, "running")
         self._submit(session_id, _MODE_RESUME)
 
@@ -876,7 +889,7 @@ class OrchestrationMixin(_RunnerBase):
         if future is not None and not future.done():
             self._cancelled.add(session_id)
         self.store.remove(session_id)  # no-op when not queued
-        self.store.clear_pending(session_id)
+        self._resolve_gate(session_id, "cancel")
         # The conditional update (M3): a session that finished while this
         # cancel ran keeps its terminal status instead of being regressed.
         return self.store.cancel_if_active(session_id)
@@ -1204,7 +1217,7 @@ class OrchestrationMixin(_RunnerBase):
                 return
             message = _job_wake_message(job)
             if str(session.get("status") or "") in {"done", "failed", "refused"}:
-                self.continue_session(session_id, message)
+                self.continue_session(session_id, message, operator=False)
                 return
             self._park_wake(session_id, message)
         except Exception:
@@ -1233,7 +1246,7 @@ class OrchestrationMixin(_RunnerBase):
         if not pending:
             return False
         self.store.set_fact(session_id, "job_wake", {"pending": pending[1:]})
-        self.continue_session(session_id, pending[0])
+        self.continue_session(session_id, pending[0], operator=False)
         return True
 
     def _maybe_drive_goal(self, session_id: str) -> None:
@@ -1264,7 +1277,7 @@ class OrchestrationMixin(_RunnerBase):
             goal = take_round(self.store, session_id)
             if goal is None:
                 return
-            self.continue_session(session_id, drive_message(goal))
+            self.continue_session(session_id, drive_message(goal), operator=False)
         except Exception:
             logger.debug("session %s: goal round was not continued", session_id, exc_info=True)
 

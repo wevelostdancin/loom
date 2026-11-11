@@ -33,6 +33,7 @@ import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
 import { ExploreHome, type ExploreStart } from "./views/ExploreHome";
 import { ExploreSessionPanel } from "./views/ExploreSessionPanel";
+import { ExportView } from "./views/ExportView";
 import { InboxView } from "./views/InboxView";
 import { LoginView } from "./views/LoginView";
 import { PipelinesView } from "./views/PipelinesView";
@@ -47,6 +48,7 @@ const VIEW_TITLE: Record<ShellView, string> = {
   explore: "Loom Explore",
   inbox: "Ждут меня",
   batch: "Партии",
+  export: "Экспорт",
   pipelines: "Пайплайны",
   skills: "Скиллы",
 };
@@ -466,6 +468,14 @@ export function App() {
         run: () => navigate("batch"),
       },
       {
+        id: "export",
+        group: "Перейти",
+        label: "Экспорт",
+        icon: "download",
+        hint: "G E",
+        run: () => navigate("export"),
+      },
+      {
         id: "pipelines",
         group: "Перейти",
         label: "Пайплайны",
@@ -559,6 +569,7 @@ export function App() {
       },
       "g b": () => navigate("batch"),
       "g p": () => navigate("pipelines"),
+      "g e": () => navigate("export"),
       "g k": () => navigate("skills"),
       "/": () => {
         navigate("sessions");
@@ -657,14 +668,25 @@ export function App() {
           items={state.inbox}
           loading={state.inboxLoading}
           onOpen={(id) => {
+            // Opening a session acknowledges every notice it produced: a
+            // session can have several finished jobs, and leaving N-1 rows
+            // behind is the accumulation this page exists to stop.
+            void actions.clearNotifications(id);
             setView("sessions");
             void actions.openSession(id);
           }}
           onRefresh={() => void actions.refreshInbox()}
+          onDismiss={(notificationId) => void actions.dismissNotification(notificationId)}
+          onClearNotices={() => void actions.clearNotifications()}
+          onExport={() => navigate("export")}
         />
       );
     if (view === "batch")
       return <BatchView onOpen={(id) => (id ? void actions.openSession(id) : undefined)} />;
+    if (view === "export")
+      return (
+        <ExportView sessions={state.sessions} onRefresh={() => void actions.refreshSessions()} />
+      );
     if (view === "explore")
       return (
         <ExploreHome
@@ -772,7 +794,7 @@ export function App() {
         onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
         live={state.connected}
         onOpenSettings={openSettings}
-        inboxCount={state.inbox.length}
+        inboxCount={state.inbox.filter((item) => item.notification_id == null).length}
       />
       {overlay && state.sidebarOpen ? (
         <button
@@ -838,7 +860,7 @@ export function App() {
           phase={phase}
           pending={Boolean(fold.pending)}
         />
-        {fold.chain ? (
+        {view === "sessions" && fold.chain ? (
           <ChainBar
             label="План"
             meta={
@@ -849,10 +871,10 @@ export function App() {
             percent={fold.chain.percent}
           />
         ) : null}
-        {state.tab === "transcript" && state.currentId ? (
+        {view === "sessions" && state.tab === "transcript" && state.currentId ? (
           <SessionTimeline events={state.events} />
         ) : null}
-        {explore && state.currentId && state.tab !== "transcript" ? (
+        {view === "sessions" && explore && state.currentId && state.tab !== "transcript" ? (
           // Split research workbench (spec §4.2): the transcript and the
           // composer stay on the left for every research pane; the pane is the
           // right column. On narrow screens the pane stacks under the chat.
@@ -863,7 +885,7 @@ export function App() {
             </div>
             <ExploreSessionPanel state={state} tab={state.tab} />
           </div>
-        ) : !explore && state.tab === "transcript" && state.currentId ? (
+        ) : view === "sessions" && !explore && state.tab === "transcript" && state.currentId ? (
           <div className="workbench">
             <div className="workbench-main">
               <div className="main-body">{body()}</div>

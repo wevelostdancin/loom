@@ -36,6 +36,9 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /uvx /bin/
 # update` refuses with the host command (`docker compose build && docker
 # compose up -d`). docker-compose.yml passes the same value in each service's
 # `environment:` block, where it takes precedence over a stale `.env`.
+# MAMBA_ROOT_PREFIX points at the writable /data volume: micromamba's package
+# cache lives there, while ensure_environment builds the per-run prefixes under
+# LOOM_ARTIFACT_ROOT/envs (/data/runs/envs). Both survive a rebuilt container.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     NXF_VER=24.10.0 \
@@ -44,6 +47,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never \
     LOOM_DEPLOY=docker \
+    MAMBA_ROOT_PREFIX=/data/mamba \
     PATH="/app/.venv/bin:$PATH"
 
 WORKDIR /app
@@ -91,6 +95,26 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && seqkit version \
     && samtools --version | head -1
+
+# micromamba: the environment manager the agent calls through
+# ensure_environment(packages=[...]) for Bioconda tools the base image lacks.
+# The same manager must exist in Auto and Explore (both drive the same tool
+# registry); without it the agent correctly reports "no conda" and falls back
+# to hand-written parsers. Static binary, version + per-arch sha256 pinned.
+ARG MICROMAMBA_VERSION=2.10.0-0
+ARG MICROMAMBA_SHA256_AMD64=701f39c06f8e6a670a0e186c8479b9e5c0502a2f0cda6cef65d83bdd2875e8bd
+ARG MICROMAMBA_SHA256_ARM64=3bb56786e21b9b24024f599fe9185b4a59dc3f9f59937a42311ee583adbbb23c
+RUN arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+         amd64) mamba_arch=linux-64; mamba_sha="${MICROMAMBA_SHA256_AMD64}" ;; \
+         arm64) mamba_arch=linux-aarch64; mamba_sha="${MICROMAMBA_SHA256_ARM64}" ;; \
+         *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL -o /usr/local/bin/micromamba \
+       "https://github.com/mamba-org/micromamba-releases/releases/download/${MICROMAMBA_VERSION}/micromamba-${mamba_arch}" \
+    && echo "${mamba_sha}  /usr/local/bin/micromamba" | sha256sum -c - \
+    && chmod +x /usr/local/bin/micromamba \
+    && micromamba --version
 
 # Nextflow pinned to 24.10.0, installed from the versioned GitHub release asset
 # (the self-executing distribution, which embeds the framework) and verified by

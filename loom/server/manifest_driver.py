@@ -255,6 +255,7 @@ class ManifestMixin(_RunnerBase):
             },
         )
         self.store.clear_pending(session_id)
+        self.events.publish(session_id, "hitl_resolved", {"decision": "approve"})
         self.store.update_status(session_id, "running")
         self._submit(session_id, _MODE_RESUME, approve_content={"interrupted_run": run_id})
 
@@ -281,6 +282,7 @@ class ManifestMixin(_RunnerBase):
         run_id = self._hitl_run_id(pending, None)
         self.cancel_run(session_id, run_id, actor=self.config.actor, resolve_pause=False)
         self.store.clear_pending(session_id)
+        self.events.publish(session_id, "hitl_resolved", {"decision": "cancel"})
         self.store.remove(session_id)
         self.events.publish(
             session_id,

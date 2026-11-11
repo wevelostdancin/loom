@@ -23,6 +23,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
@@ -32,6 +33,7 @@ from pydantic import BaseModel, Field
 from loom.core.config import LoomConfig
 from loom.core.hitl import interaction_type_of
 from loom.provenance.artifacts import LocalStore
+from loom.provenance.export import workspace_files
 from loom.server.auth import (
     REMEMBER_COOKIE_MAX_AGE_S,
     SESSION_LOGIN_MAX_AGE_S,
@@ -69,11 +71,13 @@ LOGIN_COOKIE = "loom_login"
 #: Largest integer SQLite can bind (``INTEGER`` is signed 64-bit).
 MAX_SEQ = 9_223_372_036_854_775_807
 
-#: Media types the workspace route serves inline: pictures a tool drew. Anything
-#: else is a 404, so the route never becomes a generic workspace file read.
-_WORKSPACE_IMAGE_TYPES = frozenset(
-    {"image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml"}
-)
+#: Media types the workspace route serves inline: raster pictures a tool drew.
+#: SVG is deliberately excluded: it can carry script, and an agent-authored
+#: file must not execute on the app origin. Everything else is an attachment.
+# Python 3.11 has no built-in .svg mapping (3.12+ does); pin it so the
+# download type is stable across the CI matrix.
+mimetypes.add_type("image/svg+xml", ".svg")
+_WORKSPACE_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 
 #: Cookie lifetime (7 days). The launch token itself never reaches the browser.
 SESSION_COOKIE_MAX_AGE_S = 7 * 24 * 3600
@@ -96,6 +100,7 @@ _API_PREFIXES = (
     "redoc",
     "openapi.json",
     "inbox",
+    "export",
     "data",
     "audit",
     "demo",
@@ -104,6 +109,18 @@ _API_PREFIXES = (
     "assistant",
     "system",
 )
+
+
+def _attachment_disposition(name: str) -> str:
+    """A safe Content-Disposition for an agent-controlled filename.
+
+    Starlette encodes headers as latin-1, so a Cyrillic name in the legacy
+    quoted form raised UnicodeEncodeError (HTTP 500). The ASCII fallback keeps
+    old clients working; RFC 5987 carries the real UTF-8 name.
+    """
+    ascii_name = name.encode("ascii", "ignore").decode("ascii") or "download"
+    ascii_name = "".join(ch for ch in ascii_name if ch not in '"\\\r\n') or "download"
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
 def _signature(secret: str, expires_at: int) -> str:
@@ -427,7 +444,13 @@ def _cost_summary(store: SessionStore, session_id: str) -> dict[str, Any]:
 def _artifact_rows(
     store: SessionStore, artifacts: LocalStore, session_id: str
 ) -> list[ArtifactItem]:
-    """Artifact references decorated with existence and size."""
+    """Artifact references decorated with existence and size.
+
+    The table only holds the files the platform registered (report, trace,
+    crate). The run's plots, notebooks and logs live in its workspace and are
+    listed too: "Артефакты" used to show a report while every figure the agent
+    drew was invisible without a terminal.
+    """
     items: list[ArtifactItem] = []
     for row in store.get_artifacts(session_id):
         key = str(row["minio_key"])
@@ -441,6 +464,23 @@ def _artifact_rows(
                 except OSError:
                     size = None
         items.append(ArtifactItem(kind=str(row["kind"]), key=key, exists=exists, size=size))
+    session_root = artifacts.local_path(session_id)
+    workspace = artifacts.local_path(f"{session_id}/workspace")
+    if workspace is not None and not workspace.is_symlink():
+        # The walk is a generator sorted per directory: a session that wrote
+        # thousands of files does not materialise the whole tree first.
+        seen = {item.key for item in items}
+        for relative, resolved in workspace_files(workspace, session_root=session_root):
+            if len(items) >= 500:
+                break
+            if relative in seen:
+                continue
+            seen.add(relative)
+            try:
+                size = resolved.stat().st_size
+            except OSError:
+                continue
+            items.append(ArtifactItem(kind="workspace", key=relative, exists=True, size=size))
     return items
 
 
@@ -830,31 +870,44 @@ def build_private_router(
 
     @router.get("/sessions/{session_id}/workspace/{key:path}")
     def workspace_image(session_id: str, key: str) -> Response:
-        """Serve one image from the session workspace (a plot a tool wrote).
+        """Serve one file from the session workspace (a plot, log or output).
 
         Plots land in <artifact_root>/<session_id>/workspace/plots/plot-N.png and
         the journal names them workspace-relative (plots/plot-1.png), so the
-        transcript asks for exactly that key. Only image types are served: an
-        absolute key, a ".." segment, a symlink that resolves outside the
-        workspace or any non-image is a 404, never a file read.
+        transcript asks for exactly that key. Images render inline; every other
+        type is an attachment. An absolute key, a ".." segment or a symlink that
+        resolves outside the workspace is a 404, never a file read.
         """
         _get_session(store, session_id)
         if not key or Path(key).is_absolute() or ".." in Path(key).parts:
             raise HTTPException(status_code=404, detail="unknown workspace file")
-        workspace = (Path(config.artifact_root) / session_id / "workspace").resolve()
+        session_root = (Path(config.artifact_root) / session_id).resolve()
+        workspace = session_root / "workspace"
+        # A symlinked workspace root would make every file look "inside" it;
+        # reject the root itself before resolving anything under it.
+        if workspace.is_symlink():
+            raise HTTPException(status_code=404, detail="workspace file is not available")
         try:
-            resolved = (workspace / key).resolve(strict=True)
-            resolved.relative_to(workspace)
+            workspace_root = workspace.resolve(strict=True)
+            workspace_root.relative_to(session_root)
+            resolved = (workspace_root / key).resolve(strict=True)
+            resolved.relative_to(workspace_root)
         except (OSError, ValueError):
             raise HTTPException(status_code=404, detail="workspace file is not available") from None
-        media_type = mimetypes.guess_type(str(resolved))[0]
-        if media_type not in _WORKSPACE_IMAGE_TYPES or not resolved.is_file():
-            raise HTTPException(status_code=404, detail="workspace file is not an image")
-        return FileResponse(
-            resolved,
-            media_type=media_type,
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        if not resolved.is_file():
+            raise HTTPException(status_code=404, detail="workspace file is not available")
+        media_type = mimetypes.guess_type(str(resolved))[0] or "application/octet-stream"
+        headers = {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            # Even a direct navigation to an agent-written document is sandboxed.
+            "Content-Security-Policy": "sandbox",
+        }
+        if media_type not in _WORKSPACE_IMAGE_TYPES:
+            # A log, notebook, SVG or table is a download, not an inline
+            # document: never let agent-authored markup run on the app origin.
+            headers["Content-Disposition"] = _attachment_disposition(resolved.name)
+        return FileResponse(resolved, media_type=media_type, headers=headers)
 
     @router.get("/batches", response_model=BatchListResponse)
     def list_batches(limit: int = Query(default=20, ge=1, le=100)) -> BatchListResponse:

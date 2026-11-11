@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
-import { artifactPath } from "../api/client";
+import { artifactPath, exportPath } from "../api/client";
 import type { ArtifactItem } from "../api/types";
 import { Icon } from "../components/Icons";
 import { formatBytes } from "../lib/format";
@@ -18,6 +18,8 @@ const ARTIFACT_LABELS: Record<string, string> = {
   ro_crate: "RO-Crate",
   log: "Лог",
   notebook: "Ноутбук (.ipynb)",
+  // A file the agent wrote into the session workspace (plot, log, output).
+  workspace: "Файл сессии",
 };
 
 /** Extensions the browser can render without downloading the file. */
@@ -186,9 +188,22 @@ export function ArtifactsPanel({
           <h2 className="artifacts-title" id="artifacts-title">
             Артефакты
           </h2>
-          {sessionId && artifacts.length > 0 ? (
-            <Badge className="artifacts-count">{artifacts.length}</Badge>
-          ) : null}
+          <div className="artifacts-head-actions">
+            {sessionId && artifacts.length > 0 ? (
+              <Badge className="artifacts-count">{artifacts.length}</Badge>
+            ) : null}
+            {sessionId ? (
+              <a
+                className={buttonClassName({ variant: "ghost", size: "sm" })}
+                href={exportPath(sessionId)}
+                download={`loom-${sessionId}.zip`}
+                title="Скачать отчёт, артефакты, файлы workspace и журнал одним zip"
+              >
+                <Icon name="download" size={14} />
+                Скачать всё
+              </a>
+            ) : null}
+          </div>
         </div>
 
         {!sessionId || artifacts.length === 0 ? (

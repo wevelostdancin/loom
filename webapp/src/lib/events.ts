@@ -262,6 +262,8 @@ function logText(event: SessionEvent): string {
       return `интервенция · ${str(payload.strategy) ?? str(payload.reason) ?? "самолечение"}`;
     case "hitl_pending":
       return `ожидает подтверждения · ${str(payload.type) ?? "?"}`;
+    case "hitl_resolved":
+      return `решение принято · ${str(payload.decision) ?? "?"}`;
     case "profile_report":
       return "профиль данных готов";
     case "corpus_summary":
@@ -302,7 +304,7 @@ function logTone(kind: string, payload: Record<string, unknown>): LogEntry["tone
   if (kind === "intervention") return "warn";
   // A warning is neither a success nor a failure: it is a fact worth reading.
   if (kind === "warning" || kind === "recovery_started" || kind === "recovery_hitl") return "warn";
-  if (kind === "verdict" || kind === "done") return "success";
+  if (kind === "verdict" || kind === "done" || kind === "hitl_resolved") return "success";
   if (kind === "pipeline_progress") {
     const status = str(payload.status);
     if (status === "failed" || status === "error") return "error";
@@ -441,6 +443,15 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
         current = gate;
         break;
       }
+      case "hitl_resolved": {
+        // The gate is gone: a later frame without a new hitl_pending is proof
+        // it was answered, and the graph must stop claiming a human is needed.
+        eventPending = null;
+        for (const node of graph.nodes) {
+          if (node.status === "waiting_hitl") node.status = "done";
+        }
+        break;
+      }
       case "plan_compiled": {
         const steps = Array.isArray(payload.steps) ? payload.steps : [];
         plan = steps
@@ -546,6 +557,15 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
         at: event.created_at ?? null,
         tone: logTone(event.kind, payload),
       });
+    }
+  }
+
+  // The server snapshot is authoritative: when it says "no gate", a gate
+  // event that predates the snapshot (or was resolved by a path that published
+  // no hitl_resolved) must not keep the graph in "waiting for a human".
+  if (pending === null) {
+    for (const node of graph.nodes) {
+      if (node.status === "waiting_hitl") node.status = "done";
     }
   }
 

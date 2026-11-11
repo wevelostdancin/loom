@@ -73,6 +73,9 @@ services:
       - LOOM_AGENT_MAX_STEPS=80
       - LOOM_AGENT_MAX_USD=5
       - LOOM_AGENT_MAX_MINUTES=240
+      # conda/bioconda prefixes built by ensure_environment live on the
+      # shared volume: a rebuilt container must not re-solve them.
+      - MAMBA_ROOT_PREFIX=/data/mamba
     volumes:
       - loom-data:/data
       # Read-only synthetic FASTQ of the live demo (LOOM_DATA_ROOTS=/data makes
@@ -129,6 +132,7 @@ services:
       - LOOM_AGENT_MAX_STEPS=80
       - LOOM_AGENT_MAX_USD=5
       - LOOM_AGENT_MAX_MINUTES=240
+      - MAMBA_ROOT_PREFIX=/data/mamba
     volumes:
       - loom-data:/data
       # Read-only synthetic FASTQ of the live demo (see the api service).

@@ -1017,7 +1017,7 @@ class _RunnerBase:
     def approve(self, session_id: str, type: str, content: dict | None = None) -> None:
         raise NotImplementedError
 
-    def continue_session(self, session_id: str, text: str) -> None:
+    def continue_session(self, session_id: str, text: str, *, operator: bool = True) -> None:
         raise NotImplementedError
 
     def _resolve_gate(self, session_id: str, decision: str) -> None:

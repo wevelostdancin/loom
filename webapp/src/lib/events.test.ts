@@ -108,6 +108,23 @@ describe("foldEvents", () => {
     expect(fold.pending?.content).toEqual(content);
   });
 
+  it("demotes a gate node when the authoritative snapshot has no gate", () => {
+    const fold = foldEvents([event(1, "hitl_pending", { type: "qc_gate" })], null);
+
+    expect(fold.pending).toBeNull();
+    expect(fold.graph.nodes.every((node) => node.status !== "waiting_hitl")).toBe(true);
+  });
+
+  it("clears the gate and the graph when the gate is resolved", () => {
+    const fold = foldEvents([
+      event(1, "hitl_pending", { type: "effect_approval", content: { tool: "download" } }),
+      event(2, "hitl_resolved", { decision: "approve" }),
+    ]);
+
+    expect(fold.pending).toBeNull();
+    expect(fold.graph.nodes.every((node) => node.status !== "waiting_hitl")).toBe(true);
+  });
+
   it("prefers the authoritative pending gate over a stale event", () => {
     const fold = foldEvents([event(3, "hitl_pending", { type: "manual_review" })], {
       type: "interrupted_run",

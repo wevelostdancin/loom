@@ -6,6 +6,7 @@ delivered as a user turn at the next step boundary of the drive.
 
 from __future__ import annotations
 
+import json
 import threading
 
 import pytest
@@ -147,7 +148,7 @@ def test_steer_publishes_the_operator_message_on_the_journal(client: TestClient)
 def test_a_follow_up_turn_publishes_the_operator_message(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The finished-session branch publishes too, only after the service accepted."""
+    """The finished-session branch publishes the turn before the drive starts."""
     store = client.app.state.store
     store.create_session(
         "s4",
@@ -158,18 +159,25 @@ def test_a_follow_up_turn_publishes_the_operator_message(
         runtime="agent",
     )
     store.update_status("s4", "done")
-    calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        client.app.state.service,
-        "continue_session",
-        lambda session_id, text: calls.append((session_id, text)),
-    )
+    submitted: list[str] = []
+
+    # The real continue_session runs (it publishes the turn and starts the
+    # drive); only the drive submission is stubbed. Publishing in the API after
+    # the call raced a fast `done`, so the ordering is what this test pins.
+    def submit(session_id: str, mode: str, **kwargs: object) -> None:
+        submitted.append(session_id)
+        store.append_event(session_id, "done", json.dumps({"status": "done"}))
+
+    monkeypatch.setattr(client.app.state.service, "_submit", submit)
 
     response = client.post("/sessions/s4/messages", json={"task_text": "ещё"})
 
     assert response.status_code == 200
-    assert calls == [("s4", "ещё")]
+    assert submitted == ["s4"]
     journal = client.get("/sessions/s4/journal").json()["events"]
+    kinds = [event["kind"] for event in journal]
+    assert kinds.index("user_message") < kinds.index("done")
     assert [event["payload"]["text"] for event in journal if event["kind"] == "user_message"] == [
         "ещё"
     ]
+    assert store.get_session("s4")["status"] == "running"

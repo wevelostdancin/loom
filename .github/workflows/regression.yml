@@ -254,7 +254,10 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Smoke test image
-        run: docker run --rm loom:ci loom --version
+        run: |
+          docker run --rm loom:ci loom --version
+          # The agent's ensure_environment depends on this binary in the image.
+          docker run --rm loom:ci micromamba --version
 
       # The first real Nextflow execution in CI. The image supplies Nextflow,
       # Python and the JVM; the checkout supplies the local pipeline, synthetic

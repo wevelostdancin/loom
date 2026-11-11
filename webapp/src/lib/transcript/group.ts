@@ -308,6 +308,8 @@ export function stepLabel(event: SessionEvent): string | null {
       return `Самолечение · ${str(payload.strategy) ?? str(payload.reason) ?? "зарегистрировано"}`;
     case "hitl_pending":
       return `Запрос решения · ${str(payload.type) ?? "?"}`;
+    case "hitl_resolved":
+      return `Решение · ${str(payload.decision) ?? "принято"}`;
     case "corpus_summary":
       // §8.4: the closing summary is what the session fixed in the corpus (or
       // the explicit "не удалось зафиксировать" line).
@@ -563,15 +565,15 @@ function graphLabel(fold: FoldResult, node: string | null, fallback: string): st
  */
 function activeGateKey(events: readonly SessionEvent[], pending: Pending | null): string | null {
   if (!pending) return null;
-  const pendingTime = parseTime(pending.created_at);
+  // The snapshot does not carry the journal seq, and its created_at is a
+  // separate clock read from the event timestamp: matching by time was a
+  // millisecond race that could render the active gate twice. The last gate of
+  // the pending type is the one still open.
   let found: string | null = null;
   events.forEach((event, index) => {
     if (event.kind !== "hitl_pending") return;
     const payload = event.payload ?? {};
-    if (str(payload.type) !== pending.type) return;
-    const eventTime = parseTime(event.created_at);
-    if (pendingTime != null && eventTime != null && pendingTime !== eventTime) return;
-    found = seqKeyOf(event, index);
+    if (str(payload.type) === pending.type) found = seqKeyOf(event, index);
   });
   return found;
 }
@@ -672,6 +674,11 @@ export function buildTranscript(
   // The last assistant message, so every call of its batch drops the echoed
   // commentary instead of only the first one (whose row precedes the rest).
   let lastAssistantText: string | null = null;
+  // Gates that received a hitl_resolved: their row is a record, not a question.
+  const resolvedGates = new Set<string>();
+  // The journal echo of the initial task (legacy journals) has no source
+  // marker; a real operator turn always carries one and must stay visible even
+  // when it repeats the task text.
 
   for (const [index, event] of events.entries()) {
     const key = seqKeyOf(event, index);
@@ -768,7 +775,7 @@ export function buildTranscript(
         // so a journal echo of it would be the same message twice.
         const text = str(payload.text);
         if (!text) break;
-        if (task && text === task) break;
+        if (task && text === task && payload.source !== "operator") break;
         open = null;
         openAgent = null;
         const turn: UserTurnItem = {
@@ -880,6 +887,21 @@ export function buildTranscript(
           group.steps.push(newStep(event, key));
           builder.blocks.push(group);
           builder.points.push({ time, step: group.steps[0] ?? null, block: group });
+        }
+        break;
+      }
+      case "hitl_resolved": {
+        // The gate card is gone from the live fold; the timeline keeps the
+        // decision as a settled row instead of a card that waits forever.
+        const resolved = [...builder.blocks]
+          .reverse()
+          .find((block): block is StageGroupItem =>
+            block.type === "stage" ? block.key.startsWith("gate:") : false,
+          );
+        if (resolved) {
+          resolvedGates.add(resolved.key);
+          resolved.steps.push(newStep(event, key));
+          builder.points.push({ time, step: resolved.steps.at(-1) ?? null, block: resolved });
         }
         break;
       }
@@ -1023,7 +1045,10 @@ export function buildTranscript(
     if (error) {
       block.status = "error";
     } else if (block.key.startsWith("gate:")) {
-      block.status = "waiting";
+      // A gate is resolved when its event says so, or when the authoritative
+      // snapshot says no gate is pending at all (older journals, paths that
+      // cleared the row without publishing hitl_resolved).
+      block.status = resolvedGates.has(block.key) || fold.pending === null ? "done" : "waiting";
     } else if (block.key.startsWith("intervention:") || block.key.startsWith("warning:")) {
       block.status = "warn";
     } else if (block.key.startsWith("recovery:")) {
