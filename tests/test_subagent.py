@@ -9,7 +9,10 @@ from loom.agent.loop import AgentRun, AgentStop, ModelDecision
 from loom.agent.model import ChatModelDecider
 from loom.agent.subagent import (
     FORBIDDEN_TOOLS,
+    MAX_HISTORY_ENTRIES,
+    MAX_SAVED_DELEGATES,
     PARTIAL_STOPS,
+    DelegateHistoryStore,
     DelegateTool,
     partial_report,
     run_subagent,
@@ -427,3 +430,238 @@ def test_the_delegated_decider_keeps_a_20k_tool_result_by_default() -> None:
 
     assert decider._prune_tool_chars == 20_000
     assert AgentStop.BUDGET in PARTIAL_STOPS and AgentStop.LOOP in PARTIAL_STOPS
+
+
+# -- continuation: resume a child from its saved transcript -------------------
+
+
+class _ScriptedModel:
+    """A child model that records the messages it sees and answers once."""
+
+    def __init__(self, final: str, seen: list[list[Any]]) -> None:
+        self._final = final
+        self._seen = seen
+
+    def bind_tools(self, tools: Any) -> _ScriptedModel:
+        return self
+
+    def invoke(self, messages: list[Any]) -> SimpleNamespace:
+        self._seen.append(list(messages))
+        return SimpleNamespace(content=self._final, tool_calls=[], usage_metadata=None)
+
+
+def _memory_store() -> tuple[DelegateHistoryStore, dict[str, Any]]:
+    backing: dict[str, Any] = {}
+
+    def load() -> Any:
+        return backing.get("payload")
+
+    def save(payload: Any) -> None:
+        backing["payload"] = payload
+
+    return DelegateHistoryStore(load=load, save=save), backing
+
+
+def test_a_research_child_continues_from_its_saved_transcript() -> None:
+    seen: list[list[Any]] = []
+    finals = iter(["first answer", "second answer"])
+    store, backing = _memory_store()
+    tool = DelegateTool(
+        parent=_parent(),
+        model_factory=lambda: _ScriptedModel(next(finals), seen),
+        history_store=store,
+    )
+
+    first = tool.run({"task": "sweep the papers", "mode": "research"})
+    assert first.ok is True
+    delegate_id = first.data["delegate_id"]
+    assert delegate_id.startswith("research-")
+
+    second = tool.run({"task": "now the methods", "mode": "research", "continue_id": delegate_id})
+
+    assert second.ok is True
+    assert second.output == "second answer"
+    assert second.data["delegate_id"] == delegate_id
+    assert len(seen) == 2
+    first_turn = [str(message.content) for message in seen[0]]
+    continued = [str(message.content) for message in seen[1]]
+    assert "sweep the papers" in first_turn
+    # The continuation saw the first transcript and the new USER turn, not a
+    # fresh session: that is the whole point of continue_id.
+    assert "sweep the papers" in continued
+    assert "first answer" in continued
+    assert "now the methods" in continued
+    stored = backing["payload"]["histories"][0]
+    assert stored["mode"] == "research"
+    assert any(entry["content"] == "sweep the papers" for entry in stored["entries"])
+
+
+def test_a_continued_transcript_stamps_seqs_above_the_stored_ones() -> None:
+    seen: list[list[Any]] = []
+    finals = iter(["first answer", "second answer"])
+    store, backing = _memory_store()
+    tool = DelegateTool(
+        parent=_parent(),
+        model_factory=lambda: _ScriptedModel(next(finals), seen),
+        history_store=store,
+    )
+
+    first = tool.run({"task": "one", "mode": "research"})
+    delegate_id = first.data["delegate_id"]
+    before = [entry["seq"] for entry in backing["payload"]["histories"][0]["entries"]]
+
+    tool.run({"task": "two", "mode": "research", "continue_id": delegate_id})
+
+    after = [entry["seq"] for entry in backing["payload"]["histories"][0]["entries"]]
+    assert after[: len(before)] == before
+    new = after[len(before) :]
+    assert new
+    assert min(new) > max(before)
+
+
+def test_continue_refuses_unknown_recon_mismatched_and_pending_ids() -> None:
+    store, backing = _memory_store()
+    seen: list[list[Any]] = []
+    finals = iter(["answer"])
+    tool = DelegateTool(
+        parent=_parent(),
+        model_factory=lambda: _ScriptedModel(next(finals), seen),
+        recon_factory=_recon,
+        history_store=store,
+    )
+
+    unknown = tool.run({"task": "x", "mode": "research", "continue_id": "research-nope"})
+    assert unknown.ok is False
+    assert unknown.error_code == "unknown_delegate"
+
+    recon = tool.run({"task": "look", "mode": "recon"})
+    assert recon.ok is True
+    recon_id = recon.data["delegate_id"]
+    assert recon_id.startswith("recon-")
+    refused = tool.run({"task": "x", "mode": "recon", "continue_id": recon_id})
+    assert refused.ok is False
+    assert refused.error_code == "not_continuable"
+
+    research = tool.run({"task": "sweep", "mode": "research"})
+    research_id = research.data["delegate_id"]
+    mismatched = tool.run({"task": "x", "mode": "critic", "continue_id": research_id})
+    assert mismatched.ok is False
+    assert mismatched.error_code == "mode_mismatch"
+
+    backing["payload"] = {
+        "version": 1,
+        "histories": [
+            {
+                "delegate_id": "research-pending",
+                "mode": "research",
+                "entries": [
+                    {
+                        "role": "system",
+                        "content": "system",
+                        "tool_call_id": None,
+                        "tool_calls": [],
+                        "seq": 1,
+                    },
+                    {
+                        "role": "user",
+                        "content": "task",
+                        "tool_call_id": None,
+                        "tool_calls": [],
+                        "seq": 2,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_call_id": None,
+                        "tool_calls": [{"id": "c1", "name": "read_file", "args": {"path": "a"}}],
+                        "seq": 3,
+                    },
+                ],
+            }
+        ],
+    }
+    pending = tool.run({"task": "x", "mode": "research", "continue_id": "research-pending"})
+    assert pending.ok is False
+    assert pending.error_code == "pending_calls"
+    assert "read_file (c1)" in (pending.error or "")
+    # None of the refusals reached a model call.
+    assert len(seen) == 1
+
+
+def test_the_oldest_saved_transcript_is_evicted() -> None:
+    seen: list[list[Any]] = []
+    finals = iter(["a", "b", "c", "d", "e"])
+    store, backing = _memory_store()
+    tool = DelegateTool(
+        parent=_parent(),
+        model_factory=lambda: _ScriptedModel(next(finals), seen),
+        history_store=store,
+    )
+
+    ids = [
+        tool.run({"task": f"task {index}", "mode": "research"}).data["delegate_id"]
+        for index in range(MAX_SAVED_DELEGATES + 1)
+    ]
+
+    histories = backing["payload"]["histories"]
+    assert len(histories) == MAX_SAVED_DELEGATES
+    kept = [history["delegate_id"] for history in histories]
+    assert ids[0] not in kept
+    assert ids[-1] in kept
+
+    evicted = tool.run({"task": "x", "mode": "research", "continue_id": ids[0]})
+    assert evicted.ok is False
+    assert evicted.error_code == "unknown_delegate"
+
+    continued = tool.run({"task": "again", "mode": "research", "continue_id": ids[-1]})
+    assert continued.ok is True
+
+
+def test_a_saved_transcript_is_capped_by_entry_count() -> None:
+    seen: list[list[Any]] = []
+    store, backing = _memory_store()
+    tool = DelegateTool(
+        parent=_parent(),
+        model_factory=lambda: _ScriptedModel("answer", seen),
+        history_store=store,
+    )
+    entries: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": "system",
+            "tool_call_id": None,
+            "tool_calls": [],
+            "seq": 1,
+        },
+        {
+            "role": "user",
+            "content": "task 0",
+            "tool_call_id": None,
+            "tool_calls": [],
+            "seq": 2,
+        },
+    ]
+    for index in range(1, MAX_HISTORY_ENTRIES + 60):
+        entries.append(
+            {
+                "role": "assistant" if index % 2 else "user",
+                "content": f"message {index}",
+                "tool_call_id": None,
+                "tool_calls": [],
+                "seq": index + 2,
+            }
+        )
+    backing["payload"] = {
+        "version": 1,
+        "histories": [{"delegate_id": "research-long", "mode": "research", "entries": entries}],
+    }
+
+    result = tool.run(
+        {"task": "continue the sweep", "mode": "research", "continue_id": "research-long"}
+    )
+
+    assert result.ok is True
+    stored = backing["payload"]["histories"][0]["entries"]
+    assert len(stored) <= MAX_HISTORY_ENTRIES
+    assert stored[-1]["content"] == "answer"
+    assert any(entry["content"] == "continue the sweep" for entry in stored)

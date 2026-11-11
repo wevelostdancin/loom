@@ -40,7 +40,7 @@ from loom.agent.policy import (
 from loom.agent.research_state import render_research_state, research_state_fingerprint
 from loom.agent.session import run_agent_session
 from loom.agent.skills_service import SkillsService, make_skill_write_tool, overrides_from_store
-from loom.agent.subagent import DelegateTool
+from loom.agent.subagent import DELEGATE_HISTORY_FACT, DelegateHistoryStore, DelegateTool
 from loom.agent.tools.ask import AskUserTool, QuestionRequired
 from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry
 from loom.agent.tools.biobases import BioBasesTools
@@ -675,6 +675,15 @@ class AgentMixin(_RunnerBase):
             # and context window as this session: a research sweep that reads
             # twenty pages must not hit the provider window mid-run.
             config=self.config,
+            # Saved child transcripts ride one session fact (bounded in
+            # subagent.py): a later delegate(continue_id=...) resumes from them,
+            # with no second database and no file in the workspace.
+            history_store=DelegateHistoryStore(
+                load=lambda: self.store.get_fact(session_id, DELEGATE_HISTORY_FACT),
+                save=lambda payload: self.store.set_fact(
+                    session_id, DELEGATE_HISTORY_FACT, payload
+                ),
+            ),
             # The session budget is built further down; the tool reads it
             # lazily and charges the child's steps and dollars back into it
             # (spec §9: a delegation cannot multiply the ceiling).
