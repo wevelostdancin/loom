@@ -465,8 +465,9 @@ export interface RewindResult {
 
 // -- goals / todos / jobs / schedules (plans/2026-11-07-agent-platform.md Task 6) --
 
-/** Goal lifecycle: one active goal per session (`POST /sessions/{id}/goal`). */
-export type GoalPhase = "active" | "complete";
+/** Goal lifecycle: one goal per session (`POST /sessions/{id}/goal`).
+ *  A paused goal keeps its rounds and waits for `POST /sessions/{id}/goal/resume`. */
+export type GoalPhase = "active" | "paused" | "blocked" | "complete";
 
 export interface Goal {
   id: string;
@@ -663,6 +664,11 @@ export const EVENT_KINDS = [
   "recovery_resumed",
   "recovery_hitl",
   "assistant",
+  // The live conversation: the operator's own message and the model's
+  // commentary before a tool batch (both rendered as chat messages).
+  "user_message",
+  // A tool call the moment it starts (the result arrives as agent_step).
+  "tool_started",
 ] as const;
 
 export type EventKind = (typeof EVENT_KINDS)[number];

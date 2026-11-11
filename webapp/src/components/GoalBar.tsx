@@ -1,7 +1,59 @@
 import { useState } from "react";
 
+import type { Goal, SessionStatus } from "../api/types";
 import { actions, useAppState } from "../store/appStore";
 import { Icon } from "./Icons";
+
+/** A goal the bar keeps on screen: still going, whether driving or paused. */
+export function barGoal(goal: Goal | null): Goal | null {
+  return goal && (goal.phase === "active" || goal.phase === "paused") ? goal : null;
+}
+
+/** The goal actions the bar drives; the store is the default. */
+export type GoalBarActions = Pick<
+  typeof actions,
+  "pauseGoal" | "resumeGoal" | "resumeSession" | "continueSession" | "closeGoal"
+>;
+
+/**
+ * The bar's one goal button: pause an active goal, or resume a paused one.
+ *
+ * A drive paused at its boundary resumes from the kept LoopState; a finished
+ * session has no drive to resume, so the next round starts with the continue
+ * message. The first failure is the inline error, so a failed resume never
+ * sends the message.
+ */
+export function goalAction(
+  goal: Goal,
+  status: SessionStatus | null | undefined,
+  bar: GoalBarActions = actions,
+): { label: string; run: (sessionId: string) => Promise<string | null> } {
+  if (goal.phase === "paused") {
+    return {
+      label: "Продолжить",
+      run: async (sessionId) => {
+        const failure = await bar.resumeGoal();
+        if (failure) return failure;
+        if (status === "paused") {
+          // The drive is still parked: wake it instead of queueing a message
+          // it would never read.
+          return (await bar.resumeSession()) ? null : "Не удалось продолжить запуск";
+        }
+        return bar.continueSession(sessionId, `Продолжь цель: ${goal.objective}`);
+      },
+    };
+  }
+  return { label: "Пауза", run: () => bar.pauseGoal() };
+}
+
+/** The bar's failure line: inline at the point of action (ui-brief §5). */
+export function GoalError({ error }: { error: string | null }) {
+  return error ? (
+    <p className="form-error goal-error" role="alert">
+      {error}
+    </p>
+  ) : null;
+}
 
 /**
  * Goal context above the composer (the DSH goal pattern): the active goal with
@@ -14,7 +66,7 @@ import { Icon } from "./Icons";
  */
 export function GoalBar() {
   const app = useAppState();
-  const goal = app.goal && app.goal.phase === "active" ? app.goal : null;
+  const goal = barGoal(app.goal);
   const status = app.current?.session.status;
   const finished = ["done", "failed", "refused", "cancelled"].includes(status ?? "");
   const [drafting, setDrafting] = useState(false);
@@ -34,6 +86,7 @@ export function GoalBar() {
   };
 
   if (goal) {
+    const action = goalAction(goal, status);
     return (
       <div className="context-card goal-bar" data-collapsed={!open}>
         <button
@@ -59,16 +112,9 @@ export function GoalBar() {
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              onClick={async () =>
-                setError(
-                  await actions.continueSession(
-                    app.currentId ?? "",
-                    `Продолжь цель: ${goal.objective}`,
-                  ),
-                )
-              }
+              onClick={async () => setError(await action.run(app.currentId ?? ""))}
             >
-              Продолжить
+              {action.label}
             </button>
             <button
               type="button"
@@ -79,11 +125,7 @@ export function GoalBar() {
             </button>
           </div>
         ) : null}
-        {error ? (
-          <p className="form-error goal-error" role="alert">
-            {error}
-          </p>
-        ) : null}
+        <GoalError error={error} />
       </div>
     );
   }
@@ -126,11 +168,7 @@ export function GoalBar() {
           Отмена
         </button>
       </div>
-      {error ? (
-        <p className="form-error goal-error" role="alert">
-          {error}
-        </p>
-      ) : null}
+      <GoalError error={error} />
     </form>
   );
 }

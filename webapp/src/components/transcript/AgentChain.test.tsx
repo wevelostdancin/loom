@@ -56,13 +56,18 @@ function render(item: AgentItem): string {
 }
 
 describe("agent chain figures and notebook code", () => {
-  it("shows a PNG a step produced as an inline thumbnail", () => {
+  it("serves a workspace plot through the workspace route", () => {
     const html = render(
       chain([step({ tool: "run_python", artifacts: ["plots/plot-1.png", "runs/data.csv"] })]),
     );
-    expect(html).toContain("/sessions/session-1/artifacts/plots/plot-1.png");
+    expect(html).toContain("/sessions/session-1/workspace/plots/plot-1.png");
     expect(html).toContain("Графики шага");
     expect(html).not.toContain("runs/data.csv");
+  });
+
+  it("keeps a runs/ key on the artifacts route", () => {
+    const html = render(chain([step({ tool: "read_file", artifacts: ["runs/run-1/plot.png"] })]));
+    expect(html).toContain("/sessions/session-1/artifacts/runs/run-1/plot.png");
   });
 
   it("previews the source of a notebook_edit cell", () => {

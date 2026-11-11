@@ -1155,6 +1155,78 @@ describe("steer queue counter resets (M5)", () => {
   });
 });
 
+describe("answer draft retention (live turn)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("keeps the draft through a tool call and ignores deltas after the answer", async () => {
+    const { actions } = await import("./appStore");
+    const { getDraft, resetDraft } = await import("../lib/draft");
+    resetDraft();
+    const encoder = new TextEncoder();
+    const held: { controller?: ReadableStreamDefaultController<Uint8Array> } = {};
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        held.controller = c;
+      },
+    });
+    const frame = (id: number, kind: string, data: Record<string, unknown>) =>
+      `id: ${id}\nevent: ${kind}\ndata: ${JSON.stringify(data)}\n\n`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events")) {
+          return new Response(body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/sessions/A")) return json(detail("A", "running"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.openSession("A");
+    held.controller?.enqueue(encoder.encode(frame(1, "answer_delta", { text_delta: "Сначала " })));
+    await sleep(80);
+    expect(getDraft()).toBe("Сначала ");
+
+    // A tool call starting is not the end of the answer: the words stay.
+    held.controller?.enqueue(
+      encoder.encode(frame(2, "tool_started", { call_id: "c1", tool: "bash" })),
+    );
+    await sleep(40);
+    expect(getDraft()).toBe("Сначала ");
+
+    // The settled assistant message replaces the draft.
+    held.controller?.enqueue(encoder.encode(frame(3, "assistant", { text: "Сначала посмотрю" })));
+    await sleep(40);
+    expect(getDraft()).toBe("");
+
+    // A late coalesced chunk of the settled turn (lower seq) is ignored.
+    held.controller?.enqueue(encoder.encode(frame(1, "answer_delta", { text_delta: "хвост" })));
+    await sleep(80);
+    expect(getDraft()).toBe("");
+
+    held.controller?.close();
+    actions.resetSession();
+  });
+});
+
 describe("hitl toggle (spec §3.2)", () => {
   beforeEach(() => {
     vi.stubGlobal("window", {

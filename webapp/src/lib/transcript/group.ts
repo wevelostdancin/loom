@@ -253,7 +253,7 @@ const TERMINAL: ReadonlySet<SessionStatus> = new Set<SessionStatus>([
 ]);
 
 /** Events that belong to a step already on screen and must not end its chain. */
-const CHAIN_NEUTRAL: ReadonlySet<string> = new Set(["pipeline_progress"]);
+const CHAIN_NEUTRAL: ReadonlySet<string> = new Set(["pipeline_progress", "tool_started"]);
 
 function str(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
@@ -358,7 +358,14 @@ function stepStatus(event: SessionEvent): ToolStatus {
   }
 }
 
-type BlockItem = StageGroupItem | AgentItem | HitlItem | VerdictItem | ProfileItem | AssistantItem;
+type BlockItem =
+  | UserTurnItem
+  | StageGroupItem
+  | AgentItem
+  | HitlItem
+  | VerdictItem
+  | ProfileItem
+  | AssistantItem;
 
 interface StepPoint {
   time: number | null;
@@ -399,15 +406,8 @@ function newAgentStep(event: SessionEvent, key: string, tool: string): AgentStep
   const rationale = clipText(payload.rationale, 4_000).trim();
   const thinking = clipText(payload.thinking, 8_000).trim();
   const observation = clipText(payload.observation, 4_000).trim();
-  const args =
-    payload.arguments && typeof payload.arguments === "object"
-      ? (payload.arguments as Record<string, unknown>)
-      : null;
-  const artifacts = Array.isArray(payload.artifacts)
-    ? payload.artifacts.filter(
-        (item): item is string => typeof item === "string" && item.length > 0,
-      )
-    : [];
+  const args = readArguments(payload);
+  const artifacts = readArtifacts(payload);
   const outcome = str(payload.outcome);
   const status: ToolStatus = outcome === "error" ? "error" : "done";
   return {
@@ -429,6 +429,84 @@ function newAgentStep(event: SessionEvent, key: string, tool: string): AgentStep
     status,
     statusLabel: TOOL_STATUS_LABEL[status],
   };
+}
+
+/** The arguments of a tool call, as the per-tool renderers want them. */
+function readArguments(payload: Record<string, unknown>): Record<string, unknown> | null {
+  return payload.arguments && typeof payload.arguments === "object"
+    ? (payload.arguments as Record<string, unknown>)
+    : null;
+}
+
+function readArtifacts(payload: Record<string, unknown>): string[] {
+  return Array.isArray(payload.artifacts)
+    ? payload.artifacts.filter(
+        (item): item is string => typeof item === "string" && item.length > 0,
+      )
+    : [];
+}
+
+/** A call announced by `tool_started`: on screen while the tool runs. */
+function newStartedStep(event: SessionEvent, key: string, tool: string): AgentStep {
+  const payload = event.payload ?? {};
+  const args = readArguments(payload);
+  return {
+    type: "agent-step",
+    id: "agent-step-" + key,
+    seq: event.seq,
+    at: event.created_at ?? null,
+    clock: clockOf(event.created_at),
+    durationSeconds: null,
+    durationLabel: null,
+    tool,
+    label: toolLabel(tool),
+    thought: clipText(payload.rationale, 4_000).trim(),
+    thinking: clipText(payload.thinking, 8_000).trim(),
+    args: formatArguments(args),
+    arguments: args,
+    observation: "",
+    artifacts: [],
+    status: "running",
+    statusLabel: TOOL_STATUS_LABEL.running,
+  };
+}
+
+/**
+ * Settle a running step with its `agent_step` result (same `call_id`).
+ *
+ * One call is one row: the result fills in what came back and stops the clock,
+ * while the row keeps the time it started. A result without a matching start
+ * (an old journal) still lands as its own row — see the caller.
+ */
+function settleStep(step: AgentStep, event: SessionEvent, payload: Record<string, unknown>): void {
+  const observation = clipText(payload.observation, 4_000).trim();
+  if (observation) step.observation = observation;
+  const artifacts = readArtifacts(payload);
+  if (artifacts.length > 0) step.artifacts = artifacts;
+  const args = readArguments(payload);
+  if (args) {
+    step.arguments = args;
+    step.args = formatArguments(args);
+  }
+  step.status = str(payload.outcome) === "error" ? "error" : "done";
+  step.statusLabel = TOOL_STATUS_LABEL[step.status];
+  const start = parseTime(step.at);
+  const stop = parseTime(event.created_at);
+  if (start != null && stop != null && stop >= start) {
+    step.durationSeconds = (stop - start) / 1000;
+    step.durationLabel = formatSeconds(step.durationSeconds);
+  }
+}
+
+/**
+ * Drop a step's commentary when the assistant message right above the chain
+ * already said the same thing: the turn's words belong to the message, not to
+ * every row of the batch that follows it.
+ *
+ * @param said The text of the last assistant message, if any.
+ */
+function dropEchoedThought(step: AgentStep, said: string | null): void {
+  if (said && step.thought && step.thought === said.trim()) step.thought = "";
 }
 
 function makeAgent(seqKey: string): AgentItem {
@@ -588,6 +666,12 @@ export function buildTranscript(
   let openAgent: AgentItem | null = null;
   let doneEvent: SessionEvent | null = null;
   let verdictText: string | null = null;
+  // Calls announced by `tool_started`, keyed by `call_id`: the matching
+  // `agent_step` result settles that row instead of adding a second one.
+  const startedCalls = new Map<string, AgentStep>();
+  // The last assistant message, so every call of its batch drops the echoed
+  // commentary instead of only the first one (whose row precedes the rest).
+  let lastAssistantText: string | null = null;
 
   for (const [index, event] of events.entries()) {
     const key = seqKeyOf(event, index);
@@ -636,19 +720,87 @@ export function buildTranscript(
           break;
         }
         open = null;
+        const callId = str(payload.call_id);
+        const started = callId ? startedCalls.get(callId) : undefined;
+        if (started) {
+          // One call is one row: the result settles the row the start opened.
+          settleStep(started, event, payload);
+          break;
+        }
         if (!openAgent) {
           openAgent = makeAgent(key);
           builder.blocks.push(openAgent);
         }
         const agentStep = newAgentStep(event, key, tool);
+        // The commentary belongs to the turn, not to each call: when the
+        // assistant message above already said it, the row repeats nothing.
+        dropEchoedThought(agentStep, lastAssistantText);
         // One model turn declares a batch of calls with the same commentary
-        // ("Сначала посмотрю…"): the text belongs to the turn, not to each
-        // call, so it is shown once instead of repeated above every row.
+        // ("Сначала посмотрю…"): it is shown once instead of above every row.
         const previous = openAgent.steps.at(-1);
         if (previous && previous.thought === agentStep.thought) agentStep.thought = "";
         if (previous && previous.thinking === agentStep.thinking) agentStep.thinking = "";
         openAgent.steps.push(agentStep);
         builder.points.push({ time, step: agentStep, block: openAgent });
+        break;
+      }
+      case "assistant": {
+        // The model's commentary for a turn that also calls tools: it is a
+        // chat message, exactly like the final answer, not a ledger row.
+        const text = str(payload.text);
+        if (!text) break;
+        open = null;
+        openAgent = null;
+        lastAssistantText = text;
+        const assistant: AssistantItem = {
+          type: "assistant",
+          id: `assistant-${key}`,
+          text,
+          clock: clockOf(event.created_at),
+        };
+        builder.blocks.push(assistant);
+        builder.points.push({ time, step: null, block: assistant });
+        break;
+      }
+      case "user_message": {
+        // The operator's own message (POST /messages or /steer) is a turn in
+        // the conversation. The task turn is already drawn from the session,
+        // so a journal echo of it would be the same message twice.
+        const text = str(payload.text);
+        if (!text) break;
+        if (task && text === task) break;
+        open = null;
+        openAgent = null;
+        const turn: UserTurnItem = {
+          type: "user",
+          id: `user-${key}`,
+          text,
+          clock: clockOf(event.created_at),
+        };
+        builder.blocks.push(turn);
+        builder.points.push({ time, step: null, block: turn });
+        break;
+      }
+      case "tool_started": {
+        // Published right before the tool runs: the step is on screen while it
+        // works, and the later `agent_step` result with the same call_id
+        // settles this very row (never a second one).
+        const tool = str(payload.tool);
+        if (!tool) break;
+        open = null;
+        if (!openAgent) {
+          openAgent = makeAgent(key);
+          builder.blocks.push(openAgent);
+        }
+        const step = newStartedStep(event, key, tool);
+        dropEchoedThought(step, lastAssistantText);
+        const previous = openAgent.steps.at(-1);
+        if (previous && previous.thought === step.thought) step.thought = "";
+        if (previous && previous.thinking === step.thinking) step.thinking = "";
+        openAgent.steps.push(step);
+        const callId = str(payload.call_id);
+        if (callId) startedCalls.set(callId, step);
+        builder.points.push({ time, step, block: openAgent });
         break;
       }
       case "stage": {
@@ -810,7 +962,15 @@ export function buildTranscript(
     const point = builder.points[index];
     if (!point) continue;
     const { time, step } = point;
-    if (step && time != null && nextKnown != null && nextKnown > time) {
+    // A merged step measured its own start→settle span; the neighbours' gaps
+    // must not overwrite it.
+    if (
+      step &&
+      time != null &&
+      nextKnown != null &&
+      nextKnown > time &&
+      step.durationSeconds == null
+    ) {
       step.durationSeconds = (nextKnown - time) / 1000;
       step.durationLabel = formatSeconds(step.durationSeconds);
     }
@@ -944,6 +1104,21 @@ export function activeStage(items: readonly TranscriptItem[]): StageGroupItem | 
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index];
     if (item?.type === "stage" && item.active) return item;
+  }
+  return null;
+}
+
+/**
+ * Where the header's "Сейчас" chip jumps: the live stage group, or — in a
+ * session that has no stage ledger at all (an Explore conversation) — the
+ * live agent chain. Without the fallback the chip does nothing there.
+ */
+export function jumpTarget(items: readonly TranscriptItem[]): StageGroupItem | AgentItem | null {
+  const stage = activeStage(items);
+  if (stage) return stage;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item?.type === "agent" && item.active) return item;
   }
   return null;
 }

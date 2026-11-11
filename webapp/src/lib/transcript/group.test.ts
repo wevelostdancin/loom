@@ -6,6 +6,7 @@ import {
   activeStage,
   buildTranscript,
   formatSeconds,
+  jumpTarget,
   stepsLabel,
   type StageGroupItem,
   type TranscriptItem,
@@ -581,6 +582,217 @@ describe("buildTranscript — the closing attachment summary (§8.4)", () => {
 
     expect(types(items)).toEqual(["stage"]);
     expect(group(items, 0).steps[0]?.label).toBe(text);
+  });
+});
+
+describe("buildTranscript — live conversation", () => {
+  it("renders an assistant commentary event as a chat message", () => {
+    const events = [ev(1, "assistant", { text: "Сначала посмотрю данные" }, T0)];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+
+    expect(types(items)).toEqual(["assistant"]);
+    expect(items[0]).toMatchObject({
+      type: "assistant",
+      id: "assistant-1",
+      text: "Сначала посмотрю данные",
+    });
+  });
+
+  it("renders the operator's own message as a user turn", () => {
+    const events = [ev(1, "user_message", { text: "и ещё прочитай отчёт" }, T1)];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+
+    expect(types(items)).toEqual(["user"]);
+    expect(items[0]).toMatchObject({
+      type: "user",
+      id: "user-1",
+      text: "и ещё прочитай отчёт",
+    });
+  });
+
+  it("does not duplicate the task turn when the journal echoes it", () => {
+    const task = "Найди дифференциально экспрессированные гены";
+    const events = [
+      ev(1, "user_message", { text: task }, T0),
+      ev(2, "user_message", { text: "и ещё прочитай отчёт" }, T1),
+    ];
+    const items = buildTranscript(events, foldEvents(events), {
+      status: "running",
+      task_text: task,
+    });
+
+    expect(types(items)).toEqual(["user", "user"]);
+    expect(items.map((item) => item.type === "user" && item.text)).toEqual([
+      task,
+      "и ещё прочитай отчёт",
+    ]);
+  });
+});
+
+describe("buildTranscript — tool_started and its result", () => {
+  it("merges a start with its agent_step result into one settled row", () => {
+    const events = [
+      ev(
+        1,
+        "tool_started",
+        {
+          call_id: "call-1",
+          tool: "run_python",
+          rationale: "Строю график",
+          arguments: { code: "plt.plot(x)" },
+        },
+        T0,
+      ),
+      ev(
+        2,
+        "agent_step",
+        {
+          call_id: "call-1",
+          tool: "run_python",
+          outcome: "ok",
+          observation: "saved plots/plot-1.png",
+          artifacts: ["plots/plot-1.png"],
+        },
+        T1,
+      ),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+
+    expect(types(items)).toEqual(["agent"]);
+    const agent = items[0];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+    // One call is one row: the result settles the row the start opened.
+    expect(agent.steps).toHaveLength(1);
+    const step = agent.steps[0];
+    expect(step).toMatchObject({
+      tool: "run_python",
+      thought: "Строю график",
+      status: "done",
+      statusLabel: "готово",
+      observation: "saved plots/plot-1.png",
+      artifacts: ["plots/plot-1.png"],
+      args: "code=plt.plot(x)",
+    });
+    // The clock is the start of the call; the duration is start → settle.
+    expect(step?.clock).toBeTruthy();
+    expect(step?.durationSeconds).toBeCloseTo(0.4);
+    expect(step?.durationLabel).toBe("0.4 s");
+  });
+
+  it("shows a started call as running until its result arrives", () => {
+    const events = [ev(1, "tool_started", { call_id: "call-1", tool: "bash" }, T0)];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    const agent = items[0];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+
+    expect(agent.steps).toHaveLength(1);
+    expect(agent.steps[0]?.status).toBe("running");
+    expect(agent.steps[0]?.statusLabel).toBe("выполняется");
+    expect(agent.active).toBe(true);
+  });
+
+  it("keeps the measured duration against the next known timestamp", () => {
+    const events = [
+      ev(1, "tool_started", { call_id: "call-1", tool: "bash" }, T0),
+      ev(2, "agent_step", { call_id: "call-1", tool: "bash", outcome: "ok" }, T1),
+      // The neighbour's gap would stretch the settled row to 1.5 s.
+      ev(3, "tool_started", { call_id: "call-2", tool: "bash" }, T2),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    const agent = items[0];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+
+    expect(agent.steps).toHaveLength(2);
+    expect(agent.steps[0]?.durationSeconds).toBeCloseTo(0.4);
+  });
+
+  it("keeps a result without a matching start as its own row (old journal)", () => {
+    const events = [ev(1, "agent_step", { tool: "bash", outcome: "ok", observation: "ok" }, T0)];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    const agent = items[0];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+    expect(agent.steps).toHaveLength(1);
+    expect(agent.steps[0]?.status).toBe("done");
+  });
+
+  it("drops a step's commentary that the assistant block already said", () => {
+    const started = [
+      ev(1, "assistant", { text: "Посмотрю папку" }, T0),
+      ev(
+        2,
+        "tool_started",
+        {
+          call_id: "c1",
+          tool: "list_dir",
+          rationale: "Посмотрю папку",
+          arguments: { path: "data" },
+        },
+        T1,
+      ),
+    ];
+    const items = buildTranscript(started, foldEvents(started), { status: "running" });
+    expect(types(items)).toEqual(["assistant", "agent"]);
+    const agent = items[1];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+    expect(agent.steps[0]?.thought).toBe("");
+
+    const legacy = [
+      ev(1, "assistant", { text: "Посмотрю папку" }, T0),
+      ev(2, "agent_step", { tool: "list_dir", rationale: "Посмотрю папку", outcome: "ok" }, T1),
+    ];
+    const legacyItems = buildTranscript(legacy, foldEvents(legacy), { status: "running" });
+    const legacyAgent = legacyItems[1];
+    if (legacyAgent?.type !== "agent") throw new Error("expected an agent chain");
+    expect(legacyAgent.steps[0]?.thought).toBe("");
+  });
+
+  it("drops the echoed commentary on every call of the batch, not just the first", () => {
+    const events = [
+      ev(1, "assistant", { text: "Посмотрю папку" }, T0),
+      ev(2, "tool_started", { call_id: "c1", tool: "list_dir", rationale: "Посмотрю папку" }, T0),
+      ev(3, "tool_started", { call_id: "c2", tool: "glob", rationale: "Посмотрю папку" }, T0),
+      ev(4, "agent_step", { call_id: "c1", tool: "list_dir", outcome: "ok", observation: "a" }, T1),
+      ev(5, "agent_step", { call_id: "c2", tool: "glob", outcome: "ok", observation: "b" }, T2),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    const agent = items[1];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+
+    // Two calls, two rows: each start settles with its own result.
+    expect(agent.steps).toHaveLength(2);
+    // The turn's words stay in the assistant message, above every row.
+    expect(agent.steps.map((step) => step.thought)).toEqual(["", ""]);
+    expect(agent.steps.map((step) => step.status)).toEqual(["done", "done"]);
+  });
+});
+
+describe("jumpTarget", () => {
+  it("points at the live agent chain when there is no stage ledger (Explore)", () => {
+    const events = [
+      ev(1, "user_message", { text: "привет" }, T0),
+      ev(2, "tool_started", { call_id: "c1", tool: "list_dir" }, T1),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+
+    expect(activeStage(items)).toBeNull();
+    const target = jumpTarget(items);
+    expect(target?.type).toBe("agent");
+    expect(target?.id).toBe("agent-2");
+  });
+
+  it("prefers the running stage group when the run has one", () => {
+    const events = [ev(1, "stage", { node: "plan" }, T0)];
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    expect(jumpTarget(items)?.id).toBe("stage-1");
+  });
+
+  it("returns nothing once the chain is settled", () => {
+    const events = [
+      ev(1, "agent_step", { tool: "list_dir", outcome: "ok" }, T0),
+      ev(2, "done", { status: "done" }, T1),
+    ];
+    const items = buildTranscript(events, foldEvents(events), { status: "done" });
+    expect(jumpTarget(items)).toBeNull();
   });
 });
 
