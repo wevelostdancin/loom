@@ -51,6 +51,7 @@ from loom.agent.tools.design import DesignTools
 from loom.agent.tools.environments import EnvironmentTools
 from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.goal import GoalTools
+from loom.agent.tools.identity import GeneIdentityTools
 from loom.agent.tools.knowledge import SkillTools
 from loom.agent.tools.network import NetworkTools
 from loom.agent.tools.notebook import NotebookTools
@@ -514,6 +515,12 @@ class AgentMixin(_RunnerBase):
         # (Enrichr) and STRING interactions. One HTTP client, one cache, one
         # politeness budget — a second client would double every rate limit.
         BioBasesTools(network=network, workspace=workspace).register(registry)
+        # A symbol is not an identity: RAP-DB, UniProt, NCBI Gene and Ensembl
+        # Plants disagree often enough that the answer must be one agreed locus
+        # or an explicit conflict, never a silently chosen winner. It rides the
+        # same NetworkTools transport and cache (no second HTTP client), and its
+        # fetch seam is the private _text accessor for that reason.
+        GeneIdentityTools(fetch=network._text).register(registry)
         # The reference a plan needs may still be a PLACEHOLDER; the agent can
         # pin it (from a local file or the registry locator) as one approved
         # step instead of failing at plan compilation (audit A8).
