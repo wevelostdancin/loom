@@ -28,6 +28,11 @@ CI: `.github/workflows/regression.yml` — джобы `quality`, `guards`, `weba
 
 - **Токены темы**: источник — `web/design/tokens.css`; `webapp/src/styles/tokens.css` генерируется
   командой `npm run sync-tokens`. Правка только в источнике, иначе падает `sync-tokens:check`.
+- **Biome (два конфига, не удалять)**: корневой `biome.json` — форматтер проекта и скоуп
+  `webapp/**` (pre-commit запускает Biome из корня); `webapp/biome.json` — скоуп подпроекта и
+  `"root": false` (без него хук падает с «nested root configuration»). Настройки форматтера в
+  дочернем конфиге дублируются осознанно: Biome применяет ближайший конфиг и не наследует
+  настройки родителя.
 - **Visual-тесты**: скриншоты платформозависимы, в CI `--ignore-snapshots`. Обновление баз — только
   осознанно (`npm run test:visual:update`), с ревью.
 - **API в тестах**: приложение не должно ходить в реальный бэкенд. Новый эндпоинт → stub в
