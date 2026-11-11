@@ -19,6 +19,10 @@ budget and its own transcript, and returns the final answer plus a step count.
 The parent keeps a clean context and a small bill; the durable transcript of
 the session never grows by the delegated reads.
 
+A child cut off by its own budget, its guardrails or its repeat limit did work
+the parent paid for: such a run returns the last observations it gathered,
+loudly labelled partial, instead of a bare "stopped" line with nothing in it.
+
 The recon subset carries a deny-list for the tools a delegated run must never
 reach (compute, another delegation, an operator question nobody is waiting
 for, and the write-shaped tools that declare a read effect).
@@ -33,7 +37,7 @@ from typing import Any, Literal
 from pydantic import Field
 
 from loom.agent.budget import Budget, BudgetExceeded
-from loom.agent.loop import AgentRun, AgentStop, ModelDecision, run_loop
+from loom.agent.loop import PROMPT_PREFIX, AgentRun, AgentStop, ModelDecision, run_loop
 from loom.agent.model import ChatModelDecider
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.agent.tools.research import (
@@ -49,9 +53,11 @@ from loom.agent.tools.research import (
 
 __all__ = [
     "FORBIDDEN_TOOLS",
+    "PARTIAL_STOPS",
     "DelegateArgs",
     "DelegateTool",
     "SubagentResult",
+    "partial_report",
     "run_subagent",
     "subagent_registry",
 ]
@@ -85,6 +91,16 @@ RECON_COMPUTE_TOOLS = frozenset({"run_python"})
 #: Characters of the delegated answer kept in the parent observation.
 MAX_ANSWER_CHARS = 8_000
 
+#: Stops that mean "cut off", not "failed": the child gathered evidence and the
+#: parent gets it, labelled partial. An error or a cancellation stays a plain
+#: failure -- there is nothing to hand over.
+PARTIAL_STOPS = frozenset({AgentStop.BUDGET, AgentStop.NO_PROGRESS, AgentStop.LOOP})
+
+#: A partial result carries the last observations, each clipped: enough for the
+#: parent to act on, never the whole child transcript.
+PARTIAL_OBSERVATIONS = 5
+PARTIAL_OBSERVATION_CHARS = 400
+
 
 @dataclass(frozen=True)
 class SubagentResult:
@@ -95,6 +111,57 @@ class SubagentResult:
     steps: int
     stop: str
     error: str | None = None
+    #: The run was cut off (budget, guardrails, repeat limit), not failed: the
+    #: findings below are what it gathered before the stop.
+    partial: bool = False
+    #: The bounded excerpt a partial result carries (empty for a clean answer).
+    findings: str = ""
+
+
+def _clip(text: str, limit: int) -> str:
+    """One observation, stripped and cut on a character boundary."""
+    body = text.strip()
+    return body if len(body) <= limit else body[:limit].rstrip() + "…"
+
+
+def partial_report(run: AgentRun) -> tuple[str, str]:
+    """The loud partial-result message and the bare findings it carries.
+
+    A stop is not a reason to hide what the child already read: the parent paid
+    for those observations and can still reason over them. The message names the
+    stop, the step count and the last observations (each clipped); a run that
+    gathered nothing says that explicitly instead of looking like an empty
+    success.
+
+    Args:
+        run: The child loop's outcome (observations, steps, stop, reason).
+
+    Returns:
+        (message, findings): the message is what the parent model reads, the
+        findings are the same evidence without the header.
+    """
+    header = (
+        "⚠ ЧАСТИЧНЫЙ РЕЗУЛЬТАТ: делегированный прогон остановлен "
+        f"({run.stop.value}: {run.reason or 'причина не указана'})"
+    )
+    # Loop steering (the no-progress nudge, guardrail warnings) rides in the
+    # observations but is not evidence: the parent gets what the tools returned.
+    observations = [
+        _clip(text, PARTIAL_OBSERVATION_CHARS)
+        for text in run.observations
+        if text.strip() and not text.startswith(PROMPT_PREFIX)
+    ]
+    if not observations:
+        findings = "наблюдений нет: прогон не успел собрать ни одного результата"
+        return f"{header}\nшагов: {run.steps}\n{findings}", findings
+    tail = observations[-PARTIAL_OBSERVATIONS:]
+    findings = "\n".join(f"- {text}" for text in tail)
+    message = (
+        f"{header}\n"
+        f"шагов: {run.steps}; последние наблюдения ({len(tail)} из {len(observations)}):\n"
+        f"{findings}"
+    )
+    return message, findings
 
 
 def subagent_registry(parent: ToolRegistry, *, allow_compute: bool = True) -> ToolRegistry:
@@ -124,6 +191,7 @@ def run_subagent(
     max_steps: int = 8,
     budget: Budget | None = None,
     should_stop: Callable[[], bool] | None = None,
+    spill: Callable[[str, str], str] | None = None,
 ) -> SubagentResult:
     """Run one delegated loop to its answer and map it to a result.
 
@@ -132,25 +200,36 @@ def run_subagent(
     is derived FROM the parent: the caller passes a child budget holding the
     remaining steps, the remaining dollars and the same wall-clock deadline.
     should_stop is the parent's cancellation: a delegated run must not outlive
-    the session that started it.
+    the session that started it. spill writes an oversized tool output into the
+    session workspace and returns the reference the child reads; the workspace
+    belongs to the driver, so a run that receives none keeps the provider-side
+    prune only.
     """
     run: AgentRun = run_loop(
         decide=decide,
         registry=registry,
         budget=budget or Budget(max_steps=max(1, min(int(max_steps), MAX_STEPS_CAP))),
         should_stop=should_stop,
+        spill=spill,
     )
     final = (run.final or "").strip()
     if len(final) > MAX_ANSWER_CHARS:
         # A silently shortened report reads as a complete one.
         final = final[:MAX_ANSWER_CHARS] + "\n[… truncated]"
     ok = run.stop is AgentStop.FINAL and bool(final)
+    partial = not ok and run.stop in PARTIAL_STOPS
+    message = run.reason or "the delegated run produced no answer"
+    findings = ""
+    if partial:
+        message, findings = partial_report(run)
     return SubagentResult(
         ok=ok,
         final=final or None,
         steps=run.steps,
         stop=run.stop.value,
-        error=None if ok else (run.reason or "the delegated run produced no answer"),
+        error=None if ok else message,
+        partial=partial,
+        findings=findings,
     )
 
 
@@ -199,6 +278,7 @@ class DelegateTool:
         depth: int = 0,
         allow_compute: bool = False,
         on_review: Callable[[str], None] | None = None,
+        spill: Callable[[str, str], str] | None = None,
     ) -> None:
         self._parent = parent
         self._recon_factory = recon_factory
@@ -221,6 +301,11 @@ class DelegateTool:
         #: session's critic_review fact, which is what the goal driver checks
         #: before it lets an investigation close.
         self._on_review = on_review
+        #: Writes one oversized tool output into the session workspace and
+        #: returns the reference the child can read. The workspace belongs to
+        #: the driver, so it passes this seam; without it the child still gets
+        #: the provider-side prune (ChatModelDecider), never a dump.
+        self._spill = spill
 
     def register(self, registry: ToolRegistry) -> None:
         registry.register(
@@ -294,11 +379,27 @@ class DelegateTool:
                 max_steps=max_steps,
                 budget=budget,
                 should_stop=self._should_stop,
+                spill=self._spill,
             )
         finally:
             _charge(parent, budget)
         summary = f"delegate(recon): {result.steps} step(s), {result.stop}"
         if not result.ok:
+            if result.partial:
+                # The child read things before it was cut off: hand them over,
+                # loudly labelled partial, instead of a bare stop line.
+                return ToolResult(
+                    ok=False,
+                    output=result.findings,
+                    error=result.error,
+                    summary=summary + " (partial)",
+                    data={
+                        "partial": True,
+                        "steps": result.steps,
+                        "stop": result.stop,
+                        "mode": "recon",
+                    },
+                )
             return ToolResult(
                 ok=False,
                 error=result.error or "the delegated run failed",
@@ -362,17 +463,14 @@ class DelegateTool:
                 registry=child,
                 budget=budget,
                 should_stop=self._should_stop,
+                spill=self._spill,
             )
         finally:
             # The child's usage is the session's usage: a delegation must not
             # hand the parent a fresh ceiling (spec §9).
             _charge(parent, budget)
         if run.stop.value != "final" or not run.final:
-            return ToolResult(
-                ok=False,
-                error=f"delegate stopped: {run.stop.value} ({run.reason})",
-                data={"steps": run.steps},
-            )
+            return self._stopped(run, mode="research", label="delegate")
         return ToolResult(
             ok=True,
             output=run.final,
@@ -432,15 +530,12 @@ class DelegateTool:
                 registry=child,
                 budget=budget,
                 should_stop=self._should_stop,
+                spill=self._spill,
             )
         finally:
             _charge(parent, budget)
         if run.stop.value != "final" or not run.final:
-            return ToolResult(
-                ok=False,
-                error=f"delegate(critic) stopped: {run.stop.value} ({run.reason})",
-                data={"steps": run.steps},
-            )
+            return self._stopped(run, mode="critic", label="delegate(critic)")
         if self._on_review is not None:
             self._on_review(run.final)
         return ToolResult(
@@ -448,6 +543,34 @@ class DelegateTool:
             output=run.final,
             summary=f"delegate(critic): {run.steps} steps",
             data={"steps": run.steps, "mode": "critic", "tools": sorted(child.all())},
+        )
+
+    def _stopped(self, run: AgentRun, *, mode: str, label: str) -> ToolResult:
+        """A run with no final answer: partial evidence when it was cut off.
+
+        Budget, no-progress and repeat stops are not failures of the work: the
+        child read pages, tables and files before it ran out. The parent gets
+        them as a bounded excerpt, with the stop and the step count, and the
+        result stays ok=False so nobody reads a truncated run as a success.
+        """
+        if run.stop in PARTIAL_STOPS:
+            message, findings = partial_report(run)
+            return ToolResult(
+                ok=False,
+                output=findings,
+                error=message,
+                summary=f"{label}({mode}): {run.steps} step(s), {run.stop.value} (partial)",
+                data={
+                    "partial": True,
+                    "steps": run.steps,
+                    "stop": run.stop.value,
+                    "mode": mode,
+                },
+            )
+        return ToolResult(
+            ok=False,
+            error=f"{label} stopped: {run.stop.value} ({run.reason})",
+            data={"steps": run.steps, "stop": run.stop.value, "mode": mode},
         )
 
     def _nested_registrar(
@@ -484,4 +607,5 @@ class DelegateTool:
             depth=self._depth + 1,
             allow_compute=self._allow_compute,
             on_review=self._on_review,
+            spill=self._spill,
         )

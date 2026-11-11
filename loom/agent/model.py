@@ -252,7 +252,10 @@ class ChatModelDecider:
         on_message: MessageSink | None = None,
         compact_tokens: int = 0,
         compact_tail_tokens: int = 8_000,
-        prune_tool_chars: int = 2_000,
+        # 2k cut page and table bodies mid-sentence for every decider built
+        # without the argument (the research/critic children): the default now
+        # matches the config default (agent_prune_tool_chars).
+        prune_tool_chars: int = 20_000,
         summarizer: Callable[[str], str] | None = None,
         fallback_models: Sequence[str] = (),
         model_factory: ModelFactory | None = None,

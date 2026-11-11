@@ -631,6 +631,21 @@ class AgentMixin(_RunnerBase):
             except Exception:
                 logger.exception("session %s: critic review was not recorded", session_id)
 
+        def delegated_spill(tool_name: str, body: str) -> str:
+            """Full output of a delegated tool, spilled into this workspace.
+
+            The child runs with its own decider; without a spill seam its big
+            results exist only in the child's history and are pruned there. The
+            parent can read the artifact by its reference, exactly like its own.
+            """
+            directory = spill_dir(workspace)
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / output_reference(tool_name, body)
+            temporary = path.with_suffix(path.suffix + ".tmp")
+            temporary.write_text(body, encoding="utf-8")
+            temporary.replace(path)
+            return path.relative_to(workspace).as_posix()
+
         DelegateTool(
             parent=registry,
             recon_factory=subagent_decider,
@@ -638,6 +653,9 @@ class AgentMixin(_RunnerBase):
             cost_of=research_cost,
             on_usage=research_usage,
             on_review=record_review,
+            # A delegated run's big results get the same full-output artifact
+            # the parent's own tools get.
+            spill=delegated_spill,
             # The session budget is built further down; the tool reads it
             # lazily and charges the child's steps and dollars back into it
             # (spec §9: a delegation cannot multiply the ceiling).
