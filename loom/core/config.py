@@ -220,9 +220,12 @@ class LoomConfig:
     #: Optional cheaper model for the summary call; empty reuses the session
     #: model.
     agent_compact_model: str = ""
-    #: Tool results longer than this are pruned in the provider view (the full
-    #: text stays in the transcript and in full_output artifacts).
-    agent_prune_tool_chars: int = 2000
+    #: Safety net for the provider view: a tool result longer than this is cut
+    #: on a valid boundary (JSON stays valid, text loses whole lines). The real
+    #: budget is agent_tool_result_chars, which spills the full text first; this
+    #: default sits above the read_file page cap so a budgeted result is never
+    #: cut twice, and a pathological/legacy row is still bounded.
+    agent_prune_tool_chars: int = 20000
     #: A tool result longer than this is spilled to an artifact and replaced by
     #: a preview plus a reference.
     agent_tool_result_chars: int = 12000

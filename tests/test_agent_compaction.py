@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from itertools import pairwise
 from types import SimpleNamespace
 
@@ -16,7 +18,10 @@ from loom.agent.compaction import (
     provider_view,
 )
 from loom.agent.model import ChatModelDecider
+from loom.agent.output import TRUNCATION_KEY, apply_output_budget
+from loom.agent.tools.base import ToolResult
 from loom.agent.transcript import TranscriptEntry, validate
+from loom.core.config import LoomConfig
 
 
 def _history() -> list[TranscriptEntry]:
@@ -118,12 +123,21 @@ def test_a_second_compaction_re_summarises_the_first_summary() -> None:
 
 def test_tool_results_are_pruned_only_in_the_view() -> None:
     history = _history()
+    # read_file is pinned (the model asked for that exact content), so this row
+    # answers a different tool to exercise the prune path.
+    history[4] = replace(
+        history[4],
+        tool_calls=({"id": "call_2", "name": "grep", "args": {"pattern": "ACGT"}},),
+    )
 
     view = provider_view(history, prune_chars=100)
 
     tool = next(entry for entry in view if entry.seq == 6)
     assert len(tool.content) < len(history[5].content)
     assert "chars pruned" in tool.content
+    # The cut lands on a line boundary: every kept line is whole.
+    body = tool.content.rsplit("\n... [", 1)[0]
+    assert all(line in {"@read", "ACGT@read", "ACGT"} for line in body.splitlines())
     # The durable row is untouched.
     assert history[5].content == _history()[5].content
 
@@ -386,3 +400,92 @@ def test_a_zero_tail_budget_does_not_crash_compaction() -> None:
 
     # Either a safe window exists or compaction refuses; neither may raise.
     assert marker is None or parse_marker(marker) is not None
+
+
+# -- valid-boundary pruning and the read_file escape hatch -------------------
+
+
+def test_a_budgeted_json_preview_survives_the_prune_as_valid_json() -> None:
+    """The provider view must never turn a JSON preview back into a cut string."""
+    records = [{"id": index, "gene": f"Os{index:05d}"} for index in range(1_000)]
+    result = apply_output_budget(
+        ToolResult(ok=True, output=json.dumps(records)),
+        "dump",
+        spill=lambda tool, body: ".loom/observations/dump-abc.txt",
+        default_chars=12_000,
+    )
+    history = [
+        TranscriptEntry(role="system", content="system prompt", seq=1),
+        TranscriptEntry(role="user", content="task", seq=2),
+        TranscriptEntry(
+            role="assistant",
+            content="",
+            seq=3,
+            tool_calls=({"id": "call_1", "name": "dump", "args": {}},),
+        ),
+        TranscriptEntry(
+            role="tool",
+            content=f"dump: {result.observation}",
+            tool_call_id="call_1",
+            seq=4,
+        ),
+    ]
+
+    view = provider_view(history, prune_chars=2_000)
+
+    row = next(entry for entry in view if entry.seq == 4)
+    assert len(row.content) <= 2_000
+    body = row.content.split("dump: ", 1)[1].split("\n[full output: ", 1)[0]
+    parsed = json.loads(body)
+    assert isinstance(parsed, list)
+    assert parsed[-1][TRUNCATION_KEY]["dropped"] > 0
+    # The reference to the untruncated artifact survives the prune.
+    assert ".loom/observations/dump-abc.txt" in row.content
+
+
+def test_a_pruned_read_file_row_is_left_untouched() -> None:
+    """The escape hatch: the model explicitly asked for this exact content."""
+    content = "line of a spill artifact\n" * 2_000
+    assert len(content) > 20_000
+    history = [
+        TranscriptEntry(role="system", content="system prompt", seq=1),
+        TranscriptEntry(role="user", content="task", seq=2),
+        TranscriptEntry(
+            role="assistant",
+            content="",
+            seq=3,
+            tool_calls=({"id": "call_1", "name": "read_file", "args": {"path": "x"}},),
+        ),
+        TranscriptEntry(role="tool", content=content, tool_call_id="call_1", seq=4),
+    ]
+
+    view = provider_view(history, prune_chars=100)
+
+    row = next(entry for entry in view if entry.seq == 4)
+    assert row.content == content
+
+
+def test_a_pathological_legacy_row_is_still_bounded() -> None:
+    """A row written before the result budget existed is cut, but stays JSON."""
+    content = json.dumps([{"id": index, "blob": "x" * 100} for index in range(10_000)])
+    assert len(content) > 1_000_000
+    history = [
+        TranscriptEntry(role="system", content="system prompt", seq=1),
+        TranscriptEntry(role="user", content="task", seq=2),
+        TranscriptEntry(role="tool", content=content, tool_call_id="legacy", seq=3),
+    ]
+
+    view = provider_view(history, prune_chars=2_000)
+
+    row = next(entry for entry in view if entry.seq == 3)
+    assert len(row.content) <= 2_000
+    parsed = json.loads(row.content)
+    assert isinstance(parsed, list)
+    assert parsed[-1][TRUNCATION_KEY]["dropped"] > 0
+
+
+def test_the_prune_limit_is_a_safety_net_not_a_second_budget(monkeypatch) -> None:
+    monkeypatch.delenv("LOOM_AGENT_PRUNE_TOOL_CHARS", raising=False)
+    # The per-result budget (12_000) spills first; the prune only has to catch a
+    # pathological or legacy row, so its default sits above the read_file cap.
+    assert LoomConfig().agent_prune_tool_chars == 20_000

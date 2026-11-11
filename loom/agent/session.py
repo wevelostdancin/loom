@@ -39,8 +39,8 @@ _JOURNAL_FIELDS = (
     "skill",
 )
 
-#: A tool output can be megabytes (a log tail); the transcript shows a excerpt,
-#: the agent itself still receives the whole observation.
+#: A tool output can be megabytes (a log tail); the live chain shows an excerpt,
+#: while the model receives the budgeted observation (full text on disk).
 _OBSERVATION_CHARS = 4_000
 
 #: Effects whose calls are audited by their exact command: mutating or shell.
@@ -97,7 +97,11 @@ def run_agent_session(
         WorkspaceFiles(workspace).register(tools)
 
     def spill(tool: str, text: str) -> str:
-        """Write a full tool output into the workspace and return its reference."""
+        """Write a full tool output into the workspace and return its reference.
+
+        The artifact is the untruncated text: only the provider view is bounded,
+        so a preview can always point back here.
+        """
         directory = spill_dir(workspace)
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / output_reference(tool, text)
