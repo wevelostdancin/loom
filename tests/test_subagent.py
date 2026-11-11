@@ -416,6 +416,9 @@ def test_the_child_decider_gets_the_deployment_limits() -> None:
     assert decider._compact_tokens == 1_234
     assert decider._compact_tail_tokens == 4_321
     assert decider._prune_tool_chars == 9_999
+    # The seeded system+task rows carry synthetic seqs, so compaction can name
+    # the range it covers (an in-memory child has no store row to stamp them).
+    assert [entry.seq for entry in decider._history] == [1, 2]
 
 
 def test_the_delegated_decider_keeps_a_20k_tool_result_by_default() -> None:

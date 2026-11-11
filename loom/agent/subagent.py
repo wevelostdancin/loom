@@ -30,6 +30,7 @@ for, and the write-shaped tools that declare a read effect).
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -50,6 +51,7 @@ from loom.agent.tools.research import (
     critic_registry,
     research_registry,
 )
+from loom.agent.transcript import TranscriptEntry
 
 __all__ = [
     "FORBIDDEN_TOOLS",
@@ -116,6 +118,25 @@ class SubagentResult:
     partial: bool = False
     #: The bounded excerpt a partial result carries (empty for a clean answer).
     findings: str = ""
+
+
+def _stamping_sink() -> Callable[[Sequence[TranscriptEntry]], None]:
+    """Give an in-memory child transcript the seqs compaction must be able to name.
+
+    The durable session transcript gets its seq from the store; a delegated
+    child has no store row, so every entry would carry seq 0 and compaction
+    would refuse the range ("a transcript without durable seqs cannot record a
+    covered range"). A monotonic counter keeps the same invariant for the
+    child's provider view without pretending those seqs are durable.
+    """
+    counter = itertools.count(1)
+
+    def sink(group: Sequence[TranscriptEntry]) -> None:
+        for entry in group:
+            if not entry.seq:
+                object.__setattr__(entry, "seq", next(counter))
+
+    return sink
 
 
 def _clip(text: str, limit: int) -> str:
@@ -460,6 +481,9 @@ class DelegateTool:
             system=system,
             cost_of=self._cost_of,
             on_usage=self._on_usage,
+            # No store row backs this transcript, so the sink stamps synthetic
+            # seqs: without them compaction refuses to name the range it covers.
+            on_message=_stamping_sink(),
             **options,
         )
 
