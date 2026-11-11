@@ -332,11 +332,11 @@ class EffectPolicy:
                 findings=(f"{spec.name} requires operator approval in this mode",),
             )
         if spec.effect == ToolEffect.WRITE:
-            return self._check_write(arguments)
+            return self._check_write(arguments, spec.name)
         if spec.effect == ToolEffect.SHELL:
-            return self._check_shell(arguments)
+            return self._check_shell(arguments, spec.name)
         if spec.effect == ToolEffect.NETWORK:
-            return self._check_askable(spec.effect, arguments, risk="medium")
+            return self._check_askable(spec.effect, arguments, risk="medium", tool=spec.name)
         return PolicyDecision(
             action=PolicyAction.ALLOW,
             risk="low",
@@ -358,14 +358,14 @@ class EffectPolicy:
             provenance="user deny-glob",
         )
 
-    def _check_write(self, arguments: Mapping[str, Any]) -> PolicyDecision:
+    def _check_write(self, arguments: Mapping[str, Any], tool: str) -> PolicyDecision:
         raw = arguments.get("path")
         if not isinstance(raw, str) or not raw:
             # A write without a path (skill_write names a skill, not a file) has
             # no target to check against the guards: ask the operator instead of
             # killing a legitimate effect. Hardline checks below stay final.
             return self._ask(
-                "write",
+                tool,
                 arguments,
                 risk="medium",
                 findings=("a write without a path requires operator approval",),
@@ -387,7 +387,7 @@ class EffectPolicy:
             )
         if ToolEffect.WRITE in self.ask_effects:
             return self._ask(
-                "write", arguments, risk="medium", findings=("write effect requires approval",)
+                tool, arguments, risk="medium", findings=("write effect requires approval",)
             )
         return PolicyDecision(
             action=PolicyAction.ALLOW,
@@ -395,7 +395,7 @@ class EffectPolicy:
             provenance="write inside the session workspace",
         )
 
-    def _check_shell(self, arguments: Mapping[str, Any]) -> PolicyDecision:
+    def _check_shell(self, arguments: Mapping[str, Any], tool: str) -> PolicyDecision:
         """The shell gate: floors, then the operator's switch, then containment."""
         text = _shell_text(arguments)
         for pattern in HARDLINE_SHELL:
@@ -420,7 +420,7 @@ class EffectPolicy:
                     risk="low",
                     provenance="read-only shell command",
                 )
-            return self._ask("shell", arguments, risk="high", findings=("shell requires approval",))
+            return self._ask(tool, arguments, risk="high", findings=("shell requires approval",))
         return PolicyDecision(
             action=PolicyAction.ALLOW,
             risk="medium",
@@ -428,11 +428,11 @@ class EffectPolicy:
         )
 
     def _check_askable(
-        self, effect: ToolEffect, arguments: Mapping[str, Any], *, risk: str
+        self, effect: ToolEffect, arguments: Mapping[str, Any], *, risk: str, tool: str
     ) -> PolicyDecision:
         if effect in self.ask_effects:
             return self._ask(
-                effect.value, arguments, risk=risk, findings=(f"{effect.value} requires approval",)
+                tool, arguments, risk=risk, findings=(f"{effect.value} requires approval",)
             )
         return PolicyDecision(
             action=PolicyAction.ALLOW,
@@ -448,6 +448,14 @@ class EffectPolicy:
         risk: str,
         findings: tuple[str, ...],
     ) -> PolicyDecision:
+        """Ask for approval, unless the operator already granted this call class.
+
+        The tool name, not the effect, keys the session grant: a grant covers a
+        class of calls (a download source, the workspace shell, a workspace
+        write), and looking it up by the effect name made every grant miss and
+        asked the operator again for the same class. The findings still name the
+        effect the operator is approving.
+        """
         if self.grants is not None and self.grants(tool, arguments):
             return PolicyDecision(
                 action=PolicyAction.ALLOW,

@@ -411,6 +411,86 @@ def test_the_loop_denies_without_running_the_tool(tmp_path: Path) -> None:
     assert "denied by policy" in denied["observation"]
 
 
+def test_a_shell_grant_covers_the_next_command(tmp_path: Path) -> None:
+    """The operator's "session" choice on a bash call must not ask again.
+
+    The grant is stored under the tool name ("bash:workspace"); the policy used
+    to look it up by the effect name ("shell:call"), so every later command
+    raised a new card.
+    """
+    from loom.server.runner_common import _grant_scope
+
+    grants = {_grant_scope("bash", {"command": "mkdir build"})}
+    policy = EffectPolicy(
+        workspace=tmp_path,
+        shell_mode="ask",
+        grants=lambda tool, arguments: _grant_scope(tool, arguments) in grants,
+    )
+
+    first = policy.check(_spec(ToolEffect.SHELL, name="bash"), {"command": "mkdir build"})
+    second = policy.check(_spec(ToolEffect.SHELL, name="bash"), {"command": "make all"})
+
+    assert first.action is PolicyAction.ALLOW
+    assert second.action is PolicyAction.ALLOW
+    assert second.provenance == "granted for this session"
+
+
+def test_a_write_grant_covers_the_next_write_but_not_another_tool(tmp_path: Path) -> None:
+    from loom.server.runner_common import _grant_scope
+
+    grants = {_grant_scope("write_file", {"path": "notes/report.md"})}
+    policy = EffectPolicy(
+        workspace=tmp_path,
+        ask_effects=frozenset({ToolEffect.WRITE}),
+        grants=lambda tool, arguments: _grant_scope(tool, arguments) in grants,
+    )
+
+    granted = policy.check(_spec(ToolEffect.WRITE, name="write_file"), {"path": "notes/report.md"})
+    other = policy.check(_spec(ToolEffect.WRITE, name="skill_write"), {})
+
+    assert granted.action is PolicyAction.ALLOW
+    assert granted.provenance == "granted for this session"
+    assert other.action is PolicyAction.ASK
+
+
+def test_a_download_grant_covers_one_source_only(tmp_path: Path) -> None:
+    from loom.server.runner_common import _grant_scope
+
+    grants = {_grant_scope("download", {"source": "ncbi"})}
+    policy = EffectPolicy(
+        workspace=tmp_path,
+        ask_effects=frozenset({ToolEffect.NETWORK}),
+        grants=lambda tool, arguments: _grant_scope(tool, arguments) in grants,
+    )
+
+    same = policy.check(
+        _spec(ToolEffect.NETWORK, name="download"),
+        {"source": "ncbi", "url": "https://example.org/2"},
+    )
+    elsewhere = policy.check(
+        _spec(ToolEffect.NETWORK, name="download"),
+        {"source": "uniprot", "url": "https://example.org/3"},
+    )
+
+    assert same.action is PolicyAction.ALLOW
+    assert elsewhere.action is PolicyAction.ASK
+
+
+def test_a_grant_never_widens_the_hardline_floor(tmp_path: Path) -> None:
+    from loom.server.runner_common import _grant_scope
+
+    grants = {_grant_scope("bash", {"command": "rm -rf /"})}
+    policy = EffectPolicy(
+        workspace=tmp_path,
+        shell_mode="ask",
+        grants=lambda tool, arguments: _grant_scope(tool, arguments) in grants,
+    )
+
+    decision = policy.check(_spec(ToolEffect.SHELL, name="bash"), {"command": "rm -rf /"})
+
+    assert decision.action is PolicyAction.DENY
+
+
 def test_a_session_grant_skips_only_the_same_call(tmp_path: Path) -> None:
     """The "session" choice of an approval: this exact call runs without asking
     again; another call of the same tool still asks."""
