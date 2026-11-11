@@ -424,13 +424,28 @@ replay не ломается.
   `LOOM_AGENT_PRUNE_TOOL_CHARS`.
 - **Effect policy / approvals.** Детерминированные floors: hardline-команды,
   запрет записи вне workspace и по deny-glob. Эффекты из
-  `LOOM_AGENT_ASK_EFFECTS` (по умолчанию shell,network) останавливают сессию
-  HITL-карточкой `effect_approval`; approve выполняет вызов ровно один раз,
-  reject возвращает агенту отказ. Allow-globs снимают вопрос; опциональный
-  LLM-асессор (`LOOM_AGENT_APPROVAL_LLM`) только добавляет findings, floor
-  отменить не может.
+  `LOOM_AGENT_ASK_EFFECTS` заменяют набор профиля; пока переменная не задана,
+  действуют гейты самого профиля (`manual` — shell+network, у `smart` и
+  `free` их нет). Такие эффекты останавливают сессию HITL-карточкой
+  `effect_approval`; approve выполняет вызов ровно один раз, reject
+  возвращает агенту отказ. Read-only конвейер внутри workspace
+  (`grep … | wc -l`, `ls && pwd`) не спрашивает: пайп разрешён, когда каждая
+  стадия — известный ридер без output-флагов и редиректов. Незакрытая заявка
+  `effect_approval` или `agent_question` истекает через
+  `LOOM_AGENT_APPROVAL_TIMEOUT_MIN` минут (по умолчанию 30, `0` — выключено):
+  воркер отклоняет её обычным reject-путём, прогон продолжается с отказом, а
+  в журнал уходит `warning` с кодом `approval_timeout`. Recovery-гейты
+  (прерванный прогон, потерянный exit code, QC, admission) не истекают.
+  Allow-globs снимают вопрос; опциональный LLM-асессор
+  (`LOOM_AGENT_APPROVAL_LLM`) только добавляет findings, floor отменить не
+  может.
 - **Tool-result budget.** Результат длиннее `LOOM_AGENT_TOOL_RESULT_CHARS`
   заменяется preview + ссылкой на артефакт `.loom/observations/<tool>-<hash>.txt`.
+  Артефакт хранит **полный** вывод инструмента; обрезается только
+  представление для модели, и по валидным границам: JSON остаётся валидным
+  JSON с маркером `_truncated`, текст режется по строкам, fenced-источник
+  сохраняет оба маркера. `LOOM_AGENT_PRUNE_TOOL_CHARS` (по умолчанию 20000) —
+  страховка для патологических/старых строк, а не второй бюджет.
 - **Cost guard.** `Budget.reserve` удерживает оценку стоимости до вызова
   модели и отказывает при выходе за `agent_max_usd`; `settle` списывает
   фактическую цену.
