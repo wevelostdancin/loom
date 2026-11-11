@@ -35,7 +35,7 @@ import json
 import logging
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from pydantic import Field
@@ -298,6 +298,26 @@ class DelegateHistoryStore:
         self._save(payload)
 
 
+def _with_delegate_id(result: ToolResult) -> ToolResult:
+    """Put the continuation id into the text the model actually reads.
+
+    ToolResult.data is a journal fact: the provider sees output/error only, so
+    an id that lives solely in data is invisible and the child could never be
+    continued. A recon id is not continuable and stays out of the text.
+    """
+    delegate_id = result.data.get("delegate_id") if isinstance(result.data, dict) else None
+    if not isinstance(delegate_id, str) or not delegate_id or delegate_id.startswith("recon-"):
+        return result
+    note = (
+        "\n[delegate_id: "
+        f"{delegate_id} — pass it back as continue_id with the same mode "
+        "to resume this child from its transcript]"
+    )
+    if result.ok:
+        return replace(result, output=f"{result.output or result.summary}{note}")
+    return replace(result, error=f"{result.error or result.summary or ''}{note}")
+
+
 def _clip(text: str, limit: int) -> str:
     """One observation, stripped and cut on a character boundary."""
     body = text.strip()
@@ -543,9 +563,9 @@ class DelegateTool:
         if mode == "recon":
             return self._run_recon(task, args)
         if mode == "research":
-            return self._run_research(task, args)
+            return _with_delegate_id(self._run_research(task, args))
         if mode == "critic":
-            return self._run_critic(task, args)
+            return _with_delegate_id(self._run_critic(task, args))
         return ToolResult(
             ok=False,
             error='delegate: mode must be "recon", "research" or "critic"',
@@ -986,8 +1006,12 @@ class DelegateTool:
                 },
             )
         if mode == "research":
-            return self._run_research(task, args, history=stored, delegate_id=continue_id)
-        return self._run_critic(task, args, history=stored, delegate_id=continue_id)
+            return _with_delegate_id(
+                self._run_research(task, args, history=stored, delegate_id=continue_id)
+            )
+        return _with_delegate_id(
+            self._run_critic(task, args, history=stored, delegate_id=continue_id)
+        )
 
     def _stopped(
         self, run: AgentRun, *, mode: str, label: str, delegate_id: str | None = None

@@ -365,6 +365,18 @@ def test_critic_mode_returns_partial_findings_when_cut_off() -> None:
     assert "read_file: read_file ok" in result.error
 
 
+def test_the_delegate_id_reaches_the_model_not_only_the_journal() -> None:
+    """data is a journal fact: an id only there is invisible to the provider."""
+    parent = _parent()
+    result = DelegateTool(parent=parent, model_factory=_AlwaysCallingModel).run(
+        {"task": "sweep", "mode": "research"}
+    )
+
+    delegate_id = result.data["delegate_id"]
+    assert delegate_id.startswith("research-")
+    assert delegate_id in (result.error or result.output)
+
+
 def test_recon_respects_the_preset_compute_permission() -> None:
     """Explore hands the child run_python; the asking presets keep it out."""
     seen: list[set[str]] = []
@@ -480,7 +492,7 @@ def test_a_research_child_continues_from_its_saved_transcript() -> None:
     second = tool.run({"task": "now the methods", "mode": "research", "continue_id": delegate_id})
 
     assert second.ok is True
-    assert second.output == "second answer"
+    assert second.output.startswith("second answer")
     assert second.data["delegate_id"] == delegate_id
     assert len(seen) == 2
     first_turn = [str(message.content) for message in seen[0]]
