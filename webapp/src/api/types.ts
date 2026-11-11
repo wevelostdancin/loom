@@ -478,7 +478,8 @@ export interface Goal {
   max_rounds: number;
 }
 
-export type TodoStatus = "pending" | "done";
+/** in_progress is the item the agent is on; only done counts as closed. */
+export type TodoStatus = "pending" | "in_progress" | "done";
 
 /** One checklist item written by the agent tool `todo_write`. */
 export interface TodoItem {

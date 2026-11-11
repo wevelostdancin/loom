@@ -262,3 +262,19 @@
 .todo-done {
   color: var(--loom-label-caption);
 }
+
+.todo-progress {
+  color: var(--loom-label-1);
+  font-weight: 500;
+}
+
+/* The item the agent is on: a quiet chip, not a second checkbox state. */
+.todo-status {
+  margin-left: auto;
+  padding: 1px 8px;
+  border-radius: var(--loom-r-pill);
+  background: var(--loom-accent-weak);
+  color: var(--loom-accent-text);
+  font-size: var(--loom-fs-micro);
+  white-space: nowrap;
+}

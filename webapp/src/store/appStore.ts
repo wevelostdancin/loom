@@ -792,6 +792,9 @@ export const actions = {
         void actions.refreshDetail();
         void actions.refreshSessions();
         void actions.refreshInbox();
+        // The drive may have spent its last round or closed the goal: the
+        // counter is stale until the terminal close refetches it (once).
+        void actions.refreshGoal();
       },
     });
   },

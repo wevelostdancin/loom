@@ -119,7 +119,7 @@ export function entityLocator(entity: CorpusEntity): string | null {
   );
 }
 
-type HypothesisTone = "run" | "ok" | "err";
+type HypothesisTone = "run" | "ok" | "err" | "wait";
 
 const OPEN_HYPOTHESIS: { label: string; tone: HypothesisTone } = { label: "открыта", tone: "run" };
 
@@ -127,6 +127,8 @@ const HYPOTHESIS_STATUS: Record<string, { label: string; tone: HypothesisTone }>
   open: OPEN_HYPOTHESIS,
   supported: { label: "подтверждена", tone: "ok" },
   refuted: { label: "опровергнута", tone: "err" },
+  // Not a verdict: the hypothesis waits for a human decision.
+  blocked: { label: "заблокирована", tone: "wait" },
 };
 
 /** A hypothesis status is a statement about the hypothesis, not a verdict. */
@@ -140,6 +142,8 @@ export interface HypothesisDetails {
   confounders: string | null;
   negativeControl: string | null;
   note: string | null;
+  /** Why a blocked hypothesis waits for a human; null for every other status. */
+  blockedReason: string | null;
   /** Corpus entity ids the hypothesis rests on. */
   evidence: string[];
 }
@@ -194,6 +198,7 @@ export function hypothesisDetails(
     confounders: statistics ? listText(statistics.confounders_checked) : null,
     negativeControl: statistics ? scalarText(statistics.negative_control) : null,
     note: scalarText(body.note),
+    blockedReason: scalarText(body.blocked_reason),
     evidence: links,
   };
 }

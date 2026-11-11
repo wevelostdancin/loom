@@ -175,6 +175,35 @@ def test_todo_write_records_the_session_todo_list(tmp_path: Path) -> None:
     }
 
 
+def test_todo_write_accepts_an_item_in_progress(tmp_path: Path) -> None:
+    """An agent that started a step says so: in_progress is a todo status."""
+    store = make_store(tmp_path)
+    registry = ToolRegistry()
+    TaskTools(store=store, session_id="s1", jobs=JobRegistry()).register(registry)
+
+    result = ToolDispatcher().run(
+        registry.get("todo_write"),
+        {
+            "items": [
+                {"text": "сделать X", "status": "in_progress"},
+                {"text": "сделать Y", "status": "done"},
+                {"text": "сделать Z", "status": "pending"},
+            ]
+        },
+    )
+
+    assert result.ok
+    assert store.get_fact("s1", "todo_state") == {
+        "items": [
+            {"text": "сделать X", "status": "in_progress"},
+            {"text": "сделать Y", "status": "done"},
+            {"text": "сделать Z", "status": "pending"},
+        ]
+    }
+    # The summary counts closed items only: in_progress is not done.
+    assert result.summary == "todo_write: 3 items (1 done)"
+
+
 def test_todo_write_rejects_items_its_schema_refuses(tmp_path: Path) -> None:
     store = make_store(tmp_path)
     registry = ToolRegistry()

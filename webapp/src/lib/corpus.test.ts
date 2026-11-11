@@ -83,6 +83,7 @@ describe("hypothesis audit trail", () => {
       negativeControl: "необработанные растения",
       note: null,
       evidence: [],
+      blockedReason: null,
     });
 
     expect(hypothesisDetails({ statistics: { p_value: 0.02 } }).statistics).toBe("p=0.02");
@@ -95,7 +96,15 @@ describe("hypothesis audit trail", () => {
       negativeControl: null,
       note: null,
       evidence: [],
+      blockedReason: null,
     });
+  });
+
+  it("carries the blocker a blocked hypothesis waits on", () => {
+    expect(
+      hypothesisDetails({ status: "blocked", blocked_reason: "нужен доступ к базе" }).blockedReason,
+    ).toBe("нужен доступ к базе");
+    expect(hypothesisDetails({ status: "open" }).blockedReason).toBeNull();
   });
 
   it("carries the note and the corpus ids the claim rests on", () => {
@@ -165,6 +174,7 @@ describe("corpus entity rows", () => {
     expect(hypothesisStatus("open")).toEqual({ label: "открыта", tone: "run" });
     expect(hypothesisStatus("supported")).toEqual({ label: "подтверждена", tone: "ok" });
     expect(hypothesisStatus("refuted")).toEqual({ label: "опровергнута", tone: "err" });
+    expect(hypothesisStatus("blocked")).toEqual({ label: "заблокирована", tone: "wait" });
     expect(hypothesisStatus(undefined)).toEqual({ label: "открыта", tone: "run" });
   });
 });

@@ -87,10 +87,13 @@ def set_active(
 ) -> dict:
     """Start (or re-arm) the session's one active goal; return its state.
 
-    An already-active goal is upserted in place: same id, new objective, fresh
-    criteria, a fresh round budget and an empty checkpoint log (a new plan
-    deserves a new log). A completed or blocked goal is history — the next one
-    gets a new id.
+    A goal still in flight (active or paused) is upserted in place: same id,
+    same spent rounds, same round budget and the same checkpoint log — only the
+    objective and its criteria change. A re-arm is the agent restating what it
+    is working on, not a new plan: resetting the counter there is how a goal
+    that ran three rounds showed 0/32 again (manage_goal action="set").
+    A completed or blocked goal is history — the next one gets a new id and a
+    fresh budget.
 
     ``criteria`` is what the goal will be judged by; it is stored verbatim, so
     the agent, the status report and the finish decision read the same list.
@@ -102,19 +105,28 @@ def set_active(
     if not text:
         raise ValueError("the goal objective is required")
     wanted = [str(item).strip() for item in criteria]
-    current = get_goal(store, session_id)
-    goal = {
-        "id": str(current["id"])
-        if current and current.get("phase") == "active"
-        else uuid.uuid4().hex[:12],
-        "objective": text,
-        "criteria": [item for item in wanted if item],
-        "phase": "active",
-        "rounds": 0,
-        "max_rounds": int(max_rounds) if max_rounds is not None else round_budget(),
-        "checkpoints": [],
-    }
-    store.set_fact(session_id, "goal_state", goal)
+    # The same lock as take_round: a re-arm must not overwrite a round a
+    # concurrent driver claimed between the read and the write.
+    with _claim_lock:
+        current = get_goal(store, session_id)
+        if current is not None and current.get("phase") in {"active", "paused"}:
+            goal = {
+                **current,
+                "objective": text,
+                "criteria": [item for item in wanted if item],
+                "phase": "active",
+            }
+        else:
+            goal = {
+                "id": uuid.uuid4().hex[:12],
+                "objective": text,
+                "criteria": [item for item in wanted if item],
+                "phase": "active",
+                "rounds": 0,
+                "max_rounds": int(max_rounds) if max_rounds is not None else round_budget(),
+                "checkpoints": [],
+            }
+        store.set_fact(session_id, "goal_state", goal)
     return goal
 
 

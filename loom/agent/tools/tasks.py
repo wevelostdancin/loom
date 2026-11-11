@@ -22,7 +22,8 @@ __all__ = ["ReadJobArgs", "TaskTools", "TodoItem", "TodoWriteArgs"]
 
 class TodoItem(ToolArgs):
     text: str = Field(min_length=1, max_length=2000)
-    status: Literal["pending", "done"]
+    #: in_progress is the item the agent is on right now; only done counts as closed.
+    status: Literal["pending", "in_progress", "done"]
 
 
 class TodoWriteArgs(ToolArgs):
@@ -47,7 +48,8 @@ class TaskTools:
                 name="todo_write",
                 description=(
                     "Replace the session's todo list. Each item: text and status "
-                    "('pending' or 'done'). The list is shown to the operator as a card."
+                    "('pending', 'in_progress' or 'done'). The list is shown to the "
+                    "operator as a card."
                 ),
                 # Store bookkeeping, not a filesystem write: the policy's WRITE
                 # rule is path-based (the ask_user precedent). The mutation
