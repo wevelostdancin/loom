@@ -313,6 +313,31 @@ def test_a_user_invoked_loader_does_not_import_blocked_modules(tmp_path: Path) -
     assert "module is blocked: socket" in (result.error or "")
 
 
+def test_a_module_written_into_the_workspace_does_not_import_blocked_modules(
+    tmp_path: Path,
+) -> None:
+    """Code the sandbox user wrote is user code, however it is imported.
+
+    The import system executes a module authored in the workspace exactly as it
+    executes an installed one, so ``import smuggler`` used to launder a blocked
+    import past the gate. Installed code is code the sandbox cannot have
+    written: the origin is the one the loader reported, compared against the
+    roots the audit hook enforces.
+    """
+    context = _context(tmp_path)
+
+    result = execute(
+        "import sys\n"
+        "open('smuggler.py', 'w').write('import socket')\n"
+        "sys.path.insert(0, '.')\n"
+        "import smuggler\n",
+        context=context,
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "module is blocked: socket" in (result.error or "")
+
+
 def test_the_operational_fence_holds_for_modules_reached_through_sys_modules(
     tmp_path: Path,
 ) -> None:

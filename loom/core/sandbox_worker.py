@@ -195,6 +195,14 @@ _TRUSTED_CODE: dict[int, frozenset[CodeType]] = {}
 #: happening, so only this counter says a module body is being loaded.
 _LOADING_DEPTH = 0
 
+#: Roots user code may write to (the sandbox workspace, enforced by the audit
+#: hook). A module whose origin lies there was authored inside the sandbox, so
+#: it is user code even when the import system executed it like installed code.
+_WRITABLE_ROOTS: tuple[Path, ...] = ()
+
+#: ``ModuleSpec.origin`` values that name no file and cannot be authored here.
+_NON_FILE_ORIGINS = frozenset({"built-in", "frozen"})
+
 
 def _is_machinery_frame(frame: FrameType | None) -> bool:
     return frame is not None and any(
@@ -235,7 +243,32 @@ def _remember_module_code(module: Any, code: CodeType) -> None:
     _TRUSTED_CODE[id(namespace)] = _nested_code(code)
 
 
-def _install_module_recorder() -> None:
+def _module_is_installed(module: Any) -> bool:
+    """Whether the module was loaded from outside the sandbox's writable roots.
+
+    The import system executes a module the user wrote into the workspace the
+    same way it executes an installed one, so the origin is what separates them.
+    It is the origin the loader reported for this module, compared against the
+    roots the audit hook already enforces: user code cannot create a file
+    outside them, so code from outside them was not authored here.
+    """
+    spec = getattr(module, "__spec__", None)
+    origin = getattr(spec, "origin", None)
+    if not isinstance(origin, str) or origin in _NON_FILE_ORIGINS:
+        return True
+    path = Path(origin)
+    if not path.is_absolute():
+        # A relative loader path resolves against the workspace, where user
+        # code writes; it can never name installed code.
+        return False
+    try:
+        resolved = path.resolve(strict=False)
+    except OSError:
+        return False
+    return not any(resolved == root or root in resolved.parents for root in _WRITABLE_ROOTS)
+
+
+def _install_module_recorder(writable_roots: tuple[Path, ...]) -> None:
     """Record the (module, code) pairs the import system executes.
 
     The import system runs a module body through ``exec`` after putting the
@@ -243,8 +276,11 @@ def _install_module_recorder() -> None:
     import system's own load path is active, is the only place where the pair is
     known to be the import system's own. Trust is then object identity: a module
     planted in ``sys.modules`` and a code object user code compiled are different
-    objects, whatever strings they carry.
+    objects, whatever strings they carry. ``writable_roots`` keeps code the
+    sandbox user authored from being trusted as installed code.
     """
+    global _WRITABLE_ROOTS
+    _WRITABLE_ROOTS = tuple(Path(root).resolve(strict=False) for root in writable_roots)
     import builtins
     import importlib._bootstrap as bootstrap
 
@@ -281,7 +317,7 @@ def _install_module_recorder() -> None:
             and _is_machinery_frame(caller.f_back)
         ):
             module = _module_owning(globals)
-            if module is not None:
+            if module is not None and _module_is_installed(module):
                 _remember_module_code(module, source)
         return real_exec(source, globals, locals)
 
@@ -581,7 +617,9 @@ def main() -> None:
     # command is read before the preload returns (the loop starts after it), so
     # user code cannot run ahead of the environment it was promised.
     _respond(responses, {"ready": True, "pid": os.getpid()})
-    _install_module_recorder()
+    # The recorder is told which roots user code can write to: a module the
+    # sandbox user authored there must not be trusted as installed code.
+    _install_module_recorder(policy.write_roots)
     _preload_scientific_stack(tuple(config.get("packages") or ()), blocked_modules)
     _install_import_gate(blocked_modules)
     sys.addaudithook(_make_audit_hook(policy, blocked_events, blocked_modules))
