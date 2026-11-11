@@ -21,8 +21,9 @@ with no network. The policy therefore decides by *containment*:
 
 What is left of the old classifier is one honest heuristic: a fixed set of
 plain readers with no shell metacharacters and no output flag runs without an
-approval. It does not claim to prove a command safe -- it only avoids asking
-about `ls`.
+approval, and a pipe or an and-list runs when every stage is such a reader. It
+does not claim to prove a command safe -- it only avoids asking about `ls`
+and about reading the session's own files with `grep ... | wc -l`.
 """
 
 from __future__ import annotations
@@ -110,9 +111,10 @@ READ_ONLY_SHELL_COMMANDS = frozenset(
     }
 )
 
-#: Shell syntax that makes a command unprovable: redirection, command
-#: substitution, expansion, escapes, line breaks and separators.
-_UNSAFE_SHELL = ("$", "`", ">", "<", "\\", "\n", "\r", ";", "|", "&")
+#: Shell syntax that makes a whole command line unprovable: redirection,
+#: command substitution, expansion, escapes and line breaks. A pipe or an
+#: and-list is split into stages first and judged stage by stage.
+_UNSAFE_SHELL = ("$", "`", ">", "<", "\\", "\n", "\r", ";")
 
 #: Flags that name an output file: a reader that writes is not a reader.
 _OUTPUT_FLAGS = frozenset({"-o", "--output", "-O", "--out", "--outdir", "-out"})
@@ -173,16 +175,28 @@ _READ_SUBCOMMANDS: dict[str, frozenset[str]] = {
 }
 
 
-def is_read_only_shell(command: str) -> bool:
-    """True when a command is a plain read: a known reader and no output flag.
+def _read_only_stages(text: str) -> list[str] | None:
+    """The stages of a command line whose every stage may be a plain read.
 
-    A heuristic, not a proof. It never claims that an unknown command is safe:
-    an unknown name, a shell metacharacter, an unparsable quoting or an output
-    flag all answer False, which routes the call to the operator.
+    A pipe or an and-list is the only compound form a read may use: each stage
+    is judged on its own. The shell's other list operators stay refused -- ";"
+    and a lone "&" separate a command this classifier never sees, "||" runs a
+    fallback branch and "|&" a background pipe -- as do redirection, command
+    substitution, expansion and an escape. An empty stage (a trailing or
+    doubled separator) is refused too, because it hides a command.
     """
-    text = command.strip()
     if not text or any(char in text for char in _UNSAFE_SHELL):
-        return False
+        return None
+    if "||" in text or "|&" in text:
+        return None
+    stages = [stage.strip() for stage in text.replace("&&", "|").split("|")]
+    if any(not stage for stage in stages):
+        return None
+    return stages
+
+
+def _is_read_only_command(text: str) -> bool:
+    """True when one plain command is a known reader and names no output file."""
     try:
         tokens = shlex.split(text)
     except ValueError:
@@ -205,6 +219,23 @@ def is_read_only_shell(command: str) -> bool:
     if any(token.startswith(_UNSAFE_FLAG_PREFIXES) for token in rest):
         return False
     return not any(token in _OUTPUT_FLAGS or token.startswith(_OUTPUT_PREFIXES) for token in rest)
+
+
+def is_read_only_shell(command: str) -> bool:
+    """True when a command is a plain read: a known reader and no output flag.
+
+    A pipe or an and-list is a read only when every stage is such a plain read:
+    `grep -c x file | wc -l` reads the session's own files, while `grep x f |
+    tee out` writes and `echo hi | sh` executes.
+
+    A heuristic, not a proof. It never claims that an unknown command is safe:
+    an unknown name, a shell metacharacter, an unparsable quoting or an output
+    flag all answer False, which routes the call to the operator.
+    """
+    stages = _read_only_stages(command.strip())
+    if stages is None:
+        return False
+    return all(_is_read_only_command(stage) for stage in stages)
 
 
 def _shell_text(arguments: Mapping[str, Any]) -> str:

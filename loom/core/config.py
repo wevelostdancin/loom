@@ -243,6 +243,13 @@ class LoomConfig:
     #: "allow for the session" choice grants a scope (a database, the workspace)
     #: instead of one exact call.
     agent_ask_effects: str = ""
+    #: How long an operator approval may stay unanswered before the platform
+    #: closes it itself (minutes; 0 disables the sweep). Only the two gates whose
+    #: rejection is a denial the model can work around expire: an effect
+    #: approval and the agent's own question. A recovery gate (an interrupted
+    #: run, an unknown exit code, a QC verdict, an admission decision) records a
+    #: durable fact a human must settle and never expires.
+    agent_approval_timeout_minutes: int = 30
     #: Comma-separated path globs always refused (e.g. "*.env,.git/*").
     agent_deny_globs: str = ""
     #: Comma-separated path globs that skip an otherwise-required approval.
@@ -484,6 +491,11 @@ class LoomConfig:
         env_ask_effects = os.getenv("LOOM_AGENT_ASK_EFFECTS")
         if env_ask_effects is not None:
             self.agent_ask_effects = env_ask_effects.strip()
+        env_approval_timeout = os.getenv("LOOM_AGENT_APPROVAL_TIMEOUT_MIN")
+        if env_approval_timeout is not None:
+            self.agent_approval_timeout_minutes = int(env_approval_timeout)
+        # A negative timeout is nonsense; 0 is the documented "never expire".
+        self.agent_approval_timeout_minutes = max(0, int(self.agent_approval_timeout_minutes))
         env_deny_globs = os.getenv("LOOM_AGENT_DENY_GLOBS")
         if env_deny_globs is not None:
             self.agent_deny_globs = env_deny_globs.strip()
@@ -646,6 +658,7 @@ class LoomConfig:
             "agent_tool_result_chars": self.agent_tool_result_chars,
             "agent_context_tokens": self.agent_context_tokens,
             "agent_ask_effects": self.agent_ask_effects,
+            "agent_approval_timeout_minutes": self.agent_approval_timeout_minutes,
             "agent_deny_globs": self.agent_deny_globs,
             "agent_allow_globs": self.agent_allow_globs,
             "agent_mode": self.agent_mode,

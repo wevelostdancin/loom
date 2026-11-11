@@ -217,6 +217,13 @@ READ_ONLY_SHELL_COMMANDS = (
     "samtools view reads.bam",
     "bcftools stats calls.vcf",
     "seqkit stats reads.fq",
+    # A pipeline of plain readers is still a read: counting the session's own
+    # observations must not ask the operator (the rice OsNAC9 session hit this).
+    "grep -c x file | wc -l",
+    "ls .loom/observations | head",
+    "ls | wc -l",
+    "ls && pwd",
+    "samtools view reads.bam | head -n 5",
 )
 #: Commands the classifier must keep asking about: each one can write, execute
 #: or hide a command behind an expansion or an option.
@@ -277,12 +284,20 @@ SHELL_COMMANDS_THAT_MUST_ASK = (
     "tree -o out.txt",
     "file -C",
     "date -s '2020-01-01'",
-    # A pipeline or a list is not one reader: every stage would have to be
-    # proven, and this classifier deliberately does not try.
-    "ls | wc -l",
+    # A pipeline is a read only when every stage is one: one writer or one
+    # unknown stage is enough to ask.
+    "grep x f | tee out",
+    "cat f > out",
+    "echo hi | sh",
     "cat data.tsv | sort | uniq -c | head",
-    "ls && pwd",
+    "ls | rm x",
+    "ls && mkdir build",
     "ls; pwd",
+    # A list operator that is not a pipe or an and-list stays unprovable.
+    "ls || pwd",
+    "ls |& pwd",
+    "ls &",
+    "ls |",
     # Unknown command.
     "echo hi",
     "some-unknown-binary --flag",
@@ -320,7 +335,14 @@ def test_shell_off_still_denies_a_read_only_command(tmp_path: Path) -> None:
 def test_a_read_only_stage_does_not_soften_a_hardline_floor(tmp_path: Path) -> None:
     policy = EffectPolicy(workspace=tmp_path, shell_mode="ask")
 
-    for command in ("ls; rm -rf /", "find / -delete", "ls | cat > /dev/sda"):
+    for command in (
+        "ls; rm -rf /",
+        "find / -delete",
+        "ls | cat > /dev/sda",
+        # A hardline wipe behind a pipe is still a hardline wipe.
+        "ls | rm -rf /",
+        "cat f | rm -rf /*",
+    ):
         decision = policy.check(_spec(ToolEffect.SHELL), {"command": command})
         assert decision.action is PolicyAction.DENY, command
         assert "hardline" in decision.provenance, command
