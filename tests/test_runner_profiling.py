@@ -7,7 +7,7 @@ from pathlib import Path
 
 from loom.core.config import LoomConfig
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 def write_pair(root: Path, sample: str = "S1", reads: int = 600) -> None:

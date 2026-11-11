@@ -12,7 +12,7 @@ from loom.core.config import LoomConfig
 from loom.core.hitl import InteractionType, interaction_type_for, pending_payload
 from loom.server.api import create_app
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 @pytest.fixture()

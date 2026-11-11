@@ -54,7 +54,7 @@ from loom.agent.tools.code import (
 from loom.core.execution import ExecutionContext, ExecutionResult, execute
 from loom.corpus.service import attach_notebook_run
 from loom.provenance.artifacts import ArtifactStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = ["DEFAULT_CELL_TIMEOUT_S", "NotebookTools"]
 

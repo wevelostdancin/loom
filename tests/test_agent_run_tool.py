@@ -26,9 +26,9 @@ from loom.agent.session import run_agent_session
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.run_tool import MAX_VERSION_CHARS, CliTools
 from loom.core.sandbox import SandboxPolicy, SandboxResponse
+from loom.events import EventBus
 from loom.server import agent_driver
-from loom.server.events import EventBus
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 def fake_binary(directory: Path, name: str, body: str) -> Path:

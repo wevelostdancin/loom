@@ -26,7 +26,7 @@ from loom.corpus.models import Claim
 from loom.corpus.service import attach_claim
 from loom.corpus.store import SqliteCorpusStore
 from loom.corpus.topics import create_topic, set_session_topic
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.test_runner_agent import make_service
 
 

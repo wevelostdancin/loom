@@ -1,5 +1,7 @@
 """Tests for loom.core.config: LoomConfig defaults, LOOM_* env overrides, NextflowConfig."""
 
+import pytest
+
 from loom.core.config import LoomConfig, NextflowConfig
 
 
@@ -226,3 +228,29 @@ class TestNextflowConfig:
         assert nf.profile == "singularity"
         assert nf.work_dir == "/tmp/wf"
         assert nf.max_concurrent_runs == 4
+
+
+class TestConcurrencyEnvOverride:
+    """Parallel pipeline runs are an operator lever, not a code edit."""
+
+    def test_env_sets_the_limit(self, monkeypatch):
+        monkeypatch.setenv("LOOM_MAX_CONCURRENT_RUNS", "6")
+
+        assert LoomConfig().nextflow.max_concurrent_runs == 6
+
+    def test_env_rejects_zero(self, monkeypatch):
+        monkeypatch.setenv("LOOM_MAX_CONCURRENT_RUNS", "0")
+
+        with pytest.raises(ValueError, match="at least 1"):
+            LoomConfig()
+
+    def test_env_rejects_a_non_integer(self, monkeypatch):
+        monkeypatch.setenv("LOOM_MAX_CONCURRENT_RUNS", "many")
+
+        with pytest.raises(ValueError, match="must be an integer"):
+            LoomConfig()
+
+    def test_unset_keeps_the_conservative_default(self, monkeypatch):
+        monkeypatch.delenv("LOOM_MAX_CONCURRENT_RUNS", raising=False)
+
+        assert LoomConfig().nextflow.max_concurrent_runs == 2

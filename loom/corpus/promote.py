@@ -31,7 +31,7 @@ from loom.agent.skills import _split_frontmatter
 from loom.corpus.models import Algorithm
 from loom.corpus.store import SqliteCorpusStore
 from loom.registry.loader import PipelineSpec
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = [
     "PROMOTE_TARGETS",

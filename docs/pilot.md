@@ -1055,7 +1055,7 @@ Production auto остаётся выключенным, пока одновре
 
 ### 13.3. Изменяется
 
-- loom/server/store.py — refused, append-only session_facts, latest projection.
+- loom/store/store.py — refused, append-only session_facts, latest projection.
 - loom/app/plan_driver.py — snapshot, compatibility, build_plan, decide,
   run_chain, verify (детерминированный драйвер; интерактивные сессии — агент).
 - loom/server/runner_service.py — референс разрешается после выбора
@@ -1171,4 +1171,3 @@ Loom не должен конкурировать широтой инструм�
 преимущество — **доказуемая применимость**: система знает, почему конкретный
 dataset находится внутри envelope, какие evidence это подтверждают, на каком
 corpus проверено решение и когда гарантия автоматически перестаёт действовать.
-

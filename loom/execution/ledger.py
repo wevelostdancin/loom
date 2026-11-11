@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -33,7 +33,7 @@ from loom.execution.models import (
     VerificationState,
     canonical_json,
 )
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = [
     "InputEntry",
@@ -1031,10 +1031,11 @@ class RunLedger:
                         "actor": actor,
                     }
                 )
-                conn.execute(
-                    "INSERT INTO audit (actor, action, session_id, detail, created_at)"
-                    " VALUES (?, ?, ?, ?, ?)",
-                    (actor, "verification_invalidated", row["session_id"], detail, now),
+                # Through the store, so the row joins the HMAC chain of the
+                # audit journal (a raw insert would leave it unsealed). The
+                # guard above already refused an empty actor for this path.
+                self._store.add_audit(
+                    cast(str, actor), "verification_invalidated", row["session_id"], detail
                 )
                 self._store.append_event(row["session_id"], "run_verification_invalidated", detail)
                 return _row_to_record(self._row(conn, run_id))
@@ -1162,11 +1163,9 @@ class RunLedger:
                     "exit_code": None,
                 }
             )
-            conn.execute(
-                "INSERT INTO audit (actor, action, session_id, detail, created_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (actor, "accept_without_exit_code", row["session_id"], detail, now),
-            )
+            # Through the store, so the row joins the HMAC chain of the audit
+            # journal (a raw insert would leave it unsealed).
+            self._store.add_audit(actor, "accept_without_exit_code", row["session_id"], detail)
             self._store.append_event(row["session_id"], "run_accepted_without_exit_code", detail)
             return _row_to_record(self._row(conn, run_id))
 
@@ -1202,11 +1201,9 @@ class RunLedger:
                     "actor": actor,
                 }
             )
-            conn.execute(
-                "INSERT INTO audit (actor, action, session_id, detail, created_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (actor, "cancel_run", row["session_id"], detail, now),
-            )
+            # Through the store, so the row joins the HMAC chain of the audit
+            # journal (a raw insert would leave it unsealed).
+            self._store.add_audit(actor, "cancel_run", row["session_id"], detail)
             self._store.append_event(row["session_id"], "run_cancelled", detail)
             return _row_to_record(self._row(conn, run_id))
 

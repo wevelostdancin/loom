@@ -31,7 +31,7 @@ from loom.agent.transcript import (
 )
 from loom.execution.ledger import RunRecord
 from loom.execution.models import RunState, VerificationState
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 SESSION = "s1"
 

@@ -18,7 +18,7 @@ from loom.provenance.artifacts import LocalStore
 from loom.provenance.export import build_export
 from loom.registry.paper import load_paper
 from loom.server.inbox import inbox_items
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = ["build_system_router"]
 
@@ -161,5 +161,17 @@ def build_system_router(
         if session_id is not None:
             _session_or_404(store, session_id)
         return {"items": store.list_audit(limit=limit, session_id=session_id)}
+
+    @router.get("/audit/verify")
+    def verify_audit(request: Request) -> dict[str, Any]:
+        """Verify the HMAC chain of the audit journal (tamper-evident, not proof)."""
+        status = store.verify_audit_chain()
+        return {
+            "ok": status.ok,
+            "checked": status.checked,
+            "broken_at": status.broken_at,
+            "reason": status.reason,
+            "key_present": status.key_present,
+        }
 
     return router

@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from loom.corpus.store import SqliteCorpusStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 @pytest.fixture()

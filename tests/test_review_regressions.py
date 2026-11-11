@@ -17,7 +17,7 @@ from loom.agent.tools.base import (
 )
 from loom.agent.tools.files import WorkspaceFiles
 from loom.execution.ptc_bridge import ToolBridge
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 def _files(tmp_path: Path) -> tuple[ToolDispatcher, ToolRegistry]:

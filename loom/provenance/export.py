@@ -17,7 +17,7 @@ from pathlib import Path
 
 from loom.core.config import LoomConfig
 from loom.provenance.artifacts import LocalStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = ["build_export"]
 

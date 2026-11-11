@@ -29,7 +29,7 @@
 | Отказ на `profile_report`/`agent_step` уходил в legacy-граф | `runner_service.py` |
 | Абсолютный путь samplesheet попадал в profile.json | `loom/intake/persist.py` |
 | `agent_step` без `node` ломал транскрипт | `loom/agent/session.py` |
-| Журнал не удалялся вместе с сессией | `loom/server/store.py` |
+| Журнал не удалялся вместе с сессией | `loom/store/store.py` |
 | Неограниченный рост состояния лаунчера, 32-битные id | `loom/agent/launcher.py` |
 | Тесты, которые не могли упасть (бюджет, лонч, идемпотентность, auto) | `tests/test_runner_*.py` |
 | Агентская сессия закрывалась `done` без отчёта (404) | `loom/provenance/finalize.py`, `runner_service.py` |

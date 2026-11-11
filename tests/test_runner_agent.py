@@ -20,7 +20,7 @@ from loom.agent.model import ChatModelDecider
 from loom.agent.transcript import TranscriptEntry, TranscriptStore
 from loom.core.config import LoomConfig
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.support.fake_step_runner import FakeStepRunner
 
 

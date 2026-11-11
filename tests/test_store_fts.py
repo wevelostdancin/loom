@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from loom.agent.transcript import TranscriptEntry, TranscriptStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 def test_memories_fts_ranks_the_exact_phrase_first(tmp_path) -> None:

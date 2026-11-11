@@ -8,7 +8,7 @@ else runs the agent loop.
 from __future__ import annotations
 
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SESSION_RUNTIMES, SessionStore
+from loom.store import SESSION_RUNTIMES, SessionStore
 from tests.support.fake_step_runner import analysis_yaml, graph_config
 
 

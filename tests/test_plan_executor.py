@@ -30,7 +30,7 @@ from loom.execution import (
 )
 from loom.execution.executor import CancellationToken, PlanExecutor, StepExecution
 from loom.execution.ledger import InputManifest, compute_idempotency_key
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 CONTENT_HASH = "a" * 64
 

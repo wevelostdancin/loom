@@ -38,7 +38,7 @@ from loom.server.runner_service import (
     _agent_mode_of,
     hitl_profile_name,
 )
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.support.fake_step_runner import graph_config
 
 

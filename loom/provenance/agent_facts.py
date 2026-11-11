@@ -35,7 +35,7 @@ from loom.execution.models import (
     canonical_json,
 )
 from loom.execution.plan_store import PlanNotFound, PlanStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = [
     "AgentFacts",

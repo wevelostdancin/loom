@@ -19,8 +19,8 @@ from loom.agent.policy import EffectPolicy, PolicyDecision
 from loom.agent.tools.base import ToolEffect, ToolRegistry
 from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.transcript import MessageSink
-from loom.server.events import EventBus
-from loom.server.store import SessionStore
+from loom.events import EventBus
+from loom.store import SessionStore
 
 __all__ = ["Decider", "run_agent_session"]
 

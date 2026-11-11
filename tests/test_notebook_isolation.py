@@ -27,7 +27,7 @@ from loom.agent.tools.notebook import NotebookTools
 from loom.core.execution import ExecutionContext
 from loom.core.sandbox import SandboxPolicy
 from loom.provenance.artifacts import ArtifactStore, LocalStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 class EchoArgs(ToolArgs):

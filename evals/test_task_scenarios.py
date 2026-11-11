@@ -32,7 +32,7 @@ from loom.provenance.verdict import Verdict, compute_qc_verdict
 from loom.registry.loader import load_pipeline
 from loom.reproduce.run import reproduce
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "synthetic-rnaseq"

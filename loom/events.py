@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = ["EventBus", "Replay", "format_sse"]
 

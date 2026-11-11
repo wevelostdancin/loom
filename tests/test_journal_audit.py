@@ -15,10 +15,10 @@ from loom.agent.budget import Budget
 from loom.agent.loop import ModelDecision
 from loom.agent.session import run_agent_session
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.events import EventBus
 from loom.provenance.agent_facts import AgentFacts
 from loom.provenance.report import render_agent_report
-from loom.server.events import EventBus
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.test_runner_agent import make_service, seed
 
 

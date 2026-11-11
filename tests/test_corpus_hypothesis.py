@@ -24,7 +24,7 @@ from loom.corpus.service import (
 )
 from loom.corpus.store import SqliteCorpusStore
 from loom.execution.ledger import RunLedger
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 @pytest.fixture()

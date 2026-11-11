@@ -16,7 +16,7 @@ Exposed metric families:
 
 from __future__ import annotations
 
-from loom.server.store import SESSION_STATUSES, SessionStore
+from loom.store import SESSION_STATUSES, SessionStore
 
 #: Content type of the Prometheus text exposition format (version 0.0.4).
 METRICS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"

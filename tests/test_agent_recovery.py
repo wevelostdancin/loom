@@ -35,7 +35,7 @@ from loom.execution.plan_store import PlanStore
 from loom.execution.recovery import recover_session
 from loom.execution.service import PlanService
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.conftest import FakeLLM
 from tests.support.fake_step_runner import FakeStepRunner, analysis_yaml, materialize_outputs
 from tests.test_nextflow_cancel import (

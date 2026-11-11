@@ -21,7 +21,7 @@ from loom.execution.ledger import RunLedger
 from loom.execution.models import RunState
 from loom.execution.service import WORKDIR_PRUNED_FACT
 from loom.gc import apply, apply_envs, build_env_plan, build_plan, env_root, pruned_run_ids
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 def _config(tmp_path: Path) -> LoomConfig:

@@ -21,8 +21,8 @@ from loom.agent.session import run_agent_session
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.sources.base import wrap_source
-from loom.server.events import EventBus
-from loom.server.store import SessionStore
+from loom.events import EventBus
+from loom.store import SessionStore
 
 
 class _Args(ToolArgs):

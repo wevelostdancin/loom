@@ -13,8 +13,8 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
 import loom
+import loom.events as events_module
 import loom.server.api as api_module
-import loom.server.events as events_module
 from loom.agent.loop import ModelDecision
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.queue.worker import run_once, start_worker_thread

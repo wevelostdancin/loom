@@ -7,7 +7,7 @@ from pathlib import Path
 from loom.agent.loop import ModelDecision
 from loom.agent.memory import MemoryTools, collect_prompt_memories, extract_memories
 from loom.agent.tools.base import ToolDispatcher, ToolRegistry
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.test_runner_agent import make_service
 
 

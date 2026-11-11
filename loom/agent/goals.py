@@ -29,7 +29,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = [
     "GOAL_PHASES",

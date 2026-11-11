@@ -34,7 +34,7 @@ from loom.corpus.promote import (
 from loom.corpus.service import attach_algorithm
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import load_pipeline
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 SLUG = "maize-drought-score"
 ARTIFACT = "artifacts/maize_drought_score.py"

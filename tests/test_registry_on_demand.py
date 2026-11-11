@@ -15,7 +15,7 @@ from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec, load_pipeline
 from loom.registry.on_demand import approve_pipeline, promote_pipeline, request_pipeline
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.conftest import FakeLLM
 
 MANIFEST = """\

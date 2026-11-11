@@ -27,7 +27,7 @@ from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec
 from loom.registry.references import PLACEHOLDER_SHA256
 from loom.server.runner_service import STATE_FACT, SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.conftest import FakeLLM
 from tests.test_healing import HEAL_ANALYSIS, healing_registry
 from tests.test_runner_service import wait_for_status

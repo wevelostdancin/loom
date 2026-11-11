@@ -18,7 +18,7 @@ from loom.agent.jobs import JobLimitError, JobRegistry, notify_job_done
 from loom.agent.tools.base import ToolDispatcher, ToolRegistry
 from loom.agent.tools.shell import ShellTools
 from loom.agent.tools.tasks import TaskTools
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 def make_store(tmp_path: Path) -> SessionStore:

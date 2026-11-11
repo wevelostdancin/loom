@@ -43,7 +43,7 @@ from loom.server.auth import (
     verify_password,
 )
 from loom.server.runner_service import SessionRunnerService, hitl_profile_name
-from loom.server.store import AGENT_MODE_ALIASES, SESSION_STATUSES, SessionStore
+from loom.store import AGENT_MODE_ALIASES, SESSION_STATUSES, SessionStore
 
 __all__ = [
     "LOGIN_COOKIE",

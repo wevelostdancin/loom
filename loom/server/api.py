@@ -40,8 +40,9 @@ from urllib.parse import urlsplit
 
 import yaml
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from starlette.middleware.gzip import GZipMiddleware
 
 from loom import __version__
 from loom.agent import goals
@@ -60,6 +61,7 @@ from loom.corpus.promote import (
 )
 from loom.corpus.service import list_entities
 from loom.corpus.store import SqliteCorpusStore
+from loom.events import format_sse
 from loom.explore.models import (
     DataProfile,
     Decision,
@@ -98,7 +100,6 @@ from loom.server.auth import (
     request_is_loopback,
     verify_login_cookie,
 )
-from loom.server.events import format_sse
 from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
 from loom.server.runner_service import STEERABLE_STATUSES, SessionRunnerService, _agent_mode_of
 from loom.server.skill_models import (
@@ -110,7 +111,6 @@ from loom.server.skill_models import (
     SkillView,
 )
 from loom.server.skills_api import build_skills_router
-from loom.server.store import SessionStore
 from loom.server.system import build_system_router
 from loom.server.uploads_api import build_uploads_router
 from loom.server.web_ui import (
@@ -123,6 +123,7 @@ from loom.server.web_ui import (
     tokens_equal,
     verify_cookie,
 )
+from loom.store import AuditJournalError, SessionStore
 
 __all__ = ["create_app", "is_loopback_host", "require_secure_bind"]
 
@@ -1072,6 +1073,11 @@ def create_app(
         redoc_url="/redoc" if docs_enabled else None,
         openapi_url="/openapi.json" if docs_enabled else None,
     )
+    # The SPA ships ~600 KB of JS and the JSON payloads are chatty; without
+    # compression a remote (VPN) client pays for both on every load. Starlette
+    # skips text/event-stream itself, so SSE framing is untouched, and the
+    # threshold keeps small JSON answers uncompressed.
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     app.state.config = app_config
     app.state.resume_on_start = (
         resume_on_start if resume_on_start is not None else _resume_on_start_default()
@@ -1087,6 +1093,16 @@ def create_app(
     app.state.git_head = _git_head
     # Managed drain (spec §2.2.3): maintenance flag for POST /system/drain.
     app.state.draining = False
+
+    @app.exception_handler(AuditJournalError)
+    async def audit_journal_unavailable(_request: Request, exc: AuditJournalError) -> JSONResponse:
+        """An audited action that cannot be attested is unavailable, not a bug.
+
+        503 instead of a bare 500: the request is fine, the journal is not, and
+        the message names the fix (restore the key file, or run
+        'loom audit seal' for a journal that predates the chain).
+        """
+        return JSONResponse(status_code=503, content={"detail": str(exc)})
 
     # Optional bearer-token auth (audit fix #1): the token is read once at app
     # creation from ``LoomConfig.api_token`` (env override ``LOOM_API_TOKEN``).

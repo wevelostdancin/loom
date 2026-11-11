@@ -4,6 +4,7 @@ No real API calls are made: only validation/auto-detection errors and
 missing-extra ImportErrors are exercised.
 """
 
+import httpx
 import pytest
 
 from loom.llm.factory import ALLOWED_SOURCES, get_llm
@@ -176,3 +177,30 @@ class TestGpt5ResponsesApi:
         llm = get_llm("gpt-4o", stop_sequences=["STOP"])
         payload = llm._get_request_payload([HumanMessage(content="hi")])
         assert payload.get("stop") == ["STOP"]
+
+
+class TestCallTimeout:
+    """A dead provider must not hold a turn for the SDK's 10-minute default.
+
+    Loom invokes models without streaming, so the read budget is the whole
+    generation; these assertions pin the two numbers the factory promises.
+    """
+
+    def test_openai_client_carries_an_inactivity_timeout(self, monkeypatch):
+        pytest.importorskip("langchain_openai")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+
+        timeout = get_llm("gpt-4o").request_timeout
+
+        assert isinstance(timeout, httpx.Timeout)
+        assert timeout.read == 300.0
+        assert timeout.connect == 10.0
+
+    def test_anthropic_client_carries_a_request_budget(self, monkeypatch):
+        pytest.importorskip("langchain_anthropic")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+
+        llm = get_llm("claude-3-5-sonnet-20241022", source="Anthropic")
+
+        # This client takes a float, not an httpx.Timeout (see the factory).
+        assert llm.default_request_timeout == 300.0

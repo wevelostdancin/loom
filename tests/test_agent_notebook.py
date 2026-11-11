@@ -26,7 +26,7 @@ from loom.core.execution import ExecutionContext
 from loom.core.sandbox import SandboxPolicy, SandboxResponse
 from loom.corpus.store import SqliteCorpusStore
 from loom.provenance.artifacts import LocalStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 @pytest.fixture()

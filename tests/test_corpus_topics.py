@@ -24,7 +24,7 @@ from loom.corpus.topics import (
     topic_corpus,
 )
 from loom.server.api import create_app
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 @pytest.fixture()

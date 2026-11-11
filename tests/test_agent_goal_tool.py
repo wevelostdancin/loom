@@ -18,7 +18,7 @@ import pytest
 from loom.agent import goals
 from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry, ToolResult
 from loom.agent.tools.goal import GoalTools
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 def make_store(tmp_path: Path) -> SessionStore:

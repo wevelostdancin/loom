@@ -14,7 +14,7 @@ import pytest
 
 from loom.corpus.models import CorpusEntity, ValidationError, canonical_payload
 from loom.corpus.store import SqliteCorpusStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 @pytest.fixture()

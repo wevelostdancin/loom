@@ -23,7 +23,7 @@ from loom.corpus.store import SqliteCorpusStore
 from loom.provenance.artifacts import LocalStore
 from loom.provenance.report_sections import render_research_report
 from loom.server.api import create_app
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 _SESSION = "s1"
 _ARTIFACT = f"runs/{_SESSION}/notebooks/experiment.ipynb"

@@ -75,7 +75,7 @@ from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec, PipelineSpec
 from loom.registry.references import ReferenceEntry
 from loom.runner.stream import TraceEvent
-from loom.server.store import (
+from loom.store import (
     AGENT_MODE_ALIASES,
     AGENT_MODES,
     HITL_PROFILE_FACT,

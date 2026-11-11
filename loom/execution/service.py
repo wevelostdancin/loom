@@ -67,7 +67,7 @@ from loom.registry.references import (
     reference_registry_file,
     same_reference_identity,
 )
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 logger = logging.getLogger(__name__)
 

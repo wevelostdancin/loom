@@ -25,7 +25,7 @@ from loom.corpus.models import (
 )
 from loom.corpus.store import SqliteCorpusStore
 from loom.execution.ledger import RunLedger
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = [
     "CLOSING_STATUSES",

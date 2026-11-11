@@ -48,7 +48,7 @@ from loom.execution.service import PlanService
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import PipelineSpec
 from loom.registry.references import ReferenceEntry
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_PIPELINES = REPO_ROOT / "pipelines"

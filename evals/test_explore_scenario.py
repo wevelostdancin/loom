@@ -32,7 +32,7 @@ from loom.corpus.topics import create_topic, set_session_topic, topic_corpus
 from loom.server import agent_driver
 from loom.server.api import create_app
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 #: Five PMC records, one per paragraph a claim is read from. The same JATS body
 #: answers every id (the transport is a fixture, not a mirror of Europe PMC);

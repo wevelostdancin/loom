@@ -17,7 +17,6 @@ from pydantic import BaseModel, ConfigDict
 
 from loom.core.config import LoomConfig
 from loom.server.preview import preview_file
-from loom.server.store import SessionStore
 from loom.server.uploads import (
     UploadError,
     complete_upload,
@@ -29,6 +28,7 @@ from loom.server.uploads import (
     resolve_upload,
     upload_status,
 )
+from loom.store import SessionStore
 
 __all__ = ["build_uploads_router"]
 

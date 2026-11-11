@@ -147,7 +147,8 @@ was started.
 | **Runner** (`loom/runner`) | shell-free Nextflow invocation, parameter validation, trace streaming |
 | **Healing** (`loom/healing`) | the one deterministic repair (OOM memory doubling) and failure classification |
 | **Provenance** (`loom/provenance`) | verdicts, RO-Crate ETL, Markdown report, portable export, local artifact store |
-| **Server** (`loom/server`) | FastAPI app, SQLite store, SSE events, the SessionRunnerService mixins (orchestration / agent driver / manifest driver), system routes |
+| **Store** (`loom/store`, `loom/events.py`) | the durable SQLite store, its schema/migrations and the event bus behind SSE; the kernel layer, importing nothing from `loom.server` |
+| **Server** (`loom/server`) | FastAPI app, the SessionRunnerService mixins (orchestration / agent driver / manifest driver), system routes |
 | **Queue** (`loom/queue`) | durable worker loop and batch orchestration |
 
 ---
@@ -193,7 +194,8 @@ was started.
 - Reproduce/explore modes with explicit trust contracts.
 - Verdict categories for reproducibility and data quality, plus RO-Crate 1.1 provenance.
 - Markdown report with metrics vs thresholds, interventions and cost.
-- Attributed audit trail for every approve/reject/cancel/export action.
+- Attributed audit trail for every approve/reject/cancel/export action, hash-chained with a
+  per-install HMAC key and verifiable with `loom audit verify` (`GET /audit/verify`).
 - Portable export zip and `loom gc` to reclaim the Nextflow work directories of finished runs
   (and, with `--envs`, the environments no session references).
 
@@ -621,6 +623,7 @@ Where things live:
 | Path | Contents |
 |---|---|
 | `/data/loom.db` | sessions, events, verdicts, artifacts, costs, audit, queue |
+| `/data/loom.db.audit-key` | HMAC key of the audit journal (mode `0600`, never in the database) — copy it together with the database |
 | `/data/runs/runs/<session_id>/` | `report.md`, `ro-crate-metadata.json`, exported artifacts |
 | `/data/loom_work/` | Nextflow work directories (`trace.txt`, `params.yaml`, logs) |
 | `/app/pipelines/` | pipeline registry, including drafts created from the UI |
@@ -735,10 +738,13 @@ list is in [`loom/core/config.py`](loom/core/config.py).
 | `LOOM_WEBAPP_DIST` | override the served SPA directory | `webapp/dist` |
 | `LOOM_TIMEOUT_SECONDS` | code-execution timeout | `600` |
 | `LOOM_RUN_TIMEOUT_SECONDS` | wall-clock cap for one Nextflow run | no limit |
+| `LOOM_MAX_CONCURRENT_RUNS` | pipeline runs in flight per worker (see below) | `2` |
 | `LOOM_AGENT_FALLBACK` | allow the agent-only answer path when no pipeline fits | `true` |
 
-Parallel runs per worker are controlled by `nextflow.max_concurrent_runs` in `LoomConfig` (default `2`);
-it is a code-level setting, not an environment variable.
+Parallel runs per worker are controlled by `nextflow.max_concurrent_runs` in `LoomConfig` (default `2`)
+or by `LOOM_MAX_CONCURRENT_RUNS`. Nextflow runs are wall-clock bound, so this is the throughput lever
+that matters: size it to the host's RAM and cores (the OOM healing grows a run that asked for too
+little memory, it cannot make a host run more at once than it has resources for).
 
 ### Pilot policy
 
@@ -865,12 +871,16 @@ The toggle can be switched mid-session and is stored as a session fact.
 
 ### Pipeline registry
 
-Every `pipeline.yaml` carries two lifecycle fields:
+Every shipped `pipeline.yaml` declares two lifecycle fields explicitly:
 
 | Field | Values | Meaning |
 |---|---|---|
 | `tier` | `core`, `optional` | `core` is eligible for the agent's pipeline choice; `optional` is explicit-run only |
 | `status` | `approved`, `draft` | a draft is neither selectable nor runnable |
+
+The loader still defaults `tier` to `core` and `status` to `approved`, so a third-party manifest written
+before these fields existed keeps loading; that fallback is not a licence to omit them in this repository —
+`tests/test_pipeline_manifests.py` fails when a shipped manifest leaves either field implicit.
 
 Only `tier: core` **and** `status: approved` pipelines are offered to the agent as candidates. The current core is
 deliberately small:
@@ -911,6 +921,8 @@ release and whether one is installed, and never selects one automatically.
 | `loom pipeline new <slug> --analysis-type T [--organism O] [--dir D] [--force]` | scaffold a validated pipeline manifest |
 | `loom doctor [--json] [--papers DIR]` | check that this machine can run a real paper test, and the launcher probes (SPA build, sandbox, updatable checkout, login) |
 | `loom provenance verify <path> [--json]` | check an exported RO-Crate: descriptor, root dataset, every declared part |
+| `loom audit verify` | verify the HMAC chain of the audit journal; non-zero exit on a break or a missing key |
+| `loom audit seal` | accept a journal written before the chain existed (one-time upgrade); refuses when a sealed prefix does not verify |
 | `loom gc [--days N] [--apply] [--json]` | reclaim disk: deletes only the Nextflow work directories of finished runs older than `--days` (default 7); dry run unless `--apply`; the session, report, RO-Crate, corpus, notebooks and transcript are never touched |
 | `loom serve [--host] [--port] [--registry-path P] [--no-worker] [--open/--no-open]` | FastAPI + queue worker |
 | `loom update [--skip-drain]` | back up, drain, pull, sync and rebuild the web UI of this checkout via `scripts/update.sh`; the restart is separate (see [Updates: CLI](#updates-cli)) |
@@ -966,8 +978,9 @@ curl -s $BASE/sessions/$SID/report          # Markdown (404 until generated)
 curl -s $BASE/sessions/$SID/cost
 ```
 
-The full endpoint reference, auth/cookie flow, SSE semantics and error codes are in
-[`docs/api.md`](docs/api.md).
+The curated endpoint reference, auth/cookie flow, SSE semantics and error codes are in
+[`docs/api.md`](docs/api.md); the exhaustive inventory of every route (method, path, handler, auth) is
+[`docs/api-index.md`](docs/api-index.md), generated by `ci/check_api_docs.py` and checked in CI.
 
 ### analysis.yaml
 
@@ -1234,6 +1247,12 @@ SQLite copy (SQLite backup API, safe while the server is writing) plus a `.meta`
 restore, stop the server and copy the snapshot back over `LOOM_DB_PATH`. An update never touches the
 artifact tree.
 
+**The audit key travels with the database.** The journal is verifiable only with
+`<LOOM_DB_PATH>.audit-key` (mode `0600`), so each automatic snapshot also copies that key next to
+itself (`loom-<stamp>.audit-key`) and names it in the `.meta` file; the volume tarball above already
+contains it. Copy the two together when moving evidence elsewhere — a database restored without its
+key verifies as `key missing`, not as clean.
+
 ### Security model
 
 - **Two credentials** — `LOOM_API_TOKEN` stays the machine path (CLI, scripts, integrations) and the
@@ -1259,6 +1278,17 @@ artifact tree.
   unknown user are indistinguishable.
 - **Single trusted operator** — no roles or RBAC. `LOOM_ACTOR` is attribution, not authentication;
   colleagues get an export package, not a login.
+- **Tamper-evident audit journal** — every audit row carries an HMAC-SHA256 of its own fields and
+  the previous row's hash, keyed by a 32-byte secret created on the first audit write at
+  `<LOOM_DB_PATH>.audit-key` (mode `0600`, never in the database). `loom audit verify` and
+  `GET /audit/verify` name the first row that no longer matches, and a missing key is reported as
+  such instead of as a clean journal. The verifier never invents trust: opening a database does not
+  seal rows, so a journal whose hashes were stripped cannot be laundered back to "clean" by rolling
+  `schema_version` back. A database written before the chain existed is accepted once, explicitly,
+  with `loom audit seal`; until then an audited action answers `503` instead of recording something
+  it cannot attest. This is tamper-evidence, not tamper-proofness: whoever holds both the database
+  and the key file (or can delete the key file) can recompute the chain, and deleting the newest
+  rows is undetectable without an external anchor — protect the key file like the database.
 - **Sandbox** — generated code runs in a separate process with resource and filesystem limits, but it
   shares the kernel. Keep the API behind a credential and on a trusted network until a
   container-per-run executor exists.
@@ -1302,14 +1332,15 @@ uv run ruff format --check loom tests ci benchmarks examples
 uv run mypy loom
 
 # also covered by the pre-commit hooks
-pre-commit install
+pre-commit install          # installs the pre-commit and pre-push hooks
 pre-commit run --all-files
 ```
 
 Everything is configured in [`pyproject.toml`](pyproject.toml): pytest paths and a per-test timeout,
-branch coverage with an 82% CI gate, ruff and mypy. Tests that need optional dependencies skip
-themselves via `importorskip`; [`tests/conftest.py`](tests/conftest.py) injects a scripted `FakeLLM`
-and strips ambient environment variables, so runs are hermetic and offline.
+branch coverage with an 82% CI gate, ruff and mypy. The mypy hook runs at `pre-push` (the whole
+package is too slow for every commit) with the same command as CI: `uv run --frozen mypy loom`. Tests
+that need optional dependencies skip themselves via `importorskip`; [`tests/conftest.py`](tests/conftest.py)
+injects a scripted `FakeLLM` and strips ambient environment variables, so runs are hermetic and offline.
 
 The synthetic fixture is the fastest real Nextflow test:
 
@@ -1351,35 +1382,50 @@ the sync check fails on drift.
 | `quality` | Python 3.11 and 3.12: `uv lock --check`, frozen sync, ruff check + format, mypy, pytest with an 82% coverage gate |
 | `webapp` | token sync, biome format, `tsc --noEmit`, vitest, WCAG-AA token contrast, production build |
 | `webapp-visual` | Playwright smoke with axe WCAG A/AA assertions (snapshots ignored on Linux) |
-| `guards` | forbidden dependencies/imports (`biomni`, `nest_asyncio`) |
+| `guards` | forbidden dependencies/imports (`biomni`, `nest_asyncio`), `pip-audit` over the locked dependency set, and the generated API index (`docs/api-index.md`) is in sync with the routes |
+| `eval-agent` | agent hardening scenarios from `evals/`: compaction stays provider-valid, the policy floor holds, a crash reports from the ledger, the cost reservation refuses before the call |
 | `docker` | image build from the frozen lock, `loom --version`, and the synthetic pipeline through real Nextflow inside the image |
 
-The guard script is also runnable locally: `python ci/check_forbidden_deps.py`.
+Every `uses:` is pinned to a full commit SHA (the release tag sits in the trailing comment), so a
+retargeted tag cannot run code in CI; [`.github/dependabot.yml`](.github/dependabot.yml) moves the
+pins, `uv.lock` and `webapp/package-lock.json` forward weekly. The guard script is also runnable
+locally: `python ci/check_forbidden_deps.py`; the API index is regenerated with
+`python ci/check_api_docs.py`.
 
 ### Repository layout
 
 ```text
 loom/                       # Python package
-  app/                      # deterministic plan driver, reference/runner adapters
+  agent/                    # auto-mode agent: loop, tools, memory, policy, skills
+  app/                      # application layer shared by CLI, HTTP and worker
   cli/                      # Typer entry point (loom/cli/main.py)
-  core/                     # execution core, context, prompts, sandbox
-  healing/                  # self-healing strategies and orchestration
-  llm/                      # provider detection and cost accounting
-  pilot/                    # export, retention, HITL inbox, data picker
-  provenance/               # verdicts, RO-Crate, report, artifact store
+  core/                     # execution core, context, prompts, sandbox, config
+  corpus/                   # typed research corpus: entities, links, topics, promotion
+  execution/                # immutable ExecutionPlan, compilers, ledger, plan store, recovery
+  explore/                  # data-first explore layer (docs/pilot.md)
+  healing/                  # self-healing strategies and failure classification
+  intake/                   # data roots, discovery, snapshots, profiling, QC
+  llm/                      # provider factory, detection, cost accounting
+  provenance/               # verdicts, RO-Crate, report, artifact store, export
   queue/                    # durable worker and batch orchestration
+  references/               # reference checksum pinning
   registry/                 # pipeline/paper/reference loaders, catalog, scaffold
+  reproduce/                # paper reproduction: validate, run, judge, keep evidence
   runner/                   # shell-free Nextflow runner and parameter validation
-  server/                   # FastAPI app, store, SSE, metrics, pilot routes
+  server/                   # FastAPI app, SSE routes, metrics, runner-service mixins
+  store/                    # durable SQLite session store, schema/migrations, audit chain
+  events.py                 # the event bus behind SSE (durable store + live fan-out)
+  gc.py                     # disk reclamation for finished runs (loom gc)
 webapp/                     # React SPA served by loom serve
 web/design/                 # design-token source (tokens.css, preview.html)
 pipelines/                  # curated pipeline registry entries
 references/                 # reference registry (registry.yaml)
 examples/                   # synthetic RNA-seq fixture + minimal nf-core dataset
 papers/                     # paper manifests for reproducibility runs
-docs/                       # API reference, paper reproducibility, nf-core runbook
+docs/                       # API reference and generated route index, paper reproducibility, runbook
 benchmarks/                 # synthetic example fixtures
-ci/                         # standalone guard scripts used by CI
+ci/                         # standalone guard scripts used by CI (forbidden deps, API index)
+.github/                    # regression workflow (SHA-pinned actions) and Dependabot config
 tests/                      # pytest suite
 Dockerfile                  # multi-stage image: SPA build, JVM + Nextflow, Python runtime
 docker-compose.yml          # api + worker
@@ -1395,14 +1441,22 @@ Makefile                    # init / up / down / logs / check / open / demo / te
   ([docs/references-pinning.md](docs/references-pinning.md)); until an operator pins them, runs that
   require a reference are blocked. The agent can pin one from a session with `pin_reference`.
 - **No object storage** — only the local artifact store; MinIO/S3 is not implemented.
-- **SQLite, one shared connection** — [`loom/server/store.py`](loom/server/store.py) holds one
+- **SQLite, one shared connection** — [`loom/store/`](loom/store/) holds one
   `sqlite3.connect` handle guarded by a process-local lock. WAL lets the compose `api` + `worker` pair
   share the file, but this does not scale to many processes; a production deployment needs a real
   DBMS.
+- **WAL with `synchronous=NORMAL`** — the store commits once per event/append, so it runs WAL with
+  `synchronous=NORMAL` instead of SQLite's `FULL`: a power loss or hard reboot can lose the last
+  committed transactions while the database itself stays consistent. Artifact files on disk are
+  unaffected — the pragma only changes how the database journal is fsynced.
 - **Process sandbox by default** — generated code runs in an isolated process with resource limits
   and an audit hook. `LOOM_SANDBOX_BACKEND=container` runs it in a Docker container (`--network none`,
   fail-closed when Docker is absent); images without the data stack need `LOOM_SANDBOX_IMAGE`.
 - **Pilot is single-user** — no roles or RBAC; `LOOM_ACTOR` is attribution, not authentication.
+- **The audit seal is a second file** — `<LOOM_DB_PATH>.audit-key` holds the HMAC key, so back up the
+  database and the key together: a database restored without it verifies as "key missing", and a
+  rotated key makes the existing rows unverifiable. The chain cannot see the newest rows being
+  deleted, and an attacker holding both files can recompute it.
 - **No outbound notifications** — the in-app inbox and badge are the contract; email/Slack/webhooks are
   not implemented. Auto-cancel on timeout is opt-in and off by default.
 - **Uploads are pipeline inputs only through promotion** — `POST /uploads/promote` moves the session's
@@ -1454,7 +1508,10 @@ Makefile                    # init / up / down / logs / check / open / demo / te
 
 - [`docs/pilot.md`](docs/pilot.md) — the pilot contract: data-first explore, reference tiers,
   decision/refusal, verification, and the acceptance scenarios.
-- [`docs/api.md`](docs/api.md) — full HTTP API reference, auth flow, SSE and errors.
+- [`docs/api.md`](docs/api.md) — curated HTTP API reference: request/response shapes, auth flow,
+  SSE and errors for the routes clients actually use.
+- [`docs/api-index.md`](docs/api-index.md) — generated inventory of every route (method, path,
+  handler, auth). Regenerated by `ci/check_api_docs.py`; CI fails when it is stale.
 - [`docs/paper-reproducibility.md`](docs/paper-reproducibility.md) — reproducing a published paper end
   to end.
 - [`docs/nf-core-runbook.md`](docs/nf-core-runbook.md) — real nf-core runs and their resource envelope.

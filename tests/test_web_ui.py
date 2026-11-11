@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
 import loom.server.api as api_module
-import loom.server.store as store_module
+import loom.store.store as store_module
 from loom.server.api import create_app
 from loom.server.runner_service import SessionRunnerService
 from loom.server.web_ui import SESSION_COOKIE, make_cookie, verify_cookie

@@ -21,7 +21,7 @@ from loom.agent.tools.goal import GoalTools
 from loom.agent.tools.research import CRITIC_ALLOWED, MAX_STEPS_CAP
 from loom.corpus.service import attach_entity, update_hypothesis
 from loom.server.agent_driver import critic_verdict
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.test_runner_agent import make_service
 
 

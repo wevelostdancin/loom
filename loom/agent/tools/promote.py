@@ -29,7 +29,7 @@ from loom.agent.tools.base import (
     ToolSpec,
 )
 from loom.corpus.promote import PromoteError, PromoteNotFound, create_proposal
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = ["PROMOTION_REFUSED", "UNKNOWN_ALGORITHM", "PromoteArgs", "PromoteTools"]
 

@@ -28,7 +28,7 @@ from loom.agent.tools.base import (
 from loom.agent.tools.corpus import CorpusTools
 from loom.agent.tools.research import MAX_DEPTH, child_budget, research_registry
 from loom.corpus.store import SqliteCorpusStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 class _NoArgs(ToolArgs):

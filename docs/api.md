@@ -4,6 +4,11 @@
 reference below is grouped by resource. All examples assume the default local deployment
 (`http://localhost:8000`).
 
+This is the **curated** reference: the routes clients actually use, with request/response shapes and
+examples. The exhaustive inventory of every route (method, path, handler, auth) is generated into
+[`docs/api-index.md`](api-index.md) by `ci/check_api_docs.py`; CI fails when that file is stale, so a
+new route cannot silently go undocumented.
+
 - [Authentication](#authentication)
 - [Conventions](#conventions)
 - [Typical flow](#typical-flow)
@@ -380,12 +385,27 @@ Batch items run at lower priority than interactive sessions in the queue worker.
 | GET | `/pilot` | pilot contract: actor, mode, data roots, sandbox and preflight-QC settings |
 | GET | `/inbox` | runs waiting for a human, oldest first, with their age |
 | GET | `/audit` | attributed human actions, newest first (`session_id`, `limit`) |
+| GET | `/audit/verify` | verify the HMAC chain of the audit journal: `ok`, `checked`, `broken_at`, `reason`, `key_present` |
 | GET | `/data/roots` | configured mounted roots and their contents |
 | GET | `/data/browse?root=&path=` | directory listing inside a configured root (containment enforced) |
 | POST | `/demo` | create the bundled synthetic reproduce run (`201`) |
 
 `POST /demo` reads `LOOM_DEMO_PATH` (default `examples/synthetic-rnaseq`) and enqueues one authoritative
 reproduce run. It returns `503` if the fixture is missing or invalid.
+
+The audit journal is tamper-evident. Every row carries an HMAC-SHA256 over its own fields and the
+previous row's hash, keyed by a 32-byte secret created on the first audit write at
+`<LOOM_DB_PATH>.audit-key` (mode `0600`; the key is never stored in the database). `GET /audit/verify`
+walks the chain in id order and reports the first row that no longer matches (`broken_at`); a missing
+or unreadable key file is reported as `ok: false`, never as a clean journal. The same verdict is
+available offline as `loom audit verify`, which exits non-zero when the chain is broken. Opening a
+database never seals audit rows: a stripped journal is indistinguishable from one written before the
+chain existed, so a pre-chain journal is accepted once, explicitly, with `loom audit seal`. Until
+then, an endpoint that has to write an audit row answers `503` (`detail` names the fix) rather than
+recording an action it cannot attest. This is tamper-evidence, not tamper-proofness: an attacker who
+holds both the database and the key file (or can delete the key file) can recompute the chain, and
+deleting the newest rows is invisible without an external anchor (a published head hash or a copy of
+the journal).
 
 There are no public share links: `GET /sessions/{id}/export` is the portable, account-free way to hand
 a run to someone else.
@@ -442,6 +462,6 @@ The SPA uses `GET /journal` for the initial replay and then the SSE stream for l
 | `404` | unknown session, artifact or corpus entity |
 | `409` | HITL mismatch, nothing pending, batch/pipeline state conflict, promotion state conflict |
 | `422` | invalid body, unknown status filter or invalid manifest |
-| `503` | registry unavailable, Nextflow/LLM/SQLite not ready, fixture missing |
+| `503` | registry unavailable, Nextflow/LLM/SQLite not ready, fixture missing, or an audited action that cannot be recorded (missing/corrupt audit key, unsealed journal — run `loom audit verify`) |
 
 Every response includes `X-Request-ID`; include it when reporting a problem.

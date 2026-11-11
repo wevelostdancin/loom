@@ -56,7 +56,7 @@ from loom.provenance.artifacts import LocalStore
 from loom.server import agent_driver
 from loom.server.api import create_app
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WEBAPP = REPO_ROOT / "webapp"

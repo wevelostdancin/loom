@@ -42,7 +42,7 @@ from pydantic import ValidationError
 from loom.core.config import LoomConfig
 from loom.registry.loader import AnalysisSpec
 from loom.server.runner_service import _DIALOG_HEADROOM, SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = [
     "BATCH_PRIORITY",

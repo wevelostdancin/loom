@@ -14,12 +14,12 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
 import loom.server.api as api_module
+from loom.events import Event, EventBus, format_sse
 from loom.queue.worker import run_once
 from loom.runner.stream import TraceEvent, read_trace, tail_trace
 from loom.server.api import create_app
-from loom.server.events import Event, EventBus, format_sse
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.conftest import FakeLLM
 from tests.support.fake_step_runner import FakeStepRunner, graph_config, make_data_dir
 
@@ -694,7 +694,7 @@ def test_the_global_subscriber_sees_only_inbox_kinds(tmp_path: Path) -> None:
 
 def test_stream_global_yields_events_and_heartbeats(tmp_path: Path, monkeypatch) -> None:
     # The real heartbeat is 15 s: the test must not wait for it.
-    monkeypatch.setattr("loom.server.events.HEARTBEAT_INTERVAL_S", 0.01)
+    monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
     store = SessionStore(str(tmp_path / "loom.db"))
     try:
         bus = EventBus(store)

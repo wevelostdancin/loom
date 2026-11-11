@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from loom.core.config import LoomConfig
+from loom.events import EventBus
 from loom.provenance.expected import load_expected_results
 from loom.provenance.finalize import finalize_provenance
 from loom.provenance.outputs import extract_metric_outputs
@@ -15,8 +16,7 @@ from loom.provenance.verdict import Verdict, compute_verdict
 from loom.registry.enums import AnalysisType
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec, ExpectedResults, PipelineSpec, load_pipeline
-from loom.server.events import EventBus
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 ROOT = Path(__file__).resolve().parents[1]
 RNASEQ_PIPELINE = ROOT / "pipelines" / "rnaseq-de-rice" / "pipeline.yaml"

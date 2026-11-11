@@ -27,7 +27,7 @@ from loom.agent.loop import ModelDecision
 from loom.agent.transcript import TOOL, TranscriptStore
 from loom.core.config import LoomConfig
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.conftest import FakeLLM
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

@@ -16,7 +16,7 @@ import pytest
 from loom.agent import goals
 from loom.agent.loop import ModelDecision
 from loom.agent.transcript import TranscriptStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.test_runner_agent import make_service
 
 

@@ -395,6 +395,21 @@ class LoomConfig:
         env_nf_config = os.getenv("LOOM_NEXTFLOW_CONFIG")
         if env_nf_config:
             self.nextflow.config_file = env_nf_config
+        # How many pipeline runs may be in flight at once. It is a wall-clock
+        # lever, not a code decision: a host with 64 GB can run more than the
+        # conservative default of two, and the OOM healing already grows a run
+        # that asked for too little memory.
+        env_nf_concurrency = os.getenv("LOOM_MAX_CONCURRENT_RUNS")
+        if env_nf_concurrency:
+            try:
+                concurrency = int(env_nf_concurrency)
+            except ValueError as exc:
+                raise ValueError(
+                    f"LOOM_MAX_CONCURRENT_RUNS must be an integer, got {env_nf_concurrency!r}"
+                ) from exc
+            if concurrency < 1:
+                raise ValueError(f"LOOM_MAX_CONCURRENT_RUNS must be at least 1, got {concurrency}")
+            self.nextflow.max_concurrent_runs = concurrency
 
         env_insecure_bind = os.getenv("LOOM_ALLOW_INSECURE_BIND")
         if env_insecure_bind is not None:
