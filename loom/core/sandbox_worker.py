@@ -25,8 +25,11 @@ from pathlib import Path
 from types import CodeType, FrameType
 from typing import Any
 
-MAX_OUTPUT_CHARS = 10_000
-_STDOUT_CAP_CHARS = MAX_OUTPUT_CHARS * 4
+#: Hard bound on one execution's output. The tool returns everything up to this
+#: bound; a longer one is cut here AND by the parent, and both cuts are named.
+#: 1 MB must survive the response pipe and the JSON line intact.
+MAX_OUTPUT_CHARS = 1_000_000
+_STDOUT_CAP_CHARS = MAX_OUTPUT_CHARS + 1_000
 
 #: Audit events that start a process or signal one. This is the Python-level
 #: process block: without an OS boundary it is the only thing between
@@ -658,10 +661,16 @@ def main() -> None:
             output = f"Error: {error}\n{output}".rstrip()
         if stdout.truncated:
             output += "\n[stdout truncated: the execution produced too much output]"
+        if len(output) > _STDOUT_CAP_CHARS:
+            output = (
+                output[:_STDOUT_CAP_CHARS]
+                + f"\n[output truncated at {_STDOUT_CAP_CHARS:,} characters: the execution "
+                "produced too much output]"
+            )
         _respond(
             responses,
             {
-                "output": output[: _STDOUT_CAP_CHARS + 500],
+                "output": output,
                 "plots": plots,
                 "exit_code": 1 if error is not None else 0,
             },
