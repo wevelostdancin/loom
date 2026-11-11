@@ -19,11 +19,19 @@ services:
   api:
     build: .
     ports:
-      # Browser SPA + JSON API on the same origin. With LOOM_API_TOKEN set,
-      # open http://localhost:8000/#token=<token> once to get the session cookie.
-      - "8000:8000"
+      # Host loopback only. The first visit creates the account without a
+      # credential (LOOM_SETUP), so publishing on 0.0.0.0 would let the first
+      # network caller claim the install. To serve a LAN, create the account
+      # first, then change this to "8000:8000" and read the Security model
+      # (a same-host proxy that does not forward the client address makes every
+      # caller look local).
+      - "127.0.0.1:8000:8000"
     command: [ "loom", "serve", "--host", "0.0.0.0", "--port", "8000", "--no-worker" ]
-    env_file: .env
+    # Optional: the quick start needs no .env at all. Create one only to set the
+    # model and its provider key (see .env.example).
+    env_file:
+      - path: .env
+        required: false
     environment:
       - LOOM_ARTIFACT_ROOT=/data/runs
       # The container cannot rebuild itself (the image ships no
@@ -42,9 +50,14 @@ services:
       # launch a second Nextflow on the same work dir. Enable it only for a
       # single-process deployment (no separate worker).
       - LOOM_RESUME_ON_START=0
-      # A non-loopback bind requires a bearer token (fail-closed). The `:?`
-      # form makes compose itself refuse to start with a clear message.
-      - LOOM_API_TOKEN=${LOOM_API_TOKEN:?set LOOM_API_TOKEN in .env — the API binds 0.0.0.0 and the agent executes generated code}
+      # First-run setup: while no account exists the bind is allowed and the SPA
+      # asks for a username and password on the first visit. Once the account
+      # exists the setup endpoint refuses (409), and the password file is the
+      # credential for every later boot — no token to copy, ever.
+      - LOOM_SETUP=1
+      # The account lives on the shared volume, so a rebuilt container keeps it
+      # instead of asking for a new password.
+      - LOOM_AUTH_FILE=/data/auth.json
       # Pilot: the browser may browse only mounted roots; never a host path.
       - LOOM_DATA_ROOTS=/data
       - LOOM_ACTOR=${LOOM_ACTOR:-pilot}
@@ -94,7 +107,10 @@ services:
   worker:
     build: .
     command: [ "loom", "worker" ]
-    env_file: .env
+    # Optional, exactly like the api service: the quick start needs no .env.
+    env_file:
+      - path: .env
+        required: false
     environment:
       - LOOM_ARTIFACT_ROOT=/data/runs
       - LOOM_DEPLOY=docker  # the same container truth as the api service

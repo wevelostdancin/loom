@@ -31,6 +31,7 @@ _ENV_VARS_TO_ISOLATE: tuple[str, ...] = (
     "LOOM_API_TOKEN",
     "LOOM_AUTH_FILE",
     "LOOM_OPEN_BROWSER",
+    "LOOM_SETUP",
     # Pilot policy (loom/core/config.py).
     "LOOM_ACTOR",
     "LOOM_DATA_ROOTS",

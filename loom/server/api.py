@@ -94,9 +94,9 @@ from loom.registry.on_demand import (
 )
 from loom.runner.nextflow import check_nextflow
 from loom.server.auth import (
+    AuthState,
     RateLimiter,
     auth_configured,
-    load_auth,
     request_is_loopback,
     verify_login_cookie,
 )
@@ -200,6 +200,19 @@ def require_secure_bind(host: str, config: LoomConfig) -> None:
     # Spec §3.2: a password session satisfies the gate, so a bearer token is
     # no longer mandatory for a network bind.
     if auth_configured(config.auth_file):
+        return
+    # First-run setup (``LOOM_SETUP=1``) is the Docker Desktop path: the browser
+    # creates the account, so a non-loopback bind must be possible before one
+    # exists. The port is unauthenticated until that happens (the auth
+    # dependency answers 401 to credential-less network callers in this mode),
+    # and completing the setup window is the operator's responsibility.
+    if config.setup_allowed:
+        logger.warning(
+            "serving the API on non-loopback host %r with first-run setup enabled: "
+            "the port is unauthenticated until the first account is created; "
+            "open the web UI and finish the setup before exposing it",
+            host,
+        )
         return
     if config.allow_insecure_bind:
         logger.warning(
@@ -1109,10 +1122,15 @@ def create_app(
     # When set, every route except ``/health`` and ``/ready`` requires
     # ``Authorization: Bearer <token>``; when unset → open local dev mode.
     api_token = app.state.config.api_token
-    # Single-user password login (spec §3): read once at startup. A corrupt
-    # file raises here instead of silently degrading to open mode.
-    auth_record = load_auth(app.state.config.auth_file)
-    app.state.auth_record = auth_record
+    # Single-user password login (spec §3): the record is read once at startup,
+    # but through a live holder so the first-run setup and a later password
+    # change take effect without a restart. A corrupt file raises here instead
+    # of silently degrading to open mode.
+    auth_state = AuthState.load(app.state.config.auth_file)
+    app.state.auth = auth_state
+    # Kept for callers that read the record off the app; it is a startup
+    # snapshot, the live value is app.state.auth.record.
+    app.state.auth_record = auth_state.record
     app.state.login_limiter = RateLimiter()
 
     def verify_token(request: Request, authorization: str | None = Header(default=None)) -> None:
@@ -1127,17 +1145,22 @@ def create_app(
         require a same-origin fetch context (``SameSite`` is the first line of
         defence, this is the second).
         """
-        if not api_token and auth_record is None:
-            # No credential configured at all: the old open dev mode, which a
-            # non-loopback bind cannot reach (``require_secure_bind``).
+        record = auth_state.record
+        if not api_token and record is None:
+            # No credential configured at all. Loopback stays open (spec §3.2).
+            # Setup mode is the only state where a credential-less non-loopback
+            # caller is reachable by design — ``require_secure_bind`` refuses
+            # that bind otherwise — so there the answer is "not set up yet",
+            # never open. The insecure-bind opt-out keeps its documented open
+            # contract, which is why this is not unconditional.
+            if app.state.config.setup_allowed and not request_is_loopback(request):
+                raise HTTPException(status_code=401, detail="authentication is not configured yet")
             return
         if request_is_loopback(request):
             return
         if api_token and authorization and tokens_equal(authorization, f"Bearer {api_token}"):
             return
-        cookie_authenticated = verify_login_cookie(
-            auth_record, request.cookies.get(LOGIN_COOKIE)
-        ) or (
+        cookie_authenticated = verify_login_cookie(record, request.cookies.get(LOGIN_COOKIE)) or (
             api_token is not None and verify_cookie(api_token, request.cookies.get(SESSION_COOKIE))
         )
         if cookie_authenticated:
@@ -1220,7 +1243,7 @@ def create_app(
 
     # Browser surface (WP11): login/logout, the session browser the SPA reads,
     # and the SPA itself. All additive — the bearer API above is unchanged.
-    app.include_router(build_public_router(app.state.config, auth_record))
+    app.include_router(build_public_router(app.state.config, auth_state))
 
     app.include_router(
         build_private_router(

@@ -34,13 +34,15 @@ means adding a registry entry, not rewriting the core.
 - [How it works](#how-it-works)
 - [Features](#features)
 - [Requirements](#requirements)
-- [Quick start (Docker)](#quick-start-docker)
+- [Quick start (Docker Desktop)](#quick-start-docker-desktop)
   - [1. Prerequisites](#1-prerequisites)
-  - [2. Configure the environment](#2-configure-the-environment)
+  - [2. Get the code](#2-get-the-code)
   - [3. Start the stack](#3-start-the-stack)
-  - [4. Open the web UI](#4-open-the-web-ui)
+  - [4. Create your account (first visit only)](#4-create-your-account-first-visit-only)
   - [5. Verify the stack](#5-verify-the-stack)
   - [6. Run the built-in demo](#6-run-the-built-in-demo)
+  - [7. Everyday use](#7-everyday-use)
+  - [8. Updating after a GitHub push](#8-updating-after-a-github-push)
 - [Native deployment](#native-deployment)
   - [Install and start](#install-and-start)
   - [Password login](#password-login)
@@ -225,7 +227,8 @@ was started.
 - Process-level sandbox for agent-generated Python: private workspace, resource limits and an audit
   hook that denies network, process creation and out-of-root file access.
 - Shell/R execution off by default and fail-closed without a platform sandbox.
-- Bearer-token API auth with a fail-closed non-loopback bind check.
+- Password login with a first-run setup in the browser (no tokens to copy), a fail-closed
+  non-loopback bind check, and an optional bearer token for scripts.
 - Optional pre-flight `qc-fastq` gate before the main pipeline.
 
 **Packaging**
@@ -262,38 +265,46 @@ Supported providers and their credentials:
 
 ---
 
-## Quick start (Docker)
+## Quick start (Docker Desktop)
 
 The image ships a headless JVM, Nextflow 24.10.0 and the built SPA, so the host needs nothing but
-Docker. The pilot is a **single trusted operator**: the API token authenticates that operator, it is
-not a user-management system.
+Docker. One person uses one install: you create a username and password on the first visit — there is
+no token to copy and no generated password to dig out of the logs.
+
+The steps are the same on Windows (Docker Desktop with the WSL2 backend, the default), macOS and Linux.
 
 ### 1. Prerequisites
 
 ```bash
-docker --version            # Engine 24+ recommended
-docker compose version      # Compose v2
+docker --version            # Docker Desktop, Engine 24+ recommended
+docker compose version      # Compose v2, bundled with Docker Desktop
 ```
 
-### 2. Configure the environment
+### 2. Get the code
 
-```bash
+```powershell
 git clone <your-repo-url> loom
 cd loom
-
-make init                   # creates .env with a random LOOM_API_TOKEN and ./data
 ```
 
-Edit the generated `.env` and set, at minimum, the model and its provider key:
+No git on the machine? Download **Code → Download ZIP** from the repository page and unpack it — the
+image build ignores `.git`, so a ZIP folder builds exactly like a clone. Updates then mean downloading
+the new ZIP over the old folder (see [§8](#8-updating-after-a-github-push)).
+
+`.env` is optional: create one only to set the model and its provider key.
+
+```bash
+cp .env.example .env        # then edit:
+```
 
 ```dotenv
 LOOM_LLM_MODEL=claude-sonnet-4-6
 ANTHROPIC_API_KEY=<your-key>          # or OPENAI_API_KEY / GEMINI_API_KEY / ...
 ```
 
-`make init` never overwrites an existing `.env`. `.env` is gitignored — never commit real keys. The
-full variable reference is in [Configuration](#configuration) and
-[`.env.example`](.env.example).
+`.env` is gitignored — never commit real keys. The full variable reference is in
+[Configuration](#configuration) and [`.env.example`](.env.example). `LOOM_API_TOKEN` is **not** needed
+for this flow; it stays an optional machine path for scripts.
 
 What compose injects on its own (and therefore does **not** need to be in `.env`):
 
@@ -306,14 +317,16 @@ What compose injects on its own (and therefore does **not** need to be in `.env`
 | `LOOM_UPLOAD_ROOT` | `/data/uploads` | browser uploads live here, one directory per session |
 | `LOOM_UPLOAD_MAX_MB` | `2048` | a larger upload is refused with 413 |
 | `LOOM_RESUME_ON_START` | `0` | recovery belongs to the worker, not the API |
+| `LOOM_AUTH_FILE` | `/data/auth.json` | the account lives on the volume, so a rebuilt container keeps it |
+| `LOOM_SETUP` | `1` | the first visit may create the account without a credential |
 
-Compose also refuses to start unless `LOOM_API_TOKEN` is set (the container binds `0.0.0.0` and the
-agent executes generated code, so an unauthenticated bind is not allowed).
+The port is published on the host loopback (`127.0.0.1:8000`): the setup page is reachable without a
+credential, so it must not be exposed to the network before the account exists.
 
 ### 3. Start the stack
 
 ```bash
-make up                     # docker compose up -d --build
+docker compose up -d --build        # or: make up
 ```
 
 The first build takes a few minutes (node stage + Python dependencies + Nextflow). It starts two
@@ -321,32 +334,32 @@ services:
 
 | Service | What it runs | Port |
 |---|---|---|
-| `api` | `loom serve --host 0.0.0.0 --port 8000 --no-worker` — SPA + JSON API + SSE | `8000` |
+| `api` | `loom serve --host 0.0.0.0 --port 8000 --no-worker` — SPA + JSON API + SSE | `8000` (host loopback) |
 | `worker` | `loom worker` — drains the durable queue and executes runs | none (health via `pgrep`) |
 
 `worker` waits for the API healthcheck, so a `docker compose ps` showing `worker` as *starting* for a
 few seconds is normal.
 
-### 4. Open the web UI
+### 4. Create your account (first visit only)
 
-```bash
-make open                   # prints http://localhost:8000/#token=<your-token>
-```
+Open <http://localhost:8000>. The page asks for a username and a password (at least 8 characters) —
+that is the whole setup. The account is written to `/data/auth.json` on the `loom-data` volume (scrypt
+hash, mode `0600`), so it survives restarts and rebuilds.
 
-Open that URL **once**. The SPA reads the token from the URL fragment (it never reaches the server or
-its logs), exchanges it for an `HttpOnly`, `SameSite=Strict` cookie via `POST /auth/session`, and
-clears the fragment from the address bar. Browsers cannot attach an `Authorization` header to an SSE
-request, which is exactly why the cookie exists.
+Later:
 
-Without the launch link the SPA shows the username/password form. The container generates a one-time
-password when no password file exists and prints it once
-(`docker compose logs api | grep password`); log in as the `LOOM_ACTOR` user (`pilot` by default). The
-file lives inside the container, so a re-created container gets a fresh password — the launch link
-(7-day cookie) stays the stable way in. The token in the launch link keeps working: it is the machine
-path, and the login form no longer accepts a pasted token.
+- **Change the password** — Settings (шестерёнка) → **Пароль**. The current password is required, and
+  every other browser session is signed out.
+- **Forgot it** — reset it from the host, then reload the page:
 
-Without `LOOM_API_TOKEN` the UI would open in *open mode* — allowed only on loopback and not used by
-compose.
+  ```bash
+  docker compose exec api loom set-password
+  ```
+
+  Or delete the account and go through setup again:
+  `docker compose exec api rm /data/auth.json`.
+- **Machine access** — the optional bearer token still works for scripts
+  (`Authorization: Bearer $LOOM_API_TOKEN`); the browser never needs it.
 
 ### 5. Verify the stack
 
@@ -379,6 +392,34 @@ and known expected DE genes — and exercises:
 4. the export zip.
 
 A successful demo is the fastest end-to-end proof that the deployment is healthy.
+
+### 7. Everyday use
+
+- **Start.** Docker Desktop starts the containers on its own (`restart: unless-stopped`); just open the
+  bookmark. If they were stopped: `docker compose start` (or `docker compose up -d`).
+- **Stay signed in.** The session cookie lives for 7 days, or 30 with **Запомнить меня**.
+- **Leave the UI.** Close the tab — the server keeps running. **Выйти** in the account menu drops the
+  cookie on this browser.
+- **Stop the platform.** `docker compose stop` (containers and data stay), or quit Docker Desktop
+  (everything stops, the volume survives).
+- **Remove it.** `docker compose down`; add `-v` to delete the `loom-data` volume (database, artifacts,
+  account) — that cannot be undone.
+
+### 8. Updating after a GitHub push
+
+The container cannot rebuild itself (it ships no update script and no Docker socket for that), so the
+update runs on the host, from the checkout:
+
+```bash
+git pull                         # or: unpack the new ZIP over this folder
+docker compose build
+docker compose up -d
+```
+
+The `loom-data` volume — database, artifacts, pipeline drafts, account — is untouched, and the queue is
+durable, so a running session resumes after the restart. `docker compose build --pull` also refreshes
+the base image; check the result with `curl http://localhost:8000/system/version`. Take a backup first
+if the update matters: stop the writers, copy the volume ([Backups](#backups)), start them again.
 
 ---
 
@@ -432,18 +473,29 @@ after pulling if `loom` on `PATH` is the copy.
 
 ### Password login
 
-The laptop itself needs no login: a loopback request is authenticated without a password. A colleague
-on another machine signs in with a username and password, and a non-loopback bind can then be served
-with a password instead of `LOOM_API_TOKEN`:
+The laptop itself needs no login: a loopback request is authenticated without a password. From another
+machine the SPA asks for a username and password; the same account works for a Docker deployment,
+where the first visit creates it (see [Quick start](#quick-start-docker-desktop)).
+
+Two ways to create or reset the account:
 
 ```bash
 loom set-password        # prompts twice without echo, writes ~/.loom/auth.json (mode 0600)
 ```
 
-`loom serve` generates a one-time password and prints it once when that file is absent; change it with
-`loom set-password`. Set it **before** the first non-loopback start: the bind check runs before a
-password is generated, so `loom serve --host 0.0.0.0` on a machine with no credential exits with an
-instruction instead of opening a password-less server. The login form has a "Запомнить меня" checkbox:
+or, from the browser, Settings → **Пароль** (change) — and on a fresh install the SPA shows a
+"Создать аккаунт" card instead of the login form. The endpoint behind it refuses once an account
+exists, so it cannot be used to take over a running install.
+
+```bash
+loom set-password        # prompts twice without echo, writes ~/.loom/auth.json (mode 0600)
+```
+
+Set the account **before** the first non-loopback start on a native install: the bind check runs
+before anything is created, so `loom serve --host 0.0.0.0` on a machine with no credential exits with
+an instruction instead of opening a password-less server. (Compose is the exception: it sets
+`LOOM_SETUP=1`, serves the setup page on host loopback and lets the browser create the account.) The
+login form has a "Запомнить меня" checkbox:
 the cookie lives 30 days and survives a browser restart (and a server restart — it is signed with a key
 derived from the stored hash). Five failed attempts per source address in a minute are throttled: the
 endpoint answers `429` with a growing `Retry-After`, and a wrong password and an unknown user get the
@@ -456,8 +508,11 @@ token-only deployment. Full contract: [`docs/api.md`](docs/api.md#authentication
 ### Updates: CLI
 
 Updates are a host-side operation, never an HTTP one: there is no update button and the server does
-not update itself. `loom update` is a thin wrapper over `scripts/update.sh`, which runs from the
-checkout the CLI belongs to and prints every step:
+not update itself. In a Docker deployment there is no `loom update` either — rebuild from the checkout
+(`git pull && docker compose build && docker compose up -d`, see
+[Quick start §8](#8-updating-after-a-github-push)). For a native install, `loom update` is a thin
+wrapper over `scripts/update.sh`, which runs from the checkout the CLI belongs to and prints every
+step:
 
 1. **preflight** — the checkout has an `origin`, `HEAD` is on a branch, the working tree is clean and
    the branch can fast-forward;
@@ -521,7 +576,7 @@ and `loom doctor` print the instruction and exit `1`. Use one of:
 
 - **WSL2** — in an elevated PowerShell run `wsl --install`, open the Ubuntu shell, clone the repository
   there and run `loom` (or `uv tool install .`);
-- **Docker Desktop** — the compose stack from [Quick start (Docker)](#quick-start-docker).
+- **Docker Desktop** — the compose stack from [Quick start (Docker Desktop)](#quick-start-docker-desktop).
 
 The refusal exists because the platform sandbox (`sandbox-exec`/`bwrap`), the agent's bash tools and
 process groups with timeouts have no native Windows equivalent.
@@ -541,6 +596,7 @@ All commands run from the repository root.
 | Rebuild after `git pull` | `git pull && docker compose build --pull && docker compose up -d` |
 | Open a shell in the API container | `docker compose exec api bash` |
 | Run any CLI command in the container | `docker compose exec api loom <command>` |
+| Reset the web account | `docker compose exec api loom set-password`, or `docker compose exec api rm /data/auth.json` and reload the page (setup again) |
 | Re-run the synthetic demo | `make demo` |
 | Destroy all local state | `docker compose down -v` ⚠️ deletes the database, run artifacts and registry drafts |
 
@@ -580,10 +636,10 @@ both sides.
 
 ```yaml
 services:
-  api:      # loom serve --host 0.0.0.0 --port 8000 --no-worker, published on :8000
+  api:      # loom serve --host 0.0.0.0 --port 8000 --no-worker, published on 127.0.0.1:8000
   worker:   # loom worker, waits for api to become healthy, no published port
 volumes:
-  loom-data:       # /data: sqlite db, artifacts (runs/), Nextflow work dir
+  loom-data:       # /data: sqlite db, artifacts (runs/), Nextflow work dir, the account (auth.json)
   loom-pipelines:  # /app/pipelines: writable registry (drafts, approvals, promotions)
 ```
 
@@ -594,7 +650,8 @@ volumes:
 | Restart policy | `unless-stopped` for all services |
 | Registry volume | shared by API and worker so an approval survives a restart and the worker sees it |
 | Artifacts | `loom-data` volume, mounted at `/data` |
-| Docker socket | deliberately **not** mounted in the default stack; only the reproduce overlay adds it |
+| Account | `/data/auth.json` on the `loom-data` volume; created on the first visit, survives restarts and rebuilds |
+| Docker socket | mounted in the default stack, because nf-core pipelines pull their tools as containers and Nextflow needs the host daemon for that. It hands the containers the daemon's root access, so run this stack only on a machine you trust; remove the mount if your pipelines run from pre-pulled images |
 
 The runtime image runs as UID `10001` (`loom`), not root. When you bind-mount host directories instead
 of using named volumes, make sure that user can read them.
@@ -643,8 +700,10 @@ Native runs use the same layout with `LOOM_DB_PATH=./loom.db`, `LOOM_ARTIFACT_RO
 | `LLM config not ready` | set the provider key for the configured model (`ANTHROPIC_API_KEY`, …) and restart the API |
 | `sqlite not ready` | the volume is not mounted or not writable; check `docker compose logs api` |
 
-**Compose refuses to start with `set LOOM_API_TOKEN in .env`.** Run `make init`, or add a long random
-token to `.env`. This is the fail-closed bind check, not a bug.
+**The setup page does not appear.** It is shown only while no account exists. If `/auth/me` reports
+`"setup_required": false` and the login form asks for a password, an account already exists — reset it
+with `docker compose exec api loom set-password`. A deployment that was started before the account
+existed keeps the old behaviour until it restarts.
 
 **`/` returns 503 but the API works.** The SPA bundle is missing (`webapp/dist`). In the image it is
 built in; for a native deployment run `npm --prefix webapp ci && npm --prefix webapp run build`.
@@ -704,8 +763,9 @@ list is in [`loom/core/config.py`](loom/core/config.py).
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `LOOM_API_TOKEN` | bearer token for machines; a non-loopback bind needs it **or** a password file | — |
-| `LOOM_AUTH_FILE` | single-user password file (scrypt hash, written by `loom set-password`) | `~/.loom/auth.json` |
+| `LOOM_AUTH_FILE` | single-user password file (scrypt hash, written by the first-run setup, `loom set-password` or Settings → Пароль) | `~/.loom/auth.json` |
+| `LOOM_SETUP` | allow the first visit to create the account without a credential; compose sets it. The endpoint refuses once an account exists | `false` |
+| `LOOM_API_TOKEN` | optional bearer token for machines (CLI, scripts); not needed for the browser flow | — |
 | `LOOM_OPEN_BROWSER` | open the web UI on start (`1/true/yes/on`); `0` is the server-deployment opt-out | unset (only the bare `loom` launcher opens) |
 | `LOOM_ALLOW_INSECURE_BIND` | opt out of the fail-closed bind check (`1/true/yes/on`); a warning is logged | `false` |
 
@@ -773,9 +833,6 @@ Example `.env` (all values are placeholders):
 LOOM_LLM_MODEL=claude-sonnet-4-6
 ANTHROPIC_API_KEY=<your-key>
 
-# --- API ---
-LOOM_API_TOKEN=<long-random-string>
-
 # --- pilot ---
 LOOM_ACTOR=pilot
 # LOOM_DATA_ROOTS=./data        # compose sets /data itself
@@ -786,7 +843,8 @@ LOOM_ACTOR=pilot
 # LOOM_CUSTOM_API_KEY=<your-key>
 ```
 
-`make init` produces this file with a random token; fill in the provider section and start.
+`make init` copies this file to `.env`; fill in the provider section and start. The browser account is
+created on the first visit — there is no token to put here.
 
 ---
 
@@ -811,10 +869,12 @@ The Welcome screen carries the first-run checklist and the one-click synthetic d
 update the deployment: updates run from the host (`loom update`, see [Updates: CLI](#updates-cli)).
 
 Auth: the laptop (loopback) needs no login. From another machine the SPA shows the username/password
-form ("Запомнить меня" keeps the session for 30 days); the password is set with `loom set-password`. A
-token-only deployment can still open `/#token=<token>` once — the fragment is exchanged for an
-`HttpOnly` cookie and removed from the address bar. `/auth/me` reports `open_mode: true` for loopback
-requests and `auth_required: true` for an unauthenticated network client.
+form ("Запомнить меня" keeps the session for 30 days). On a fresh install it shows **Создать аккаунт**
+instead — that is the first-run setup, and it works the same in Docker and natively; the password can be
+changed later in Settings → **Пароль**. A token-only deployment can still open `/#token=<token>` once —
+the fragment is exchanged for an `HttpOnly` cookie and removed from the address bar. `/auth/me`
+reports `open_mode` (loopback), `auth_required` (network client without a session), `setup_required`
+(no account yet) and `password_login` (an account exists).
 
 ### Run modes
 
@@ -1204,7 +1264,7 @@ In Docker, papers go through the overlay described in
 |---|---|
 | `GET /health` | liveness: process and event loop are up; always `200`, open |
 | `GET /ready` | readiness: Nextflow version, LLM credential and SQLite writability; `503` on failure, open |
-| `GET /metrics` | Prometheus text exposition; protected by the API token |
+| `GET /metrics` | Prometheus text exposition; protected by the browser session or the API token |
 
 Compose probes `/health` only, so a missing LLM key cannot flap the container. Verify readiness
 explicitly with `make check`.
@@ -1255,9 +1315,9 @@ key verifies as `key missing`, not as clean.
 
 ### Security model
 
-- **Two credentials** — `LOOM_API_TOKEN` stays the machine path (CLI, scripts, integrations) and the
-  single-user password (`~/.loom/auth.json`) is the browser path. A missing or wrong credential returns
-  `401`.
+- **Two credentials** — the single-user password (`~/.loom/auth.json`, or `/data/auth.json` in
+  Docker) is the browser path, and an optional `LOOM_API_TOKEN` stays the machine path (CLI, scripts,
+  integrations). A missing or wrong credential returns `401`.
 - **Loopback is open** — a request from `127.0.0.1`/`::1` needs no credential, so the operator's laptop
   works with no login at all. Only network clients authenticate. The check uses the client address
   uvicorn reports, and uvicorn trusts `X-Forwarded-For` from a loopback peer: a same-host reverse proxy
@@ -1267,12 +1327,16 @@ key verifies as `key missing`, not as clean.
   address or authenticates the caller itself.
 - **Fail-closed binds** — `loom serve` refuses a non-loopback bind unless a bearer token or a password
   file exists, because an unauthenticated API exposes code execution and Nextflow launches.
-  `LOOM_ALLOW_INSECURE_BIND=1` is a throwaway-local escape hatch that logs a warning. Compose passes
-  the token with a `:?` guard, so `docker compose up` fails fast when it is missing.
-- **Browser auth** — the SPA signs in with a username and password; the server sets an `HttpOnly`,
-  `SameSite=Lax` cookie (30 days with "Запомнить меня", otherwise session-only), signed with a key
-  derived from the stored hash, so changing the password invalidates every outstanding cookie. A
-  token-only deployment keeps the launch link (`/#token=…` → `POST /auth/session`, `SameSite=Strict`);
+  `LOOM_ALLOW_INSECURE_BIND=1` is a throwaway-local escape hatch that logs a warning. The one
+  deliberate exception is `LOOM_SETUP=1` (compose): the bind is allowed so the first visit can create
+  the account, the port is published on host loopback only, and every data route answers `401` to a
+  network caller until the account exists.
+- **Browser auth** — the SPA creates the account on the first visit (username + password, at least
+  8 characters) and signs in with it afterwards; the server sets an `HttpOnly`, `SameSite=Lax` cookie
+  (30 days with "Запомнить меня", otherwise session-only), signed with a key derived from the stored
+  hash, so changing the password invalidates every outstanding cookie. The setup endpoint refuses once
+  an account exists, so it cannot be used to take over an install. A token-only deployment keeps the
+  launch link (`/#token=…` → `POST /auth/session`, `SameSite=Strict`);
   cross-site state-changing requests on a cookie path receive `403`. Login attempts are throttled per
   source address (5/min, then an exponentially growing `Retry-After`), and a wrong password and an
   unknown user are indistinguishable.

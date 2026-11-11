@@ -19,6 +19,7 @@ import type {
   HitlProfile,
   InboxItem,
   LoginInput,
+  PasswordChangeInput,
   Pending,
   PilotStatus,
   RunMode,
@@ -26,11 +27,13 @@ import type {
   SessionEvent,
   SessionStatus,
   SessionSummary,
+  SetupInput,
   TabKey,
   TodoItem,
 } from "../api/types";
 import { appendDraft, resetDraft } from "../lib/draft";
 import { agentModeRequest, tabForSession } from "../lib/mode";
+import { MIN_PASSWORD_LENGTH } from "../lib/password";
 import { foldEvents, settlesDraft, type FoldResult } from "../lib/events";
 import { streamSession } from "../lib/sse";
 
@@ -218,6 +221,8 @@ function signedOut(): AuthMe {
     open_mode: false,
     auth_required: true,
     username: null,
+    setup_required: false,
+    password_login: false,
   };
 }
 
@@ -226,15 +231,22 @@ function expireSession(): void {
 }
 
 /** What the SPA must show for the current `/auth/me` answer. */
-export type AuthMode = "session" | "open" | "password";
+export type AuthMode = "session" | "open" | "password" | "setup";
 
 /**
  * Decide the gate from the Task 3 fields, not from `authenticated` alone: on
  * loopback the server needs no password (`open_mode`, spec §3.2) and keeps
  * `authenticated: false`, while `auth_required` is the explicit "ask for a
  * password" flag of a remote client. Anything unknown asks for a password.
+ *
+ * `setup_required` outranks the other flags: the server sets it only when it
+ * wants the first-run card, and that state can coexist with open mode (a
+ * loopback first launch) or with an authenticated caller. Trusting the flag
+ * keeps the SPA right whichever gate the backend picks, and a server that omits
+ * it (an older build) keeps the password/open behaviour below.
  */
 export function authMode(auth: AuthMe | null): AuthMode {
+  if (auth?.setup_required === true) return "setup";
   if (auth?.authenticated) return "session";
   if (auth && !auth.auth_required && auth.open_mode) return "open";
   return "password";
@@ -248,7 +260,10 @@ export function authMode(auth: AuthMe | null): AuthMode {
  * without update checks.
  */
 export function shellUnlocked(auth: AuthMe | null): boolean {
-  return authMode(auth) !== "password";
+  const mode = authMode(auth);
+  // The setup card is a gate like the password card: there is no shell data to
+  // refresh until the account exists and the session is established.
+  return mode === "session" || mode === "open";
 }
 
 function isTerminal(status: SessionStatus | undefined): boolean {
@@ -329,6 +344,19 @@ async function loadShell(): Promise<void> {
   if (sessionId) await actions.openSession(sessionId);
 }
 
+/**
+ * Re-read `/auth/me` after the server's state changed under us (another tab
+ * created the account). A failed probe leaves the previous snapshot in place:
+ * the caller still has a card to show.
+ */
+async function probeAuth(): Promise<void> {
+  try {
+    set({ auth: await api.me() });
+  } catch {
+    // Keep the current gate; the inline message already explains the state.
+  }
+}
+
 /** Load the shell after a sign-in: remember the identity, then fetch its data. */
 async function completeLogin(auth: AuthMe): Promise<void> {
   set({ auth });
@@ -379,9 +407,8 @@ export const actions = {
     try {
       const auth = await api.me();
       set({ auth, booted: true });
-      // The open-mode card waits for "Продолжить": the server already accepts
-      // loopback requests, so no shell data is fetched behind a sign-in
-      // screen (only the App-level inbox stream runs).
+      // The open-mode card waits for "Продолжить" and the setup card for a
+      // created account: no shell data is fetched behind either gate.
       if (authMode(auth) !== "session") return;
       await actions.refreshSessions();
       void actions.refreshInbox();
@@ -410,6 +437,10 @@ export const actions = {
         open_mode: result.open_mode,
         auth_required: false,
         username: input.username,
+        // A successful sign-in proves the account exists; the probe after
+        // completeLogin replaces these with the server's own flags.
+        setup_required: false,
+        password_login: true,
       });
       return true;
     } catch (error) {
@@ -423,6 +454,66 @@ export const actions = {
               : String(error);
       set({ authError: message });
       return false;
+    }
+  },
+
+  /**
+   * First-run account creation (`POST /auth/setup`): the server sets the
+   * session cookie, so the SPA continues exactly as after a sign-in.
+   *
+   * Returns the inline message on failure and null on success: the first-run
+   * card owns its own error line, and the settings dialog reuses the action for
+   * its "set a password" variant.
+   */
+  async setup(input: SetupInput): Promise<string | null> {
+    try {
+      const result = await api.setup(input);
+      await completeLogin({
+        ok: true,
+        authenticated: true,
+        open_mode: false,
+        auth_required: false,
+        username: result.username,
+        setup_required: false,
+        password_login: true,
+      });
+      return null;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        // Another tab (or the CLI) configured the server first: the setup card
+        // is stale, so re-probe and let the server's answer pick the gate.
+        await probeAuth();
+        // A password account sends the user to the login card; a token-only
+        // deployment keeps the shell and says the password lives elsewhere.
+        return getState().auth?.password_login === true
+          ? "Аккаунт уже создан — войдите с паролем"
+          : "Вход уже настроен на сервере — пароль задаётся вне интерфейса";
+      }
+      if (error instanceof ApiError && error.status === 400) {
+        return `Пароль должен быть не короче ${MIN_PASSWORD_LENGTH} символов.`;
+      }
+      if (error instanceof ApiError && error.status === 429) {
+        return "Слишком много попыток — повторите позже";
+      }
+      return error instanceof Error ? error.message : String(error);
+    }
+  },
+
+  /** Rotate the password; null on success, otherwise the inline message. */
+  async changePassword(input: PasswordChangeInput): Promise<string | null> {
+    try {
+      await api.changePassword(input);
+      return null;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) return "Текущий пароль неверен";
+      if (error instanceof ApiError && error.status === 400) {
+        return `Пароль должен быть не короче ${MIN_PASSWORD_LENGTH} символов.`;
+      }
+      if (error instanceof ApiError && error.status === 409) return "Вход по паролю не настроен";
+      if (error instanceof ApiError && error.status === 429) {
+        return "Слишком много попыток — повторите позже";
+      }
+      return error instanceof Error ? error.message : String(error);
     }
   },
 
@@ -451,6 +542,10 @@ export const actions = {
    * `authenticated: false` and land on this card forever.
    */
   async enterOpenMode(): Promise<void> {
+    // Keep the server's password flags: an account may already exist on a
+    // loopback deployment, and the settings dialog shows a different section
+    // depending on whether the password can be changed or must be set.
+    const current = getState().auth;
     set({
       authError: null,
       auth: {
@@ -459,6 +554,8 @@ export const actions = {
         open_mode: true,
         auth_required: false,
         username: null,
+        setup_required: false,
+        password_login: current?.password_login === true,
       },
     });
     await loadShell();

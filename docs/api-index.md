@@ -12,7 +12,7 @@ Auth: `secure` means the route carries the bearer/cookie dependency — on the d
 (`dependencies=secure`) or on the router it is mounted on; `open` means no dependency is
 attached. The `/auth/*` routes are open on purpose: they establish the session.
 
-**94 routes in 5 modules.**
+**96 routes in 5 modules.**
 
 ## `loom/server/api.py` — 59 routes
 
@@ -112,7 +112,7 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | GET | `/uploads/{session_id}/{name}` | `download` | (no docstring) | secure |
 | GET | `/uploads/{session_id}/{name}/preview` | `preview` | (no docstring) | secure |
 
-## `loom/server/web_ui.py` — 16 routes
+## `loom/server/web_ui.py` — 18 routes
 
 | Method | Path | Handler | Summary | Auth |
 | --- | --- | --- | --- | --- |
@@ -120,7 +120,9 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | POST | `/auth/login` | `auth_password_login` | Password login: signed HttpOnly cookie, throttled per source address. | open |
 | POST | `/auth/logout` | `auth_logout` | Drop the session cookie (idempotent); both auth cookies are cleared. | open |
 | GET | `/auth/me` | `auth_me` | Report whether the caller is authenticated and whether a login is needed. | open |
+| POST | `/auth/password` | `auth_change_password` | Change the password; a fresh cookie replaces the now-dead session. | open |
 | POST | `/auth/session` | `auth_login` | Exchange the launch token for an HttpOnly cookie. | open |
+| POST | `/auth/setup` | `auth_setup` | Create the one password account from the first-run screen. | open |
 | GET | `/batches` | `list_batches` | Recent batches with per-status counts. | secure |
 | GET | `/sessions` | `list_sessions` | Session browser page with optional status and substring filters. | secure |
 | GET | `/sessions/{session_id}` | `session_detail` | Session header, pending gate, verdict, cost and artifacts in one call. | secure |

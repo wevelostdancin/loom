@@ -295,6 +295,10 @@ export async function stubApi(
     authenticated?: boolean;
     /** Loopback deployment: `/auth/me` reports open mode, no password needed. */
     openMode?: boolean;
+    /** No account exists yet: the SPA shows the first-run setup card. */
+    setupRequired?: boolean;
+    /** A password account exists: the settings dialog can change its password. */
+    passwordLogin?: boolean;
     status?: SessionDetail["session"]["status"];
     /** Adds a finished conversation (no plan, no report) to the fixtures. */
     conversation?: boolean;
@@ -305,6 +309,12 @@ export async function stubApi(
   } = {},
 ): Promise<Stub> {
   const unhandled: string[] = [];
+  // The server's auth state changes when a scene sets a password: the SPA
+  // re-probes `/auth/me` after `POST /auth/setup`, so the stub must answer like
+  // the real server would or the card would never give way to the shell.
+  let authenticated = options.authenticated ?? true;
+  let setupRequired = options.setupRequired ?? false;
+  let passwordLogin = options.passwordLogin ?? authenticated;
   const extra = [
     ...(options.conversation ? [CONVERSATION] : []),
     ...(options.explore ? [EXPLORE_SESSION] : []),
@@ -322,7 +332,6 @@ export async function stubApi(
     const sessionId = rawId === undefined ? null : decodeURIComponent(rawId);
 
     if (pathname === "/auth/me") {
-      const authenticated = options.authenticated ?? true;
       const openMode = options.openMode ?? false;
       return json(route, {
         ok: true,
@@ -330,9 +339,23 @@ export async function stubApi(
         open_mode: openMode,
         auth_required: !authenticated && !openMode,
         username: authenticated ? "operator" : null,
+        setup_required: setupRequired,
+        // A signed-in scene has an account, so the settings dialog offers the
+        // change form; the login scenes have none.
+        password_login: passwordLogin,
       });
     }
     if (pathname === "/auth/login") return json(route, { ok: true, open_mode: false });
+    if (pathname === "/auth/setup") {
+      // First-run account creation: the server sets the session cookie and
+      // every later probe reports the account that now exists.
+      const body = (route.request().postDataJSON() ?? {}) as { username?: string };
+      setupRequired = false;
+      passwordLogin = true;
+      authenticated = true;
+      return json(route, { ok: true, username: body.username ?? "operator" }, 201);
+    }
+    if (pathname === "/auth/password") return json(route, { ok: true });
     if (pathname === "/auth/logout") return json(route, { ok: true });
     if (pathname === "/auth/session") return json(route, { ok: true, open_mode: false });
     // Readiness probe: the shell polls it on every screen, so it must never

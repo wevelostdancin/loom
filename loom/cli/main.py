@@ -706,12 +706,22 @@ def serve(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     if not has_password:
-        generated = secrets.token_urlsafe(12)
-        save_auth(Path(config.auth_file), make_record(config.actor or "loom", generated))
-        typer.echo(
-            f"web UI password for {config.actor!r} (shown once; change it: "
-            f"`loom set-password`): {generated}"
-        )
+        if config.setup_allowed:
+            # First-run setup (``LOOM_SETUP=1``, the Docker Desktop path): the
+            # browser creates the account, so nothing is generated, written or
+            # printed here — a generated secret in the logs is exactly what the
+            # setup screen replaces.
+            typer.echo(
+                f"first run: open {_browser_url(host, port)} and create the account "
+                "(no password was generated)"
+            )
+        else:
+            generated = secrets.token_urlsafe(12)
+            save_auth(Path(config.auth_file), make_record(config.actor or "loom", generated))
+            typer.echo(
+                f"web UI password for {config.actor!r} (shown once; change it: "
+                f"`loom set-password`): {generated}"
+            )
     application = create_app(config)
 
     worker_thread = None

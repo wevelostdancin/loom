@@ -181,6 +181,22 @@ class TestLoomConfigEnvOverrides:
         with pytest.raises(ValueError, match="LOOM_REFERENCE_POLICY"):
             LoomConfig()
 
+    def test_setup_mode_is_off_by_default(self):
+        config = LoomConfig()
+
+        assert config.setup_allowed is False
+        assert config.to_dict()["setup_allowed"] is False
+
+    def test_setup_mode_reads_the_truthy_spellings(self, monkeypatch):
+        """``LOOM_SETUP`` follows the same truthy parse as the other flags."""
+        for raw in ("1", "true", "YES", " on "):
+            monkeypatch.setenv("LOOM_SETUP", raw)
+            assert LoomConfig().setup_allowed is True
+
+        for raw in ("0", "false", "no", "off", ""):
+            monkeypatch.setenv("LOOM_SETUP", raw)
+            assert LoomConfig().setup_allowed is False
+
 
 class TestAgentHardeningConfig:
     def test_effect_list_rejects_unknown_effect(self, monkeypatch):

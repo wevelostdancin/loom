@@ -15,6 +15,7 @@ import type {
   LlmSettingsInput,
   LlmSettingsView,
   LoginInput,
+  PasswordChangeInput,
   PipelineCatalogResponse,
   PipelineEstimate,
   PipelineListResponse,
@@ -39,6 +40,7 @@ import type {
   PreviewResponse,
   SessionSkillsResponse,
   SessionSkillView,
+  SetupInput,
   SkillDetail,
   SkillInput,
   SkillListResponse,
@@ -125,6 +127,20 @@ export const api = {
 
   login: (input: LoginInput) =>
     request<{ ok: boolean; open_mode: boolean }>("/auth/login", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  /** First-run account creation: sets the session cookie like a sign-in. */
+  setup: (input: SetupInput) =>
+    request<{ ok: boolean; username: string }>("/auth/setup", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  /** Rotate the password of the signed-in account; the server refreshes the cookie. */
+  changePassword: (input: PasswordChangeInput) =>
+    request<{ ok: boolean }>("/auth/password", {
       method: "POST",
       body: JSON.stringify(input),
     }),

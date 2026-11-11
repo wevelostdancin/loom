@@ -5,15 +5,14 @@ SHELL := /bin/bash
 
 init:
 	@if [ ! -f .env ]; then \
-		token=$$(python3 -c 'import secrets; print(secrets.token_hex(32))'); \
-		sed "s|^LOOM_API_TOKEN=.*|LOOM_API_TOKEN=$$token|" .env.example > .env; \
-		printf '\n# Pilot defaults (make init)\nLOOM_ACTOR=pilot\nLOOM_DATA_ROOTS=./data\n' >> .env; \
-		echo "created .env with a random LOOM_API_TOKEN"; \
+		cp .env.example .env; \
+		printf '\n# Native pilot defaults (make init)\nLOOM_DATA_ROOTS=./data\n' >> .env; \
+		echo "created .env from .env.example"; \
 	else \
 		echo ".env already exists (left untouched)"; \
 	fi
 	@mkdir -p data
-	@echo "next: edit .env (LLM model/key), then run make up"
+	@echo "next: set your LLM model/key in .env, then run make up"
 
 up: init
 	docker compose up -d --build
@@ -32,14 +31,15 @@ check:
 	@curl -fsS http://localhost:8000/ready && echo
 
 open:
-	@token=$$(grep '^LOOM_API_TOKEN=' .env | cut -d= -f2-); \
-	echo "http://localhost:8000/#token=$$token"
+	@echo "http://localhost:8000"
+	@echo "(first visit: create your account on that page; later: Settings -> Пароль)"
 
-# Create the synthetic reproduce demo through the authenticated API.
+# Create the synthetic reproduce demo. The request runs inside the api container,
+# where 127.0.0.1 is the container's own loopback, so it needs no credential
+# (the browser path is the password session).
 demo:
-	@token=$$(grep '^LOOM_API_TOKEN=' .env | cut -d= -f2-); \
-	curl -fsS -X POST -H "Authorization: Bearer $$token" http://localhost:8000/demo; \
-	echo ""
+	docker compose exec api curl -fsS -X POST http://127.0.0.1:8000/demo
+	@echo ""
 
 test:
 	python3 -m pytest -q

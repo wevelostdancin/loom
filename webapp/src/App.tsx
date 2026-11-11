@@ -37,6 +37,7 @@ import { InboxView } from "./views/InboxView";
 import { LoginView } from "./views/LoginView";
 import { PipelinesView } from "./views/PipelinesView";
 import { ReportView } from "./views/ReportView";
+import { SetupView } from "./views/SetupView";
 import { SkillsView } from "./views/SkillsView";
 
 type Theme = "dark" | "light";
@@ -612,6 +613,11 @@ export function App() {
   }
 
   const mode = authMode(state.auth);
+  // A fresh deployment has no account: the first card creates one instead of
+  // asking for a password nobody could have set yet.
+  if (mode === "setup") {
+    return <SetupView onSubmit={(input) => actions.setup(input)} />;
+  }
   if (mode !== "session") {
     return (
       <LoginView
