@@ -362,6 +362,62 @@ def test_critic_mode_returns_partial_findings_when_cut_off() -> None:
     assert "read_file: read_file ok" in result.error
 
 
+def test_recon_respects_the_preset_compute_permission() -> None:
+    """Explore hands the child run_python; the asking presets keep it out."""
+    seen: list[set[str]] = []
+
+    def factory(task: str, registry: ToolRegistry) -> Any:
+        seen.append(set(registry.all()))
+        return lambda observations: ModelDecision(thought="", final="ok")
+
+    parent = _parent()
+    DelegateTool(parent=parent, recon_factory=factory, allow_compute=True).run(
+        {"task": "look", "mode": "recon"}
+    )
+    DelegateTool(parent=parent, recon_factory=factory, allow_compute=False).run(
+        {"task": "look", "mode": "recon"}
+    )
+
+    assert "run_python" in seen[0]
+    assert "run_python" not in seen[1]
+
+
+def test_a_child_that_cannot_build_its_model_is_a_tool_error() -> None:
+    """A provider that cannot start is a delegation failure, not a parent crash."""
+
+    def boom() -> Any:
+        raise RuntimeError("no api key for the child model")
+
+    parent = _parent()
+    for mode in ("research", "critic"):
+        result = DelegateTool(parent=parent, model_factory=boom).run(
+            {"task": "sweep", "mode": mode}
+        )
+        assert result.ok is False
+        assert result.error_code == "delegate_failed"
+        assert "no api key" in (result.error or "")
+
+
+def test_the_child_decider_gets_the_deployment_limits() -> None:
+    """A delegated run compacts and prunes like the parent, not with defaults."""
+    config = SimpleNamespace(
+        agent_compact_tokens=1_234,
+        agent_compact_tail_tokens=4_321,
+        agent_prune_tool_chars=9_999,
+    )
+    tool = DelegateTool(
+        parent=_parent(),
+        model_factory=lambda: _AlwaysCallingModel(),
+        config=config,
+    )
+
+    decider = tool._child_decider(_AlwaysCallingModel(), task="sweep", tools=[], system="system")
+
+    assert decider._compact_tokens == 1_234
+    assert decider._compact_tail_tokens == 4_321
+    assert decider._prune_tool_chars == 9_999
+
+
 def test_the_delegated_decider_keeps_a_20k_tool_result_by_default() -> None:
     """Research/critic children are built without the arg: the default must be 20k."""
     decider = ChatModelDecider(_AlwaysCallingModel(), task="t")

@@ -117,6 +117,21 @@ from loom.server.runner_common import (
     progress_payload,
 )
 
+
+def configured_ask_effects(config: Any, profile: str) -> frozenset[ToolEffect] | None:
+    """The operator's effect gates, or None to keep the preset's own set.
+
+    An unset LOOM_AGENT_ASK_EFFECTS means "no override": passing an empty set
+    instead would silently disable the manual preset's own shell/network gates,
+    which is exactly what docs/agent-auto.md promises it keeps. The free
+    (Explore) preset never asks, so it always keeps its empty set.
+    """
+    if profile == "free":
+        return None
+    values = [item.strip() for item in config.agent_ask_effects.split(",") if item.strip()]
+    return frozenset(ToolEffect(item) for item in values) if values else None
+
+
 #: The verdict line the critic prompt demands: ``VERDICT: PASS`` or
 #: ``VERDICT: FAIL``. The legacy words sound/weak/unsound are still accepted.
 _VERDICT_MARKER = re.compile(r"VERDICT\s*:\s*([A-Za-z_-]+)", re.IGNORECASE)
@@ -656,6 +671,10 @@ class AgentMixin(_RunnerBase):
             # A delegated run's big results get the same full-output artifact
             # the parent's own tools get.
             spill=delegated_spill,
+            # The child decider gets the same compaction trigger, prune budget
+            # and context window as this session: a research sweep that reads
+            # twenty pages must not hit the provider window mid-run.
+            config=self.config,
             # The session budget is built further down; the tool reads it
             # lazily and charges the child's steps and dollars back into it
             # (spec §9: a delegation cannot multiply the ceiling).
@@ -767,17 +786,9 @@ class AgentMixin(_RunnerBase):
         )
         policy = hitl.policy(
             workspace=workspace,
-            # The operator's effect list still tunes the asking presets; the
-            # free preset never asks, so it keeps its empty set.
-            ask_effects=(
-                None
-                if hitl.name == "free"
-                else frozenset(
-                    ToolEffect(value.strip())
-                    for value in self.config.agent_ask_effects.split(",")
-                    if value.strip()
-                )
-            ),
+            # The operator's effect list still tunes the asking presets; an
+            # unset list keeps the preset's own gates, and free never asks.
+            ask_effects=configured_ask_effects(self.config, hitl.name),
             deny_globs=tuple(
                 item.strip() for item in self.config.agent_deny_globs.split(",") if item.strip()
             ),

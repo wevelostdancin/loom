@@ -30,7 +30,7 @@ for, and the write-shaped tools that declare a read effect).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -279,6 +279,7 @@ class DelegateTool:
         allow_compute: bool = False,
         on_review: Callable[[str], None] | None = None,
         spill: Callable[[str, str], str] | None = None,
+        config: Any | None = None,
     ) -> None:
         self._parent = parent
         self._recon_factory = recon_factory
@@ -306,6 +307,12 @@ class DelegateTool:
         #: the driver, so it passes this seam; without it the child still gets
         #: the provider-side prune (ChatModelDecider), never a dump.
         self._spill = spill
+        #: The deployment config, so a child decider gets the same compaction
+        #: trigger, prune budget and context window as the parent. Without it a
+        #: long research child had no compaction at all and hit the provider
+        #: window mid-sweep -- a delegation that could not finish, not a task
+        #: that was too large.
+        self._config = config
 
     def register(self, registry: ToolRegistry) -> None:
         registry.register(
@@ -351,7 +358,9 @@ class DelegateTool:
     def _run_recon(self, task: str, args: Mapping[str, Any]) -> ToolResult:
         if self._recon_factory is None:
             return ToolResult(ok=False, error="delegate: recon mode is not configured")
-        registry = subagent_registry(self._parent, allow_compute=True)
+        # The preset decides whether a recon child may run the sandboxed REPL:
+        # Explore hands it over, the asking presets keep the read-only core.
+        registry = subagent_registry(self._parent, allow_compute=self._allow_compute)
         if not registry.all():
             return ToolResult(
                 ok=False, error="delegate: no read-only tools are available for a recon run"
@@ -380,6 +389,12 @@ class DelegateTool:
                 budget=budget,
                 should_stop=self._should_stop,
                 spill=self._spill,
+            )
+        except Exception as exc:
+            return ToolResult(
+                ok=False,
+                error_code="delegate_failed",
+                error=f"delegate(recon) could not run: {exc}",
             )
         finally:
             _charge(parent, budget)
@@ -413,6 +428,40 @@ class DelegateTool:
         )
 
     # -- research: the literature/database envelope ------------------------------
+
+    def _child_decider(
+        self,
+        model: Any,
+        *,
+        task: str,
+        tools: Sequence[Mapping[str, Any]],
+        system: str,
+    ) -> ChatModelDecider:
+        """The decider of one delegated child, with the deployment's limits.
+
+        A child runs the same loop as the parent, so it must compact and prune
+        with the same settings: a research sweep that reads twenty pages has to
+        fit the provider window. Without the config the child decider had no
+        compaction trigger at all and the provider call failed mid-run.
+        """
+        options: dict[str, Any] = {}
+        config = self._config
+        if config is not None:
+            options = {
+                "compact_tokens": int(config.agent_compact_tokens),
+                "compact_tail_tokens": int(config.agent_compact_tail_tokens),
+                "prune_tool_chars": int(config.agent_prune_tool_chars),
+                "config": config,
+            }
+        return ChatModelDecider(
+            model,
+            task=task,
+            tools=tools,
+            system=system,
+            cost_of=self._cost_of,
+            on_usage=self._on_usage,
+            **options,
+        )
 
     def _run_research(self, task: str, args: Mapping[str, Any]) -> ToolResult:
         if self._depth >= MAX_DEPTH:
@@ -448,22 +497,29 @@ class DelegateTool:
             return ToolResult(
                 ok=False, error="delegate: no read-only tools are available to delegate"
             )
-        decider = ChatModelDecider(
-            self._model_factory(),
-            task=task,
-            tools=child.specs(),
-            system=RESEARCH_SYSTEM,
-            cost_of=self._cost_of,
-            on_usage=self._on_usage,
-        )
         parent = self._budget_source() if self._budget_source is not None else None
         try:
+            # A model that cannot be built (a bad provider config, a missing
+            # key) is a delegation that never started: report it, never let it
+            # escape as an unhandled crash of the parent turn.
+            decider = self._child_decider(
+                self._model_factory(),
+                task=task,
+                tools=child.specs(),
+                system=RESEARCH_SYSTEM,
+            )
             run = run_loop(
                 decide=decider.decide,
                 registry=child,
                 budget=budget,
                 should_stop=self._should_stop,
                 spill=self._spill,
+            )
+        except Exception as exc:
+            return ToolResult(
+                ok=False,
+                error_code="delegate_failed",
+                error=f"delegate(research) could not run: {exc}",
             )
         finally:
             # The child's usage is the session's usage: a delegation must not
@@ -515,22 +571,26 @@ class DelegateTool:
         )
         if not child.all():
             return ToolResult(ok=False, error="delegate: no tools are available to the critic")
-        decider = ChatModelDecider(
-            self._model_factory(),
-            task=task,
-            tools=child.specs(),
-            system=CRITIC_SYSTEM,
-            cost_of=self._cost_of,
-            on_usage=self._on_usage,
-        )
         parent = self._budget_source() if self._budget_source is not None else None
         try:
+            decider = self._child_decider(
+                self._model_factory(),
+                task=task,
+                tools=child.specs(),
+                system=CRITIC_SYSTEM,
+            )
             run = run_loop(
                 decide=decider.decide,
                 registry=child,
                 budget=budget,
                 should_stop=self._should_stop,
                 spill=self._spill,
+            )
+        except Exception as exc:
+            return ToolResult(
+                ok=False,
+                error_code="delegate_failed",
+                error=f"delegate(critic) could not run: {exc}",
             )
         finally:
             _charge(parent, budget)
@@ -608,4 +668,5 @@ class DelegateTool:
             allow_compute=self._allow_compute,
             on_review=self._on_review,
             spill=self._spill,
+            config=self._config,
         )
