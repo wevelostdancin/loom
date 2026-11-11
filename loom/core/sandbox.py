@@ -301,7 +301,11 @@ class SandboxedPython:
         os.close(response_w)
         self._command_fd = command_w
         self._response_fd = response_r
-        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._lines = queue.Queue()
+        self._buffer = b""
+        self._reader = threading.Thread(
+            target=self._read_loop, args=(response_r, self._lines), daemon=True
+        )
         self._reader.start()
         try:
             ready = self._read_line(timeout_s=READY_TIMEOUT_S)
@@ -346,21 +350,28 @@ class SandboxedPython:
             self.close()
             raise SandboxStartError("sandbox worker sent an unexpected message before the preload")
 
-    def _read_loop(self) -> None:
-        assert self._response_fd is not None
+    def _read_loop(self, fd: int, lines: queue.Queue[bytes | None]) -> None:
+        """Read newline-delimited responses from one worker's pipe.
+
+        The descriptor and the queue are arguments rather than attributes on
+        purpose: close() installs a fresh queue for the next worker while this
+        thread may still be blocked in read(), and a stale thread must never be
+        able to hand a false EOF to the worker that replaced it.
+        """
+        buffer = b""
         while True:
             try:
-                chunk = os.read(self._response_fd, 65536)
+                chunk = os.read(fd, 65536)
             except OSError:
-                self._lines.put(None)
+                lines.put(None)
                 return
             if not chunk:
-                self._lines.put(None)
+                lines.put(None)
                 return
-            self._buffer += chunk
-            while b"\n" in self._buffer:
-                line, self._buffer = self._buffer.split(b"\n", 1)
-                self._lines.put(line)
+            buffer += chunk
+            while b"\n" in buffer:
+                line, buffer = buffer.split(b"\n", 1)
+                lines.put(line)
 
     def _read_line(self, timeout_s: float) -> bytes | None:
         try:
@@ -422,18 +433,24 @@ class SandboxedPython:
             with contextlib.suppress(OSError):
                 os.close(self._command_fd)
             self._command_fd = None
-        if self._response_fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(self._response_fd)
-            self._response_fd = None
-        if self._reader is not None:
-            self._reader.join(timeout=1.0)
-            self._reader = None
+        # Let the worker exit (or kill it) before closing the pipe it writes to.
+        # Closing a descriptor another thread is blocked in read() on is
+        # undefined on Linux: the thread can wake with EBADF and report a false
+        # EOF to the worker that replaces this one.
         if process is not None:
             try:
                 process.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 self._kill(process)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=2.0)
+        if self._reader is not None:
+            self._reader.join(timeout=2.0)
+            self._reader = None
+        if self._response_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self._response_fd)
+            self._response_fd = None
         self._lines = queue.Queue()
         self._buffer = b""
         config = self.workspace / ".loom-sandbox.json"

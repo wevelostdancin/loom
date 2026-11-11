@@ -31,7 +31,7 @@ from loom.execution.service import PlanService
 from loom.provenance.finalize import ProvenanceResult
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 TRACE = (
     "task_id\thash\tprocess\ttag\tstatus\t%cpu\tpeak_rss\ttime\n"

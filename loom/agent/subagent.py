@@ -19,6 +19,10 @@ budget and its own transcript, and returns the final answer plus a step count.
 The parent keeps a clean context and a small bill; the durable transcript of
 the session never grows by the delegated reads.
 
+A child cut off by its own budget, its guardrails or its repeat limit did work
+the parent paid for: such a run returns the last observations it gathered,
+loudly labelled partial, instead of a bare "stopped" line with nothing in it.
+
 The recon subset carries a deny-list for the tools a delegated run must never
 reach (compute, another delegation, an operator question nobody is waiting
 for, and the write-shaped tools that declare a read effect).
@@ -26,14 +30,18 @@ for, and the write-shaped tools that declare a read effect).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+import itertools
+import json
+import logging
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from pydantic import Field
 
 from loom.agent.budget import Budget, BudgetExceeded
-from loom.agent.loop import AgentRun, AgentStop, ModelDecision, run_loop
+from loom.agent.loop import PROMPT_PREFIX, AgentRun, AgentStop, ModelDecision, run_loop
 from loom.agent.model import ChatModelDecider
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.agent.tools.research import (
@@ -46,12 +54,17 @@ from loom.agent.tools.research import (
     critic_registry,
     research_registry,
 )
+from loom.agent.transcript import ROLES, SYSTEM, USER, TranscriptEntry, pending_calls
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "FORBIDDEN_TOOLS",
+    "PARTIAL_STOPS",
     "DelegateArgs",
     "DelegateTool",
     "SubagentResult",
+    "partial_report",
     "run_subagent",
     "subagent_registry",
 ]
@@ -85,6 +98,25 @@ RECON_COMPUTE_TOOLS = frozenset({"run_python"})
 #: Characters of the delegated answer kept in the parent observation.
 MAX_ANSWER_CHARS = 8_000
 
+#: Stops that mean "cut off", not "failed": the child gathered evidence and the
+#: parent gets it, labelled partial. An error or a cancellation stays a plain
+#: failure -- there is nothing to hand over.
+PARTIAL_STOPS = frozenset({AgentStop.BUDGET, AgentStop.NO_PROGRESS, AgentStop.LOOP})
+
+#: A partial result carries the last observations, each clipped: enough for the
+#: parent to act on, never the whole child transcript.
+PARTIAL_OBSERVATIONS = 5
+PARTIAL_OBSERVATION_CHARS = 400
+
+#: The one session fact the saved delegate transcripts live under: no second
+#: database and no workspace file, just bounded session state.
+DELEGATE_HISTORY_FACT = "delegate_histories"
+#: At most this many child transcripts are kept per session; the oldest goes.
+MAX_SAVED_DELEGATES = 3
+#: One stored transcript is capped by row count and serialized size.
+MAX_HISTORY_ENTRIES = 200
+MAX_HISTORY_CHARS = 400_000
+
 
 @dataclass(frozen=True)
 class SubagentResult:
@@ -95,6 +127,241 @@ class SubagentResult:
     steps: int
     stop: str
     error: str | None = None
+    #: The run was cut off (budget, guardrails, repeat limit), not failed: the
+    #: findings below are what it gathered before the stop.
+    partial: bool = False
+    #: The bounded excerpt a partial result carries (empty for a clean answer).
+    findings: str = ""
+
+
+def _stamping_sink(start: int = 1) -> Callable[[Sequence[TranscriptEntry]], None]:
+    """Give an in-memory child transcript the seqs compaction must be able to name.
+
+    The durable session transcript gets its seq from the store; a delegated
+    child has no store row, so every entry would carry seq 0 and compaction
+    would refuse the range ("a transcript without durable seqs cannot record a
+    covered range"). A monotonic counter keeps the same invariant for the
+    child's provider view without pretending those seqs are durable.
+
+    A continued child starts above the seqs already in its loaded history:
+    restarting at 1 would make two rows share one seq and compaction could not
+    name a covered range at all.
+    """
+    counter = itertools.count(start)
+
+    def sink(group: Sequence[TranscriptEntry]) -> None:
+        for entry in group:
+            if not entry.seq:
+                object.__setattr__(entry, "seq", next(counter))
+
+    return sink
+
+
+def _new_delegate_id(mode: str) -> str:
+    """A session-unique id a later delegate(continue_id=...) can name.
+
+    The mode prefix is deliberate: a recon id is recognisable without a stored
+    history, so continuing one is refused as "recon" rather than "unknown".
+    """
+    return f"{mode}-{uuid.uuid4().hex[:12]}"
+
+
+def _entry_to_dict(entry: TranscriptEntry) -> dict[str, Any]:
+    """One transcript row as the JSON-safe mapping the session fact stores."""
+    return {
+        "role": entry.role,
+        "content": entry.content,
+        "tool_call_id": entry.tool_call_id,
+        "tool_calls": [dict(call) for call in entry.tool_calls],
+        "seq": entry.seq,
+    }
+
+
+def _entry_from_dict(raw: Any) -> TranscriptEntry | None:
+    """The inverse of _entry_to_dict; None when the stored row is not one."""
+    if not isinstance(raw, Mapping):
+        return None
+    role = raw.get("role")
+    content = raw.get("content")
+    tool_call_id = raw.get("tool_call_id")
+    tool_calls = raw.get("tool_calls") or []
+    seq = raw.get("seq") or 0
+    if not isinstance(role, str) or role not in ROLES:
+        return None
+    if not isinstance(content, str):
+        return None
+    if tool_call_id is not None and not isinstance(tool_call_id, str):
+        return None
+    if not isinstance(tool_calls, list) or not isinstance(seq, int):
+        return None
+    calls: list[dict[str, Any]] = []
+    for call in tool_calls:
+        if not isinstance(call, Mapping):
+            return None
+        call_id = call.get("id")
+        if not isinstance(call_id, str) or not call_id:
+            return None
+        calls.append(
+            {
+                "id": call_id,
+                "name": str(call.get("name") or ""),
+                "args": dict(call.get("args") or {}),
+            }
+        )
+    try:
+        return TranscriptEntry(
+            role=role,
+            content=content,
+            tool_call_id=tool_call_id,
+            tool_calls=tuple(calls),
+            seq=seq,
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _entries_from_payload(raw: Any) -> list[TranscriptEntry] | None:
+    """Decode a stored transcript; None means the payload is corrupt."""
+    if not isinstance(raw, list):
+        return None
+    entries: list[TranscriptEntry] = []
+    for item in raw:
+        entry = _entry_from_dict(item)
+        if entry is None:
+            return None
+        entries.append(entry)
+    return entries
+
+
+def _entries_chars(entries: Sequence[TranscriptEntry]) -> int:
+    """Serialized size of a transcript, the bound the session fact is held to."""
+    return sum(len(json.dumps(_entry_to_dict(entry), ensure_ascii=False)) for entry in entries)
+
+
+def _trim_entries(entries: Sequence[TranscriptEntry]) -> list[TranscriptEntry]:
+    """Bound one stored transcript without breaking provider validity.
+
+    The oldest complete turns go first; the leading SYSTEM row (if any) and the
+    most recent tail starting at a USER turn are kept, so every tool call that
+    survives still has its answer. A single turn larger than the character cap
+    cannot be cut without losing that pairing, so it is kept whole rather than
+    stored in an invalid shape.
+    """
+    kept = list(entries)
+    while len(kept) > MAX_HISTORY_ENTRIES or _entries_chars(kept) > MAX_HISTORY_CHARS:
+        start = 1 if kept and kept[0].role == SYSTEM else 0
+        cut = next(
+            (index for index in range(start + 1, len(kept)) if kept[index].role == USER),
+            None,
+        )
+        if cut is None:
+            break
+        kept = kept[:start] + kept[cut:]
+    return kept
+
+
+def _continuation_entries(
+    history: Sequence[TranscriptEntry] | None, task: str
+) -> tuple[list[TranscriptEntry], int]:
+    """The decider's starting history and the seq its new rows start at.
+
+    A fresh child gets an empty list: the decider seeds system+task itself and
+    the sink numbers them from 1. A continued child gets the stored rows plus
+    the new task as a USER turn, numbered above every stored seq so the two
+    histories never collide.
+    """
+    if history is None:
+        return [], 1
+    entries = _trim_entries(history)
+    start_seq = max((entry.seq for entry in entries), default=0) + 1
+    entries.append(TranscriptEntry(role=USER, content=task, seq=start_seq))
+    return entries, start_seq + 1
+
+
+class DelegateHistoryStore:
+    """The session-fact seam the saved child transcripts travel through.
+
+    The driver wires load/save to SessionStore.get_fact/set_fact under one
+    session fact; tests wire them to a dict. There is deliberately no second
+    database and no file in the workspace: a delegated transcript is session
+    state like any other fact.
+    """
+
+    def __init__(self, load: Callable[[], Any], save: Callable[[Any], None]) -> None:
+        self._load = load
+        self._save = save
+
+    def load(self) -> Any:
+        return self._load()
+
+    def save(self, payload: Mapping[str, Any]) -> None:
+        self._save(payload)
+
+
+def _with_delegate_id(result: ToolResult) -> ToolResult:
+    """Put the continuation id into the text the model actually reads.
+
+    ToolResult.data is a journal fact: the provider sees output/error only, so
+    an id that lives solely in data is invisible and the child could never be
+    continued. A recon id is not continuable and stays out of the text.
+    """
+    delegate_id = result.data.get("delegate_id") if isinstance(result.data, dict) else None
+    if not isinstance(delegate_id, str) or not delegate_id or delegate_id.startswith("recon-"):
+        return result
+    note = (
+        "\n[delegate_id: "
+        f"{delegate_id} — pass it back as continue_id with the same mode "
+        "to resume this child from its transcript]"
+    )
+    if result.ok:
+        return replace(result, output=f"{result.output or result.summary}{note}")
+    return replace(result, error=f"{result.error or result.summary or ''}{note}")
+
+
+def _clip(text: str, limit: int) -> str:
+    """One observation, stripped and cut on a character boundary."""
+    body = text.strip()
+    return body if len(body) <= limit else body[:limit].rstrip() + "…"
+
+
+def partial_report(run: AgentRun) -> tuple[str, str]:
+    """The loud partial-result message and the bare findings it carries.
+
+    A stop is not a reason to hide what the child already read: the parent paid
+    for those observations and can still reason over them. The message names the
+    stop, the step count and the last observations (each clipped); a run that
+    gathered nothing says that explicitly instead of looking like an empty
+    success.
+
+    Args:
+        run: The child loop's outcome (observations, steps, stop, reason).
+
+    Returns:
+        (message, findings): the message is what the parent model reads, the
+        findings are the same evidence without the header.
+    """
+    header = (
+        "⚠ ЧАСТИЧНЫЙ РЕЗУЛЬТАТ: делегированный прогон остановлен "
+        f"({run.stop.value}: {run.reason or 'причина не указана'})"
+    )
+    # Loop steering (the no-progress nudge, guardrail warnings) rides in the
+    # observations but is not evidence: the parent gets what the tools returned.
+    observations = [
+        _clip(text, PARTIAL_OBSERVATION_CHARS)
+        for text in run.observations
+        if text.strip() and not text.startswith(PROMPT_PREFIX)
+    ]
+    if not observations:
+        findings = "наблюдений нет: прогон не успел собрать ни одного результата"
+        return f"{header}\nшагов: {run.steps}\n{findings}", findings
+    tail = observations[-PARTIAL_OBSERVATIONS:]
+    findings = "\n".join(f"- {text}" for text in tail)
+    message = (
+        f"{header}\n"
+        f"шагов: {run.steps}; последние наблюдения ({len(tail)} из {len(observations)}):\n"
+        f"{findings}"
+    )
+    return message, findings
 
 
 def subagent_registry(parent: ToolRegistry, *, allow_compute: bool = True) -> ToolRegistry:
@@ -124,6 +391,7 @@ def run_subagent(
     max_steps: int = 8,
     budget: Budget | None = None,
     should_stop: Callable[[], bool] | None = None,
+    spill: Callable[[str, str], str] | None = None,
 ) -> SubagentResult:
     """Run one delegated loop to its answer and map it to a result.
 
@@ -132,25 +400,36 @@ def run_subagent(
     is derived FROM the parent: the caller passes a child budget holding the
     remaining steps, the remaining dollars and the same wall-clock deadline.
     should_stop is the parent's cancellation: a delegated run must not outlive
-    the session that started it.
+    the session that started it. spill writes an oversized tool output into the
+    session workspace and returns the reference the child reads; the workspace
+    belongs to the driver, so a run that receives none keeps the provider-side
+    prune only.
     """
     run: AgentRun = run_loop(
         decide=decide,
         registry=registry,
         budget=budget or Budget(max_steps=max(1, min(int(max_steps), MAX_STEPS_CAP))),
         should_stop=should_stop,
+        spill=spill,
     )
     final = (run.final or "").strip()
     if len(final) > MAX_ANSWER_CHARS:
         # A silently shortened report reads as a complete one.
         final = final[:MAX_ANSWER_CHARS] + "\n[… truncated]"
     ok = run.stop is AgentStop.FINAL and bool(final)
+    partial = not ok and run.stop in PARTIAL_STOPS
+    message = run.reason or "the delegated run produced no answer"
+    findings = ""
+    if partial:
+        message, findings = partial_report(run)
     return SubagentResult(
         ok=ok,
         final=final or None,
         steps=run.steps,
         stop=run.stop.value,
-        error=None if ok else (run.reason or "the delegated run produced no answer"),
+        error=None if ok else message,
+        partial=partial,
+        findings=findings,
     )
 
 
@@ -163,6 +442,9 @@ class DelegateArgs(ToolArgs):
     mode: Literal["recon", "research", "critic"]
     #: research/critic only: narrow the child registry to these tool names.
     sources: list[str] | None = None
+    #: A saved research/critic delegate id: resume that child with this task as
+    #: a new USER turn instead of starting from zero.
+    continue_id: str = ""
     #: The model may ask for a longer run, but never an unbounded one: an
     #: argument without a ceiling lets a delegation spend the whole session.
     max_steps: int = Field(default=8, ge=1, le=24)
@@ -199,6 +481,9 @@ class DelegateTool:
         depth: int = 0,
         allow_compute: bool = False,
         on_review: Callable[[str], None] | None = None,
+        spill: Callable[[str, str], str] | None = None,
+        config: Any | None = None,
+        history_store: DelegateHistoryStore | None = None,
     ) -> None:
         self._parent = parent
         self._recon_factory = recon_factory
@@ -221,6 +506,21 @@ class DelegateTool:
         #: session's critic_review fact, which is what the goal driver checks
         #: before it lets an investigation close.
         self._on_review = on_review
+        #: Writes one oversized tool output into the session workspace and
+        #: returns the reference the child can read. The workspace belongs to
+        #: the driver, so it passes this seam; without it the child still gets
+        #: the provider-side prune (ChatModelDecider), never a dump.
+        self._spill = spill
+        #: The deployment config, so a child decider gets the same compaction
+        #: trigger, prune budget and context window as the parent. Without it a
+        #: long research child had no compaction at all and hit the provider
+        #: window mid-sweep -- a delegation that could not finish, not a task
+        #: that was too large.
+        self._config = config
+        #: Where the saved child transcripts live. The driver wires it to one
+        #: session fact; without it a run still answers, it just cannot be
+        #: continued.
+        self._history_store = history_store
 
     def register(self, registry: ToolRegistry) -> None:
         registry.register(
@@ -233,7 +533,9 @@ class DelegateTool:
                     'literature/database sweep; mode="critic" is a cold-context '
                     "statistical review of a claim, its code and its numbers. The "
                     "child's raw tool traffic never enters this conversation; it "
-                    "cannot run plans, write files or ask the operator."
+                    "cannot run plans, write files or ask the operator. Every result "
+                    "carries data.delegate_id; pass it back as continue_id with the "
+                    "same mode to resume that child from its saved transcript."
                 ),
                 # A delegation reads data and returns text: it never mutates the
                 # workspace, and it must not run in parallel with a mutating call.
@@ -249,12 +551,21 @@ class DelegateTool:
         if not task:
             return ToolResult(ok=False, error="delegate: task is required")
         mode = str(args.get("mode") or "")
+        continue_id = str(args.get("continue_id") or "").strip()
+        if continue_id:
+            if mode not in {"recon", "research", "critic"}:
+                return ToolResult(
+                    ok=False,
+                    error='delegate: mode must be "recon", "research" or "critic"',
+                    error_code="invalid_mode",
+                )
+            return self._continue(task, mode, continue_id, args)
         if mode == "recon":
             return self._run_recon(task, args)
         if mode == "research":
-            return self._run_research(task, args)
+            return _with_delegate_id(self._run_research(task, args))
         if mode == "critic":
-            return self._run_critic(task, args)
+            return _with_delegate_id(self._run_critic(task, args))
         return ToolResult(
             ok=False,
             error='delegate: mode must be "recon", "research" or "critic"',
@@ -266,7 +577,9 @@ class DelegateTool:
     def _run_recon(self, task: str, args: Mapping[str, Any]) -> ToolResult:
         if self._recon_factory is None:
             return ToolResult(ok=False, error="delegate: recon mode is not configured")
-        registry = subagent_registry(self._parent, allow_compute=True)
+        # The preset decides whether a recon child may run the sandboxed REPL:
+        # Explore hands it over, the asking presets keep the read-only core.
+        registry = subagent_registry(self._parent, allow_compute=self._allow_compute)
         if not registry.all():
             return ToolResult(
                 ok=False, error="delegate: no read-only tools are available for a recon run"
@@ -286,6 +599,7 @@ class DelegateTool:
                 error_code="budget_exhausted",
                 error=f"delegate refused: {exc.reason}",
             )
+        delegate_id = _new_delegate_id("recon")
         parent = self._budget_source() if self._budget_source is not None else None
         try:
             result = run_subagent(
@@ -294,26 +608,111 @@ class DelegateTool:
                 max_steps=max_steps,
                 budget=budget,
                 should_stop=self._should_stop,
+                spill=self._spill,
+            )
+        except Exception as exc:
+            return ToolResult(
+                ok=False,
+                error_code="delegate_failed",
+                error=f"delegate(recon) could not run: {exc}",
             )
         finally:
             _charge(parent, budget)
         summary = f"delegate(recon): {result.steps} step(s), {result.stop}"
         if not result.ok:
+            if result.partial:
+                # The child read things before it was cut off: hand them over,
+                # loudly labelled partial, instead of a bare stop line.
+                return ToolResult(
+                    ok=False,
+                    output=result.findings,
+                    error=result.error,
+                    summary=summary + " (partial)",
+                    data={
+                        "partial": True,
+                        "steps": result.steps,
+                        "stop": result.stop,
+                        "mode": "recon",
+                        "delegate_id": delegate_id,
+                    },
+                )
             return ToolResult(
                 ok=False,
                 error=result.error or "the delegated run failed",
                 summary=summary,
+                data={
+                    "steps": result.steps,
+                    "stop": result.stop,
+                    "mode": "recon",
+                    "delegate_id": delegate_id,
+                },
             )
         return ToolResult(
             ok=True,
             output=result.final or "",
             summary=summary,
-            data={"steps": result.steps, "stop": result.stop, "mode": "recon"},
+            data={
+                "steps": result.steps,
+                "stop": result.stop,
+                "mode": "recon",
+                "delegate_id": delegate_id,
+            },
         )
 
     # -- research: the literature/database envelope ------------------------------
 
-    def _run_research(self, task: str, args: Mapping[str, Any]) -> ToolResult:
+    def _child_decider(
+        self,
+        model: Any,
+        *,
+        task: str,
+        tools: Sequence[Mapping[str, Any]],
+        system: str,
+        transcript: Sequence[TranscriptEntry] | None = None,
+        start_seq: int = 1,
+    ) -> ChatModelDecider:
+        """The decider of one delegated child, with the deployment's limits.
+
+        A child runs the same loop as the parent, so it must compact and prune
+        with the same settings: a research sweep that reads twenty pages has to
+        fit the provider window. Without the config the child decider had no
+        compaction trigger at all and the provider call failed mid-run.
+
+        A fresh child gets no transcript (the decider seeds system+task and the
+        sink numbers them from 1). A continued child gets its stored history and
+        a counter above every stored seq, so the two never collide.
+        """
+        options: dict[str, Any] = {}
+        config = self._config
+        if config is not None:
+            options = {
+                "compact_tokens": int(config.agent_compact_tokens),
+                "compact_tail_tokens": int(config.agent_compact_tail_tokens),
+                "prune_tool_chars": int(config.agent_prune_tool_chars),
+                "config": config,
+            }
+        return ChatModelDecider(
+            model,
+            task=task,
+            tools=tools,
+            system=system,
+            cost_of=self._cost_of,
+            on_usage=self._on_usage,
+            transcript=transcript if transcript is not None else (),
+            # No store row backs this transcript, so the sink stamps synthetic
+            # seqs: without them compaction refuses to name the range it covers.
+            on_message=_stamping_sink(start_seq),
+            **options,
+        )
+
+    def _run_research(
+        self,
+        task: str,
+        args: Mapping[str, Any],
+        *,
+        history: Sequence[TranscriptEntry] | None = None,
+        delegate_id: str | None = None,
+    ) -> ToolResult:
         if self._depth >= MAX_DEPTH:
             return ToolResult(
                 ok=False,
@@ -347,42 +746,65 @@ class DelegateTool:
             return ToolResult(
                 ok=False, error="delegate: no read-only tools are available to delegate"
             )
-        decider = ChatModelDecider(
-            self._model_factory(),
-            task=task,
-            tools=child.specs(),
-            system=RESEARCH_SYSTEM,
-            cost_of=self._cost_of,
-            on_usage=self._on_usage,
-        )
+        delegate_id = delegate_id or _new_delegate_id("research")
+        entries, start_seq = _continuation_entries(history, task)
         parent = self._budget_source() if self._budget_source is not None else None
         try:
+            # A model that cannot be built (a bad provider config, a missing
+            # key) is a delegation that never started: report it, never let it
+            # escape as an unhandled crash of the parent turn.
+            decider = self._child_decider(
+                self._model_factory(),
+                task=task,
+                tools=child.specs(),
+                system=RESEARCH_SYSTEM,
+                transcript=entries,
+                start_seq=start_seq,
+            )
             run = run_loop(
                 decide=decider.decide,
                 registry=child,
                 budget=budget,
                 should_stop=self._should_stop,
+                spill=self._spill,
+            )
+        except Exception as exc:
+            self._remember(delegate_id, "research", entries)
+            return ToolResult(
+                ok=False,
+                error_code="delegate_failed",
+                error=f"delegate(research) could not run: {exc}",
+                data={"delegate_id": delegate_id},
             )
         finally:
             # The child's usage is the session's usage: a delegation must not
             # hand the parent a fresh ceiling (spec §9).
             _charge(parent, budget)
+        self._remember(delegate_id, "research", entries)
         if run.stop.value != "final" or not run.final:
-            return ToolResult(
-                ok=False,
-                error=f"delegate stopped: {run.stop.value} ({run.reason})",
-                data={"steps": run.steps},
-            )
+            return self._stopped(run, mode="research", label="delegate", delegate_id=delegate_id)
         return ToolResult(
             ok=True,
             output=run.final,
             summary=f"delegate(research): {run.steps} steps",
-            data={"steps": run.steps, "tools": sorted(child.all()), "mode": "research"},
+            data={
+                "steps": run.steps,
+                "tools": sorted(child.all()),
+                "mode": "research",
+                "delegate_id": delegate_id,
+            },
         )
 
     # -- critic: a cold-context statistical review --------------------------------
 
-    def _run_critic(self, task: str, args: Mapping[str, Any]) -> ToolResult:
+    def _run_critic(
+        self,
+        task: str,
+        args: Mapping[str, Any],
+        *,
+        history: Sequence[TranscriptEntry] | None = None,
+        delegate_id: str | None = None,
+    ) -> ToolResult:
         """One independent review: same loop, a reviewer's envelope and prompt.
 
         The critic is a fresh child with no parent history, so it cannot be
@@ -417,29 +839,39 @@ class DelegateTool:
         )
         if not child.all():
             return ToolResult(ok=False, error="delegate: no tools are available to the critic")
-        decider = ChatModelDecider(
-            self._model_factory(),
-            task=task,
-            tools=child.specs(),
-            system=CRITIC_SYSTEM,
-            cost_of=self._cost_of,
-            on_usage=self._on_usage,
-        )
+        delegate_id = delegate_id or _new_delegate_id("critic")
+        entries, start_seq = _continuation_entries(history, task)
         parent = self._budget_source() if self._budget_source is not None else None
         try:
+            decider = self._child_decider(
+                self._model_factory(),
+                task=task,
+                tools=child.specs(),
+                system=CRITIC_SYSTEM,
+                transcript=entries,
+                start_seq=start_seq,
+            )
             run = run_loop(
                 decide=decider.decide,
                 registry=child,
                 budget=budget,
                 should_stop=self._should_stop,
+                spill=self._spill,
+            )
+        except Exception as exc:
+            self._remember(delegate_id, "critic", entries)
+            return ToolResult(
+                ok=False,
+                error_code="delegate_failed",
+                error=f"delegate(critic) could not run: {exc}",
+                data={"delegate_id": delegate_id},
             )
         finally:
             _charge(parent, budget)
+        self._remember(delegate_id, "critic", entries)
         if run.stop.value != "final" or not run.final:
-            return ToolResult(
-                ok=False,
-                error=f"delegate(critic) stopped: {run.stop.value} ({run.reason})",
-                data={"steps": run.steps},
+            return self._stopped(
+                run, mode="critic", label="delegate(critic)", delegate_id=delegate_id
             )
         if self._on_review is not None:
             self._on_review(run.final)
@@ -447,7 +879,174 @@ class DelegateTool:
             ok=True,
             output=run.final,
             summary=f"delegate(critic): {run.steps} steps",
-            data={"steps": run.steps, "mode": "critic", "tools": sorted(child.all())},
+            data={
+                "steps": run.steps,
+                "mode": "critic",
+                "tools": sorted(child.all()),
+                "delegate_id": delegate_id,
+            },
+        )
+
+    # -- saved child transcripts: continuation -----------------------------------
+
+    def _histories(self) -> list[Mapping[str, Any]]:
+        """The saved transcripts of this session, oldest first (never raises)."""
+        store = self._history_store
+        if store is None:
+            return []
+        try:
+            payload = store.load()
+        except Exception:
+            logger.exception("delegate: saved transcripts could not be read")
+            return []
+        if not isinstance(payload, Mapping):
+            return []
+        histories = payload.get("histories")
+        if not isinstance(histories, list):
+            return []
+        return [item for item in histories if isinstance(item, Mapping)]
+
+    def _remember(self, delegate_id: str, mode: str, entries: Sequence[TranscriptEntry]) -> bool:
+        """Save one child transcript, bounded and with the oldest evicted.
+
+        A store that fails costs the continuation, never the answer: the caller
+        has already run the child, and a session-fact write is not worth an
+        exception in the parent turn.
+        """
+        store = self._history_store
+        if store is None or not entries:
+            return False
+        try:
+            record = {
+                "delegate_id": delegate_id,
+                "mode": mode,
+                "entries": [_entry_to_dict(entry) for entry in _trim_entries(entries)],
+            }
+            histories = [
+                item for item in self._histories() if item.get("delegate_id") != delegate_id
+            ]
+            histories.append(record)
+            while len(histories) > MAX_SAVED_DELEGATES:
+                histories.pop(0)
+            store.save({"version": 1, "histories": histories})
+        except Exception:
+            logger.exception("delegate: transcript %s was not saved", delegate_id)
+            return False
+        return True
+
+    def _continue(
+        self, task: str, mode: str, continue_id: str, args: Mapping[str, Any]
+    ) -> ToolResult:
+        """Resume a saved research/critic child with the new task as a USER turn.
+
+        Every refusal is explicit and happens before a model call: an unknown id,
+        a recon id (recon keeps no transcript), a mode that does not match the
+        stored one, a corrupt payload, or a history that ends with unanswered
+        tool calls. Continuing any of those would mean guessing what the child
+        had already done.
+        """
+        if continue_id.startswith("recon-"):
+            return ToolResult(
+                ok=False,
+                error_code="not_continuable",
+                error="delegate: recon runs keep no saved transcript; start a new recon task",
+                data={"delegate_id": continue_id},
+            )
+        record = next(
+            (item for item in self._histories() if item.get("delegate_id") == continue_id),
+            None,
+        )
+        if record is None:
+            return ToolResult(
+                ok=False,
+                error_code="unknown_delegate",
+                error=f"delegate: no saved transcript for continue_id {continue_id!r}",
+                data={"delegate_id": continue_id},
+            )
+        stored_mode = str(record.get("mode") or "")
+        if stored_mode != mode:
+            return ToolResult(
+                ok=False,
+                error_code="mode_mismatch",
+                error=(
+                    f"delegate: {continue_id!r} is a {stored_mode!r} run; "
+                    f"continue it with mode={stored_mode!r}"
+                ),
+                data={"delegate_id": continue_id, "mode": stored_mode},
+            )
+        stored = _entries_from_payload(record.get("entries"))
+        if stored is None:
+            return ToolResult(
+                ok=False,
+                error_code="invalid_history",
+                error=f"delegate: the saved transcript {continue_id!r} is unreadable",
+                data={"delegate_id": continue_id},
+            )
+        try:
+            pending = pending_calls(stored)
+        except Exception as exc:
+            return ToolResult(
+                ok=False,
+                error_code="invalid_history",
+                error=f"delegate: the saved transcript {continue_id!r} is invalid: {exc}",
+                data={"delegate_id": continue_id},
+            )
+        if pending:
+            names = ", ".join(f"{call.name} ({call.call_id})" for call in pending)
+            return ToolResult(
+                ok=False,
+                error_code="pending_calls",
+                error=(
+                    f"delegate: the saved transcript {continue_id!r} ends with unanswered "
+                    f"tool calls: {names}; refusing to continue from an invalid history"
+                ),
+                data={
+                    "delegate_id": continue_id,
+                    "pending": [call.call_id for call in pending],
+                },
+            )
+        if mode == "research":
+            return _with_delegate_id(
+                self._run_research(task, args, history=stored, delegate_id=continue_id)
+            )
+        return _with_delegate_id(
+            self._run_critic(task, args, history=stored, delegate_id=continue_id)
+        )
+
+    def _stopped(
+        self, run: AgentRun, *, mode: str, label: str, delegate_id: str | None = None
+    ) -> ToolResult:
+        """A run with no final answer: partial evidence when it was cut off.
+
+        Budget, no-progress and repeat stops are not failures of the work: the
+        child read pages, tables and files before it ran out. The parent gets
+        them as a bounded excerpt, with the stop and the step count, and the
+        result stays ok=False so nobody reads a truncated run as a success.
+        """
+        if run.stop in PARTIAL_STOPS:
+            message, findings = partial_report(run)
+            return ToolResult(
+                ok=False,
+                output=findings,
+                error=message,
+                summary=f"{label}({mode}): {run.steps} step(s), {run.stop.value} (partial)",
+                data={
+                    "partial": True,
+                    "steps": run.steps,
+                    "stop": run.stop.value,
+                    "mode": mode,
+                    "delegate_id": delegate_id,
+                },
+            )
+        return ToolResult(
+            ok=False,
+            error=f"{label} stopped: {run.stop.value} ({run.reason})",
+            data={
+                "steps": run.steps,
+                "stop": run.stop.value,
+                "mode": mode,
+                "delegate_id": delegate_id,
+            },
         )
 
     def _nested_registrar(
@@ -484,4 +1083,7 @@ class DelegateTool:
             depth=self._depth + 1,
             allow_compute=self._allow_compute,
             on_review=self._on_review,
+            spill=self._spill,
+            config=self._config,
+            history_store=self._history_store,
         )

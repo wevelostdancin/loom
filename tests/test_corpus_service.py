@@ -16,7 +16,7 @@ import pytest
 from loom.corpus.models import Algorithm, Claim, ExperimentNote, ValidationError
 from loom.corpus.service import attach_algorithm, attach_claim, attach_experiment_note
 from loom.corpus.store import SqliteCorpusStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 @pytest.fixture()

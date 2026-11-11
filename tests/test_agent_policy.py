@@ -217,6 +217,13 @@ READ_ONLY_SHELL_COMMANDS = (
     "samtools view reads.bam",
     "bcftools stats calls.vcf",
     "seqkit stats reads.fq",
+    # A pipeline of plain readers is still a read: counting the session's own
+    # observations must not ask the operator (the rice OsNAC9 session hit this).
+    "grep -c x file | wc -l",
+    "ls .loom/observations | head",
+    "ls | wc -l",
+    "ls && pwd",
+    "samtools view reads.bam | head -n 5",
 )
 #: Commands the classifier must keep asking about: each one can write, execute
 #: or hide a command behind an expansion or an option.
@@ -277,12 +284,20 @@ SHELL_COMMANDS_THAT_MUST_ASK = (
     "tree -o out.txt",
     "file -C",
     "date -s '2020-01-01'",
-    # A pipeline or a list is not one reader: every stage would have to be
-    # proven, and this classifier deliberately does not try.
-    "ls | wc -l",
+    # A pipeline is a read only when every stage is one: one writer or one
+    # unknown stage is enough to ask.
+    "grep x f | tee out",
+    "cat f > out",
+    "echo hi | sh",
     "cat data.tsv | sort | uniq -c | head",
-    "ls && pwd",
+    "ls | rm x",
+    "ls && mkdir build",
     "ls; pwd",
+    # A list operator that is not a pipe or an and-list stays unprovable.
+    "ls || pwd",
+    "ls |& pwd",
+    "ls &",
+    "ls |",
     # Unknown command.
     "echo hi",
     "some-unknown-binary --flag",
@@ -320,7 +335,14 @@ def test_shell_off_still_denies_a_read_only_command(tmp_path: Path) -> None:
 def test_a_read_only_stage_does_not_soften_a_hardline_floor(tmp_path: Path) -> None:
     policy = EffectPolicy(workspace=tmp_path, shell_mode="ask")
 
-    for command in ("ls; rm -rf /", "find / -delete", "ls | cat > /dev/sda"):
+    for command in (
+        "ls; rm -rf /",
+        "find / -delete",
+        "ls | cat > /dev/sda",
+        # A hardline wipe behind a pipe is still a hardline wipe.
+        "ls | rm -rf /",
+        "cat f | rm -rf /*",
+    ):
         decision = policy.check(_spec(ToolEffect.SHELL), {"command": command})
         assert decision.action is PolicyAction.DENY, command
         assert "hardline" in decision.provenance, command
@@ -409,6 +431,86 @@ def test_the_loop_denies_without_running_the_tool(tmp_path: Path) -> None:
     assert ran == []
     denied = next(row for row in journal if row.get("error_code") == "effect_denied")
     assert "denied by policy" in denied["observation"]
+
+
+def test_a_shell_grant_covers_the_next_command(tmp_path: Path) -> None:
+    """The operator's "session" choice on a bash call must not ask again.
+
+    The grant is stored under the tool name ("bash:workspace"); the policy used
+    to look it up by the effect name ("shell:call"), so every later command
+    raised a new card.
+    """
+    from loom.server.runner_common import _grant_scope
+
+    grants = {_grant_scope("bash", {"command": "mkdir build"})}
+    policy = EffectPolicy(
+        workspace=tmp_path,
+        shell_mode="ask",
+        grants=lambda tool, arguments: _grant_scope(tool, arguments) in grants,
+    )
+
+    first = policy.check(_spec(ToolEffect.SHELL, name="bash"), {"command": "mkdir build"})
+    second = policy.check(_spec(ToolEffect.SHELL, name="bash"), {"command": "make all"})
+
+    assert first.action is PolicyAction.ALLOW
+    assert second.action is PolicyAction.ALLOW
+    assert second.provenance == "granted for this session"
+
+
+def test_a_write_grant_covers_the_next_write_but_not_another_tool(tmp_path: Path) -> None:
+    from loom.server.runner_common import _grant_scope
+
+    grants = {_grant_scope("write_file", {"path": "notes/report.md"})}
+    policy = EffectPolicy(
+        workspace=tmp_path,
+        ask_effects=frozenset({ToolEffect.WRITE}),
+        grants=lambda tool, arguments: _grant_scope(tool, arguments) in grants,
+    )
+
+    granted = policy.check(_spec(ToolEffect.WRITE, name="write_file"), {"path": "notes/report.md"})
+    other = policy.check(_spec(ToolEffect.WRITE, name="skill_write"), {})
+
+    assert granted.action is PolicyAction.ALLOW
+    assert granted.provenance == "granted for this session"
+    assert other.action is PolicyAction.ASK
+
+
+def test_a_download_grant_covers_one_source_only(tmp_path: Path) -> None:
+    from loom.server.runner_common import _grant_scope
+
+    grants = {_grant_scope("download", {"source": "ncbi"})}
+    policy = EffectPolicy(
+        workspace=tmp_path,
+        ask_effects=frozenset({ToolEffect.NETWORK}),
+        grants=lambda tool, arguments: _grant_scope(tool, arguments) in grants,
+    )
+
+    same = policy.check(
+        _spec(ToolEffect.NETWORK, name="download"),
+        {"source": "ncbi", "url": "https://example.org/2"},
+    )
+    elsewhere = policy.check(
+        _spec(ToolEffect.NETWORK, name="download"),
+        {"source": "uniprot", "url": "https://example.org/3"},
+    )
+
+    assert same.action is PolicyAction.ALLOW
+    assert elsewhere.action is PolicyAction.ASK
+
+
+def test_a_grant_never_widens_the_hardline_floor(tmp_path: Path) -> None:
+    from loom.server.runner_common import _grant_scope
+
+    grants = {_grant_scope("bash", {"command": "rm -rf /"})}
+    policy = EffectPolicy(
+        workspace=tmp_path,
+        shell_mode="ask",
+        grants=lambda tool, arguments: _grant_scope(tool, arguments) in grants,
+    )
+
+    decision = policy.check(_spec(ToolEffect.SHELL, name="bash"), {"command": "rm -rf /"})
+
+    assert decision.action is PolicyAction.DENY
 
 
 def test_a_session_grant_skips_only_the_same_call(tmp_path: Path) -> None:

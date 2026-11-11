@@ -85,7 +85,7 @@ class CorpusUpdateHypothesisArgs(ToolArgs):
     """Move a hypothesis to a status, naming the evidence that decided it."""
 
     hypothesis_id: str = Field(min_length=1, max_length=64)
-    status: Literal["open", "supported", "refuted"]
+    status: Literal["open", "supported", "refuted", "blocked"]
     evidence_ids: list[str] = Field(
         default_factory=list,
         max_length=50,
@@ -95,6 +95,14 @@ class CorpusUpdateHypothesisArgs(ToolArgs):
         ),
     )
     note: str = Field(default="", max_length=2000, description="One line: what decided the status.")
+    blocked_reason: str = Field(
+        default="",
+        max_length=2000,
+        description=(
+            "Required for blocked: the decision, access or input only a human can "
+            "provide. A blocked hypothesis carries no statistics."
+        ),
+    )
     statistics: dict[str, Any] | None = Field(
         default=None,
         description=(
@@ -179,15 +187,18 @@ class CorpusTools:
             ToolSpec(
                 name="corpus_update_hypothesis",
                 description=(
-                    "Move a hypothesis to open/supported/refuted. A supported or "
-                    "refuted status REQUIRES evidence_ids (corpus ids experiment_note/"
+                    "Move a hypothesis to open/supported/refuted/blocked. A supported "
+                    "or refuted status REQUIRES evidence_ids (corpus ids experiment_note/"
                     "claim/algorithm, or run ids of this session) AND statistics: "
                     "test, n > 0, effect_size, p_value or padj, confounders_checked "
                     "(non-empty; ['none identified'] allowed) and negative_control. "
                     "The change is refused while any of them is missing or invalid. An "
                     "evidence id that does not exist is refused too, and the evidence "
                     "is linked to the hypothesis, so the conclusion can always be "
-                    "traced back and re-checked."
+                    "traced back and re-checked. A blocked status REQUIRES "
+                    "blocked_reason (the decision or access only a human can provide) "
+                    "and takes no statistics: the hypothesis waits for a human instead "
+                    "of concluding."
                 ),
                 effect=ToolEffect.READ,
                 args_model=CorpusUpdateHypothesisArgs,
@@ -218,6 +229,7 @@ class CorpusTools:
         raw_ids = args.get("evidence_ids")
         evidence_ids = [str(item) for item in raw_ids] if isinstance(raw_ids, list) else []
         note = str(args.get("note") or "").strip() or None
+        blocked_reason = str(args.get("blocked_reason") or "").strip() or None
         raw_statistics = args.get("statistics")
         statistics = dict(raw_statistics) if isinstance(raw_statistics, Mapping) else None
         try:
@@ -228,6 +240,7 @@ class CorpusTools:
                 evidence_ids=evidence_ids,
                 note=note,
                 statistics=statistics,
+                blocked_reason=blocked_reason,
                 session_id=self._session_id,
             )
         except ValidationError as exc:

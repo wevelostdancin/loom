@@ -55,6 +55,13 @@ pipeline_app = typer.Typer(
 )
 app.add_typer(pipeline_app, name="pipeline")
 
+audit_app = typer.Typer(
+    name="audit",
+    help="Verify the tamper-evident audit journal.",
+    no_args_is_help=True,
+)
+app.add_typer(audit_app, name="audit")
+
 app.add_typer(references_app, name="references")
 app.add_typer(provenance_app, name="provenance")
 
@@ -269,7 +276,7 @@ def _execute_analysis(
     """
     from loom.queue.worker import INTERACTIVE_PRIORITY, run_once
     from loom.server.runner_service import SessionRunnerService
-    from loom.server.store import SessionStore
+    from loom.store import SessionStore
 
     # spec.session is a human-readable label; the session_id must be unique per
     # run so re-running the same analysis never resumes an old session (T7.3).
@@ -776,7 +783,7 @@ def worker(
     from loom.queue.worker import worker_loop
     from loom.server.api import configure_json_logging
     from loom.server.runner_service import SessionRunnerService
-    from loom.server.store import SessionStore
+    from loom.store import SessionStore
 
     configure_json_logging()  # T15: one-JSON-per-line logs
     config = LoomConfig()
@@ -906,7 +913,7 @@ def gc(
     """
     from loom.gc import apply as gc_apply
     from loom.gc import apply_envs
-    from loom.server.store import SessionStore
+    from loom.store import SessionStore
 
     if days < 1:
         raise typer.BadParameter("--days must be at least 1", param_hint="--days")
@@ -954,6 +961,76 @@ def gc(
         typer.echo(f"deleted {len(plan['deleted'])} {label}(s), {len(plan['failed'])} failed")
     if plan.get("failed"):
         raise typer.Exit(1)
+
+
+@audit_app.command("verify")
+def audit_verify() -> None:
+    """Verify the HMAC chain of the audit journal.
+
+    The journal is tamper-evident, not tamper-proof: a row changed, removed or
+    inserted without the install key breaks the chain, but an attacker holding
+    both the database and the key file can recompute it. Exits non-zero when the
+    chain is broken or the key is missing, because an unverifiable journal is
+    not a clean one.
+    """
+    from loom.store import SessionStore
+
+    config = LoomConfig()
+    db_path = Path(config.db_path)
+    if not db_path.is_file():
+        typer.echo(f"cannot verify: no database at {db_path}", err=True)
+        raise typer.Exit(code=1)
+    store = SessionStore(config.db_path)
+    try:
+        status = store.verify_audit_chain()
+    finally:
+        store.close()
+    if status.ok:
+        typer.echo(f"ok: {status.reason}")
+        return
+    typer.echo(f"BROKEN: {status.reason}", err=True)
+    if status.broken_at is not None:
+        typer.echo(f"  first bad row: id={status.broken_at}", err=True)
+    if not status.key_present or "is not sealed" in status.reason:
+        typer.echo(
+            "  hint: restore the key file; a journal written before the HMAC chain can"
+            " be accepted once with 'loom audit seal'",
+            err=True,
+        )
+    raise typer.Exit(code=1)
+
+
+@audit_app.command("seal")
+def audit_seal() -> None:
+    """Accept audit rows written before the HMAC chain existed (one-time upgrade).
+
+    Opening a database never seals rows on its own: a journal whose hashes were
+    stripped looks exactly like one written before the chain existed, and the
+    verifier must not invent trust. Run this once after upgrading a deployment
+    that already had audit history. A partly sealed journal is repaired only
+    when its sealed prefix verifies; otherwise the command refuses and names the
+    break.
+    """
+    from loom.store import AuditChainError, AuditKeyError, SessionStore
+
+    config = LoomConfig()
+    db_path = Path(config.db_path)
+    if not db_path.is_file():
+        typer.echo(f"cannot seal: no database at {db_path}", err=True)
+        raise typer.Exit(code=1)
+    store = SessionStore(config.db_path)
+    try:
+        try:
+            sealed = store.seal_audit_journal()
+        except (AuditChainError, AuditKeyError) as exc:
+            typer.echo(f"refused: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+    finally:
+        store.close()
+    if sealed:
+        typer.echo(f"sealed {sealed} audit row(s); run 'loom audit verify' to confirm")
+        return
+    typer.echo("nothing to seal: every audit row already carries a hash")
 
 
 if __name__ == "__main__":  # python -m loom.cli.main

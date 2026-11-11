@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
-from loom.agent.loop import ModelDecision
+from loom.agent.loop import AgentRun, AgentStop, ModelDecision
+from loom.agent.model import ChatModelDecider
 from loom.agent.subagent import (
     FORBIDDEN_TOOLS,
+    MAX_HISTORY_ENTRIES,
+    MAX_SAVED_DELEGATES,
+    PARTIAL_STOPS,
+    DelegateHistoryStore,
     DelegateTool,
+    partial_report,
     run_subagent,
     subagent_registry,
 )
@@ -188,3 +195,485 @@ def test_a_long_answer_is_marked_as_truncated() -> None:
 
     assert result.final is not None
     assert result.final.endswith("[… truncated]")
+
+
+# -- partial results: a cut-off child hands over what it read -----------------
+
+
+class _AlwaysCallingModel:
+    """A child model that never answers: every turn reads the same file."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def bind_tools(self, tools):
+        return self
+
+    def invoke(self, messages):
+        self.calls += 1
+        return SimpleNamespace(
+            content="look",
+            tool_calls=[{"id": f"c{self.calls}", "name": "read_file", "args": {"path": "a"}}],
+            usage_metadata=None,
+        )
+
+
+def _always_reads(observations: list[str]) -> ModelDecision:
+    return ModelDecision(thought="read", tool="read_file", arguments={"path": "a"})
+
+
+def test_a_child_cut_off_by_its_budget_returns_partial_findings() -> None:
+    """The verbatim bug: budget out, 18 steps of work, zero on the way back."""
+    subset = subagent_registry(_parent())
+
+    result = run_subagent(registry=subset, decide=_always_reads, max_steps=2)
+
+    assert result.ok is False
+    assert result.partial is True
+    assert result.stop == "budget"
+    assert result.steps == 2
+    assert result.error is not None
+    assert result.error.startswith(
+        "⚠ ЧАСТИЧНЫЙ РЕЗУЛЬТАТ: делегированный прогон остановлен (budget:"
+    )
+    assert "шагов: 2" in result.error
+    # What the child read travels back, and the excerpt is also in the payload.
+    assert result.error.count("read_file: read_file ok") == 2
+    assert "read_file: read_file ok" in result.findings
+
+
+def test_a_no_progress_stop_returns_partial_findings() -> None:
+    """A stalled child is still a child that read something."""
+    # Distinct failures (not distinct successes): a successful read is progress,
+    # so only a run of failed reads can stall the no-progress ladder.
+    subset = ToolRegistry()
+    subset.register(
+        ToolSpec(
+            name="read_file",
+            description="read_file",
+            effect=ToolEffect.READ,
+            args_model=_Args,
+            run=lambda args: ToolResult(ok=False, error=f"no such file: {args['path']}"),
+        )
+    )
+    counter = {"n": 0}
+
+    def decide(observations: list[str]) -> ModelDecision:
+        counter["n"] += 1
+        return ModelDecision(
+            thought="read", tool="read_file", arguments={"path": f"missing{counter['n']}.txt"}
+        )
+
+    result = run_subagent(registry=subset, decide=decide, max_steps=10)
+
+    assert result.ok is False
+    assert result.partial is True
+    assert result.stop == "no_progress"
+    assert result.error is not None and result.error.startswith("⚠ ЧАСТИЧНЫЙ РЕЗУЛЬТАТ")
+    # The evidence, not the loop's own steering prompt, is what travels back.
+    assert "read_file: no such file: missing4.txt" in result.error
+    assert "Не вызывай инструменты" not in result.error
+
+
+def test_a_partial_result_with_no_observations_says_so() -> None:
+    """Zero observations must be explicit, never an empty-looking partial."""
+    message, findings = partial_report(
+        AgentRun(stop=AgentStop.BUDGET, reason="step budget exhausted (0/0)", steps=0)
+    )
+
+    assert message.startswith("⚠ ЧАСТИЧНЫЙ РЕЗУЛЬТАТ: делегированный прогон остановлен")
+    assert "наблюдений нет" in message
+    assert "наблюдений нет" in findings
+
+
+def test_a_clean_answer_is_not_marked_partial() -> None:
+    subset = subagent_registry(_parent())
+
+    result = run_subagent(
+        registry=subset,
+        decide=lambda observations: ModelDecision(thought="", final="3 samples, 2 conditions"),
+    )
+
+    assert result.ok is True
+    assert result.partial is False
+    assert result.findings == ""
+    assert result.error is None
+    assert result.final == "3 samples, 2 conditions"
+
+
+def test_a_cancelled_child_stays_a_plain_failure() -> None:
+    """Cancellation is not a budget stop: there is no evidence to hand over."""
+    subset = subagent_registry(_parent())
+
+    result = run_subagent(
+        registry=subset,
+        decide=_always_reads,
+        should_stop=lambda: True,
+    )
+
+    assert result.ok is False
+    assert result.partial is False
+    assert result.stop == "cancelled"
+    assert result.error is not None and "⚠ ЧАСТИЧНЫЙ РЕЗУЛЬТАТ" not in result.error
+
+
+def test_the_delegate_tool_returns_partial_evidence_for_a_cut_off_recon() -> None:
+    def factory(task: str, registry: ToolRegistry) -> Any:
+        return _always_reads
+
+    tool = DelegateTool(parent=_parent(), recon_factory=factory)
+
+    result = tool.run({"task": "inspect /data", "mode": "recon", "max_steps": 2})
+
+    assert result.ok is False
+    assert result.data["partial"] is True
+    assert result.data["steps"] == 2
+    assert result.data["stop"] == "budget"
+    assert result.data["mode"] == "recon"
+    assert result.error is not None
+    assert result.error.startswith(
+        "⚠ ЧАСТИЧНЫЙ РЕЗУЛЬТАТ: делегированный прогон остановлен (budget:"
+    )
+    assert "read_file: read_file ok" in result.output
+    assert result.summary.endswith("(partial)")
+
+
+def test_research_mode_returns_partial_findings_when_cut_off() -> None:
+    parent = _parent()
+    tool = DelegateTool(parent=parent, model_factory=_AlwaysCallingModel)
+
+    result = tool.run({"task": "sweep", "mode": "research", "max_steps": 2})
+
+    assert result.ok is False
+    assert result.data["partial"] is True
+    assert result.data["mode"] == "research"
+    assert result.data["stop"] == "budget"
+    assert result.error is not None and result.error.startswith("⚠ ЧАСТИЧНЫЙ РЕЗУЛЬТАТ")
+    assert "read_file: read_file ok" in result.error
+
+
+def test_critic_mode_returns_partial_findings_when_cut_off() -> None:
+    parent = _parent()
+    tool = DelegateTool(parent=parent, model_factory=_AlwaysCallingModel)
+
+    result = tool.run({"task": "review", "mode": "critic", "max_steps": 2})
+
+    assert result.ok is False
+    assert result.data["partial"] is True
+    assert result.data["mode"] == "critic"
+    assert result.error is not None and result.error.startswith("⚠ ЧАСТИЧНЫЙ РЕЗУЛЬТАТ")
+    assert "read_file: read_file ok" in result.error
+
+
+def test_the_delegate_id_reaches_the_model_not_only_the_journal() -> None:
+    """data is a journal fact: an id only there is invisible to the provider."""
+    parent = _parent()
+    result = DelegateTool(parent=parent, model_factory=_AlwaysCallingModel).run(
+        {"task": "sweep", "mode": "research"}
+    )
+
+    delegate_id = result.data["delegate_id"]
+    assert delegate_id.startswith("research-")
+    assert delegate_id in (result.error or result.output)
+
+
+def test_recon_respects_the_preset_compute_permission() -> None:
+    """Explore hands the child run_python; the asking presets keep it out."""
+    seen: list[set[str]] = []
+
+    def factory(task: str, registry: ToolRegistry) -> Any:
+        seen.append(set(registry.all()))
+        return lambda observations: ModelDecision(thought="", final="ok")
+
+    parent = _parent()
+    DelegateTool(parent=parent, recon_factory=factory, allow_compute=True).run(
+        {"task": "look", "mode": "recon"}
+    )
+    DelegateTool(parent=parent, recon_factory=factory, allow_compute=False).run(
+        {"task": "look", "mode": "recon"}
+    )
+
+    assert "run_python" in seen[0]
+    assert "run_python" not in seen[1]
+
+
+def test_a_child_that_cannot_build_its_model_is_a_tool_error() -> None:
+    """A provider that cannot start is a delegation failure, not a parent crash."""
+
+    def boom() -> Any:
+        raise RuntimeError("no api key for the child model")
+
+    parent = _parent()
+    for mode in ("research", "critic"):
+        result = DelegateTool(parent=parent, model_factory=boom).run(
+            {"task": "sweep", "mode": mode}
+        )
+        assert result.ok is False
+        assert result.error_code == "delegate_failed"
+        assert "no api key" in (result.error or "")
+
+
+def test_the_child_decider_gets_the_deployment_limits() -> None:
+    """A delegated run compacts and prunes like the parent, not with defaults."""
+    config = SimpleNamespace(
+        agent_compact_tokens=1_234,
+        agent_compact_tail_tokens=4_321,
+        agent_prune_tool_chars=9_999,
+    )
+    tool = DelegateTool(
+        parent=_parent(),
+        model_factory=lambda: _AlwaysCallingModel(),
+        config=config,
+    )
+
+    decider = tool._child_decider(_AlwaysCallingModel(), task="sweep", tools=[], system="system")
+
+    assert decider._compact_tokens == 1_234
+    assert decider._compact_tail_tokens == 4_321
+    assert decider._prune_tool_chars == 9_999
+    # The seeded system+task rows carry synthetic seqs, so compaction can name
+    # the range it covers (an in-memory child has no store row to stamp them).
+    assert [entry.seq for entry in decider._history] == [1, 2]
+
+
+def test_the_delegated_decider_keeps_a_20k_tool_result_by_default() -> None:
+    """Research/critic children are built without the arg: the default must be 20k."""
+    decider = ChatModelDecider(_AlwaysCallingModel(), task="t")
+
+    assert decider._prune_tool_chars == 20_000
+    assert AgentStop.BUDGET in PARTIAL_STOPS and AgentStop.LOOP in PARTIAL_STOPS
+
+
+# -- continuation: resume a child from its saved transcript -------------------
+
+
+class _ScriptedModel:
+    """A child model that records the messages it sees and answers once."""
+
+    def __init__(self, final: str, seen: list[list[Any]]) -> None:
+        self._final = final
+        self._seen = seen
+
+    def bind_tools(self, tools: Any) -> _ScriptedModel:
+        return self
+
+    def invoke(self, messages: list[Any]) -> SimpleNamespace:
+        self._seen.append(list(messages))
+        return SimpleNamespace(content=self._final, tool_calls=[], usage_metadata=None)
+
+
+def _memory_store() -> tuple[DelegateHistoryStore, dict[str, Any]]:
+    backing: dict[str, Any] = {}
+
+    def load() -> Any:
+        return backing.get("payload")
+
+    def save(payload: Any) -> None:
+        backing["payload"] = payload
+
+    return DelegateHistoryStore(load=load, save=save), backing
+
+
+def test_a_research_child_continues_from_its_saved_transcript() -> None:
+    seen: list[list[Any]] = []
+    finals = iter(["first answer", "second answer"])
+    store, backing = _memory_store()
+    tool = DelegateTool(
+        parent=_parent(),
+        model_factory=lambda: _ScriptedModel(next(finals), seen),
+        history_store=store,
+    )
+
+    first = tool.run({"task": "sweep the papers", "mode": "research"})
+    assert first.ok is True
+    delegate_id = first.data["delegate_id"]
+    assert delegate_id.startswith("research-")
+
+    second = tool.run({"task": "now the methods", "mode": "research", "continue_id": delegate_id})
+
+    assert second.ok is True
+    assert second.output.startswith("second answer")
+    assert second.data["delegate_id"] == delegate_id
+    assert len(seen) == 2
+    first_turn = [str(message.content) for message in seen[0]]
+    continued = [str(message.content) for message in seen[1]]
+    assert "sweep the papers" in first_turn
+    # The continuation saw the first transcript and the new USER turn, not a
+    # fresh session: that is the whole point of continue_id.
+    assert "sweep the papers" in continued
+    assert "first answer" in continued
+    assert "now the methods" in continued
+    stored = backing["payload"]["histories"][0]
+    assert stored["mode"] == "research"
+    assert any(entry["content"] == "sweep the papers" for entry in stored["entries"])
+
+
+def test_a_continued_transcript_stamps_seqs_above_the_stored_ones() -> None:
+    seen: list[list[Any]] = []
+    finals = iter(["first answer", "second answer"])
+    store, backing = _memory_store()
+    tool = DelegateTool(
+        parent=_parent(),
+        model_factory=lambda: _ScriptedModel(next(finals), seen),
+        history_store=store,
+    )
+
+    first = tool.run({"task": "one", "mode": "research"})
+    delegate_id = first.data["delegate_id"]
+    before = [entry["seq"] for entry in backing["payload"]["histories"][0]["entries"]]
+
+    tool.run({"task": "two", "mode": "research", "continue_id": delegate_id})
+
+    after = [entry["seq"] for entry in backing["payload"]["histories"][0]["entries"]]
+    assert after[: len(before)] == before
+    new = after[len(before) :]
+    assert new
+    assert min(new) > max(before)
+
+
+def test_continue_refuses_unknown_recon_mismatched_and_pending_ids() -> None:
+    store, backing = _memory_store()
+    seen: list[list[Any]] = []
+    finals = iter(["answer"])
+    tool = DelegateTool(
+        parent=_parent(),
+        model_factory=lambda: _ScriptedModel(next(finals), seen),
+        recon_factory=_recon,
+        history_store=store,
+    )
+
+    unknown = tool.run({"task": "x", "mode": "research", "continue_id": "research-nope"})
+    assert unknown.ok is False
+    assert unknown.error_code == "unknown_delegate"
+
+    recon = tool.run({"task": "look", "mode": "recon"})
+    assert recon.ok is True
+    recon_id = recon.data["delegate_id"]
+    assert recon_id.startswith("recon-")
+    refused = tool.run({"task": "x", "mode": "recon", "continue_id": recon_id})
+    assert refused.ok is False
+    assert refused.error_code == "not_continuable"
+
+    research = tool.run({"task": "sweep", "mode": "research"})
+    research_id = research.data["delegate_id"]
+    mismatched = tool.run({"task": "x", "mode": "critic", "continue_id": research_id})
+    assert mismatched.ok is False
+    assert mismatched.error_code == "mode_mismatch"
+
+    backing["payload"] = {
+        "version": 1,
+        "histories": [
+            {
+                "delegate_id": "research-pending",
+                "mode": "research",
+                "entries": [
+                    {
+                        "role": "system",
+                        "content": "system",
+                        "tool_call_id": None,
+                        "tool_calls": [],
+                        "seq": 1,
+                    },
+                    {
+                        "role": "user",
+                        "content": "task",
+                        "tool_call_id": None,
+                        "tool_calls": [],
+                        "seq": 2,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_call_id": None,
+                        "tool_calls": [{"id": "c1", "name": "read_file", "args": {"path": "a"}}],
+                        "seq": 3,
+                    },
+                ],
+            }
+        ],
+    }
+    pending = tool.run({"task": "x", "mode": "research", "continue_id": "research-pending"})
+    assert pending.ok is False
+    assert pending.error_code == "pending_calls"
+    assert "read_file (c1)" in (pending.error or "")
+    # None of the refusals reached a model call.
+    assert len(seen) == 1
+
+
+def test_the_oldest_saved_transcript_is_evicted() -> None:
+    seen: list[list[Any]] = []
+    finals = iter(["a", "b", "c", "d", "e"])
+    store, backing = _memory_store()
+    tool = DelegateTool(
+        parent=_parent(),
+        model_factory=lambda: _ScriptedModel(next(finals), seen),
+        history_store=store,
+    )
+
+    ids = [
+        tool.run({"task": f"task {index}", "mode": "research"}).data["delegate_id"]
+        for index in range(MAX_SAVED_DELEGATES + 1)
+    ]
+
+    histories = backing["payload"]["histories"]
+    assert len(histories) == MAX_SAVED_DELEGATES
+    kept = [history["delegate_id"] for history in histories]
+    assert ids[0] not in kept
+    assert ids[-1] in kept
+
+    evicted = tool.run({"task": "x", "mode": "research", "continue_id": ids[0]})
+    assert evicted.ok is False
+    assert evicted.error_code == "unknown_delegate"
+
+    continued = tool.run({"task": "again", "mode": "research", "continue_id": ids[-1]})
+    assert continued.ok is True
+
+
+def test_a_saved_transcript_is_capped_by_entry_count() -> None:
+    seen: list[list[Any]] = []
+    store, backing = _memory_store()
+    tool = DelegateTool(
+        parent=_parent(),
+        model_factory=lambda: _ScriptedModel("answer", seen),
+        history_store=store,
+    )
+    entries: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": "system",
+            "tool_call_id": None,
+            "tool_calls": [],
+            "seq": 1,
+        },
+        {
+            "role": "user",
+            "content": "task 0",
+            "tool_call_id": None,
+            "tool_calls": [],
+            "seq": 2,
+        },
+    ]
+    for index in range(1, MAX_HISTORY_ENTRIES + 60):
+        entries.append(
+            {
+                "role": "assistant" if index % 2 else "user",
+                "content": f"message {index}",
+                "tool_call_id": None,
+                "tool_calls": [],
+                "seq": index + 2,
+            }
+        )
+    backing["payload"] = {
+        "version": 1,
+        "histories": [{"delegate_id": "research-long", "mode": "research", "entries": entries}],
+    }
+
+    result = tool.run(
+        {"task": "continue the sweep", "mode": "research", "continue_id": "research-long"}
+    )
+
+    assert result.ok is True
+    stored = backing["payload"]["histories"][0]["entries"]
+    assert len(stored) <= MAX_HISTORY_ENTRIES
+    assert stored[-1]["content"] == "answer"
+    assert any(entry["content"] == "continue the sweep" for entry in stored)

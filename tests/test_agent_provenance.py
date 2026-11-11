@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from loom.core.config import LoomConfig
+from loom.events import EventBus
 from loom.execution import (
     ExecutionPlan,
     OutputContract,
@@ -39,9 +40,8 @@ from loom.provenance.finalize import ProvenanceResult, finalize_agent_run
 from loom.provenance.report import render_agent_report
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import AnalysisSpec
-from loom.server.events import EventBus
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTENT_HASH = "a" * 64

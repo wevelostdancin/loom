@@ -6,7 +6,7 @@ from collections.abc import Generator
 
 import pytest
 
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 @pytest.fixture()

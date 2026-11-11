@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { EVENT_KINDS, type SessionEvent } from "../api/types";
-import { appendEvents, foldEvents, GATE_NODES, type AnswerDelta } from "./events";
+import { appendEvents, foldEvents, GATE_NODES, settlesDraft, type AnswerDelta } from "./events";
 
 function event(seq: number, kind: string, payload: Record<string, unknown> = {}): SessionEvent {
   return { seq, kind, payload, created_at: null };
@@ -357,6 +357,58 @@ describe("foldEvents — answer streaming (spec §1.1)", () => {
       event(3, "answer_delta", { text_delta: "второй" }),
     ]);
     expect(fold.answerDraft).toBe("второй");
+  });
+});
+
+describe("settlesDraft", () => {
+  it("settles on the answer, the end of the turn and a failure", () => {
+    for (const kind of ["assistant", "done", "error"]) {
+      expect(settlesDraft(event(1, kind)), kind).toBe(true);
+    }
+    expect(settlesDraft(event(1, "agent_step", { action: "final", final: "ответ" }))).toBe(true);
+  });
+
+  it("keeps the draft alive while the turn is still working", () => {
+    const frames = [
+      event(1, "tool_started", { call_id: "c1", tool: "bash" }),
+      event(2, "agent_step", { call_id: "c1", tool: "bash", outcome: "ok" }),
+      event(3, "user_message", { text: "ещё раз" }),
+      event(4, "pipeline_progress", { process: "QC", status: "running" }),
+    ];
+    for (const frame of frames) {
+      expect(settlesDraft(frame), frame.kind).toBe(false);
+    }
+  });
+});
+
+describe("foldEvents — live conversation", () => {
+  it("keeps the draft across a tool call and clears it on the commentary", () => {
+    const streamed = foldEvents([
+      event(1, "answer_delta", { text_delta: "Сначала посмотрю" }),
+      event(2, "tool_started", { call_id: "c1", tool: "bash" }),
+      event(3, "agent_step", { call_id: "c1", tool: "bash", outcome: "ok" }),
+    ]);
+    expect(streamed.answerDraft).toBe("Сначала посмотрю");
+
+    const settled = foldEvents([
+      event(1, "answer_delta", { text_delta: "Сначала посмотрю" }),
+      event(2, "tool_started", { call_id: "c1", tool: "bash" }),
+      event(3, "assistant", { text: "Сначала посмотрю" }),
+    ]);
+    expect(settled.answerDraft).toBeNull();
+  });
+
+  it("logs the conversation and the tool launch in words", () => {
+    const fold = foldEvents([
+      event(1, "assistant", { text: "Сначала посмотрю данные" }),
+      event(2, "tool_started", { call_id: "c1", tool: "bash" }),
+      event(3, "user_message", { text: "продолжай" }),
+    ]);
+    expect(fold.log.map((entry) => entry.text)).toEqual([
+      "ассистент · Сначала посмотрю данные",
+      "инструмент · bash",
+      "оператор · продолжай",
+    ]);
   });
 });
 

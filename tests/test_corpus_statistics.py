@@ -21,7 +21,7 @@ from loom.agent.tools.corpus import CorpusTools, CorpusUpdateHypothesisArgs
 from loom.corpus.models import ValidationError
 from loom.corpus.service import attach_entity, list_entities, update_hypothesis
 from loom.corpus.store import SqliteCorpusStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 #: Every field a closing status must carry, in the order the refusal lists them.
 REQUIRED_FIELDS = [

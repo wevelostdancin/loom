@@ -12,6 +12,8 @@ analysis_type: metagenomics_16s      # значение из централиз�
 organism_scope: []                   # 16S: организм-агностик (микробное сообщество)
 input_types: [fastq]
 reference_required: true             # SILVA SSU для таксономии (см. references/registry.yaml)
+tier: core
+status: approved
 nextflow:
   pipeline: nf-core/ampliseq
   revision: "2.12.0"                # пиннутая версия — TODO: подтвердить доменным экспертом

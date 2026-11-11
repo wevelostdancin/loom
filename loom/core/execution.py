@@ -35,15 +35,18 @@ from loom.core.utils import (
     run_r_code,
 )
 
-MAX_OUTPUT_CHARS = 10_000
+#: Hard bound on one execution's output: the tool returns everything up to this
+#: bound, and only a pathological producer is cut. The cut is named in the text
+#: (never silent); the provider budget still decides what the model sees.
+MAX_OUTPUT_CHARS = 1_000_000
 
-#: Hard cap on what is buffered during one execution (4x the context limit):
-#: the truncation shown to the model happens later, but an endless print
-#: loop must not grow the process until the OOM killer fires.
-_STDOUT_CAP_CHARS = MAX_OUTPUT_CHARS * 4
+#: Buffer slightly above the bound so the truncation note is never itself cut.
+#: An endless print loop must not grow the process until the OOM killer fires.
+_STDOUT_CAP_CHARS = MAX_OUTPUT_CHARS + 1_000
 
 _TOO_LONG_PREFIX = (
-    "The output is too long to be added to context. Here are the first 10K characters...\n"
+    f"The output is too long to be added to context. Here are the first "
+    f"{MAX_OUTPUT_CHARS:,} characters; the source wrote more...\n"
 )
 
 #: Global lock serializing Python REPL executions (audit №2).
@@ -193,7 +196,7 @@ class ExecutionResult:
     """Result of a single code execution.
 
     Attributes:
-        output: Captured stdout (truncated to 10K characters).
+        output: Captured stdout (full up to :data:`MAX_OUTPUT_CHARS`; a cut is named).
         plots: Base64-encoded PNG plots (``data:image/png;base64,...``).
         exit_code: 0 on success, 1 on error/timeout.
         error: Error message if the execution failed, else None.
@@ -383,8 +386,9 @@ def execute(
             ignore the context.
 
     Returns:
-        ExecutionResult with output truncated to 10K characters, captured
-        plots (Python only), exit code and error message.
+        ExecutionResult with the full output up to :data:`MAX_OUTPUT_CHARS`
+        (a longer one is cut and the cut is named), captured plots (Python
+        only), exit code and error message.
 
     """
     language, _tool_name = detect_code_language_and_tool(code)

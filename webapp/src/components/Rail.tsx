@@ -6,9 +6,9 @@ const NAV: { view: ShellView; icon: IconName; label: string; hint: string }[] = 
   { view: "sessions", icon: "sessions", label: "Анализы", hint: "Анализы" },
   {
     view: "explore",
-    icon: "search",
-    label: "Explore",
-    hint: "Исследовательская экосистема: темы, корпус, гипотезы",
+    icon: "archive",
+    label: "Исследования",
+    hint: "Исследования: темы, корпус, гипотезы, отчёт",
   },
   { view: "inbox", icon: "inbox", label: "Ждут меня", hint: "Ждут меня" },
   {

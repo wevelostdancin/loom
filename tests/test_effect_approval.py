@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -82,6 +83,24 @@ def test_approve_executes_the_call_once(tmp_path: Path) -> None:
         "s1", resolved, transcript, _registry(workspace, ran), tools, workspace
     )
     assert ran == ["out.txt"]
+
+
+def test_approve_with_a_session_grant_stores_the_scope(tmp_path: Path) -> None:
+    """«На сессию» is a durable grant keyed by the tool's call class."""
+    _config, store, service, *_ = make_service(tmp_path)
+    store.create_session("s1", source="test", runtime="agent")
+    store.update_status("s1", "waiting_hitl")
+    store.set_pending("s1", "effect_approval", json.dumps(_pending()))
+    submitted: list[tuple] = []
+    service._submit = lambda *args, **kwargs: submitted.append(args)  # type: ignore[method-assign]
+
+    service.approve("s1", "effect_approval", {"grant": "session"})
+
+    grants = store.get_fact("s1", "approval_grants") or {}
+    assert list(grants) == ["write:workspace"]
+    assert grants["write:workspace"]["tool"] == "write_file"
+    # The drive was resumed, not left parked.
+    assert submitted
 
 
 def test_reject_appends_a_denial_and_never_runs_the_tool(tmp_path: Path) -> None:

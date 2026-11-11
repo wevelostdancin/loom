@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 
 from loom.corpus.models import CorpusEntity, EntityKind, ValidationError, canonical_payload
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = ["CorpusStore", "SqliteCorpusStore"]
 

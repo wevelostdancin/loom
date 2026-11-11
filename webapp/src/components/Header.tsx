@@ -153,9 +153,9 @@ export function Header({
                     />
                     {chipText}
                     {phaseText ? <span className="chip-phase">{phaseText}</span> : null}
-                    {/* Visible label first, action hint hidden: WCAG 2.5.3. */}
+                    {/* Visible label first, action hint hidden: WCAG 2.5.3.
+                        No chevron: the chip jumps to the stage, it opens no menu. */}
                     <span className="sr-only">. Перейти к текущему этапу</span>
-                    <Icon name="chevron" size={12} />
                   </button>
                 ) : (
                   <span className="chip" data-tone={pending ? "wait" : STATUS_TONE[status]}>

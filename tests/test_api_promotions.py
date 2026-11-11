@@ -21,7 +21,7 @@ from loom.corpus.promote import create_proposal
 from loom.corpus.service import attach_algorithm
 from loom.registry.loader import load_pipeline
 from loom.server.api import create_app
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 SLUG = "drought-score"
 SHA = hashlib.sha256(b"artifact bytes").hexdigest()

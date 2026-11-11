@@ -875,6 +875,57 @@ describe("goal bar (появление / исчезновение)", () => {
     expect(getState().toasts).toEqual([]);
     expect(getState().goal).toBeNull();
   });
+
+  it("refetches the goal once when the drive reaches its terminal close", async () => {
+    const { actions, getState } = await import("./appStore");
+    const encoder = new TextEncoder();
+    const frame = 'id: 2\nevent: done\ndata: {"status":"done"}\n\n';
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(frame));
+        controller.close();
+      },
+    });
+    let goalCalls = 0;
+    let detailCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events")) {
+          return new Response(body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) {
+          goalCalls += 1;
+          return json({ ...goal, rounds: goalCalls });
+        }
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/sessions/A")) {
+          detailCalls += 1;
+          return json(detail("A", detailCalls === 1 ? "running" : "done"));
+        }
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.openSession("A");
+    // The snapshot taken when the session opened still shows the old round.
+    expect(getState().goal?.rounds).toBe(1);
+
+    const deadline = Date.now() + 1000;
+    while (getState().goal?.rounds !== 2 && Date.now() < deadline) await sleep(10);
+
+    // One request at open, one at the terminal close — never one per frame.
+    expect(goalCalls).toBe(2);
+    expect(getState().goal?.rounds).toBe(2);
+    await sleep(20);
+    expect(goalCalls).toBe(2);
+    actions.resetSession();
+  });
 });
 
 describe("inline feedback instead of toasts (ui-brief §5)", () => {
@@ -1152,6 +1203,78 @@ describe("steer queue counter resets (M5)", () => {
     // A real step passed its boundary: the queue drained before that call.
     expect(getState().steerQueued).toBe(0);
     held.controller?.close();
+  });
+});
+
+describe("answer draft retention (live turn)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("keeps the draft through a tool call and ignores deltas after the answer", async () => {
+    const { actions } = await import("./appStore");
+    const { getDraft, resetDraft } = await import("../lib/draft");
+    resetDraft();
+    const encoder = new TextEncoder();
+    const held: { controller?: ReadableStreamDefaultController<Uint8Array> } = {};
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        held.controller = c;
+      },
+    });
+    const frame = (id: number, kind: string, data: Record<string, unknown>) =>
+      `id: ${id}\nevent: ${kind}\ndata: ${JSON.stringify(data)}\n\n`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events")) {
+          return new Response(body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/sessions/A")) return json(detail("A", "running"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.openSession("A");
+    held.controller?.enqueue(encoder.encode(frame(1, "answer_delta", { text_delta: "Сначала " })));
+    await sleep(80);
+    expect(getDraft()).toBe("Сначала ");
+
+    // A tool call starting is not the end of the answer: the words stay.
+    held.controller?.enqueue(
+      encoder.encode(frame(2, "tool_started", { call_id: "c1", tool: "bash" })),
+    );
+    await sleep(40);
+    expect(getDraft()).toBe("Сначала ");
+
+    // The settled assistant message replaces the draft.
+    held.controller?.enqueue(encoder.encode(frame(3, "assistant", { text: "Сначала посмотрю" })));
+    await sleep(40);
+    expect(getDraft()).toBe("");
+
+    // A late coalesced chunk of the settled turn (lower seq) is ignored.
+    held.controller?.enqueue(encoder.encode(frame(1, "answer_delta", { text_delta: "хвост" })));
+    await sleep(80);
+    expect(getDraft()).toBe("");
+
+    held.controller?.close();
+    actions.resetSession();
   });
 });
 

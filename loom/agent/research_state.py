@@ -24,7 +24,7 @@ from typing import Any
 
 from loom.corpus.models import CorpusEntity
 from loom.corpus.store import SqliteCorpusStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = ["render_research_state", "research_state_fingerprint"]
 

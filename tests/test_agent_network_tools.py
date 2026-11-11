@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,6 +36,13 @@ class FakeTransport:
         raise RuntimeError(f"no fixture for {url}")
 
 
+def _esearch(count: str, translation: str, ids: list[str], **extra: Any) -> bytes:
+    """One esearch JSON document, in the shape NCBI actually returns."""
+    result: dict[str, Any] = {"count": count, "idlist": ids, "querytranslation": translation}
+    result.update(extra)
+    return json.dumps({"esearchresult": result}).encode("utf-8")
+
+
 def make_tools(tmp_path: Path, routes: dict[str, bytes]) -> tuple[NetworkTools, FakeTransport]:
     transport = FakeTransport(routes)
     tools = NetworkTools(
@@ -66,16 +74,145 @@ def test_registry_exposes_the_database_surface(tmp_path: Path) -> None:
 
 
 def test_ncbi_search_builds_eutilities_url_and_returns_the_payload(tmp_path: Path) -> None:
-    tools, transport = make_tools(tmp_path, {"esearch.fcgi": b'{"idlist":["1"]}'})
+    payload = _esearch("1", "CRISPR[All Fields]", ["1"])
+    tools, transport = make_tools(tmp_path, {"esearch.fcgi": payload})
     result = tools.ncbi({"action": "search", "db": "pubmed", "term": "CRISPR", "retmax": 3})
     assert result.ok
-    assert result.output.startswith("[[source: ncbi pubmed search CRISPR]]")
-    assert '{"idlist":["1"]}' in result.output
+    # The integrity line leads; the raw payload is still below it.
+    assert "hits: 1" in result.output and "CRISPR[All Fields]" in result.output
+    assert result.output.index("hits: 1") < result.output.index("[[source:")
+    assert "[[source: ncbi pubmed search CRISPR]]" in result.output
+    assert payload.decode() in result.output
     assert result.output.rstrip().endswith("[[/source]]")
     method, url, _ = transport.calls[0]
     assert method == "GET"
     assert "db=pubmed" in url and "term=CRISPR" in url and "retmax=3" in url
     assert "tool=loom" in url
+
+
+def test_a_dropped_ncbi_term_fails_the_search_instead_of_answering_another_query(
+    tmp_path: Path,
+) -> None:
+    """OsNAC9 vanished from the translation: 2.9M rice records are not an answer."""
+    payload = _esearch(
+        "2965687",
+        "Oryza sativa[Organism] OR Oryza sativa[All Fields]",
+        ["1", "2"],
+        errorlist={"phrasesnotfound": ["OsNAC9"], "fieldsnotfound": []},
+    )
+    tools, _ = make_tools(tmp_path, {"esearch.fcgi": payload})
+
+    result = tools.ncbi({"action": "search", "db": "pubmed", "term": "OsNAC9 Oryza sativa"})
+
+    assert not result.ok
+    assert result.error_code == "query_degraded"
+    error = result.error or ""
+    assert "OsNAC9" in error and "dropped terms" in error
+    assert "Oryza sativa[Organism] OR Oryza sativa[All Fields]" in error
+    assert "2965687" in error
+    assert "NOT about the requested term" in error
+    assert result.data["dropped_terms"] == ["OsNAC9"]
+    assert result.data["results_are_not_relevant"] is True
+    assert result.data["ids"] == ["1", "2"]
+    # The ids stay data; they are never presented as the answer to the question.
+    assert result.output == ""
+    assert result.observation == error
+
+
+def test_a_clean_ncbi_search_always_shows_the_count_and_the_translation(
+    tmp_path: Path,
+) -> None:
+    payload = _esearch("12", "CRISPR[All Fields]", ["10"])
+    tools, _ = make_tools(tmp_path, {"esearch.fcgi": payload})
+
+    result = tools.ncbi({"action": "search", "db": "pubmed", "term": "CRISPR"})
+
+    assert result.ok
+    assert "hits: 12" in result.output
+    assert "CRISPR[All Fields]" in result.output
+    assert "warning" not in result.data
+    assert result.data["count"] == 12
+    assert result.output.index("hits: 12") < result.output.index("[[source:")
+    assert payload.decode() in result.output
+
+
+def test_an_absurdly_broad_search_of_an_identifier_is_flagged_but_kept(
+    tmp_path: Path,
+) -> None:
+    payload = _esearch("2965687", "Oryza sativa[Organism] OR Oryza sativa[All Fields]", ["1"])
+    tools, _ = make_tools(tmp_path, {"esearch.fcgi": payload})
+
+    result = tools.ncbi({"action": "search", "db": "pubmed", "term": "OsNAC9 Oryza sativa"})
+
+    assert result.ok
+    assert "запрос слишком широкий" in result.output
+    assert "2965687" in result.output
+    assert "warning" in result.data
+    assert result.data["dropped_terms"] == []
+
+
+def test_a_broad_search_of_plain_words_is_not_flagged(tmp_path: Path) -> None:
+    payload = _esearch("2965687", '"rice"[All Fields]', ["1"])
+    tools, _ = make_tools(tmp_path, {"esearch.fcgi": payload})
+
+    result = tools.ncbi({"action": "search", "db": "pubmed", "term": "rice genome"})
+
+    assert result.ok
+    assert "warning" not in result.data
+
+
+def test_a_quoted_phrase_ncbi_could_not_find_is_also_a_dropped_term(tmp_path: Path) -> None:
+    payload = _esearch(
+        "0",
+        '"zzzznotagene123" Oryza sativa',
+        [],
+        warninglist={"quotedphrasesnotfound": ['"zzzznotagene123"']},
+    )
+    tools, _ = make_tools(tmp_path, {"esearch.fcgi": payload})
+
+    result = tools.ncbi(
+        {"action": "search", "db": "pubmed", "term": '"zzzznotagene123" Oryza sativa'}
+    )
+
+    assert not result.ok
+    assert result.error_code == "query_degraded"
+    assert "zzzznotagene123" in (result.error or "")
+    assert result.data["dropped_terms"] == ["zzzznotagene123"]
+
+
+def test_an_unparsed_search_response_says_the_integrity_facts_are_unknown(
+    tmp_path: Path,
+) -> None:
+    tools, _ = make_tools(tmp_path, {"esearch.fcgi": b"<html>maintenance</html>"})
+
+    result = tools.ncbi({"action": "search", "db": "pubmed", "term": "CRISPR"})
+
+    assert result.ok
+    assert "not esearch JSON" in result.output
+    assert "[[source: ncbi pubmed search CRISPR]]" in result.output
+
+
+def test_pubmed_search_degrades_like_the_ncbi_search(tmp_path: Path) -> None:
+    dropped = _esearch(
+        "2965687",
+        "Oryza sativa[Organism] OR Oryza sativa[All Fields]",
+        ["10", "11"],
+        errorlist={"phrasesnotfound": ["OsNAC9"]},
+    )
+    tools, transport = make_tools(
+        tmp_path,
+        {"esearch.fcgi": dropped, "esummary.fcgi": b'{"result":{}}'},
+    )
+
+    result = tools.literature({"action": "pubmed", "query": "OsNAC9 Oryza sativa"})
+
+    assert not result.ok
+    assert result.error_code == "query_degraded"
+    assert "OsNAC9" in (result.error or "")
+    assert "2965687" in (result.error or "")
+    assert result.data["dropped_terms"] == ["OsNAC9"]
+    # The unrelated esummary records were never fetched, let alone presented.
+    assert len(transport.calls) == 1
 
 
 def test_ncbi_fetch_requires_ids(tmp_path: Path) -> None:
@@ -231,7 +368,8 @@ def test_every_network_read_is_fenced_as_source_data(
     result = call(tools)
 
     assert result.ok, result.error
-    assert result.output.startswith(f"[[source: {source} ")
+    # A search leads with its integrity line; its payload is still fenced.
+    assert f"[[source: {source} " in result.output
     assert result.output.rstrip().endswith("[[/source]]")
 
 

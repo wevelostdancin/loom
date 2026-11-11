@@ -4,10 +4,13 @@
 # picks it up); ci/ keeps the standalone guard scripts so they can also be run
 # locally: `python ci/check_forbidden_deps.py`.
 #
+# Every `uses:` is pinned to a full commit SHA, never a moving tag (the release
+# tag sits in the trailing comment); Dependabot (.github/dependabot.yml) bumps both.
+#
 # Jobs:
 #   quality       — ruff (lint + format), mypy, pytest with coverage on 3.11/3.12
 #   webapp        — SPA typecheck + unit tests + production build, token sync
-#   guards        — forbidden deps / imports (biomni, nest_asyncio)
+#   guards        — forbidden deps / imports (biomni, nest_asyncio), CVE audit of uv.lock
 #   docker        — image build (no push)
 
 name: regression
@@ -36,10 +39,10 @@ jobs:
         # 3.12 is what the runtime image ships; 3.11 is the documented floor.
         python-version: ["3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
@@ -71,7 +74,7 @@ jobs:
 
       - name: Upload coverage
         if: matrix.python-version == '3.11'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: coverage-xml
           path: coverage.xml
@@ -82,9 +85,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
@@ -129,9 +132,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
@@ -152,14 +155,21 @@ jobs:
         working-directory: webapp
 
   guards:
-    name: guards (forbidden deps / imports)
+    name: guards (forbidden deps / imports / CVEs)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
+
+      # Only to read uv.lock; nothing is installed into a project environment.
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
 
       # The upstream biomed stack must not leak into loom code.
       - name: Forbidden deps and imports (single guard)
@@ -178,15 +188,39 @@ jobs:
       - name: No forbidden packages in pyproject.toml
         run: python ci/check_forbidden_deps.py
 
+      # The exhaustive route inventory is generated; a route added without
+      # regenerating it fails here instead of drifting silently.
+      - name: API index is in sync (docs/api-index.md)
+        run: python ci/check_api_docs.py --check
+
+      # Supply chain: audit the dependency set the lock defines (every extra,
+      # i.e. everything `uv sync --frozen` can install), exported from
+      # uv.lock — not a fresh resolve, which could report a version nobody
+      # deploys. The export is already the full transitive closure, so
+      # pip-audit must not resolve again (--no-deps).
+      # pip-audit runs as an ephemeral, version-pinned tool (uvx) so it never
+      # enters the project environment or uv.lock. Any advisory fails the
+      # job; the advisory database lookup is the only network call, the
+      # export itself is offline.
+      - name: Locked dependencies have no known CVEs (pip-audit)
+        env:
+          PIP_AUDIT_VERSION: "2.10.1"
+        run: |
+          uv export --frozen --no-hashes --no-emit-project --all-extras \
+            --format requirements-txt -o "$RUNNER_TEMP/locked-requirements.txt" > /dev/null
+          uvx --from "pip-audit==${PIP_AUDIT_VERSION}" pip-audit \
+            --requirement "$RUNNER_TEMP/locked-requirements.txt" \
+            --disable-pip --no-deps --strict --progress-spinner off
+
   eval-agent:
     name: eval-agent (hardening scenarios)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
@@ -204,13 +238,13 @@ jobs:
     name: docker build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Build image (no push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           push: false

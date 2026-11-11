@@ -69,7 +69,10 @@ def test_research_returns_the_child_synthesis_and_hides_mutating_tools() -> None
     result = tool.run({"task": "find x", "mode": "research"})
 
     assert result.ok
-    assert result.output == "synthesis: x"
+    # The synthesis plus the continuation id the model needs (data is a
+    # journal fact, the provider only reads output/error).
+    assert result.output.startswith("synthesis: x")
+    assert result.data["delegate_id"] in result.output
     assert result.data["steps"] == 2
     assert result.data["mode"] == "research"
     assert "echo" in result.data["tools"]

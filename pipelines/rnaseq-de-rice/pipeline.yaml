@@ -9,6 +9,8 @@ analysis_type: rnaseq_de            # значение из централизо
 organism_scope: [Oryza_sativa]
 input_types: [fastq, counts_matrix]
 reference_required: true
+tier: core
+status: approved
 passthrough_params: true            # real-world nf-core flags + resource caps
 nextflow:
   pipeline: nf-core/rnaseq

@@ -161,7 +161,7 @@ def render_usage_summary(summary: Mapping[str, Any]) -> str:
 
     Args:
         summary: The dict returned by
-            :meth:`loom.server.store.SessionStore.get_cost_summary`.
+            :meth:`loom.store.SessionStore.get_cost_summary`.
 
     Returns:
         Markdown lines (per-provider tokens, compute time), or a single

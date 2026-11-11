@@ -9,15 +9,17 @@ tests pin.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 UPDATE_SCRIPT = REPO_ROOT / "scripts" / "update.sh"
@@ -307,3 +309,35 @@ def test_script_fails_closed_when_the_webapp_has_no_dist(
     assert "::step-ok webapp" in output
     assert "::step-fail webapp-dist" in output
     assert "webapp/dist/index.html is missing" in output
+
+
+def test_script_snapshots_the_audit_key_with_the_database(
+    update_checkout: Path, tmp_path: Path
+) -> None:
+    """A snapshot that cannot verify is not a backup: the key travels with it."""
+    db = tmp_path / "loom.db"
+    _make_database(db)
+    store = SessionStore(str(db))
+    try:
+        store.add_audit("pilot", "approve", "s1", "detail")  # creates <db>.audit-key
+    finally:
+        store.close()
+
+    completed = _run_script(update_checkout, tmp_path, "--skip-drain")
+
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 0, output
+    backups = list((tmp_path / "runs" / "backups").glob("loom-*.db"))
+    assert len(backups) == 1
+    snapshot_key = backups[0].with_suffix(".audit-key")
+    assert snapshot_key.is_file()
+    assert stat.S_IMODE(snapshot_key.stat().st_mode) == 0o600
+    meta = json.loads(backups[0].with_suffix(".meta").read_text(encoding="utf-8"))
+    assert meta["audit_key"] == snapshot_key.name
+    # The snapshot verifies against the key that was copied with it.
+    snapshot = SessionStore(str(backups[0]), audit_key_path=str(snapshot_key))
+    try:
+        status = snapshot.verify_audit_chain()
+    finally:
+        snapshot.close()
+    assert status.ok is True, status

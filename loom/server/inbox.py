@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from loom.core.hitl import interaction_type_of
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = ["inbox_items"]
 

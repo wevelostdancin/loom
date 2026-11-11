@@ -21,8 +21,9 @@ with no network. The policy therefore decides by *containment*:
 
 What is left of the old classifier is one honest heuristic: a fixed set of
 plain readers with no shell metacharacters and no output flag runs without an
-approval. It does not claim to prove a command safe -- it only avoids asking
-about `ls`.
+approval, and a pipe or an and-list runs when every stage is such a reader. It
+does not claim to prove a command safe -- it only avoids asking about `ls`
+and about reading the session's own files with `grep ... | wc -l`.
 """
 
 from __future__ import annotations
@@ -110,9 +111,10 @@ READ_ONLY_SHELL_COMMANDS = frozenset(
     }
 )
 
-#: Shell syntax that makes a command unprovable: redirection, command
-#: substitution, expansion, escapes, line breaks and separators.
-_UNSAFE_SHELL = ("$", "`", ">", "<", "\\", "\n", "\r", ";", "|", "&")
+#: Shell syntax that makes a whole command line unprovable: redirection,
+#: command substitution, expansion, escapes and line breaks. A pipe or an
+#: and-list is split into stages first and judged stage by stage.
+_UNSAFE_SHELL = ("$", "`", ">", "<", "\\", "\n", "\r", ";")
 
 #: Flags that name an output file: a reader that writes is not a reader.
 _OUTPUT_FLAGS = frozenset({"-o", "--output", "-O", "--out", "--outdir", "-out"})
@@ -173,16 +175,28 @@ _READ_SUBCOMMANDS: dict[str, frozenset[str]] = {
 }
 
 
-def is_read_only_shell(command: str) -> bool:
-    """True when a command is a plain read: a known reader and no output flag.
+def _read_only_stages(text: str) -> list[str] | None:
+    """The stages of a command line whose every stage may be a plain read.
 
-    A heuristic, not a proof. It never claims that an unknown command is safe:
-    an unknown name, a shell metacharacter, an unparsable quoting or an output
-    flag all answer False, which routes the call to the operator.
+    A pipe or an and-list is the only compound form a read may use: each stage
+    is judged on its own. The shell's other list operators stay refused -- ";"
+    and a lone "&" separate a command this classifier never sees, "||" runs a
+    fallback branch and "|&" a background pipe -- as do redirection, command
+    substitution, expansion and an escape. An empty stage (a trailing or
+    doubled separator) is refused too, because it hides a command.
     """
-    text = command.strip()
     if not text or any(char in text for char in _UNSAFE_SHELL):
-        return False
+        return None
+    if "||" in text or "|&" in text:
+        return None
+    stages = [stage.strip() for stage in text.replace("&&", "|").split("|")]
+    if any(not stage for stage in stages):
+        return None
+    return stages
+
+
+def _is_read_only_command(text: str) -> bool:
+    """True when one plain command is a known reader and names no output file."""
     try:
         tokens = shlex.split(text)
     except ValueError:
@@ -205,6 +219,23 @@ def is_read_only_shell(command: str) -> bool:
     if any(token.startswith(_UNSAFE_FLAG_PREFIXES) for token in rest):
         return False
     return not any(token in _OUTPUT_FLAGS or token.startswith(_OUTPUT_PREFIXES) for token in rest)
+
+
+def is_read_only_shell(command: str) -> bool:
+    """True when a command is a plain read: a known reader and no output flag.
+
+    A pipe or an and-list is a read only when every stage is such a plain read:
+    `grep -c x file | wc -l` reads the session's own files, while `grep x f |
+    tee out` writes and `echo hi | sh` executes.
+
+    A heuristic, not a proof. It never claims that an unknown command is safe:
+    an unknown name, a shell metacharacter, an unparsable quoting or an output
+    flag all answer False, which routes the call to the operator.
+    """
+    stages = _read_only_stages(command.strip())
+    if stages is None:
+        return False
+    return all(_is_read_only_command(stage) for stage in stages)
 
 
 def _shell_text(arguments: Mapping[str, Any]) -> str:
@@ -332,11 +363,11 @@ class EffectPolicy:
                 findings=(f"{spec.name} requires operator approval in this mode",),
             )
         if spec.effect == ToolEffect.WRITE:
-            return self._check_write(arguments)
+            return self._check_write(arguments, spec.name)
         if spec.effect == ToolEffect.SHELL:
-            return self._check_shell(arguments)
+            return self._check_shell(arguments, spec.name)
         if spec.effect == ToolEffect.NETWORK:
-            return self._check_askable(spec.effect, arguments, risk="medium")
+            return self._check_askable(spec.effect, arguments, risk="medium", tool=spec.name)
         return PolicyDecision(
             action=PolicyAction.ALLOW,
             risk="low",
@@ -358,14 +389,14 @@ class EffectPolicy:
             provenance="user deny-glob",
         )
 
-    def _check_write(self, arguments: Mapping[str, Any]) -> PolicyDecision:
+    def _check_write(self, arguments: Mapping[str, Any], tool: str) -> PolicyDecision:
         raw = arguments.get("path")
         if not isinstance(raw, str) or not raw:
             # A write without a path (skill_write names a skill, not a file) has
             # no target to check against the guards: ask the operator instead of
             # killing a legitimate effect. Hardline checks below stay final.
             return self._ask(
-                "write",
+                tool,
                 arguments,
                 risk="medium",
                 findings=("a write without a path requires operator approval",),
@@ -387,7 +418,7 @@ class EffectPolicy:
             )
         if ToolEffect.WRITE in self.ask_effects:
             return self._ask(
-                "write", arguments, risk="medium", findings=("write effect requires approval",)
+                tool, arguments, risk="medium", findings=("write effect requires approval",)
             )
         return PolicyDecision(
             action=PolicyAction.ALLOW,
@@ -395,7 +426,7 @@ class EffectPolicy:
             provenance="write inside the session workspace",
         )
 
-    def _check_shell(self, arguments: Mapping[str, Any]) -> PolicyDecision:
+    def _check_shell(self, arguments: Mapping[str, Any], tool: str) -> PolicyDecision:
         """The shell gate: floors, then the operator's switch, then containment."""
         text = _shell_text(arguments)
         for pattern in HARDLINE_SHELL:
@@ -420,7 +451,7 @@ class EffectPolicy:
                     risk="low",
                     provenance="read-only shell command",
                 )
-            return self._ask("shell", arguments, risk="high", findings=("shell requires approval",))
+            return self._ask(tool, arguments, risk="high", findings=("shell requires approval",))
         return PolicyDecision(
             action=PolicyAction.ALLOW,
             risk="medium",
@@ -428,11 +459,11 @@ class EffectPolicy:
         )
 
     def _check_askable(
-        self, effect: ToolEffect, arguments: Mapping[str, Any], *, risk: str
+        self, effect: ToolEffect, arguments: Mapping[str, Any], *, risk: str, tool: str
     ) -> PolicyDecision:
         if effect in self.ask_effects:
             return self._ask(
-                effect.value, arguments, risk=risk, findings=(f"{effect.value} requires approval",)
+                tool, arguments, risk=risk, findings=(f"{effect.value} requires approval",)
             )
         return PolicyDecision(
             action=PolicyAction.ALLOW,
@@ -448,6 +479,14 @@ class EffectPolicy:
         risk: str,
         findings: tuple[str, ...],
     ) -> PolicyDecision:
+        """Ask for approval, unless the operator already granted this call class.
+
+        The tool name, not the effect, keys the session grant: a grant covers a
+        class of calls (a download source, the workspace shell, a workspace
+        write), and looking it up by the effect name made every grant miss and
+        asked the operator again for the same class. The findings still name the
+        effect the operator is approving.
+        """
         if self.grants is not None and self.grants(tool, arguments):
             return PolicyDecision(
                 action=PolicyAction.ALLOW,

@@ -19,7 +19,7 @@ from typer.testing import CliRunner
 from loom.cli.main import app
 from loom.server.api import create_app
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.conftest import FakeLLM
 from tests.support.fake_step_runner import (
     FakeStepRunner,

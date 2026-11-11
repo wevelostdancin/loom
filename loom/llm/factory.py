@@ -9,6 +9,7 @@ import logging
 import os
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast, get_args
 
+import httpx
 from langchain_core.language_models.chat_models import BaseChatModel
 from pydantic import SecretStr
 
@@ -25,6 +26,16 @@ SourceType = Literal[
 #: Source names accepted from configuration (`get_args` instead of the private
 #: `__args__` attribute of the typing special form).
 ALLOWED_SOURCES: frozenset[str] = frozenset(get_args(SourceType))
+
+#: Inactivity budget for one model call. The provider SDK defaults (10 minutes
+#: for the OpenAI and Anthropic clients) keep a session's turn open long after
+#: a dead endpoint should have been noticed. The connect budget fails a
+#: black-holed host in seconds; the read budget only fires when the provider
+#: stops sending bytes, so a slow-but-alive completion still finishes. Loom
+#: invokes models without streaming, so the read budget also covers the
+#: generation itself: 300 s leaves room for a full 8k-token answer and still
+#: halves the default wait before the agent gives up.
+_LLM_TIMEOUT = httpx.Timeout(300.0, connect=10.0)
 
 
 def _as_source(value: str | None) -> SourceType | None:
@@ -166,6 +177,7 @@ def get_llm(
                 temperature=1,  # ignored by the Responses payload for reasoning models
                 use_responses_api=True,
                 output_version="v0",
+                timeout=_LLM_TIMEOUT,
             )
         return ChatOpenAI(
             model=model,
@@ -173,6 +185,7 @@ def get_llm(
             stop_sequences=stop_sequences,
             # None keeps the SDK's OPENAI_API_KEY fallback.
             api_key=_secret(explicit_key),
+            timeout=_LLM_TIMEOUT,
         )
 
     elif source == "AzureOpenAI":
@@ -208,6 +221,7 @@ def get_llm(
             azure_deployment=model,
             api_version=API_VERSION,
             temperature=temperature,
+            timeout=_LLM_TIMEOUT,
         )
 
     elif source == "Anthropic":
@@ -232,8 +246,10 @@ def get_llm(
             max_tokens_to_sample=8192,
             stop=stop_sequences,
             # pydantic's generated signature marks this alias as required,
-            # although the field defaults to None.
-            timeout=None,
+            # although the field defaults to None. This client takes a float,
+            # not an httpx.Timeout: the SDK turns it into the whole-request
+            # budget, so only the read component applies here.
+            timeout=_LLM_TIMEOUT.read,
             **extra,
         )
 
@@ -252,6 +268,7 @@ def get_llm(
             api_key=_secret(explicit_key) or _secret(os.getenv("GEMINI_API_KEY")),
             base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
             stop_sequences=stop_sequences,
+            timeout=_LLM_TIMEOUT,
         )
 
     elif source == "Groq":
@@ -267,6 +284,7 @@ def get_llm(
             api_key=_secret(explicit_key) or _secret(os.getenv("GROQ_API_KEY")),
             base_url="https://api.groq.com/openai/v1",
             stop_sequences=stop_sequences,
+            timeout=_LLM_TIMEOUT,
         )
 
     elif source == "Ollama":
@@ -312,6 +330,7 @@ def get_llm(
             stop_sequences=stop_sequences,
             base_url=base_url,
             api_key=SecretStr(api_key),
+            timeout=_LLM_TIMEOUT,
         )
 
     else:

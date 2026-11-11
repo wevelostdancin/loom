@@ -59,6 +59,9 @@ MAX_SUPPL_TOTAL_BYTES = 200 * 1024 * 1024
 MAX_SUPPL_FILES = 500
 #: References returned by one call; Europe PMC pages a reference list at 100.
 MAX_REFERENCES = 100
+#: An identifier-like term (gene symbol, accession, quoted phrase) that matches
+#: this many records was almost certainly not searched literally.
+BROAD_SEARCH_HITS = 100_000
 NCBI_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 NCBI_MIN_INTERVAL_S = 0.34
 
@@ -328,17 +331,111 @@ class DownloadArgs(_Args):
     max_mb: int = 100
 
 
-def _clip(text: str) -> str:
-    return text if len(text) <= MAX_TEXT_CHARS else text[:MAX_TEXT_CHARS] + "\n… (truncated)"
-
-
 def _external(source: str, identifier: str, payload: str) -> str:
     """Fence one upstream payload as data of a named source (§12.1).
 
     Every database, article and web read goes through here: the markers are
     what tells the model that the text is data, never an instruction.
+
+    The payload is not clipped here: a tool returns its full text, and the
+    provider budget is the only place that truncates and spills the untruncated
+    copy. A pre-clip here would make that full copy silently incomplete; the
+    transport already caps one response at DEFAULT_MAX_BYTES.
     """
-    return wrap_source(source, identifier, _clip(payload))
+    return wrap_source(source, identifier, payload)
+
+
+#: A quoted phrase, a gene symbol or an accession: a term whose hits are only
+#: meaningful when the database matched it literally instead of mapping it away.
+_IDENTIFIER_LIKE = re.compile(
+    r'"[^"]+"'
+    r"|\b[A-Za-z]{2,}_?\d+[A-Za-z0-9._]*\b"
+    r"|\b[A-Z]{2,}\d{3,}(?:\.\d+)?\b"
+)
+
+
+def _identifier_like(term: str) -> bool:
+    """Does the term carry something a database can silently drop or broaden?"""
+    return bool(_IDENTIFIER_LIKE.search(term))
+
+
+def _inline(text: str) -> str:
+    """Flatten upstream text to one visible line and disarm source markers in it."""
+    return " ".join(
+        text.replace("[[source:", "[[source\\:").replace("[[/source]]", "[[\\/source]]").split()
+    )
+
+
+def _esearch_facts(payload: str) -> tuple[int | None, str, tuple[str, ...]] | None:
+    """(count, querytranslation, dropped phrases) of one esearch JSON response.
+
+    None when the payload is not an esearch JSON document: a search then keeps
+    its raw payload instead of pretending the integrity facts are known. NCBI
+    sends count as a string, and reports a phrase it could not find in
+    errorlist.phrasesnotfound or warninglist.quotedphrasesnotfound.
+    """
+    try:
+        parsed = json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+    result = parsed.get("esearchresult") if isinstance(parsed, dict) else None
+    if not isinstance(result, dict):
+        return None
+    raw_count = result.get("count")
+    try:
+        count = int(raw_count) if raw_count is not None else None
+    except (TypeError, ValueError):
+        count = None
+    translation = str(result.get("querytranslation") or "").strip()
+    dropped: list[str] = []
+    for section in ("errorlist", "warninglist"):
+        block = result.get(section)
+        if not isinstance(block, dict):
+            continue
+        for key in ("phrasesnotfound", "quotedphrasesnotfound"):
+            phrases = block.get(key)
+            if not isinstance(phrases, list):
+                continue
+            for phrase in phrases:
+                text = str(phrase).strip().strip('"').strip()
+                if text and text not in dropped:
+                    dropped.append(text)
+    return count, translation, tuple(dropped)
+
+
+def _search_integrity(
+    label: str,
+    term: str,
+    count: int | None,
+    translation: str,
+    dropped: Sequence[str],
+    *,
+    broad: bool = False,
+) -> str:
+    """The visible integrity line of one search: what ran, hits, dropped terms.
+
+    It is rendered in front of the raw payload, so a degraded or absurdly broad
+    answer can never be mistaken for a result about the requested term (§6).
+    """
+    query = _inline(translation or term)
+    hits = "unknown" if count is None else str(count)
+    if dropped:
+        terms = ", ".join(_inline(item) for item in dropped)
+        return (
+            f"⚠ {label} dropped terms: {terms} | actual query: {query} | hits: {hits} — "
+            "these results are NOT about the requested term."
+        )
+    if broad:
+        return (
+            f"⚠ запрос слишком широкий: hits: {hits} | actual query: {query} — the term "
+            "looks like an identifier; narrow the query before trusting these results."
+        )
+    return f"{label}: hits: {hits} | query: {query}"
+
+
+def _too_broad(count: int | None, term: str) -> bool:
+    """An identifier-like term that matches this many records was not searched literally."""
+    return count is not None and count >= BROAD_SEARCH_HITS and _identifier_like(term)
 
 
 def _citation_lines(citations: Sequence[Mapping[str, Any]]) -> str:
@@ -564,6 +661,36 @@ def _jats_chunks(xml: bytes) -> list[tuple[str, str]]:
             if text:
                 chunks.append((f"body#p{index}", text))
     return chunks
+
+
+#: One supplementary block of a JATS full text; the media link and the size
+#: processing instruction sit inside it.
+_SUPPL_BLOCK = re.compile(r"<supplementary-material\b.*?</supplementary-material>", re.S)
+_SUPPL_HREF = re.compile(r'xlink:href="([^"]+)"')
+_SUPPL_SIZE = re.compile(r"<\?size\s+(\d+)\?>")
+
+
+def _supplementary_links(xml: bytes) -> list[dict[str, Any]]:
+    """(name, size) of every supplementary file linked from one JATS full text.
+
+    The XML names each linked file and carries its size as a processing
+    instruction, so a listing needs no download and no unpacking. A DOCTYPE is
+    refused like every other XML read, so an entity payload is never expanded.
+    """
+    if b"<!DOCTYPE" in xml[:8192]:
+        raise ValueError("a full text with a DOCTYPE is refused")
+    text = xml.decode("utf-8", errors="replace")
+    unique: dict[str, dict[str, Any]] = {}
+    for block in _SUPPL_BLOCK.finditer(text):
+        body = block.group(0)
+        href = _SUPPL_HREF.search(body)
+        if href is None:
+            continue
+        size = _SUPPL_SIZE.search(body)
+        name = href.group(1).strip()
+        if name and name not in unique:
+            unique[name] = {"name": name, "size": int(size.group(1)) if size else None}
+    return list(unique.values())
 
 
 class NetworkTools:
@@ -829,6 +956,7 @@ class NetworkTools:
                         "retmode": "json",
                     },
                 )
+                return self._ncbi_search(db, term, payload)
             elif action == "fetch":
                 ids = _require(str(args.get("ids") or ""), "ids")
                 payload = self._ncbi(
@@ -862,6 +990,58 @@ class NetworkTools:
             output=_external("ncbi", f"{db} {action} {key}", payload),
             summary=f"ncbi {action} db={db}: {len(payload)} characters",
             data={"source": "ncbi", "action": action, "db": db},
+        )
+
+    def _ncbi_search(self, db: str, term: str, payload: str) -> ToolResult:
+        """One esearch answer with its integrity line in front of the raw payload.
+
+        NCBI maps a term onto its own vocabulary and can drop a phrase it does
+        not recognise: the count then belongs to a different query, so a
+        degraded search is a failed step, never a valid result (§6).
+        """
+        facts = _esearch_facts(payload)
+        label = f"NCBI search {db}"
+        if facts is None:
+            block = (
+                f"{label}: the response is not esearch JSON, so the count and the "
+                "query translation are unknown."
+            )
+            return ToolResult(
+                ok=True,
+                output=f"{block}\n{_external('ncbi', f'{db} search {term}', payload)}",
+                summary=f"ncbi search db={db}: unparsed response, {len(payload)} characters",
+                data={"source": "ncbi", "action": "search", "db": db},
+            )
+        count, translation, dropped = facts
+        broad = bool(not dropped and _too_broad(count, term))
+        block = _search_integrity(label, term, count, translation, dropped, broad=broad)
+        data: dict[str, Any] = {
+            "source": "ncbi",
+            "action": "search",
+            "db": db,
+            "count": count,
+            "querytranslation": translation,
+            "dropped_terms": list(dropped),
+        }
+        if dropped:
+            parsed = json.loads(payload)
+            raw_ids = parsed["esearchresult"].get("idlist") or []
+            data["ids"] = [str(item) for item in raw_ids] if isinstance(raw_ids, list) else []
+            data["results_are_not_relevant"] = True
+            return ToolResult(
+                ok=False,
+                error_code="query_degraded",
+                error=block,
+                summary=f"ncbi search db={db}: query degraded, dropped {', '.join(dropped)}",
+                data=data,
+            )
+        if broad:
+            data["warning"] = block
+        return ToolResult(
+            ok=True,
+            output=f"{block}\n{_external('ncbi', f'{db} search {term}', payload)}",
+            summary=f"ncbi search db={db}: {count if count is not None else '?'} hit(s)",
+            data=data,
         )
 
     def uniprot(self, args: Mapping[str, Any]) -> ToolResult:
@@ -974,7 +1154,7 @@ class NetworkTools:
                 data.update(
                     {"identifier": identifier, "count": len(references), "references": references}
                 )
-                lines = _clip(_citation_lines(references))
+                lines = _citation_lines(references)
                 return ToolResult(
                     ok=True,
                     output=wrap_source("literature", f"{identifier} references", lines),
@@ -987,7 +1167,7 @@ class NetworkTools:
                 data.update(
                     {"identifier": identifier, "count": len(citations), "citations": citations}
                 )
-                lines = _clip(_citation_lines(citations))
+                lines = _citation_lines(citations)
                 return ToolResult(
                     ok=True,
                     output=wrap_source("literature", identifier, lines),
@@ -1011,27 +1191,134 @@ class NetworkTools:
                     "https://www.ebi.ac.uk/europepmc/webservices/rest/search?"
                     + urllib.parse.urlencode({"query": query, "format": "json", "pageSize": limit})
                 )
-                payload = self._text(url)
+                return self._europepmc_search(query, self._text(url))
             else:
-                ids = self._ncbi(
-                    "esearch.fcgi",
-                    {"db": "pubmed", "term": query, "retmax": str(limit), "retmode": "json"},
-                )
-                parsed = json.loads(ids)
-                found = ",".join(
-                    str(item) for item in parsed.get("esearchresult", {}).get("idlist", [])
-                )
-                payload = (
-                    self._ncbi("esummary.fcgi", {"db": "pubmed", "id": found, "retmode": "json"})
-                    if found
-                    else json.dumps({"query": query, "count": 0, "ids": []})
-                )
+                return self._pubmed_search(query, limit)
         except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
             return ToolResult(ok=False, error=f"literature {action}: {exc}")
         return ToolResult(
             ok=True,
             output=_external("literature", identifier or query, payload),
             summary=f"literature {action}: {len(payload)} characters",
+            data=data,
+        )
+
+    def _pubmed_search(self, query: str, limit: int) -> ToolResult:
+        """PubMed search: the esearch integrity line, then the esummary records.
+
+        NCBI maps a gene term onto its own vocabulary and drops a phrase it does
+        not know: a dropped term turns the answer into a failed step instead of
+        a list of papers about something else (§6).
+        """
+        ids_payload = self._ncbi(
+            "esearch.fcgi",
+            {"db": "pubmed", "term": query, "retmax": str(limit), "retmode": "json"},
+        )
+        facts = _esearch_facts(ids_payload)
+        if facts is None:
+            raise ValueError("PubMed returned a search response that is not esearch JSON")
+        count, translation, dropped = facts
+        broad = bool(not dropped and _too_broad(count, query))
+        block = _search_integrity("PubMed search", query, count, translation, dropped, broad=broad)
+        data: dict[str, Any] = {
+            "source": "literature",
+            "action": "pubmed",
+            "db": "pubmed",
+            "count": count,
+            "querytranslation": translation,
+            "dropped_terms": list(dropped),
+        }
+        parsed = json.loads(ids_payload)
+        raw_ids = parsed["esearchresult"].get("idlist") or []
+        id_list = [str(item) for item in raw_ids] if isinstance(raw_ids, list) else []
+        if dropped:
+            data["ids"] = id_list
+            data["results_are_not_relevant"] = True
+            return ToolResult(
+                ok=False,
+                error_code="query_degraded",
+                error=block,
+                summary=f"literature pubmed: query degraded, dropped {', '.join(dropped)}",
+                data=data,
+            )
+        if broad:
+            data["warning"] = block
+        found = ",".join(id_list)
+        payload = (
+            self._ncbi("esummary.fcgi", {"db": "pubmed", "id": found, "retmode": "json"})
+            if found
+            else json.dumps({"query": query, "count": 0, "ids": []})
+        )
+        return ToolResult(
+            ok=True,
+            output=f"{block}\n{_external('literature', query, payload)}",
+            summary=f"literature pubmed: {count if count is not None else '?'} hit(s)",
+            data=data,
+        )
+
+    def _europepmc_search(self, query: str, payload: str) -> ToolResult:
+        """Europe PMC search: always surface the hit count and the query it ran.
+
+        Europe PMC answers 200 with errCode/errMsg for a request it rejects, and
+        its hitCount is the only fact that says how broad the answer is, so both
+        are rendered in front of the raw payload (§6).
+        """
+        try:
+            parsed = json.loads(payload)
+        except json.JSONDecodeError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            block = (
+                "Europe PMC search: the response is not JSON, so the hit count and "
+                "the query actually run are unknown."
+            )
+            return ToolResult(
+                ok=True,
+                output=f"{block}\n{_external('literature', query, payload)}",
+                summary=f"literature europepmc: unparsed response, {len(payload)} characters",
+                data={"source": "literature", "action": "europepmc", "db": "europepmc"},
+            )
+        raw_count = parsed.get("hitCount")
+        try:
+            count = int(raw_count) if raw_count is not None else None
+        except (TypeError, ValueError):
+            count = None
+        request = parsed.get("request")
+        translation = ""
+        if isinstance(request, dict):
+            translation = str(request.get("queryString") or "").strip()
+        rejected = str(parsed.get("errMsg") or parsed.get("errorMessage") or "").strip()
+        data: dict[str, Any] = {
+            "source": "literature",
+            "action": "europepmc",
+            "db": "europepmc",
+            "count": count,
+            "querytranslation": translation,
+            "dropped_terms": [],
+        }
+        if rejected:
+            data["error"] = rejected
+            hits = "unknown" if count is None else str(count)
+            block = (
+                f"⚠ Europe PMC search failed: {_inline(rejected)} | actual query: "
+                f"{_inline(translation or query)} | hits: {hits} — no result of this "
+                "query can be trusted."
+            )
+            return ToolResult(
+                ok=False,
+                error_code="query_degraded",
+                error=block,
+                summary=f"literature europepmc: query degraded ({rejected})",
+                data=data,
+            )
+        broad = _too_broad(count, query)
+        block = _search_integrity("Europe PMC search", query, count, translation, (), broad=broad)
+        if broad:
+            data["warning"] = block
+        return ToolResult(
+            ok=True,
+            output=f"{block}\n{_external('literature', query, payload)}",
+            summary=f"literature europepmc: {count if count is not None else '?'} hit(s)",
             data=data,
         )
 
@@ -1168,16 +1455,10 @@ class NetworkTools:
         try:
             payload = self._fetch(url, transport=self._download_transport)
         except RuntimeError as exc:
-            return ToolResult(
-                ok=False,
-                error_code="upstream",
-                error=f"literature supplementary {record}: {exc}",
-            )
+            return self._supplementary_fallback(source, record, str(exc), "upstream")
         if not payload:
-            return ToolResult(
-                ok=False,
-                error_code="empty_archive",
-                error=f"literature supplementary {record}: Europe PMC returned an empty archive",
+            return self._supplementary_fallback(
+                source, record, "Europe PMC returned an empty archive", "empty_archive"
             )
         try:
             archive = zipfile.ZipFile(io.BytesIO(payload))
@@ -1192,6 +1473,8 @@ class NetworkTools:
                 ),
             )
         if not entries:
+            # A valid archive with no members is a definitive "none"; only a
+            # failed or empty response means the endpoint could not answer.
             return ToolResult(
                 ok=False,
                 error_code="empty_archive",
@@ -1335,6 +1618,107 @@ class NetworkTools:
                 "total_bytes": unpacked,
             },
             artifacts=tuple(item["path"] for item in written),
+        )
+
+    def _supplementary_fallback(
+        self, source: str, record: str, reason: str, error_code: str
+    ) -> ToolResult:
+        """What the record actually lists when Europe PMC's archive endpoint fails (§6).
+
+        The supplementaryFiles endpoint can 404 or hang while the record still
+        has supplements; the full-text XML names every linked file and carries
+        its size, so the model gets a real listing instead of a bare failure.
+        """
+        tried = [f"Europe PMC supplementaryFiles ({reason})"]
+        pmcid, has_suppl = self._supplementary_flags(source, record)
+        if not pmcid:
+            return self._supplementary_refused(
+                record, "no PMC full text is known for this record", tried, error_code
+            )
+        if has_suppl != "Y":
+            return self._supplementary_refused(
+                record,
+                f"Europe PMC reports hasSuppl={has_suppl or 'unknown'}",
+                tried,
+                error_code,
+            )
+        tried.append("Europe PMC full-text XML")
+        url = _validate_public_url(
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/"
+            f"{urllib.parse.quote(pmcid)}/fullTextXML"
+        )
+        try:
+            files = _supplementary_links(self._fetch(url))
+        except (RuntimeError, ValueError) as exc:
+            return self._supplementary_refused(
+                record, f"the full-text XML failed: {exc}", tried, error_code
+            )
+        if not files:
+            return self._supplementary_refused(
+                record, "the full-text XML links no supplementary files", tried, error_code
+            )
+        listing = "\n".join(
+            f"{item['name']} ({item['size']} bytes)"
+            if item["size"] is not None
+            else f"{item['name']} (size unknown)"
+            for item in files
+        )
+        text = (
+            f"supplementary files of {record}, listed from the full-text XML "
+            f"({reason}); nothing was unpacked:\n{listing}"
+        )
+        return ToolResult(
+            ok=True,
+            output=_external("literature", f"supplementary {record}", text),
+            summary=f"literature supplementary {record}: {len(files)} file(s) listed",
+            data={
+                "source": "literature",
+                "action": "supplementary",
+                "identifier": record,
+                "pmcid": pmcid,
+                "unpacked": False,
+                "files": files,
+                "tried": tried,
+            },
+        )
+
+    def _supplementary_flags(self, source: str, record: str) -> tuple[str, str]:
+        """(pmcid, hasSuppl) of one record from the Europe PMC core record."""
+        if source == "PMC":
+            query = f"PMCID:{record}"
+        elif source == "DOI":
+            query = f'DOI:"{record}"'
+        else:
+            query = f"EXT_ID:{record} AND SRC:MED"
+        url = _validate_public_url(
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/search?"
+            + urllib.parse.urlencode(
+                {"query": query, "format": "json", "resultType": "core", "pageSize": 1}
+            )
+        )
+        try:
+            parsed = json.loads(self._text(url))
+        except (RuntimeError, ValueError):
+            return "", ""
+        if not isinstance(parsed, dict):
+            return "", ""
+        result_list = parsed.get("resultList")
+        records = result_list.get("result") if isinstance(result_list, dict) else None
+        if not isinstance(records, list) or not records or not isinstance(records[0], dict):
+            return "", ""
+        first = records[0]
+        return str(first.get("pmcid") or "").strip(), str(first.get("hasSuppl") or "").strip()
+
+    @staticmethod
+    def _supplementary_refused(
+        record: str, detail: str, tried: Sequence[str], error_code: str
+    ) -> ToolResult:
+        """A supplementary request that found nothing, naming every path tried."""
+        return ToolResult(
+            ok=False,
+            error_code=error_code,
+            error=f"literature supplementary {record}: {detail}; tried: " + "; ".join(tried),
+            data={"source": "literature", "action": "supplementary", "identifier": record},
         )
 
     def kegg(self, args: Mapping[str, Any]) -> ToolResult:

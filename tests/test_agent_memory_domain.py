@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from loom.agent.memory import collect_prompt_memories, extract_memories, suggest_skill
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 class _FakeLLM:

@@ -17,7 +17,7 @@ from loom.server.skill_models import (
     SessionSkillToggleRequest,
     SessionSkillView,
 )
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = ["build_skills_router"]
 

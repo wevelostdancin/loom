@@ -29,7 +29,7 @@ from loom.server.runner_service import (
     _hitl_profile_of,
     _stored_download_bytes,
 )
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.support.fake_step_runner import graph_config
 
 #: A minimal valid claim: the corpus half of the disk counter sums the stored

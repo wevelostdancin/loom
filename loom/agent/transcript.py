@@ -24,7 +24,7 @@ from typing import Any
 
 from loom.agent.tools.base import ToolEffect
 from loom.execution.ledger import RunRecord
-from loom.server.store import SequenceTable, SessionStore
+from loom.store import SequenceTable, SessionStore
 
 __all__ = [
     "ASSISTANT",

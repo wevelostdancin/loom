@@ -114,10 +114,15 @@ class Hypothesis:
     """A hypothesis and the status the evidence gave it."""
 
     text: str
-    status: Literal["open", "supported", "refuted"] = "open"
+    #: blocked is not a verdict: the hypothesis waits for a human decision, so
+    #: it carries a blocked_reason instead of statistics.
+    status: Literal["open", "supported", "refuted", "blocked"] = "open"
     links: tuple[str, ...] = ()
     #: One-line note recorded with the status change (what decided it).
     note: str | None = None
+    #: Why the hypothesis is blocked (only for status "blocked"): the decision,
+    #: access or input only a human can provide.
+    blocked_reason: str | None = None
     #: The statistics that decided a supported/refuted status: test, n, effect
     #: size, p-value/padj, the confounders that were checked and the negative
     #: control (loom.corpus.service._normalize_statistics). None while open:

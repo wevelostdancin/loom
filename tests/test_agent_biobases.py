@@ -8,6 +8,7 @@ failure instead of a slow, flaky network test.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
@@ -84,6 +85,10 @@ def make_tools(
     return BioBasesTools(network=network), transport
 
 
+def _gz(text: str) -> bytes:
+    return gzip.compress(text.encode("utf-8"))
+
+
 def _zip(files: dict[str, bytes]) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
@@ -114,6 +119,42 @@ GEO_SUMMARY = json.dumps(
     }
 ).encode()
 
+GEO_MATRIX_INDEX = b"""<html><body><pre>
+<a href="/geo/series/GSE12nnn/GSE12345/">Parent Directory</a>   -
+<a href="GSE12345_series_matrix.txt.gz">GSE12345_series_matrix.txt.gz</a>   2024-05-01 10:00  4.3K
+<hr></pre></body></html>"""
+
+GEO_SUPPL_COUNTS = b"""<html><body><pre>
+<a href="GSE12345_gene_counts.tsv.gz">GSE12345_gene_counts.tsv.gz</a>   2024-05-01 10:00  1.0M
+<hr></pre></body></html>"""
+
+#: A series matrix with data rows, complete sample metadata and declared counts.
+GEO_MATRIX = _gz(
+    '!Series_title\t"Rice drought response"\n'
+    '!Series_geo_accession\t"GSE12345"\n'
+    '!Sample_title\t"leaf control"\t"leaf drought"\n'
+    '!Sample_geo_accession\t"GSM1"\t"GSM2"\n'
+    '!Sample_source_name_ch1\t"leaf"\t"leaf"\n'
+    '!Sample_characteristics_ch1\t"genotype: W39"\t"genotype: W39"\n'
+    '!Sample_characteristics_ch1\t"treatment: control"\t"treatment: drought"\n'
+    '!Sample_characteristics_ch1\t"replicate: 1"\t"replicate: 2"\n'
+    '!Sample_data_processing\t"raw counts (HTSeq)"\n'
+    "!series_matrix_table_begin\n"
+    '"ID_REF"\t"GSM1"\t"GSM2"\n'
+    '"LOC_Os01g01010"\t"120"\t"95"\n'
+    "!series_matrix_table_end\n"
+)
+
+GEO_ROUTES = {
+    "esearch.fcgi": GEO_SEARCH,
+    "esummary.fcgi": GEO_SUMMARY,
+    # The file route comes before the directory route: FakeTransport returns the
+    # first fragment that matches and the matrix URL contains "/matrix/" too.
+    "_series_matrix.txt.gz": GEO_MATRIX,
+    "GSE12345/matrix/": GEO_MATRIX_INDEX,
+    "GSE12345/suppl/": GEO_SUPPL_COUNTS,
+}
+
 SRA_SEARCH = b'{"esearchresult":{"idlist":["12345"]}}'
 SRA_RUNINFO = (
     b"Run,ReleaseDate,spots,bases,Experiment,Sample,ScientificName,LibraryStrategy\n"
@@ -129,9 +170,9 @@ ENA_TSV = (
 
 
 def test_geo_series_parses_the_esummary(tmp_path: Path) -> None:
-    tools, transport = make_tools(
-        tmp_path, {"esearch.fcgi": GEO_SEARCH, "esummary.fcgi": GEO_SUMMARY}
-    )
+    # The tool also inspects the matrix and the supplementary listing, so the
+    # fixture serves them; the assertions below are about the esummary alone.
+    tools, transport = make_tools(tmp_path, GEO_ROUTES)
 
     result = tools.data_sources({"action": "geo_series", "accession": "gse12345", "limit": 5})
 
@@ -158,6 +199,316 @@ def test_geo_series_needs_a_gse_accession(tmp_path: Path) -> None:
 
     assert not result.ok
     assert result.error_code == "invalid_accession"
+
+
+# -- dataset contract: matrix vs supplementary, value type, metadata ----------
+
+
+def _geo_summary(samples: list[dict[str, str]], title: str = "Rice OsNAC9 RNA-seq") -> bytes:
+    """An esummary payload with the given sample records and a real ftplink."""
+    return json.dumps(
+        {
+            "result": {
+                "uids": ["200346554"],
+                "200346554": {
+                    "title": title,
+                    "taxon": "Oryza sativa",
+                    "n_samples": len(samples),
+                    "gpl": "GPL37480",
+                    "ftplink": "ftp://ftp.ncbi.nlm.nih.gov/geo/series/GSE346nnn/GSE346554/",
+                    "samples": samples,
+                },
+            }
+        }
+    ).encode()
+
+
+OSNAC_SAMPLES = [
+    {"accession": "GSM1", "title": "W39_1"},
+    {"accession": "GSM2", "title": "W40_1"},
+]
+
+
+def _osnac_routes(
+    matrix: bytes | None,
+    *,
+    samples: list[dict[str, str]] | None = None,
+    suppl: bytes = GEO_SUPPL_COUNTS,
+    matrix_index: bytes = GEO_MATRIX_INDEX,
+) -> dict[str, bytes]:
+    """Routes of one GSE346554 lookup.
+
+    The matrix file route precedes the directory route: FakeTransport returns
+    the first fragment that matches and the file URL contains "/matrix/" too.
+    """
+    routes = {
+        "esearch.fcgi": GEO_SEARCH,
+        "esummary.fcgi": _geo_summary(samples or OSNAC_SAMPLES),
+    }
+    if matrix is not None:
+        routes["_series_matrix.txt.gz"] = matrix
+    routes["GSE346554/matrix/"] = matrix_index
+    routes["GSE346554/suppl/"] = suppl
+    return routes
+
+
+#: The real GSE346554 shape: a sample header, a column header and no data rows.
+GEO_EMPTY_MATRIX = _gz(
+    '!Series_title\t"Rice OsNAC9 RNA-seq"\n'
+    '!Sample_title\t"W39_1"\t"W40_1"\n'
+    '!Sample_geo_accession\t"GSM1"\t"GSM2"\n'
+    '!Sample_characteristics_ch1\t"genotype: W39"\t"genotype: W40"\n'
+    '!Sample_characteristics_ch1\t"treatment: control"\t"treatment: salt"\n'
+    '!Sample_characteristics_ch1\t"replicate: 1"\t"replicate: 1"\n'
+    '!Sample_data_row_count\t"0"\t"0"\n'
+    "!series_matrix_table_begin\n"
+    '"ID_REF"\t"GSM1"\t"GSM2"\n'
+    "!series_matrix_table_end\n"
+)
+
+GEO_OSNAC_SUPPL = b"""<html><body><pre>
+<a href="GSE346554_combined_FPKM.tsv.gz">GSE346554_combined_FPKM.tsv.gz</a>   2026-09-08 17:39  1.0M
+<a href="GSE346554_gene_count_wl39_wl40.csv.gz">GSE346554_gene_count_wl39_wl40.csv.gz</a>   2026-11-10 10:32  604K
+<a href="GSE346554_WL41.9311.filtered_PASS.vcf.gz">GSE346554_WL41.9311.filtered_PASS.vcf.gz</a>   2025-03-26 23:48  62M
+<hr></pre></body></html>"""
+
+GEO_FPKM_MATRIX = _gz(
+    '!Sample_title\t"W39_1"\t"W40_1"\n'
+    '!Sample_geo_accession\t"GSM1"\t"GSM2"\n'
+    '!Sample_characteristics_ch1\t"genotype: W39"\t"genotype: W40"\n'
+    '!Sample_characteristics_ch1\t"treatment: control"\t"treatment: salt"\n'
+    '!Sample_characteristics_ch1\t"replicate: 1"\t"replicate: 1"\n'
+    '!Sample_data_processing\t"quantified with StringTie as FPKM"\n'
+    "!series_matrix_table_begin\n"
+    '"ID_REF"\t"GSM1"\t"GSM2"\n'
+    '"LOC_Os01g01010"\t"12.5"\t"9.75"\n'
+    "!series_matrix_table_end\n"
+)
+
+GEO_COUNTS_MATRIX = _gz(
+    '!Sample_title\t"W39_1"\t"W40_1"\n'
+    '!Sample_geo_accession\t"GSM1"\t"GSM2"\n'
+    '!Sample_characteristics_ch1\t"genotype: W39"\t"genotype: W40"\n'
+    '!Sample_characteristics_ch1\t"treatment: control"\t"treatment: salt"\n'
+    '!Sample_characteristics_ch1\t"replicate: 1"\t"replicate: 1"\n'
+    '!Sample_data_processing\t"raw gene counts from prepDE.py"\n'
+    "!series_matrix_table_begin\n"
+    '"ID_REF"\t"GSM1"\t"GSM2"\n'
+    '"LOC_Os01g01010"\t"120"\t"95"\n'
+    "!series_matrix_table_end\n"
+)
+
+GEO_CONSISTENT_MATRIX = _gz(
+    '!Sample_title\t"W39_1"\t"W39_2"\n'
+    '!Sample_geo_accession\t"GSM1"\t"GSM2"\n'
+    '!Sample_characteristics_ch1\t"genotype: W39"\t"genotype: W39"\n'
+    '!Sample_characteristics_ch1\t"treatment: control"\t"treatment: salt"\n'
+    '!Sample_characteristics_ch1\t"replicate: 1"\t"replicate: 2"\n'
+    "!series_matrix_table_begin\n"
+    '"ID_REF"\t"GSM1"\t"GSM2"\n'
+    '"LOC_Os01g01010"\t"120"\t"95"\n'
+    '"LOC_Os01g01020"\t"7"\t"12"\n'
+    "!series_matrix_table_end\n"
+)
+
+GEO_COLUMN_MISMATCH_MATRIX = _gz(
+    '!Sample_title\t"W39_1"\t"W39_2"\n'
+    '!Sample_geo_accession\t"GSM1"\t"GSM2"\n'
+    '!Sample_characteristics_ch1\t"genotype: W39"\t"genotype: W39"\n'
+    '!Sample_characteristics_ch1\t"treatment: control"\t"treatment: salt"\n'
+    '!Sample_characteristics_ch1\t"replicate: 1"\t"replicate: 2"\n'
+    '!Sample_data_processing\t"raw counts"\n'
+    "!series_matrix_table_begin\n"
+    '"ID_REF"\t"W41_1"\t"W41_2"\n'
+    '"LOC_Os01g01010"\t"120"\t"95"\n'
+    "!series_matrix_table_end\n"
+)
+
+GEO_PARTIAL_MATRIX = _gz(
+    '!Sample_title\t"W39_1"\t"93-11_1"\n'
+    '!Sample_geo_accession\t"GSM1"\t"GSM2"\n'
+    '!Sample_characteristics_ch1\t"genotype: W39"\t""\n'
+    '!Sample_characteristics_ch1\t"treatment: control"\t"treatment: salt"\n'
+    '!Sample_characteristics_ch1\t"replicate: 1"\t"replicate: 1"\n'
+    '!Sample_data_processing\t"raw counts"\n'
+    "!series_matrix_table_begin\n"
+    '"ID_REF"\t"GSM1"\t"GSM2"\n'
+    '"LOC_Os01g01010"\t"120"\t"95"\n'
+    "!series_matrix_table_end\n"
+)
+
+GEO_BIG_MATRIX_INDEX = b"""<html><body><pre>
+<a href="GSE346554_series_matrix.txt.gz">GSE346554_series_matrix.txt.gz</a>   2026-11-11 00:20  62M
+<hr></pre></body></html>"""
+
+
+def test_geo_series_empty_matrix_hands_over_the_supplementary_listing(tmp_path: Path) -> None:
+    tools, _ = make_tools(tmp_path, _osnac_routes(GEO_EMPTY_MATRIX, suppl=GEO_OSNAC_SUPPL))
+
+    result = tools.data_sources({"action": "geo_series", "accession": "GSE346554"})
+
+    assert result.ok, result.error
+    assert result.data["matrix_has_data"] is False
+    assert result.data["matrix_rows"] == 0
+    assert result.data["matrix_columns"] == ["GSM1", "GSM2"]
+    assert result.data["value_type"] is None
+    assert [item["name"] for item in result.data["supplementary_files"]] == [
+        "GSE346554_combined_FPKM.tsv.gz",
+        "GSE346554_gene_count_wl39_wl40.csv.gz",
+        "GSE346554_WL41.9311.filtered_PASS.vcf.gz",
+    ]
+    fpkm, counts, vcf = result.data["supplementary_files"]
+    assert fpkm["size_bytes"] == 1024 * 1024
+    assert fpkm["value_type"] == "FPKM"
+    assert counts["value_type"] == "counts"
+    assert vcf["value_type"] is None
+    assert "EMPTY" in result.output
+    assert "GSE346554_combined_FPKM.tsv.gz (1.0M, FPKM)" in result.output
+    assert "GSE346554_WL41.9311.filtered_PASS.vcf.gz (62.0M, type unknown)" in result.output
+    assert "пуста" in result.output
+    assert any("нужны counts" in warning for warning in result.data["warnings"])
+
+
+def test_geo_series_labels_fpkm_and_warns_against_de(tmp_path: Path) -> None:
+    tools, _ = make_tools(tmp_path, _osnac_routes(GEO_FPKM_MATRIX))
+
+    result = tools.data_sources({"action": "geo_series", "accession": "GSE346554"})
+
+    assert result.ok, result.error
+    assert result.data["matrix_has_data"] is True
+    assert result.data["value_type"] == "FPKM"
+    assert "values: FPKM (declared in the header)" in result.output
+    assert "это FPKM — для дифференциальной экспрессии нужны counts" in result.output
+    assert any("нужны counts" in warning for warning in result.data["warnings"])
+    assert "FPKM (not counts)" in result.summary
+
+
+def test_geo_series_counts_table_raises_no_de_warning(tmp_path: Path) -> None:
+    tools, _ = make_tools(tmp_path, _osnac_routes(GEO_COUNTS_MATRIX))
+
+    result = tools.data_sources({"action": "geo_series", "accession": "GSE346554"})
+
+    assert result.ok, result.error
+    assert result.data["value_type"] == "counts"
+    assert "values: counts (declared in the header)" in result.output
+    assert "нужны counts" not in result.output
+
+
+def test_geo_series_consistent_dataset_raises_no_warning(tmp_path: Path) -> None:
+    tools, _ = make_tools(
+        tmp_path,
+        _osnac_routes(
+            GEO_CONSISTENT_MATRIX,
+            samples=[
+                {"accession": "GSM1", "title": "W39_1"},
+                {"accession": "GSM2", "title": "W39_2"},
+            ],
+        ),
+    )
+
+    result = tools.data_sources({"action": "geo_series", "accession": "GSE346554"})
+
+    assert result.ok, result.error
+    assert result.data["metadata_mismatches"] == []
+    assert result.data["metadata_missing_fields"] == []
+    assert result.data["warnings"] == []
+    assert result.data["value_type"] == "counts"
+    assert "⚠" not in result.output
+
+
+def test_geo_series_reports_a_sample_missing_from_the_matrix(tmp_path: Path) -> None:
+    tools, _ = make_tools(
+        tmp_path,
+        _osnac_routes(
+            GEO_CONSISTENT_MATRIX,
+            samples=[
+                {"accession": "GSM1", "title": "W39_1"},
+                {"accession": "GSM2", "title": "W39_2"},
+                {"accession": "GSM9", "title": "Pokkali_1"},
+            ],
+        ),
+    )
+
+    result = tools.data_sources({"action": "geo_series", "accession": "GSE346554"})
+
+    assert result.ok, result.error
+    entry = next(
+        item
+        for item in result.data["metadata_mismatches"]
+        if item["kind"] == "sample_missing_from_data"
+    )
+    assert entry["sample"] == "GSM9"
+    assert entry["metadata"] == "Pokkali_1"
+    assert "GSM9" in result.output and "Pokkali_1" in result.output
+
+
+def test_geo_series_warns_when_columns_contradict_the_metadata(tmp_path: Path) -> None:
+    tools, _ = make_tools(
+        tmp_path,
+        _osnac_routes(
+            GEO_COLUMN_MISMATCH_MATRIX,
+            samples=[
+                {"accession": "GSM1", "title": "W39_1"},
+                {"accession": "GSM2", "title": "W39_2"},
+            ],
+        ),
+    )
+
+    result = tools.data_sources({"action": "geo_series", "accession": "GSE346554"})
+
+    assert result.ok, result.error
+    mismatch = next(
+        item
+        for item in result.data["metadata_mismatches"]
+        if item["kind"] == "columns_do_not_match_titles"
+    )
+    assert "W41_1" in mismatch["data"]
+    assert "W39_1" in mismatch["metadata"]
+    assert "W41_1" in result.output and "W39_1" in result.output
+    assert "⚠ метаданные" in result.output
+
+
+def test_geo_series_reports_a_characteristic_declared_for_some_samples(
+    tmp_path: Path,
+) -> None:
+    tools, _ = make_tools(
+        tmp_path,
+        _osnac_routes(
+            GEO_PARTIAL_MATRIX,
+            samples=[
+                {"accession": "GSM1", "title": "W39_1"},
+                {"accession": "GSM2", "title": "93-11_1"},
+            ],
+        ),
+    )
+
+    result = tools.data_sources({"action": "geo_series", "accession": "GSE346554"})
+
+    assert result.ok, result.error
+    entry = next(
+        item
+        for item in result.data["metadata_mismatches"]
+        if item["kind"] == "characteristic_incomplete"
+    )
+    assert entry["field"] == "genotype"
+    assert entry["metadata"] == "1/2"
+    assert "genotype" in result.output and "1/2" in result.output
+
+
+def test_geo_series_does_not_read_a_huge_matrix(tmp_path: Path) -> None:
+    # No matrix route: fetching it would fail the test, which proves the size
+    # from the directory index stopped the download.
+    tools, _ = make_tools(tmp_path, _osnac_routes(None, matrix_index=GEO_BIG_MATRIX_INDEX))
+
+    result = tools.data_sources({"action": "geo_series", "accession": "GSE346554"})
+
+    assert result.ok, result.error
+    assert result.data["matrix_has_data"] is None
+    assert "matrix: not read" in result.output
+    assert any(
+        "62.0M" in warning and "не читалась" in warning for warning in result.data["warnings"]
+    )
+    assert result.data["supplementary_files"]
 
 
 def test_sra_runs_parses_the_runinfo_csv(tmp_path: Path) -> None:

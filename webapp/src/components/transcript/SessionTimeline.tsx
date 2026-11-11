@@ -17,6 +17,9 @@ const TONE: Record<string, string> = {
   done: "ok",
   profile_report: "info",
   answer: "info",
+  assistant: "info",
+  user_message: "info",
+  tool_started: "run",
 };
 
 const LABEL: Record<string, string> = {
@@ -29,6 +32,9 @@ const LABEL: Record<string, string> = {
   done: "завершено",
   profile_report: "профиль данных",
   answer: "ответ",
+  assistant: "ответ агента",
+  user_message: "сообщение оператора",
+  tool_started: "инструмент",
 };
 
 interface Point {

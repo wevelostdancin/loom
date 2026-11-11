@@ -492,7 +492,7 @@ class TestVerdictStoreAndApi:
     """verdicts/artifacts persistence and the real GET .../report endpoint."""
 
     def test_store_verdict_round_trip(self, tmp_path: Path) -> None:
-        from loom.server.store import SessionStore
+        from loom.store import SessionStore
 
         store = SessionStore(str(tmp_path / "loom.db"))
         store.create_session("sess-1", source="interactive")
@@ -571,11 +571,11 @@ class TestAgentOnlyRocrate:
         # The autouse isolation fixture points LOOM_ARTIFACT_ROOT at tmp_path;
         # this test asserts the explicit constructor value instead.
         monkeypatch.delenv("LOOM_ARTIFACT_ROOT", raising=False)
+        from loom.events import EventBus
         from loom.provenance.finalize import finalize_provenance
         from loom.registry.index import RegistryIndex
         from loom.registry.loader import AnalysisSpec
-        from loom.server.events import EventBus
-        from loom.server.store import SessionStore
+        from loom.store import SessionStore
 
         config = LoomConfig(db_path=str(tmp_path / "loom.db"), artifact_root=str(tmp_path))
         store = SessionStore(str(tmp_path / "loom.db"))
@@ -652,11 +652,11 @@ class TestPipelineRunWithoutGroundTruth:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pipeline_name: str
     ) -> None:
 
+        from loom.events import EventBus
         from loom.provenance.finalize import finalize_provenance
         from loom.registry.index import RegistryIndex
         from loom.registry.loader import AnalysisSpec, load_pipeline
-        from loom.server.events import EventBus
-        from loom.server.store import SessionStore
+        from loom.store import SessionStore
 
         monkeypatch.delenv("LOOM_ARTIFACT_ROOT", raising=False)
         repo_root = Path(__file__).resolve().parents[1]
@@ -720,11 +720,11 @@ class TestPipelineRunWithoutGroundTruth:
     ) -> None:
         """QC is not execution-only: no outputs still yields qc_unverifiable."""
 
+        from loom.events import EventBus
         from loom.provenance.finalize import finalize_provenance
         from loom.registry.index import RegistryIndex
         from loom.registry.loader import AnalysisSpec, load_pipeline
-        from loom.server.events import EventBus
-        from loom.server.store import SessionStore
+        from loom.store import SessionStore
 
         monkeypatch.delenv("LOOM_ARTIFACT_ROOT", raising=False)
         repo_root = Path(__file__).resolve().parents[1]
@@ -819,7 +819,7 @@ class TestAgentLoopFinalize:
     ) -> None:
         monkeypatch.delenv("LOOM_ARTIFACT_ROOT", raising=False)
         from loom.provenance.finalize import finalize_agent_run
-        from loom.server.store import SessionStore
+        from loom.store import SessionStore
 
         config = LoomConfig(db_path=str(tmp_path / "loom.db"), artifact_root=str(tmp_path))
         store = SessionStore(config.db_path)
@@ -878,7 +878,7 @@ class TestAgentLoopFinalize:
         monkeypatch.delenv("LOOM_ARTIFACT_ROOT", raising=False)
         from loom.corpus.store import SqliteCorpusStore
         from loom.provenance.finalize import finalize_agent_run
-        from loom.server.store import SessionStore
+        from loom.store import SessionStore
 
         config = LoomConfig(db_path=str(tmp_path / "loom.db"), artifact_root=str(tmp_path))
         store = SessionStore(config.db_path)

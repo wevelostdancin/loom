@@ -21,7 +21,7 @@ from typing import Any
 
 from loom.corpus.models import CorpusEntity
 from loom.corpus.store import CorpusStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = [
     "COUNTER_KINDS",

@@ -31,7 +31,7 @@ import type {
 } from "../api/types";
 import { appendDraft, resetDraft } from "../lib/draft";
 import { agentModeRequest, tabForSession } from "../lib/mode";
-import { foldEvents, type FoldResult } from "../lib/events";
+import { foldEvents, settlesDraft, type FoldResult } from "../lib/events";
 import { streamSession } from "../lib/sse";
 
 export interface Toast {
@@ -733,7 +733,14 @@ export const actions = {
           }
           return;
         }
-        resetDraft();
+        // The rest of the turn (commentary, tool calls) leaves the draft alone:
+        // only a settled answer clears it. A settling frame also moves the
+        // cursor past the turn's deltas, so late coalesced chunks of the same
+        // answer (lower seq) cannot resurrect it through the guard above.
+        if (settlesDraft(event)) {
+          resetDraft();
+          draftSeq = event.seq;
+        }
         const previous = getState();
         if (event.seq <= previous.lastSeq) return;
         // The journal is unbounded on the server: keep the live window bounded
@@ -785,6 +792,9 @@ export const actions = {
         void actions.refreshDetail();
         void actions.refreshSessions();
         void actions.refreshInbox();
+        // The drive may have spent its last round or closed the goal: the
+        // counter is stale until the terminal close refetches it (once).
+        void actions.refreshGoal();
       },
     });
   },
@@ -1079,6 +1089,29 @@ export const actions = {
     try {
       await api.closeGoal(sessionId);
       set({ goal: null });
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  },
+
+  /** Pause keeps the goal (and its rounds): the bar offers «Продолжить». */
+  async pauseGoal(): Promise<string | null> {
+    const sessionId = getState().currentId;
+    if (!sessionId) return "Нет открытой сессии";
+    try {
+      set({ goal: await api.pauseGoal(sessionId) });
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  },
+
+  async resumeGoal(): Promise<string | null> {
+    const sessionId = getState().currentId;
+    if (!sessionId) return "Нет открытой сессии";
+    try {
+      set({ goal: await api.resumeGoal(sessionId) });
       return null;
     } catch (error) {
       return error instanceof Error ? error.message : String(error);

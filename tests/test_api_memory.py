@@ -9,7 +9,7 @@ import loom.server.api as api_module
 from loom.agent.transcript import ASSISTANT, USER, TranscriptEntry, TranscriptStore
 from loom.core.config import LoomConfig
 from loom.server.api import create_app
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 @pytest.fixture()

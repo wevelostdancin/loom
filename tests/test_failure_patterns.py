@@ -23,7 +23,7 @@ from loom.healing.patterns import (
     recall_failures,
     record_failure,
 )
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 def _facts(**overrides):

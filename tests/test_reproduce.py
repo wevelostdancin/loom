@@ -575,7 +575,7 @@ def test_reproduce_executes_a_one_step_plan_through_the_executor(
     tmp_path, fake_nextflow, monkeypatch
 ) -> None:
     """A reproduction is a stored one-step plan, not a hand-made launch."""
-    from loom.server.store import SessionStore
+    from loom.store import SessionStore
 
     monkeypatch.setenv("FAKE_GENE_A", "Os01g0100100")
     monkeypatch.setenv("FAKE_GENE_B", "Os01g0100200")

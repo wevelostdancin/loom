@@ -44,8 +44,8 @@ from loom.registry.loader import AnalysisSpec, PipelineSpec
 from loom.runner.stream import read_trace
 
 if TYPE_CHECKING:
-    from loom.server.events import EventBus
-    from loom.server.store import SessionStore
+    from loom.events import EventBus
+    from loom.store import SessionStore
 
 logger = logging.getLogger(__name__)
 

@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
 import loom.server.api as api_module
-import loom.server.store as store_module
+import loom.store.store as store_module
 from loom.server.api import create_app
 from loom.server.runner_service import SessionRunnerService
 from loom.server.web_ui import SESSION_COOKIE, make_cookie, verify_cookie
@@ -512,6 +512,45 @@ def test_artifact_of_another_session_is_hidden(client: TestClient) -> None:
 
     response = client.get(f"/sessions/{other}/artifacts/{key}")
     assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# 5b. Workspace images (plots the transcript renders inline)
+# ---------------------------------------------------------------------------
+
+
+def test_workspace_image_serves_a_plot_and_refuses_other_files(client: TestClient) -> None:
+    """The transcript asks for plots/plot-1.png from the session workspace."""
+    session_id = _create(client, "plot me")
+    plots = Path(client.app.state.config.artifact_root) / session_id / "workspace" / "plots"
+    plots.mkdir(parents=True)
+    (plots / "plot-1.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (plots / "notes.txt").write_text("not an image", encoding="utf-8")
+
+    response = client.get(f"/sessions/{session_id}/workspace/plots/plot-1.png")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/png"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.content == b"\x89PNG\r\n\x1a\n"
+    # Only pictures: a text file is not served through this route.
+    assert client.get(f"/sessions/{session_id}/workspace/plots/notes.txt").status_code == 404
+
+
+def test_workspace_image_rejects_traversal_and_symlink_escapes(client: TestClient) -> None:
+    """A crafted key or a planted symlink never reads a file outside the workspace."""
+    session_id = _create(client, "workspace traversal")
+    session_root = Path(client.app.state.config.artifact_root) / session_id
+    workspace = session_root / "workspace"
+    workspace.mkdir(parents=True)
+    # A real image outside the workspace is the target of the escape attempts.
+    (session_root / "outside.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (workspace / "link.png").symlink_to("/etc/passwd")
+
+    for key in ("../outside.png", "../../etc/passwd", "link.png"):
+        response = client.get(f"/sessions/{session_id}/workspace/{quote(key, safe='')}")
+        assert response.status_code == 404, key
 
 
 # ---------------------------------------------------------------------------

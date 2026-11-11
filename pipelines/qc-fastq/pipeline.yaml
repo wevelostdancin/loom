@@ -10,6 +10,8 @@ analysis_type: qc_assessment
 organism_scope: []
 input_types: [fastq]
 reference_required: false
+tier: core
+status: approved
 nextflow:
   pipeline: pipelines/qc-fastq/main.nf
   revision: "qc-v1"

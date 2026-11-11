@@ -12,6 +12,7 @@ import json
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +68,34 @@ from loom.server.runner_common import (
     _runtime_of,
     logger,
 )
+
+#: The gates an unanswered timeout may close. Only these two have a rejection
+#: the model can work around -- a denied effect, a declined question. Every
+#: other gate records a durable fact a human must settle (an interrupted run, a
+#: lost exit code, a QC verdict, an admission decision), so expiring one would
+#: silently discard the very fact the platform has to keep.
+EXPIRABLE_HITL_TYPES = frozenset({"effect_approval", "agent_question"})
+
+#: The comment recorded when the platform closes an expired gate. It reaches the
+#: model as the denial of the tool call and the operator as the audit detail.
+APPROVAL_TIMEOUT_COMMENT = "истёк таймаут ожидания оператора"
+
+
+def _stamp_epoch(raw: object) -> float | None:
+    """Epoch seconds of a stored ISO-8601 timestamp; None when unreadable.
+
+    An unreadable timestamp answers None, and a gate whose age cannot be proven
+    is left for the operator: the sweep never guesses.
+    """
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        stamp = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=UTC)
+    return stamp.timestamp()
 
 
 class OrchestrationMixin(_RunnerBase):
@@ -337,6 +366,54 @@ class OrchestrationMixin(_RunnerBase):
                 return
             self.store.update_status(session_id, "running")
             self._submit(session_id, _MODE_REJECT, reject_comment=comment)
+
+    def expire_stale_pending(self, now: float | None = None) -> list[tuple[str, str]]:
+        """Reject every operator gate left unanswered past the timeout.
+
+        A gate nobody answers used to park a session in ``waiting_hitl``
+        forever: the drive never resumed and the operator never learned that the
+        question had died. The sweep closes such a gate through the normal
+        reject path, so the drive resumes with a denial (an effect approval) or
+        a decline (an agent question) -- never with a silent stop -- and it
+        publishes a visible ``warning`` event (code ``approval_timeout``) plus
+        an audit row.
+
+        Only :data:`EXPIRABLE_HITL_TYPES` expire; a recovery gate stays until a
+        human settles it. ``config.agent_approval_timeout_minutes == 0``
+        disables the sweep.
+
+        Args:
+            now: Epoch seconds to measure a gate's age against; ``None`` reads
+                the clock. Tests pass an explicit value instead of sleeping.
+
+        Returns:
+            The ``(session_id, type)`` pairs this call closed.
+
+        Best-effort per session: a store failure on one session is logged and the
+        sweep continues, so one broken row never pins every other gate.
+
+        """
+        timeout_minutes = int(self.config.agent_approval_timeout_minutes)
+        if timeout_minutes <= 0:
+            return []
+        deadline = (time.time() if now is None else now) - timeout_minutes * 60
+        expired: list[tuple[str, str]] = []
+        for session in self.store.list_sessions(status="waiting_hitl"):
+            session_id = str(session.get("session_id") or "")
+            if not session_id:
+                continue
+            try:
+                kind = self._stale_gate(session_id, deadline)
+                if kind is None:
+                    continue
+                self.reject(session_id, kind, APPROVAL_TIMEOUT_COMMENT)
+                expired.append((session_id, kind))
+                self._announce_approval_timeout(session_id, kind, timeout_minutes)
+            except Exception:
+                logger.exception(
+                    "session %s: could not expire the stale HITL gate -- continuing", session_id
+                )
+        return expired
 
     # -- flow control (spec section 1.2: pause / steer / rewind) ------------------
 
@@ -825,6 +902,47 @@ class OrchestrationMixin(_RunnerBase):
         if pending is None or pending["type"] != type:
             raise ValueError(f"no pending approval of type {type!r} for session {session_id}")
         return pending
+
+    def _stale_gate(self, session_id: str, deadline: float) -> str | None:
+        """The type of an expirable gate older than deadline, or None.
+
+        The pending row's own created_at is the age: a session that re-entered
+        ``waiting_hitl`` after an approval must not be expired by the age of
+        the gate it already answered.
+        """
+        pending = self.store.get_pending(session_id)
+        if pending is None:
+            return None
+        kind = str(pending.get("type") or "")
+        if kind not in EXPIRABLE_HITL_TYPES:
+            return None
+        created = _stamp_epoch(pending.get("created_at"))
+        if created is None or created > deadline:
+            return None
+        return kind
+
+    def _announce_approval_timeout(self, session_id: str, kind: str, minutes: int) -> None:
+        """Make an expired gate visible: a warning event and an audit row."""
+        self.events.publish(
+            session_id,
+            "warning",
+            {
+                "code": "approval_timeout",
+                "session_id": session_id,
+                "type": kind,
+                "timeout_minutes": minutes,
+                "message": (
+                    f"the {kind} gate was not answered within {minutes} minutes;"
+                    " it was declined and the session resumed"
+                ),
+            },
+        )
+        self.store.add_audit(
+            self.config.actor,
+            "session.approval_timeout",
+            session_id,
+            f"type={kind} timeout_minutes={minutes}",
+        )
 
     def _session_lock(self, session_id: str) -> threading.Lock:
         """Return the per-session lock, creating it on first use (T5.2)."""

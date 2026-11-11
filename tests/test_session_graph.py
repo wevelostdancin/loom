@@ -16,7 +16,7 @@ from langchain_core.messages import AIMessage
 from loom.core.config import LoomConfig
 from loom.queue.worker import run_once
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.conftest import FakeLLM
 from tests.support.fake_step_runner import FakeStepRunner
 

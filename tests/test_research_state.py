@@ -17,7 +17,7 @@ import pytest
 from loom.agent.research_state import render_research_state, research_state_fingerprint
 from loom.corpus.models import Claim
 from loom.corpus.service import attach_claim, attach_entity, update_hypothesis
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 @pytest.fixture()

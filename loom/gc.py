@@ -28,7 +28,7 @@ from loom.core.config import LoomConfig
 from loom.execution.ledger import RunLedger
 from loom.execution.models import OPEN_RUN_STATES
 from loom.execution.service import WORKDIR_PRUNED_FACT
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = [
     "DEFAULT_DAYS",

@@ -28,7 +28,7 @@ from loom.agent.tools.base import (
 from loom.agent.tools.corpus import CorpusTools
 from loom.agent.tools.research import MAX_DEPTH, child_budget, research_registry
 from loom.corpus.store import SqliteCorpusStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 class _NoArgs(ToolArgs):
@@ -257,7 +257,7 @@ def test_child_attaches_corpus_before_returning_synthesis(tmp_path: Path) -> Non
         result = tools.run({"task": "read the paper", "mode": "research"})
 
         assert result.ok
-        assert result.output == "synthesis: suberin induction"
+        assert result.output.startswith("synthesis: suberin induction")
         claims = [entity for entity in corpus.by_session("s1") if entity.kind == "claim"]
         assert len(claims) == 1
         assert claims[0].payload["paper_id"] == paper_id

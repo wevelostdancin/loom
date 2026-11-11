@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from loom.execution.models import OPEN_RUN_STATES, ExecutionPlan, canonical_json
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = ["PlanConflict", "PlanNotFound", "PlanStore", "PlanStoreError"]
 

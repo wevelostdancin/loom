@@ -199,6 +199,12 @@ function num(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+/** One clipped line of prose for the event log. */
+function firstLine(value: unknown, limit = 80): string {
+  const text = (str(value) ?? "").replace(/\s+/g, " ").trim();
+  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
 function argument(payload: Record<string, unknown>, key: string): string | null {
   const args = payload.arguments;
   if (!args || typeof args !== "object") return null;
@@ -276,8 +282,16 @@ function logText(event: SessionEvent): string {
       return "восстановление продолжено";
     case "recovery_hitl":
       return `восстановление остановлено · ${str(payload.reason) ?? "?"}`;
-    case "assistant":
-      return "ассистент";
+    case "assistant": {
+      const text = firstLine(payload.text);
+      return text ? `ассистент · ${text}` : "ассистент";
+    }
+    case "user_message": {
+      const text = firstLine(payload.text);
+      return text ? `оператор · ${text}` : "сообщение оператора";
+    }
+    case "tool_started":
+      return `инструмент · ${str(payload.tool) ?? "запуск"}`;
     default:
       return event.kind;
   }
@@ -295,6 +309,18 @@ function logTone(kind: string, payload: Record<string, unknown>): LogEntry["tone
     if (status === "completed" || status === "done" || status === "ok") return "success";
   }
   return "neutral";
+}
+
+/**
+ * Whether this frame ends the in-flight answer being streamed by `answer_delta`.
+ *
+ * A turn may speak before it acts: the model publishes commentary, then runs
+ * tools, then answers. Only the final answer (or the end of the turn) settles
+ * the draft — a tool call starting must not wipe the words already on screen.
+ */
+export function settlesDraft(event: SessionEvent): boolean {
+  if (event.kind === "assistant" || event.kind === "done" || event.kind === "error") return true;
+  return event.kind === "agent_step" && str((event.payload ?? {}).action) === "final";
 }
 
 /**
@@ -348,8 +374,9 @@ export function foldEvents(events: readonly SessionEvent[], pending?: Pending | 
       answerDraft = (answerDraft ?? "") + delta.text_delta;
       continue;
     }
-    // Anything else means the answer settled (or died): the draft is done.
-    answerDraft = null;
+    // The draft survives the rest of its turn — commentary and tool frames
+    // arrive while the model is still writing; only a settled answer ends it.
+    if (settlesDraft(event)) answerDraft = null;
     // Background jobs (Task 6): bash(background=true) is the one thing that
     // opens a row; a `job_done` record closes it. A closed stream keeps the
     // last known state until the next replay — the jobs are process-local.

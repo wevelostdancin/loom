@@ -107,10 +107,17 @@ function query(params: Record<string, string | number | undefined>): string {
   return text ? `?${text}` : "";
 }
 
-/** Encode an artifact key (`runs/<sid>/report.md`) as a safe path. */
+/**
+ * Encode a file key as a safe path.
+ *
+ * `runs/…` keys are journal artifacts (a report, a run's outputs); every other
+ * key is a workspace file a step wrote (a plot, a notebook), served by the
+ * workspace route. Both encode each segment, never the separators.
+ */
 export function artifactPath(sessionId: string, key: string): string {
   const encoded = key.split("/").map(encodeURIComponent).join("/");
-  return `/sessions/${encodeURIComponent(sessionId)}/artifacts/${encoded}`;
+  const base = key.startsWith("runs/") ? "artifacts" : "workspace";
+  return `/sessions/${encodeURIComponent(sessionId)}/${base}/${encoded}`;
 }
 
 export const api = {
@@ -384,6 +391,13 @@ export const api = {
     request<{ phase: "complete" }>(`/sessions/${encodeURIComponent(id)}/goal/close`, {
       method: "POST",
     }),
+
+  /** Pause the goal; a running drive also stops at its next step boundary. */
+  pauseGoal: (id: string) =>
+    request<Goal>(`/sessions/${encodeURIComponent(id)}/goal/pause`, { method: "POST" }),
+
+  resumeGoal: (id: string) =>
+    request<Goal>(`/sessions/${encodeURIComponent(id)}/goal/resume`, { method: "POST" }),
 
   todos: (id: string) => request<TodosResponse>(`/sessions/${encodeURIComponent(id)}/todos`),
 

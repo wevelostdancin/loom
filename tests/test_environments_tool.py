@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry
-from loom.agent.tools.environments import EnvironmentTools
+from loom.agent.tools.environments import MAX_OUTPUT_CHARS, EnvironmentTools
 
 
 class FakeRunner:
@@ -217,6 +217,32 @@ def test_a_failed_manager_run_reports_its_output(tmp_path: Path) -> None:
     assert not result.ok
     assert result.error_code == "environment_create_failed"
     assert "solver exploded" in (result.error or "")
+
+
+def test_a_failed_manager_run_returns_its_whole_output(tmp_path: Path) -> None:
+    """A conda/pixi log is the point of the call: 4k must not be the ceiling."""
+    log = "".join(f"conda: solving package {index}\n" for index in range(400))
+    runner = FakeRunner(exit_code=2, output=log)
+    _, registry = make_tools(tmp_path, runner)
+
+    result = ToolDispatcher().run(registry.get("ensure_environment"), {"packages": ["mafft"]})
+
+    assert not result.ok
+    assert len(log) > 4_000
+    assert log.rstrip("\n") in (result.error or "")
+    assert "manager output cut" not in (result.error or "")
+
+
+def test_a_pathological_manager_output_is_cut_with_a_note(tmp_path: Path) -> None:
+    runner = FakeRunner(exit_code=2, output="z" * (MAX_OUTPUT_CHARS + 10_000))
+    _, registry = make_tools(tmp_path, runner)
+
+    result = ToolDispatcher().run(registry.get("ensure_environment"), {"packages": ["mafft"]})
+
+    assert not result.ok
+    error = result.error or ""
+    assert f"manager output cut at {MAX_OUTPUT_CHARS:,} characters" in error
+    assert error.count("z") == MAX_OUTPUT_CHARS
 
 
 def test_a_manager_that_creates_nothing_is_a_failure(tmp_path: Path) -> None:

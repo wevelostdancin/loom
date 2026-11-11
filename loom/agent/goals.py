@@ -2,7 +2,7 @@
 
 One active goal per session lives in the goal_state fact (append-only, like
 every other session fact). The fact is the whole state machine: ``phase`` is
-active|complete|blocked, ``rounds`` counts the automatic continue turns already
+active|paused|complete|blocked, ``rounds`` counts the automatic continue turns already
 spent, and ``max_rounds`` (LOOM_AGENT_GOAL_ROUNDS, default 32) is the limit
 that stops the loop.
 
@@ -29,7 +29,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = [
     "GOAL_PHASES",
@@ -38,14 +38,17 @@ __all__ = [
     "close",
     "drive_message",
     "get_goal",
+    "pause",
+    "resume",
     "round_budget",
     "set_active",
     "take_round",
 ]
 
-#: Goal phases (spec §2.4): active drives, complete is done, blocked waits for
-#: a human. The API reports the phase verbatim.
-GOAL_PHASES = frozenset({"active", "complete", "blocked"})
+#: Goal phases (spec §2.4): active drives, paused waits for the operator,
+#: complete is done, blocked waits for a human. The API reports the phase
+#: verbatim.
+GOAL_PHASES = frozenset({"active", "paused", "complete", "blocked"})
 
 #: Default round budget of one goal (env LOOM_AGENT_GOAL_ROUNDS overrides).
 DEFAULT_MAX_ROUNDS = 32
@@ -84,10 +87,13 @@ def set_active(
 ) -> dict:
     """Start (or re-arm) the session's one active goal; return its state.
 
-    An already-active goal is upserted in place: same id, new objective, fresh
-    criteria, a fresh round budget and an empty checkpoint log (a new plan
-    deserves a new log). A completed or blocked goal is history — the next one
-    gets a new id.
+    A goal still in flight (active or paused) is upserted in place: same id,
+    same spent rounds, same round budget and the same checkpoint log — only the
+    objective and its criteria change. A re-arm is the agent restating what it
+    is working on, not a new plan: resetting the counter there is how a goal
+    that ran three rounds showed 0/32 again (manage_goal action="set").
+    A completed or blocked goal is history — the next one gets a new id and a
+    fresh budget.
 
     ``criteria`` is what the goal will be judged by; it is stored verbatim, so
     the agent, the status report and the finish decision read the same list.
@@ -99,19 +105,28 @@ def set_active(
     if not text:
         raise ValueError("the goal objective is required")
     wanted = [str(item).strip() for item in criteria]
-    current = get_goal(store, session_id)
-    goal = {
-        "id": str(current["id"])
-        if current and current.get("phase") == "active"
-        else uuid.uuid4().hex[:12],
-        "objective": text,
-        "criteria": [item for item in wanted if item],
-        "phase": "active",
-        "rounds": 0,
-        "max_rounds": int(max_rounds) if max_rounds is not None else round_budget(),
-        "checkpoints": [],
-    }
-    store.set_fact(session_id, "goal_state", goal)
+    # The same lock as take_round: a re-arm must not overwrite a round a
+    # concurrent driver claimed between the read and the write.
+    with _claim_lock:
+        current = get_goal(store, session_id)
+        if current is not None and current.get("phase") in {"active", "paused"}:
+            goal = {
+                **current,
+                "objective": text,
+                "criteria": [item for item in wanted if item],
+                "phase": "active",
+            }
+        else:
+            goal = {
+                "id": uuid.uuid4().hex[:12],
+                "objective": text,
+                "criteria": [item for item in wanted if item],
+                "phase": "active",
+                "rounds": 0,
+                "max_rounds": int(max_rounds) if max_rounds is not None else round_budget(),
+                "checkpoints": [],
+            }
+        store.set_fact(session_id, "goal_state", goal)
     return goal
 
 
@@ -136,6 +151,52 @@ def close(store: SessionStore, session_id: str) -> dict:
         return goal
     updated = {**goal, "phase": "complete"}
     store.set_fact(session_id, "goal_state", updated)
+    return updated
+
+
+def pause(store: SessionStore, session_id: str) -> dict:
+    """Pause an active goal: no new round is claimed until it is resumed.
+
+    A pause is a stop, not a reset: the round budget and the checkpoint log are
+    kept, so a resume continues the same goal instead of starting a new one.
+    take_round claims only an active goal, so a paused goal never starts another
+    automatic turn.
+
+    Raises:
+        ValueError: The session has no goal, or its phase is not active.
+    """
+    with _claim_lock:
+        goal = get_goal(store, session_id)
+        if goal is None:
+            raise ValueError(f"session {session_id} has no goal")
+        if goal.get("phase") != "active":
+            raise ValueError(
+                "goal phase {!r} cannot be paused, expected 'active'".format(goal.get("phase"))
+            )
+        updated = {**goal, "phase": "paused"}
+        store.set_fact(session_id, "goal_state", updated)
+    return updated
+
+
+def resume(store: SessionStore, session_id: str) -> dict:
+    """Re-arm a paused goal: the round-driver continues from the next round.
+
+    The spent rounds and the checkpoints are kept, so resuming does not grant a
+    fresh budget or lose the breadcrumbs the next round reads.
+
+    Raises:
+        ValueError: The session has no goal, or its phase is not paused.
+    """
+    with _claim_lock:
+        goal = get_goal(store, session_id)
+        if goal is None:
+            raise ValueError(f"session {session_id} has no goal")
+        if goal.get("phase") != "paused":
+            raise ValueError(
+                "goal phase {!r} cannot be resumed, expected 'paused'".format(goal.get("phase"))
+            )
+        updated = {**goal, "phase": "active"}
+        store.set_fact(session_id, "goal_state", updated)
     return updated
 
 

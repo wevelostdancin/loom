@@ -156,6 +156,9 @@ export function HypothesisCard({
           </Badge>
         ) : null}
       </div>
+      {details.blockedReason ? (
+        <p className="esp-hypothesis-meta">Заблокирована: {details.blockedReason}</p>
+      ) : null}
       {details.statistics ? (
         <p className="esp-hypothesis-stats mono">{details.statistics}</p>
       ) : null}

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from loom.agent.tools.base import ToolDispatcher, ToolRegistry
 from loom.agent.tools.corpus import CorpusTools
 from loom.corpus.models import ValidationError
 from loom.corpus.service import (
@@ -23,7 +24,7 @@ from loom.corpus.service import (
 )
 from loom.corpus.store import SqliteCorpusStore
 from loom.execution.ledger import RunLedger
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 @pytest.fixture()
@@ -339,3 +340,98 @@ def test_the_list_tool_returns_the_corpus(store: SessionStore) -> None:
 
     assert result.ok is True
     assert result.data["entities"][0]["kind"] == "hypothesis"
+
+
+# --- blocked: the hypothesis needs a human, not a verdict --------------------
+
+
+def test_a_blocked_hypothesis_needs_a_reason_not_statistics(store: SessionStore) -> None:
+    """A blocker is a question for a human, not a conclusion about the world."""
+    hypothesis = _hypothesis(store)
+
+    result = update_hypothesis(
+        store,
+        hypothesis,
+        status="blocked",
+        blocked_reason="нужен доступ к закрытой базе",
+        session_id="s1",
+    )
+
+    assert result["status"] == "blocked"
+    stored = SqliteCorpusStore(store).get(hypothesis)
+    assert stored is not None
+    assert stored.payload["status"] == "blocked"
+    assert stored.payload["blocked_reason"] == "нужен доступ к закрытой базе"
+    assert stored.payload.get("statistics") is None  # no verdict, no numbers
+
+
+def test_blocked_without_a_reason_is_refused(store: SessionStore) -> None:
+    hypothesis = _hypothesis(store)
+
+    with pytest.raises(ValidationError, match="blocked_reason"):
+        update_hypothesis(store, hypothesis, status="blocked", session_id="s1")
+
+    stored = SqliteCorpusStore(store).get(hypothesis)
+    assert stored is not None and stored.payload["status"] == "open"
+
+
+def test_reopening_a_blocked_hypothesis_clears_the_reason(store: SessionStore) -> None:
+    hypothesis = _hypothesis(store)
+    update_hypothesis(
+        store, hypothesis, status="blocked", blocked_reason="нужен человек", session_id="s1"
+    )
+
+    update_hypothesis(store, hypothesis, status="open", session_id="s1")
+
+    stored = SqliteCorpusStore(store).get(hypothesis)
+    assert stored is not None
+    assert stored.payload["status"] == "open"
+    assert stored.payload["blocked_reason"] is None
+
+
+def test_the_tool_schema_and_handler_accept_blocked(store: SessionStore) -> None:
+    hypothesis = _hypothesis(store)
+    registry = ToolRegistry()
+    CorpusTools(store=store, session_id="s1").register(registry)
+
+    spec = next(entry for entry in registry.specs() if entry["name"] == "corpus_update_hypothesis")
+    status_enum = spec["parameters"]["properties"]["status"]["enum"]
+    assert "blocked" in status_enum
+    assert "blocked_reason" in spec["parameters"]["properties"]
+
+    result = ToolDispatcher().run(
+        registry.get("corpus_update_hypothesis"),
+        {
+            "hypothesis_id": hypothesis,
+            "status": "blocked",
+            "blocked_reason": "нужен доступ к базе",
+        },
+    )
+
+    assert result.ok is True
+    assert result.data["status"] == "blocked"
+    stored = SqliteCorpusStore(store).get(hypothesis)
+    assert stored is not None
+    assert stored.payload["blocked_reason"] == "нужен доступ к базе"
+
+
+def test_supported_still_requires_evidence_and_statistics(store: SessionStore) -> None:
+    """The blocked path must not relax the closing gate."""
+    hypothesis = _hypothesis(store)
+    tools = CorpusTools(store=store, session_id="s1")
+
+    without_stats = tools.update_hypothesis(
+        {"hypothesis_id": hypothesis, "status": "supported", "evidence_ids": [_note(store)]}
+    )
+    without_evidence = tools.update_hypothesis(
+        {
+            "hypothesis_id": hypothesis,
+            "status": "supported",
+            "evidence_ids": [],
+            "statistics": _statistics(),
+        }
+    )
+
+    assert without_stats.ok is False and without_evidence.ok is False
+    stored = SqliteCorpusStore(store).get(hypothesis)
+    assert stored is not None and stored.payload["status"] == "open"

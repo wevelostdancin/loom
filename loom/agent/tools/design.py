@@ -25,9 +25,6 @@ __all__ = [
     "ProfileDataArgs",
 ]
 
-#: Characters of the profile JSON the model sees (the report stays on disk).
-MAX_PROFILE_CHARS = 8_000
-
 
 class ProfileDataArgs(ToolArgs):
     """One folder to measure before any compute is spent on it."""
@@ -111,7 +108,9 @@ class DesignTools:
             "options": report.get("options") or [],
             "summary": report.get("summary") or [],
         }
-        text = json.dumps(payload, ensure_ascii=False, indent=2)[:MAX_PROFILE_CHARS]
+        # The whole report travels: the provider budget is the only place that
+        # truncates and spills it, and a JSON cut here would not even parse.
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
         return ToolResult(
             ok=True,
             output=text,

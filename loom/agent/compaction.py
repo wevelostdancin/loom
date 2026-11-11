@@ -17,9 +17,12 @@ deterministic digest.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from typing import Any
 
+from loom.agent.output import PINNED_TOOLS, json_preview, text_preview
 from loom.agent.transcript import ASSISTANT, TOOL, USER, TranscriptEntry
 
 __all__ = [
@@ -97,14 +100,79 @@ def _markers(entries: Sequence[TranscriptEntry]) -> list[CompactionMarker]:
     return [marker for entry in entries if (marker := parse_marker(entry)) is not None]
 
 
+#: The trailing line a budgeted observation carries: where the full output is.
+_REFERENCE_SUFFIX = re.compile(r"\n\[full output: [^\]\n]+\]$")
+
+
+def _tool_names(entries: Sequence[TranscriptEntry]) -> dict[str, str]:
+    """call id -> tool name, from the assistant turns that declared the calls."""
+    names: dict[str, str] = {}
+    for entry in entries:
+        for call in entry.tool_calls:
+            call_id = call.get("id")
+            name = call.get("name")
+            if isinstance(call_id, str) and isinstance(name, str):
+                names[call_id] = name
+    return names
+
+
+def _split_json_body(content: str) -> tuple[str, dict[str, Any] | list[Any], str] | None:
+    """Split tool content into (prefix, JSON object/array, trailing reference).
+
+    A budgeted observation reads "tool: {valid JSON preview}\n[full output:
+    path]"; a legacy row may hold the raw JSON dump. Returns None when no JSON
+    body spans the whole content between its prefix and its reference line.
+    """
+    suffix = ""
+    head = content
+    match = _REFERENCE_SUFFIX.search(content)
+    if match is not None:
+        suffix = match.group(0)
+        head = content[: match.start()]
+    start = next((index for index, char in enumerate(head) if char in "{["), None)
+    if start is None:
+        return None
+    try:
+        value = json.loads(head[start:])
+    except ValueError:
+        return None
+    if not isinstance(value, (dict, list)):
+        return None
+    return head[:start], value, suffix
+
+
 def _prune(entry: TranscriptEntry, limit: int) -> TranscriptEntry:
-    """Shorten one tool result in the derived view (the row stays intact)."""
+    """Shorten one tool result in the derived view (the row stays intact).
+
+    The cut lands on a valid boundary, never inside a value: a JSON body (a
+    budgeted preview or a legacy dump) becomes a valid JSON preview with a
+    marker, and plain text loses whole lines. The durable transcript keeps
+    every original row, so the marker only reports what this view is missing.
+    """
     if limit <= 0 or entry.role != TOOL or len(entry.content) <= limit:
         return entry
-    head = entry.content[: limit * 2 // 3]
-    tail = entry.content[-(limit // 3) :] if limit >= 3 else ""
-    removed = len(entry.content) - len(head) - len(tail)
-    return replace(entry, content=f"{head}\n... [{removed} chars pruned] ...\n{tail}")
+    split = _split_json_body(entry.content)
+    if split is not None:
+        prefix, value, suffix = split
+        preview = json_preview(
+            value,
+            max(0, limit - len(prefix) - len(suffix)),
+            marker=lambda dropped: {
+                "chars": len(entry.content),
+                "dropped": dropped,
+                "note": "pruned in the provider view; the durable transcript holds the full text",
+            },
+        )
+        if preview is not None:
+            return replace(entry, content=f"{prefix}{preview}{suffix}")
+    return replace(
+        entry,
+        content=text_preview(
+            entry.content,
+            limit,
+            note=lambda dropped: f"\n... [{dropped} chars pruned in the provider view]",
+        ),
+    )
 
 
 def _insert_summary(
@@ -161,11 +229,18 @@ def provider_view(
     markers = _markers(entries)
     covered = [(marker.from_seq, marker.to_seq) for marker in markers]
     latest = markers[-1] if markers else None
+    tool_names = _tool_names(entries)
     view: list[TranscriptEntry] = []
     for entry in entries:
         if parse_marker(entry) is not None:
             continue
         if any(start <= entry.seq <= end for start, end in covered):
+            continue
+        # The model asked for this content explicitly (read_file, a spill
+        # artifact): pruning it would hide the full output it went to read, so
+        # the escape hatch out of a budgeted result stays open.
+        if entry.role == TOOL and tool_names.get(entry.tool_call_id or "") in PINNED_TOOLS:
+            view.append(entry)
             continue
         view.append(_prune(entry, prune_chars))
     if latest is not None and latest.summary.strip():

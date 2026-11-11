@@ -124,11 +124,21 @@ class TestExecuteTimeout:
 
 
 class TestExecuteTruncation:
-    def test_output_truncated_to_10k(self):
-        result = execute("print('x' * 20000)")
+    def test_fifty_thousand_characters_arrive_whole(self):
+        """The sandbox cap no longer eats an ordinary log-sized output."""
+        result = execute("print('y' * 50000)")
 
-        assert len(result.output) < MAX_OUTPUT_CHARS + 200
+        assert result.exit_code == 0
+        assert len(result.output) == 50_001
+        assert result.output.count("y") == 50_000
+        assert "too long" not in result.output
+
+    def test_a_pathological_output_is_cut_at_the_bound_with_a_note(self):
+        result = execute(f"print('Z' * {MAX_OUTPUT_CHARS + 20_000})")
+
         assert result.output.startswith("The output is too long")
+        assert MAX_OUTPUT_CHARS <= len(result.output) < MAX_OUTPUT_CHARS + 500
+        assert result.output.count("Z") == MAX_OUTPUT_CHARS
 
 
 class TestPlots:

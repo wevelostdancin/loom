@@ -220,9 +220,12 @@ class LoomConfig:
     #: Optional cheaper model for the summary call; empty reuses the session
     #: model.
     agent_compact_model: str = ""
-    #: Tool results longer than this are pruned in the provider view (the full
-    #: text stays in the transcript and in full_output artifacts).
-    agent_prune_tool_chars: int = 2000
+    #: Safety net for the provider view: a tool result longer than this is cut
+    #: on a valid boundary (JSON stays valid, text loses whole lines). The real
+    #: budget is agent_tool_result_chars, which spills the full text first; this
+    #: default sits above the read_file page cap so a budgeted result is never
+    #: cut twice, and a pathological/legacy row is still bounded.
+    agent_prune_tool_chars: int = 20000
     #: A tool result longer than this is spilled to an artifact and replaced by
     #: a preview plus a reference.
     agent_tool_result_chars: int = 12000
@@ -240,6 +243,13 @@ class LoomConfig:
     #: "allow for the session" choice grants a scope (a database, the workspace)
     #: instead of one exact call.
     agent_ask_effects: str = ""
+    #: How long an operator approval may stay unanswered before the platform
+    #: closes it itself (minutes; 0 disables the sweep). Only the two gates whose
+    #: rejection is a denial the model can work around expire: an effect
+    #: approval and the agent's own question. A recovery gate (an interrupted
+    #: run, an unknown exit code, a QC verdict, an admission decision) records a
+    #: durable fact a human must settle and never expires.
+    agent_approval_timeout_minutes: int = 30
     #: Comma-separated path globs always refused (e.g. "*.env,.git/*").
     agent_deny_globs: str = ""
     #: Comma-separated path globs that skip an otherwise-required approval.
@@ -385,6 +395,21 @@ class LoomConfig:
         env_nf_config = os.getenv("LOOM_NEXTFLOW_CONFIG")
         if env_nf_config:
             self.nextflow.config_file = env_nf_config
+        # How many pipeline runs may be in flight at once. It is a wall-clock
+        # lever, not a code decision: a host with 64 GB can run more than the
+        # conservative default of two, and the OOM healing already grows a run
+        # that asked for too little memory.
+        env_nf_concurrency = os.getenv("LOOM_MAX_CONCURRENT_RUNS")
+        if env_nf_concurrency:
+            try:
+                concurrency = int(env_nf_concurrency)
+            except ValueError as exc:
+                raise ValueError(
+                    f"LOOM_MAX_CONCURRENT_RUNS must be an integer, got {env_nf_concurrency!r}"
+                ) from exc
+            if concurrency < 1:
+                raise ValueError(f"LOOM_MAX_CONCURRENT_RUNS must be at least 1, got {concurrency}")
+            self.nextflow.max_concurrent_runs = concurrency
 
         env_insecure_bind = os.getenv("LOOM_ALLOW_INSECURE_BIND")
         if env_insecure_bind is not None:
@@ -481,6 +506,11 @@ class LoomConfig:
         env_ask_effects = os.getenv("LOOM_AGENT_ASK_EFFECTS")
         if env_ask_effects is not None:
             self.agent_ask_effects = env_ask_effects.strip()
+        env_approval_timeout = os.getenv("LOOM_AGENT_APPROVAL_TIMEOUT_MIN")
+        if env_approval_timeout is not None:
+            self.agent_approval_timeout_minutes = int(env_approval_timeout)
+        # A negative timeout is nonsense; 0 is the documented "never expire".
+        self.agent_approval_timeout_minutes = max(0, int(self.agent_approval_timeout_minutes))
         env_deny_globs = os.getenv("LOOM_AGENT_DENY_GLOBS")
         if env_deny_globs is not None:
             self.agent_deny_globs = env_deny_globs.strip()
@@ -643,6 +673,7 @@ class LoomConfig:
             "agent_tool_result_chars": self.agent_tool_result_chars,
             "agent_context_tokens": self.agent_context_tokens,
             "agent_ask_effects": self.agent_ask_effects,
+            "agent_approval_timeout_minutes": self.agent_approval_timeout_minutes,
             "agent_deny_globs": self.agent_deny_globs,
             "agent_allow_globs": self.agent_allow_globs,
             "agent_mode": self.agent_mode,

@@ -38,7 +38,7 @@ from loom.server.runner_service import (
     _agent_mode_of,
     hitl_profile_name,
 )
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.support.fake_step_runner import graph_config
 
 
@@ -507,3 +507,23 @@ def test_an_unreadable_corpus_is_an_explicit_journal_line(
     assert TranscriptStore(harness.store).load(session_id)[-1].content == (
         f"{CORPUS_SUMMARY_PREFIX}{text}"
     )
+
+
+def test_an_unset_effect_list_keeps_the_manual_preset_gates(tmp_path: Path) -> None:
+    """LOOM_AGENT_ASK_EFFECTS unset must not silently empty the manual gates.
+
+    The driver used to pass an empty frozenset when the variable was unset,
+    which overrode the preset's own shell/network set: the documented manual
+    gate for a network call simply never asked.
+    """
+    from loom.agent.policy import HITL_PROFILES, ToolEffect
+    from loom.server.agent_driver import configured_ask_effects
+
+    config = graph_config(tmp_path)
+    assert config.agent_ask_effects == ""
+    assert configured_ask_effects(config, "manual") is None
+    assert configured_ask_effects(config, "free") is None
+    assert ToolEffect.NETWORK in HITL_PROFILES["manual"].ask_effects
+
+    config.agent_ask_effects = "network"
+    assert configured_ask_effects(config, "manual") == frozenset({ToolEffect.NETWORK})

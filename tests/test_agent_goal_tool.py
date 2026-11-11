@@ -18,7 +18,7 @@ import pytest
 from loom.agent import goals
 from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry, ToolResult
 from loom.agent.tools.goal import GoalTools
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 def make_store(tmp_path: Path) -> SessionStore:
@@ -89,24 +89,29 @@ def test_set_without_an_objective_is_an_error_not_a_goal(tmp_path: Path) -> None
     assert goals.get_goal(store, "s1") is None
 
 
-def test_rearming_the_goal_keeps_its_id_and_starts_a_new_checkpoint_log(
+def test_rearming_the_goal_keeps_its_id_rounds_and_checkpoints(
     tmp_path: Path,
 ) -> None:
+    """A second 'set' refines the objective; it never resets the counter."""
     store = make_store(tmp_path)
     registry = make_registry(store)
-    call(registry, action="set", objective="первая", criteria=["a"])
+    call(registry, action="set", objective="первая", criteria=["a"], max_rounds=5)
     call(registry, action="checkpoint", checkpoint="старый шаг")
     first_id = goals.get_goal(store, "s1")["id"]
+    goals.take_round(store, "s1")
+    goals.take_round(store, "s1")
 
-    result = call(registry, action="set", objective="вторая", criteria=["b"])
+    result = call(registry, action="set", objective="вторая", criteria=["b"], max_rounds=99)
 
     assert result.ok
     goal = goals.get_goal(store, "s1")
     assert goal["id"] == first_id  # one active goal, upserted in place
     assert goal["objective"] == "вторая"
     assert goal["criteria"] == ["b"]
-    assert goal["checkpoints"] == []  # a new plan, a new log
-    assert goal["rounds"] == 0
+    assert [entry["note"] for entry in goal["checkpoints"]] == ["старый шаг"]
+    assert goal["rounds"] == 2  # the spent rounds survive the re-arm
+    assert goal["max_rounds"] == 5  # and so does the budget
+    assert result.data["rounds"] == 2
 
 
 def test_checkpoints_accumulate_and_survive_a_round_claim(tmp_path: Path) -> None:

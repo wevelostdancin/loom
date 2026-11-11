@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = ["EventBus", "Replay", "format_sse"]
 
@@ -57,6 +57,16 @@ EVENT_KINDS = (
     # The closing attachment summary of an agent session (spec §8.4): what it
     # fixed in the corpus, or the explicit "не удалось зафиксировать" line.
     "corpus_summary",
+    # The model's commentary for a turn that also calls tools: its words are a
+    # chat message of their own, published before the first tool starts so the
+    # streamed text does not vanish when a tool call begins.
+    "assistant",
+    # The operator's own message (POST /messages or /steer): a turn in the
+    # conversation, published once the service accepted it.
+    "user_message",
+    # A call that is about to execute: the step is on screen while it runs,
+    # instead of appearing only when its result lands.
+    "tool_started",
 )
 
 #: Seconds between store polls for subscribers without a live queue.

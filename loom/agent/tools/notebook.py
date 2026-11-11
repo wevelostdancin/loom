@@ -54,7 +54,7 @@ from loom.agent.tools.code import (
 from loom.core.execution import ExecutionContext, ExecutionResult, execute
 from loom.corpus.service import attach_notebook_run
 from loom.provenance.artifacts import ArtifactStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = ["DEFAULT_CELL_TIMEOUT_S", "NotebookTools"]
 
@@ -63,21 +63,27 @@ logger = logging.getLogger(__name__)
 #: Wall-clock cap of one notebook run (one cell or the whole notebook).
 DEFAULT_CELL_TIMEOUT_S = 300.0
 
-#: How much of a cell's source notebook_read echoes back.
-MAX_SOURCE_CHARS = 4_000
+#: Overall cap on what one notebook_read echoes back, like files.read's 20k:
+#: the read is one page, and the provider budget truncates and spills it.
+MAX_READ_CHARS = 20_000
 
-#: How much stdout notebook_run echoes into its own answer (the artifact has it all).
-MAX_OUTPUT_CHARS = 4_000
+#: How much of a cell's source notebook_read echoes back. Equal to the read
+#: page on purpose: a smaller per-cell cap is a second, hidden budget that cuts
+#: data the read was asked to return.
+MAX_SOURCE_CHARS = MAX_READ_CHARS
+
+#: How much stdout notebook_run echoes into its own answer (the artifact has it
+#: all). Equal to the read page for the same reason.
+MAX_OUTPUT_CHARS = MAX_READ_CHARS
 
 #: Notebook kernels kept alive at once (one sandbox worker each). A session
 #: rarely needs more than a couple of notebooks open; the oldest is evicted.
 MAX_OPEN_KERNELS = 3
 
-#: Overall cap on what one notebook_read echoes back, like files.read's 20k:
-#: clipping each cell alone still pours N cells into the model's context.
-MAX_READ_CHARS = 20_000
-
-#: How much of a cell's last expression value the notebook keeps.
+#: How much of a cell's last expression value the notebook keeps. The sandbox
+#: caps one execution's output at 10_000 characters, so this cut has to leave
+#: room for the transport marker and the note inside that cap; a longer value
+#: is cut here, and the note written into the record says so.
 MAX_RESULT_CHARS = 8_000
 
 #: Prefix the sandbox echoes before the repr of a cell's last expression; the
@@ -269,7 +275,8 @@ def _wrap_for_display(code: str) -> str:
                 "    if __loom_text is not None and len(__loom_text) > __loom_limit:",
                 "        __loom_text = (",
                 "            __loom_text[:__loom_limit]",
-                "            + f'\\n[... {len(__loom_text) - __loom_limit} more characters]'",
+                "            + f'\\n[... notebook record cut at {__loom_limit} characters;'",
+                "            f' {len(__loom_text) - __loom_limit} more were not recorded]'",
                 "        )",
                 "    if __loom_text is not None:",
                 f"        print({_DISPLAY_MARKER!r} + str(len(__loom_text)))",

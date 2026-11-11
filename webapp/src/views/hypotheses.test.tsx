@@ -74,4 +74,18 @@ describe("hypothesis cards", () => {
     expect(html).not.toContain("test=");
     expect(html).not.toContain("Конфаундеры:");
   });
+
+  it("shows a blocked hypothesis with the reason it waits on", () => {
+    const html = render(
+      hypothesis({
+        text: "Проверить осмос",
+        status: "blocked",
+        blocked_reason: "нужен доступ к закрытой базе",
+      }),
+    );
+
+    expect(html).toContain("заблокирована");
+    expect(html).toContain("Заблокирована: нужен доступ к закрытой базе");
+    expect(html).not.toContain("test="); // a blocker is not a verdict
+  });
 });

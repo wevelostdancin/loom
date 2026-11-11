@@ -137,7 +137,7 @@ def _preflight_session(tmp_path: Path, metrics: dict, *, calls: list | None = No
     from loom.execution.executor import StepExecution
     from loom.execution.models import RunState
     from loom.server.runner_service import SessionRunnerService
-    from loom.server.store import SessionStore
+    from loom.store import SessionStore
     from tests.conftest import FakeLLM
 
     calls = calls if calls is not None else []

@@ -378,3 +378,37 @@ def test_a_directory_tree_symlink_loop_returns_a_verdict(tmp_path: Path) -> None
 
     assert result.ok is False
     assert result.error_code == UNREADABLE_OUTPUT
+
+
+def test_an_existing_entry_that_cannot_be_resolved_is_unreadable_not_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A symlink loop must not be classified by the interpreter's glob.
+
+    On 3.11/3.12 a literal pattern whose entry cannot be resolved yields no
+    match, so the verifier asks the filesystem directly instead of reporting an
+    existing output as missing.
+    """
+    (tmp_path / "results").mkdir(parents=True)
+    (tmp_path / "results" / "a").symlink_to(tmp_path / "results" / "b")
+    (tmp_path / "results" / "b").symlink_to(tmp_path / "results" / "a")
+    # Simulate the older pathlib: the literal pattern yields no match.
+    monkeypatch.setattr(OutputContract, "resolve_matches", lambda self, work_dir: ())
+
+    result = verify_outputs(step(contract("results/a")), tmp_path)
+
+    assert result.ok is False
+    assert result.error_code == UNREADABLE_OUTPUT
+
+
+def test_a_genuinely_absent_literal_output_is_still_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The unreadable fallback must not turn a missing output into a verdict it is not."""
+    (tmp_path / "results").mkdir(parents=True)
+    monkeypatch.setattr(OutputContract, "resolve_matches", lambda self, work_dir: ())
+
+    result = verify_outputs(step(contract("results/absent.txt")), tmp_path)
+
+    assert result.ok is False
+    assert result.error_code == MISSING_REQUIRED_OUTPUT

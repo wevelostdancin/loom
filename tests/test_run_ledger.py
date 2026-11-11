@@ -29,7 +29,7 @@ from loom.execution.ledger import (
 )
 from loom.execution.models import ExecutionPlan, PlanLimits, PlanStep, seal_plan
 from loom.execution.plan_store import PlanStore
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 @pytest.fixture()

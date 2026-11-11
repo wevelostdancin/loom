@@ -218,6 +218,25 @@ def _verify_directories(
     return tuple(paths), hashes
 
 
+def _entry_exists_but_unresolved(root: Path, pattern: str) -> bool:
+    """Whether a literal output pattern names an entry that cannot be resolved.
+
+    Only literal patterns are checked: a wildcard does not name one entry, and
+    ``os.path.lexists`` follows no symlink, so a broken link or a symlink loop is
+    reported as unreadable rather than silently missing.
+    """
+    if any(char in pattern for char in "*?["):
+        return False
+    candidate = root / pattern
+    if not os.path.lexists(candidate):
+        return False
+    try:
+        candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return True
+    return False
+
+
 def _verify_contract(
     contract: OutputContract, root: Path
 ) -> tuple[tuple[str, ...], dict[str, str]]:
@@ -232,6 +251,15 @@ def _verify_contract(
             UNREADABLE_OUTPUT, f"cannot resolve output {contract.glob!r}: {exc}"
         ) from exc
     if not matches:
+        # pathlib hides a symlink loop: on 3.11/3.12 a literal pattern whose entry
+        # cannot be resolved yields nothing, which would report an existing but
+        # unreadable output as missing. Ask the filesystem directly so the verdict
+        # does not depend on the interpreter version.
+        if _entry_exists_but_unresolved(root, contract.glob):
+            raise _ContractError(
+                UNREADABLE_OUTPUT,
+                f"cannot resolve output {contract.glob!r}: the entry exists but does not resolve",
+            )
         raise _ContractError(
             MISSING_REQUIRED_OUTPUT,
             f"required output {contract.name!r} not found: {contract.glob}",

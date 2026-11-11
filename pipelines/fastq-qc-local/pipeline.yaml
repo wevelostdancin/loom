@@ -16,6 +16,7 @@ input_types: [fastq]
 reference_required: false
 # Explicit-run step of the synthetic_fastq chain: never a selector candidate.
 tier: optional
+status: approved
 nextflow:
   pipeline: pipelines/local/fastq_qc.nf
   revision: "fastq-qc-v1"

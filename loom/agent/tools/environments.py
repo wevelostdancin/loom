@@ -73,8 +73,10 @@ ENVIRONMENT_LOCK_MISSING = "environment_lock_missing"
 #: How long one manager command may take (a conda solve is slow but bounded).
 DEFAULT_TIMEOUT_S = 900
 
-#: How much manager output a failed call echoes back (the tool budget).
-MAX_OUTPUT_CHARS = 4000
+#: Safety bound on one manager command's echoed output. The tool returns the
+#: manager's full log (conda/pixi diagnostics are the point of the call); only
+#: a pathological payload is cut, and the cut is named in the text.
+MAX_OUTPUT_CHARS = 1_000_000
 
 #: One conda package spec: no leading dash, no whitespace, no shell metacharacters.
 #: The argv construction already prevents shell injection; this also prevents a
@@ -362,7 +364,7 @@ class EnvironmentTools:
                     error_code=ENVIRONMENT_CREATE_FAILED,
                     error=(
                         f"ensure_environment: {argv[0]} exited {code} for {env_dir.name}"
-                        f"\n{output[-MAX_OUTPUT_CHARS:]}"
+                        f"\n{_echo(output)}"
                     ).rstrip(),
                     data={
                         "path": str(env_dir),
@@ -532,7 +534,7 @@ class EnvironmentTools:
         except OSError as exc:
             return 127, f"cannot start {argv[0]}: {exc}"
         output = (completed.stdout or "") + (completed.stderr or "")
-        return completed.returncode, output[-MAX_OUTPUT_CHARS:]
+        return completed.returncode, output
 
 
 def _detect_manager() -> str | None:
@@ -541,6 +543,16 @@ def _detect_manager() -> str | None:
         if shutil.which(name) is not None:
             return name
     return None
+
+
+def _echo(output: str) -> str:
+    """The manager's full output, or a cut that names itself at the safety bound."""
+    if len(output) <= MAX_OUTPUT_CHARS:
+        return output
+    return (
+        output[:MAX_OUTPUT_CHARS]
+        + f"\n… [manager output cut at {MAX_OUTPUT_CHARS:,} characters; the source wrote more]"
+    )
 
 
 def _label(raw: Any) -> str | None:

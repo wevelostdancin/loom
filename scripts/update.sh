@@ -112,6 +112,8 @@ step_ok preflight
 step backup
 backup_out="$(run_python '
 import json
+import os
+import shutil
 import sqlite3
 import sys
 from datetime import UTC, datetime
@@ -155,12 +157,28 @@ try:
 except sqlite3.Error as exc:
     print(f"cannot back up {db}: {exc}")
     raise SystemExit(1)
-meta = {"schema_version": int(row[0]) if row is not None else None, "database": str(db)}
+# The audit journal is only verifiable with its HMAC key, which lives next to the
+# database: a snapshot that leaves it behind restores as an unverifiable journal.
+key = Path(f"{db}.audit-key")
+snapshot_key = candidate.with_suffix(".audit-key")
+if key.is_file():
+    try:
+        shutil.copyfile(key, snapshot_key)
+        os.chmod(snapshot_key, 0o600)
+    except OSError as exc:
+        print(f"cannot back up the audit key {key}: {exc}")
+        raise SystemExit(1) from exc
+meta = {
+    "schema_version": int(row[0]) if row is not None else None,
+    "database": str(db),
+    "audit_key": snapshot_key.name if key.is_file() else None,
+}
 candidate.with_suffix(".meta").write_text(json.dumps(meta, indent=2) + "\n")
 ordered = sorted(backups_dir.glob("loom-*.db"), key=lambda path: (path == candidate, path.name))
 for old in ordered[:-keep]:
     old.unlink(missing_ok=True)
     old.with_suffix(".meta").unlink(missing_ok=True)
+    old.with_suffix(".audit-key").unlink(missing_ok=True)
 print(f"backup: {candidate}")
 ' "$LOOM_DB_PATH" "$LOOM_BACKUPS_DIR" 2>&1)" || fail backup "$backup_out"
 printf '%s\n' "$backup_out"

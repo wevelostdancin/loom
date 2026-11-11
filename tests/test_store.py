@@ -9,7 +9,7 @@ from collections.abc import Generator
 
 import pytest
 
-from loom.server.store import SESSION_STATUSES, SessionStore
+from loom.store import SESSION_STATUSES, SessionStore
 
 
 @pytest.fixture()
@@ -229,6 +229,31 @@ def test_wal_mode_enabled(tmp_path) -> None:
         with sqlite3.connect(db) as conn:
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         assert mode == "wal"
+    finally:
+        store.close()
+
+
+def test_wal_mode_uses_normal_synchronous(tmp_path) -> None:
+    """One fsync per commit is too much: WAL runs with synchronous=NORMAL.
+
+    The pragma is per connection, so it is read from the writer connection; the
+    journal mode is persistent and read from a fresh connection.
+    """
+    db = str(tmp_path / "sync.db")
+    store = SessionStore(db)
+    try:
+        assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    finally:
+        store.close()
+
+
+def test_memory_store_accepts_the_synchronous_pragma() -> None:
+    """An in-memory store has no WAL, so the pragma must not raise on open."""
+    store = SessionStore(":memory:")
+    try:
+        assert store._conn.execute("PRAGMA synchronous").fetchone()[0] in {0, 1, 2}
     finally:
         store.close()
 

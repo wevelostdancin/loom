@@ -40,7 +40,7 @@ from loom.agent.policy import (
 from loom.agent.research_state import render_research_state, research_state_fingerprint
 from loom.agent.session import run_agent_session
 from loom.agent.skills_service import SkillsService, make_skill_write_tool, overrides_from_store
-from loom.agent.subagent import DelegateTool
+from loom.agent.subagent import DELEGATE_HISTORY_FACT, DelegateHistoryStore, DelegateTool
 from loom.agent.tools.ask import AskUserTool, QuestionRequired
 from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry
 from loom.agent.tools.biobases import BioBasesTools
@@ -51,6 +51,7 @@ from loom.agent.tools.design import DesignTools
 from loom.agent.tools.environments import EnvironmentTools
 from loom.agent.tools.files import WorkspaceFiles
 from loom.agent.tools.goal import GoalTools
+from loom.agent.tools.identity import GeneIdentityTools
 from loom.agent.tools.knowledge import SkillTools
 from loom.agent.tools.network import NetworkTools
 from loom.agent.tools.notebook import NotebookTools
@@ -115,6 +116,21 @@ from loom.server.runner_common import (
     plan_compiled_payload,
     progress_payload,
 )
+
+
+def configured_ask_effects(config: Any, profile: str) -> frozenset[ToolEffect] | None:
+    """The operator's effect gates, or None to keep the preset's own set.
+
+    An unset LOOM_AGENT_ASK_EFFECTS means "no override": passing an empty set
+    instead would silently disable the manual preset's own shell/network gates,
+    which is exactly what docs/agent-auto.md promises it keeps. The free
+    (Explore) preset never asks, so it always keeps its empty set.
+    """
+    if profile == "free":
+        return None
+    values = [item.strip() for item in config.agent_ask_effects.split(",") if item.strip()]
+    return frozenset(ToolEffect(item) for item in values) if values else None
+
 
 #: The verdict line the critic prompt demands: ``VERDICT: PASS`` or
 #: ``VERDICT: FAIL``. The legacy words sound/weak/unsound are still accepted.
@@ -514,6 +530,12 @@ class AgentMixin(_RunnerBase):
         # (Enrichr) and STRING interactions. One HTTP client, one cache, one
         # politeness budget — a second client would double every rate limit.
         BioBasesTools(network=network, workspace=workspace).register(registry)
+        # A symbol is not an identity: RAP-DB, UniProt, NCBI Gene and Ensembl
+        # Plants disagree often enough that the answer must be one agreed locus
+        # or an explicit conflict, never a silently chosen winner. It rides the
+        # same NetworkTools transport and cache (no second HTTP client), and its
+        # fetch seam is the private _text accessor for that reason.
+        GeneIdentityTools(fetch=network._text).register(registry)
         # The reference a plan needs may still be a PLACEHOLDER; the agent can
         # pin it (from a local file or the registry locator) as one approved
         # step instead of failing at plan compilation (audit A8).
@@ -624,6 +646,21 @@ class AgentMixin(_RunnerBase):
             except Exception:
                 logger.exception("session %s: critic review was not recorded", session_id)
 
+        def delegated_spill(tool_name: str, body: str) -> str:
+            """Full output of a delegated tool, spilled into this workspace.
+
+            The child runs with its own decider; without a spill seam its big
+            results exist only in the child's history and are pruned there. The
+            parent can read the artifact by its reference, exactly like its own.
+            """
+            directory = spill_dir(workspace)
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / output_reference(tool_name, body)
+            temporary = path.with_suffix(path.suffix + ".tmp")
+            temporary.write_text(body, encoding="utf-8")
+            temporary.replace(path)
+            return path.relative_to(workspace).as_posix()
+
         DelegateTool(
             parent=registry,
             recon_factory=subagent_decider,
@@ -631,6 +668,22 @@ class AgentMixin(_RunnerBase):
             cost_of=research_cost,
             on_usage=research_usage,
             on_review=record_review,
+            # A delegated run's big results get the same full-output artifact
+            # the parent's own tools get.
+            spill=delegated_spill,
+            # The child decider gets the same compaction trigger, prune budget
+            # and context window as this session: a research sweep that reads
+            # twenty pages must not hit the provider window mid-run.
+            config=self.config,
+            # Saved child transcripts ride one session fact (bounded in
+            # subagent.py): a later delegate(continue_id=...) resumes from them,
+            # with no second database and no file in the workspace.
+            history_store=DelegateHistoryStore(
+                load=lambda: self.store.get_fact(session_id, DELEGATE_HISTORY_FACT),
+                save=lambda payload: self.store.set_fact(
+                    session_id, DELEGATE_HISTORY_FACT, payload
+                ),
+            ),
             # The session budget is built further down; the tool reads it
             # lazily and charges the child's steps and dollars back into it
             # (spec §9: a delegation cannot multiply the ceiling).
@@ -742,17 +795,9 @@ class AgentMixin(_RunnerBase):
         )
         policy = hitl.policy(
             workspace=workspace,
-            # The operator's effect list still tunes the asking presets; the
-            # free preset never asks, so it keeps its empty set.
-            ask_effects=(
-                None
-                if hitl.name == "free"
-                else frozenset(
-                    ToolEffect(value.strip())
-                    for value in self.config.agent_ask_effects.split(",")
-                    if value.strip()
-                )
-            ),
+            # The operator's effect list still tunes the asking presets; an
+            # unset list keeps the preset's own gates, and free never asks.
+            ask_effects=configured_ask_effects(self.config, hitl.name),
             deny_globs=tuple(
                 item.strip() for item in self.config.agent_deny_globs.split(",") if item.strip()
             ),

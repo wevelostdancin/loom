@@ -82,7 +82,7 @@ from loom.server.runner_common import (
     plan_compiled_payload,
     progress_payload,
 )
-from loom.server.store import (
+from loom.store import (
     COMPUTE_PROVIDER,
 )
 

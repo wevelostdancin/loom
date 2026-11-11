@@ -17,6 +17,7 @@ import { formatVerdict, plural } from "../lib/format";
 import {
   activeStage,
   buildTranscript,
+  jumpTarget,
   type AgentItem,
   type AssistantItem,
   type StageGroupItem,
@@ -178,6 +179,9 @@ export function Transcript({
     return () => timers.forEach((timer) => window.clearTimeout(timer));
   }, [items.length, newCount]);
   const activeGroup = useMemo(() => activeStage(items), [items]);
+  // Where the header chip goes: the live stage, or the live agent chain when
+  // the session has no stage ledger at all (an Explore conversation).
+  const jump = useMemo(() => jumpTarget(items), [items]);
 
   // Why the live chain waits (UI brief §3): a gate, a running process, or
   // simply the next step — a reason, never a blank row.
@@ -237,17 +241,17 @@ export function Transcript({
   });
 
   const onJumpClick = useCallback(() => {
-    if (!activeGroup) return;
-    const target = rootRef.current?.querySelector<HTMLElement>(`[data-tx-id="${activeGroup.id}"]`);
+    if (!jump) return;
+    const target = rootRef.current?.querySelector<HTMLElement>(`[data-tx-id="${jump.id}"]`);
     if (target) {
       scrollTo(target);
       return;
     }
     // Virtualisation can drop the row from the DOM; ask the virtualiser for
     // its index instead of silently doing nothing.
-    const index = items.findIndex((item) => item.id === activeGroup.id);
+    const index = items.findIndex((item) => item.id === jump.id);
     if (index >= 0 && virtualize) virtualizer.scrollToIndex(index, { align: "start" });
-  }, [activeGroup, items, scrollTo, virtualize, virtualizer]);
+  }, [jump, items, scrollTo, virtualize, virtualizer]);
 
   // The jump affordance lives in the header chrome, not as a pill floating over
   // the log: an overlay covered the first block and duplicated the header state.

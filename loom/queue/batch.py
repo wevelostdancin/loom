@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 from loom.queue.worker import BATCH_PRIORITY
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = [
     "Batch",

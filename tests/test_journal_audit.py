@@ -15,10 +15,10 @@ from loom.agent.budget import Budget
 from loom.agent.loop import ModelDecision
 from loom.agent.session import run_agent_session
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.events import EventBus
 from loom.provenance.agent_facts import AgentFacts
 from loom.provenance.report import render_agent_report
-from loom.server.events import EventBus
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.test_runner_agent import make_service, seed
 
 
@@ -123,3 +123,55 @@ def test_a_ptc_deny_from_the_sandbox_is_journaled_as_an_error(
     ptc_rows = [row for row in store.decisions("s1") if row.get("action") == "ptc_call"]
     assert ptc_rows, store.decisions("s1")
     assert ptc_rows[0]["outcome"] == "error", ptc_rows
+
+
+def test_the_bus_carries_the_commentary_the_started_call_and_its_result(
+    tmp_path: Path,
+) -> None:
+    """Chat liveness: the turn speaks, the call starts, then its result lands."""
+    store = SessionStore(str(tmp_path / "loom.db"))
+    events = EventBus(store)
+    registry = ToolRegistry()
+    registry.register(bash_tool())
+
+    run_agent_session(
+        store=store,
+        events=events,
+        session_id="s1",
+        workspace=tmp_path,
+        budget=Budget(max_steps=5),
+        decider=scripted(
+            [
+                ModelDecision(
+                    thought="посмотрю каталог",
+                    tool="bash",
+                    arguments={"command": "ls"},
+                    tool_call_id="call_1",
+                ),
+                ModelDecision(thought="done", final="ok"),
+            ]
+        ),
+        registry=registry,
+    )
+
+    published = [(event.kind, event.payload) for event in events.replay("s1")]
+    kinds = [kind for kind, _payload in published]
+    # The words reach the stream before the tool starts, and the start before
+    # the result: the SPA never has to blank the text it already showed.
+    assert kinds.index("assistant") < kinds.index("tool_started") < kinds.index("agent_step")
+    assert next(payload for kind, payload in published if kind == "assistant") == {
+        "text": "посмотрю каталог"
+    }
+    assert next(payload for kind, payload in published if kind == "tool_started") == {
+        "call_id": "call_1",
+        "tool": "bash",
+        "arguments": {"command": "ls"},
+        "rationale": "посмотрю каталог",
+        "thinking": "",
+    }
+    result = next(
+        payload
+        for kind, payload in published
+        if kind == "agent_step" and payload.get("tool") == "bash"
+    )
+    assert result["call_id"] == "call_1"

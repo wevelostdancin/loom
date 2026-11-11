@@ -25,7 +25,7 @@ from loom.corpus.models import (
 )
 from loom.corpus.store import SqliteCorpusStore
 from loom.execution.ledger import RunLedger
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = [
     "CLOSING_STATUSES",
@@ -217,8 +217,9 @@ def attach_experiment_note(
 #: Relation of a hypothesis to the evidence that decided its status.
 REL_HYPOTHESIS_EVIDENCE = "hypothesis_evidence"
 
-#: Statuses a hypothesis can be moved to.
-HYPOTHESIS_STATUSES = frozenset({"open", "supported", "refuted"})
+#: Statuses a hypothesis can be moved to. blocked is not a verdict: the
+#: hypothesis waits for a human, so it needs a reason instead of statistics.
+HYPOTHESIS_STATUSES = frozenset({"open", "supported", "refuted", "blocked"})
 
 #: Corpus kinds that can support or refute a hypothesis.
 EVIDENCE_KINDS = frozenset({"experiment_note", "claim", "algorithm"})
@@ -475,18 +476,23 @@ def update_hypothesis(
     evidence_ids: Sequence[str] = (),
     note: str | None = None,
     statistics: Mapping[str, Any] | None = None,
+    blocked_reason: str | None = None,
     session_id: str,
     actor: str = "agent",
 ) -> dict[str, Any]:
     """Move a hypothesis to a status, with the evidence and statistics behind it.
 
-    A status other than open requires at least one evidence id: an experiment
-    note, a claim read from a paper, an algorithm artifact, or a run of this
-    session. A status that closes the hypothesis (supported, refuted) also
-    requires the statistics that decided it: a named test with its n, an effect
-    size, a p-value or an adjusted padj, the confounders that were checked and
-    the negative control. A conclusion without them is a guess, and a guess is
-    not knowledge — the change is refused instead of recorded.
+    A status that closes the hypothesis (supported, refuted) requires at least
+    one evidence id — an experiment note, a claim read from a paper, an
+    algorithm artifact, or a run of this session — and the statistics that
+    decided it: a named test with its n, an effect size, a p-value or an
+    adjusted padj, the confounders that were checked and the negative control.
+    A conclusion without them is a guess, and a guess is not knowledge — the
+    change is refused instead of recorded.
+
+    A blocked hypothesis is the opposite of a conclusion: it waits for a human
+    decision, so it requires a blocked_reason and carries no statistics. It is
+    not a closing status, so it never touches the critic verdict.
 
     A closing status also needs notebook evidence from a clean Restart & Run
     All: a notebook note without the clean-run marker, or a notebook algorithm
@@ -500,10 +506,11 @@ def update_hypothesis(
     Args:
         store: Durable store owning the corpus tables.
         hypothesis_id: Hypothesis entity to move.
-        status: One of HYPOTHESIS_STATUSES (open, supported, refuted).
+        status: One of HYPOTHESIS_STATUSES (open, supported, refuted, blocked).
         evidence_ids: Corpus ids or run ids that justify the status.
         note: One line saying what decided the status.
         statistics: Required to close; validated whenever it is given.
+        blocked_reason: Required for blocked; the decision only a human can make.
         session_id: Session whose run ids count as evidence.
         actor: Audit actor (agent, unless a human decided).
 
@@ -522,6 +529,18 @@ def update_hypothesis(
             f"unknown hypothesis status {status!r}: expected one of "
             f"{', '.join(sorted(HYPOTHESIS_STATUSES))}"
         )
+    reason = str(blocked_reason or "").strip()
+    if status == "blocked":
+        if not reason:
+            raise ValidationError(
+                "a blocked hypothesis needs a blocked_reason: the decision, access or "
+                "input only a human can provide"
+            )
+        if statistics is not None:
+            raise ValidationError(
+                "a blocked hypothesis carries no statistics: it is a question for a "
+                "human, not a verdict"
+            )
     statistics_payload: dict[str, Any] | None = None
     if statistics is None:
         if status in CLOSING_STATUSES:
@@ -538,7 +557,7 @@ def update_hypothesis(
                 f"{', '.join(missing)}"
             )
     evidence = _resolve_evidence(store, evidence_ids, session_id, status=status)
-    if status != "open" and not evidence:
+    if status in CLOSING_STATUSES and not evidence:
         raise ValidationError(
             f"a {status} hypothesis needs at least one evidence id (experiment_note,"
             " claim, algorithm or a run of this session)"
@@ -547,7 +566,13 @@ def update_hypothesis(
     for item in evidence:
         if item["id"] not in links:
             links.append(item["id"])
-    payload = {**entity.payload, "status": status, "links": links}
+    payload = {
+        **entity.payload,
+        "status": status,
+        "links": links,
+        # A reason only describes a blocker: reopening clears the stale one.
+        "blocked_reason": reason if status == "blocked" else None,
+    }
     if note is not None:
         payload["note"] = note
     if statistics_payload is not None:
@@ -583,6 +608,7 @@ def update_hypothesis(
         "links": links,
         "note": note,
         "statistics": statistics_payload,
+        "blocked_reason": reason if status == "blocked" else None,
     }
 
 

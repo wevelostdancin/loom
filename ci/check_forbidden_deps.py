@@ -16,10 +16,14 @@ import sys
 import tomllib  # stdlib since 3.11 (requires-python in pyproject.toml)
 from pathlib import Path
 
+#: Distributions loom must not depend on (tech-spec §2.4). ``biopython`` is
+#: deliberately absent: the sandbox preloads the scientific stack for generated
+#: code (``DEFAULT_SANDBOX_PACKAGES`` includes ``Bio``), so it is a declared
+#: runtime dependency, not loom's own API surface. The import ban below still
+#: applies to loom's modules.
 FORBIDDEN: frozenset[str] = frozenset(
     {
         "scanpy",
-        "biopython",
         "cobra",
         "biom-format",
         "langchain",
@@ -28,6 +32,11 @@ FORBIDDEN: frozenset[str] = frozenset(
         "nest-asyncio",
     }
 )
+
+#: Import names banned in loom, tests and ci. A superset of :data:``FORBIDDEN``:
+#: the sandbox may *install* biopython for generated code, but no loom module may
+#: import ``Bio``.
+FORBIDDEN_IMPORTS: frozenset[str] = FORBIDDEN | {"bio"}
 
 # PEP 508 name token: everything up to an extras bracket / version specifier /
 # marker / whitespace.
@@ -116,7 +125,7 @@ def find_import_violations(roots: tuple[str, ...] = SCAN_ROOTS) -> list[str]:
                 if match is None:
                     continue
                 module = match.group(1).split(".")[0].lower().replace("_", "-")
-                if module in FORBIDDEN:
+                if module in FORBIDDEN_IMPORTS:
                     violations.append(f"  {path}:{number}: forbidden import '{module}'")
     return violations
 

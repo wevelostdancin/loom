@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 def test_a_reader_is_a_separate_read_only_connection(tmp_path) -> None:

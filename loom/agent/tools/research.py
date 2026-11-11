@@ -87,6 +87,7 @@ CRITIC_ALLOWED = frozenset(
         "kegg",
         "data_sources",
         "enrichment",
+        "gene_identity",
         "memory_search",
         "skill",
         "run_python",

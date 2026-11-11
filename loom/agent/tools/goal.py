@@ -99,7 +99,8 @@ class GoalTools:
                     "action='blocked' when only a human can decide (a credential, "
                     "a scientific choice, a risky action): the driver stops and "
                     "the reason is shown to the operator. "
-                    "One goal per session; a new 'set' replaces the old objective."
+                    "One goal per session; a new 'set' re-arms the objective and "
+                    "criteria but keeps the spent rounds and the checkpoints."
                 ),
                 # Goal bookkeeping, not a workspace write: the state lives in
                 # the goal_state fact, and the mutation semantics live in

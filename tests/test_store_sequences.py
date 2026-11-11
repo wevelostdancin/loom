@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from loom.server.store import SequenceTable, SessionStore
+from loom.store import SequenceTable, SessionStore
 
 
 @pytest.fixture()
@@ -263,6 +263,6 @@ def test_legacy_rollback_inside_outer_transaction_preserves_earlier_writes(db: s
 
 def test_stored_open_run_states_mirror_the_execution_contract() -> None:
     from loom.execution.models import OPEN_RUN_STATES
-    from loom.server.store import _OPEN_RUN_STATE_VALUES
+    from loom.store import _OPEN_RUN_STATE_VALUES
 
     assert frozenset(_OPEN_RUN_STATE_VALUES) == frozenset(state.value for state in OPEN_RUN_STATES)

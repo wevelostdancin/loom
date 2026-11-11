@@ -4,14 +4,22 @@ A tool result can be megabytes (a grep over a genome, a run log). The model
 needs the facts, not the dump: a bounded preview travels in the transcript and
 the full text is written to an artifact the model can read explicitly. This is
 the Hermes tool-result budget pattern, kept dependency-free.
+
+The invariant: the spilled artifact holds the tool output byte for byte, and
+truncation exists only in the provider view. That view must stay usable, so a
+JSON result becomes a valid JSON preview (whole elements/keys dropped, never a
+cut mid-string) with a "_truncated" marker, plain text is cut on a line
+boundary, and both name the artifact the model reads with read_file.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from loom.agent.tools.base import ToolResult
 from loom.agent.tools.sources.base import SOURCE_CLOSE
@@ -24,10 +32,13 @@ __all__ = [
     "MIN_TURN_CHARS",
     "PINNED_TOOLS",
     "TOOL_OUTPUT_CHARS",
+    "TRUNCATION_KEY",
     "apply_output_budget",
     "budget_for_context_window",
+    "json_preview",
     "output_reference",
     "spill_dir",
+    "text_preview",
 ]
 
 #: Per-tool preview limits (characters). A tool absent here uses the default.
@@ -52,6 +63,10 @@ MIN_TURN_CHARS = 16_000
 
 #: Default per-turn cap (the per-result cap is config.agent_tool_result_chars).
 DEFAULT_TURN_CHARS = 24_000
+
+#: The key of a JSON preview that reports what was dropped and where the rest
+#: is. An object gains it as a key; a list gains it as its last item.
+TRUNCATION_KEY = "_truncated"
 
 
 def spill_dir(workspace: str | Path) -> Path:
@@ -87,11 +102,104 @@ def budget_for_context_window(
     return per_result, per_turn
 
 
-def _fenced_preview(text: str, limit: int) -> str | None:
-    """Cut fenced external text to `limit` while keeping both fence markers.
+def _full_output_note(reference: str) -> str:
+    """Where the untruncated text is, phrased as an instruction to read it."""
+    return f"полный вывод: {reference} — читай через read_file"
+
+
+def _dumps(value: Any) -> str:
+    """Compact JSON: the preview keeps as many whole elements as fit."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _largest_fitting(render: Callable[[int], str], total: int, limit: int) -> str | None:
+    """The biggest whole-prefix preview that fits in limit characters, or None.
+
+    A binary search over the number of kept elements: every candidate is whole,
+    so a JSON preview is never cut mid-string. None means even the bare marker
+    is wider than the limit and the caller falls back to a text cut.
+    """
+    if len(render(0)) > limit:
+        return None
+    low, high = 0, total
+    while low < high:
+        middle = (low + high + 1) // 2
+        if len(render(middle)) <= limit:
+            low = middle
+        else:
+            high = middle - 1
+    return render(low)
+
+
+def json_preview(
+    value: dict[str, Any] | list[Any],
+    limit: int,
+    *,
+    marker: Callable[[int], dict[str, Any]],
+) -> str | None:
+    """A valid JSON preview that drops whole elements/keys, never characters.
+
+    An object keeps its leading keys and gains the "_truncated" key; a list
+    keeps its leading whole items and gains a {"_truncated": marker} item.
+    json.loads(preview) always succeeds, so a consumer never sees a half-written
+    string: a field/element may be dropped, but the document stays valid.
+    marker(dropped) describes what this preview lost; it is the only part a
+    caller supplies. None means even the bare marker is wider than limit.
+    """
+    if isinstance(value, dict):
+        items = list(value.items())
+        total = len(items)
+
+        def render_object(kept: int) -> str:
+            body = dict(items[:kept])
+            body[TRUNCATION_KEY] = marker(total - kept)
+            return _dumps(body)
+
+        return _largest_fitting(render_object, total, limit)
+    if isinstance(value, list):
+        total = len(value)
+
+        def render_list(kept: int) -> str:
+            return _dumps([*value[:kept], {TRUNCATION_KEY: marker(total - kept)}])
+
+        return _largest_fitting(render_list, total, limit)
+    return None
+
+
+def _as_json(text: str) -> dict[str, Any] | list[Any] | None:
+    """The parsed value when the whole text is one JSON object/array, else None."""
+    stripped = text.strip()
+    if not stripped or stripped[0] not in "{[":
+        return None
+    try:
+        value = json.loads(stripped)
+    except ValueError:
+        return None
+    return value if isinstance(value, (dict, list)) else None
+
+
+def text_preview(text: str, limit: int, *, note: Callable[[int], str]) -> str:
+    """Cut text at the last line boundary that fits, appending note(dropped).
+
+    A line cut keeps the preview readable as data: a half line made the model
+    misread the result. note maps the number of dropped characters to the
+    marker line (leading newline included) and is budgeted at its widest (every
+    character dropped), so the result never exceeds limit. Text with no newline
+    in range has no boundary to cut on and falls back to the character limit.
+    """
+    widest = note(len(text))
+    room = max(0, limit - len(widest))
+    cut = text.rfind("\n", 0, room)
+    if cut <= 0:
+        cut = room
+    return text[:cut].rstrip() + note(len(text) - cut)
+
+
+def _fenced_preview(text: str, limit: int, reference: str) -> str | None:
+    """Cut fenced external text to limit while keeping both fence markers.
 
     A read can be larger than the result budget (a full text at MAX_TEXT_CHARS).
-    Cutting its tail would drop ``[[/source]]`` and leave the model unable to
+    Cutting its tail would drop the close marker and leave the model unable to
     tell where the data ends, so the cut happens inside the fence: the open
     marker and the close marker stay, and the truncation note travels with the
     body as data (§12.1). Returns None for text that is not one fenced block.
@@ -109,12 +217,42 @@ def _fenced_preview(text: str, limit: int) -> str | None:
     room = limit - len(opening) - len(SOURCE_CLOSE) - 2  # the two line breaks
     # Budget the note at the widest cut it can report, so the preview never
     # exceeds the limit after the real (never longer) number goes in.
-    widest = f"\n... [{len(body)} chars truncated]"
+    widest = f"\n... [{len(body)} chars truncated — {_full_output_note(reference)}]"
     keep = room - len(widest)
     if keep < 0:
         return None
-    note = f"\n... [{len(body) - keep} chars truncated]"
+    note = f"\n... [{len(body) - keep} chars truncated — {_full_output_note(reference)}]"
     return "\n".join((opening, body[:keep].rstrip() + note, SOURCE_CLOSE))
+
+
+def _preview(text: str, limit: int, reference: str) -> str:
+    """The bounded provider view of one tool output.
+
+    Fenced source text keeps its markers, JSON stays parseable, and everything
+    else is cut on a line boundary. Every branch names the artifact holding the
+    untruncated text.
+    """
+    fenced = _fenced_preview(text, limit, reference)
+    if fenced is not None:
+        return fenced
+    parsed = _as_json(text)
+    if parsed is not None:
+        preview = json_preview(
+            parsed,
+            limit,
+            marker=lambda dropped: {
+                "chars": len(text),
+                "dropped": dropped,
+                "note": _full_output_note(reference),
+            },
+        )
+        if preview is not None:
+            return preview
+    return text_preview(
+        text,
+        limit,
+        note=lambda dropped: f"\n... [{dropped} chars truncated — {_full_output_note(reference)}]",
+    )
 
 
 def apply_output_budget(
@@ -128,14 +266,17 @@ def apply_output_budget(
 
     The handler's ToolResult is not mutated: the loop receives a new value whose
     observation is bounded. The full text is handed to spill (which writes it
-    and returns the reference the model can read).
+    and returns the reference the model can read) before any truncation, so the
+    artifact is always the untruncated output.
 
     Pinned tools (PINNED_TOOLS, e.g. read_file) are never truncated: the model
     asked for that exact content. The passed default_chars is the cap; a
     per-tool entry may only tighten it, never raise it.
 
-    Fenced external text (a source read) is cut inside its markers, so both the
-    open and the close marker survive a truncation (§12.1).
+    A JSON object/array becomes a valid JSON preview (whole keys/items dropped,
+    with a "_truncated" marker); fenced external text is cut inside its
+    markers, so both the open and the close marker survive a truncation (§12.1);
+    other text is cut on a line boundary. Each preview names the artifact.
     """
     text = result.output if result.ok else (result.error or result.summary or "")
     if not text or tool in PINNED_TOOLS:
@@ -144,9 +285,7 @@ def apply_output_budget(
     if len(text) <= limit:
         return result
     reference = spill(tool, text)
-    preview = _fenced_preview(text, limit)
-    if preview is None:
-        preview = text[:limit].rstrip() + f"\n... [{len(text) - limit} chars truncated]"
+    preview = _preview(text, limit, reference)
     if result.ok:
         return replace(result, summary=preview, full_output=reference)
     return replace(result, error=preview, summary=preview, full_output=reference)

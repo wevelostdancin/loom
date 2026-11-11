@@ -110,6 +110,19 @@ def test_shell_is_refused_by_default(tmp_path: Path) -> None:
     assert "LOOM_SANDBOX_ALLOW_SHELL" in result.error
 
 
+def test_a_near_bound_output_survives_the_worker_pipe(tmp_path: Path) -> None:
+    """The response pipe and its JSON line carry ~1 MB without mangling it."""
+    worker = SandboxedPython(SandboxPolicy(workspace=tmp_path / "workspace"))
+    try:
+        response = worker.run("print('q' * 900_000)", timeout_s=60)
+    finally:
+        worker.close()
+
+    assert response.exit_code == 0
+    assert len(response.output) == 900_001
+    assert set(response.output) == {"q", "\n"}
+
+
 # -- container backend switch (Task 10) ---------------------------------------
 
 

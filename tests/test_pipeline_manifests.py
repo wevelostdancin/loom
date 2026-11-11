@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import yaml
 
 from loom.provenance.verdict import metrics_for
 from loom.registry.loader import load_pipeline
@@ -49,6 +50,27 @@ def test_core_registry_is_curated_and_selector_ready():
 @pytest.mark.parametrize("manifest", MANIFESTS, ids=lambda path: path.parent.name)
 def test_manifest_loads(manifest: Path):
     assert load_pipeline(manifest).name == manifest.parent.name
+
+
+@pytest.mark.parametrize("manifest", MANIFESTS, ids=lambda path: path.parent.name)
+def test_lifecycle_fields_are_declared_explicitly(manifest: Path):
+    """Shipped manifests state tier and status; the loader defaults are a fallback.
+
+    ``PipelineSpec`` defaults ``tier`` to ``core`` and ``status`` to
+    ``approved`` so third-party manifests written before the lifecycle fields
+    existed keep loading. For the manifests this repository ships, leaning on
+    those defaults hides a lifecycle decision from the reader (and from a
+    reviewer diffing the file), so both keys must be present and must agree
+    with what the loader resolves.
+    """
+    raw = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    missing = sorted({"tier", "status"} - raw.keys())
+    assert not missing, (
+        f"{manifest.parent.name}: omits {missing} and silently relies on the "
+        "loader defaults (core/approved)"
+    )
+    spec = load_pipeline(manifest)
+    assert (spec.tier, spec.status) == (raw["tier"], raw["status"])
 
 
 @pytest.mark.parametrize("manifest", MANIFESTS, ids=lambda path: path.parent.name)

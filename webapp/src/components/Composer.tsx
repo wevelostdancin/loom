@@ -350,11 +350,13 @@ export function Composer({
               </div>
             ) : null}
             {/* Explore writes its corpus into a topic; "Без темы" is a legal
-                session that keeps its own corpus (spec §4.2). */}
-            {agentMode === "explore" && onTopicId ? (
+                session that keeps its own corpus (spec §4.2). With no topics
+                the select would offer only that one meaningless option. */}
+            {agentMode === "explore" && onTopicId && topics.length > 0 ? (
               <div className="composer-topic">
                 <select
                   aria-label="Тема исследования"
+                  title="Тема объединяет сессии в общий корпус; «Без темы» — сессия со своим корпусом"
                   value={topicId ?? ""}
                   onChange={(event) => onTopicId(event.target.value || null)}
                 >

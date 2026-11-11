@@ -18,7 +18,7 @@ import pytest
 
 import loom.agent.jobs as jobs_module
 from loom.agent.jobs import JobRecord, JobRegistry, notify_job_done
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 
 def wait_for_status(jobs: JobRegistry, job_id: str, *, deadline_s: float = 10) -> dict:

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 
 import yaml
 from pydantic import ValidationError
@@ -41,7 +42,7 @@ from pydantic import ValidationError
 from loom.core.config import LoomConfig
 from loom.registry.loader import AnalysisSpec
 from loom.server.runner_service import _DIALOG_HEADROOM, SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 __all__ = [
     "BATCH_PRIORITY",
@@ -60,6 +61,11 @@ BATCH_PRIORITY = 10
 
 #: Default polling interval of the worker loop (§9.2: short polling).
 DEFAULT_INTERVAL_S = 1.0
+
+#: How often the worker sweeps HITL gates nobody answered (seconds). The sweep
+#: is one status query plus the expired rows, so a few seconds is plenty; the
+#: timeout it enforces is measured in minutes.
+APPROVAL_SWEEP_INTERVAL_S = 5.0
 
 
 def _max_concurrent_runs(config: LoomConfig) -> int:
@@ -187,6 +193,26 @@ def _recover_running_sessions(service: SessionRunnerService) -> None:
         logger.debug("queue worker: no running sessions to re-drive")
 
 
+def _expire_stale_pending(service: SessionRunnerService) -> None:
+    """Close the HITL gates the operator left past the timeout (best-effort).
+
+    A gate nobody answers would otherwise park its session in ``waiting_hitl``
+    forever. A service without the hook (test doubles) is skipped and any
+    failure is logged and swallowed: an expired gate must never stop the queue.
+    """
+    expire = getattr(service, "expire_stale_pending", None)
+    if not callable(expire):
+        logger.debug("queue worker: service has no expire_stale_pending hook — skipping")
+        return
+    try:
+        expired = expire()
+    except Exception:
+        logger.exception("queue worker: approval-timeout sweep failed — continuing")
+        return
+    if expired:
+        logger.warning("queue worker: expired %d stale HITL gate(s): %s", len(expired), expired)
+
+
 def worker_loop(
     store: SessionStore,
     service: SessionRunnerService,
@@ -220,7 +246,13 @@ def worker_loop(
     """
     _recover_running_sessions(service)
     stop = stop_event if stop_event is not None else threading.Event()
+    # The first iteration sweeps immediately (a restart must not leave a stale
+    # gate behind for another interval), then at most every few seconds.
+    next_sweep = 0.0
     while not stop.is_set():
+        if time.monotonic() >= next_sweep:
+            _expire_stale_pending(service)
+            next_sweep = time.monotonic() + APPROVAL_SWEEP_INTERVAL_S
         try:
             dispatched = run_once(store, service, config)
         except Exception:

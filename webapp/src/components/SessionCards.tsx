@@ -62,7 +62,7 @@ function JobsCard({ jobs }: { jobs: JobRow[] }) {
 /** Read-only checklist: only the agent changes it, through `todo_write`.
  *  The header collapses the list — a long checklist must not push the
  *  conversation off screen. */
-function TodoCard({ items }: { items: TodoItem[] }) {
+export function TodoCard({ items }: { items: TodoItem[] }) {
   const [open, setOpen] = useState(() => storedOpen("loom-todos-open", true));
   if (items.length === 0) return null;
   const done = items.filter((item) => item.status === "done").length;
@@ -92,9 +92,22 @@ function TodoCard({ items }: { items: TodoItem[] }) {
       {open ? (
         <div className="todo-list">
           {items.map((item, index) => (
-            <label className="todo-row" key={`${index}-${item.text}`}>
+            <label className="todo-row" data-status={item.status} key={`${index}-${item.text}`}>
               <input type="checkbox" checked={item.status === "done"} disabled />
-              <span className={item.status === "done" ? "todo-done" : undefined}>{item.text}</span>
+              <span
+                className={
+                  item.status === "done"
+                    ? "todo-done"
+                    : item.status === "in_progress"
+                      ? "todo-progress"
+                      : undefined
+                }
+              >
+                {item.text}
+              </span>
+              {/* The item the agent is on right now: done/total still counts
+                  only closed items, so the counter stays honest. */}
+              {item.status === "in_progress" ? <span className="todo-status">в работе</span> : null}
             </label>
           ))}
         </div>

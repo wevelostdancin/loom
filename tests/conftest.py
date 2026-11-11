@@ -49,6 +49,9 @@ _ENV_VARS_TO_ISOLATE: tuple[str, ...] = (
     "LOOM_BACKUPS_DIR",
     # Agent tool-output budget (loom/core/config.py).
     "LOOM_AGENT_CONTEXT_TOKENS",
+    # Agent approval timeout (loom/core/config.py): a leaked value would expire
+    # gates in unrelated tests.
+    "LOOM_AGENT_APPROVAL_TIMEOUT_MIN",
     # LLM factory / provider credentials (loom/llm/factory.py, server/api.py).
     "LLM_SOURCE",
     "OPENAI_API_KEY",

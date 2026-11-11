@@ -24,7 +24,7 @@ from loom.queue.batch import batch_summary, cancel_batch, create_batch
 from loom.queue.worker import run_once, start_worker_thread, worker_loop
 from loom.server.api import create_app
 from loom.server.runner_service import _DIALOG_HEADROOM, SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.conftest import FakeLLM
 from tests.support.fake_step_runner import FakeStepRunner, graph_config, make_data_dir
 

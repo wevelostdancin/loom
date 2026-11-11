@@ -20,6 +20,7 @@ import yaml
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
+from loom import events as events_module
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.execution.ledger import RunLedger
 from loom.execution.service import PlanService
@@ -35,10 +36,9 @@ from loom.healing.strategies import (
 )
 from loom.registry.loader import AnalysisSpec, PipelineSpec
 from loom.runner.nextflow import PipelineRunRequest
-from loom.server import events as events_module
 from loom.server.api import create_app
 from loom.server.runner_service import SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.conftest import FakeLLM
 from tests.test_runner_service import wait_for_status
 

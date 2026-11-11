@@ -21,7 +21,7 @@ from loom.agent.tools.goal import GoalTools
 from loom.agent.tools.research import CRITIC_ALLOWED, MAX_STEPS_CAP
 from loom.corpus.service import attach_entity, update_hypothesis
 from loom.server.agent_driver import critic_verdict
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 from tests.test_runner_agent import make_service
 
 
@@ -79,7 +79,10 @@ def test_a_critic_returns_its_verdict_and_records_the_review() -> None:
     assert result.ok, result.error
     assert "VERDICT: weak" in result.output
     assert result.data["mode"] == "critic"
-    assert reviews == [result.output]
+    # The recorded review is the child's answer, not the continuation note the
+    # model sees appended to it.
+    assert result.output.startswith(reviews[0])
+    assert result.data["delegate_id"] in result.output
 
 
 def test_a_critic_cannot_write_corpus_or_run_plans() -> None:

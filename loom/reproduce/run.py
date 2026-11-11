@@ -33,7 +33,7 @@ from loom.provenance.verdict import MetricResult, Verdict, VerdictCategory, Verd
 from loom.registry.references import ResolvedReference, resolve_reference
 from loom.reproduce.plan import ReproducePlan, build_plan, render_checklist
 from loom.server.runner_service import STATE_FACT, SessionRunnerService
-from loom.server.store import SessionStore
+from loom.store import SessionStore
 
 #: Verdicts that mean "the paper's result was reproduced".
 SUCCESS_VERDICTS = {

@@ -99,8 +99,10 @@ MAX_DISK_MB = 65_536
 #: How long one ``--version`` probe may take (a broken binary must not stall env_info).
 VERSION_TIMEOUT_S = 2.0
 
-#: How much of a version line env_info keeps.
-MAX_VERSION_CHARS = 200
+#: How much of a version banner env_info keeps. A normal --version line is one
+#: short sentence; a program that prints a pathological single line is cut
+#: here, and the cut is named in the observation instead of happening silently.
+MAX_VERSION_CHARS = 2_000
 
 ENV_INFO_NAME = "env_info"
 
@@ -205,6 +207,16 @@ def _package_version(name: str) -> str:
         return "missing"
 
 
+def _clip_version(text: str) -> str:
+    """One version line, cut explicitly when a banner is pathological."""
+    if len(text) <= MAX_VERSION_CHARS:
+        return text
+    return (
+        text[:MAX_VERSION_CHARS]
+        + f" [... version banner cut at {MAX_VERSION_CHARS} characters by env_info]"
+    )
+
+
 def _binary_version(path: str, timeout_s: float = VERSION_TIMEOUT_S) -> str | None:
     """The first non-empty line of ``--version``, or None when it does not answer."""
     try:
@@ -220,7 +232,7 @@ def _binary_version(path: str, timeout_s: float = VERSION_TIMEOUT_S) -> str | No
     for line in f"{completed.stdout}\n{completed.stderr}".splitlines():
         text = line.strip()
         if text:
-            return text[:MAX_VERSION_CHARS]
+            return _clip_version(text)
     return None
 
 
