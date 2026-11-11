@@ -216,10 +216,16 @@ def run_loop(
     steer: Callable[[], Sequence[str]] | None = None,
     dispatcher: ToolDispatcher | None = None,
     on_message: Callable[[Sequence[TranscriptEntry]], None] | None = None,
+    #: The turn's own words before it acts (commentary, not the final answer):
+    #: called once per turn, before the first tool of its batch starts.
+    on_commentary: Callable[[str], None] | None = None,
     #: Pictures a tool answer drew (ImageRef, workspace-relative). The caller
     #: resolves them and hands them to the provider on the next call.
     on_tool_images: Callable[[str, Sequence[Any]], None] | None = None,
     before_tool: Callable[[ModelDecision], None] | None = None,
+    #: A call that is about to execute (call, thought, thinking): the step is
+    #: shown while the tool works instead of appearing only when it returns.
+    on_tool_start: Callable[[ToolCallArgs, str, str], None] | None = None,
     on_state: Callable[[LoopState], None] | None = None,
     spill: Callable[[str, str], str] | None = None,
     tool_result_chars: int = DEFAULT_TOOL_OUTPUT_CHARS,
@@ -381,6 +387,7 @@ def run_loop(
                 "kind": "tool_call",
                 "tool": call.tool,
                 "action": call.tool,
+                "call_id": call.tool_call_id,
                 "inputs_hash": _action_hash(call.tool, call.arguments),
                 # The UI shows the chain the way DSH does: why the step ran, what
                 # it was given and what came back — not just the tool's name.
@@ -522,6 +529,11 @@ def run_loop(
         calls = _declared_calls(decision)
         if not calls:
             return stop(AgentStop.ERROR, "model asked for neither a tool nor a final answer")
+        if on_commentary is not None and decision.thought.strip():
+            # The turn's words belong to the conversation, not to the rationale
+            # of a step published after its tools return: publish them now, so
+            # the streamed text does not vanish when a tool call starts.
+            on_commentary(decision.thought)
 
         # One model turn executes as consecutive parallel groups separated by
         # exclusive barriers (spec §2.1). Every guard applies to every call, and
@@ -591,6 +603,7 @@ def run_loop(
                         "kind": "tool_call",
                         "tool": call.tool,
                         "action": call.tool,
+                        "call_id": call.tool_call_id,
                         "outcome": "error",
                         "rationale": str(exc),
                     }
@@ -618,6 +631,7 @@ def run_loop(
                             "kind": "tool_call",
                             "tool": call.tool,
                             "action": call.tool,
+                            "call_id": call.tool_call_id,
                             "inputs_hash": action_hash,
                             "rationale": turn.thought,
                             "thinking": turn.thinking,
@@ -657,8 +671,16 @@ def run_loop(
             if spec.parallel_safe:
                 # Collected for the next concurrent group, dispatched at the
                 # barrier: a stop before it keeps the calls unexecuted.
+                if on_tool_start is not None:
+                    # The step is on screen while the group runs, not only when
+                    # its results land.
+                    on_tool_start(call, turn.thought, turn.thinking)
                 turn.pending.append((call, spec))
                 continue
+            if on_tool_start is not None:
+                # A long call (a 47 s bash) shows nothing until it returns
+                # unless the start is reported before the handler runs.
+                on_tool_start(call, turn.thought, turn.thinking)
             outcome = turn_execute(call, spec)
             if isinstance(outcome, QuestionRequired):
                 # Same rule as an approval pause: the parallel calls declared

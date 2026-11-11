@@ -2,7 +2,7 @@
 
 One active goal per session lives in the goal_state fact (append-only, like
 every other session fact). The fact is the whole state machine: ``phase`` is
-active|complete|blocked, ``rounds`` counts the automatic continue turns already
+active|paused|complete|blocked, ``rounds`` counts the automatic continue turns already
 spent, and ``max_rounds`` (LOOM_AGENT_GOAL_ROUNDS, default 32) is the limit
 that stops the loop.
 
@@ -38,14 +38,17 @@ __all__ = [
     "close",
     "drive_message",
     "get_goal",
+    "pause",
+    "resume",
     "round_budget",
     "set_active",
     "take_round",
 ]
 
-#: Goal phases (spec §2.4): active drives, complete is done, blocked waits for
-#: a human. The API reports the phase verbatim.
-GOAL_PHASES = frozenset({"active", "complete", "blocked"})
+#: Goal phases (spec §2.4): active drives, paused waits for the operator,
+#: complete is done, blocked waits for a human. The API reports the phase
+#: verbatim.
+GOAL_PHASES = frozenset({"active", "paused", "complete", "blocked"})
 
 #: Default round budget of one goal (env LOOM_AGENT_GOAL_ROUNDS overrides).
 DEFAULT_MAX_ROUNDS = 32
@@ -136,6 +139,52 @@ def close(store: SessionStore, session_id: str) -> dict:
         return goal
     updated = {**goal, "phase": "complete"}
     store.set_fact(session_id, "goal_state", updated)
+    return updated
+
+
+def pause(store: SessionStore, session_id: str) -> dict:
+    """Pause an active goal: no new round is claimed until it is resumed.
+
+    A pause is a stop, not a reset: the round budget and the checkpoint log are
+    kept, so a resume continues the same goal instead of starting a new one.
+    take_round claims only an active goal, so a paused goal never starts another
+    automatic turn.
+
+    Raises:
+        ValueError: The session has no goal, or its phase is not active.
+    """
+    with _claim_lock:
+        goal = get_goal(store, session_id)
+        if goal is None:
+            raise ValueError(f"session {session_id} has no goal")
+        if goal.get("phase") != "active":
+            raise ValueError(
+                "goal phase {!r} cannot be paused, expected 'active'".format(goal.get("phase"))
+            )
+        updated = {**goal, "phase": "paused"}
+        store.set_fact(session_id, "goal_state", updated)
+    return updated
+
+
+def resume(store: SessionStore, session_id: str) -> dict:
+    """Re-arm a paused goal: the round-driver continues from the next round.
+
+    The spent rounds and the checkpoints are kept, so resuming does not grant a
+    fresh budget or lose the breadcrumbs the next round reads.
+
+    Raises:
+        ValueError: The session has no goal, or its phase is not paused.
+    """
+    with _claim_lock:
+        goal = get_goal(store, session_id)
+        if goal is None:
+            raise ValueError(f"session {session_id} has no goal")
+        if goal.get("phase") != "paused":
+            raise ValueError(
+                "goal phase {!r} cannot be resumed, expected 'paused'".format(goal.get("phase"))
+            )
+        updated = {**goal, "phase": "active"}
+        store.set_fact(session_id, "goal_state", updated)
     return updated
 
 

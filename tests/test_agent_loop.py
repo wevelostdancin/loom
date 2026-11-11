@@ -874,3 +874,114 @@ def test_the_default_profiles_keep_the_legacy_repeat_threshold(tmp_path: Path) -
         assert run.stop is AgentStop.LOOP, name
         assert run.steps == 3, name
         assert run.reason == "the same action was repeated 3 times", name
+
+
+# -- chat liveness: commentary and started calls ----------------------------
+
+
+def test_a_turn_publishes_its_commentary_once_and_never_the_final_answer(
+    tmp_path: Path,
+) -> None:
+    """The why-before-a-tool-batch is a message of its own, not a step rationale."""
+    commentary: list[str] = []
+    starts: list[tuple[str, str, str]] = []
+    decide = scripted(
+        [
+            ModelDecision(
+                thought="сначала посмотрю файлы", tool="list_dir", arguments={"path": "."}
+            ),
+            ModelDecision(thought="итог", final="готово"),
+        ]
+    )
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=5),
+        on_commentary=commentary.append,
+        on_tool_start=lambda call, thought, thinking: starts.append((call.tool, thought, thinking)),
+    )
+
+    assert run.stop is AgentStop.FINAL
+    # Once, for the tool turn; the final answer rides in its own agent_step.
+    assert commentary == ["сначала посмотрю файлы"]
+    assert starts == [("list_dir", "сначала посмотрю файлы", "")]
+
+
+def test_tool_start_is_reported_before_the_handler_runs(tmp_path: Path) -> None:
+    """A 47 s call must show up on screen when it starts, not when it returns."""
+    from loom.agent.tools.base import ToolResult
+
+    order: list[str] = []
+    rows: list[dict[str, Any]] = []
+
+    def probe(arguments):
+        order.append("handler")
+        return ToolResult(ok=True, output="probed")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolSpec(
+            name="probe",
+            description="probe",
+            effect=ToolEffect.READ,
+            args_model=ToolArgs,
+            run=probe,
+        )
+    )
+    decide = scripted(
+        [
+            ModelDecision(thought="проверю", tool="probe", arguments={}, tool_call_id="call_1"),
+            ModelDecision(thought="done", final="ok"),
+        ]
+    )
+
+    def journal(row: dict[str, Any]) -> None:
+        rows.append(row)
+        order.append("record:" + str(row.get("kind")))
+
+    run = run_loop(
+        decide=decide,
+        registry=registry,
+        budget=Budget(max_steps=5),
+        journal=journal,
+        on_tool_start=lambda call, thought, thinking: order.append(
+            "start:" + str(call.tool_call_id)
+        ),
+    )
+
+    assert run.stop is AgentStop.FINAL
+    # Start, then the handler, then its result: the UI has a row while it works.
+    assert order[:3] == ["start:call_1", "handler", "record:tool_call"]
+    # The result carries the same call id, so the UI settles that very row.
+    assert [row["call_id"] for row in rows if row["kind"] == "tool_call"] == ["call_1"]
+
+
+def test_a_policy_denied_call_is_never_announced_as_started(tmp_path: Path) -> None:
+    """The tool never runs, so no tool_started row may claim it did."""
+    from loom.agent.policy import EffectPolicy
+
+    starts: list[str] = []
+    decide = scripted(
+        [
+            ModelDecision(
+                thought="запишу",
+                tool="write_file",
+                arguments={"path": "a.txt", "content": "x"},
+                tool_call_id="call_denied",
+            ),
+            ModelDecision(thought="done", final="ok"),
+        ]
+    )
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=5),
+        policy=EffectPolicy(workspace=tmp_path, deny_globs=("*.txt",)),
+        on_tool_start=lambda call, thought, thinking: starts.append(call.tool),
+    )
+
+    assert run.stop is AgentStop.FINAL
+    assert starts == []
+    assert not (tmp_path / "a.txt").exists()

@@ -309,6 +309,32 @@ def test_goal_endpoints_upsert_read_and_close(client: TestClient) -> None:
     assert client.get("/sessions/nope/goal").status_code == 404
 
 
+def test_goal_pause_and_resume_flip_the_phase_and_keep_the_rounds(
+    client: TestClient,
+) -> None:
+    """POST /goal/pause stops the rounds; /goal/resume re-arms the same goal."""
+    _seed(client)
+    created = client.post("/sessions/s1/goal", json={"objective": "сделай отчёт"}).json()
+
+    paused = client.post("/sessions/s1/goal/pause")
+
+    assert paused.status_code == 200
+    assert paused.json()["phase"] == "paused"
+    assert paused.json()["rounds"] == created["rounds"]
+    assert client.get("/sessions/s1/goal").json()["phase"] == "paused"
+    # Pausing a paused goal is a conflict, not a silent second transition.
+    assert client.post("/sessions/s1/goal/pause").status_code == 409
+
+    resumed = client.post("/sessions/s1/goal/resume")
+
+    assert resumed.status_code == 200
+    assert resumed.json()["phase"] == "active"
+    assert resumed.json()["id"] == created["id"]
+    assert client.post("/sessions/s1/goal/resume").status_code == 409
+    # An unknown session has no goal to pause.
+    assert client.post("/sessions/nope/goal/pause").status_code == 404
+
+
 def test_todos_written_by_the_agent_are_readable_through_the_api(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

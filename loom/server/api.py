@@ -1742,6 +1742,11 @@ def create_app(
                 app.state.service.queue_message(session_id, request.task_text)
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+            # The operator's turn is on screen now, not only after the drive
+            # drains the queue at its next step boundary.
+            app.state.service.events.publish(
+                session_id, "user_message", {"text": request.task_text}
+            )
             app.state.store.add_audit(
                 app.state.config.actor,
                 "session.steer",
@@ -1753,6 +1758,7 @@ def create_app(
             app.state.service.continue_session(session_id, request.task_text)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        app.state.service.events.publish(session_id, "user_message", {"text": request.task_text})
         app.state.store.add_audit(
             app.state.config.actor,
             "session.message",
@@ -1815,6 +1821,7 @@ def create_app(
             app.state.service.queue_message(session_id, request.text)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        app.state.service.events.publish(session_id, "user_message", {"text": request.text})
         app.state.store.add_audit(
             app.state.config.actor,
             "session.steer",
@@ -1920,6 +1927,41 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         app.state.store.add_audit(app.state.config.actor, "session.goal_close", session_id)
         return GoalCloseResponse()
+
+    @app.post(
+        "/sessions/{session_id}/goal/pause",
+        response_model=GoalView,
+        dependencies=secure,
+    )
+    async def pause_goal(session_id: str) -> GoalView:
+        """Pause the goal: no new round starts, the drive stops at the boundary."""
+        _get_session(app, session_id)
+        try:
+            goal = goals.pause(app.state.store, session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        # Stop the current drive at its next step boundary. A session that is
+        # not running needs no interruption: the paused phase alone stops the
+        # next automatic round.
+        with contextlib.suppress(ValueError):
+            app.state.service.pause_session(session_id)
+        app.state.store.add_audit(app.state.config.actor, "session.goal_pause", session_id)
+        return GoalView(**goal)
+
+    @app.post(
+        "/sessions/{session_id}/goal/resume",
+        response_model=GoalView,
+        dependencies=secure,
+    )
+    async def resume_goal(session_id: str) -> GoalView:
+        """Re-arm a paused goal: the round-driver continues from the next round."""
+        _get_session(app, session_id)
+        try:
+            goal = goals.resume(app.state.store, session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        app.state.store.add_audit(app.state.config.actor, "session.goal_resume", session_id)
+        return GoalView(**goal)
 
     @app.get("/sessions/{session_id}/todos", response_model=TodosResponse, dependencies=secure)
     async def get_todos(session_id: str) -> TodosResponse:

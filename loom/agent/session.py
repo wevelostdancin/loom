@@ -13,7 +13,7 @@ from typing import Any
 
 from loom.agent.budget import Budget
 from loom.agent.guardrails import GuardrailConfig
-from loom.agent.loop import AgentRun, LoopState, ModelDecision, run_loop
+from loom.agent.loop import AgentRun, LoopState, ModelDecision, ToolCallArgs, run_loop
 from loom.agent.output import DEFAULT_TOOL_OUTPUT_CHARS, output_reference, spill_dir
 from loom.agent.policy import EffectPolicy, PolicyDecision
 from loom.agent.tools.base import ToolEffect, ToolRegistry
@@ -73,6 +73,9 @@ def run_agent_session(
     should_stop: Callable[[], bool] | None = None,
     steer: Callable[[], Sequence[str]] | None = None,
     on_message: MessageSink | None = None,
+    #: The turn's commentary before it acts. None publishes it on this
+    #: session's event bus (the SPA renders it as the assistant's message).
+    on_commentary: Callable[[str], None] | None = None,
     on_state: Callable[[LoopState], None] | None = None,
     before_tool: Callable[[ModelDecision], None] | None = None,
     tool_result_chars: int = DEFAULT_TOOL_OUTPUT_CHARS,
@@ -133,6 +136,9 @@ def run_agent_session(
                 "action": row.get("action"),
                 "outcome": row.get("outcome"),
                 "artifacts": row.get("artifacts", []),
+                # The call this result answers: the SPA settles the row the
+                # matching tool_started event opened, instead of adding a second.
+                "call_id": row.get("call_id"),
                 # The live chain (docs/agent-auto.md §11): the operator reads
                 # the reasoning, the arguments and the observation of each step.
                 "rationale": reasoning if isinstance(reasoning, str) else "",
@@ -152,6 +158,29 @@ def run_agent_session(
                 # The final answer is a chat message, not a tool observation:
                 # the transcript renders it as the assistant turn.
                 "final": row.get("final"),
+            },
+        )
+
+    def publish_commentary(text: str) -> None:
+        """Publish the turn's words before its tools start (chat liveness).
+
+        A model turn that calls tools speaks first ("посмотрю данные") and only
+        then acts. Publishing that text as an assistant event keeps it on screen
+        when the tool starts, instead of showing it after the batch returns.
+        """
+        events.publish(session_id, "assistant", {"text": text})
+
+    def publish_tool_start(call: ToolCallArgs, thought: str, thinking: str) -> None:
+        """Announce a call that is about to execute: its step shows while it runs."""
+        events.publish(
+            session_id,
+            "tool_started",
+            {
+                "call_id": call.tool_call_id,
+                "tool": call.tool,
+                "arguments": dict(call.arguments),
+                "rationale": thought,
+                "thinking": thinking,
             },
         )
 
@@ -183,7 +212,9 @@ def run_agent_session(
         should_stop=should_stop,
         steer=steer,
         on_message=on_message,
+        on_commentary=on_commentary or publish_commentary,
         on_tool_images=report_images,
+        on_tool_start=publish_tool_start,
         on_state=on_state,
         before_tool=before_tool,
         spill=spill,

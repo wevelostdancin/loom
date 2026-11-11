@@ -65,6 +65,12 @@ LOGIN_COOKIE = "loom_login"
 #: Largest integer SQLite can bind (``INTEGER`` is signed 64-bit).
 MAX_SEQ = 9_223_372_036_854_775_807
 
+#: Media types the workspace route serves inline: pictures a tool drew. Anything
+#: else is a 404, so the route never becomes a generic workspace file read.
+_WORKSPACE_IMAGE_TYPES = frozenset(
+    {"image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml"}
+)
+
 #: Cookie lifetime (7 days). The launch token itself never reaches the browser.
 SESSION_COOKIE_MAX_AGE_S = 7 * 24 * 3600
 
@@ -708,6 +714,34 @@ def build_private_router(
         except (OSError, ValueError):
             raise HTTPException(status_code=404, detail="artifact is not available") from None
         media_type = mimetypes.guess_type(key)[0] or "application/octet-stream"
+        return FileResponse(
+            resolved,
+            media_type=media_type,
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.get("/sessions/{session_id}/workspace/{key:path}")
+    def workspace_image(session_id: str, key: str) -> Response:
+        """Serve one image from the session workspace (a plot a tool wrote).
+
+        Plots land in <artifact_root>/<session_id>/workspace/plots/plot-N.png and
+        the journal names them workspace-relative (plots/plot-1.png), so the
+        transcript asks for exactly that key. Only image types are served: an
+        absolute key, a ".." segment, a symlink that resolves outside the
+        workspace or any non-image is a 404, never a file read.
+        """
+        _get_session(store, session_id)
+        if not key or Path(key).is_absolute() or ".." in Path(key).parts:
+            raise HTTPException(status_code=404, detail="unknown workspace file")
+        workspace = (Path(config.artifact_root) / session_id / "workspace").resolve()
+        try:
+            resolved = (workspace / key).resolve(strict=True)
+            resolved.relative_to(workspace)
+        except (OSError, ValueError):
+            raise HTTPException(status_code=404, detail="workspace file is not available") from None
+        media_type = mimetypes.guess_type(str(resolved))[0]
+        if media_type not in _WORKSPACE_IMAGE_TYPES or not resolved.is_file():
+            raise HTTPException(status_code=404, detail="workspace file is not an image")
         return FileResponse(
             resolved,
             media_type=media_type,

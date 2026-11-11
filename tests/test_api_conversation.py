@@ -100,6 +100,12 @@ def test_a_message_during_the_drive_is_queued_and_delivered_at_the_next_step(
     assert response.status_code == 200
     assert response.json()["status"] == "queued"
     assert store.get_fact("s2", "steer_queue")["messages"] == ["считай только R1"]
+    # The operator's own turn is on the journal at once, not only when the
+    # drive drains the queue at its next step boundary.
+    journal = client.get("/sessions/s2/journal").json()["events"]
+    assert [event["payload"]["text"] for event in journal if event["kind"] == "user_message"] == [
+        "считай только R1"
+    ]
     release.set()
     service.wait("s2", timeout=10)
     assert store.get_session("s2")["status"] == "done"
@@ -114,3 +120,56 @@ def test_a_message_during_the_drive_is_queued_and_delivered_at_the_next_step(
     assert entries[-1].content.startswith(CORPUS_SUMMARY_PREFIX)
     # The queue drained at the step boundary: nothing waits for the next one.
     assert store.get_fact("s2", "steer_queue")["messages"] == []
+
+
+def test_steer_publishes_the_operator_message_on_the_journal(client: TestClient) -> None:
+    """The composer's steer is a user turn on the stream before the drive reads it."""
+    store = client.app.state.store
+    store.create_session(
+        "s3",
+        source="test",
+        task_text="привет",
+        mode="explore",
+        agent_mode="auto",
+        runtime="agent",
+    )
+    store.update_status("s3", "running")
+
+    response = client.post("/sessions/s3/steer", json={"text": "считай только R1"})
+
+    assert response.status_code == 200
+    journal = client.get("/sessions/s3/journal").json()["events"]
+    assert [event["payload"]["text"] for event in journal if event["kind"] == "user_message"] == [
+        "считай только R1"
+    ]
+
+
+def test_a_follow_up_turn_publishes_the_operator_message(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The finished-session branch publishes too, only after the service accepted."""
+    store = client.app.state.store
+    store.create_session(
+        "s4",
+        source="test",
+        task_text="привет",
+        mode="explore",
+        agent_mode="auto",
+        runtime="agent",
+    )
+    store.update_status("s4", "done")
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        client.app.state.service,
+        "continue_session",
+        lambda session_id, text: calls.append((session_id, text)),
+    )
+
+    response = client.post("/sessions/s4/messages", json={"task_text": "ещё"})
+
+    assert response.status_code == 200
+    assert calls == [("s4", "ещё")]
+    journal = client.get("/sessions/s4/journal").json()["events"]
+    assert [event["payload"]["text"] for event in journal if event["kind"] == "user_message"] == [
+        "ещё"
+    ]

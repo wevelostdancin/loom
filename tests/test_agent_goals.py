@@ -11,6 +11,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 from loom.agent import goals
 from loom.agent.loop import ModelDecision
 from loom.agent.transcript import TranscriptStore
@@ -192,3 +194,51 @@ def test_concurrent_take_round_claims_never_exceed_the_limit(tmp_path: Path, mon
 
     assert len(claims) == 3
     assert (goals.get_goal(store, "s1") or {})["rounds"] == 3
+
+
+def test_pause_and_resume_keep_the_rounds_and_the_checkpoints(tmp_path: Path) -> None:
+    """A pause is a stop, not a reset: the budget and the breadcrumbs survive."""
+    store = make_goal_store(tmp_path)
+    goals.set_active(store, "s1", "цель", max_rounds=5)
+    goals.take_round(store, "s1")
+    goals.checkpoint(store, "s1", "гипотеза A проверена")
+
+    paused = goals.pause(store, "s1")
+
+    assert paused["phase"] == "paused"
+    assert paused["rounds"] == 1
+    assert [entry["note"] for entry in paused["checkpoints"]] == ["гипотеза A проверена"]
+    assert "paused" in goals.GOAL_PHASES
+    # A paused goal claims no round: the driver cannot start another turn.
+    assert goals.take_round(store, "s1") is None
+
+    resumed = goals.resume(store, "s1")
+
+    assert resumed["phase"] == "active"
+    assert resumed["rounds"] == 1
+    assert [entry["note"] for entry in resumed["checkpoints"]] == ["гипотеза A проверена"]
+    claimed = goals.take_round(store, "s1")
+    assert claimed is not None and claimed["rounds"] == 2
+
+
+def test_pause_and_resume_refuse_a_phase_that_does_not_allow_them(tmp_path: Path) -> None:
+    """Only active pauses and only paused resumes; everything else is a conflict."""
+    store = make_goal_store(tmp_path)
+
+    with pytest.raises(ValueError):
+        goals.pause(store, "missing")
+    with pytest.raises(ValueError):
+        goals.resume(store, "missing")
+
+    goals.set_active(store, "s1", "цель")
+    goals.pause(store, "s1")
+    with pytest.raises(ValueError, match="cannot be paused"):
+        goals.pause(store, "s1")
+
+    goals.resume(store, "s1")
+    with pytest.raises(ValueError, match="cannot be resumed"):
+        goals.resume(store, "s1")
+
+    goals.close(store, "s1")
+    with pytest.raises(ValueError, match="cannot be paused"):
+        goals.pause(store, "s1")
