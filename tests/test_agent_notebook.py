@@ -19,6 +19,7 @@ import nbformat
 import pytest
 
 from loom.agent.budget import Budget
+from loom.agent.output import apply_output_budget
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.notebook import MAX_READ_CHARS, NotebookTools
 from loom.core.execution import ExecutionContext
@@ -651,3 +652,64 @@ def test_a_failed_cell_leaves_no_helper_names_in_the_namespace(
     assert checked.ok, checked.error
     nb = nbformat.read(notebook_path(tmp_path), as_version=4)
     assert all(output.output_type != "error" for output in nb.cells[1].outputs)
+
+
+# -- the tool never slices its own output; the provider budget truncates ------
+
+
+def test_a_cell_output_over_the_old_cap_arrives_whole_and_the_budget_spills_it(
+    tmp_path: Path, store: SessionStore
+) -> None:
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    block = "A" * 9_000
+    for _ in range(2):
+        assert tools.edit({"path": "lab.ipynb", "op": "add", "source": f"print('{block}')"}).ok
+    assert tools.run_notebook({"path": "lab.ipynb"}).ok
+
+    read = tools.read({"path": "lab.ipynb"})
+
+    assert read.ok
+    # Over the old 4_000-char echo cap, both outputs are shown whole: the read
+    # page is the only tool-side bound, and the provider budget is the next.
+    assert read.output.count(block) == 2
+    seen: list[str] = []
+    budgeted = apply_output_budget(
+        read, "notebook_read", spill=lambda tool, body: seen.append(body) or "ref"
+    )
+    assert seen == [read.output]
+    assert len(budgeted.summary) < len(read.output)
+    assert budgeted.full_output == "ref"
+
+
+def test_a_cell_source_over_the_old_cap_is_read_whole(tmp_path: Path, store: SessionStore) -> None:
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    comment = "# " + "y" * 9_000
+    assert tools.edit({"path": "lab.ipynb", "op": "add", "source": comment}).ok
+
+    read = tools.read({"path": "lab.ipynb"})
+
+    assert read.ok
+    assert "y" * 9_000 in read.output
+
+
+def test_a_pathological_cell_value_says_the_record_was_cut(
+    tmp_path: Path, store: SessionStore
+) -> None:
+    """A value longer than the sandbox can carry is cut, and the record says so."""
+    tools = make_tools(tmp_path, store=store)
+    tools.create({"path": "lab.ipynb"})
+    tools.edit({"path": "lab.ipynb", "op": "add", "source": "'x' * 9_000"})
+    assert tools.run_notebook({"path": "lab.ipynb"}).ok
+
+    nb = nbformat.read(notebook_path(tmp_path), as_version=4)
+    results = [output for output in nb.cells[0].outputs if output.output_type == "execute_result"]
+    text = results[0].data["text/plain"]
+
+    # The record itself was cut (the sandbox caps one cell at 10_000 chars);
+    # the note says so instead of the cut passing for the whole value.
+    assert len(text) > 8_000
+    assert "notebook record cut at 8000 characters" in text
+    assert "more were not recorded" in text
+    assert len(text) < 10_000

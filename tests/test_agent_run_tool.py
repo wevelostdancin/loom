@@ -24,7 +24,7 @@ from loom.agent.loop import ModelDecision, run_loop
 from loom.agent.policy import EffectPolicy
 from loom.agent.session import run_agent_session
 from loom.agent.tools.base import ToolRegistry
-from loom.agent.tools.run_tool import CliTools
+from loom.agent.tools.run_tool import MAX_VERSION_CHARS, CliTools
 from loom.core.sandbox import SandboxPolicy, SandboxResponse
 from loom.server import agent_driver
 from loom.server.events import EventBus
@@ -503,3 +503,40 @@ def test_run_tool_background_without_a_registry_is_refused(
 
     assert not result.ok
     assert result.error_code == "background_unavailable"
+
+
+def test_env_info_returns_a_long_version_line_whole(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A version line over the old 200-char cap is not cut by the tool."""
+    bindir = tmp_path / "long-version-bin"
+    banner = "v" + "x" * 500
+    fake_binary(bindir, "seqkit", f'echo "{banner}"')
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    cli = CliTools(workspace=workspace, packages=())
+
+    result = cli.env_info({})
+
+    assert result.ok
+    assert result.data["tools"]["seqkit"]["version"] == banner
+    assert banner in result.output
+
+
+def test_env_info_cuts_a_pathological_version_banner_explicitly(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pathological banner is cut with a note, never silently."""
+    bindir = tmp_path / "huge-version-bin"
+    banner = "v" + "x" * 3_000
+    fake_binary(bindir, "seqkit", f'echo "{banner}"')
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    cli = CliTools(workspace=workspace, packages=())
+
+    result = cli.env_info({})
+
+    assert result.ok
+    version = result.data["tools"]["seqkit"]["version"]
+    assert version.startswith(banner[:MAX_VERSION_CHARS])
+    assert f"version banner cut at {MAX_VERSION_CHARS} characters" in version
+    assert "env_info" in version
+    assert len(version) > MAX_VERSION_CHARS
