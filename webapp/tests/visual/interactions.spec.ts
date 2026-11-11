@@ -491,6 +491,81 @@ test("a loopback server that already trusts the request skips the card", async (
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
 
+test("the first-run card creates the account and opens the shell", async ({ page }) => {
+  const { unhandled } = await stubApi(page, { authenticated: false, setupRequired: true });
+  const posted: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/auth/setup") {
+      posted.push(request.postDataJSON());
+    }
+  });
+
+  await page.goto("/");
+  await expect(page.locator(".login-card")).toContainText("Создать аккаунт");
+  await page.getByLabel("Имя пользователя").fill("operator");
+  await page.getByLabel("Пароль", { exact: true }).fill("s3cret-pass");
+  await page.getByLabel("Повторите пароль").fill("s3cret-pass");
+  await page.getByRole("button", { name: "Создать аккаунт" }).click();
+
+  // No reload: the store marks the session authenticated and loads the shell.
+  await expect(page.locator(".welcome")).toBeVisible();
+  expect(posted).toEqual([{ username: "operator", password: "s3cret-pass" }]);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("the first-run card refuses a short or mismatched password locally", async ({ page }) => {
+  const { unhandled } = await stubApi(page, { authenticated: false, setupRequired: true });
+  let posts = 0;
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/auth/setup")
+      posts += 1;
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Имя пользователя").fill("operator");
+  await page.getByLabel("Пароль", { exact: true }).fill("short");
+  await page.getByLabel("Повторите пароль").fill("short");
+  await page.getByRole("button", { name: "Создать аккаунт" }).click();
+  await expect(page.locator('[role="alert"]')).toContainText("не короче 8 символов");
+
+  await page.getByLabel("Пароль", { exact: true }).fill("s3cret-pass");
+  await page.getByLabel("Повторите пароль").fill("s3cret-pas");
+  await page.getByRole("button", { name: "Создать аккаунт" }).click();
+  await expect(page.locator('[role="alert"]')).toContainText("Пароли не совпадают");
+
+  // The form reports both before the round trip: nothing was created.
+  expect(posts).toBe(0);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("open mode sets the first password from the settings dialog", async ({ page }) => {
+  const { unhandled } = await stubApi(page, { authenticated: false, openMode: true });
+  const posted: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/auth/setup") {
+      posted.push(request.postDataJSON());
+    }
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Продолжить" }).click();
+  await expect(page.locator(".welcome")).toBeVisible();
+
+  await page.getByRole("button", { name: "Настройки" }).click();
+  const dialog = page.getByRole("dialog", { name: "Настройки" });
+  await dialog.getByLabel("Имя пользователя").fill("operator");
+  await dialog.getByLabel("Новый пароль", { exact: true }).fill("s3cret-pass");
+  await dialog.getByLabel("Повторите новый пароль").fill("s3cret-pass");
+  await dialog.getByRole("button", { name: "Задать пароль" }).click();
+
+  await expect(dialog.getByText("Пароль задан", { exact: false })).toBeVisible();
+  // The account exists now, so the same section becomes the change form (the
+  // store re-probed /auth/me after the setup call).
+  await expect(dialog.getByLabel("Текущий пароль")).toBeVisible();
+  expect(posted).toEqual([{ username: "operator", password: "s3cret-pass" }]);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
 test("the hitl toggle patches the open session and stays a touch target", async ({ page }) => {
   const { unhandled } = await stubApi(page);
   const patched: unknown[] = [];

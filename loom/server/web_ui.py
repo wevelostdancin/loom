@@ -35,7 +35,11 @@ from loom.provenance.artifacts import LocalStore
 from loom.server.auth import (
     REMEMBER_COOKIE_MAX_AGE_S,
     SESSION_LOGIN_MAX_AGE_S,
+    AuthAlreadyConfigured,
+    AuthPasswordRejected,
     AuthRecord,
+    AuthState,
+    AuthValidationError,
     RateLimiter,
     login_cookie_value,
     request_is_loopback,
@@ -167,6 +171,20 @@ class PasswordLoginRequest(BaseModel):
     username: str = ""
     password: str = ""
     remember: bool = False
+
+
+class SetupRequest(BaseModel):
+    """Body of ``POST /auth/setup`` (the first-run account)."""
+
+    username: str = ""
+    password: str = ""
+
+
+class PasswordChangeRequest(BaseModel):
+    """Body of ``POST /auth/password`` (the settings dialog)."""
+
+    current_password: str = ""
+    new_password: str = ""
 
 
 class SessionSummary(BaseModel):
@@ -431,29 +449,74 @@ def _artifact_rows(
 # ---------------------------------------------------------------------------
 
 
-def build_public_router(config: LoomConfig, auth_record: AuthRecord | None = None) -> APIRouter:
-    """Routes reachable without an established session (login/state probe).
+def build_public_router(config: LoomConfig, auth: AuthState) -> APIRouter:
+    """Routes reachable without an established session (login, setup, state probe).
 
     Args:
-        config: Application config; ``api_token`` decides open vs token mode.
-        auth_record: Password record read from ``config.auth_file``; None means
-            no password is configured (loopback open mode and bearer only).
+        config: Application config; ``api_token`` decides open vs token mode and
+            ``setup_allowed`` scopes the first-run setup mode.
+        auth: Live holder of the password record. Reading it per request is what
+            makes a runtime setup or password change take effect without a
+            restart (the factory used to freeze the record at create_app time).
 
     Returns:
-        Router with ``GET /auth/me``, ``POST /auth/login``, ``POST /auth/session``,
-        ``POST /auth/logout``.
+        Router with ``GET /auth/me``, ``POST /auth/login``, ``POST /auth/setup``,
+        ``POST /auth/password``, ``POST /auth/session`` and ``POST /auth/logout``.
 
     """
     router = APIRouter(tags=["web"])
 
+    def _throttle(request: Request) -> tuple[RateLimiter, str]:
+        """Count one credential attempt for its source address.
+
+        Returns the limiter and the key so a success can reset the window; an
+        over-limit attempt is a 429 with the growing ``Retry-After``.
+        """
+        limiter: RateLimiter = request.app.state.login_limiter
+        source = request.client.host if request.client is not None else "unknown"
+        retry_after = limiter.retry_after(source)
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=429,
+                detail="too many attempts",
+                headers={"Retry-After": str(retry_after)},
+            )
+        return limiter, source
+
+    def _issue_login_cookie(
+        request: Request, response: Response, record: AuthRecord, *, remember: bool
+    ) -> None:
+        """Set the signed HttpOnly login cookie for ``record``.
+
+        A session cookie (no Max-Age) dies with the browser; "remember me" keeps
+        it for 30 days (spec §3.1). Setup and a password change always use the
+        session form: the caller is at the keyboard right now.
+        """
+        max_age = REMEMBER_COOKIE_MAX_AGE_S if remember else SESSION_LOGIN_MAX_AGE_S
+        response.set_cookie(
+            LOGIN_COOKIE,
+            login_cookie_value(record, int(time.time()) + max_age),
+            max_age=max_age if remember else None,
+            httponly=True,
+            samesite="lax",
+            secure=request.url.scheme == "https",
+            path="/",
+        )
+
     @router.get("/auth/me")
     def auth_me(request: Request) -> dict[str, Any]:
         """Report whether the caller is authenticated and whether a login is needed."""
-        # Spec §3.2: the laptop itself (loopback) never needs a password; a
-        # deployment with no credential at all is the old open dev mode.
+        record = auth.record
+        # Spec §3.2: the laptop itself (loopback) never needs a password. A
+        # deployment with no credential at all used to be open to every caller,
+        # which only the bind gate made safe. Setup mode is the one state where
+        # a credential-less non-loopback caller is reachable by design, so only
+        # there does it read as "not set up yet" instead of open; the
+        # LOOM_ALLOW_INSECURE_BIND opt-out keeps its documented open contract.
         loopback = request_is_loopback(request)
-        open_mode = loopback or (config.api_token is None and auth_record is None)
-        login_ok = verify_login_cookie(auth_record, request.cookies.get(LOGIN_COOKIE))
+        no_credential = config.api_token is None and record is None
+        open_mode = loopback or (no_credential and not config.setup_allowed)
+        login_ok = verify_login_cookie(record, request.cookies.get(LOGIN_COOKIE))
         token_ok = config.api_token is not None and verify_cookie(
             config.api_token, request.cookies.get(SESSION_COOKIE)
         )
@@ -463,7 +526,11 @@ def build_public_router(config: LoomConfig, auth_record: AuthRecord | None = Non
             "authenticated": authenticated,
             "open_mode": open_mode,
             "auth_required": not open_mode and not authenticated,
-            "username": auth_record.username if login_ok and auth_record is not None else None,
+            # The SPA offers the first-run screen while this is true and the
+            # "change password" dialog while ``password_login`` is true.
+            "setup_required": no_credential and not open_mode,
+            "password_login": record is not None,
+            "username": record.username if login_ok and record is not None else None,
             "cookie": SESSION_COOKIE,
             # Explicit pilot contract: one trusted user, not an admin role.
             "mode": "pilot_single_user",
@@ -480,36 +547,77 @@ def build_public_router(config: LoomConfig, auth_record: AuthRecord | None = Non
         (status, body and headers), and an unknown user still pays for one
         scrypt run, so the response does not reveal whether the account exists.
         """
-        limiter: RateLimiter = request.app.state.login_limiter
-        source = request.client.host if request.client is not None else "unknown"
-        retry_after = limiter.retry_after(source)
-        if retry_after is not None:
-            raise HTTPException(
-                status_code=429,
-                detail="too many attempts",
-                headers={"Retry-After": str(retry_after)},
-            )
+        limiter, source = _throttle(request)
         username = payload.username if payload is not None else ""
         password = payload.password if payload is not None else ""
-        record = auth_record
+        record = auth.record
         known = record is not None and tokens_equal(record.username, username)
         if not verify_password(record if known else None, password) or record is None:
             raise HTTPException(status_code=401, detail="invalid credentials")
         limiter.reset(source)
         remember = payload is not None and payload.remember
-        max_age = REMEMBER_COOKIE_MAX_AGE_S if remember else SESSION_LOGIN_MAX_AGE_S
-        response.set_cookie(
-            LOGIN_COOKIE,
-            login_cookie_value(record, int(time.time()) + max_age),
-            # A session cookie (no Max-Age) dies with the browser; "remember
-            # me" keeps it for 30 days (spec §3.1).
-            max_age=max_age if remember else None,
-            httponly=True,
-            samesite="lax",
-            secure=request.url.scheme == "https",
-            path="/",
-        )
+        _issue_login_cookie(request, response, record, remember=remember)
         return {"ok": True, "open_mode": False}
+
+    @router.post("/auth/setup", status_code=201)
+    def auth_setup(
+        request: Request, response: Response, payload: SetupRequest | None = None
+    ) -> dict[str, Any]:
+        """Create the one password account from the first-run screen.
+
+        This route is reachable without a credential by design — the very first
+        visit has none — so it must be impossible once configured: a password
+        account or an API token answers 409, and the file itself is created
+        exclusively, so a race between two callers cannot overwrite an account
+        either. The setup window is the operator's responsibility: a port
+        published before the first account exists is unauthenticated, which is
+        why compose publishes it on host loopback only.
+        """
+        limiter, source = _throttle(request)
+        if config.api_token is not None or auth.record is not None:
+            raise HTTPException(status_code=409, detail="authentication is already configured")
+        username = payload.username if payload is not None else ""
+        password = payload.password if payload is not None else ""
+        try:
+            record = auth.configure(username, password)
+        except AuthValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except AuthAlreadyConfigured as exc:
+            raise HTTPException(
+                status_code=409, detail="authentication is already configured"
+            ) from exc
+        limiter.reset(source)
+        _issue_login_cookie(request, response, record, remember=False)
+        return {"ok": True, "username": record.username}
+
+    @router.post("/auth/password")
+    def auth_change_password(
+        request: Request,
+        response: Response,
+        payload: PasswordChangeRequest | None = None,
+    ) -> dict[str, Any]:
+        """Change the password; a fresh cookie replaces the now-dead session.
+
+        The login cookie is signed with the stored hash, so every cookie issued
+        before the change stops verifying for free; the caller gets a new one so
+        the browser that made the change stays signed in.
+        """
+        limiter, source = _throttle(request)
+        if auth.record is None:
+            raise HTTPException(status_code=409, detail="password login is not configured")
+        current = payload.current_password if payload is not None else ""
+        new = payload.new_password if payload is not None else ""
+        try:
+            record = auth.change_password(current, new)
+        except AuthValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except AuthAlreadyConfigured as exc:
+            raise HTTPException(status_code=409, detail="password login is not configured") from exc
+        except AuthPasswordRejected as exc:
+            raise HTTPException(status_code=401, detail="invalid current password") from exc
+        limiter.reset(source)
+        _issue_login_cookie(request, response, record, remember=False)
+        return {"ok": True}
 
     @router.post("/auth/session")
     def auth_login(

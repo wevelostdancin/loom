@@ -35,9 +35,10 @@ Three transports are accepted, with identical permissions:
 | Password session | `loom_login=<expires>.<signature>` (HttpOnly, SameSite=Lax) | the browser SPA after a username/password login |
 | Launch-link session | `loom_session=<opaque>` (HttpOnly, SameSite=Strict) | a `/#token=…` launch link, exchanged once via `POST /auth/session` |
 
-`GET /health` and `GET /ready` are always open, and so are the login routes (`/auth/me`,
-`/auth/login`, `/auth/session`, `/auth/logout`) and — in a password-only deployment, i.e. without
-`LOOM_API_TOKEN` — the interactive docs (`/docs`, `/redoc`, `/openapi.json`). Every other API route
+`GET /health` and `GET /ready` are always open, and so are the authentication routes (`/auth/me`,
+`/auth/login`, `/auth/setup`, `/auth/password`, `/auth/session`, `/auth/logout`) and — in a
+password-only deployment, i.e. without `LOOM_API_TOKEN` — the interactive docs (`/docs`, `/redoc`,
+`/openapi.json`). Every other API route
 requires one of the transports when a credential is configured
 (`LOOM_API_TOKEN` and/or `~/.loom/auth.json`); a missing or wrong credential returns `401` — unless the
 caller is loopback, which never needs one (next paragraph). The static shell of the web UI is served
@@ -54,9 +55,13 @@ requirement, but one that does not — a bare TLS/TCP forwarder, or nginx withou
 get open mode and skip the credential check. Do not deploy Loom behind such a proxy unless it forwards
 the client address or authenticates the caller itself.
 
-**Password login.** Set the password once with `loom set-password` (it writes `~/.loom/auth.json`, an
-scrypt hash, mode 0600). `loom serve` generates a one-time password and prints it once when that file
-is absent:
+**Password login.** The account is created in the browser on the first visit when the deployment runs
+with `LOOM_SETUP=1` (`POST /auth/setup`, next paragraphs), or from a terminal with `loom set-password`
+(it writes `~/.loom/auth.json`, a scrypt hash, mode 0600). `loom serve` generates a one-time password
+and prints it once only when that file is absent and setup mode is off. The file is authoritative at
+runtime: the server compares its mtime/size on every request and reloads, so a
+`docker compose exec api loom set-password` reset takes effect immediately, without a restart, and the
+old password stops working at once.
 
 ```bash
 curl -s -X POST http://localhost:8000/auth/login \
@@ -85,7 +90,11 @@ with `403`.
 
 **Open mode.** Without any credential, every endpoint is open. `loom serve` only allows that on a
 loopback bind; a non-loopback bind fails at startup unless a bearer token or a password file exists, or
-`LOOM_ALLOW_INSECURE_BIND=1` is set (logged as a warning).
+`LOOM_SETUP=1` (setup mode) or `LOOM_ALLOW_INSECURE_BIND=1` is set (both log a warning). Setup mode is
+the one case where a credential-less network caller is reachable by design: there a data route answers
+`401 {"detail":"authentication is not configured yet"}` and `/auth/me` reports `setup_required: true`,
+while loopback stays open (next paragraph). The insecure-bind opt-out keeps its documented open
+contract instead — it is the operator saying "no authentication here, I know".
 
 ---
 
@@ -181,21 +190,44 @@ re-drives them after the restart. The flag stays on: the caller is expected to u
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/auth/me` | `{ok, authenticated, open_mode, auth_required, username, cookie, mode, actor}` |
+| GET | `/auth/me` | `{ok, authenticated, open_mode, auth_required, setup_required, password_login, username, cookie, mode, actor}` |
+| POST | `/auth/setup` | first-run account: `{"username","password"}` → `201` + HttpOnly cookie (`409` once configured) |
+| POST | `/auth/password` | change the password: `{"current_password","new_password"}` → `200` + fresh cookie (`401` wrong current) |
 | POST | `/auth/login` | password login: `{"username","password","remember"}` → `200` + HttpOnly cookie |
 | POST | `/auth/session` | exchange the launch token for the session cookie (`{"token": "..."}`) |
 | POST | `/auth/logout` | drop both cookies (idempotent) |
 
-`/auth/me` reports `open_mode: true` when the request comes from loopback (or no credential is
-configured at all) — then `authenticated` is `true` and no login is needed. `auth_required` is `true`
-for a network client without a valid session. `username` is filled only for a valid password cookie.
-`mode: "pilot_single_user"` states the pilot has one trusted operator and no RBAC roles.
+`/auth/me` reports `open_mode: true` when the request comes from loopback, and for every caller while
+no credential is configured at all — then `authenticated` is `true` and no login is needed. In setup
+mode a network caller without a credential is the exception: `open_mode: false`, `setup_required: true`,
+`authenticated: false`. `setup_required` is true only while no password account and no `LOOM_API_TOKEN`
+exist and the caller is not in open mode, so the SPA shows the first-run screen exactly once.
+`password_login` is true once a password account exists, which is what makes the settings dialog offer
+"change password". `auth_required` is `true` for a network client without a valid session. `username` is
+filled only for a valid password cookie. `mode: "pilot_single_user"` states the pilot has one trusted
+operator and no RBAC roles.
 
 `/auth/login` answers `401 {"detail":"invalid credentials"}` for both an unknown user and a wrong
 password (identical status, body and headers), and `429 {"detail":"too many attempts"}` with a
 `Retry-After` header once the per-source limit is exceeded. The password and its hash never appear in
 any response. `/auth/session` remains the launch-link path for token-only deployments and is
 unnecessary for password logins.
+
+**First-run setup.** `POST /auth/setup` is the only unauthenticated write: it creates the one account
+from the first-run screen and signs the caller in. It is impossible once configured — a password account
+or `LOOM_API_TOKEN` answers `409 {"detail":"authentication is already configured"}`, and the file itself
+is created exclusively, so a race cannot overwrite an account — and it validates before writing (`400`
+for an empty username or a password shorter than 8 characters). It shares the per-source throttle
+(`429`). The setup window is the operator's responsibility: until the first account exists the port is
+unauthenticated, which is why the compose file publishes it on host loopback only and `loom serve` warns
+about it.
+
+**Changing the password.** `POST /auth/password` takes `{"current_password","new_password"}`, verifies
+the current one (`401 {"detail":"invalid current password"}` when wrong), requires at least 8 characters
+for the new one (`400`), and answers `409 {"detail":"password login is not configured"}` in a token-only
+or open-mode deployment with no account. A success writes a freshly salted scrypt record and sets a new
+login cookie; the previous cookies are signed with the stored hash, so they stop verifying immediately
+while the caller stays signed in. Both routes use the same per-source throttle as `/auth/login`.
 
 ---
 
@@ -457,11 +489,13 @@ The SPA uses `GET /journal` for the initial replay and then the SSE stream for l
 
 | Code | Meaning |
 |---|---|
-| `401` | missing or invalid credential |
+| `400` | empty username or a password shorter than 8 characters on `/auth/setup` and `/auth/password` |
+| `401` | missing or invalid credential; a credential-less network caller in setup mode; a wrong current password |
 | `403` | cross-site request on the cookie auth path |
 | `404` | unknown session, artifact or corpus entity |
-| `409` | HITL mismatch, nothing pending, batch/pipeline state conflict, promotion state conflict |
+| `409` | HITL mismatch, nothing pending, batch/pipeline state conflict, promotion state conflict; setup already configured, no password account to change |
 | `422` | invalid body, unknown status filter or invalid manifest |
+| `429` | too many credential attempts from one source address (`Retry-After` header) |
 | `503` | registry unavailable, Nextflow/LLM/SQLite not ready, fixture missing, or an audited action that cannot be recorded (missing/corrupt audit key, unsealed journal — run `loom audit verify`) |
 
 Every response includes `X-Request-ID`; include it when reporting a problem.

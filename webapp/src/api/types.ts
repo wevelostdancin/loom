@@ -377,6 +377,13 @@ export interface AuthMe {
   /** Non-loopback without a valid session: the SPA must ask for a password. */
   auth_required: boolean;
   username: string | null;
+  /**
+   * No account exists yet: the SPA must offer to create one. Optional because
+   * a server without first-run setup omits the field — read it as false.
+   */
+  setup_required?: boolean;
+  /** A password account exists, so the settings dialog can change its password. */
+  password_login?: boolean;
 }
 
 /** Body of `POST /auth/login`: a password session, optionally remembered. */
@@ -385,6 +392,18 @@ export interface LoginInput {
   password: string;
   /** Keep the cookie for 30 days instead of the browser session. */
   remember: boolean;
+}
+
+/** Body of `POST /auth/setup`: the first account of a fresh deployment. */
+export interface SetupInput {
+  username: string;
+  password: string;
+}
+
+/** Body of `POST /auth/password`: rotate the password of the signed-in account. */
+export interface PasswordChangeInput {
+  current_password: string;
+  new_password: string;
 }
 
 export interface PilotStatus {

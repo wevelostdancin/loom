@@ -160,6 +160,13 @@ class LoomConfig:
     # execution by design — opt in deliberately (``LOOM_ALLOW_INSECURE_BIND=1``).
     allow_insecure_bind: bool = False
 
+    # First-run setup (``LOOM_SETUP=1``): the browser creates the account, so a
+    # non-loopback bind is allowed before any credential exists. The port is
+    # then unauthenticated until that account is created, and completing the
+    # setup window is the operator's responsibility. Off by default: without
+    # it a non-loopback bind still needs a token or a password file.
+    setup_allowed: bool = False
+
     # LLM source (auto-detected if None)
     source: str | None = None
 
@@ -420,6 +427,15 @@ class LoomConfig:
                 "on",
             }
 
+        env_setup = os.getenv("LOOM_SETUP")
+        if env_setup is not None:
+            self.setup_allowed = env_setup.strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+
         # -- pilot policy ------------------------------------------------------
         # Actor is attribution, not authentication: the pilot is one trusted
         # user, and the audit trail still needs a name.
@@ -652,6 +668,7 @@ class LoomConfig:
             # one is configured.
             "api_token_set": self.api_token is not None,
             "allow_insecure_bind": self.allow_insecure_bind,
+            "setup_allowed": self.setup_allowed,
             "source": self.source,
             "actor": self.actor,
             "data_roots": list(self.data_roots),

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { api } from "../api/client";
 import type { LlmSettingsView } from "../api/types";
+import { MIN_PASSWORD_LENGTH, passwordLengthError, passwordMismatchError } from "../lib/password";
 import type { AppState } from "../store/appStore";
 import { actions } from "../store/appStore";
 import { Icon } from "./Icons";
@@ -22,6 +23,19 @@ export function SettingsDialog({
   const [batching, setBatching] = useState(false);
   const [batchStatus, setBatchStatus] = useState<string | null>(null);
   const [version, setVersion] = useState<string | null>(null);
+
+  // Password of the account behind the browser session (first-run setup and
+  // later rotation both live here). `password_login` false means no account
+  // exists yet — open mode or a token-only deployment — so the section offers
+  // to create one instead of asking for a current password.
+  const hasPassword = state.auth?.password_login === true;
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [repeatPassword, setRepeatPassword] = useState("");
+  const [setupUsername, setSetupUsername] = useState(state.auth?.username ?? "");
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordSaved, setPasswordSaved] = useState<string | null>(null);
 
   // Provider override (docs/agent-auto.md §4): saved server-side, applied to
   // the next run without a restart. The key is write-only.
@@ -103,6 +117,45 @@ export function SettingsDialog({
     } finally {
       setLlmAction(null);
     }
+  };
+
+  const submitPassword = async () => {
+    setPasswordError(null);
+    setPasswordSaved(null);
+    const invalid =
+      (hasPassword
+        ? currentPassword
+          ? null
+          : "Введите текущий пароль."
+        : setupUsername.trim()
+          ? null
+          : "Введите имя пользователя.") ??
+      passwordLengthError(newPassword) ??
+      passwordMismatchError(newPassword, repeatPassword);
+    if (invalid) {
+      setPasswordError(invalid);
+      return;
+    }
+    setPasswordBusy(true);
+    const error = hasPassword
+      ? await actions.changePassword({
+          current_password: currentPassword,
+          new_password: newPassword,
+        })
+      : await actions.setup({ username: setupUsername.trim(), password: newPassword });
+    setPasswordBusy(false);
+    if (error) {
+      setPasswordError(error);
+      return;
+    }
+    setCurrentPassword("");
+    setNewPassword("");
+    setRepeatPassword("");
+    setPasswordSaved(
+      hasPassword
+        ? "Пароль изменён — сессия остаётся активной"
+        : "Пароль задан — вход по паролю включён",
+    );
   };
 
   useEffect(() => {
@@ -243,6 +296,105 @@ export function SettingsDialog({
                 Проверить подключение
               </button>
             </div>
+          </section>
+
+          <section className="settings-section">
+            <div className="settings-label">Пароль</div>
+            {hasPassword ? (
+              <>
+                <p className="settings-help">
+                  Смена пароля входа. Текущая сессия останется активной, другие устройства сохранят
+                  свои сессии до истечения срока.
+                </p>
+                <div className="field">
+                  <label htmlFor="password-current">Текущий пароль</label>
+                  <input
+                    id="password-current"
+                    type="password"
+                    autoComplete="current-password"
+                    value={currentPassword}
+                    onChange={(event) => {
+                      setCurrentPassword(event.target.value);
+                      if (passwordError) setPasswordError(null);
+                    }}
+                    placeholder="••••••••"
+                  />
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="settings-help">
+                  Пароля пока нет: доступ открыт без входа. Задайте имя и пароль, чтобы закрыть
+                  доступ с других компьютеров.
+                </p>
+                <div className="field">
+                  <label htmlFor="password-username">Имя пользователя</label>
+                  <input
+                    id="password-username"
+                    type="text"
+                    autoComplete="username"
+                    value={setupUsername}
+                    onChange={(event) => {
+                      setSetupUsername(event.target.value);
+                      if (passwordError) setPasswordError(null);
+                    }}
+                    placeholder="operator"
+                  />
+                </div>
+              </>
+            )}
+            <div className="field">
+              <label htmlFor="password-new">Новый пароль</label>
+              <input
+                id="password-new"
+                type="password"
+                autoComplete="new-password"
+                aria-describedby="password-new-hint"
+                value={newPassword}
+                onChange={(event) => {
+                  setNewPassword(event.target.value);
+                  if (passwordError) setPasswordError(null);
+                }}
+                placeholder={`не короче ${MIN_PASSWORD_LENGTH} символов`}
+              />
+              <span className="settings-text" id="password-new-hint">
+                Не короче {MIN_PASSWORD_LENGTH} символов.
+              </span>
+            </div>
+            <div className="field">
+              <label htmlFor="password-repeat">Повторите новый пароль</label>
+              <input
+                id="password-repeat"
+                type="password"
+                autoComplete="new-password"
+                value={repeatPassword}
+                onChange={(event) => {
+                  setRepeatPassword(event.target.value);
+                  if (passwordError) setPasswordError(null);
+                }}
+                placeholder="••••••••"
+              />
+            </div>
+            <div className="settings-row">
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={passwordBusy}
+                onClick={() => void submitPassword()}
+              >
+                {passwordBusy ? "Сохраняю…" : hasPassword ? "Сменить пароль" : "Задать пароль"}
+              </button>
+            </div>
+            {passwordError ? (
+              <p className="form-error" role="alert">
+                {passwordError}
+              </p>
+            ) : null}
+            {passwordSaved ? (
+              <div className="settings-text" role="status">
+                {passwordSaved}
+              </div>
+            ) : null}
           </section>
 
           <section className="settings-section">
