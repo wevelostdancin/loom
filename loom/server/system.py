@@ -13,6 +13,7 @@ from typing import Any
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import Path as PathParam
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
@@ -22,6 +23,7 @@ from loom.provenance.artifacts import LocalStore
 from loom.provenance.export import write_export_all_file, write_export_file
 from loom.registry.paper import load_paper
 from loom.server.inbox import inbox_items
+from loom.server.web_ui import MAX_SEQ
 from loom.store import SessionStore
 
 __all__ = ["build_system_router"]
@@ -42,11 +44,36 @@ def _session_or_404(store: SessionStore, session_id: str) -> dict:
     return session
 
 
-def _temp_zip() -> Path:
-    """A private temp file for a streamed export (removed after the response)."""
-    handle, name = tempfile.mkstemp(prefix="loom-export-", suffix=".zip")
+def _temp_zip(config: LoomConfig) -> Path:
+    """A private temp file for a streamed export (removed after the response).
+
+    The file lives under the data root, not the container TMPDIR: the artifact
+    volume is sized for run data, while /tmp may be a small or read-only tmpfs
+    in a deployment.
+    """
+    scratch = Path(config.artifact_root) / "tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
+    handle, name = tempfile.mkstemp(prefix="loom-export-", suffix=".zip", dir=scratch)
     os.close(handle)
     return Path(name)
+
+
+def _require_export_path_name(session_id: str) -> None:
+    """Refuse a session id that cannot be one path component of an export.
+
+    /export/all names a nested zip <scratch>/<session_id>.zip and a member
+    sessions/<session_id>.zip; a separator or a ".." in a stored id would write
+    outside the scratch directory, so it is refused before any path is built.
+
+    Raises:
+        HTTPException: 422 when the id is not a plain path component.
+
+    """
+    if session_id in {".", ".."} or "/" in session_id or "\\" in session_id or "\x00" in session_id:
+        raise HTTPException(
+            status_code=422,
+            detail=f"session id {session_id!r} is not a valid export path component",
+        )
 
 
 def build_system_router(
@@ -88,7 +115,11 @@ def build_system_router(
         return {"items": items, "waiting": waiting, "notices": len(items) - waiting}
 
     @router.post("/inbox/notifications/{notification_id}/dismiss")
-    def dismiss_notification(notification_id: int, request: Request) -> dict[str, Any]:
+    def dismiss_notification(
+        request: Request,
+        # SQLite binds 64-bit integers; anything larger is a 422, not a 500.
+        notification_id: int = PathParam(le=MAX_SEQ),
+    ) -> dict[str, Any]:
         """Dismiss one Inbox notice (job done, schedule fired).
 
         Notices used to accumulate forever: the operator could open the session
@@ -105,6 +136,10 @@ def build_system_router(
         request: Request, session_id: str | None = Query(default=None)
     ) -> dict[str, Any]:
         """Dismiss every notice, or the notices of one session."""
+        if session_id is not None:
+            # An unknown session is a 404 here too, like /audit: answering
+            # "dismissed 0" hides a typo in the client.
+            _session_or_404(store, session_id)
         dismissed = store.clear_notifications(session_id)
         store.add_audit(_actor(config), "inbox.clear", session_id, f"dismissed={dismissed}")
         return {"dismissed": dismissed}
@@ -182,22 +217,28 @@ def build_system_router(
         multi-gigabyte BAM must not be held in the API process's memory.
         """
         session = _session_or_404(store, session_id)
-        target = _temp_zip()
+        target = _temp_zip(config)
+        handed_off = False
         try:
             write_export_file(store, artifacts, config, session, target)
-        except Exception:
-            target.unlink(missing_ok=True)
-            raise
-        store.add_audit(
-            _actor(config), "session.export", session_id, f"bytes={target.stat().st_size}"
-        )
-        return FileResponse(
-            target,
-            media_type="application/zip",
-            filename=f"loom-{session_id}.zip",
-            headers={"Cache-Control": "no-store"},
-            background=BackgroundTask(target.unlink, missing_ok=True),
-        )
+            store.add_audit(
+                _actor(config), "session.export", session_id, f"bytes={target.stat().st_size}"
+            )
+            response = FileResponse(
+                target,
+                media_type="application/zip",
+                filename=f"loom-{session_id}.zip",
+                headers={"Cache-Control": "no-store"},
+                background=BackgroundTask(target.unlink, missing_ok=True),
+            )
+            handed_off = True
+            return response
+        finally:
+            # The background task removes the file on the happy path; any
+            # failure (the export itself, or the audit row after it) must not
+            # leave a temp zip behind.
+            if not handed_off:
+                target.unlink(missing_ok=True)
 
     @router.get("/export/all")
     def export_all(request: Request) -> Response:
@@ -207,25 +248,36 @@ def build_system_router(
         archive, so neither the per-session zips nor the outer one live in RAM.
         """
         sessions = store.list_sessions()
-        target = _temp_zip()
+        # Every id is checked before a single path is built: it names the
+        # nested zip in the scratch directory and the session directory.
+        for session in sessions:
+            session_id = str(session.get("session_id") or "")
+            if session_id:
+                _require_export_path_name(session_id)
+        target = _temp_zip(config)
+        handed_off = False
         try:
             write_export_all_file(store, artifacts, config, sessions, target)
-        except Exception:
-            target.unlink(missing_ok=True)
-            raise
-        store.add_audit(
-            _actor(config),
-            "sessions.export_all",
-            None,
-            f"count={len(sessions)} bytes={target.stat().st_size}",
-        )
-        return FileResponse(
-            target,
-            media_type="application/zip",
-            filename="loom-all-sessions.zip",
-            headers={"Cache-Control": "no-store"},
-            background=BackgroundTask(target.unlink, missing_ok=True),
-        )
+            store.add_audit(
+                _actor(config),
+                "sessions.export_all",
+                None,
+                f"count={len(sessions)} bytes={target.stat().st_size}",
+            )
+            response = FileResponse(
+                target,
+                media_type="application/zip",
+                filename="loom-all-sessions.zip",
+                headers={"Cache-Control": "no-store"},
+                background=BackgroundTask(target.unlink, missing_ok=True),
+            )
+            handed_off = True
+            return response
+        finally:
+            # Same contract as the per-session export: no temp zip survives a
+            # failure, and the background task owns the happy path.
+            if not handed_off:
+                target.unlink(missing_ok=True)
 
     @router.get("/audit")
     def audit_log(

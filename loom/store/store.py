@@ -2091,6 +2091,28 @@ class SessionStore:
             self._conn.execute("DELETE FROM hitl_pending WHERE session_id = ?", (session_id,))
             self._commit()
 
+    def take_pending(self, session_id: str) -> dict | None:
+        """Remove and return the pending HITL point in one transaction.
+
+        ``get_pending`` followed by ``clear_pending`` is two transactions: a
+        gate created in between would be deleted by the clear while the caller
+        announced a decision for the gate it read. One write transaction means
+        the row a caller announces is exactly the row it removed.
+
+        Returns:
+            ``{session_id, type, content, created_at}``, or ``None`` when
+            nothing was pending.
+
+        """
+        with self.write_transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM hitl_pending WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute("DELETE FROM hitl_pending WHERE session_id = ?", (session_id,))
+        return dict(row)
+
     # -- verdicts ----------------------------------------------------------------
 
     @_rollback_on_error

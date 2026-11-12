@@ -255,6 +255,16 @@ def test_delete_session_drops_its_inbox_notices(pilot_app) -> None:
     assert app.state.store.notifications_after(0) == []
 
 
+def test_inbox_clear_of_an_unknown_session_is_404(pilot_app) -> None:
+    """An unknown session is a 404 here too, like /audit: not a silent no-op."""
+    app, _ = pilot_app
+    client = TestClient(app)
+
+    response = client.post("/inbox/clear?session_id=nope")
+
+    assert response.status_code == 404
+
+
 def test_reject_publishes_hitl_resolved(pilot_app, monkeypatch) -> None:
     """A rejection must wake the global inbox stream, not only clear the row."""
     app, _ = pilot_app

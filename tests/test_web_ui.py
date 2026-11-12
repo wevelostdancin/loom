@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import itertools
 import json
+import os
 import re
 import zipfile
 from collections.abc import Callable
@@ -878,3 +879,34 @@ def test_cancel_cookie_post_cross_site_is_403(make_app: Callable[..., FastAPI]) 
     assert by_origin.status_code == 403
     assert by_origin.json()["detail"] == "cross-site request rejected"
     assert client.app.state.store.get_session(session_id)["status"] == "pending"
+
+
+def test_workspace_route_refuses_a_symlink_swapped_in_at_open_time(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check and read are one descriptor: a swap cannot redirect the read."""
+    session_id = _create(client, "toctou")
+    workspace = Path(client.app.state.config.artifact_root) / session_id / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "plot.png").write_bytes(b"original")
+    outside = tmp_path / "secret.png"
+    outside.write_bytes(b"TOP SECRET")
+    real_open = os.open
+    swapped = {"done": False}
+
+    def swap_then_open(path, flags, *args, **kwargs):
+        # The agent replaces the checked file with a symlink in the window
+        # between the route checks and the read.
+        if path == "plot.png" and not swapped["done"]:
+            swapped["done"] = True
+            target = workspace / "plot.png"
+            target.unlink()
+            target.symlink_to(outside)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap_then_open)
+
+    response = client.get(f"/sessions/{session_id}/workspace/plot.png")
+
+    assert swapped["done"] is True
+    assert response.status_code == 404

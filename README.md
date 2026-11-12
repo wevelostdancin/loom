@@ -1120,9 +1120,11 @@ The graph can stop at four gates (all off by default, or as configured in `hitl`
 | `approve_conclusion` | after metrics are compared with thresholds |
 
 A rejected gate returns the flow to the previous stage with the reviewer's comment. A paused run cannot
-be forgotten: **Ждут меня** lists every `waiting_hitl` run oldest-first with its age (`GET /inbox`
-answers the same list). There is no timer-driven escalation and no auto-cancel: a waiting run stays
-waiting until a human decides. Every approve/reject/cancel is attributed in the audit trail.
+be forgotten: **Ждут меня** lists every `waiting_hitl` run oldest-first with its age; `GET /inbox`
+answers the same waiting list plus finished-job notices, and only decisions count toward `waiting`
+(`notices` are reported separately and can be dismissed). There is no timer-driven escalation and no
+auto-cancel: a waiting run stays waiting until a human decides. Every approve/reject/cancel is
+attributed in the audit trail.
 
 An open run has its own two pauses (not graph gates). The same decisions are also explicit
 operator routes — `POST /sessions/{id}/runs/{run_id}/cancel` and `.../accept`, both audited:
@@ -1154,6 +1156,10 @@ Nextflow work directories live under `./loom_work/` (`trace.txt`, `params.yaml`,
   (`--days` defaults to 7). It deletes only the Nextflow work directories of finished runs and records
   the fact as `workdir_pruned`; the session, its report, the RO-Crate, the corpus, the notebooks and
   the transcript are never touched.
+- **Environment package cache** is not reclaimed by `loom gc`: micromamba keeps every downloaded
+  package under `MAMBA_ROOT_PREFIX` (`/data/mamba` in the image), which grows to gigabytes. Clean it
+  with `docker compose exec api micromamba clean --all --yes`; the built environments under
+  `<artifact_root>/envs` are separate and `loom gc --envs` removes the ones no session references.
 
 ### Code sandbox and QC
 
@@ -1303,6 +1309,9 @@ Nextflow work directories are large and reproducible — back them up only if a 
 They are also the part that grows without bound: `loom gc` reclaims the work dirs of finished runs
 (dry run by default, `--apply` to delete, `--days` to change the 7-day floor) without touching the
 session, its report, the RO-Crate, the corpus, the notebooks or the transcript.
+The tarball also contains the environment manager's package cache (`/data/mamba`), which can be
+several gigabytes: run `micromamba clean --all --yes` before the backup, or exclude it with
+`--exclude='./mamba'` when only the evidence matters.
 
 **Native updates snapshot automatically.** Before every pull `scripts/update.sh` writes a consistent
 SQLite copy (SQLite backup API, safe while the server is writing) plus a `.meta` file carrying its

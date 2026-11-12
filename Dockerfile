@@ -110,7 +110,7 @@ RUN arch="$(dpkg --print-architecture)" \
          arm64) mamba_arch=linux-aarch64; mamba_sha="${MICROMAMBA_SHA256_ARM64}" ;; \
          *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
        esac \
-    && curl -fsSL -o /usr/local/bin/micromamba \
+    && curl -fsSL --retry 3 -o /usr/local/bin/micromamba \
        "https://github.com/mamba-org/micromamba-releases/releases/download/${MICROMAMBA_VERSION}/micromamba-${mamba_arch}" \
     && echo "${mamba_sha}  /usr/local/bin/micromamba" | sha256sum -c - \
     && chmod +x /usr/local/bin/micromamba \
@@ -127,7 +127,7 @@ RUN arch="$(dpkg --print-architecture)" \
 # jar. The version check below fails the build if the pin is not honoured.
 ARG NEXTFLOW_VERSION=24.10.0
 ARG NEXTFLOW_SHA256=336019d1b526923b70b4f0cd1f80a9e37285826bb081032effa329ff177208cb
-RUN curl -fsSL -o /usr/local/bin/nextflow \
+RUN curl -fsSL --retry 3 -o /usr/local/bin/nextflow \
     "https://github.com/nextflow-io/nextflow/releases/download/v${NEXTFLOW_VERSION}/nextflow-${NEXTFLOW_VERSION}-dist" \
     && echo "${NEXTFLOW_SHA256}  /usr/local/bin/nextflow" | sha256sum -c - \
     && chmod +x /usr/local/bin/nextflow \
