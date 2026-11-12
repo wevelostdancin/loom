@@ -370,7 +370,7 @@ export async function stubApi(
       return json(route, { status: "ready", nextflow: "25.10", llm: "ok" });
     }
     if (pathname === "/inbox") {
-      return json(route, { items: [], waiting: 0, notices: 0 });
+      return json(route, { items: [], waiting: 0 });
     }
     if (pathname.startsWith("/inbox/")) {
       // Dismiss/clear: the visual scenes never assert the count, only that the

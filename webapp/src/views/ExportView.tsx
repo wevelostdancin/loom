@@ -4,7 +4,7 @@ import { ApiError, api, EXPORT_ALL_PATH, exportPath } from "../api/client";
 import type { SessionSummary } from "../api/types";
 import { Icon } from "../components/Icons";
 import { STATUS_LABEL, formatRelative, taskTitle } from "../lib/format";
-import { actions } from "../store/appStore";
+import { expireSession } from "../store/appStore";
 import { buttonClassName } from "../ui/Button";
 import { EmptyState } from "../ui/EmptyState";
 import { PageHeader } from "../ui/PageHeader";
@@ -55,16 +55,9 @@ export async function loadAllSessions(): Promise<{
  * filtered and paginated (60 rows), so "all sessions" would silently mean
  * "the first page of the current filter".
  */
-export function ExportView({
-  sessions,
-  onRefresh,
-}: {
-  /** Seed only; never painted: the page shows its own load state until `load` answers. */
-  sessions: SessionSummary[];
-  onRefresh: () => void;
-}) {
-  const [items, setItems] = useState<SessionSummary[]>(sessions);
-  const [total, setTotal] = useState(sessions.length);
+export function ExportView({ onRefresh }: { onRefresh: () => void }) {
+  const [items, setItems] = useState<SessionSummary[]>([]);
+  const [total, setTotal] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -76,9 +69,9 @@ export function ExportView({
       const result = await loadAllSessions();
       if (!stillActive()) return;
       if (!result) {
-        // The store owns the expired-session transition; its list refresh is
-        // the existing action that performs it.
-        void actions.refreshSessions();
+        // The store owns the expired-session transition; asking it to expire
+        // the session is one transition, not a list round-trip that 401s again.
+        expireSession();
         return;
       }
       setItems(result.items);

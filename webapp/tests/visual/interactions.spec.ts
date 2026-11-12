@@ -288,6 +288,29 @@ test("pipeline type identifier stays on one line", async ({ page }) => {
   expect(metrics.title).toBe(metrics.text);
 });
 
+test("a link shaped like a legacy .btn does not underline on hover", async ({ page }) => {
+  await page.goto(HASH);
+  await page.locator(".tx").waitFor();
+
+  // `.btn` is the older recipe; an anchor using it must read as a button, not
+  // as a link with a second affordance under the cursor.
+  const link = page.locator("#probe-btn-link");
+  await page.evaluate(() => {
+    const anchor = document.createElement("a");
+    anchor.id = "probe-btn-link";
+    anchor.className = "btn btn-ghost btn-sm";
+    anchor.href = "#";
+    anchor.textContent = "Экспорт";
+    Object.assign(anchor.style, { position: "fixed", top: "8px", left: "8px", zIndex: "9999" });
+    document.body.append(anchor);
+  });
+  await link.hover();
+
+  expect(await link.evaluate((element) => getComputedStyle(element).textDecorationLine)).toBe(
+    "none",
+  );
+});
+
 test("HITL heading does not render as a text field", async ({ page }) => {
   await page.goto(`/#/s/${WAIT_ID}/transcript`);
   const title = page.locator(".tx-hitl-title");

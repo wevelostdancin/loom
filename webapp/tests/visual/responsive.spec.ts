@@ -119,8 +119,18 @@ test.describe("responsive shell", () => {
     await expect(page.locator(".rail")).toBeHidden();
     const nav = page.locator(".mobile-nav");
     await expect(nav).toBeVisible();
-    // Five destinations plus the "Ещё" overflow button.
-    await expect(nav.getByRole("button")).toHaveCount(6);
+    // Six destinations plus the "Ещё" overflow button.
+    await expect(nav.getByRole("button")).toHaveCount(7);
+    // Seven columns at 390px: the bar itself must not overflow and no label
+    // may wrap under its icon.
+    const fit = await nav.evaluate((element) => ({
+      overflow: element.scrollWidth - element.clientWidth,
+      wrapped: Array.from(element.querySelectorAll("button > span")).filter(
+        (label) => label.getBoundingClientRect().height > 15,
+      ).length,
+    }));
+    expect(fit.overflow, "destinations fit the bar").toBeLessThanOrEqual(1);
+    expect(fit.wrapped, "labels stay on one line").toBe(0);
     await expect(page.locator(".main-title")).toContainText("Дифференциальная экспрессия");
     await expectInsideViewport(page, ".main-head");
     await expectInsideViewport(page, ".composer");
@@ -141,6 +151,13 @@ test.describe("responsive shell", () => {
 
     await nav.getByRole("button", { name: "Партии" }).click();
     await expect(page.getByRole("heading", { level: 1, name: "Партии" })).toBeVisible();
+    await expectNoPageOverflow(page);
+
+    // Экспорт is a destination of its own, not a link hidden inside the inbox.
+    await nav.getByRole("button", { name: "Экспорт" }).click();
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Экспорт результатов" }),
+    ).toBeVisible();
     await expectNoPageOverflow(page);
   });
 

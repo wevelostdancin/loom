@@ -243,7 +243,8 @@ function signedOut(): AuthMe {
   };
 }
 
-function expireSession(): void {
+/** The signed-out transition: a 401 anywhere in the shell lands here. */
+export function expireSession(): void {
   set({ auth: signedOut(), authError: "Сессия истекла — войдите снова" });
 }
 
