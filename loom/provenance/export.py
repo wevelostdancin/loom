@@ -49,6 +49,27 @@ _SCRATCH_NAMES = frozenset(
 )
 _SCRATCH_PREFIXES = (".loom-",)
 
+#: HOME dotfiles the sandbox writes when HOME points at the workspace root:
+#: pip --user trees (.local), pip.conf with a registry token (.config), git and
+#: npm credentials, shell and IPython history. They are the sandbox's own
+#: state, not results, and must never reach the artifact panel or the zip.
+#: Matched at the workspace root only: a nested ".config" may be a real result.
+_SCRATCH_HOME_NAMES = frozenset(
+    {
+        ".bash_history",
+        ".conda",
+        ".config",
+        ".git-credentials",
+        ".gitconfig",
+        ".ipython",
+        ".jupyter",
+        ".local",
+        ".netrc",
+        ".npmrc",
+        ".python_history",
+    }
+)
+
 #: Scratch subpaths, not just names: long tool output is spilled into
 #: .loom/observations, and every spill is already a journal event.
 _SCRATCH_PATHS = frozenset({".loom/observations"})
@@ -71,9 +92,9 @@ def _is_scratch(name: str) -> bool:
 
 def _is_scratch_path(relative: Path) -> bool:
     """True when the path itself, or any part of it, is sandbox scratch."""
-    return relative.as_posix() in _SCRATCH_PATHS or any(
-        _is_scratch(part) for part in relative.parts
-    )
+    if relative.as_posix() in _SCRATCH_PATHS or any(_is_scratch(part) for part in relative.parts):
+        return True
+    return bool(relative.parts) and relative.parts[0] in _SCRATCH_HOME_NAMES
 
 
 def _safe_session_id(session_id: str) -> str:
@@ -242,25 +263,48 @@ def _audit_rows(store: SessionStore, session_id: str) -> list[dict]:
         before_id = int(page[-1]["id"])
 
 
+def _staging_dir(archive: zipfile.ZipFile) -> str | None:
+    """The archive's own directory, where a staged file can spill safely."""
+    name = getattr(archive.fp, "name", None)
+    return str(Path(name).parent) if isinstance(name, str) else None
+
+
 def _add_path(
     archive: zipfile.ZipFile,
     name: str,
     path: Path,
     checksums: dict[str, dict[str, object]],
 ) -> None:
-    """Stream one file into the archive while hashing it (bounded memory)."""
-    info = zipfile.ZipInfo(name, date_time=_ZIP_DATE)
-    info.compress_type = zipfile.ZIP_DEFLATED
+    """Stream one file into the archive while hashing it (bounded memory).
+
+    The bytes are staged in a spooled temporary file first: a read error
+    halfway must not leave a truncated member in the zip that no manifest
+    entry describes. The member is created only once the whole file is read.
+    """
     digest = hashlib.sha256()
     size = 0
-    with path.open("rb") as source, archive.open(info, "w", force_zip64=True) as target:
+    # Stage next to the archive, not in TMPDIR: the data root is sized for run
+    # data while /tmp may be a small tmpfs, and a large file spills there.
+    with (
+        path.open("rb") as source,
+        tempfile.SpooledTemporaryFile(max_size=_COPY_CHUNK, dir=_staging_dir(archive)) as staged,
+    ):
         while True:
             chunk = source.read(_COPY_CHUNK)
             if not chunk:
                 break
             digest.update(chunk)
-            target.write(chunk)
+            staged.write(chunk)
             size += len(chunk)
+        staged.seek(0)
+        info = zipfile.ZipInfo(name, date_time=_ZIP_DATE)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        with archive.open(info, "w", force_zip64=True) as target:
+            while True:
+                chunk = staged.read(_COPY_CHUNK)
+                if not chunk:
+                    break
+                target.write(chunk)
     checksums[name] = {"sha256": digest.hexdigest(), "size": size}
 
 
@@ -418,7 +462,10 @@ def write_export_all_file(
                 session_id = _safe_session_id(session_id)
                 inner = Path(scratch) / f"{session_id}.zip"
                 write_export_file(store, artifacts, config, session, inner)
-            except (OSError, ValueError, RuntimeError) as exc:
+            except Exception as exc:  # one broken session, not the whole batch
+                # index.json has a per-session error for exactly this: a zip
+                # that needs ZIP64, an unencodable name, a sqlite failure in
+                # one package must not sink every other session's export.
                 index.append({"session_id": session_id, "error": str(exc)})
                 continue
             info = zipfile.ZipInfo(f"sessions/{session_id}.zip", date_time=_ZIP_DATE)

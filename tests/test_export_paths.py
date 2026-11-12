@@ -207,6 +207,136 @@ def test_tool_output_spills_are_not_results(
     assert not [name for name in names if name.startswith("workspace/.loom")]
 
 
+def test_sandbox_home_dotfiles_are_not_results(
+    store: SessionStore, artifacts: LocalStore, config: LoomConfig, tmp_path: Path
+) -> None:
+    """HOME is the workspace: pip/git/npm scratch (with credentials) is not a result."""
+    workspace = _workspace(config)
+    (workspace / "plot.png").write_bytes(b"png")
+    (workspace / ".netrc").write_text("machine example.com password tok", encoding="utf-8")
+    (workspace / ".git-credentials").write_text("https://user:tok@example.com", encoding="utf-8")
+    (workspace / ".gitconfig").write_text("[user]\n", encoding="utf-8")
+    (workspace / ".npmrc").write_text("//registry/:_authToken=tok", encoding="utf-8")
+    (workspace / ".bash_history").write_text("curl -H 'Authorization: tok'\n", encoding="utf-8")
+    pip_conf = workspace / ".config" / "pip"
+    pip_conf.mkdir(parents=True)
+    (pip_conf / "pip.conf").write_text(
+        "[global]\nindex-url=https://tok@example.com\n", encoding="utf-8"
+    )
+    site_packages = workspace / ".local" / "lib" / "python3.12" / "site-packages"
+    site_packages.mkdir(parents=True)
+    (site_packages / "pkg.py").write_text("x = 1\n", encoding="utf-8")
+
+    assert [relative for relative, _ in workspace_files(workspace)] == ["plot.png"]
+    names = _zip_names(_export(store, artifacts, config, tmp_path))
+    leaked = [
+        name
+        for name in names
+        if name.startswith(
+            (
+                "workspace/.netrc",
+                "workspace/.git-credentials",
+                "workspace/.gitconfig",
+                "workspace/.npmrc",
+                "workspace/.bash_history",
+                "workspace/.config",
+                "workspace/.local",
+            )
+        )
+    ]
+    assert leaked == []
+    assert "workspace/plot.png" in names
+
+
+def test_a_read_failure_leaves_no_truncated_member(
+    store: SessionStore,
+    artifacts: LocalStore,
+    config: LoomConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A file that dies mid-read must not leave a truncated member in the zip.
+
+    The member is only created once the whole file has been read, so the
+    manifest never disagrees with what the archive contains.
+    """
+    workspace = _workspace(config)
+    (workspace / "plot.png").write_bytes(b"png")
+    broken = workspace / "half.bin"
+    broken.write_bytes(b"0123456789" * 8)
+    real_open = Path.open
+
+    class _HalfReadable:
+        def __init__(self, inner: object) -> None:
+            self._inner = inner
+            self._reads = 0
+
+        def read(self, size: int) -> bytes:
+            self._reads += 1
+            if self._reads > 1:
+                raise OSError("the disk went away")
+            return self._inner.read(4)  # type: ignore[attr-defined]
+
+        def __enter__(self) -> _HalfReadable:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self._inner.close()  # type: ignore[attr-defined]
+
+    def flaky_open(self: Path, *args: object, **kwargs: object):
+        handle = real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+        return _HalfReadable(handle) if self.name == "half.bin" else handle
+
+    monkeypatch.setattr(Path, "open", flaky_open)
+
+    target = _export(store, artifacts, config, tmp_path)
+
+    with zipfile.ZipFile(target) as archive:
+        names = set(archive.namelist())
+        manifest = json.loads(archive.read("manifest.json"))
+    assert "workspace/half.bin" not in names
+    assert "workspace/half.bin" not in manifest["files"]
+    assert "workspace/plot.png" in names
+
+
+def test_one_broken_session_does_not_sink_the_all_sessions_export(
+    store: SessionStore,
+    artifacts: LocalStore,
+    config: LoomConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """index.json carries a per-session error: a zip-level failure is one of them."""
+    store.create_session("broken", source="test")
+    store.create_session("fine", source="test")
+    real_write = write_export_file
+
+    def write_or_explode(store_arg, artifacts_arg, config_arg, session, target):
+        if session["session_id"] == "broken":
+            raise zipfile.LargeZipFile("the archive would need ZIP64")
+        return real_write(store_arg, artifacts_arg, config_arg, session, target)
+
+    monkeypatch.setattr("loom.provenance.export.write_export_file", write_or_explode)
+    target = tmp_path / "all.zip"
+
+    write_export_all_file(
+        store,
+        artifacts,
+        config,
+        [store.get_session("broken"), store.get_session("fine")],
+        target,
+    )
+
+    with zipfile.ZipFile(target) as archive:
+        names = set(archive.namelist())
+        index = json.loads(archive.read("index.json"))
+    assert "sessions/fine.zip" in names
+    assert "sessions/broken.zip" not in names
+    by_session = {row["session_id"]: row for row in index["sessions"]}
+    assert "ZIP64" in by_session["broken"]["error"]
+    assert by_session["fine"]["bytes"] > 0
+
+
 @pytest.mark.skipif(not hasattr(os, "geteuid"), reason="POSIX permissions only")
 def test_an_unreadable_artifact_does_not_hide_the_next_one(
     store: SessionStore, artifacts: LocalStore, config: LoomConfig, tmp_path: Path
