@@ -70,13 +70,37 @@ export function flushSse(buffer: string): SseFrame[] {
 }
 
 export interface StreamHandlers {
-  onEvent: (event: SessionEvent) => void;
+  /** One event at a time; used when `onEvents` is absent. */
+  onEvent?: (event: SessionEvent) => void;
+  /** A whole read's worth of frames, in order: one store update per batch. */
+  onEvents?: (events: SessionEvent[]) => void;
   onOpen?: () => void;
   onReconnect?: (attempt: number) => void;
   onClose?: (reason: "terminal" | "stopped" | "forbidden" | "error") => void;
 }
 
+/** Timer seam so a test can drive the watchdog without real waits. */
+export interface StreamTimers {
+  set: (callback: () => void, ms: number) => unknown;
+  clear: (handle: unknown) => void;
+}
+
+export interface StreamOptions {
+  /** Silence (no frame, no keep-alive) after which the link is presumed dead. */
+  idleTimeoutMs?: number;
+  /** Timer implementation; defaults to the global setTimeout/clearTimeout. */
+  timers?: StreamTimers;
+}
+
 const MAX_BACKOFF_MS = 10_000;
+
+/** The server comments every ~15 s; 45 s of silence means the link is gone. */
+export const STREAM_IDLE_TIMEOUT_MS = 45_000;
+
+const defaultTimers: StreamTimers = {
+  set: (callback, ms) => setTimeout(callback, ms),
+  clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
 
 /** Decode one frame into a session event (ignores heartbeats/unknown frames). */
 export function toSessionEvent(frame: SseFrame): SessionEvent | null {
@@ -99,36 +123,58 @@ export function toSessionEvent(frame: SseFrame): SessionEvent | null {
 /**
  * Follow a session's event stream until it is terminal or the caller stops.
  *
+ * A `done` frame ends a turn, not necessarily the session: a goal round or a
+ * background wake can revive it. The close is therefore verified against
+ * `/sessions/{id}/state` and resumed from the last applied seq while the
+ * session is alive. A silent link (no frame, no keep-alive) is treated as dead
+ * after `idleTimeoutMs` and reconnected the same way.
+ *
  * @param sessionId Session to follow.
  * @param afterSeq Resume cursor (events with `seq > afterSeq`).
  * @param handlers Callbacks; `onClose` fires exactly once.
+ * @param options Watchdog timing and an injectable timer for tests.
  * @returns Stop function (aborts the request and suppresses reconnects).
  */
 export function streamSession(
   sessionId: string,
   afterSeq: number,
   handlers: StreamHandlers,
+  options: StreamOptions = {},
 ): () => void {
+  const timers = options.timers ?? defaultTimers;
+  const idleTimeoutMs = options.idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
   let cursor = afterSeq;
   let stopped = false;
   let attempt = 0;
+  // Every connection owns a token: a watchdog that drops a stalled reader must
+  // not let the stale read deliver frames after the resume started.
+  let connection = 0;
   let controller: AbortController | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timer: unknown = null;
+  let idle: unknown = null;
+
+  const clearIdle = (): void => {
+    if (idle !== null) timers.clear(idle);
+    idle = null;
+  };
 
   const finish = (reason: "terminal" | "stopped" | "forbidden" | "error") => {
     if (stopped && reason !== "stopped") return;
     stopped = true;
+    clearIdle();
     controller?.abort();
-    if (timer) clearTimeout(timer);
+    if (timer !== null) timers.clear(timer);
+    timer = null;
     handlers.onClose?.(reason);
   };
 
   const scheduleReconnect = () => {
-    if (stopped) return;
+    if (stopped || timer !== null) return;
     attempt += 1;
     handlers.onReconnect?.(attempt);
     const delay = Math.min(MAX_BACKOFF_MS, 500 * 2 ** Math.min(attempt - 1, 5));
-    timer = setTimeout(() => {
+    timer = timers.set(() => {
+      timer = null;
       void connect();
     }, delay);
   };
@@ -148,6 +194,8 @@ export function streamSession(
 
   const connect = async (): Promise<void> => {
     if (stopped) return;
+    const id = ++connection;
+    const current = (): boolean => !stopped && id === connection;
     controller = new AbortController();
     try {
       const response = await fetch(
@@ -158,6 +206,7 @@ export function streamSession(
           signal: controller.signal,
         },
       );
+      if (!current()) return;
       if (response.status === 401 || response.status === 403) {
         finish("forbidden");
         return;
@@ -168,44 +217,58 @@ export function streamSession(
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
-      const deliver = (frames: SseFrame[]): boolean => {
+      const deliver = (frames: SseFrame[]): void => {
+        const events: SessionEvent[] = [];
         for (const frame of frames) {
           const event = toSessionEvent(frame);
           if (!event) continue;
           if (event.seq > cursor) cursor = event.seq;
-          handlers.onEvent(event);
-          if (event.kind === "done") {
-            finish("terminal");
-            return true;
-          }
+          events.push(event);
         }
-        return false;
+        if (events.length === 0) return;
+        if (handlers.onEvents) handlers.onEvents(events);
+        else for (const event of events) handlers.onEvent?.(event);
       };
       for (;;) {
+        // Any byte resets the watchdog: a frame and a `: keep-alive` both prove
+        // the connection is alive; silence proves nothing.
+        if (idle !== null) timers.clear(idle);
+        idle = timers.set(() => {
+          idle = null;
+          if (!current()) return;
+          // The reader may never settle: drop it and resume from the cursor.
+          connection += 1;
+          controller?.abort();
+          scheduleReconnect();
+        }, idleTimeoutMs);
         const { value, done } = await reader.read();
+        clearIdle();
+        if (!current()) return;
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const parsed = parseSse(buffer);
         buffer = parsed.rest;
-        if (deliver(parsed.frames)) return;
+        deliver(parsed.frames);
       }
       buffer += decoder.decode();
-      if (deliver(flushSse(buffer))) return;
-      // The server closes the stream after a terminal event; anything else is
-      // a restart or a proxy timeout and is worth a resume.
-      if (stopped) return;
+      deliver(flushSse(buffer));
+      if (!current()) return;
+      // The server closes the stream after a terminal event; a close is only
+      // the end of the session when the server says so.
       if (await isTerminalStatus()) {
         finish("terminal");
         return;
       }
+      if (!current()) return;
       scheduleReconnect();
     } catch (error) {
-      if (stopped) return;
+      if (!current()) return;
       if (error instanceof DOMException && error.name === "AbortError") return;
       if (await isTerminalStatus()) {
         finish("terminal");
         return;
       }
+      if (!current()) return;
       scheduleReconnect();
     }
   };

@@ -137,7 +137,9 @@ describe("streamSession", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: string) => {
-        if (input.includes("/state")) return stateResponse("running");
+        // The resumed stream delivers the terminal event; from then on the
+        // session is really done, so the client stops.
+        if (input.includes("/state")) return stateResponse(stream >= 2 ? "done" : "running");
         eventsCalls.push(input);
         stream += 1;
         if (stream === 1) return sseResponse(["id: 1\nevent: stage\ndata: {}\n\n"]);
@@ -160,6 +162,127 @@ describe("streamSession", () => {
     expect(seen).toEqual([1, 2]);
     expect(reconnects).toBe(1);
     expect(eventsCalls[1]).toContain("after=1");
+    vi.unstubAllGlobals();
+  });
+
+  it("resumes after done while the server says the session is alive", async () => {
+    const eventsCalls: string[] = [];
+    let streams = 0;
+    let status = "running";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input.includes("/state")) return stateResponse(status);
+        eventsCalls.push(input);
+        streams += 1;
+        if (streams === 1) {
+          return sseResponse(['id: 1\nevent: done\ndata: {"status":"done"}\n\n']);
+        }
+        // The next round finished: the server now reports a terminal status.
+        status = "done";
+        return sseResponse([]);
+      }),
+    );
+    const seen: number[] = [];
+    let reconnects = 0;
+    await new Promise<void>((resolve) => {
+      streamSession("s4", 0, {
+        onEvent: (event) => seen.push(event.seq),
+        onReconnect: () => {
+          reconnects += 1;
+        },
+        onClose: (reason) => {
+          if (reason === "terminal") resolve();
+        },
+      });
+    });
+    expect(seen).toEqual([1]);
+    expect(reconnects).toBe(1);
+    expect(eventsCalls[1]).toContain("after=1");
+    vi.unstubAllGlobals();
+  });
+
+  it("reconnects when the stream goes silent", async () => {
+    const scheduled: { callback: () => void; ms: number; cleared?: boolean }[] = [];
+    const timers = {
+      set: (callback: () => void, ms: number) => {
+        const handle = { callback, ms };
+        scheduled.push(handle);
+        return handle;
+      },
+      clear: (handle: unknown) => {
+        (handle as { cleared?: boolean }).cleared = true;
+      },
+    };
+    let events = 0;
+    let status = "running";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input.includes("/state")) return stateResponse(status);
+        events += 1;
+        if (events === 1) {
+          // A stream that sends nothing and never closes: read() hangs.
+          return new Response(new ReadableStream<Uint8Array>({ start() {} }), {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        status = "done";
+        return sseResponse([]);
+      }),
+    );
+    let reconnects = 0;
+    const closed = new Promise<void>((resolve) => {
+      streamSession(
+        "s5",
+        1,
+        {
+          onEvent: () => {},
+          onReconnect: () => {
+            reconnects += 1;
+          },
+          onClose: (reason) => {
+            if (reason === "terminal") resolve();
+          },
+        },
+        { idleTimeoutMs: 1000, timers },
+      );
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const watchdog = scheduled.find((handle) => handle.ms === 1000 && !handle.cleared);
+    expect(watchdog).toBeDefined();
+    watchdog?.callback();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const resume = scheduled.find((handle) => handle.ms === 500 && !handle.cleared);
+    expect(resume).toBeDefined();
+    resume?.callback();
+    await closed;
+    expect(reconnects).toBe(1);
+    vi.unstubAllGlobals();
+  });
+
+  it("delivers one read's frames as a single batch", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input.includes("/state")) return stateResponse("done");
+        // Both frames in one chunk: one read, one store update.
+        return sseResponse([
+          'id: 1\nevent: stage\ndata: {}\n\nid: 2\nevent: done\ndata: {"status":"done"}\n\n',
+        ]);
+      }),
+    );
+    const batches: number[][] = [];
+    await new Promise<void>((resolve) => {
+      streamSession("s6", 0, {
+        onEvents: (events) => batches.push(events.map((event) => event.seq)),
+        onClose: (reason) => {
+          if (reason === "terminal") resolve();
+        },
+      });
+    });
+    expect(batches).toEqual([[1, 2]]);
     vi.unstubAllGlobals();
   });
 });

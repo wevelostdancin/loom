@@ -133,6 +133,24 @@ describe("foldEvents", () => {
     expect(fold.pending?.type).toBe("interrupted_run");
   });
 
+  it("keeps a live gate when the snapshot is older than the journal", () => {
+    const events = [event(1, "hitl_pending", { type: "qc_gate", content: {} })];
+    // The detail was fetched at seq 0; the gate event landed after it. The
+    // empty snapshot must not demote the gate the journal already shows.
+    const fold = foldEvents(events, null, 0);
+    expect(fold.pending?.type).toBe("qc_gate");
+    expect(fold.graph.nodes.find((node) => node.id === GATE_NODES.qc_gate)?.status).toBe(
+      "waiting_hitl",
+    );
+  });
+
+  it("lets a snapshot at least as new as the journal settle the gate", () => {
+    const events = [event(1, "hitl_pending", { type: "qc_gate", content: {} })];
+    const fold = foldEvents(events, null, 1);
+    expect(fold.pending).toBeNull();
+    expect(fold.graph.nodes.every((node) => node.status !== "waiting_hitl")).toBe(true);
+  });
+
   it("adds Nextflow processes as subprocess nodes and deduplicates them", () => {
     const fold = foldEvents([
       event(1, "pipeline_progress", { process: "FASTQC", status: "running", tag: "S1" }),
@@ -255,6 +273,20 @@ describe("foldEvents — durable execution contract", () => {
     expect(fold.log[1]?.text).toContain("100%");
     // A skipped step is not a success claim.
     expect(fold.log[1]?.tone).toBe("neutral");
+  });
+
+  it("does not paint a rejected gate as success", () => {
+    const fold = foldEvents([
+      event(1, "hitl_pending", { type: "manual_review" }),
+      event(2, "hitl_resolved", { decision: "reject" }),
+    ]);
+    expect(fold.log.find((entry) => entry.kind === "hitl_resolved")?.tone).toBe("warn");
+
+    const approved = foldEvents([
+      event(1, "hitl_pending", { type: "manual_review" }),
+      event(2, "hitl_resolved", { decision: "approve" }),
+    ]);
+    expect(approved.log.find((entry) => entry.kind === "hitl_resolved")?.tone).toBe("success");
   });
 
   it("keeps a warning distinct from success and from error", () => {

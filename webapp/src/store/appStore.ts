@@ -34,7 +34,7 @@ import type {
 import { appendDraft, resetDraft } from "../lib/draft";
 import { agentModeRequest, tabForSession } from "../lib/mode";
 import { MIN_PASSWORD_LENGTH } from "../lib/password";
-import { foldEvents, settlesDraft, type FoldResult } from "../lib/events";
+import { foldJournal, settlesDraft, type FoldResult, type LiveFold } from "../lib/events";
 import { streamSession } from "../lib/sse";
 
 export interface Toast {
@@ -56,6 +56,12 @@ const GATE_CLEARING_KINDS = new Set([
   // stage/agent frame arrives, and keeping the old card would show a decision
   // the agent (or another tab) already made.
   "hitl_resolved",
+  // The rest of the turn is progress too: a settled message, a tool launch or
+  // a warning all prove the drive moved on, so the gate card must not outlive
+  // the frame that cleared it.
+  "assistant",
+  "tool_started",
+  "warning",
 ]);
 
 /**
@@ -288,10 +294,117 @@ function doneStatus(payload: Record<string, unknown>, foldError: string | null):
   return hint === "cancelled" || hint === "refused" ? hint : "done";
 }
 
+/** Event kinds a paused graph can still emit; they keep the status as it was. */
+const GATE_PRESERVING_KINDS = new Set(["pipeline_progress", "intervention", "verdict"]);
+
+/**
+ * Status implied by one live frame.
+ *
+ * A gate-clearing frame means the drive is running again: without this the
+ * status stayed `waiting_hitl` until the next `done`, leaving the composer
+ * blocked and a "waiting for a decision" chip with no card behind it.
+ */
+function nextStatus(
+  previous: SessionStatus | undefined,
+  event: SessionEvent,
+  fold: FoldResult,
+): SessionStatus {
+  if (event.kind === "done") return doneStatus(event.payload, fold.error);
+  if (event.kind === "error") return "failed";
+  if (event.kind === "hitl_pending") return "waiting_hitl";
+  if (GATE_PRESERVING_KINDS.has(event.kind)) return previous ?? "running";
+  return "running";
+}
+
 let stopStream: (() => void) | null = null;
 
 /** Last streamed-delta seq applied to the draft (deltas never enter the fold). */
 let draftSeq = 0;
+
+/** Incremental fold of the open session: a live frame costs a frame, not a replay. */
+let liveFold: LiveFold | null = null;
+
+/** Terminal-close verification: a done frame is not the end of a goal session. */
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectAttempt = 0;
+
+/** Authoritative status poll of the open session (spec §1.1 resync). */
+const STATE_POLL_MS = 8_000;
+let statePollTimer: ReturnType<typeof setTimeout> | null = null;
+let statePollSession: string | null = null;
+
+function stopReconnect(): void {
+  if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+}
+
+function scheduleReconnect(sessionId: string, isCurrent: () => boolean): void {
+  if (reconnectTimer !== null) return;
+  reconnectAttempt += 1;
+  const delay = Math.min(10_000, 500 * 2 ** Math.min(reconnectAttempt - 1, 5));
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (!isCurrent()) return;
+    actions.connect(sessionId);
+  }, delay);
+}
+
+function stopStatePoll(): void {
+  if (statePollTimer !== null) clearTimeout(statePollTimer);
+  statePollTimer = null;
+  statePollSession = null;
+}
+
+/** Re-check the server's status while the session is on screen, not per frame. */
+function scheduleStatePoll(sessionId: string): void {
+  stopStatePoll();
+  statePollSession = sessionId;
+  const tick = (): void => {
+    statePollTimer = null;
+    if (statePollSession !== sessionId || getState().currentId !== sessionId) return;
+    void actions.refreshState().finally(() => {
+      if (statePollSession === sessionId && getState().currentId === sessionId) {
+        statePollTimer = setTimeout(tick, STATE_POLL_MS);
+      }
+    });
+  };
+  statePollTimer = setTimeout(tick, STATE_POLL_MS);
+}
+
+/** Whether two gate snapshots name the same decision. */
+function samePending(left: Pending | null, right: Pending | null): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.type === right.type && (left.created_at ?? null) === (right.created_at ?? null);
+}
+
+/**
+ * Inbox request state.
+ *
+ * One fetch at a time (a burst of global frames must not pile requests up), and
+ * an epoch that invalidates a response started before an optimistic dismiss or
+ * clear — otherwise the older answer puts the dismissed row back on screen.
+ */
+let inboxEpoch = 0;
+let inboxInFlight: Promise<void> | null = null;
+
+async function fetchInbox(epoch: number): Promise<void> {
+  set({ inboxLoading: true });
+  try {
+    const inbox = await api.inbox();
+    if (epoch === inboxEpoch) set({ inbox: inbox.items, inboxLoading: false });
+  } catch (error) {
+    if (epoch === inboxEpoch) set({ inboxLoading: false });
+    if (error instanceof ApiError && error.status === 401) expireSession();
+  } finally {
+    inboxInFlight = null;
+    if (epoch !== inboxEpoch) {
+      // A dismiss/clear landed while this response was in flight: its rows are
+      // stale, so ask once more for the authoritative list.
+      void actions.refreshInbox();
+    }
+  }
+}
 
 function safeDecode(value: string): string {
   try {
@@ -575,6 +688,10 @@ export const actions = {
   async logout(): Promise<void> {
     stopStream?.();
     stopStream = null;
+    stopStatePoll();
+    stopReconnect();
+    liveFold = null;
+    reconnectAttempt = 0;
     try {
       await api.logout();
     } catch {
@@ -695,6 +812,10 @@ export const actions = {
     openGeneration += 1;
     stopStream?.();
     stopStream = null;
+    stopStatePoll();
+    stopReconnect();
+    liveFold = null;
+    reconnectAttempt = 0;
     resetDraft();
     draftSeq = 0;
     writeHash(null, "transcript");
@@ -724,6 +845,10 @@ export const actions = {
       generation !== openGeneration || getState().currentId !== sessionId;
     stopStream?.();
     stopStream = null;
+    stopStatePoll();
+    stopReconnect();
+    liveFold = null;
+    reconnectAttempt = 0;
     resetDraft();
     draftSeq = 0;
     const tab = options.tab ?? getState().tab;
@@ -773,7 +898,11 @@ export const actions = {
         toast("Журнал длиннее 5000 событий — остаток догружается потоком", "info");
       }
       if (stale()) return;
-      const fold = foldEvents(events, detail.pending);
+      // The detail snapshot is only authoritative about the gate when it is at
+      // least as new as the journal: opening fetches the detail first, so a
+      // gate journaled in between must not be demoted by it.
+      liveFold = foldJournal(events, detail.pending, detail.last_seq);
+      const fold = liveFold.fold;
       // The session decides which panes exist (spec §4.2): a tab carried over
       // from the previous session — the cost view of an Auto analysis, say —
       // would leave the Explore panel blank, so it falls back to the chat.
@@ -797,9 +926,19 @@ export const actions = {
       // Goal bar and checklist ride along with the session snapshot.
       await Promise.all([actions.refreshGoal(), actions.refreshTodos()]);
       if (stale()) return;
+      // A done row is not the end of the story: a goal round or a background
+      // wake revives the session. Reconcile against the cheap state endpoint
+      // before deciding that there is nothing left to follow.
+      if (isTerminal(detail.session.status) && getState().goal?.phase !== "active") {
+        await actions.refreshState();
+      }
+      if (stale()) return;
+      scheduleStatePoll(sessionId);
+      const status = getState().current?.session.status ?? detail.session.status;
+      const alive = !isTerminal(status) || getState().goal?.phase === "active";
       // After a truncated replay the stream still has to run: it delivers the
       // skipped tail (and, for a terminal session, the final verdict/done).
-      if (truncated || !isTerminal(detail.session.status)) actions.connect(sessionId);
+      if (truncated || alive) actions.connect(sessionId);
       if (tab === "report" && detail.session.has_report) void actions.loadReport();
     } catch (error) {
       if (stale()) return;
@@ -820,6 +959,7 @@ export const actions = {
     // closes from a previous session must not touch the current state.
     const isCurrent = (): boolean =>
       generation === openGeneration && getState().currentId === sessionId;
+    stopReconnect();
     stopStream?.();
     stopStream = streamSession(sessionId, getState().lastSeq, {
       onOpen: () => {
@@ -828,32 +968,38 @@ export const actions = {
       onReconnect: () => {
         if (isCurrent()) set({ connected: false });
       },
-      onEvent: (event) => {
+      // One store update per read: a burst of frames used to re-fold and
+      // re-render once per frame, which is what made a long journal lag.
+      onEvents: (batch) => {
         if (!isCurrent()) return;
-        // Streamed answer chunks never enter the journal fold: they go to the
-        // draft store, which repaints once per frame and re-renders only the
-        // streaming block. Re-folding per token was the lag.
-        if (event.kind === "answer_delta") {
-          const delta = (event.payload as { text_delta?: unknown }).text_delta;
-          if (typeof delta === "string" && delta && event.seq > draftSeq) {
-            draftSeq = event.seq;
-            appendDraft(delta);
+        let lastSeq = getState().lastSeq;
+        const incoming: SessionEvent[] = [];
+        for (const event of batch) {
+          // Streamed answer chunks never enter the journal fold: they go to the
+          // draft store, which repaints once per frame and re-renders only the
+          // streaming block. Re-folding per token was the lag.
+          if (event.kind === "answer_delta") {
+            const delta = (event.payload as { text_delta?: unknown }).text_delta;
+            if (typeof delta === "string" && delta && event.seq > draftSeq) {
+              draftSeq = event.seq;
+              appendDraft(delta);
+            }
+            continue;
           }
-          return;
+          // The rest of the turn (commentary, tool calls) leaves the draft
+          // alone: only a settled answer clears it. A settling frame also moves
+          // the cursor past the turn's deltas, so late coalesced chunks of the
+          // same answer (lower seq) cannot resurrect it through the guard above.
+          if (settlesDraft(event)) {
+            resetDraft();
+            draftSeq = event.seq;
+          }
+          if (event.seq <= lastSeq) continue;
+          lastSeq = event.seq;
+          incoming.push(event);
         }
-        // The rest of the turn (commentary, tool calls) leaves the draft alone:
-        // only a settled answer clears it. A settling frame also moves the
-        // cursor past the turn's deltas, so late coalesced chunks of the same
-        // answer (lower seq) cannot resurrect it through the guard above.
-        if (settlesDraft(event)) {
-          resetDraft();
-          draftSeq = event.seq;
-        }
+        if (incoming.length === 0) return;
         const previous = getState();
-        if (event.seq <= previous.lastSeq) return;
-        // The journal is unbounded on the server: keep the live window bounded
-        // so a long run cannot grow the tab forever.
-        const events = [...previous.events, event].slice(-MAX_LIVE_EVENTS);
         // The fold owns the live gate: the detail snapshot is only a seed at
         // open time. Reusing `current.pending` here would pin the UI to the
         // gate state from the moment the session was opened.
@@ -861,30 +1007,41 @@ export const actions = {
         // `hitl_pending` frame build the next gate from scratch. A gate that
         // is still open produces no further graph frames, so any progress
         // frame is proof that it was resolved elsewhere (another tab, CLI).
-        const fold = foldEvents(events, nextPendingSeed(previous.fold?.pending, event.kind));
+        // The seed is advanced per event so a batch keeps the same decisions
+        // the per-frame path made.
+        let seed = previous.fold?.pending;
+        for (const event of incoming) seed = nextPendingSeed(seed, event.kind);
+        let fold: FoldResult;
+        if (liveFold) {
+          fold = liveFold.append(incoming, seed);
+        } else {
+          const replay = [...previous.events, ...incoming];
+          liveFold = foldJournal(replay, seed);
+          fold = liveFold.fold;
+        }
+        // The journal is unbounded on the server: keep the live window bounded
+        // so a long run cannot grow the tab forever.
+        const events = [...previous.events, ...incoming].slice(-MAX_LIVE_EVENTS);
         // A new step means the drive passed a boundary: the steer queue drained
         // before that model call, so nothing is waiting anymore. A finished
         // background job (`action: "job_done"`) is not a step boundary (M5) —
         // no model call happened, so the queue keeps counting.
-        const stepBoundary =
-          event.kind === "agent_step" &&
-          (event.payload as { action?: unknown }).action !== "job_done";
+        const stepBoundary = incoming.some(
+          (event) =>
+            event.kind === "agent_step" &&
+            (event.payload as { action?: unknown }).action !== "job_done",
+        );
         const steerQueued = stepBoundary ? 0 : previous.steerQueued;
-        const status: SessionStatus =
-          event.kind === "done"
-            ? doneStatus(event.payload, fold.error)
-            : event.kind === "error"
-              ? "failed"
-              : event.kind === "hitl_pending"
-                ? "waiting_hitl"
-                : (previous.current?.session.status ?? "running");
+        let status = previous.current?.session.status ?? "running";
+        for (const event of incoming) status = nextStatus(status, event, fold);
         const current = previous.current
           ? { ...previous.current, session: { ...previous.current.session, status } }
           : null;
+        reconnectAttempt = 0;
         set({
           events,
           fold,
-          lastSeq: event.seq,
+          lastSeq,
           current,
           connected: true,
           steerQueued,
@@ -903,8 +1060,51 @@ export const actions = {
         // The drive may have spent its last round or closed the goal: the
         // counter is stale until the terminal close refetches it (once).
         void actions.refreshGoal();
+        if (reason === "stopped") return;
+        // A terminal close is a claim, not a fact: the session may have been
+        // revived by a goal round or a background wake after the state check.
+        // Reconcile once and keep following while it is alive.
+        void actions.refreshState().then(() => {
+          if (!isCurrent()) return;
+          const alive =
+            !isTerminal(getState().current?.session.status) || getState().goal?.phase === "active";
+          if (alive) scheduleReconnect(sessionId, isCurrent);
+        });
       },
     });
+  },
+
+  /**
+   * Authoritative resync of the open session: status and gate, without
+   * replaying the journal. The cheap `/state` poll keeps a stale status (or a
+   * gate resolved in another tab) from sticking between frames.
+   */
+  async refreshState(): Promise<void> {
+    const sessionId = getState().currentId;
+    if (!sessionId) return;
+    const generation = openGeneration;
+    try {
+      const snapshot = await api.state(sessionId);
+      // An older server (or a stub) without the field is not authoritative.
+      if (typeof snapshot.status !== "string") return;
+      if (generation !== openGeneration || getState().currentId !== sessionId) return;
+      const previous = getState();
+      const gateChanged = !samePending(previous.current?.pending ?? null, snapshot.pending ?? null);
+      set((state) =>
+        state.current
+          ? {
+              current: {
+                ...state.current,
+                session: { ...state.current.session, status: snapshot.status },
+              },
+            }
+          : {},
+      );
+      if (gateChanged) await actions.refreshDetail();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) expireSession();
+      // The poll is a reconciliation step; the stream stays usable.
+    }
   },
 
   async refreshDetail(): Promise<void> {
@@ -915,13 +1115,17 @@ export const actions = {
       const detail = await api.session(sessionId);
       if (generation !== openGeneration || getState().currentId !== sessionId) return;
       const events = getState().events;
+      // Rebuild the incremental fold from the same window the view uses: the
+      // snapshot gate is authoritative only if it is at least as new as the
+      // journal (a detail fetched first must not demote a live gate).
+      liveFold = foldJournal(events, detail.pending, detail.last_seq);
       set({
         current: detail,
         artifacts: detail.artifacts,
         cost: detail.cost,
         // Reconcile the gate: a cancel/approve that happened elsewhere must
         // remove it even when the journal replay is truncated.
-        fold: foldEvents(events, detail.pending),
+        fold: liveFold.fold,
       });
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
@@ -1265,14 +1469,10 @@ export const actions = {
   },
 
   async refreshInbox(): Promise<void> {
-    set({ inboxLoading: true });
-    try {
-      const inbox = await api.inbox();
-      set({ inbox: inbox.items, inboxLoading: false });
-    } catch (error) {
-      set({ inboxLoading: false });
-      if (error instanceof ApiError && error.status === 401) expireSession();
-    }
+    if (inboxInFlight) return inboxInFlight;
+    const run = fetchInbox(inboxEpoch);
+    inboxInFlight = run;
+    return run;
   },
 
   async dismissNotification(id: number): Promise<void> {
@@ -1280,10 +1480,14 @@ export const actions = {
     set((previous) => ({
       inbox: previous.inbox.filter((item) => item.notification_id !== id),
     }));
+    // Invalidate any inbox response that started before the row was removed.
+    inboxEpoch += 1;
     try {
       await api.dismissNotification(id);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) expireSession();
+      // The POST failed: the row still exists, so restore it from the server.
+      inboxEpoch += 1;
       void actions.refreshInbox();
     }
   },
@@ -1296,10 +1500,13 @@ export const actions = {
           item.notification_id == null || (sessionId != null && item.session_id !== sessionId),
       ),
     }));
+    // Same guard as dismiss: an older inbox answer must not undo the clear.
+    inboxEpoch += 1;
     try {
       await api.clearNotifications(sessionId);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) expireSession();
+      inboxEpoch += 1;
       void actions.refreshInbox();
     }
   },
