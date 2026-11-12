@@ -363,8 +363,8 @@ manifest plus the script itself beside it in the registry.
 | GET | `/sessions/{id}/report` | Markdown provenance report (`404` until generated) |
 | GET | `/sessions/{id}/verdict` | structured verdict (`404` until computed) |
 | GET | `/sessions/{id}/cost` | token counts per provider + `compute_seconds` |
-| GET | `/sessions/{id}/artifacts` | artifact references with size and on-disk presence |
-| GET | `/sessions/{id}/artifacts/{key}` | download one artifact; keys are restricted to `runs/{id}/…` |
+| GET | `/sessions/{id}/artifacts` | artifact references with size and on-disk presence: the registered artifacts (`kind` = `report`, `ro_crate`, …) plus the run workspace files (`kind` = `workspace`, keys relative to the workspace, at most 500 items in total) |
+| GET | `/sessions/{id}/artifacts/{key}` | download one registered artifact; keys are restricted to `runs/{id}/…`. A `workspace` key is served by `/sessions/{id}/workspace/{key}` and answers `404` here |
 | GET | `/sessions/{id}/export` | portable zip: report, verdict, session, analysis, audit, RO-Crate, trace, workspace (plots/logs/outputs), journal, README, SHA-256 manifest; streamed from a temp file |
 
 Artifacts are written under `LOOM_ARTIFACT_ROOT` with keys `runs/<session_id>/<name>`:
@@ -448,7 +448,9 @@ a run to someone else.
 Disk is reclaimed by `loom gc [--days N] [--apply] [--envs]` (a dry run by default): it deletes only
 the Nextflow work directories of finished runs, or with `--envs` the environments no session
 references, and never touches the session, its report, the RO-Crate, the corpus, the notebooks or the
-transcript.
+transcript. The environment manager's own package cache (`MAMBA_ROOT_PREFIX`, `/data/mamba` in the
+image) is not part of `loom gc`: it keeps every downloaded package and grows to gigabytes, so
+reclaim it with `micromamba clean --all --yes` (or `--packages --tarballs`).
 
 ---
 
@@ -468,9 +470,14 @@ data: {"stage":"plan","status":"done"}
 - a keep-alive comment is sent while the run is idle.
 
 Event kinds: `stage`, `agent_step`, `pipeline_progress`, `plan_compiled`, `intervention`,
-`hitl_pending`, `profile_report`, `verdict`, `error`, `warning`, `done`, `recovery_started`,
-`recovery_adopted`, `recovery_resumed`, `recovery_hitl`. The `verdict` payload carries
-`authoritative: true|false`, matching the run mode.
+`hitl_pending`, `hitl_resolved`, `profile_report`, `verdict`, `error`, `warning`, `done`,
+`recovery_started`, `recovery_adopted`, `recovery_resumed`, `recovery_hitl`, `answer_delta`,
+`corpus_summary`, `assistant`, `user_message`, `tool_started`. The `verdict` payload carries
+`authoritative: true|false`, matching the run mode. `hitl_resolved` carries `{"decision": …}`
+(`approve`, `reject`, `rewind`, `resume` or `cancel`) and only means the badge can be
+refreshed; `user_message` is the operator's own turn, `assistant` the model's words before
+its tools, `tool_started` the call that is about to run, `answer_delta` one streamed chunk of
+the final answer.
 
 `plan_compiled` carries `{"plan_id", "revision", "steps": [{"id", "pipeline", "kind", "needs"}]}`
 and is published once per announced plan, before its first step runs (repair revisions of a
