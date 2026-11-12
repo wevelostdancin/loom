@@ -1,22 +1,9 @@
 import { Icon, type IconName } from "./Icons";
 
-export type ShellView =
-  | "sessions"
-  | "explore"
-  | "inbox"
-  | "batch"
-  | "export"
-  | "pipelines"
-  | "skills";
+export type ShellView = "sessions" | "inbox" | "batch" | "export" | "pipelines" | "skills";
 
 const NAV: { view: ShellView; icon: IconName; label: string; hint: string }[] = [
   { view: "sessions", icon: "sessions", label: "Анализы", hint: "Анализы" },
-  {
-    view: "explore",
-    icon: "archive",
-    label: "Исследования",
-    hint: "Исследования: темы, корпус, гипотезы, отчёт",
-  },
   { view: "inbox", icon: "inbox", label: "Ждут меня", hint: "Ждут меня" },
   {
     view: "batch",

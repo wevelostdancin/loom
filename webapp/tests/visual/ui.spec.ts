@@ -58,10 +58,7 @@ const SCENES: Scene[] = [
   scene("batch", ".main-body", "batch-7f21", { nav: "Партии" }),
   scene("pipelines", ".main-body", "rnaseq-de", { nav: "Пайплайны" }),
   scene("skills", ".sv", "fastq-qc", { nav: "Скиллы" }),
-  // The Explore ecosystem (spec §4): its home and the research panes.
-  scene("explore-home", ".eh", "Какие гены отвечают за солевой стресс риса?", {
-    nav: "Исследования",
-  }),
+  // The Explore ecosystem (spec §4): the research panes.
   scene("explore-corpus", ".esp", "PMID 37123456", {
     hash: hash("corpus", EXPLORE_ID),
     explore: true,
