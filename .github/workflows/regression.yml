@@ -258,6 +258,10 @@ jobs:
           docker run --rm loom:ci loom --version
           # The agent's ensure_environment depends on this binary in the image.
           docker run --rm loom:ci micromamba --version
+          # Its package cache must live on the writable /data volume, not in the
+          # image layer: report the manager's own view and assert the root prefix.
+          docker run --rm loom:ci micromamba info
+          docker run --rm loom:ci sh -c 'test "$MAMBA_ROOT_PREFIX" = /data/mamba'
 
       # The first real Nextflow execution in CI. The image supplies Nextflow,
       # Python and the JVM; the checkout supplies the local pipeline, synthetic
