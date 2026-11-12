@@ -302,8 +302,9 @@ class OrchestrationMixin(_RunnerBase):
         without this, a second tab keeps showing "waiting for me" until the
         session reaches done/error or the fallback poll fires.
         """
-        pending = self.store.get_pending(session_id)
-        self.store.clear_pending(session_id)
+        # The row is taken in one transaction: the event announces exactly the
+        # gate this call removed, never one a concurrent writer just created.
+        pending = self.store.take_pending(session_id)
         # Rewind/cancel also call this helper when nothing was pending; an
         # empty hitl_resolved would be journal noise, not a decision.
         if pending is not None:
@@ -522,6 +523,10 @@ class OrchestrationMixin(_RunnerBase):
         status = str(session.get("status") or "")
         if status not in STEERABLE_STATUSES:
             raise ValueError(f"session {session_id} is {status!r}: it cannot take messages")
+        # Publish BEFORE the queue append, exactly like a follow-up turn: a
+        # drive that drains the message and finishes in the same instant must
+        # not publish `done` ahead of the operator's own turn.
+        self.events.publish(session_id, "user_message", {"text": message, "source": "operator"})
         # One serialized store transaction (C2): the read-modify-write of the
         # queue cannot lose a message to a concurrent append or drain — not
         # even across processes (a split api/worker deploy).
@@ -621,10 +626,11 @@ class OrchestrationMixin(_RunnerBase):
         if stored.get("disk") is not None:
             payload["disk"] = stored["disk"]
         self.store.set_fact(session_id, "agent_state", payload)
-        self._resolve_gate(session_id, "rewind")
-        self._cancelled.discard(session_id)
-        self.store.update_status(session_id, "running")
-        self._submit(session_id, _MODE_RESUME)
+        with self._session_lock(session_id):
+            self._resolve_gate(session_id, "rewind")
+            self._cancelled.discard(session_id)
+            self.store.update_status(session_id, "running")
+            self._submit(session_id, _MODE_RESUME)
         return "running"
 
     # -- open-run HITL routes (spec section 4.10) --------------------------------
@@ -889,10 +895,11 @@ class OrchestrationMixin(_RunnerBase):
         if future is not None and not future.done():
             self._cancelled.add(session_id)
         self.store.remove(session_id)  # no-op when not queued
-        self._resolve_gate(session_id, "cancel")
-        # The conditional update (M3): a session that finished while this
-        # cancel ran keeps its terminal status instead of being regressed.
-        return self.store.cancel_if_active(session_id)
+        with self._session_lock(session_id):
+            self._resolve_gate(session_id, "cancel")
+            # The conditional update (M3): a session that finished while this
+            # cancel ran keeps its terminal status instead of being regressed.
+            return self.store.cancel_if_active(session_id)
 
     # -- internals ---------------------------------------------------------------
 

@@ -1781,11 +1781,6 @@ def create_app(
                 app.state.service.queue_message(session_id, request.task_text)
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
-            # The operator's turn is on screen now, not only after the drive
-            # drains the queue at its next step boundary.
-            app.state.service.events.publish(
-                session_id, "user_message", {"text": request.task_text, "source": "operator"}
-            )
             app.state.store.add_audit(
                 app.state.config.actor,
                 "session.steer",
@@ -1861,9 +1856,6 @@ def create_app(
             app.state.service.queue_message(session_id, request.text)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        app.state.service.events.publish(
-            session_id, "user_message", {"text": request.text, "source": "operator"}
-        )
         app.state.store.add_audit(
             app.state.config.actor,
             "session.steer",

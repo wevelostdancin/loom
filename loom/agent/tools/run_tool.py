@@ -322,8 +322,10 @@ class CliTools:
             ToolSpec(
                 name=ENV_INFO_NAME,
                 description=(
-                    "Report what this environment actually has: Python package versions "
-                    "and the known bioinformatics CLI tools with their path and --version. "
+                    "Report what this environment actually has: Python package versions, "
+                    "the known bioinformatics CLI tools with their path and --version, "
+                    "the available environment managers (pixi, micromamba, mamba, conda) "
+                    "and the environments ensure_environment already built. "
                     "Plan an experiment on measured capabilities, not guesses."
                 ),
                 effect=ToolEffect.COMPUTE,
@@ -681,11 +683,16 @@ class CliTools:
                 }
             environments = list_environments(self._env_root) if self._env_root is not None else []
             managers = {name: shutil.which(name) for name in MANAGER_ORDER}
+            # A --version probe is a subprocess with its own timeout. Without an
+            # environment root the agent cannot build an environment anyway, so
+            # report the path only instead of spending up to four timeouts.
             managers_info = {
                 name: {
                     "path": path,
                     "version": (
-                        _binary_version(path, self._version_timeout_s) if path is not None else None
+                        _binary_version(path, self._version_timeout_s)
+                        if path is not None and self._env_root is not None
+                        else None
                     ),
                 }
                 for name, path in managers.items()

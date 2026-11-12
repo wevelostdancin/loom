@@ -123,3 +123,107 @@ def test_the_hitl_inbox_kind_can_come_from_the_stored_content(tmp_path) -> None:
     items = inbox_items(store)
 
     assert items[0]["interaction_type"] == "correction"
+
+
+def test_take_pending_removes_and_returns_exactly_one_row(tmp_path) -> None:
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    store = SessionStore(config.db_path)
+    store.set_pending("s1", "qc_gate", json.dumps({"verdict": "warn"}))
+    store.set_pending("s2", "agent_question", "{}")
+
+    taken = store.take_pending("s1")
+
+    assert taken is not None and taken["type"] == "qc_gate"
+    assert store.get_pending("s1") is None
+    assert store.take_pending("s1") is None
+    # Another session's gate is untouched.
+    assert store.get_pending("s2")["type"] == "agent_question"
+
+
+def test_resolve_gate_takes_the_row_atomically(tmp_path, monkeypatch) -> None:
+    """A read-then-clear can delete a gate it never announced."""
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    store = SessionStore(config.db_path)
+    service = SessionRunnerService(store, config)
+    store.create_session("s1", source="interactive")
+    store.set_pending("s1", "qc_gate", "{}")
+    store.update_status("s1", "waiting_hitl")
+
+    def two_step(session_id: str) -> None:
+        raise AssertionError("resolve must take the gate, not read then clear")
+
+    monkeypatch.setattr(store, "clear_pending", two_step)
+
+    service._resolve_gate("s1", "cancel")
+
+    assert store.get_pending("s1") is None
+    resolved = [event for event in service.events.replay("s1") if event.kind == "hitl_resolved"]
+    assert [event.payload["decision"] for event in resolved] == ["cancel"]
+
+
+def test_a_gate_created_after_the_take_is_neither_cleared_nor_announced(
+    tmp_path, monkeypatch
+) -> None:
+    """The decision belongs to the row this call removed, never to a new one."""
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    store = SessionStore(config.db_path)
+    service = SessionRunnerService(store, config)
+    store.create_session("s1", source="interactive")
+    store.set_pending("s1", "qc_gate", "{}")
+    store.update_status("s1", "waiting_hitl")
+    real_take = store.take_pending
+
+    def take_then_new(session_id: str):
+        row = real_take(session_id)
+        # Another writer creates a gate in the window after the take.
+        store.set_pending(session_id, "agent_question", "{}")
+        return row
+
+    monkeypatch.setattr(store, "take_pending", take_then_new)
+
+    service._resolve_gate("s1", "cancel")
+
+    assert store.get_pending("s1")["type"] == "agent_question"
+    resolved = [event for event in service.events.replay("s1") if event.kind == "hitl_resolved"]
+    assert [event.payload["decision"] for event in resolved] == ["cancel"]
+
+
+def test_cancel_resolves_the_gate_under_the_session_lock(tmp_path, monkeypatch) -> None:
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    store = SessionStore(config.db_path)
+    service = SessionRunnerService(store, config)
+    store.create_session("s1", source="interactive")
+    store.set_pending("s1", "qc_gate", "{}")
+    store.update_status("s1", "waiting_hitl")
+    lock = service._session_lock("s1")
+    seen: list[tuple[str, bool]] = []
+
+    def resolve(session_id: str, decision: str) -> None:
+        seen.append((decision, lock.locked()))
+
+    monkeypatch.setattr(service, "_resolve_gate", resolve)
+
+    assert service.cancel_session("s1") == "cancelled"
+    assert seen == [("cancel", True)]
+
+
+def test_rewind_resolves_the_gate_under_the_session_lock(tmp_path, monkeypatch) -> None:
+    from loom.agent.transcript import USER, TranscriptEntry, TranscriptStore
+
+    config = LoomConfig(db_path=str(tmp_path / "loom.db"))
+    store = SessionStore(config.db_path)
+    service = SessionRunnerService(store, config)
+    store.create_session("s1", source="interactive", task_text="x", mode="explore", runtime="agent")
+    store.update_status("s1", "done")
+    TranscriptStore(store).append("s1", TranscriptEntry(role=USER, content="x"))
+    lock = service._session_lock("s1")
+    seen: list[tuple[str, bool]] = []
+
+    def resolve(session_id: str, decision: str) -> None:
+        seen.append((decision, lock.locked()))
+
+    monkeypatch.setattr(service, "_resolve_gate", resolve)
+    monkeypatch.setattr(service, "_submit", lambda *args, **kwargs: None)
+
+    assert service.rewind_session("s1") == "running"
+    assert seen == [("rewind", True)]

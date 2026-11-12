@@ -322,6 +322,20 @@ def run_loop(
             on_state(current)
         return current
 
+    def drain_steer() -> None:
+        """Persist the operator turns queued since the last boundary.
+
+        Called at every step boundary and once more when the loop ends: a
+        message that arrived during the final model call is still a turn the
+        operator wrote, not something the session may forget.
+        """
+        if steer is None:
+            return
+        for text in steer():
+            message = str(text).strip()
+            if message and on_message is not None:
+                on_message([TranscriptEntry(role=USER, content=message)])
+
     def stop(kind: AgentStop, reason: str, **extra: Any) -> AgentRun:
         record(
             {
@@ -479,15 +493,11 @@ def run_loop(
         except BudgetExceeded as exc:
             return stop(AgentStop.BUDGET, exc.reason)
 
-        if steer is not None:
-            # Steer (spec §1.2): messages the operator queued while the drive
-            # ran become user turns here -- at the step boundary, before the
-            # next model call -- so the history stays paired and the model
-            # reads the correction in the order the operator wrote it.
-            for text in steer():
-                message = str(text).strip()
-                if message and on_message is not None:
-                    on_message([TranscriptEntry(role=USER, content=message)])
+        # Steer (spec §1.2): messages the operator queued while the drive ran
+        # become user turns here -- at the step boundary, before the next model
+        # call -- so the history stays paired and the model reads the
+        # correction in the order the operator wrote it.
+        drain_steer()
 
         reserved = 0.0
         if estimate_cost is not None:
@@ -506,6 +516,10 @@ def run_loop(
         budget.steps += 1
 
         if decision.final is not None:
+            # The closing drain: a message the operator sent while this last
+            # call was in flight is history, even though the model never reads
+            # it in this turn.
+            drain_steer()
             record(
                 {
                     "kind": "step",

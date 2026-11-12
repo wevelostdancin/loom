@@ -15,20 +15,24 @@ free, and no extra secret has to be stored. ``SameSite=Strict`` plus the
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
 import mimetypes
+import os
+import stat
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from loom.core.config import LoomConfig
 from loom.core.hitl import interaction_type_of
@@ -74,9 +78,6 @@ MAX_SEQ = 9_223_372_036_854_775_807
 #: Media types the workspace route serves inline: raster pictures a tool drew.
 #: SVG is deliberately excluded: it can carry script, and an agent-authored
 #: file must not execute on the app origin. Everything else is an attachment.
-# Python 3.11 has no built-in .svg mapping (3.12+ does); pin it so the
-# download type is stable across the CI matrix.
-mimetypes.add_type("image/svg+xml", ".svg")
 _WORKSPACE_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 
 #: Cookie lifetime (7 days). The launch token itself never reaches the browser.
@@ -121,6 +122,54 @@ def _attachment_disposition(name: str) -> str:
     ascii_name = name.encode("ascii", "ignore").decode("ascii") or "download"
     ascii_name = "".join(ch for ch in ascii_name if ch not in '"\\\r\n') or "download"
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def _open_workspace_file(root: Path, key: str) -> tuple[int, os.stat_result]:
+    """Open one regular file below ``root`` without following a symlink.
+
+    Checking a path and then opening it by name lets an agent swap the checked
+    file for a symlink in between (TOCTOU). Walking the key one component at a
+    time with ``O_NOFOLLOW`` and returning the descriptor makes the check and
+    the read the same object: a symlink below the root is refused, and the
+    route serves exactly the inode it validated.
+
+    Raises:
+        OSError: The key is missing, is a symlink, or is not a regular file.
+
+    """
+    parts = Path(key).parts
+    dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"not a regular file: {key!r}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, info
+
+
+def _close_fd(fd: int) -> None:
+    """Close a descriptor once; a double close must not fail the response."""
+    with contextlib.suppress(OSError):
+        os.close(fd)
+
+
+def _file_chunks(fd: int, size: int = 64 * 1024) -> Iterator[bytes]:
+    """Stream an open descriptor in bounded chunks (closed when it ends)."""
+    try:
+        while chunk := os.read(fd, size):
+            yield chunk
+    finally:
+        _close_fd(fd)
 
 
 def _signature(secret: str, expires_at: int) -> str:
@@ -875,8 +924,9 @@ def build_private_router(
         Plots land in <artifact_root>/<session_id>/workspace/plots/plot-N.png and
         the journal names them workspace-relative (plots/plot-1.png), so the
         transcript asks for exactly that key. Images render inline; every other
-        type is an attachment. An absolute key, a ".." segment or a symlink that
-        resolves outside the workspace is a 404, never a file read.
+        type is an attachment. An absolute key, a ".." segment or a symlink below
+        the workspace root is a 404: the file is opened once with O_NOFOLLOW and
+        served from that descriptor, never read by name after the checks.
         """
         _get_session(store, session_id)
         if not key or Path(key).is_absolute() or ".." in Path(key).parts:
@@ -890,24 +940,28 @@ def build_private_router(
         try:
             workspace_root = workspace.resolve(strict=True)
             workspace_root.relative_to(session_root)
-            resolved = (workspace_root / key).resolve(strict=True)
-            resolved.relative_to(workspace_root)
+            fd, info = _open_workspace_file(workspace_root, key)
         except (OSError, ValueError):
             raise HTTPException(status_code=404, detail="workspace file is not available") from None
-        if not resolved.is_file():
-            raise HTTPException(status_code=404, detail="workspace file is not available")
-        media_type = mimetypes.guess_type(str(resolved))[0] or "application/octet-stream"
+        name = Path(key).name
+        media_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
         headers = {
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             # Even a direct navigation to an agent-written document is sandboxed.
             "Content-Security-Policy": "sandbox",
+            "Content-Length": str(info.st_size),
         }
         if media_type not in _WORKSPACE_IMAGE_TYPES:
             # A log, notebook, SVG or table is a download, not an inline
             # document: never let agent-authored markup run on the app origin.
-            headers["Content-Disposition"] = _attachment_disposition(resolved.name)
-        return FileResponse(resolved, media_type=media_type, headers=headers)
+            headers["Content-Disposition"] = _attachment_disposition(name)
+        return StreamingResponse(
+            _file_chunks(fd),
+            media_type=media_type,
+            headers=headers,
+            background=BackgroundTask(_close_fd, fd),
+        )
 
     @router.get("/batches", response_model=BatchListResponse)
     def list_batches(limit: int = Query(default=20, ge=1, le=100)) -> BatchListResponse:
