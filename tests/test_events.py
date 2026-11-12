@@ -364,6 +364,38 @@ def test_eventbus_stream_poll_fallback(store: SessionStore) -> None:
     assert kinds == ["stage"]
 
 
+def test_eventbus_stream_polls_a_burst_in_one_page(store: SessionStore) -> None:
+    """A burst from another process is delivered as one page, not one poll each.
+
+    The split api/worker deployment publishes into the store, not into this
+    process's queue. Returning a single event per poll re-read and re-parsed
+    the same tail every time (2 events/s at the 0.5 s poll interval).
+    """
+    bus = EventBus(store)
+    collected: list[object] = []
+    done = threading.Event()
+
+    def consume() -> None:
+        for event in bus.stream("s1", after_seq=0, stop=done.is_set, live=False):
+            if event is None:
+                continue
+            collected.append(event)
+            if len(collected) >= 20:
+                done.set()
+
+    thread = threading.Thread(target=consume, daemon=True)
+    thread.start()
+    time.sleep(0.1)  # let the consumer attach and start polling
+    for index in range(20):
+        bus.publish("s1", "stage", {"i": index})
+    started = time.monotonic()
+    thread.join(timeout=5.0)
+    elapsed = time.monotonic() - started
+
+    assert [getattr(event, "seq", None) for event in collected] == list(range(1, 21))
+    assert elapsed < 2.0, f"20 stored events took {elapsed:.1f}s"
+
+
 def test_eventbus_stream_skips_already_delivered_live_event(store: SessionStore) -> None:
     """T10.7: a live-queue event already covered by the replay is not re-delivered."""
     bus = EventBus(store)

@@ -497,15 +497,16 @@ class EventBus:
                 last_seq = event.seq
                 yield event
             while not should_stop():
-                next_event = self._next_event(session_id, q, last_seq)
-                if next_event is None:
+                page = self._next_events(session_id, q, last_seq)
+                if not page:
                     yield None  # heartbeat tick
                     continue
-                # An ephemeral frame has no stored seq: it is delivered, but
-                # the replay cursor stays on the last durable event.
-                if not next_event.ephemeral:
-                    last_seq = next_event.seq
-                yield next_event
+                for event in page:
+                    # An ephemeral frame has no stored seq: it is delivered,
+                    # but the replay cursor stays on the last durable event.
+                    if not event.ephemeral:
+                        last_seq = event.seq
+                    yield event
             # Final drain: the terminal event is always published BEFORE the
             # terminal status (runner_service), so anything still undelivered
             # (e.g. stuck in the live queue) is flushed from the store here.
@@ -520,39 +521,39 @@ class EventBus:
             if q is not None:
                 self.unsubscribe(session_id, q)
 
-    def _next_event(
+    def _next_events(
         self,
         session_id: str,
         q: queue.Queue[Event] | None,
         last_seq: int,
-    ) -> Event | None:
-        """Wait for the next event; ``None`` on heartbeat timeout.
+    ) -> list[Event]:
+        """Wait for the next page of events; empty list on heartbeat timeout.
 
-        Live queue first (blocking up to the heartbeat interval); if nothing
-        arrives, poll the store — this covers events published without a
-        queue (other process / restart) and missed deliveries.
+        The store is polled first: events published by another process (the
+        split api/worker deployment) never reach this process's live queue,
+        and returning the whole page avoids re-reading and re-parsing the
+        same tail once per event. The live queue then covers ephemeral frames
+        (answer deltas), which are never stored.
         """
         deadline = time.monotonic() + HEARTBEAT_INTERVAL_S
         while time.monotonic() < deadline:
-            if q is not None:
-                try:
-                    event = q.get(timeout=_POLL_INTERVAL_S)
-                except queue.Empty:
-                    pass
-                else:
-                    if event.ephemeral:
-                        # Live-only frames carry no stored seq, so the cursor
-                        # check below would drop them; deliver unconditionally.
-                        return event
-                    if event.seq > last_seq:
-                        return event
-                    # T10.7: the live queue may re-deliver an event that was
-                    # already replayed from the store (published between the
-                    # replay and the subscribe). Drop the stale duplicate and
-                    # fall through to the store poll.
             stored = self.replay(session_id, after_seq=last_seq)
             if stored:
-                return stored[0]
+                return list(stored)
             if q is None:
                 time.sleep(_POLL_INTERVAL_S)
-        return None
+                continue
+            try:
+                event = q.get(timeout=_POLL_INTERVAL_S)
+            except queue.Empty:
+                continue
+            if event.ephemeral:
+                # Live-only frames carry no stored seq, so the cursor check
+                # below would drop them; deliver unconditionally.
+                return [event]
+            if event.seq > last_seq:
+                return [event]
+            # T10.7: the live queue may re-deliver an event that was already
+            # replayed from the store (published between the replay and the
+            # subscribe). Drop the stale duplicate and poll again.
+        return []
