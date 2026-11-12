@@ -31,7 +31,6 @@ import { actions, authMode, shellUnlocked, useAppState } from "./store/appStore"
 import { ArtifactsPanel } from "./views/ArtifactsPanel";
 import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
-import { ExploreHome, type ExploreStart } from "./views/ExploreHome";
 import { ExploreSessionPanel } from "./views/ExploreSessionPanel";
 import { ExportView } from "./views/ExportView";
 import { InboxView } from "./views/InboxView";
@@ -45,7 +44,6 @@ type Theme = "dark" | "light";
 
 const VIEW_TITLE: Record<ShellView, string> = {
   sessions: "Loom",
-  explore: "Loom Explore",
   inbox: "Ждут меня",
   batch: "Партии",
   export: "Экспорт",
@@ -81,7 +79,6 @@ function Welcome({
   dataRoots,
   hitlProfile,
   onHitl,
-  onExplore,
 }: {
   /** Sends the input; resolves to an inline error message (or null on success). */
   onSend: (input: ComposerInput) => Promise<string | null>;
@@ -92,12 +89,10 @@ function Welcome({
   dataRoots: number;
   hitlProfile: HitlProfile;
   onHitl: (profile: HitlProfile) => void;
-  /** Opens the Explore home: the research ecosystem has its own start screen. */
-  onExplore: () => void;
 }) {
   // The composer is the entry point: typing works with zero extra clicks
   // (spec §3.1). The mode is a segment in the composer bar; Auto/Explore stay
-  // as quick presets, and the Explore preset opens the research home.
+  // as quick presets.
   const [agentMode, setAgentMode] = useState<AgentMode>("auto");
   const [topics, setTopics] = useState<TopicSummary[]>([]);
   const [topicId, setTopicId] = useState<string | null>(null);
@@ -146,12 +141,6 @@ function Welcome({
         topicId={topicId}
         onTopicId={setTopicId}
       />
-      {/* The rail keeps the Explore section; this link is the one discoverable
-          way there from the start screen. The mode switch itself lives in the
-          composer bar, so there is exactly one control for it. */}
-      <button type="button" className="welcome-explore-link" onClick={onExplore}>
-        Перейти в исследовательский режим Loom Explore →
-      </button>
       <div className="welcome-status" aria-live="polite">
         <span className="status-dot" data-tone={readyTone} aria-hidden="true" />
         {ready?.ok
@@ -328,18 +317,6 @@ export function App() {
   const changeHitl = (profile: HitlProfile) => {
     setHitlProfile(profile);
     if (state.currentId) void actions.setHitlProfile(profile);
-  };
-
-  // The Explore home starts research sessions: same store path, ecosystem mode.
-  const startExplore = async (input: ExploreStart): Promise<string | null> => {
-    const error = await actions.sendTask({
-      taskText: input.taskText,
-      dataDir: input.dataDir,
-      topicId: input.topicId,
-      agentMode: "explore",
-    });
-    if (!error) setView("sessions");
-    return error;
   };
 
   const resizer = useResizable({
@@ -687,16 +664,6 @@ export function App() {
       return (
         <ExportView sessions={state.sessions} onRefresh={() => void actions.refreshSessions()} />
       );
-    if (view === "explore")
-      return (
-        <ExploreHome
-          onStart={startExplore}
-          onOpenSession={(id) => {
-            setView("sessions");
-            void actions.openSession(id);
-          }}
-        />
-      );
     if (view === "pipelines") return <PipelinesView />;
     if (view === "skills") return <SkillsView />;
     if (!state.currentId)
@@ -710,7 +677,6 @@ export function App() {
           dataRoots={state.pilot?.data_roots.length ?? 0}
           hitlProfile={hitlProfile}
           onHitl={changeHitl}
-          onExplore={() => navigate("explore")}
         />
       );
     if (state.loadingSession && !current) {

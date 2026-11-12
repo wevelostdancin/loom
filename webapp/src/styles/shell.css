@@ -677,29 +677,6 @@ body[data-resizing="true"] {
   line-height: var(--loom-lh-body);
 }
 
-/* The one secondary way into the research ecosystem: the mode switch itself
-   lives in the composer bar, so the start screen must not repeat it. */
-.welcome-explore-link {
-  align-self: flex-start;
-  min-height: var(--loom-touch);
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--loom-accent-text);
-  font: inherit;
-  font-size: var(--loom-fs-caption);
-  cursor: pointer;
-}
-
-.welcome-explore-link:hover {
-  text-decoration: underline;
-}
-
-.welcome-explore-link:focus-visible {
-  outline: 2px solid var(--loom-focus);
-  outline-offset: 2px;
-}
-
 .welcome .composer-wrap {
   width: 100%;
   max-width: none;

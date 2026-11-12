@@ -600,9 +600,7 @@ test("the hitl toggle patches the open session and stays a touch target", async 
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
 
-test("the welcome composer starts in Auto and the Explore link opens the ecosystem", async ({
-  page,
-}) => {
+test("the welcome composer starts in Auto", async ({ page }) => {
   const { unhandled } = await stubApi(page);
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Что проанализируем?" })).toBeVisible();
@@ -613,8 +611,6 @@ test("the welcome composer starts in Auto and the Explore link opens the ecosyst
   await expect(modes.getByRole("button", { name: "Auto" })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("group", { name: "Подтверждение шагов" })).toBeVisible();
 
-  await page.locator(".welcome-explore-link").click();
-  await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
 
@@ -728,61 +724,5 @@ test("an explore session opened on the tokens view shows the chat, not a blank p
   await expect(page.locator(".tx")).toBeVisible();
   await expect(page.getByRole("tab", { name: "Ход" })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("tab", { name: "Токены" })).toHaveCount(0);
-  expect(unhandled, "every API call must be stubbed").toEqual([]);
-});
-
-test("the explore home creates a topic", async ({ page }) => {
-  const { unhandled } = await stubApi(page);
-  const posted: unknown[] = [];
-  page.on("request", (request) => {
-    if (request.method() === "POST" && request.url().endsWith("/corpus/topics")) {
-      posted.push(request.postDataJSON());
-    }
-  });
-  await page.goto("/");
-  await page.locator(".welcome-explore-link").click();
-  await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
-  await expect(page.locator(".eh")).toContainText("Соль и рис");
-
-  await page.getByRole("button", { name: "Новая тема" }).click();
-  const dialog = page.getByRole("dialog", { name: "Новая тема" });
-  await expect(dialog).toBeVisible();
-  await page.getByLabel("Название").fill("Засуха и рис");
-  await page.getByLabel("Вопрос").fill("Что меняется в корне при засухе?");
-  await page.getByRole("button", { name: "Создать тему" }).click();
-
-  await expect.poll(() => posted.length, { message: "one POST" }).toBe(1);
-  expect(posted[0]).toEqual({
-    title: "Засуха и рис",
-    question: "Что меняется в корне при засухе?",
-  });
-  await expect(dialog).toHaveCount(0);
-  expect(unhandled, "every API call must be stubbed").toEqual([]);
-});
-
-test("the explore quick start starts a session inside the topic", async ({ page }) => {
-  const { unhandled } = await stubApi(page);
-  const posted: { url: string; body: unknown }[] = [];
-  page.on("request", (request) => {
-    if (request.method() !== "POST") return;
-    const url = new URL(request.url()).pathname;
-    if (url === "/sessions" || url.endsWith("/topic")) {
-      posted.push({ url, body: request.postDataJSON() });
-    }
-  });
-  await page.goto("/");
-  await page.locator(".welcome-explore-link").click();
-  await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
-
-  await page.getByLabel("Запрос").fill("Найти статьи о солевом стрессе риса");
-  await page.getByLabel("Тема").selectOption("topic-1");
-  await page.getByRole("button", { name: "Начать сессию" }).click();
-
-  await expect.poll(() => posted.length, { message: "session + topic" }).toBe(2);
-  expect(posted[0]?.body).toMatchObject({
-    task_text: "Найти статьи о солевом стрессе риса",
-    agent_mode: "explore",
-  });
-  expect(posted[1]).toEqual({ url: `/sessions/${DONE_ID}/topic`, body: { topic_id: "topic-1" } });
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });

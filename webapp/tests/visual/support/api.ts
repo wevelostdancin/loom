@@ -466,25 +466,7 @@ export async function stubApi(
       return json(route, { batch_id: BATCH_ID, cancelled: 1 });
     }
 
-    if (pathname === "/corpus/topics") {
-      if (method === "POST") {
-        const body = (route.request().postDataJSON() ?? {}) as {
-          title?: string;
-          question?: string;
-        };
-        return json(
-          route,
-          {
-            id: "topic-new",
-            title: body.title ?? "",
-            question: body.question ?? "",
-            created_at: "2026-10-23T12:00:00Z",
-          },
-          201,
-        );
-      }
-      return json(route, { topics: data.topics });
-    }
+    if (pathname === "/corpus/topics") return json(route, { topics: data.topics });
     if (pathname === "/corpus/promotions") {
       // The approval queue of the Explore session panel: no proposals in scenes.
       return json(route, { items: [] });
