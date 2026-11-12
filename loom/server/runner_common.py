@@ -767,9 +767,7 @@ def _manifest_interventions(store: SessionStore, session_id: str) -> list[dict]:
     back instead of keeping a second copy in the session fact.
     """
     records: list[dict] = []
-    for event in store.get_events(session_id):
-        if event["kind"] != "intervention":
-            continue
+    for event in store.events_of_kinds(session_id, ("intervention",)):
         try:
             payload = json.loads(event["payload"])
         except (TypeError, json.JSONDecodeError):

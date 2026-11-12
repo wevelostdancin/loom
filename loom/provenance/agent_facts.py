@@ -434,9 +434,7 @@ def _select_root_plan(
 def _accepted_actors(store: SessionStore, session_id: str) -> dict[str, str]:
     """run_id → actor of every explicit accept_without_exit_code transition."""
     actors: dict[str, str] = {}
-    for event in store.get_events(session_id):
-        if event["kind"] != "run_accepted_without_exit_code":
-            continue
+    for event in store.events_of_kinds(session_id, ("run_accepted_without_exit_code",)):
         try:
             payload = json.loads(event["payload"])
         except (TypeError, json.JSONDecodeError):
@@ -493,9 +491,7 @@ def _collect_interventions(
     """
     records: list[dict[str, Any]] = [dict(item) for item in (explicit or [])]
     seen = {canonical_json(_intervention_body(record)) for record in records}
-    for event in store.get_events(session_id):
-        if event["kind"] != "intervention":
-            continue
+    for event in store.events_of_kinds(session_id, ("intervention",)):
         try:
             payload = json.loads(event["payload"])
         except (TypeError, json.JSONDecodeError):

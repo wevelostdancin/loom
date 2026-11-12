@@ -2334,6 +2334,32 @@ class SessionStore:
         )
         return [dict(row) for row in rows]
 
+    def events_of_kinds(self, session_id: str, kinds: Sequence[str]) -> list[dict]:
+        """List session events of the given kinds in ascending seq order.
+
+        Finalisation and provenance need one or two kinds out of a journal that
+        can hold thousands of rows. Filtering in SQL keeps the payloads of
+        unrelated events out of Python; the (session_id, seq) primary key still
+        narrows the scan to one session.
+
+        Args:
+            session_id: Session identifier.
+            kinds: Event kinds to return; an empty sequence returns nothing.
+
+        Returns:
+            Event rows as dicts (session_id, seq, kind, payload, created_at).
+
+        """
+        if not kinds:
+            return []
+        placeholders = ",".join("?" for _ in kinds)
+        rows = self._query(
+            f"SELECT * FROM events WHERE session_id = ? AND kind IN ({placeholders})"
+            " ORDER BY seq ASC",
+            (session_id, *kinds),
+        )
+        return [dict(row) for row in rows]
+
     def max_event_rowid(self) -> int:
         """Highest insertion rowid of the events table (the global cursor).
 

@@ -629,3 +629,17 @@ def test_cancel_if_active_does_not_regress_a_terminal_status(store: SessionStore
 def test_cancel_if_active_rejects_an_unknown_session(store: SessionStore) -> None:
     with pytest.raises(ValueError, match="unknown session"):
         store.cancel_if_active("nope")
+
+
+def test_events_of_kinds_filters_in_sql_and_keeps_order(store: SessionStore) -> None:
+    store.create_session("s1", source="interactive")
+    store.append_event("s1", "stage", '{"node": "plan"}')
+    store.append_event("s1", "intervention", '{"type": "retry"}')
+    store.append_event("s1", "error", '{"error": "boom"}')
+    store.append_event("s1", "intervention", '{"type": "repair"}')
+
+    rows = store.events_of_kinds("s1", ("intervention", "error"))
+
+    assert [row["kind"] for row in rows] == ["intervention", "error", "intervention"]
+    assert [row["seq"] for row in rows] == [2, 3, 4]
+    assert store.events_of_kinds("s1", ()) == []

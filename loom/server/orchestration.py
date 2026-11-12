@@ -1443,9 +1443,7 @@ class OrchestrationMixin(_RunnerBase):
     def _accepted_without_exit_code(self, session_id: str) -> list[tuple[str, str | None]]:
         """(run_id, actor) of every accepted run; the actor comes from its event."""
         actors: dict[str, str] = {}
-        for event in self.store.get_events(session_id):
-            if event["kind"] != "run_accepted_without_exit_code":
-                continue
+        for event in self.store.events_of_kinds(session_id, ("run_accepted_without_exit_code",)):
             try:
                 payload = json.loads(event["payload"])
             except (TypeError, json.JSONDecodeError):
@@ -1468,9 +1466,7 @@ class OrchestrationMixin(_RunnerBase):
         not duplicate it for the same run.
         """
         published: set[str] = set()
-        for event in self.store.get_events(session_id):
-            if event["kind"] != "warning":
-                continue
+        for event in self.store.events_of_kinds(session_id, ("warning",)):
             try:
                 payload = json.loads(event["payload"])
             except (TypeError, json.JSONDecodeError):
