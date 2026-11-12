@@ -315,6 +315,12 @@ export async function stubApi(
   let authenticated = options.authenticated ?? true;
   let setupRequired = options.setupRequired ?? false;
   let passwordLogin = options.passwordLogin ?? authenticated;
+  // A scene may declare a live drive (`status`). The detail snapshot, the
+  // authoritative `/state` resync and the flow-control answers must agree on
+  // it: otherwise the SPA's poll undoes an optimistic pause/resume, and the
+  // composer loses the steer channel. `POST pause|resume` moves it, as the
+  // server does.
+  let driveStatus = options.status;
   const extra = [
     ...(options.conversation ? [CONVERSATION] : []),
     ...(options.explore ? [EXPLORE_SESSION] : []),
@@ -502,9 +508,11 @@ export async function stubApi(
             has_more: false,
           });
         case "state":
+          // The cheap state poll is authoritative for the SPA: it reports the
+          // scene's drive status, not the fixture's terminal row.
           return json(route, {
             session_id: sessionId,
-            status: summaryOf(sessionId, extra)?.status ?? "done",
+            status: driveStatus ?? summaryOf(sessionId, extra)?.status ?? "done",
             updated_at: summaryOf(sessionId, extra)?.updated_at ?? null,
             last_seq: journal.at(-1)?.seq ?? 0,
             event_count: journal.length,
@@ -547,12 +555,15 @@ export async function stubApi(
         case "messages":
           return json(route, { status: "accepted" });
         case "pause":
+          driveStatus = "paused";
           return json(route, { status: "pausing" });
         case "resume":
+          driveStatus = "running";
           return json(route, { status: "resumed" });
         case "steer":
           return json(route, { queued: true });
         case "rewind":
+          driveStatus = "running";
           return json(route, { status: "running" });
         case "corpus": {
           // A session without a topic reads its own corpus (spec §4.2). The
@@ -594,7 +605,7 @@ export async function stubApi(
         case "reject":
           return json(route, { status: "ok" });
         case undefined:
-          return json(route, detail(sessionId, options.status, extra));
+          return json(route, detail(sessionId, driveStatus, extra));
         default:
           // The stub contract ("every API call must be stubbed"): an unknown
           // leaf is a fixture gap, so it is recorded and refused with a 404 —
