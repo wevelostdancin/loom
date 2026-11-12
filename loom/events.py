@@ -10,6 +10,15 @@ Live delivery uses per-subscriber ``queue.Queue`` objects fed by
 process restarted and only the store survived), the SSE generator falls
 back to polling the store — the hybrid design keeps the stream correct in
 both cases (§8).
+
+High-frequency stream chunks take the other channel:
+:meth:`EventBus.publish_ephemeral` fans a frame out to the live queues but
+never writes it to the store. Answer deltas therefore stay out of the journal
+and the export (the settled ``assistant`` message is the durable record), so
+a stream no longer grows the event table by ~20 rows a second and a reload
+replays messages instead of chunks. The trade is explicit: only the store is
+shared between processes, so a subscriber in another process does not see the
+ephemeral frames — the settled text still reaches it through the journal.
 """
 
 from __future__ import annotations
@@ -51,8 +60,9 @@ EVENT_KINDS = (
     # A truthful warning (a run accepted without an exit code is not success).
     "warning",
     "done",
-    # Streaming answer chunks (spec §1.1): ephemeral in the UI, journal rows
-    # here so the stream survives an SSE drop; the final settles one message.
+    # Streaming answer chunks (spec §1.1): live-only, never journal rows
+    # (EventBus.publish_ephemeral); the settled assistant message is what a
+    # reload replays.
     "answer_delta",
     # Recovery narrative (spec section 4.6): what a restart found and settled.
     "recovery_started",
@@ -96,6 +106,9 @@ class Event:
         kind: One of :data:`EVENT_KINDS`.
         payload: Decoded JSON payload.
         created_at: ISO-8601 UTC timestamp of the store write.
+        ephemeral: True for a live-only frame: the store holds no row for it,
+            and seq is the last durable seq of the session (the SSE cursor
+            must never move past an event the store cannot replay).
 
     """
 
@@ -104,6 +117,7 @@ class Event:
     kind: str
     payload: dict[str, Any]
     created_at: str
+    ephemeral: bool = False
 
 
 class Replay(list[Event]):
@@ -211,9 +225,49 @@ class EventBus:
             payload=payload,
             created_at=created_at,
         )
+        self._fan_out(event)
+        return event
+
+    def publish_ephemeral(self, session_id: str, kind: str, payload: dict[str, Any]) -> Event:
+        """Fan one event out to live subscribers WITHOUT writing it to the store.
+
+        Streaming answer chunks arrive ~20 times a second per session; stored,
+        they grew the journal (and every export) until the client's event cap
+        was reached within minutes. An ephemeral frame is delivered to the live
+        queues exactly like a stored one, but it is never replayed: after a
+        reload the client renders the settled assistant message instead.
+
+        The frame keeps the SSE shape. Its seq is the last durable seq of the
+        session, so the id: field can never move the client's cursor past an
+        event the store does not hold. A subscriber in another process does not
+        see these frames — only the store is shared, and that is the trade.
+
+        Args:
+            session_id: Session identifier.
+            kind: Event kind (live-only kinds such as answer_delta).
+            payload: JSON-serializable event payload.
+
+        Returns:
+            The ephemeral Event (ephemeral=True).
+
+        """
+        created_at = datetime.now(UTC).isoformat()
+        event = Event(
+            session_id=session_id,
+            seq=self._store.max_event_seq(session_id),
+            kind=kind,
+            payload=payload,
+            created_at=created_at,
+            ephemeral=True,
+        )
+        self._fan_out(event)
+        return event
+
+    def _fan_out(self, event: Event) -> None:
+        """Deliver one event to the live session queues and the inbox queues."""
         with self._lock:
-            queues = list(self._subscribers.get(session_id, ()))
-            inbox_queues = list(self._global_subscribers) if kind in self.INBOX_KINDS else []
+            queues = list(self._subscribers.get(event.session_id, ()))
+            inbox_queues = list(self._global_subscribers) if event.kind in self.INBOX_KINDS else []
         for q in queues:
             q.put(event)
         for q in inbox_queues:
@@ -225,7 +279,6 @@ class EventBus:
                     q.get_nowait()
                 with suppress(queue.Full):
                     q.put_nowait(event)
-        return event
 
     #: Kinds a global subscriber needs: the inbox badge changes on exactly
     #: these, and the per-session stream is not open for other sessions.
@@ -448,7 +501,10 @@ class EventBus:
                 if next_event is None:
                     yield None  # heartbeat tick
                     continue
-                last_seq = next_event.seq
+                # An ephemeral frame has no stored seq: it is delivered, but
+                # the replay cursor stays on the last durable event.
+                if not next_event.ephemeral:
+                    last_seq = next_event.seq
                 yield next_event
             # Final drain: the terminal event is always published BEFORE the
             # terminal status (runner_service), so anything still undelivered
@@ -484,6 +540,10 @@ class EventBus:
                 except queue.Empty:
                     pass
                 else:
+                    if event.ephemeral:
+                        # Live-only frames carry no stored seq, so the cursor
+                        # check below would drop them; deliver unconditionally.
+                        return event
                     if event.seq > last_seq:
                         return event
                     # T10.7: the live queue may re-deliver an event that was

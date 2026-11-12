@@ -321,6 +321,21 @@ def test_reject_publishes_hitl_resolved(pilot_app, monkeypatch) -> None:
     assert "hitl_resolved" in kinds
 
 
+def test_a_streamed_delta_never_appears_in_the_journal(pilot_app) -> None:
+    """R2-A1: a reload replays the journal, so answer chunks must not be in it."""
+    app, _ = pilot_app
+    client = TestClient(app)
+    session_id = client.post("/sessions", json={"task_text": "stream"}).json()["session_id"]
+    events = app.state.service.events
+    events.publish_ephemeral(session_id, "answer_delta", {"text_delta": "ток"})
+    events.publish(session_id, "stage", {"node": "plan"})
+
+    page = client.get(f"/sessions/{session_id}/journal").json()
+
+    assert [event["kind"] for event in page["events"]] == ["stage"]
+    assert page["events"][0]["seq"] == 1
+
+
 def test_export_package_contains_evidence(pilot_app) -> None:
     app, _ = pilot_app
     client = TestClient(app)

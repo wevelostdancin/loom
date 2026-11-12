@@ -255,6 +255,71 @@ def test_eventbus_live_subscription(store: SessionStore) -> None:
         q.get(timeout=0.05)
 
 
+def test_publish_ephemeral_never_writes_the_store(store: SessionStore) -> None:
+    """R2-A1: a live chunk is delivered, not journaled, and reuses the durable tail."""
+    bus = EventBus(store)
+    bus.publish("s1", "stage", {"node": "plan"})
+
+    event = bus.publish_ephemeral("s1", "answer_delta", {"text_delta": "ток"})
+
+    assert event.ephemeral is True
+    # No seq of its own: the SSE id is the last durable seq, so a reload cursor
+    # can never move past an event the store cannot replay.
+    assert event.seq == 1
+    assert store.max_event_seq("s1") == 1
+    assert [row["kind"] for row in store.get_events("s1")] == ["stage"]
+    assert [replayed.kind for replayed in bus.replay("s1")] == ["stage"]
+
+
+def test_publish_ephemeral_reaches_live_subscribers(store: SessionStore) -> None:
+    """The chunk still lands in the live queue: the stream renders it as it arrives."""
+    bus = EventBus(store)
+    live = bus.subscribe("s1")
+
+    sent = bus.publish_ephemeral("s1", "answer_delta", {"text_delta": "ток"})
+
+    assert live.get(timeout=1.0) is sent
+
+
+def test_ephemeral_frames_are_not_dropped_by_the_replay_cursor(store: SessionStore) -> None:
+    """A chunk shares the last durable seq; a naive seq>cursor check would drop it."""
+    bus = EventBus(store)
+    bus.publish("s1", "stage", {"node": "plan"})
+
+    collected: list[Event] = []
+    done = threading.Event()
+
+    def consume() -> None:
+        for event in bus.stream("s1", after_seq=0, stop=done.is_set):
+            if event is not None:
+                collected.append(event)
+            if len(collected) >= 3:
+                done.set()
+
+    thread = threading.Thread(target=consume, daemon=True)
+    thread.start()
+    time.sleep(0.1)  # let the subscriber attach before publishing live
+    bus.publish_ephemeral("s1", "answer_delta", {"text_delta": "ток"})
+    bus.publish("s1", "done", {"status": "done"})
+    thread.join(timeout=5.0)
+
+    assert [event.kind for event in collected] == ["stage", "answer_delta", "done"]
+    assert collected[1].ephemeral is True
+    # The chunk did not advance the replay cursor: the durable tail is still "done".
+    assert [event.kind for event in bus.replay("s1", after_seq=1)] == ["done"]
+
+
+def test_an_ephemeral_frame_keeps_the_sse_shape(store: SessionStore) -> None:
+    """The client parses one frame format: an ephemeral chunk is not a new contract."""
+    bus = EventBus(store)
+
+    frame = format_sse(bus.publish_ephemeral("s1", "answer_delta", {"text_delta": "ток"}))
+
+    assert frame.startswith("id: 0\n")
+    assert "event: answer_delta\n" in frame
+    assert 'data: {"text_delta": "ток"}\n\n' in frame
+
+
 def test_eventbus_stream_replay_then_live(store: SessionStore) -> None:
     bus = EventBus(store)
     bus.publish("s1", "stage", {"node": "plan"})

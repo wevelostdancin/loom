@@ -1234,7 +1234,8 @@ describe("answer draft retention (live turn)", () => {
     vi.restoreAllMocks();
   });
 
-  it("keeps the draft through a tool call and ignores deltas after the answer", async () => {
+  /** A live session stream the test pushes frames into, plus the open store. */
+  async function liveSession(journal: unknown[] = []) {
     const { actions } = await import("./appStore");
     const { getDraft, resetDraft } = await import("../lib/draft");
     resetDraft();
@@ -1245,8 +1246,13 @@ describe("answer draft retention (live turn)", () => {
         held.controller = c;
       },
     });
-    const frame = (id: number, kind: string, data: Record<string, unknown>) =>
-      `id: ${id}\nevent: ${kind}\ndata: ${JSON.stringify(data)}\n\n`;
+    const send = (seq: number, kind: string, data: Record<string, unknown>): void =>
+      held.controller?.enqueue(
+        encoder.encode(
+          "id: " + seq + "\nevent: " + kind + "\ndata: " + JSON.stringify(data) + "\n\n",
+        ),
+      );
+    const lastSeq = journal.length > 0 ? (journal.at(-1) as { seq: number }).seq : 0;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: string) => {
@@ -1257,38 +1263,94 @@ describe("answer draft retention (live turn)", () => {
             headers: { "content-type": "text/event-stream" },
           });
         }
-        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.includes("/journal")) {
+          return json({ events: journal, last_seq: lastSeq, has_more: false });
+        }
         if (url.endsWith("/goal")) return json(null);
         if (url.endsWith("/todos")) return json({ items: [] });
         if (url.endsWith("/sessions/A")) return json(detail("A", "running"));
         return json({ items: [], total: 0, limit: 60, offset: 0 });
       }),
     );
-
     await actions.openSession("A");
-    held.controller?.enqueue(encoder.encode(frame(1, "answer_delta", { text_delta: "Сначала " })));
+    const close = (): void => {
+      held.controller?.close();
+      actions.resetSession();
+    };
+    return { actions, getDraft, send, close };
+  }
+
+  it("keeps the draft through a tool call and ignores deltas after the answer", async () => {
+    const { getDraft, send, close } = await liveSession();
+    send(1, "answer_delta", { text_delta: "Сначала " });
     await sleep(80);
     expect(getDraft()).toBe("Сначала ");
 
     // A tool call starting is not the end of the answer: the words stay.
-    held.controller?.enqueue(
-      encoder.encode(frame(2, "tool_started", { call_id: "c1", tool: "bash" })),
-    );
+    send(2, "tool_started", { call_id: "c1", tool: "bash" });
     await sleep(40);
     expect(getDraft()).toBe("Сначала ");
 
     // The settled assistant message replaces the draft.
-    held.controller?.enqueue(encoder.encode(frame(3, "assistant", { text: "Сначала посмотрю" })));
+    send(3, "assistant", { text: "Сначала посмотрю" });
     await sleep(40);
     expect(getDraft()).toBe("");
 
     // A late coalesced chunk of the settled turn (lower seq) is ignored.
-    held.controller?.enqueue(encoder.encode(frame(1, "answer_delta", { text_delta: "хвост" })));
+    send(1, "answer_delta", { text_delta: "хвост" });
     await sleep(80);
     expect(getDraft()).toBe("");
 
-    held.controller?.close();
-    actions.resetSession();
+    close();
+  });
+
+  it("renders every chunk of a burst that shares one seq", async () => {
+    // All chunks of one answer carry the seq of the last durable event: a
+    // "strictly newer" guard would show only the first and freeze the text.
+    const { getDraft, send, close } = await liveSession();
+    for (const text of ["Про", "филь ", "сработал"]) send(1, "answer_delta", { text_delta: text });
+    await sleep(80);
+    expect(getDraft()).toBe("Профиль сработал");
+    close();
+  });
+
+  it("starts the draft from the first chunk when the session opens mid-answer", async () => {
+    // The journal ends at the step before the answer: nothing streamed on
+    // this connection yet, and the first chunk has to open the draft.
+    const step = {
+      seq: 7,
+      kind: "agent_step",
+      payload: { node: "bash", tool: "bash", action: "bash", outcome: "ok" },
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    const { getDraft, send, close } = await liveSession([step]);
+    send(7, "answer_delta", { text_delta: "Смотрю " });
+    send(7, "answer_delta", { text_delta: "данные" });
+    await sleep(80);
+    expect(getDraft()).toBe("Смотрю данные");
+    close();
+  });
+
+  it("drops a tail that arrives after the answer settled and starts the next one", async () => {
+    const { getDraft, send, close } = await liveSession();
+    send(1, "answer_delta", { text_delta: "готово" });
+    await sleep(40);
+    send(2, "agent_step", { action: "final", final: "готово" });
+    await sleep(40);
+    expect(getDraft()).toBe("");
+
+    // The settle is the last durable event: a chunk with the same seq is the
+    // tail of the answer that just settled, never a ghost of it.
+    send(2, "answer_delta", { text_delta: " хвост" });
+    await sleep(80);
+    expect(getDraft()).toBe("");
+
+    // A durable frame moves the seq, so the next answer starts a new draft.
+    send(3, "user_message", { text: "ещё" });
+    send(3, "answer_delta", { text_delta: "второй ответ" });
+    await sleep(80);
+    expect(getDraft()).toBe("второй ответ");
+    close();
   });
 });
 
