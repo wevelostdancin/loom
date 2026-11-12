@@ -31,7 +31,7 @@ import type {
   TabKey,
   TodoItem,
 } from "../api/types";
-import { appendDraft, resetDraft } from "../lib/draft";
+import { appendDraft, getDraft, resetDraft } from "../lib/draft";
 import { agentModeRequest, tabForSession } from "../lib/mode";
 import { MIN_PASSWORD_LENGTH } from "../lib/password";
 import { foldJournal, settlesDraft, type FoldResult, type LiveFold } from "../lib/events";
@@ -318,8 +318,13 @@ function nextStatus(
 
 let stopStream: (() => void) | null = null;
 
-/** Last streamed-delta seq applied to the draft (deltas never enter the fold). */
-let draftSeq = 0;
+/**
+ * Seq of the frame that settled the last streamed answer (deltas never enter
+ * the fold). Chunks of one answer all carry the seq of the last durable event,
+ * so the guard cannot be "strictly newer": it is "not older than the answer
+ * that settled" — see the delta branch of `connect`.
+ */
+let settledSeq = 0;
 
 /** Incremental fold of the open session: a live frame costs a frame, not a replay. */
 let liveFold: LiveFold | null = null;
@@ -817,7 +822,7 @@ export const actions = {
     liveFold = null;
     reconnectAttempt = 0;
     resetDraft();
-    draftSeq = 0;
+    settledSeq = 0;
     writeHash(null, "transcript");
     set({
       currentId: null,
@@ -850,7 +855,7 @@ export const actions = {
     liveFold = null;
     reconnectAttempt = 0;
     resetDraft();
-    draftSeq = 0;
+    settledSeq = 0;
     const tab = options.tab ?? getState().tab;
     writeHash(sessionId, tab);
     set({
@@ -920,8 +925,9 @@ export const actions = {
         tab,
       });
       // A journal that ends mid-answer keeps the draft the fold recovered, so a
-      // reload during streaming does not lose the text already sent.
-      draftSeq = events.at(-1)?.seq ?? 0;
+      // reload during streaming does not lose the text already sent. The guard
+      // starts disarmed: an answer that is already in flight has no draft yet
+      // on this connection, and its first chunk has to open one.
       if (fold.answerDraft) appendDraft(fold.answerDraft);
       // Goal bar and checklist ride along with the session snapshot.
       await Promise.all([actions.refreshGoal(), actions.refreshTodos()]);
@@ -980,19 +986,26 @@ export const actions = {
           // streaming block. Re-folding per token was the lag.
           if (event.kind === "answer_delta") {
             const delta = (event.payload as { text_delta?: unknown }).text_delta;
-            if (typeof delta === "string" && delta && event.seq > draftSeq) {
-              draftSeq = event.seq;
+            // Every chunk of one answer carries the seq of the last durable
+            // event, so "strictly newer than the last chunk" would drop all but
+            // the first and freeze the text. The stream is ordered: a chunk is
+            // accepted unless its answer has already settled — then its seq did
+            // not advance since the settle, which is what makes a late tail a
+            // ghost and never a new answer. A chunk past a settle opens the
+            // next draft (a fresh answer, live or joined mid-flight).
+            if (typeof delta === "string" && delta && event.seq > settledSeq) {
               appendDraft(delta);
             }
             continue;
           }
           // The rest of the turn (commentary, tool calls) leaves the draft
-          // alone: only a settled answer clears it. A settling frame also moves
-          // the cursor past the turn's deltas, so late coalesced chunks of the
-          // same answer (lower seq) cannot resurrect it through the guard above.
+          // alone: only a settled answer clears it. Only a settle that actually
+          // closed a streamed answer arms the guard: the `done` right after it,
+          // or a settle with no draft, must not silence the next answer, whose
+          // first chunks still carry the same durable seq.
           if (settlesDraft(event)) {
+            if (getDraft()) settledSeq = event.seq;
             resetDraft();
-            draftSeq = event.seq;
           }
           if (event.seq <= lastSeq) continue;
           lastSeq = event.seq;
