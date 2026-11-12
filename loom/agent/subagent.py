@@ -896,6 +896,9 @@ class DelegateTool:
                 "mode": "research",
                 "delegate_id": delegate_id,
                 "resumable": resumable,
+                # The same key a stopped run reports: the chain's subagent card
+                # reads one shape, whether the child answered or was cut off.
+                "stop": run.stop.value,
             },
         )
 
@@ -1000,6 +1003,7 @@ class DelegateTool:
                 "tools": sorted(child.all()),
                 "delegate_id": delegate_id,
                 "resumable": resumable,
+                "stop": run.stop.value,
             },
         )
 
