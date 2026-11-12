@@ -135,6 +135,10 @@ class SessionStore:
         # connection queued behind the lock.
         self._readers = threading.local()
         self._reader_pool: list[sqlite3.Connection] = []
+        #: Connections the pool no longer owns but a thread may still cache.
+        #: Their owner closes them on the next reader() call: sqlite3 objects
+        #: are thread-affine, so an evictor cannot do it safely.
+        self._retired: set[sqlite3.Connection] = set()
         self._reader_lock = threading.Lock()
         # Reentrant: dependent stores (PlanStore/RunLedger) compose their writes
         # through write_transaction/locked, which re-enter the same lock.
@@ -206,14 +210,29 @@ class SessionStore:
         """
         existing = getattr(self._readers, "conn", None)
         if existing is not None:
-            return existing
+            with self._reader_lock:
+                dropped = existing in self._retired
+                self._retired.discard(existing)
+            if not dropped:
+                return existing
+            # The pool no longer owns this connection (evicted for a newer
+            # thread, or closed at shutdown). sqlite3 objects are thread-affine
+            # and closing one under a running query is not safe either, so the
+            # owner closes it here and opens a fresh one.
+            self._readers.conn = None
+            with suppress(sqlite3.Error):
+                existing.close()
         if self._path == ":memory:" or not self._wal:
             # Without WAL a reader takes the same lock the writer holds, so it
             # buys nothing and only adds a connection.
             return None
         try:
             uri = f"{Path(self._path).as_uri()}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+            # check_same_thread=False: close_readers() releases connections
+            # from the shutting-down thread. Only the owning thread uses it
+            # (the cache above is thread-local), and sqlite3 itself is built
+            # serialized, so the shared close is the only cross-thread call.
+            conn = sqlite3.connect(uri, uri=True, timeout=30.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only = ON")
         except (OSError, sqlite3.Error, ValueError):
@@ -224,9 +243,10 @@ class SessionStore:
             # Threads come and go (a StreamingResponse may run on a pooled
             # one): keep the newest few instead of one fd per thread ever seen.
             while len(self._reader_pool) > _MAX_READERS:
-                stale = self._reader_pool.pop(0)
-                with suppress(sqlite3.Error):
-                    stale.close()
+                # Retired, not closed: the evictor is another thread, and its
+                # close() would raise ProgrammingError while the owner keeps
+                # using (or caching) the connection.
+                self._retired.add(self._reader_pool.pop(0))
         return conn
 
     def close_readers(self) -> None:
@@ -236,7 +256,11 @@ class SessionStore:
         self._readers.conn = None
         with self._reader_lock:
             readers, self._reader_pool = self._reader_pool, []
-        for conn in readers:
+            # Retired rather than forgotten: another thread still caches its
+            # connection and must reopen instead of using the closed one.
+            self._retired.update(readers)
+            doomed = list(self._retired)
+        for conn in doomed:
             with suppress(sqlite3.Error):
                 conn.close()
 
