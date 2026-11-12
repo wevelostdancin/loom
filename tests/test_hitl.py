@@ -188,7 +188,15 @@ def test_a_gate_created_after_the_take_is_neither_cleared_nor_announced(
     assert [event.payload["decision"] for event in resolved] == ["cancel"]
 
 
-def test_cancel_resolves_the_gate_under_the_session_lock(tmp_path, monkeypatch) -> None:
+def test_cancel_does_not_wait_on_the_drive_session_lock(tmp_path, monkeypatch) -> None:
+    """A running drive holds the session lock; cancel must still return at once.
+
+    Regression: resolving the gate under the session lock made cancel wait for
+    the drive to end, and the drain's _finish then discarded the recorded
+    cancellation before the caller saw it.
+    """
+    import threading
+
     config = LoomConfig(db_path=str(tmp_path / "loom.db"))
     store = SessionStore(config.db_path)
     service = SessionRunnerService(store, config)
@@ -196,15 +204,21 @@ def test_cancel_resolves_the_gate_under_the_session_lock(tmp_path, monkeypatch) 
     store.set_pending("s1", "qc_gate", "{}")
     store.update_status("s1", "waiting_hitl")
     lock = service._session_lock("s1")
-    seen: list[tuple[str, bool]] = []
+    seen: list[str] = []
 
     def resolve(session_id: str, decision: str) -> None:
-        seen.append((decision, lock.locked()))
+        seen.append(decision)
 
     monkeypatch.setattr(service, "_resolve_gate", resolve)
 
-    assert service.cancel_session("s1") == "cancelled"
-    assert seen == [("cancel", True)]
+    outcome: list[str] = []
+    with lock:  # the drive runs and keeps the lock
+        worker = threading.Thread(target=lambda: outcome.append(service.cancel_session("s1")))
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive(), "cancel_session blocked on the drive's session lock"
+    assert outcome == ["cancelled"]
+    assert seen == ["cancel"]
 
 
 def test_rewind_resolves_the_gate_under_the_session_lock(tmp_path, monkeypatch) -> None:

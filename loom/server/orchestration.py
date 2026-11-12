@@ -895,11 +895,15 @@ class OrchestrationMixin(_RunnerBase):
         if future is not None and not future.done():
             self._cancelled.add(session_id)
         self.store.remove(session_id)  # no-op when not queued
-        with self._session_lock(session_id):
-            self._resolve_gate(session_id, "cancel")
-            # The conditional update (M3): a session that finished while this
-            # cancel ran keeps its terminal status instead of being regressed.
-            return self.store.cancel_if_active(session_id)
+        # No session lock here on purpose: the drive holds that lock for its
+        # whole run, and a cancel must not wait for the run to end (it would
+        # also lose the cancellation bookkeeping to the drain's _finish).
+        # take_pending and cancel_if_active are each atomic in the store, so
+        # the resolve stays correct against concurrent writers without it.
+        self._resolve_gate(session_id, "cancel")
+        # The conditional update (M3): a session that finished while this
+        # cancel ran keeps its terminal status instead of being regressed.
+        return self.store.cancel_if_active(session_id)
 
     # -- internals ---------------------------------------------------------------
 
