@@ -29,4 +29,14 @@ describe("run summary", () => {
   it("groups repeated tools of one category", () => {
     expect(summarizeRun([step("web_fetch"), step("literature")])).toBe("запросил 2 запроса");
   });
+
+  it("leads with the delegations the run made", () => {
+    expect(summarizeRun([step("read_file"), step("delegate")])).toBe(
+      "запустил 1 подагента, просмотрел 1 файл",
+    );
+  });
+
+  it("uses the few-form for two delegations", () => {
+    expect(summarizeRun([step("delegate"), step("delegate")])).toBe("запустил 2 подагента");
+  });
 });

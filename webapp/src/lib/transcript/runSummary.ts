@@ -9,10 +9,10 @@
 
 import { plural } from "../format";
 
-type Category = "read" | "command" | "plan" | "query" | "skill" | "ask";
+type Category = "delegate" | "read" | "command" | "plan" | "query" | "skill" | "ask";
 
 /** Fixed order: the phrase never reshuffles between two identical runs. */
-const ORDER: Category[] = ["read", "command", "plan", "query", "skill", "ask"];
+const ORDER: Category[] = ["delegate", "read", "command", "plan", "query", "skill", "ask"];
 
 const CATEGORY: Record<string, Category> = {
   read_file: "read",
@@ -34,6 +34,9 @@ const CATEGORY: Record<string, Category> = {
   ask_user: "ask",
   todo_write: "ask",
   memory_add: "ask",
+  // A delegation is the headline of a run: "запустил 2 подагента" says what the
+  // chain did before it says what the child read (R2-B3).
+  delegate: "delegate",
 };
 
 /**
@@ -47,6 +50,7 @@ const NOUN: Record<Category, [string, string, string]> = {
   query: ["запрос", "запроса", "запросов"],
   skill: ["скилл", "скилла", "скиллов"],
   ask: ["вопрос", "вопроса", "вопросов"],
+  delegate: ["подагента", "подагента", "подагентов"],
 };
 
 /** Past-tense verb per category: what the agent did, not what it is doing. */
@@ -57,6 +61,7 @@ const PAST: Record<Category, string> = {
   query: "запросил",
   skill: "применил",
   ask: "уточнил",
+  delegate: "запустил",
 };
 
 export interface RunStepLike {
