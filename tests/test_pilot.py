@@ -240,6 +240,44 @@ def test_inbox_clear_can_target_one_session(pilot_app) -> None:
     assert [row["session_id"] for row in remaining] == [second]
 
 
+def test_inbox_dismiss_audits_the_notice_session(pilot_app) -> None:
+    """A dismissal belongs to the run whose notice it removed, not to no run."""
+    app, _ = pilot_app
+    client = TestClient(app)
+    session_id = client.post("/sessions", json={"task_text": "audit"}).json()["session_id"]
+    app.state.store.update_status(session_id, "done")
+    app.state.store.add_notification(session_id, "job_done", {"job_id": "j1"})
+    notice = next(
+        item for item in client.get("/inbox").json()["items"] if item["notification_id"] is not None
+    )
+
+    client.post(f"/inbox/notifications/{notice['notification_id']}/dismiss")
+
+    rows = [
+        row
+        for row in app.state.store.list_audit(session_id=session_id)
+        if row["action"] == "inbox.dismiss"
+    ]
+    assert [row["session_id"] for row in rows] == [session_id]
+
+
+def test_inbox_clear_of_nothing_writes_no_audit_row(pilot_app) -> None:
+    """An action that changed nothing is noise in the tamper-evident chain."""
+    app, _ = pilot_app
+    client = TestClient(app)
+    session_id = client.post("/sessions", json={"task_text": "empty inbox"}).json()["session_id"]
+
+    response = client.post(f"/inbox/clear?session_id={session_id}")
+
+    assert response.json() == {"dismissed": 0}
+    rows = [
+        row
+        for row in app.state.store.list_audit(session_id=session_id)
+        if row["action"] == "inbox.clear"
+    ]
+    assert rows == []
+
+
 def test_delete_session_drops_its_inbox_notices(pilot_app) -> None:
     """A deleted run must not leave notices that wake the badge but are invisible."""
     app, _ = pilot_app

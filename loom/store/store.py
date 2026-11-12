@@ -1369,14 +1369,22 @@ class SessionStore:
             return int(cursor.lastrowid or 0)
 
     @_rollback_on_error
-    def dismiss_notification(self, notification_id: int) -> bool:
-        """Remove one Inbox notice; False when it was already dismissed."""
+    def dismiss_notification(self, notification_id: int) -> str | None:
+        """Remove one Inbox notice; return its session id, None when absent.
+
+        The session id is what the audit row needs: a dismissal is attributed
+        to the run whose notice it removed, not to no run at all. Read and
+        delete share one lock, so the row cannot change in between.
+        """
         with self._lock:
-            cursor = self._conn.execute(
-                "DELETE FROM notifications WHERE id = ?", (int(notification_id),)
-            )
+            row = self._conn.execute(
+                "SELECT session_id FROM notifications WHERE id = ?", (int(notification_id),)
+            ).fetchone()
+            if row is None:
+                return None
+            self._conn.execute("DELETE FROM notifications WHERE id = ?", (int(notification_id),))
             self._commit()
-        return int(cursor.rowcount or 0) > 0
+        return str(row["session_id"])
 
     @_rollback_on_error
     def clear_notifications(self, session_id: str | None = None) -> int:

@@ -126,9 +126,12 @@ def build_system_router(
         but never clear the row. A dismissed notice is gone; the session and its
         journal are untouched.
         """
-        if not store.dismiss_notification(notification_id):
+        session_id = store.dismiss_notification(notification_id)
+        if session_id is None:
             raise HTTPException(status_code=404, detail="unknown notification")
-        store.add_audit(_actor(config), "inbox.dismiss", None, f"notification={notification_id}")
+        store.add_audit(
+            _actor(config), "inbox.dismiss", session_id, f"notification={notification_id}"
+        )
         return {"dismissed": 1}
 
     @router.post("/inbox/clear")
@@ -141,7 +144,10 @@ def build_system_router(
             # "dismissed 0" hides a typo in the client.
             _session_or_404(store, session_id)
         dismissed = store.clear_notifications(session_id)
-        store.add_audit(_actor(config), "inbox.clear", session_id, f"dismissed={dismissed}")
+        # Only a real change is an audit-worthy human action: a clear that
+        # removed nothing would add noise to the tamper-evident chain.
+        if dismissed:
+            store.add_audit(_actor(config), "inbox.clear", session_id, f"dismissed={dismissed}")
         return {"dismissed": dismissed}
 
     @router.get("/data/roots")
