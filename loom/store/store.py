@@ -2392,6 +2392,21 @@ class SessionStore:
         first = row["first_seq"] if row is not None else None
         return None if first is None else int(first)
 
+    def max_event_seq(self, session_id: str) -> int:
+        """Highest stored seq for a session (0 when it has no events).
+
+        An ephemeral live frame (``answer_delta``) has no stored row of its
+        own, so it reuses this seq as its SSE ``id:``: the client's cursor then
+        never advances past an event a reload cannot replay.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(seq) AS last FROM events WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        last = row["last"] if row is not None else None
+        return int(last or 0)
+
     def get_events_page(
         self, session_id: str, *, after_seq: int = 0, limit: int = 500
     ) -> tuple[list[dict], bool]:

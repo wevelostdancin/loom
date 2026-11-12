@@ -2053,15 +2053,17 @@ class AgentMixin(_RunnerBase):
             return ""
 
     def _publish_delta(self, session_id: str, text_delta: str) -> None:
-        """One streaming answer chunk, coalesced before it is stored (spec §1.1).
+        """One streaming answer chunk, coalesced into a live-only frame (spec §1.1).
 
-        The sink returns None: the client renders the text, the durable row is
-        written by the buffer's flush (window or size), and _flush_deltas
-        drains the tail when the drive stops.
+        The sink returns None: the client renders the text, the buffer emits one
+        ephemeral frame per window (or size), and _flush_deltas drains the tail
+        when the drive stops. A delta never reaches the store: the settled
+        assistant message is the durable record, so the journal and the export
+        carry no chunk rows and a reload replays messages, not tokens.
         """
 
         def emit(text: str) -> None:
-            self.events.publish(session_id, "answer_delta", {"text_delta": text})
+            self.events.publish_ephemeral(session_id, "answer_delta", {"text_delta": text})
 
         with self._delta_lock:
             buffer = self._delta_buffers.get(session_id)

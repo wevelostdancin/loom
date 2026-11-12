@@ -106,21 +106,22 @@ _REWIND_STOP_S = 30.0
 #: still start while every pipeline slot is busy.
 _DIALOG_HEADROOM = 2
 
-#: Streaming deltas are coalesced into one durable event per window: a 1000
-#: chunk answer otherwise writes 1000 rows through the store's single writer
-#: lock. The UI sees the text with at most this latency.
+#: Streaming deltas are coalesced into one live frame per window: a 1000
+#: chunk answer otherwise floods the SSE queue with 1000 ephemeral frames.
+#: The UI sees the text with at most this latency.
 DELTA_FLUSH_INTERVAL_S = 0.05
 #: A chunk that pushes the buffer over this size flushes immediately.
 DELTA_FLUSH_CHARS = 512
 
 
 class _DeltaBuffer:
-    """Coalesce answer chunks into few durable events (spec §1.1, WP3).
+    """Coalesce answer chunks into few live frames (spec §1.1, WP3).
 
     push() appends to a per-session buffer and publishes one concatenated
-    event when the window elapses or the buffer grows past DELTA_FLUSH_CHARS;
-    flush() publishes whatever is left. The event contract is unchanged: every
-    published delta has a real seq and is stored, so replay stays correct.
+    frame when the window elapses or the buffer grows past DELTA_FLUSH_CHARS;
+    flush() publishes whatever is left. The frame is ephemeral
+    (EventBus.publish_ephemeral): it reaches the live SSE queues but never the
+    journal, so the settled assistant message stays the only stored record.
     """
 
     def __init__(
