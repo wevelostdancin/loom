@@ -226,6 +226,48 @@ describe("buildTranscript — gates", () => {
     const items = buildTranscript([], foldEvents([], pending), { status: "waiting_hitl" });
     expect(types(items)).toEqual(["hitl"]);
   });
+
+  it("does not revive an answered gate when the live one is outside the window", () => {
+    // The replay window is bounded (ten pages of 500 events): the gate the
+    // snapshot names (seq 900) was never loaded, while an older gate of the
+    // same type sits in the window and was answered. Matching by type alone
+    // rendered that old row as the live card and dropped the snapshot card.
+    const events = [
+      ev(1, "stage", { node: "prepare_params" }, T0),
+      ev(3, "hitl_pending", { type: "params", content: { threads: 2 } }, T0),
+      ev(4, "hitl_resolved", { decision: "approve" }, T0),
+    ];
+    const live: Pending = { type: "params", content: { threads: 8 }, created_at: T2 };
+    const items = buildTranscript(events, foldEvents(events, live, 1000), {
+      status: "waiting_hitl",
+    });
+
+    expect(types(items)).toEqual(["stage", "stage", "hitl"]);
+    // The old gate stays a settled row, in its place.
+    expect(group(items, 1).statusLabel).toBe("готово");
+    expect(group(items, 1).steps.map((step) => step.kind)).toEqual([
+      "hitl_pending",
+      "hitl_resolved",
+    ]);
+    // The live gate is the snapshot card, appended at the end.
+    const last = items.at(-1);
+    expect(last).toMatchObject({ type: "hitl", id: "hitl-pending", gateType: "params" });
+    expect(last?.type === "hitl" ? last.pending : null).toEqual(live);
+  });
+
+  it("treats a same-type gate older than the snapshot as answered", () => {
+    // No hitl_resolved survived the window (a path cleared the row without
+    // publishing one): the snapshot row is newer than the event, so it is a
+    // different gate and the journal row is history.
+    const events = [ev(2, "hitl_pending", { type: "params", content: {} }, T0)];
+    const live: Pending = { type: "params", content: { threads: 8 }, created_at: T2 };
+    const items = buildTranscript(events, foldEvents(events, live, 1000), {
+      status: "waiting_hitl",
+    });
+
+    expect(types(items)).toEqual(["stage", "hitl"]);
+    expect(items.at(-1)).toMatchObject({ type: "hitl", id: "hitl-pending", gateType: "params" });
+  });
 });
 
 describe("buildTranscript — completion", () => {

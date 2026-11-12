@@ -557,25 +557,64 @@ function graphLabel(fold: FoldResult, node: string | null, fallback: string): st
 }
 
 /**
+ * The gate events a later `hitl_resolved` already answered.
+ *
+ * The render loop learns this too, but only while drawing: the live gate has to
+ * be told apart from the answered ones before any row is built.
+ */
+function answeredGateKeys(events: readonly SessionEvent[]): Set<string> {
+  const answered = new Set<string>();
+  let open: string | null = null;
+  events.forEach((event, index) => {
+    if (event.kind === "hitl_pending") {
+      open = seqKeyOf(event, index);
+    } else if (event.kind === "hitl_resolved" && open !== null) {
+      answered.add(open);
+      open = null;
+    }
+  });
+  return answered;
+}
+
+/**
  * The journal event that produced the current pending gate, if any.
  *
  * The gate from the server snapshot wins; the matching `hitl_pending` event is
  * only used to place the card in the timeline. Resolved gates keep their event
  * row, so the transcript still reads chronologically.
+ *
+ * A gate of the pending type is not necessarily the pending one: the replay
+ * window is bounded (ten pages of 500 events), so the snapshot may name a gate
+ * that was never loaded while an older gate of the same type is in the window.
+ * An answered gate, or one the snapshot row postdates, is history — matching by
+ * type alone put a dead card in the middle of the timeline and dropped the
+ * card the human had to act on.
  */
-function activeGateKey(events: readonly SessionEvent[], pending: Pending | null): string | null {
+function activeGateKey(
+  events: readonly SessionEvent[],
+  pending: Pending | null,
+  answered: ReadonlySet<string>,
+): string | null {
   if (!pending) return null;
   // The snapshot does not carry the journal seq, and its created_at is a
   // separate clock read from the event timestamp: matching by time was a
   // millisecond race that could render the active gate twice. The last gate of
-  // the pending type is the one still open.
-  let found: string | null = null;
-  events.forEach((event, index) => {
-    if (event.kind !== "hitl_pending") return;
+  // the pending type is the candidate; the checks below tell whether it can be
+  // the pending one at all.
+  const pendingAt = parseTime(pending.created_at);
+  let found: { key: string; at: number | null } | null = null;
+  for (const [index, event] of events.entries()) {
+    if (event.kind !== "hitl_pending") continue;
     const payload = event.payload ?? {};
-    if (str(payload.type) === pending.type) found = seqKeyOf(event, index);
-  });
-  return found;
+    if (str(payload.type) !== pending.type) continue;
+    found = { key: seqKeyOf(event, index), at: parseTime(event.created_at) };
+  }
+  if (found === null) return null;
+  if (answered.has(found.key)) return null;
+  // The pending row is written before its event is published, so a row newer
+  // than the event cannot belong to it: it is a later gate of the same type.
+  if (pendingAt !== null && found.at !== null && pendingAt > found.at) return null;
+  return found.key;
 }
 
 function completionStatus(
@@ -662,7 +701,7 @@ export function buildTranscript(
   const builder: Builder = { blocks: [], points: [], seen: new Set<string>() };
   const task = str(session?.task_text);
   const items: TranscriptItem[] = [];
-  const gateKey = activeGateKey(events, fold.pending);
+  const gateKey = activeGateKey(events, fold.pending, answeredGateKeys(events));
   const tailTime = parseTime(session?.updated_at);
   let open: StageGroupItem | null = null;
   let openAgent: AgentItem | null = null;
