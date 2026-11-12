@@ -240,6 +240,21 @@ def test_inbox_clear_can_target_one_session(pilot_app) -> None:
     assert [row["session_id"] for row in remaining] == [second]
 
 
+def test_delete_session_drops_its_inbox_notices(pilot_app) -> None:
+    """A deleted run must not leave notices that wake the badge but are invisible."""
+    app, _ = pilot_app
+    client = TestClient(app)
+    session_id = client.post("/sessions", json={"task_text": "gone"}).json()["session_id"]
+    app.state.store.update_status(session_id, "done")
+    app.state.store.add_notification(session_id, "job_done", {"job_id": "j1"})
+    assert client.get("/inbox").json()["notices"] == 1
+
+    assert app.state.store.delete_session(session_id) is True
+
+    assert client.get("/inbox").json()["items"] == []
+    assert app.state.store.notifications_after(0) == []
+
+
 def test_reject_publishes_hitl_resolved(pilot_app, monkeypatch) -> None:
     """A rejection must wake the global inbox stream, not only clear the row."""
     app, _ = pilot_app

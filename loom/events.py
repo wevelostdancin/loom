@@ -30,7 +30,9 @@ from loom.store import SessionStore
 __all__ = ["EventBus", "Replay", "format_sse"]
 
 #: Event kinds published on the bus (§8). ``verdict``/``report`` payloads are
-#: stubs until WP5/WP6 land; the kinds are reserved now.
+#: stubs until WP5/WP6 land; the kinds are reserved now. The synthetic
+#: ``notification`` kind is never stored: the global stream emits it for a
+#: notifications row so the badge wakes without a journal event.
 EVENT_KINDS = (
     "stage",
     "agent_step",
@@ -260,9 +262,13 @@ class EventBus:
         arrive within one poll interval.
         """
         should_stop = stop or (lambda: False)
-        q = self.subscribe_all()
+        # The cursors must be read BEFORE subscribing: an event written between
+        # the subscription and the cursor read is in neither the queue nor the
+        # cursor's future, so it would never be delivered.
         last_rowid = self._store.max_event_rowid()
         last_notification_id = self._store.max_notification_id()
+        last_cursor = self._store.event_row_identity(last_rowid) if last_rowid else None
+        q = self.subscribe_all()
         last_seq: dict[str, int] = {}
         last_heartbeat = time.monotonic()
         try:
@@ -279,8 +285,20 @@ class EventBus:
                         yield event
                         delivered = True
                 # Other processes (worker) publish into the same store.
-                for row in self._store.inbox_events_after(last_rowid, self.INBOX_KINDS):
-                    last_rowid = max(last_rowid, int(row["event_rowid"]))
+                rows = self._store.inbox_events_after(last_rowid, self.INBOX_KINDS)
+                if (
+                    not rows
+                    and last_cursor is not None
+                    and self._store.event_row_identity(last_rowid) != last_cursor
+                ):
+                    # A deleted session rewinds the rowid and the next insert
+                    # reuses it: restart from the beginning and let the
+                    # per-session seq filter drop what was already delivered.
+                    last_rowid, last_cursor = 0, None
+                    rows = self._store.inbox_events_after(0, self.INBOX_KINDS)
+                for row in rows:
+                    last_rowid = int(row["event_rowid"])
+                    last_cursor = (str(row["session_id"]), int(row["seq"]))
                     session_id = str(row["session_id"])
                     seq = int(row["seq"])
                     if seq <= last_seq.get(session_id, 0):

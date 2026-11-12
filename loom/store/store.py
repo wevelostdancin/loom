@@ -1382,7 +1382,7 @@ class SessionStore:
         finishes in another process.
         """
         rows = self._query(
-            "SELECT id, session_id, kind, content, created_at FROM notifications"
+            "SELECT id, session_id, kind, created_at FROM notifications"
             " WHERE id > ? ORDER BY id ASC LIMIT ?",
             (int(notification_id), int(limit)),
         )
@@ -1731,13 +1731,29 @@ class SessionStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def list_audit(self, *, limit: int = 100, session_id: str | None = None) -> list[dict]:
-        """Newest audit rows, optionally for one session."""
+    def list_audit(
+        self,
+        *,
+        limit: int = 100,
+        session_id: str | None = None,
+        before_id: int | None = None,
+    ) -> list[dict]:
+        """Newest audit rows, optionally for one session.
+
+        ``before_id`` pages backwards through the journal: pass the ``id`` of
+        the last row of the previous page.
+        """
         query = "SELECT * FROM audit"
         params: tuple = ()
+        clauses: list[str] = []
         if session_id is not None:
-            query += " WHERE session_id = ?"
-            params = (session_id,)
+            clauses.append("session_id = ?")
+            params += (session_id,)
+        if before_id is not None:
+            clauses.append("id < ?")
+            params += (int(before_id),)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY id DESC LIMIT ?"
         with self._lock:
             rows = self._conn.execute(query, (*params, limit)).fetchall()
@@ -1774,6 +1790,7 @@ class SessionStore:
                     "runs",
                     "plans",
                     "execution_leases",
+                    "notifications",
                 ):
                     self._conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
                 cursor = self._conn.execute(
@@ -2268,11 +2285,25 @@ class SessionStore:
 
         ``seq`` is per session, so the inbox stream needs a cross-session
         cursor; SQLite's implicit rowid is that cursor and survives restarts.
+        A DELETE rewinds it (SQLite reuses the highest rowid), so the stream
+        keeps :meth:`event_row_identity` next to it to notice the rewind.
         """
         with self._lock:
             row = self._conn.execute("SELECT MAX(rowid) AS last FROM events").fetchone()
         last = row["last"] if row is not None else None
         return int(last or 0)
+
+    def event_row_identity(self, rowid: int) -> tuple[str, int] | None:
+        """The event a cursor rowid points at, or None when that row is gone.
+
+        ``(session_id, seq)`` identifies the row across a rowid reuse: after a
+        tail delete the next insert takes the deleted rowid, and the cursor is
+        stale even though ``rowid = ?`` still matches a row.
+        """
+        rows = self._query("SELECT session_id, seq FROM events WHERE rowid = ?", (int(rowid),))
+        if not rows:
+            return None
+        return str(rows[0]["session_id"]), int(rows[0]["seq"])
 
     def inbox_events_after(
         self, rowid: int, kinds: Collection[str], *, limit: int = 256
