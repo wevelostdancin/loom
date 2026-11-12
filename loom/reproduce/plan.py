@@ -301,7 +301,7 @@ def build_plan(
                 "pipeline",
                 False,
                 "analysis.pipeline is null: a paper reproduction must name its pipeline "
-                "(pipeline auto-choice is for demos, not for reproducing a specific article)",
+                "(pipeline auto-choice is for exploration, not for reproducing a specific article)",
             )
         )
     else:

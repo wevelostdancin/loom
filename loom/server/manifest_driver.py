@@ -336,7 +336,7 @@ class ManifestMixin(_RunnerBase):
         analysis = _resolve_manifest_inputs(analysis, manifest_dir)
         registry_path = self.config.registry_path
         if manifest_dir:
-            # A self-contained bundle may carry its own registry (the demo
+            # A self-contained bundle may carry its own registry (the test
             # fixture does); the global registry remains the fallback.
             local_registry = Path(manifest_dir) / "registry"
             if local_registry.is_dir():
@@ -371,7 +371,7 @@ class ManifestMixin(_RunnerBase):
         """The reference registry this session resolves against.
 
         A manifest bundle that ships references.yaml next to its registry wins
-        over the deployment-wide file: the synthetic demo and a paper bundle
+        over the deployment-wide file: the synthetic fixture and a paper bundle
         carry their own identities, and a selector must not resolve to a
         different entry that happens to share organism/assembly.
         """
@@ -387,7 +387,7 @@ class ManifestMixin(_RunnerBase):
     ) -> ReferenceEntry | None:
         """Resolve the reference, preferring a references.yaml next to the manifest.
 
-        A self-contained manifest directory (the synthetic demo, a paper
+        A self-contained manifest directory (the synthetic fixture, a paper
         bundle) ships its own reference registry; the global one remains the
         fallback, so existing deployments are unchanged.
         """
@@ -457,7 +457,7 @@ class ManifestMixin(_RunnerBase):
             str(root)
             for root in (
                 data_dir,
-                # A manifest (paper/demo) resolves its inputs and reference
+                # A manifest (paper/fixture) resolves its inputs and reference
                 # under its own directory; those files are legitimate plan
                 # inputs even when the session has no data_dir.
                 session.get("manifest_dir"),

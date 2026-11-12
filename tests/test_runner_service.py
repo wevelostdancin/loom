@@ -75,7 +75,7 @@ class FakeRunner(FakeStepRunner):
 def test_plan_service_treats_manifest_dir_as_a_read_root(tmp_path) -> None:
     """A manifest's data/reference files are readable plan inputs.
 
-    The synthetic demo lives outside the session data dir, so its reference and
+    The synthetic fixture lives outside the session data dir, so its reference and
     samplesheet are absolute paths under the manifest directory. Compiling such
     a plan must not reject them as "outside the workspace and read roots".
     """

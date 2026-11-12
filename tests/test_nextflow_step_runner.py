@@ -206,7 +206,7 @@ def test_a_step_launches_in_its_attempt_work_dir(tmp_path: Path, monkeypatch) ->
 
 
 def test_a_manifest_profile_overrides_the_deployment_default(tmp_path: Path, monkeypatch) -> None:
-    """The demo fixture pins profile=local: it must not inherit docker."""
+    """The synthetic fixture pins profile=local: it must not inherit docker."""
     seen: list[dict] = []
     monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
     runner = NextflowStepRunner(

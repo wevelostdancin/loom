@@ -61,7 +61,7 @@ services:
       # Pilot: the browser may browse only mounted roots; never a host path.
       - LOOM_DATA_ROOTS=/data
       - LOOM_ACTOR=${LOOM_ACTOR:-pilot}
-      # Agent runtime (docs/agent-auto.md §4): the paste-a-task demo runs the
+      # Agent runtime (docs/agent-auto.md §4): the paste-a-task flow runs the
       # tool loop in auto mode; the API process needs the same flags as the
       # worker because either may dispatch the session. The defaults in code
       # stay OFF (tests depend on it).
@@ -78,9 +78,6 @@ services:
       - MAMBA_ROOT_PREFIX=/data/mamba
     volumes:
       - loom-data:/data
-      # Read-only synthetic FASTQ of the live demo (LOOM_DATA_ROOTS=/data makes
-      # it selectable in the UI; the agent may read it but never write it).
-      - ./examples/synthetic-fastq:/data/synthetic-fastq:ro
       # On-demand drafts are written into the registry: keep it on a shared
       # volume so the operator's approval survives a container restart and the
       # separate worker can execute a pipeline the API just approved.
@@ -135,8 +132,6 @@ services:
       - MAMBA_ROOT_PREFIX=/data/mamba
     volumes:
       - loom-data:/data
-      # Read-only synthetic FASTQ of the live demo (see the api service).
-      - ./examples/synthetic-fastq:/data/synthetic-fastq:ro
       - loom-pipelines:/app/pipelines
       - /var/run/docker.sock:/var/run/docker.sock  # dev host only, see api
     group_add: [ "0" ]  # the socket is root:root 0660 inside the container, see api
