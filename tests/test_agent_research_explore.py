@@ -257,7 +257,9 @@ def test_child_attaches_corpus_before_returning_synthesis(tmp_path: Path) -> Non
         result = tools.run({"task": "read the paper", "mode": "research"})
 
         assert result.ok
-        assert result.output.startswith("synthesis: suberin induction")
+        # The continuation note leads the text (a bounded observation keeps its
+        # head); the synthesis itself must still be there.
+        assert "synthesis: suberin induction" in result.output
         claims = [entity for entity in corpus.by_session("s1") if entity.kind == "claim"]
         assert len(claims) == 1
         assert claims[0].payload["paper_id"] == paper_id

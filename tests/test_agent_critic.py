@@ -80,8 +80,9 @@ def test_a_critic_returns_its_verdict_and_records_the_review() -> None:
     assert "VERDICT: weak" in result.output
     assert result.data["mode"] == "critic"
     # The recorded review is the child's answer, not the continuation note the
-    # model sees appended to it.
-    assert result.output.startswith(reviews[0])
+    # model sees in front of it (the note leads so a truncation cannot drop it).
+    assert reviews[0] in result.output
+    assert result.output.startswith("[delegate_id:")
     assert result.data["delegate_id"] in result.output
 
 

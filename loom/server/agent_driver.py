@@ -582,9 +582,12 @@ class AgentMixin(_RunnerBase):
             except Exception:
                 logger.exception("session %s: research cost accounting failed", session_id)
 
-        def research_model() -> Any:
+        def research_model(model_name: str | None = None) -> Any:
+            """The child model, or the fallback model of that name (spec §2.3)."""
             from loom.llm.factory import get_llm
 
+            if model_name:
+                return get_llm(model=model_name, config=self.config)
             return self._injected_llm or get_llm(config=self.config)
 
         def research_cost(usage: Mapping[str, Any] | None) -> float:
@@ -661,6 +664,37 @@ class AgentMixin(_RunnerBase):
             temporary.replace(path)
             return path.relative_to(workspace).as_posix()
 
+        def journal_child(row: Mapping[str, Any]) -> None:
+            """One delegated step in the same decisions journal as this session.
+
+            The child loop runs its own run_loop (audit B3): without the journal
+            seam its NETWORK calls left no row in decisions and the operator
+            could not audit what the delegation actually read. Events are not
+            published -- the child's traffic stays out of the parent's live
+            chain, only the durable journal records it.
+            """
+            try:
+                self.store.record_decision(
+                    session_id,
+                    kind=str(row.get("kind") or "tool_call"),
+                    tool=row.get("tool") if isinstance(row.get("tool"), str) else None,
+                    action=str(row.get("action") or ""),
+                    rationale=str(row.get("rationale") or ""),
+                    outcome=str(row.get("outcome") or "ok"),
+                )
+            except Exception:
+                logger.exception("session %s: a delegated step was not journaled", session_id)
+
+        # The child's compaction summary, built on its first compaction: a
+        # delegation that never compacts costs no second model client.
+        summaries: dict[str, Callable[[str], str]] = {}
+
+        def child_summarize(text: str) -> str:
+            summarize = summaries.get("fn")
+            if summarize is None:
+                summarize = summaries["fn"] = self._summarizer(research_usage)
+            return summarize(text)
+
         DelegateTool(
             parent=registry,
             recon_factory=subagent_decider,
@@ -693,6 +727,26 @@ class AgentMixin(_RunnerBase):
             allow_compute=hitl.name == "free",
             # Every delegation stops with the session.
             should_stop=lambda: self._is_cancelled(session_id),
+            # A delegated step is auditable and gated like the parent's own
+            # (audit B3): the child writes into the same decisions journal, and
+            # the session policy's deny floors apply to it too. The policy is
+            # built further down, so the tool reads it lazily; an ASK inside a
+            # child has no operator channel, and the loop answers the call as
+            # "requires approval, no channel" instead of running it (residual
+            # risk, documented in subagent.py).
+            journal=journal_child,
+            policy_source=lambda: policy,
+            # The preset's ladder, not DEFAULT_GUARDRAILS (audit B4): an Explore
+            # child was cut off at the smart thresholds long before its parent.
+            guardrails=hitl.guardrails,
+            # Compaction and the provider fallback chain of the parent (audit
+            # B5): a long sweep must not degrade to a deterministic summary, and
+            # a provider failure must not kill the child without a fallback.
+            summarizer=child_summarize,
+            fallback_models=tuple(
+                item.strip() for item in self.config.agent_model_fallback.split(",") if item.strip()
+            ),
+            fallback_factory=research_model,
         ).register(registry)
         pipeline_tools = PipelineTools(
             plan_service=plan_service,
@@ -1724,6 +1778,41 @@ class AgentMixin(_RunnerBase):
         self.store.set_fact(session_id, "agent_answer", {**payload, "resolved": True})
         return entries
 
+    def _summarizer(
+        self, on_usage: Callable[[Any], None], *, default_model: Any | None = None
+    ) -> Callable[[str], str]:
+        """The compaction summary call, shared by the parent and its children.
+
+        A delegated research child compacts its own transcript with this
+        session's settings; without this seam it had no summarizer and fell back
+        to the deterministic summary, which loses the facts a model-written one
+        keeps (audit B5). The compact model is built on the first compaction,
+        so a drive that never compacts costs no second client.
+        """
+        from loom.llm.factory import get_llm
+
+        models: list[Any] = [default_model] if default_model is not None else []
+
+        def summarize(text: str) -> str:
+            """Aux summary call: accounted like every other model call."""
+            if not models:
+                models.append(
+                    get_llm(model=self.config.agent_compact_model, config=self.config)
+                    if self.config.agent_compact_model
+                    else get_llm(config=self.config)
+                )
+            response = models[0].invoke(
+                [
+                    SystemMessage(content=_COMPACTION_PROMPT),
+                    HumanMessage(content=text),
+                ]
+            )
+            on_usage(getattr(response, "usage_metadata", None))
+            content = getattr(response, "content", "")
+            return content if isinstance(content, str) else str(content)
+
+        return summarize
+
     def _build_decider(
         self,
         session_id: str,
@@ -1775,23 +1864,10 @@ class AgentMixin(_RunnerBase):
             except Exception:
                 logger.exception("session %s: agent cost accounting failed", session_id)
 
-        summary_model = (
-            get_llm(model=self.config.agent_compact_model, config=self.config)
-            if self.config.agent_compact_model
-            else model
-        )
-
-        def summarize(text: str) -> str:
-            """Aux summary call: accounted like every other model call."""
-            response = summary_model.invoke(
-                [
-                    SystemMessage(content=_COMPACTION_PROMPT),
-                    HumanMessage(content=text),
-                ]
-            )
-            on_usage(getattr(response, "usage_metadata", None))
-            content = getattr(response, "content", "")
-            return content if isinstance(content, str) else str(content)
+        # One compaction seam for the parent and the delegated children: the
+        # parent reuses the model it already built, a child gets the same
+        # summary call instead of the deterministic fallback (audit B5).
+        summarize = self._summarizer(on_usage, default_model=model)
 
         # The parent drives from its durable transcript; a delegated run brings
         # its own history and never writes into the session transcript.

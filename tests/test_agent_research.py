@@ -70,8 +70,10 @@ def test_research_returns_the_child_synthesis_and_hides_mutating_tools() -> None
 
     assert result.ok
     # The synthesis plus the continuation id the model needs (data is a
-    # journal fact, the provider only reads output/error).
-    assert result.output.startswith("synthesis: x")
+    # journal fact, the provider only reads output/error). The id leads the
+    # text: a bounded observation keeps the head and would drop a trailing note.
+    assert "synthesis: x" in result.output
+    assert result.output.startswith("[delegate_id:")
     assert result.data["delegate_id"] in result.output
     assert result.data["steps"] == 2
     assert result.data["mode"] == "research"

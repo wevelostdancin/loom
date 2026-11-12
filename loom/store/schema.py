@@ -205,6 +205,10 @@ FACT_KINDS = frozenset(
         # The per-session skill overrides ("on"/"off" names) written by the
         # project toggles in the skills catalog (docs/skills-uploads-spec.md §A).
         "skills_policy",
+        # The saved transcripts of delegated children (loom.agent.subagent),
+        # so delegate(continue_id=...) can resume one. Bounded in subagent.py:
+        # three transcripts, each capped by entry count and serialized size.
+        "delegate_histories",
     }
 )
 
