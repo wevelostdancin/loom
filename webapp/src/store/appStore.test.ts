@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { SessionDetail } from "../api/types";
+import type { InboxItem, SessionDetail } from "../api/types";
 import { EXPLORE_TAB_KEYS } from "../lib/mode";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -59,7 +59,18 @@ describe("nextPendingSeed", () => {
 
   it("clears a resolved gate when the graph moves on", async () => {
     const { nextPendingSeed } = await import("./appStore");
-    for (const kind of ["stage", "agent_step", "done", "error"]) {
+    // A settled message, a tool launch and a warning are progress too: a gate
+    // that was resolved elsewhere must not leave its card behind them.
+    for (const kind of [
+      "stage",
+      "agent_step",
+      "done",
+      "error",
+      "assistant",
+      "tool_started",
+      "warning",
+      "hitl_resolved",
+    ]) {
       expect(nextPendingSeed(gate, kind)).toBeNull();
     }
   });
@@ -904,6 +915,9 @@ describe("goal bar (появление / исчезновение)", () => {
           return json({ ...goal, rounds: goalCalls });
         }
         if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/state")) {
+          return json({ session_id: "A", status: "done", last_seq: 2, event_count: 1 });
+        }
         if (url.endsWith("/sessions/A")) {
           detailCalls += 1;
           return json(detail("A", detailCalls === 1 ? "running" : "done"));
@@ -1521,5 +1535,319 @@ describe("explore session panes (spec §4.2)", () => {
     await actions.setTab("cost");
 
     expect(getState().tab).toBe("transcript");
+  });
+});
+
+describe("gate status and lifecycle (C1)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  /** An SSE body the test feeds frame by frame. */
+  function liveStream(): {
+    body: ReadableStream<Uint8Array>;
+    push: (id: number, kind: string, payload: Record<string, unknown>) => void;
+  } {
+    const encoder = new TextEncoder();
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const body = new ReadableStream<Uint8Array>({
+      start(next) {
+        controller = next;
+      },
+    });
+    return {
+      body,
+      push: (id, kind, payload) => {
+        controller?.enqueue(
+          encoder.encode(`id: ${id}\nevent: ${kind}\ndata: ${JSON.stringify(payload)}\n\n`),
+        );
+      },
+    };
+  }
+
+  async function until(predicate: () => boolean): Promise<void> {
+    const deadline = Date.now() + 1000;
+    while (!predicate() && Date.now() < deadline) await sleep(10);
+  }
+
+  it("keeps an explicit no-gate decision for every frame", async () => {
+    const { nextPendingSeed } = await import("./appStore");
+    for (const kind of [
+      "pipeline_progress",
+      "intervention",
+      "verdict",
+      "assistant",
+      "tool_started",
+      "warning",
+      "hitl_resolved",
+      "stage",
+      "agent_step",
+    ]) {
+      expect(nextPendingSeed(null, kind)).toBeNull();
+    }
+  });
+
+  it("returns the session to running after the gate is resolved", async () => {
+    const { actions, getState } = await import("./appStore");
+    const stream = liveStream();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events")) {
+          return new Response(stream.body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/state")) {
+          return json({ session_id: "A", status: "running", last_seq: 0, event_count: 0 });
+        }
+        if (url.endsWith("/sessions/A")) return json(detail("A", "running"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.openSession("A");
+    stream.push(1, "hitl_pending", { type: "manual_review" });
+    await until(() => getState().current?.session.status === "waiting_hitl");
+    expect(getState().fold?.pending?.type).toBe("manual_review");
+
+    stream.push(2, "hitl_resolved", { decision: "approve" });
+    await until(() => getState().current?.session.status === "running");
+    expect(getState().current?.session.status).toBe("running");
+    expect(getState().fold?.pending).toBeNull();
+
+    // A warning is progress too: it must not leave the card behind.
+    stream.push(3, "hitl_pending", { type: "qc_gate" });
+    await until(() => getState().fold?.pending?.type === "qc_gate");
+    stream.push(4, "warning", { code: "lost_exit_code" });
+    await until(() => getState().fold?.pending === null);
+    expect(getState().fold?.pending).toBeNull();
+    expect(getState().current?.session.status).toBe("running");
+    actions.resetSession();
+  });
+
+  it("takes the status from the state endpoint", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/state")) {
+          return json({
+            session_id: "A",
+            status: "running",
+            last_seq: 0,
+            event_count: 0,
+            pending: null,
+          });
+        }
+        return json(detail("A", "waiting_hitl"));
+      }),
+    );
+
+    await actions.openSession("A");
+    await actions.refreshState();
+
+    expect(getState().current?.session.status).toBe("running");
+    actions.resetSession();
+  });
+
+  it("follows a done session that has an active goal", async () => {
+    const { actions, getState } = await import("./appStore");
+    const stream = liveStream();
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.includes("/events")) {
+          return new Response(stream.body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) {
+          return json({ id: "g", objective: "цель", phase: "active", rounds: 1, max_rounds: 8 });
+        }
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/state")) {
+          return json({ session_id: "A", status: "done", last_seq: 0, event_count: 0 });
+        }
+        return json(detail("A", "done"));
+      }),
+    );
+
+    await actions.openSession("A");
+    await until(() => getState().connected);
+
+    expect(calls.some((url) => url.includes("/events"))).toBe(true);
+    actions.resetSession();
+  });
+
+  it("verifies a done snapshot against the state endpoint before going quiet", async () => {
+    const { actions, getState } = await import("./appStore");
+    const stream = liveStream();
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.includes("/events")) {
+          return new Response(stream.body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/state")) {
+          return json({ session_id: "A", status: "running", last_seq: 0, event_count: 0 });
+        }
+        return json(detail("A", "done"));
+      }),
+    );
+
+    await actions.openSession("A");
+    await until(() => getState().connected);
+
+    expect(getState().current?.session.status).toBe("running");
+    expect(calls.some((url) => url.includes("/events"))).toBe(true);
+    actions.resetSession();
+  });
+});
+
+describe("inbox refresh and optimistic dismiss (C1-7)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function notice(id: number, sessionId = `S${id}`): InboxItem {
+    return {
+      session_id: sessionId,
+      status: "done",
+      mode: "explore",
+      task_text: `task ${id}`,
+      actor: null,
+      pending_type: null,
+      notification_id: id,
+      interaction_type: null,
+      content: null,
+      waiting_since: null,
+      age_hours: 0,
+    };
+  }
+
+  const ids = (items: InboxItem[]) => items.map((item) => item.notification_id ?? item.session_id);
+
+  it("drops a stale inbox response that lands after a dismiss", async () => {
+    const { actions, getState } = await import("./appStore");
+    const pending: { release?: (response: Response) => void } = {};
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        if (url.endsWith("/inbox")) {
+          calls += 1;
+          if (calls === 1) {
+            return Promise.resolve(json({ items: [notice(1), notice(2)], waiting: 0 }));
+          }
+          if (calls === 2) {
+            // The slow, stale read: it started before the dismiss.
+            return new Promise<Response>((resolve) => {
+              pending.release = resolve;
+            });
+          }
+          return Promise.resolve(json({ items: [notice(2)], waiting: 0 }));
+        }
+        if (url.includes("/notifications/1/dismiss")) return Promise.resolve(json({ ok: true }));
+        return Promise.resolve(json({}));
+      }),
+    );
+
+    await actions.refreshInbox();
+    expect(ids(getState().inbox)).toEqual([1, 2]);
+
+    const stale = actions.refreshInbox();
+    await actions.dismissNotification(1);
+    expect(ids(getState().inbox)).toEqual([2]);
+
+    pending.release?.(json({ items: [notice(1), notice(2)], waiting: 0 }));
+    await stale;
+    await sleep(20);
+
+    // The older answer was discarded; the follow-up read is authoritative.
+    expect(ids(getState().inbox)).toEqual([2]);
+  });
+
+  it("coalesces concurrent refreshes into one request", async () => {
+    const { actions } = await import("./appStore");
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (String(input).endsWith("/inbox")) {
+          calls += 1;
+          await sleep(10);
+          return json({ items: [notice(1)], waiting: 0 });
+        }
+        return json({});
+      }),
+    );
+
+    await Promise.all([actions.refreshInbox(), actions.refreshInbox(), actions.refreshInbox()]);
+
+    expect(calls).toBe(1);
+  });
+
+  it("clears only the requested session's notices", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.endsWith("/inbox")) {
+          const decision: InboxItem = { ...notice(9, "S1"), notification_id: null };
+          return json({ items: [notice(1, "S1"), notice(2, "S2"), decision], waiting: 1 });
+        }
+        return json({ ok: true });
+      }),
+    );
+
+    await actions.refreshInbox();
+    await actions.clearNotifications("S1");
+
+    // The other session's notice and the decision row (no notification id) stay.
+    expect(ids(getState().inbox)).toEqual([2, "S1"]);
   });
 });

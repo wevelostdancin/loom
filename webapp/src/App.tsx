@@ -218,11 +218,26 @@ export function App() {
   // does not have /events/global yet.
   useEffect(() => {
     if (!unlocked) return;
-    const stop = streamGlobal(() => void actions.refreshInbox());
-    const timer = window.setInterval(() => void actions.refreshInbox(), 60_000);
+    // A burst of frames (a gate resolving across sessions) used to fire one
+    // inbox request per frame; throttle to one refresh per 500 ms and let the
+    // store's in-flight guard drop the duplicates.
+    let timer: number | null = null;
+    let last = 0;
+    const refresh = (): void => {
+      if (timer !== null) return;
+      const wait = Math.max(0, 500 - (Date.now() - last));
+      timer = window.setTimeout(() => {
+        timer = null;
+        last = Date.now();
+        void actions.refreshInbox();
+      }, wait);
+    };
+    const stop = streamGlobal(refresh);
+    const poll = window.setInterval(() => void actions.refreshInbox(), 60_000);
     return () => {
       stop();
-      window.clearInterval(timer);
+      window.clearInterval(poll);
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [unlocked]);
 
@@ -299,8 +314,8 @@ export function App() {
   }, [overlay, state.sidebarOpen]);
 
   const fold = useMemo(
-    () => state.fold ?? foldEvents(state.events, state.current?.pending),
-    [state.fold, state.events, state.current?.pending],
+    () => state.fold ?? foldEvents(state.events, state.current?.pending, state.current?.last_seq),
+    [state.fold, state.events, state.current?.pending, state.current?.last_seq],
   );
 
   // The mission strip's live phase phrase: stage + plan step count.
