@@ -14,7 +14,7 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -135,6 +135,10 @@ class SessionStore:
         # connection queued behind the lock.
         self._readers = threading.local()
         self._reader_pool: list[sqlite3.Connection] = []
+        #: Connections the pool no longer owns but a thread may still cache.
+        #: Their owner closes them on the next reader() call: sqlite3 objects
+        #: are thread-affine, so an evictor cannot do it safely.
+        self._retired: set[sqlite3.Connection] = set()
         self._reader_lock = threading.Lock()
         # Reentrant: dependent stores (PlanStore/RunLedger) compose their writes
         # through write_transaction/locked, which re-enter the same lock.
@@ -206,14 +210,29 @@ class SessionStore:
         """
         existing = getattr(self._readers, "conn", None)
         if existing is not None:
-            return existing
+            with self._reader_lock:
+                dropped = existing in self._retired
+                self._retired.discard(existing)
+            if not dropped:
+                return existing
+            # The pool no longer owns this connection (evicted for a newer
+            # thread, or closed at shutdown). sqlite3 objects are thread-affine
+            # and closing one under a running query is not safe either, so the
+            # owner closes it here and opens a fresh one.
+            self._readers.conn = None
+            with suppress(sqlite3.Error):
+                existing.close()
         if self._path == ":memory:" or not self._wal:
             # Without WAL a reader takes the same lock the writer holds, so it
             # buys nothing and only adds a connection.
             return None
         try:
             uri = f"{Path(self._path).as_uri()}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+            # check_same_thread=False: close_readers() releases connections
+            # from the shutting-down thread. Only the owning thread uses it
+            # (the cache above is thread-local), and sqlite3 itself is built
+            # serialized, so the shared close is the only cross-thread call.
+            conn = sqlite3.connect(uri, uri=True, timeout=30.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only = ON")
         except (OSError, sqlite3.Error, ValueError):
@@ -224,9 +243,10 @@ class SessionStore:
             # Threads come and go (a StreamingResponse may run on a pooled
             # one): keep the newest few instead of one fd per thread ever seen.
             while len(self._reader_pool) > _MAX_READERS:
-                stale = self._reader_pool.pop(0)
-                with suppress(sqlite3.Error):
-                    stale.close()
+                # Retired, not closed: the evictor is another thread, and its
+                # close() would raise ProgrammingError while the owner keeps
+                # using (or caching) the connection.
+                self._retired.add(self._reader_pool.pop(0))
         return conn
 
     def close_readers(self) -> None:
@@ -236,7 +256,11 @@ class SessionStore:
         self._readers.conn = None
         with self._reader_lock:
             readers, self._reader_pool = self._reader_pool, []
-        for conn in readers:
+            # Retired rather than forgotten: another thread still caches its
+            # connection and must reopen instead of using the closed one.
+            self._retired.update(readers)
+            doomed = list(self._retired)
+        for conn in doomed:
             with suppress(sqlite3.Error):
                 conn.close()
 
@@ -1345,14 +1369,22 @@ class SessionStore:
             return int(cursor.lastrowid or 0)
 
     @_rollback_on_error
-    def dismiss_notification(self, notification_id: int) -> bool:
-        """Remove one Inbox notice; False when it was already dismissed."""
+    def dismiss_notification(self, notification_id: int) -> str | None:
+        """Remove one Inbox notice; return its session id, None when absent.
+
+        The session id is what the audit row needs: a dismissal is attributed
+        to the run whose notice it removed, not to no run at all. Read and
+        delete share one lock, so the row cannot change in between.
+        """
         with self._lock:
-            cursor = self._conn.execute(
-                "DELETE FROM notifications WHERE id = ?", (int(notification_id),)
-            )
+            row = self._conn.execute(
+                "SELECT session_id FROM notifications WHERE id = ?", (int(notification_id),)
+            ).fetchone()
+            if row is None:
+                return None
+            self._conn.execute("DELETE FROM notifications WHERE id = ?", (int(notification_id),))
             self._commit()
-        return int(cursor.rowcount or 0) > 0
+        return str(row["session_id"])
 
     @_rollback_on_error
     def clear_notifications(self, session_id: str | None = None) -> int:
@@ -2327,24 +2359,20 @@ class SessionStore:
             return None
         return str(rows[0]["session_id"]), int(rows[0]["seq"])
 
-    def inbox_events_after(
-        self, rowid: int, kinds: Collection[str], *, limit: int = 256
-    ) -> list[dict]:
-        """Inbox-worthy events inserted after ``rowid``, oldest first.
+    def events_after_rowid(self, rowid: int, *, limit: int = 256) -> list[dict]:
+        """One bounded page of events inserted after ``rowid``, oldest first.
 
         The global SSE stream used to be in-process only, so an event published
         by the worker never woke the API's badge. This query is the shared
-        cursor both processes see.
+        cursor both processes see. The page is deliberately NOT filtered by
+        kind: ``kind IN (...)`` over a rowid range has no index and rescans
+        the whole tail on every poll, while the unfiltered page walks the rowid
+        index and lets the caller's cursor advance past rows it ignores.
         """
-        wanted = tuple(kinds)
-        if not wanted:
-            return []
-        placeholders = ", ".join("?" for _ in wanted)
         rows = self._query(
             "SELECT rowid AS event_rowid, session_id, seq, kind, payload, created_at"
-            f" FROM events WHERE rowid > ? AND kind IN ({placeholders})"
-            " ORDER BY rowid ASC LIMIT ?",
-            (int(rowid), *wanted, int(limit)),
+            " FROM events WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+            (int(rowid), int(limit)),
         )
         return [dict(row) for row in rows]
 

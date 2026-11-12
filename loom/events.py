@@ -285,7 +285,7 @@ class EventBus:
                         yield event
                         delivered = True
                 # Other processes (worker) publish into the same store.
-                rows = self._store.inbox_events_after(last_rowid, self.INBOX_KINDS)
+                rows = self._store.events_after_rowid(last_rowid)
                 if (
                     not rows
                     and last_cursor is not None
@@ -295,12 +295,21 @@ class EventBus:
                     # reuses it: restart from the beginning and let the
                     # per-session seq filter drop what was already delivered.
                     last_rowid, last_cursor = 0, None
-                    rows = self._store.inbox_events_after(0, self.INBOX_KINDS)
+                    rows = self._store.events_after_rowid(0)
                 for row in rows:
+                    # The page is unfiltered so the cursor moves past every row
+                    # read, including the ones the badge ignores (a kind filter
+                    # in SQL would rescan the tail on every poll). Skipping a
+                    # frame is harmless: the client refetches the inbox.
                     last_rowid = int(row["event_rowid"])
                     last_cursor = (str(row["session_id"]), int(row["seq"]))
+                    if str(row["kind"]) not in self.INBOX_KINDS:
+                        continue
                     session_id = str(row["session_id"])
                     seq = int(row["seq"])
+                    # A per-session seq is allocated at append and monotonic, so
+                    # an already-seen seq is a duplicate (a live frame the poll
+                    # re-read after a cursor reset), never a newer event.
                     if seq <= last_seq.get(session_id, 0):
                         continue
                     last_seq[session_id] = seq
