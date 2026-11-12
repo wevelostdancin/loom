@@ -304,7 +304,15 @@ function logTone(kind: string, payload: Record<string, unknown>): LogEntry["tone
   if (kind === "intervention") return "warn";
   // A warning is neither a success nor a failure: it is a fact worth reading.
   if (kind === "warning" || kind === "recovery_started" || kind === "recovery_hitl") return "warn";
-  if (kind === "verdict" || kind === "done" || kind === "hitl_resolved") return "success";
+  if (kind === "verdict" || kind === "done") return "success";
+  if (kind === "hitl_resolved") {
+    // A refusal is a decision, not a success: only an approval (or a resume)
+    // is a green row; reject/rewind/cancel keep their warning colour.
+    const decision = str(payload.decision);
+    return decision === "reject" || decision === "rewind" || decision === "cancel"
+      ? "warn"
+      : "success";
+  }
   if (kind === "pipeline_progress") {
     const status = str(payload.status);
     if (status === "failed" || status === "error") return "error";
@@ -325,6 +333,313 @@ export function settlesDraft(event: SessionEvent): boolean {
   return event.kind === "agent_step" && str((event.payload ?? {}).action) === "final";
 }
 
+/** Mutable fold state: replay and live frames run the same `foldStep` over it. */
+interface FoldState {
+  graph: GraphModel;
+  byId: Map<string, GraphNode>;
+  processes: Map<string, ProcessProgress>;
+  jobs: Map<string, JobRow>;
+  log: LogEntry[];
+  current: string | null;
+  eventPending: Pending | null;
+  verdict: Verdict | null;
+  error: string | null;
+  finished: boolean;
+  analysis: boolean | null;
+  // Old journals predate the done.analysis flag: infer an analysis from the
+  // events that only a pipeline run emits.
+  sawAnalysis: boolean;
+  progress: number | null;
+  chain: PlanChain | null;
+  plan: PlanStepRow[] | null;
+  answerDraft: string | null;
+}
+
+/** Folded log window; the result never needs a longer one. */
+const MAX_FOLD_LOG = 500;
+
+function emptyFoldState(): FoldState {
+  const graph = emptyGraph();
+  return {
+    graph,
+    byId: new Map(graph.nodes.map((node) => [node.id, node])),
+    processes: new Map(),
+    jobs: new Map(),
+    log: [],
+    current: null,
+    eventPending: null,
+    verdict: null,
+    error: null,
+    finished: false,
+    analysis: null,
+    sawAnalysis: false,
+    progress: null,
+    chain: null,
+    plan: null,
+    answerDraft: null,
+  };
+}
+
+function mark(state: FoldState, id: string, status: NodeStatus, detail?: string | null): void {
+  const node = state.byId.get(id);
+  if (!node) return;
+  node.status = status;
+  if (detail !== undefined) node.detail = detail;
+}
+
+/**
+ * Apply one journal event to the accumulator.
+ *
+ * This is the only fold implementation: a replay feeds a whole journal, a live
+ * connection feeds one read's worth of frames, and both produce the same view.
+ */
+function foldStep(state: FoldState, event: SessionEvent): void {
+  const payload = event.payload ?? {};
+  if (event.kind === "answer_delta") {
+    // Streaming chunks live only in the draft; the log records what settled.
+    const delta: AnswerDelta = {
+      text_delta: str(payload.text_delta) ?? "",
+    };
+    state.answerDraft = (state.answerDraft ?? "") + delta.text_delta;
+    return;
+  }
+  // The draft survives the rest of its turn — commentary and tool frames
+  // arrive while the model is still writing; only a settled answer ends it.
+  if (settlesDraft(event)) state.answerDraft = null;
+  // Background jobs (Task 6): bash(background=true) is the one thing that
+  // opens a row; a `job_done` record closes it. A closed stream keeps the
+  // last known state until the next replay — the jobs are process-local.
+  const closing = str(payload.action) === "job_done" || event.kind === "job_done";
+  const jobId = jobIdOf(payload);
+  const launch = str(payload.tool) === "bash" && argumentFlag(payload, "background");
+  if (jobId && (launch || closing)) {
+    const row = state.jobs.get(jobId) ?? {
+      id: jobId,
+      command: str(payload.command) ?? argument(payload, "command") ?? "",
+      status: "running" as JobStatus,
+      exitCode: null,
+    };
+    if (closing) {
+      const code = num(payload.exit_code);
+      row.exitCode = code;
+      row.status =
+        code !== null && code !== 0
+          ? "failed"
+          : str(payload.outcome) === "error"
+            ? "failed"
+            : "done";
+    }
+    state.jobs.set(jobId, row);
+  }
+  if (
+    event.kind === "stage" ||
+    event.kind === "pipeline_progress" ||
+    event.kind === "verdict" ||
+    event.kind === "intervention" ||
+    (event.kind === "agent_step" && ["run_plan", "read_run"].includes(str(payload.tool) ?? ""))
+  ) {
+    state.sawAnalysis = true;
+  }
+  switch (event.kind) {
+    case "stage":
+    case "agent_step": {
+      const node = str(payload.node);
+      if (!node) break;
+      if (state.current && state.current !== node) {
+        const previous = state.byId.get(state.current);
+        if (previous && previous.status === "running") previous.status = "done";
+      }
+      mark(state, node, "done");
+      state.current = node;
+      if (!state.finished) mark(state, node, "running");
+      break;
+    }
+    case "hitl_pending": {
+      const gate = GATE_NODES[str(payload.type) ?? ""] ?? "manual_review";
+      const interaction = str(payload.interaction_type);
+      state.eventPending = {
+        type: str(payload.type) ?? "manual_review",
+        interaction_type:
+          interaction === "choice" || interaction === "correction" || interaction === "approval"
+            ? interaction
+            : undefined,
+        content: payload.content ?? null,
+        created_at: event.created_at ?? null,
+      };
+      mark(state, gate, "waiting_hitl");
+      state.current = gate;
+      break;
+    }
+    case "hitl_resolved": {
+      // The gate is gone: a later frame without a new hitl_pending is proof
+      // it was answered, and the graph must stop claiming a human is needed.
+      state.eventPending = null;
+      for (const node of state.graph.nodes) {
+        if (node.status === "waiting_hitl") node.status = "done";
+      }
+      break;
+    }
+    case "plan_compiled": {
+      const steps = Array.isArray(payload.steps) ? payload.steps : [];
+      state.plan = steps
+        .filter(
+          (item): item is Record<string, unknown> => Boolean(item) && typeof item === "object",
+        )
+        .map((item) => ({
+          id: str(item.id) ?? "?",
+          pipeline: str(item.pipeline) ?? "",
+          kind: str(item.kind) ?? "pipeline",
+          needs: Array.isArray(item.needs) ? item.needs.map((need) => String(need)) : [],
+          status: "idle" as NodeStatus,
+        }));
+      break;
+    }
+    case "pipeline_progress": {
+      // S6a: a chain step reports the percent of the chain finished so far;
+      // a Nextflow trace row reports one process instead. Both are the same
+      // event kind, so the percent is read before the process check.
+      const percent = num(payload.percent);
+      const clamped = percent !== null ? Math.max(0, Math.min(100, Math.round(percent))) : null;
+      if (clamped !== null) state.progress = clamped;
+      // A PlanRun step report names the step: it moves the macro row.
+      const stepId = str(payload.step);
+      if (state.plan && stepId) {
+        const row = state.plan.find((item) => item.id === stepId);
+        const status = STEP_STATUS[str(payload.status) ?? ""];
+        if (row && status) row.status = status;
+      }
+      const name = str(payload.process);
+      if (!name) {
+        // The PlanRun shape: remember it for the mission strip's phase
+        // phrase («сборка · шаг 2/4») and plan bar.
+        state.chain = {
+          step: str(payload.step),
+          status: str(payload.status),
+          completed: num(payload.completed_steps),
+          total: num(payload.total_steps),
+          percent: clamped,
+        };
+        break;
+      }
+      const status = str(payload.status) ?? "running";
+      state.processes.set(name, {
+        process: name,
+        status,
+        tag: str(payload.tag),
+        cpu: num(payload.percent_cpu),
+        rss: num(payload.peak_rss),
+        elapsed: str(payload.elapsed),
+      });
+      const nodeStatus = PROCESS_STATUS[status] ?? "running";
+      if (!state.byId.has(name)) {
+        const node: GraphNode = {
+          id: name,
+          label: name,
+          kind: "subprocess",
+          status: nodeStatus,
+          layer: 6.5,
+          detail: str(payload.tag),
+        };
+        state.graph.nodes.push(node);
+        state.byId.set(name, node);
+      } else {
+        mark(state, name, nodeStatus, str(payload.tag));
+      }
+      break;
+    }
+    case "intervention":
+      break;
+    case "verdict": {
+      state.verdict = {
+        verdict: str(payload.verdict) ?? "unknown",
+        interventions_count: num(payload.interventions_count) ?? undefined,
+        created_at: event.created_at ?? null,
+      };
+      for (const node of state.graph.nodes) {
+        if (node.status === "running") node.status = "done";
+      }
+      break;
+    }
+    case "error": {
+      state.error = str(payload.error) ?? `exit code ${str(payload.exit_code) ?? "?"}`;
+      if (state.current) mark(state, state.current, "error", state.error);
+      break;
+    }
+    case "done": {
+      state.finished = true;
+      state.analysis = typeof payload.analysis === "boolean" ? payload.analysis : state.sawAnalysis;
+      for (const node of state.graph.nodes) {
+        if (node.status !== "idle" && node.status !== "error") node.status = "done";
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  if (event.kind !== "done") {
+    state.log.push({
+      seq: event.seq,
+      kind: event.kind,
+      text: logText(event),
+      at: event.created_at ?? null,
+      tone: logTone(event.kind, payload),
+    });
+  }
+}
+
+function renderFold(state: FoldState, pending: Pending | null | undefined): FoldResult {
+  // The server snapshot is authoritative: when it says "no gate", a gate
+  // event that predates the snapshot (or was resolved by a path that published
+  // no hitl_resolved) must not keep the graph in "waiting for a human".
+  if (pending === null) {
+    for (const node of state.graph.nodes) {
+      if (node.status === "waiting_hitl") node.status = "done";
+    }
+  }
+
+  return {
+    graph: { nodes: state.graph.nodes.map((node) => ({ ...node })) },
+    log: state.log.slice(-MAX_FOLD_LOG),
+    pending: pending !== undefined ? pending : state.eventPending,
+    verdict: state.verdict,
+    error: state.error,
+    processes: [...state.processes.values()],
+    jobs: [...state.jobs.values()].map((row) => ({ ...row })),
+    finished: state.finished,
+    analysis: state.analysis ?? state.sawAnalysis,
+    progress: state.progress,
+    chain: state.chain,
+    plan: state.plan ? state.plan.map((row) => ({ ...row })) : null,
+    answerDraft: state.answerDraft,
+  };
+}
+
+/**
+ * Resolve the server snapshot against the journal it describes.
+ *
+ * A snapshot fetched before the journal (its `last_seq` is older than the
+ * newest event) cannot demote a gate the journal already shows: opening a
+ * session fetches the detail first and the pages after it, so the gate event
+ * legitimately lands after the snapshot. Only a snapshot at least as new as the
+ * journal is authoritative about the gate.
+ */
+function snapshotPending(
+  events: readonly SessionEvent[],
+  pending: Pending | null | undefined,
+  snapshotSeq: number | undefined,
+): Pending | null | undefined {
+  if (pending === undefined || snapshotSeq === undefined) return pending;
+  const last = events.at(-1)?.seq ?? 0;
+  return last > snapshotSeq ? undefined : pending;
+}
+
+function applyEvents(state: FoldState, events: readonly SessionEvent[]): void {
+  for (const event of events) foldStep(state, event);
+  // The live stream is unbounded: keep the accumulator's log window bounded
+  // (the result is capped at 500 anyway).
+  if (state.log.length > MAX_FOLD_LOG * 2) state.log = state.log.slice(-MAX_FOLD_LOG);
+}
+
 /**
  * Fold events into UI state.
  *
@@ -338,252 +653,55 @@ export function settlesDraft(event: SessionEvent): boolean {
  *   `/state`). When supplied — even as ``null`` — it wins over the last
  *   `hitl_pending` event, which may already be resolved; omit it when no
  *   server snapshot is at hand and derive the gate from the journal.
+ * @param snapshotSeq `last_seq` of the snapshot that produced `pending`. When
+ *   the journal is newer than the snapshot, the journal owns the gate (the
+ *   snapshot predates the gate event and must not demote it).
  */
-export function foldEvents(events: readonly SessionEvent[], pending?: Pending | null): FoldResult {
-  const graph = emptyGraph();
-  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
-  const processes = new Map<string, ProcessProgress>();
-  const jobs = new Map<string, JobRow>();
-  const log: LogEntry[] = [];
-  let current: string | null = null;
-  let eventPending: Pending | null = null;
-  let verdict: Verdict | null = null;
-  let error: string | null = null;
-  let finished = false;
-  let analysis: boolean | null = null;
-  // Old journals predate the done.analysis flag: infer an analysis from the
-  // events that only a pipeline run emits.
-  let sawAnalysis = false;
-  let progress: number | null = null;
-  let chain: PlanChain | null = null;
-  let plan: PlanStepRow[] | null = null;
-  let answerDraft: string | null = null;
+export function foldEvents(
+  events: readonly SessionEvent[],
+  pending?: Pending | null,
+  snapshotSeq?: number,
+): FoldResult {
+  return foldJournal(events, pending, snapshotSeq).fold;
+}
 
-  const mark = (id: string, status: NodeStatus, detail?: string | null) => {
-    const node = byId.get(id);
-    if (!node) return;
-    node.status = status;
-    if (detail !== undefined) node.detail = detail;
+/**
+ * A fold that accepts live frames without replaying the journal.
+ *
+ * `fold` is the current view; `append` applies events that come after the last
+ * one folded and returns the new view. The accumulator keeps the graph, the
+ * job/process maps and the counters across batches, so a live frame costs the
+ * frame instead of a full re-fold of the window.
+ */
+export interface LiveFold {
+  /** Current folded view; replaced by every `append`. */
+  fold: FoldResult;
+  append(events: readonly SessionEvent[], pending?: Pending | null): FoldResult;
+}
+
+/**
+ * Build a fold for `events` and return it with an `append` for live frames.
+ *
+ * @param events Journal events in ascending `seq`.
+ * @param pending Server snapshot gate (see `foldEvents`).
+ * @param snapshotSeq `last_seq` of the snapshot that produced `pending`.
+ */
+export function foldJournal(
+  events: readonly SessionEvent[],
+  pending?: Pending | null,
+  snapshotSeq?: number,
+): LiveFold {
+  const state = emptyFoldState();
+  applyEvents(state, events);
+  const live: LiveFold = {
+    fold: renderFold(state, snapshotPending(events, pending, snapshotSeq)),
+    append(incoming, nextPending) {
+      applyEvents(state, incoming);
+      live.fold = renderFold(state, nextPending);
+      return live.fold;
+    },
   };
-
-  for (const event of events) {
-    const payload = event.payload ?? {};
-    if (event.kind === "answer_delta") {
-      // Streaming chunks live only in the draft; the log records what settled.
-      const delta: AnswerDelta = {
-        text_delta: str(payload.text_delta) ?? "",
-      };
-      answerDraft = (answerDraft ?? "") + delta.text_delta;
-      continue;
-    }
-    // The draft survives the rest of its turn — commentary and tool frames
-    // arrive while the model is still writing; only a settled answer ends it.
-    if (settlesDraft(event)) answerDraft = null;
-    // Background jobs (Task 6): bash(background=true) is the one thing that
-    // opens a row; a `job_done` record closes it. A closed stream keeps the
-    // last known state until the next replay — the jobs are process-local.
-    const closing = str(payload.action) === "job_done" || event.kind === "job_done";
-    const jobId = jobIdOf(payload);
-    const launch = str(payload.tool) === "bash" && argumentFlag(payload, "background");
-    if (jobId && (launch || closing)) {
-      const row = jobs.get(jobId) ?? {
-        id: jobId,
-        command: str(payload.command) ?? argument(payload, "command") ?? "",
-        status: "running" as JobStatus,
-        exitCode: null,
-      };
-      if (closing) {
-        const code = num(payload.exit_code);
-        row.exitCode = code;
-        row.status =
-          code !== null && code !== 0
-            ? "failed"
-            : str(payload.outcome) === "error"
-              ? "failed"
-              : "done";
-      }
-      jobs.set(jobId, row);
-    }
-    if (
-      event.kind === "stage" ||
-      event.kind === "pipeline_progress" ||
-      event.kind === "verdict" ||
-      event.kind === "intervention" ||
-      (event.kind === "agent_step" && ["run_plan", "read_run"].includes(str(payload.tool) ?? ""))
-    ) {
-      sawAnalysis = true;
-    }
-    switch (event.kind) {
-      case "stage":
-      case "agent_step": {
-        const node = str(payload.node);
-        if (!node) break;
-        if (current && current !== node) {
-          const previous = byId.get(current);
-          if (previous && previous.status === "running") previous.status = "done";
-        }
-        mark(node, "done");
-        current = node;
-        if (!finished) mark(node, "running");
-        break;
-      }
-      case "hitl_pending": {
-        const gate = GATE_NODES[str(payload.type) ?? ""] ?? "manual_review";
-        const interaction = str(payload.interaction_type);
-        eventPending = {
-          type: str(payload.type) ?? "manual_review",
-          interaction_type:
-            interaction === "choice" || interaction === "correction" || interaction === "approval"
-              ? interaction
-              : undefined,
-          content: payload.content ?? null,
-          created_at: event.created_at ?? null,
-        };
-        mark(gate, "waiting_hitl");
-        current = gate;
-        break;
-      }
-      case "hitl_resolved": {
-        // The gate is gone: a later frame without a new hitl_pending is proof
-        // it was answered, and the graph must stop claiming a human is needed.
-        eventPending = null;
-        for (const node of graph.nodes) {
-          if (node.status === "waiting_hitl") node.status = "done";
-        }
-        break;
-      }
-      case "plan_compiled": {
-        const steps = Array.isArray(payload.steps) ? payload.steps : [];
-        plan = steps
-          .filter(
-            (item): item is Record<string, unknown> => Boolean(item) && typeof item === "object",
-          )
-          .map((item) => ({
-            id: str(item.id) ?? "?",
-            pipeline: str(item.pipeline) ?? "",
-            kind: str(item.kind) ?? "pipeline",
-            needs: Array.isArray(item.needs) ? item.needs.map((need) => String(need)) : [],
-            status: "idle" as NodeStatus,
-          }));
-        break;
-      }
-      case "pipeline_progress": {
-        // S6a: a chain step reports the percent of the chain finished so far;
-        // a Nextflow trace row reports one process instead. Both are the same
-        // event kind, so the percent is read before the process check.
-        const percent = num(payload.percent);
-        const clamped = percent !== null ? Math.max(0, Math.min(100, Math.round(percent))) : null;
-        if (clamped !== null) progress = clamped;
-        // A PlanRun step report names the step: it moves the macro row.
-        const stepId = str(payload.step);
-        if (plan && stepId) {
-          const row = plan.find((item) => item.id === stepId);
-          const status = STEP_STATUS[str(payload.status) ?? ""];
-          if (row && status) row.status = status;
-        }
-        const name = str(payload.process);
-        if (!name) {
-          // The PlanRun shape: remember it for the mission strip's phase
-          // phrase («сборка · шаг 2/4») and plan bar.
-          chain = {
-            step: str(payload.step),
-            status: str(payload.status),
-            completed: num(payload.completed_steps),
-            total: num(payload.total_steps),
-            percent: clamped,
-          };
-          break;
-        }
-        const status = str(payload.status) ?? "running";
-        processes.set(name, {
-          process: name,
-          status,
-          tag: str(payload.tag),
-          cpu: num(payload.percent_cpu),
-          rss: num(payload.peak_rss),
-          elapsed: str(payload.elapsed),
-        });
-        const nodeStatus = PROCESS_STATUS[status] ?? "running";
-        if (!byId.has(name)) {
-          const node: GraphNode = {
-            id: name,
-            label: name,
-            kind: "subprocess",
-            status: nodeStatus,
-            layer: 6.5,
-            detail: str(payload.tag),
-          };
-          graph.nodes.push(node);
-          byId.set(name, node);
-        } else {
-          mark(name, nodeStatus, str(payload.tag));
-        }
-        break;
-      }
-      case "intervention":
-        break;
-      case "verdict": {
-        verdict = {
-          verdict: str(payload.verdict) ?? "unknown",
-          interventions_count: num(payload.interventions_count) ?? undefined,
-          created_at: event.created_at ?? null,
-        };
-        for (const node of graph.nodes) {
-          if (node.status === "running") node.status = "done";
-        }
-        break;
-      }
-      case "error": {
-        error = str(payload.error) ?? `exit code ${str(payload.exit_code) ?? "?"}`;
-        if (current) mark(current, "error", error);
-        break;
-      }
-      case "done": {
-        finished = true;
-        analysis = typeof payload.analysis === "boolean" ? payload.analysis : sawAnalysis;
-        for (const node of graph.nodes) {
-          if (node.status !== "idle" && node.status !== "error") node.status = "done";
-        }
-        break;
-      }
-      default:
-        break;
-    }
-    if (event.kind !== "done") {
-      log.push({
-        seq: event.seq,
-        kind: event.kind,
-        text: logText(event),
-        at: event.created_at ?? null,
-        tone: logTone(event.kind, payload),
-      });
-    }
-  }
-
-  // The server snapshot is authoritative: when it says "no gate", a gate
-  // event that predates the snapshot (or was resolved by a path that published
-  // no hitl_resolved) must not keep the graph in "waiting for a human".
-  if (pending === null) {
-    for (const node of graph.nodes) {
-      if (node.status === "waiting_hitl") node.status = "done";
-    }
-  }
-
-  return {
-    graph,
-    log: log.slice(-500),
-    pending: pending !== undefined ? pending : eventPending,
-    verdict,
-    error,
-    processes: [...processes.values()],
-    jobs: [...jobs.values()],
-    finished,
-    analysis: analysis ?? sawAnalysis,
-    progress,
-    chain,
-    plan,
-    answerDraft,
-  };
+  return live;
 }
 
 /**

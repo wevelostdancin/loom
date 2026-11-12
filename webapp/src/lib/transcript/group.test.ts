@@ -193,6 +193,15 @@ describe("buildTranscript — gates", () => {
     expect(items[1]).toMatchObject({ type: "hitl", id: "hitl-2", gateType: "params" });
   });
 
+  it("keeps the live gate when the snapshot predates the journal", () => {
+    const events = [ev(1, "hitl_pending", { type: "params", content: {} }, T0)];
+    // The detail snapshot was read before the gate was journaled (last_seq 0).
+    const items = buildTranscript(events, foldEvents(events, null, 0), {
+      status: "waiting_hitl",
+    });
+    expect(types(items)).toEqual(["hitl"]);
+  });
+
   it("keeps a resolved gate as a chronological row instead of a dead card", () => {
     const events = [ev(1, "hitl_pending", { type: "params", content: {} }, T0)];
     const items = buildTranscript(events, foldEvents(events, null), { status: "running" });
