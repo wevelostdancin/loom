@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from loom.core.config import LoomConfig
+from loom.events import EventBus
 from loom.provenance.artifacts import LocalStore
 from loom.provenance.export import workspace_files, write_export_all_file, write_export_file
 from loom.store import SessionStore
@@ -73,19 +74,15 @@ def test_an_unsafe_session_id_never_escapes_the_scratch_dir(
     artifacts: LocalStore,
     config: LoomConfig,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """'../../evil' must not write outside the scratch dir nor enter a zip entry."""
-    scratch_parent = tmp_path / "scratch"
-    scratch_parent.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(scratch_parent))
     target = tmp_path / "all.zip"
 
     write_export_all_file(
         store, artifacts, config, [{"session_id": "../../evil", "status": "done"}], target
     )
 
-    assert not (tmp_path / "evil.zip").exists()
+    assert not list(tmp_path.rglob("evil.zip"))
     with zipfile.ZipFile(target) as archive:
         assert not [name for name in archive.namelist() if ".." in name]
         index = json.loads(archive.read("index.json"))
@@ -359,3 +356,83 @@ def test_an_unreadable_artifact_does_not_hide_the_next_one(
 
     with zipfile.ZipFile(target) as archive:
         assert archive.read("report.md") == b"# good"
+
+
+def test_streamed_deltas_never_reach_the_exported_journal(
+    store: SessionStore, artifacts: LocalStore, config: LoomConfig, tmp_path: Path
+) -> None:
+    """R2-A1: the export replays settled messages, not the tokens of a stream."""
+    store.create_session(SESSION, source="test")
+    bus = EventBus(store)
+    bus.publish(SESSION, "assistant", {"text": "итог"})
+    bus.publish_ephemeral(SESSION, "answer_delta", {"text_delta": "ит"})
+    bus.publish_ephemeral(SESSION, "answer_delta", {"text_delta": "ог"})
+
+    target = _export(store, artifacts, config, tmp_path)
+
+    with zipfile.ZipFile(target) as archive:
+        rows = [
+            json.loads(line)
+            for line in archive.read("journal/events.jsonl").decode("utf-8").splitlines()
+        ]
+    assert [row["kind"] for row in rows] == ["assistant"]
+
+
+def test_the_all_sessions_scratch_lives_under_the_artifact_root(
+    store: SessionStore,
+    artifacts: LocalStore,
+    config: LoomConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-A2: the nested packages are built on the data volume, not in TMPDIR."""
+    store.create_session(SESSION, source="test")
+    seen: list[object] = []
+    real = tempfile.TemporaryDirectory
+
+    def spy(*args: object, **kwargs: object):
+        seen.append(kwargs.get("dir"))
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", spy)
+
+    write_export_all_file(
+        store, artifacts, config, [store.get_session(SESSION)], tmp_path / "all.zip"
+    )
+
+    expected = Path(config.artifact_root) / "tmp"
+    assert seen == [expected]
+    assert expected.is_dir()
+
+
+def test_the_all_sessions_scratch_dir_can_be_overridden(
+    store: SessionStore,
+    artifacts: LocalStore,
+    config: LoomConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit dir wins; the artifact root scratch is not created."""
+    store.create_session(SESSION, source="test")
+    scratch = tmp_path / "custom-scratch"
+    seen: list[object] = []
+    real = tempfile.TemporaryDirectory
+
+    def spy(*args: object, **kwargs: object):
+        seen.append(kwargs.get("dir"))
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", spy)
+
+    write_export_all_file(
+        store,
+        artifacts,
+        config,
+        [store.get_session(SESSION)],
+        tmp_path / "all.zip",
+        dir=scratch,
+    )
+
+    assert seen == [scratch]
+    assert scratch.is_dir()
+    assert not (Path(config.artifact_root) / "tmp").exists()

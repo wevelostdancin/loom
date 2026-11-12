@@ -442,16 +442,25 @@ def write_export_all_file(
     config: LoomConfig,
     sessions: list[dict],
     target: Path,
+    dir: Path | None = None,
 ) -> Path:
     """Write every session package into one zip without holding them in RAM.
 
     Each nested session zip is built in a temporary file and copied into the
     outer archive as STORED (it is already deflated), then removed.
+
+    The inner scratch directory lives under ``<artifact_root>/tmp`` by default
+    (``dir`` overrides it), next to the archive and on the volume sized for run
+    data: a container TMPDIR may be a small or read-only tmpfs, and a nested
+    package is a whole session's workspace. The API layer needs no change —
+    the default is derived from the config it already passes.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
+    scratch_root = Path(config.artifact_root) / "tmp" if dir is None else Path(dir)
+    scratch_root.mkdir(parents=True, exist_ok=True)
     index: list[dict[str, object]] = []
     with (
-        tempfile.TemporaryDirectory(prefix="loom-export-") as scratch,
+        tempfile.TemporaryDirectory(prefix="loom-export-", dir=scratch_root) as scratch,
         zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive,
     ):
         for session in sessions:
