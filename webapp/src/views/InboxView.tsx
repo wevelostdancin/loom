@@ -15,11 +15,6 @@ const PENDING_LABEL: Record<string, string> = {
   schedule_fired: "запущено расписанием",
 };
 
-/** Notification kinds are facts, not asks: they never wait and never age. */
-function isNotice(pendingType: string | null): boolean {
-  return pendingType === "job_done" || pendingType === "schedule_fired";
-}
-
 export function InboxView({
   items,
   loading,
@@ -37,7 +32,10 @@ export function InboxView({
   onClearNotices: () => void;
   onExport: () => void;
 }) {
-  const hasNotices = items.some((item) => isNotice(item.pending_type));
+  // A notice is any row the server stamped with a notification_id
+  // (loom/server/inbox.py): the kind list belongs to the backend, so the page
+  // must not enumerate it — an unknown kind is still a fact, not an ask.
+  const hasNotices = items.some((item) => item.notification_id != null);
   return (
     <section className="content inbox-page" aria-labelledby="inbox-title">
       <div className="page-head">
@@ -87,7 +85,7 @@ export function InboxView({
         <ul className="inbox-list">
           {items.map((item, index) => {
             const mode = modeOf(item.mode);
-            const notice = isNotice(item.pending_type);
+            const notice = item.notification_id != null;
             const notificationId = item.notification_id;
             return (
               <li
@@ -138,7 +136,7 @@ export function InboxView({
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
-                      aria-label="Скрыть уведомление"
+                      aria-label={`Скрыть уведомление: ${taskTitle(item.task_text, item.session_id)}`}
                       onClick={() => onDismiss(notificationId)}
                     >
                       Скрыть

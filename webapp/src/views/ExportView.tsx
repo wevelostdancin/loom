@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { api, EXPORT_ALL_PATH, exportPath } from "../api/client";
+import { ApiError, api, EXPORT_ALL_PATH, exportPath } from "../api/client";
 import type { SessionSummary } from "../api/types";
 import { Icon } from "../components/Icons";
 import { STATUS_LABEL, formatRelative, taskTitle } from "../lib/format";
+import { actions } from "../store/appStore";
 import { buttonClassName } from "../ui/Button";
 import { EmptyState } from "../ui/EmptyState";
 import { PageHeader } from "../ui/PageHeader";
@@ -13,6 +14,34 @@ import "./ExportView.css";
 /** The API caps one page at 100; the page walks pages up to this many rows. */
 const PAGE_SIZE = 100;
 const MAX_ROWS = 500;
+
+/**
+ * Walk the unfiltered session list, one page at a time.
+ *
+ * `null` means the session expired (401): auth state lives in the store, so
+ * the caller asks it to expire the session instead of showing an error.
+ */
+export async function loadAllSessions(): Promise<{
+  items: SessionSummary[];
+  total: number;
+} | null> {
+  const collected: SessionSummary[] = [];
+  let offset = 0;
+  let knownTotal = 0;
+  try {
+    for (let page = 0; page < MAX_ROWS / PAGE_SIZE; page += 1) {
+      const response = await api.sessions({ limit: PAGE_SIZE, offset });
+      knownTotal = response.total;
+      collected.push(...response.items);
+      offset += response.items.length;
+      if (response.items.length === 0 || collected.length >= knownTotal) break;
+    }
+  } catch (reason) {
+    if (reason instanceof ApiError && reason.status === 401) return null;
+    throw reason;
+  }
+  return { items: collected, total: knownTotal };
+}
 
 /**
  * Download page for every session's results.
@@ -30,40 +59,45 @@ export function ExportView({
   sessions,
   onRefresh,
 }: {
-  /** First paint only; the page loads its own unfiltered list. */
+  /** Seed only; never painted: the page shows its own load state until `load` answers. */
   sessions: SessionSummary[];
   onRefresh: () => void;
 }) {
   const [items, setItems] = useState<SessionSummary[]>(sessions);
   const [total, setTotal] = useState(sessions.length);
+  const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (stillActive: () => boolean = () => true) => {
     setLoading(true);
     setError(null);
     try {
-      const collected: SessionSummary[] = [];
-      let offset = 0;
-      let knownTotal = 0;
-      for (let page = 0; page < MAX_ROWS / PAGE_SIZE; page += 1) {
-        const response = await api.sessions({ limit: PAGE_SIZE, offset });
-        knownTotal = response.total;
-        collected.push(...response.items);
-        offset += response.items.length;
-        if (response.items.length === 0 || collected.length >= knownTotal) break;
+      const result = await loadAllSessions();
+      if (!stillActive()) return;
+      if (!result) {
+        // The store owns the expired-session transition; its list refresh is
+        // the existing action that performs it.
+        void actions.refreshSessions();
+        return;
       }
-      setItems(collected);
-      setTotal(knownTotal);
+      setItems(result.items);
+      setTotal(result.total);
+      setLoaded(true);
     } catch (reason) {
+      if (!stillActive()) return;
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
-      setLoading(false);
+      if (stillActive()) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void load();
+    let active = true;
+    void load(() => active);
+    return () => {
+      active = false;
+    };
   }, [load]);
 
   const refresh = () => {
@@ -100,17 +134,28 @@ export function ExportView({
         }
       />
 
-      {error ? <p className="export-error">{error}</p> : null}
+      {error ? (
+        <div className="export-error">
+          <span>{error}</span>
+          <button
+            type="button"
+            className={buttonClassName({ variant: "ghost", size: "sm" })}
+            onClick={() => void load()}
+          >
+            Повторить
+          </button>
+        </div>
+      ) : null}
 
-      {items.length === 0 ? (
+      {!loaded ? (
         loading ? (
           <p className="export-note">Загружаю сессии…</p>
-        ) : (
-          <EmptyState
-            title="Сессий пока нет"
-            description="Запустите анализ — его результаты появятся здесь для скачивания."
-          />
-        )
+        ) : null
+      ) : items.length === 0 ? (
+        <EmptyState
+          title="Сессий пока нет"
+          description="Запустите анализ — его результаты появятся здесь для скачивания."
+        />
       ) : (
         <>
           {total > items.length ? (
@@ -137,6 +182,7 @@ export function ExportView({
                   className={buttonClassName({ variant: "ghost", size: "sm" })}
                   href={exportPath(session.session_id)}
                   download={`loom-${session.session_id}.zip`}
+                  aria-label={`Скачать: ${taskTitle(session.task_text, session.session_id)}`}
                 >
                   <Icon name="download" size={14} />
                   Скачать

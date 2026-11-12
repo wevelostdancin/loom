@@ -44,6 +44,13 @@ a:hover {
   text-decoration: underline;
 }
 
+/* Link-shaped buttons are buttons: the underline would read as a second
+   affordance on the same control (CompletionCard, ArtifactsPanel, ExportView). */
+a.ui-btn:hover,
+a.tx-btn:hover {
+  text-decoration: none;
+}
+
 code,
 pre,
 .mono {
@@ -1200,7 +1207,8 @@ textarea::placeholder {
   font-family: var(--loom-font-code);
 }
 
-.inbox-page {
+.inbox-page,
+.export-page {
   padding-top: 18px;
 }
 
@@ -1210,6 +1218,15 @@ textarea::placeholder {
   justify-content: space-between;
   gap: 16px;
   margin-bottom: 18px;
+}
+
+/* Same fold as .ui-page-header (ui.css): the head stacks instead of squeezing
+   its title and actions side by side on a phone. */
+@media (max-width: 720px) {
+  .page-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
 }
 
 .page-title {
@@ -1239,6 +1256,20 @@ textarea::placeholder {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+/* The inbox's compact buttons keep their 24px box; the hit zone reaches the
+   44px touch target vertically, inside the row's own 12px padding. */
+.inbox-actions .btn-sm,
+.inbox-row-actions .btn-sm {
+  position: relative;
+}
+
+.inbox-actions .btn-sm::after,
+.inbox-row-actions .btn-sm::after {
+  content: "";
+  position: absolute;
+  inset: -10px 0;
 }
 
 .inbox-row-actions {
