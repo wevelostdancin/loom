@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { AnswerDelta } from "./events";
-import { flushSse, parseSse, streamSession, toSessionEvent } from "./sse";
+import { flushSse, parseSse, streamGlobal, streamSession, toSessionEvent } from "./sse";
 
 describe("parseSse", () => {
   it("parses id/event/data frames and keeps the trailing partial frame", () => {
@@ -296,5 +296,19 @@ describe("toSessionEvent — answer_delta", () => {
       kind: "answer_delta",
       payload,
     });
+  });
+});
+
+describe("streamGlobal", () => {
+  it("surfaces an expired browser session instead of retrying forever", async () => {
+    const forbidden = vi.fn();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("", { status: 401 })),
+    );
+    const stop = streamGlobal(() => {}, { onForbidden: forbidden });
+    await vi.waitFor(() => expect(forbidden).toHaveBeenCalledTimes(1));
+    stop();
+    vi.unstubAllGlobals();
   });
 });

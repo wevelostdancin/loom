@@ -27,7 +27,7 @@ import { useHotkeys } from "./lib/useHotkeys";
 import { useMediaQuery } from "./lib/useMediaQuery";
 import { useResizable } from "./lib/useResizable";
 import { WELCOME_SUB, WELCOME_TITLE } from "./lib/welcome";
-import { actions, authMode, shellUnlocked, useAppState } from "./store/appStore";
+import { actions, authMode, expireSession, shellUnlocked, useAppState } from "./store/appStore";
 import { ArtifactsPanel } from "./views/ArtifactsPanel";
 import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
@@ -221,7 +221,7 @@ export function App() {
         void actions.refreshInbox();
       }, wait);
     };
-    const stop = streamGlobal(refresh);
+    const stop = streamGlobal(refresh, { onForbidden: expireSession });
     const poll = window.setInterval(() => void actions.refreshInbox(), 60_000);
     return () => {
       stop();

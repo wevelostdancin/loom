@@ -69,6 +69,58 @@ export function flushSse(buffer: string): SseFrame[] {
   return parseSse(`${buffer}\n\n`).frames;
 }
 
+interface FrameReaderOptions {
+  response: Response;
+  timers: StreamTimers;
+  idleTimeoutMs: number;
+  isCurrent: () => boolean;
+  onFrames: (frames: SseFrame[]) => void;
+  onIdle: () => void;
+}
+
+/**
+ * Read SSE frames until the stream ends or the connection is superseded.
+ *
+ * Both the session stream and the global inbox stream share this loop: any
+ * byte (a frame or a keep-alive comment) resets the idle watchdog, and silence
+ * for `idleTimeoutMs` hands control back to `onIdle` so the caller can abort
+ * and resume from its cursor.
+ */
+async function readSseFrames(options: FrameReaderOptions): Promise<void> {
+  const { response, timers, idleTimeoutMs, isCurrent, onFrames, onIdle } = options;
+  const body = response.body;
+  if (!body) return;
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let idle: unknown = null;
+  const clearIdle = (): void => {
+    if (idle !== null) timers.clear(idle);
+    idle = null;
+  };
+  try {
+    for (;;) {
+      if (idle !== null) timers.clear(idle);
+      idle = timers.set(() => {
+        idle = null;
+        if (isCurrent()) onIdle();
+      }, idleTimeoutMs);
+      const { value, done } = await reader.read();
+      clearIdle();
+      if (!isCurrent()) return;
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parsed = parseSse(buffer);
+      buffer = parsed.rest;
+      onFrames(parsed.frames);
+    }
+    buffer += decoder.decode();
+    onFrames(flushSse(buffer));
+  } finally {
+    clearIdle();
+  }
+}
+
 export interface StreamHandlers {
   /** One event at a time; used when `onEvents` is absent. */
   onEvent?: (event: SessionEvent) => void;
@@ -151,17 +203,10 @@ export function streamSession(
   let connection = 0;
   let controller: AbortController | null = null;
   let timer: unknown = null;
-  let idle: unknown = null;
-
-  const clearIdle = (): void => {
-    if (idle !== null) timers.clear(idle);
-    idle = null;
-  };
 
   const finish = (reason: "terminal" | "stopped" | "forbidden" | "error") => {
     if (stopped && reason !== "stopped") return;
     stopped = true;
-    clearIdle();
     controller?.abort();
     if (timer !== null) timers.clear(timer);
     timer = null;
@@ -214,9 +259,6 @@ export function streamSession(
       if (!response.ok || !response.body) throw new Error(`stream ${response.status}`);
       attempt = 0;
       handlers.onOpen?.();
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
       const deliver = (frames: SseFrame[]): void => {
         const events: SessionEvent[] = [];
         for (const frame of frames) {
@@ -229,29 +271,19 @@ export function streamSession(
         if (handlers.onEvents) handlers.onEvents(events);
         else for (const event of events) handlers.onEvent?.(event);
       };
-      for (;;) {
-        // Any byte resets the watchdog: a frame and a `: keep-alive` both prove
-        // the connection is alive; silence proves nothing.
-        if (idle !== null) timers.clear(idle);
-        idle = timers.set(() => {
-          idle = null;
-          if (!current()) return;
+      await readSseFrames({
+        response,
+        timers,
+        idleTimeoutMs,
+        isCurrent: current,
+        onFrames: deliver,
+        onIdle: () => {
           // The reader may never settle: drop it and resume from the cursor.
           connection += 1;
           controller?.abort();
           scheduleReconnect();
-        }, idleTimeoutMs);
-        const { value, done } = await reader.read();
-        clearIdle();
-        if (!current()) return;
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const parsed = parseSse(buffer);
-        buffer = parsed.rest;
-        deliver(parsed.frames);
-      }
-      buffer += decoder.decode();
-      deliver(flushSse(buffer));
+        },
+      });
       if (!current()) return;
       // The server closes the stream after a terminal event; a close is only
       // the end of the session when the server says so.
@@ -290,21 +322,41 @@ export function streamSession(
  *   the parser).
  * @returns Stop function (aborts the request and suppresses reconnects).
  */
-export function streamGlobal(onEvent: (frame: SseFrame) => void): () => void {
+export interface GlobalStreamOptions {
+  /** Silence after which the link is presumed dead. */
+  idleTimeoutMs?: number;
+  /** Timer implementation; defaults to the global setTimeout/clearTimeout. */
+  timers?: StreamTimers;
+  /** 401/403 from the stream: the browser session expired. */
+  onForbidden?: () => void;
+}
+
+export function streamGlobal(
+  onEvent: (frame: SseFrame) => void,
+  options: GlobalStreamOptions = {},
+): () => void {
+  const timers = options.timers ?? defaultTimers;
+  const idleTimeoutMs = options.idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
   let stopped = false;
   let attempt = 0;
   let controller: AbortController | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timer: unknown = null;
+  let connection = 0;
 
   const schedule = () => {
-    if (stopped) return;
+    if (stopped || timer !== null) return;
     attempt += 1;
     const delay = Math.min(MAX_BACKOFF_MS, 1000 * 2 ** Math.min(attempt - 1, 4));
-    timer = setTimeout(() => void connect(), delay);
+    timer = timers.set(() => {
+      timer = null;
+      void connect();
+    }, delay);
   };
 
   const connect = async (): Promise<void> => {
     if (stopped) return;
+    const id = ++connection;
+    const current = (): boolean => !stopped && id === connection;
     controller = new AbortController();
     try {
       const response = await fetch("/events/global", {
@@ -312,25 +364,37 @@ export function streamGlobal(onEvent: (frame: SseFrame) => void): () => void {
         signal: controller.signal,
         headers: { Accept: "text/event-stream" },
       });
+      if (!current()) return;
+      if (response.status === 401 || response.status === 403) {
+        stopped = true;
+        controller?.abort();
+        options.onForbidden?.();
+        return;
+      }
       if (!response.ok || !response.body) {
         schedule();
         return;
       }
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done || stopped) break;
-        buffer += decoder.decode(chunk.value, { stream: true });
-        const parsed = parseSse(buffer);
-        buffer = parsed.rest;
-        attempt = 0;
-        for (const frame of parsed.frames) onEvent(frame);
-      }
-      if (!stopped) schedule();
+      attempt = 0;
+      await readSseFrames({
+        response,
+        timers,
+        idleTimeoutMs,
+        isCurrent: current,
+        onFrames: (frames) => {
+          for (const frame of frames) onEvent(frame);
+        },
+        onIdle: () => {
+          connection += 1;
+          controller?.abort();
+          schedule();
+        },
+      });
+      if (!current()) return;
+      schedule();
     } catch {
-      if (!stopped) schedule();
+      if (!current()) return;
+      schedule();
     }
   };
 
@@ -338,6 +402,6 @@ export function streamGlobal(onEvent: (frame: SseFrame) => void): () => void {
   return () => {
     stopped = true;
     controller?.abort();
-    if (timer) clearTimeout(timer);
+    if (timer !== null) timers.clear(timer);
   };
 }
