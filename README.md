@@ -40,7 +40,7 @@ means adding a registry entry, not rewriting the core.
   - [3. Start the stack](#3-start-the-stack)
   - [4. Create your account (first visit only)](#4-create-your-account-first-visit-only)
   - [5. Verify the stack](#5-verify-the-stack)
-  - [6. Run the built-in demo](#6-run-the-built-in-demo)
+  - [6. First run on your data](#6-first-run-on-your-data)
   - [7. Everyday use](#7-everyday-use)
   - [8. Updating after a GitHub push](#8-updating-after-a-github-push)
 - [Native deployment](#native-deployment)
@@ -220,7 +220,6 @@ was started.
   an overview timeline.
 - Projection of historical runtime ranges per pipeline.
 - JSON logging, request ids and a Prometheus `/metrics` endpoint.
-- One-click synthetic demo that proves the whole path without external data.
 
 **Safety**
 
@@ -380,18 +379,15 @@ docker compose logs -f api worker              # structured JSON logs
 docker compose exec api loom pipelines         # registry inside the container
 ```
 
-### 6. Run the built-in demo
+### 6. First run on your data
 
-On the Welcome screen press **Загрузить демо** (or call `make demo`). This creates
-one authoritative run from `examples/synthetic-rnaseq` — deterministic reads, a pinned mini reference
-and known expected DE genes — and exercises:
+Put your reads under a directory mounted into the API container (`LOOM_DATA_ROOTS`,
+`/data` inside the compose stack) and open the UI. In the composer, attach the folder
+(or pick it in the data picker), describe the goal and send. The agent profiles the
+inputs, proposes a pipeline and stops at the approval gate before compute.
 
-1. registry → planning → Nextflow execution (real Nextflow, local executor, no Docker socket needed);
-2. QC/verdict computation against the fixture's expected results;
-3. the report, the RO-Crate and the artifact list;
-4. the export zip.
-
-A successful demo is the fastest end-to-end proof that the deployment is healthy.
+`make check` confirms that the API and the worker are healthy; a real run then writes
+its report, RO-Crate and export zip under the deployment's artifact root.
 
 ### 7. Everyday use
 
@@ -597,7 +593,6 @@ All commands run from the repository root.
 | Open a shell in the API container | `docker compose exec api bash` |
 | Run any CLI command in the container | `docker compose exec api loom <command>` |
 | Reset the web account | `docker compose exec api loom set-password`, or `docker compose exec api rm /data/auth.json` and reload the page (setup again) |
-| Re-run the synthetic demo | `make demo` |
 | Destroy all local state | `docker compose down -v` ⚠️ deletes the database, run artifacts and registry drafts |
 
 **Upgrades.** The SQLite schema and artifact layout are local to the deployment; back up the
@@ -710,9 +705,6 @@ built in; for a native deployment run `npm --prefix webapp ci && npm --prefix we
 
 **Address already in use.** Change the published port in `docker-compose.yml` (e.g. `"8080:8000"`).
 
-**`POST /demo` returns 503.** The fixture is missing or `LOOM_DEMO_PATH` points elsewhere; restore
-`examples/synthetic-rnaseq` or set the variable to its absolute path.
-
 **A pipeline run stops with `reference is not pinned`.** Fill in a real `sha256` in
 `references/registry.yaml`; see [Pipelines and references](#pipelines-and-references).
 
@@ -815,7 +807,6 @@ little memory, it cannot make a host run more at once than it has resources for)
 | `LOOM_UPLOAD_ROOT` | where browser uploads land, one directory per session | first data root + `/uploads`, else `~/.loom/uploads` |
 | `LOOM_UPLOAD_MAX_MB` | cap of one uploaded file (413 above it) | `2048` |
 | `LOOM_EXPLORE_REQUIRE_APPROVAL` | explore mode always confirms the plan before compute | `true` |
-| `LOOM_DEMO_PATH` | synthetic demo fixture | `./examples/synthetic-rnaseq` |
 
 ### Sandbox and QC
 
@@ -866,7 +857,7 @@ created on the first visit — there is no token to put here.
 | **Пайплайны** | registry with loader errors, tiers, statuses and historical runtime ranges |
 | **История** | finished runs |
 
-The Welcome screen carries the first-run checklist and the one-click synthetic demo. The SPA does not
+The Welcome screen carries the first-run checklist and the composer. The SPA does not
 update the deployment: updates run from the host (`loom update`, see [Updates: CLI](#updates-cli)).
 
 Auth: the laptop (loopback) needs no login. From another machine the SPA shows the username/password
@@ -956,8 +947,8 @@ deliberately small:
 | `sarek` | variant calling | execution-only entry |
 | `ampliseq-16s-soil` | 16S soil amplicon metagenomics | requires a pinned reference |
 
-`synthetic-rnaseq` is a separate test registry used by the demo and the CI smoke test; it is never
-shown in the production registry.
+`synthetic-rnaseq` is a separate test registry used by the CI smoke test and the test suite; it is
+never shown in the production registry.
 
 **Adding a pipeline.** Request it in **Пайплайны → Запросить пайплайн** or via
 `POST /pipelines/requests` with a pinned semver tag or commit SHA. Loom writes
@@ -1506,7 +1497,7 @@ tests/                      # pytest suite
 Dockerfile                  # multi-stage image: SPA build, JVM + Nextflow, Python runtime
 docker-compose.yml          # api + worker
 docker-compose.reproduce.yml# overlay for paper reproduction (Docker socket, path parity)
-Makefile                    # init / up / down / logs / check / open / demo / test / lint
+Makefile                    # init / up / down / logs / check / open / test / lint
 ```
 
 ---

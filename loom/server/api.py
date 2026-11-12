@@ -1254,7 +1254,7 @@ def create_app(
             service=app.state.service,
         )
     )
-    # Pilot surface (modes, data roots, inbox, export, audit, demo).
+    # Pilot surface (modes, data roots, inbox, export, audit).
     app.include_router(
         build_system_router(
             app.state.config,

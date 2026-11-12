@@ -1,7 +1,7 @@
 # Loom pilot: one-time init, then up. No manual Nextflow/JVM setup.
 SHELL := /bin/bash
 
-.PHONY: init up down logs check open demo test lint eval hooks
+.PHONY: init up down logs check open test lint eval hooks
 
 init:
 	@if [ ! -f .env ]; then \
@@ -33,13 +33,6 @@ check:
 open:
 	@echo "http://localhost:8000"
 	@echo "(first visit: create your account on that page; later: Settings -> Пароль)"
-
-# Create the synthetic reproduce demo. The request runs inside the api container,
-# where 127.0.0.1 is the container's own loopback, so it needs no credential
-# (the browser path is the password session).
-demo:
-	docker compose exec api curl -fsS -X POST http://127.0.0.1:8000/demo
-	@echo ""
 
 test:
 	python3 -m pytest -q

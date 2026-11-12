@@ -423,11 +423,6 @@ Batch items run at lower priority than interactive sessions in the queue worker.
 | GET | `/audit/verify` | verify the HMAC chain of the audit journal: `ok`, `checked`, `broken_at`, `reason`, `key_present` |
 | GET | `/data/roots` | configured mounted roots and their contents |
 | GET | `/data/browse?root=&path=` | directory listing inside a configured root (containment enforced) |
-| POST | `/demo` | create the bundled synthetic reproduce run (`201`) |
-
-`POST /demo` reads `LOOM_DEMO_PATH` (default `examples/synthetic-rnaseq`) and enqueues one authoritative
-reproduce run. It returns `503` if the fixture is missing or invalid.
-
 The audit journal is tamper-evident. Every row carries an HMAC-SHA256 over its own fields and the
 previous row's hash, keyed by a 32-byte secret created on the first audit write at
 `<LOOM_DB_PATH>.audit-key` (mode `0600`; the key is never stored in the database). `GET /audit/verify`

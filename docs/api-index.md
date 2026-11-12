@@ -12,7 +12,7 @@ Auth: `secure` means the route carries the bearer/cookie dependency — on the d
 (`dependencies=secure`) or on the router it is mounted on; `open` means no dependency is
 attached. The `/auth/*` routes are open on purpose: they establish the session.
 
-**99 routes in 5 modules.**
+**98 routes in 5 modules.**
 
 ## `loom/server/api.py` — 59 routes
 
@@ -85,7 +85,7 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | GET | `/sessions/{session_id}/skills` | `session_skills` | (no docstring) | secure |
 | PATCH | `/sessions/{session_id}/skills/{name}` | `toggle_session_skill` | (no docstring) | secure |
 
-## `loom/server/system.py` — 11 routes
+## `loom/server/system.py` — 10 routes
 
 | Method | Path | Handler | Summary | Auth |
 | --- | --- | --- | --- | --- |
@@ -93,7 +93,6 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | GET | `/audit/verify` | `verify_audit` | Verify the HMAC chain of the audit journal (tamper-evident, not proof). | secure |
 | GET | `/data/browse` | `data_browse` | List subdirectories below one configured root. | secure |
 | GET | `/data/roots` | `data_roots` | Configured mounted directories; empty means the picker is disabled. | secure |
-| POST | `/demo` | `start_demo` | Create one authoritative synthetic reproduction from the bundled fixture. | secure |
 | GET | `/export/all` | `export_all` | Download one zip with every session's package (the export page). | secure |
 | GET | `/inbox` | `inbox` | Runs waiting for a human, oldest first, with their age. | secure |
 | POST | `/inbox/clear` | `clear_notifications` | Dismiss every notice, or the notices of one session. | secure |

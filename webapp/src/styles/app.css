@@ -1060,37 +1060,6 @@ textarea::placeholder {
   white-space: nowrap;
 }
 
-.welcome-demo {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  margin-top: 14px;
-  padding: 14px 16px;
-  border: var(--loom-hairline) solid var(--loom-border-1);
-  border-radius: var(--loom-r-md);
-  background: var(--loom-bg-l1);
-}
-
-.welcome-demo-title {
-  font-size: var(--loom-fs-ui);
-  font-weight: 600;
-  color: var(--loom-label-1);
-}
-
-.welcome-demo .btn {
-  flex: none;
-  white-space: nowrap;
-}
-
-.welcome-demo-text {
-  margin: 3px 0 0;
-  max-width: 56ch;
-  color: var(--loom-label-caption);
-  font-size: var(--loom-fs-caption);
-  line-height: 1.45;
-}
-
 .welcome-checks {
   display: flex;
   flex-wrap: wrap;
@@ -1371,24 +1340,12 @@ textarea::placeholder {
     grid-template-columns: 1fr;
   }
 
-  .welcome-demo {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-
   .inbox-row {
     flex-wrap: wrap;
   }
 }
 
 /* ------------------------------------------------- assistant */
-
-.welcome-demo-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  justify-content: flex-end;
-}
 
 .dialog-assistant {
   width: min(860px, calc(100vw - 32px));
@@ -1477,12 +1434,6 @@ textarea::placeholder {
   font-family: var(--loom-font-code);
   font-size: var(--loom-fs-code);
   overflow: auto;
-}
-
-@media (max-width: 719.98px) {
-  .welcome-demo-actions {
-    justify-content: flex-start;
-  }
 }
 
 /* Welcome: one quiet status line instead of four competing chips. */

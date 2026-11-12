@@ -279,8 +279,6 @@ export const api = {
   estimate: (name: string) =>
     request<PipelineEstimate>("/pipelines/" + encodeURIComponent(name) + "/estimate"),
 
-  demo: () => request<{ session_id: string }>("/demo", { method: "POST" }),
-
   exportUrl: (id: string) => "/sessions/" + encodeURIComponent(id) + "/export",
 
   approve: (id: string, type: string, content?: unknown) =>

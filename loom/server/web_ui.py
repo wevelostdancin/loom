@@ -104,7 +104,6 @@ _API_PREFIXES = (
     "export",
     "data",
     "audit",
-    "demo",
     "pilot",
     "share",
     "assistant",

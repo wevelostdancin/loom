@@ -1090,30 +1090,6 @@ describe("inline feedback instead of toasts (ui-brief §5)", () => {
     expect(getState().toasts).toEqual([]); // the status chip is the feedback
   });
 
-  it("startDemo opens the demo session without a toast", async () => {
-    const { actions, getState } = await import("./appStore");
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: string, init?: RequestInit) => {
-        const url = String(input);
-        const method = init?.method ?? "GET";
-        if (url === "/demo" && method === "POST") return json({ session_id: "A" });
-        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
-        if (url.endsWith("/goal")) return json(null);
-        if (url.endsWith("/todos")) return json({ items: [] });
-        if (url.endsWith("/sessions/A")) return json(detail("A"));
-        return json({ items: [], total: 0, limit: 60, offset: 0 });
-      }),
-    );
-    for (const item of getState().toasts) actions.dismissToast(item.id);
-
-    const error = await actions.startDemo();
-
-    expect(error).toBeNull();
-    expect(getState().toasts).toEqual([]);
-    expect(getState().currentId).toBe("A");
-  });
-
   it("batchCreate returns the created batch inline instead of a toast", async () => {
     const { actions, getState } = await import("./appStore");
     vi.stubGlobal(

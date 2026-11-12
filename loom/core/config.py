@@ -280,9 +280,6 @@ class LoomConfig:
     #: are marked unverified. TOFU never auto-runs: the decision gate asks.
     reference_policy: str = "curated"
 
-    #: Synthetic demo fixture root for the one-click first-run demo.
-    demo_path: str = "./examples/synthetic-rnaseq"
-
     # -- Sandbox (agent-generated code) --------------------------------------
     #: Run Python code in an isolated child process with an audit hook and
     #: resource limits. Disabling this is a deliberate local-only escape hatch.
@@ -570,9 +567,6 @@ class LoomConfig:
                     f"LOOM_AGENT_MODE must be 'auto', 'manual' or 'explore', got {env_agent_mode!r}"
                 )
             self.agent_mode = agent_mode
-        env_demo = os.getenv("LOOM_DEMO_PATH")
-        if env_demo:
-            self.demo_path = env_demo
         env_sandbox = os.getenv("LOOM_SANDBOX")
         if env_sandbox is not None:
             self.sandbox_enabled = env_sandbox.strip().lower() not in {"0", "false", "no", "off"}

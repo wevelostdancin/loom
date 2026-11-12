@@ -149,7 +149,7 @@ function Welcome({
             : "Система готова, но каталоги данных не заданы"
           : "Проверяю систему — LLM и Nextflow ещё не отвечают"}
         {ready?.ok && dataRoots > 0 ? (
-          <span className="welcome-status-more">данные и демо доступны</span>
+          <span className="welcome-status-more">данные доступны</span>
         ) : null}
       </div>
       <div className="welcome-foot">

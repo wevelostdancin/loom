@@ -1,10 +1,9 @@
-"""Pilot-mode contracts: data roots, modes, inbox, export, demo."""
+"""Pilot-mode contracts: data roots, modes, inbox, export."""
 
 from __future__ import annotations
 
 import io
 import json
-import time
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,7 +16,6 @@ import loom.server.api as api_module
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.intake.roots import browse, validate_analysis_inputs, validate_data_dir
 from loom.provenance.report import mode_notice
-from loom.queue.worker import run_once
 from loom.server.api import create_app
 from loom.server.runner_service import SessionRunnerService
 from tests.conftest import FakeLLM
@@ -26,7 +24,6 @@ from tests.support.fake_step_runner import (
     pinned_references,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
 ANALYSIS = """\
 schema_version: 1
 pipeline: rnaseq-de-rice
@@ -48,7 +45,6 @@ def pilot_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         artifact_root=str(tmp_path / "runs"),
         data_roots=[str(data_root)],
         actor="pilot-tester",
-        demo_path=str(ROOT / "examples" / "synthetic-rnaseq"),
         references_path=str(pinned_references(tmp_path)),
         nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
     )
@@ -383,59 +379,3 @@ def test_export_all_packages_every_session(pilot_app) -> None:
         assert {f"sessions/{first}.zip", f"sessions/{second}.zip"} <= names
         index = json.loads(archive.read("index.json"))
         assert index["count"] == 2
-
-
-def test_demo_creates_reproduce_session(pilot_app) -> None:
-    app, _ = pilot_app
-    client = TestClient(app)
-    response = client.post("/demo")
-    assert response.status_code == 201
-    body = response.json()
-    assert body["mode"] == "reproduce"
-    detail = client.get(f"/sessions/{body['session_id']}").json()
-    assert detail["session"]["source"] == "demo"
-    assert detail["session"]["mode"] == "reproduce"
-    assert detail["session"]["actor"] == "pilot-tester"
-    assert any(
-        row["action"] == "demo.create"
-        for row in app.state.store.list_audit(session_id=body["session_id"])
-    )
-    # The demo bundle is self-contained: its local registry and reference
-    # registry are used instead of the deployment defaults.
-    _analysis, pipeline, reference, registry = app.state.service._load_context(body["session_id"])
-    assert pipeline is not None and pipeline.name == "synthetic-rnaseq"
-    assert reference is not None and reference.organism == "Synthetic_yeast"
-    assert "synthetic-rnaseq" in {entry.name for entry in registry.entries()}
-
-
-def test_the_demo_runs_to_done_with_its_report_and_crate(pilot_app) -> None:
-    """The one-click demo is a deterministic plan: report + crate, no graph."""
-    app, _ = pilot_app
-    client = TestClient(app)
-    created = client.post("/demo")
-    assert created.status_code == 201
-    session_id = created.json()["session_id"]
-    store = app.state.store
-    # A tracing runner: a verified success without its trace is not done.
-    service = SessionRunnerService(
-        store,
-        app.state.config,
-        llm=FakeLLM([AIMessage(content="<solution>unused</solution>")]),
-        step_runner=FakeStepRunner(trace=True),
-    )
-    try:
-        assert run_once(store, service, app.state.config) is True
-        deadline = time.time() + 20
-        while time.time() < deadline:
-            status = store.get_session(session_id)["status"]
-            if status in {"done", "failed"}:
-                break
-            time.sleep(0.05)
-        assert store.get_session(session_id)["status"] == "done"
-        kinds = {row["kind"] for row in store.get_artifacts(session_id)}
-        assert {"report", "ro_crate"} <= kinds
-        report = client.get(f"/sessions/{session_id}/report")
-        assert report.status_code == 200
-        assert "synthetic-rnaseq" in report.text
-    finally:
-        service.shutdown()

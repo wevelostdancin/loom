@@ -1525,17 +1525,6 @@ export const actions = {
     }
   },
 
-  async startDemo(): Promise<string | null> {
-    try {
-      const result = await api.demo();
-      await actions.refreshSessions();
-      await actions.openSession(result.session_id);
-      return null; // the opened demo session is the feedback, not a toast
-    } catch (error) {
-      return error instanceof Error ? error.message : String(error);
-    }
-  },
-
   async answerPending(
     decision: "approve" | "reject",
     options: { comment?: string; choice?: string; content?: Record<string, unknown> } = {},

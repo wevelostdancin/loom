@@ -1,4 +1,4 @@
-"""System HTTP surface: modes, data roots, inbox, export, audit, demo.
+"""System HTTP surface: modes, data roots, inbox, export, audit.
 
 All routes are additive to the JSON API. The private router is mounted behind
 the same bearer/cookie dependency as the rest of the browser API.
@@ -11,7 +11,6 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse
@@ -21,15 +20,11 @@ from loom.core.config import LoomConfig
 from loom.intake.roots import browse, configured_roots
 from loom.provenance.artifacts import LocalStore
 from loom.provenance.export import write_export_all_file, write_export_file
-from loom.registry.paper import load_paper
 from loom.server.inbox import inbox_items
 from loom.server.web_ui import MAX_SEQ
 from loom.store import SessionStore
 
 __all__ = ["build_system_router"]
-
-#: Session source recorded for the one-click synthetic demo.
-DEMO_SOURCE = "demo"
 
 
 def _actor(config: LoomConfig, request: Request | None = None) -> str:
@@ -169,51 +164,6 @@ def build_system_router(
             return browse(config, root, path)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    @router.post("/demo", status_code=201)
-    def start_demo(request: Request) -> dict[str, Any]:
-        """Create one authoritative synthetic reproduction from the bundled fixture."""
-        example = Path(config.demo_path).resolve(strict=False)
-        paper_path = example / "paper.yaml"
-        if not paper_path.is_file():
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "synthetic demo fixture is not available at "
-                    f"{example}; set LOOM_DEMO_PATH or restore examples/synthetic-rnaseq"
-                ),
-            )
-        try:
-            paper = load_paper(paper_path)
-        except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"demo manifest is invalid: {exc}") from exc
-        analysis_yaml = yaml.safe_dump(
-            paper.analysis.model_dump(mode="json", exclude_none=True),
-            sort_keys=False,
-            allow_unicode=True,
-        )
-        import uuid
-
-        session_id = uuid.uuid4().hex
-        store.create_session(
-            session_id,
-            source=DEMO_SOURCE,
-            task_text="Synthetic RNA-seq demo: reproduce the fixture end to end",
-            analysis_yaml=analysis_yaml,
-            manifest_dir=str(example),
-            mode="reproduce",
-            actor=_actor(config),
-            pipeline_name=paper.analysis.pipeline,
-            # A demo reproduction is an explicit manifest: the deterministic
-            # driver runs it, never the agent loop.
-            runtime="agent",
-        )
-        if not store.claim_task_and_enqueue(
-            session_id, task_text=None, analysis_yaml=None, priority=0
-        ):
-            raise HTTPException(status_code=409, detail="could not enqueue the demo session")
-        store.add_audit(_actor(config), "demo.create", session_id, "synthetic-rnaseq")
-        return {"session_id": session_id, "mode": "reproduce", "fixture": str(example)}
 
     @router.get("/sessions/{session_id}/export")
     def export_session(session_id: str, request: Request) -> Response:

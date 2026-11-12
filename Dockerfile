@@ -144,7 +144,7 @@ COPY pipelines ./pipelines
 # Bundled skills (docs/agent-auto.md §7): the agent's catalog and the Skills UI.
 COPY skills ./skills
 COPY references ./references
-# One-click synthetic demo (POST /demo reads examples/synthetic-rnaseq).
+# Bundled fixtures (examples/synthetic-rnaseq is the CI/test fixture).
 COPY examples ./examples
 # The runtime image carries production code only: the test suite is run in CI
 # (and locally), not inside the shipped container (dev extras are absent).
