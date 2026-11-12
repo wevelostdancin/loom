@@ -2014,10 +2014,12 @@ def create_app(
         """SSE stream of inbox-worthy events across every session.
 
         The inbox badge used to poll every 20 seconds, so an operator learned
-        about a paused gate up to 20 s late. This stream is live only: it
-        carries the kinds that change the badge (hitl_pending, hitl_resolved,
-        done, error, verdict), and a client that missed a frame simply refetches
-        the inbox instead of replaying a journal it never opened.
+        about a paused gate up to 20 s late. The stream never replays a journal
+        it never opened: it carries the kinds that change the badge
+        (hitl_pending, hitl_resolved, done, error, verdict) from this process's
+        live queue AND from a poll of the shared store, so a gate opened by the
+        worker process arrives within one poll interval. A client that missed a
+        frame simply refetches the inbox.
         """
         bus = app.state.service.events
 

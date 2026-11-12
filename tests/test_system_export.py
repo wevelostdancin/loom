@@ -106,6 +106,46 @@ def test_export_all_refuses_a_session_id_that_is_not_a_path_component(
     assert "not a valid export path component" in response.json()["detail"]
 
 
+def test_head_on_the_all_sessions_export_is_405_and_builds_nothing(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HEAD must never build the archive, only to throw the body away.
+
+    Older Starlette served HEAD from a GET route; the pinned framework
+    answers 405 itself. This pins the behaviour: an upgrade that re-adds
+    HEAD to the route fails here instead of turning /export/all into a
+    build-the-whole-zip request any client can repeat.
+    """
+    _create(client)
+
+    def must_not_build(*args: object, **kwargs: object) -> None:
+        raise AssertionError("HEAD must not build an export archive")
+
+    monkeypatch.setattr(system_module, "write_export_all_file", must_not_build)
+
+    response = client.head("/export/all")
+
+    assert response.status_code == 405
+    assert response.headers["allow"] == "GET"
+    assert _export_temp_files(client) == []
+
+
+def test_head_on_one_session_export_is_405(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = _create(client)
+
+    def must_not_build(*args: object, **kwargs: object) -> None:
+        raise AssertionError("HEAD must not build an export archive")
+
+    monkeypatch.setattr(system_module, "write_export_file", must_not_build)
+
+    response = client.head(f"/sessions/{session_id}/export")
+
+    assert response.status_code == 405
+    assert _export_temp_files(client) == []
+
+
 def test_an_out_of_range_notification_id_is_422_not_500(client: TestClient) -> None:
     """SQLite binds 64-bit integers; a larger id must not become a 500."""
     response = client.post("/inbox/notifications/99999999999999999999999999/dismiss")
