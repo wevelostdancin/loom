@@ -675,10 +675,7 @@ export function App() {
       );
     if (view === "batch")
       return <BatchView onOpen={(id) => (id ? void actions.openSession(id) : undefined)} />;
-    if (view === "export")
-      return (
-        <ExportView sessions={state.sessions} onRefresh={() => void actions.refreshSessions()} />
-      );
+    if (view === "export") return <ExportView onRefresh={() => void actions.refreshSessions()} />;
     if (view === "pipelines") return <PipelinesView />;
     if (view === "skills") return <SkillsView />;
     if (!state.currentId)

@@ -81,12 +81,12 @@ describe("loadAllSessions", () => {
 });
 
 describe("ExportView first paint", () => {
-  it("does not paint the sidebar's filtered page as the whole list", () => {
-    const html = renderToStaticMarkup(
-      createElement(ExportView, { sessions: [summary("sidebar")], onRefresh: () => {} }),
-    );
+  it("starts in its own load state instead of a borrowed page", () => {
+    const html = renderToStaticMarkup(createElement(ExportView, { onRefresh: () => {} }));
 
     expect(html).toContain("Загружаю сессии…");
-    expect(html).not.toContain("task sidebar");
+    // Nothing is painted before the page's own answer: no borrowed rows, no
+    // half-filled list.
+    expect(html).not.toContain("export-row");
   });
 });
