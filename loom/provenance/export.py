@@ -7,18 +7,17 @@ the run's workspace (plots, notebooks, logs) and raw journal, a checksum
 manifest and a README that states the run mode and its guarantees.
 
 The production path writes the archive to a temporary file
-(write_export_file) and streams it back, so a multi-gigabyte workspace is never
-materialised in the API's memory. The bytes-returning helpers remain for tests
-and small callers.
+(write_export_file, write_export_all_file) and streams it back, so a
+multi-gigabyte workspace is never materialised in the API's memory.
 """
 
 from __future__ import annotations
 
 import contextlib
 import hashlib
-import io
 import json
 import os
+import stat
 import tempfile
 import zipfile
 from collections.abc import Iterator
@@ -29,8 +28,6 @@ from loom.provenance.artifacts import LocalStore
 from loom.store import SessionStore
 
 __all__ = [
-    "build_export",
-    "build_export_all",
     "workspace_files",
     "write_export_all_file",
     "write_export_file",
@@ -52,6 +49,10 @@ _SCRATCH_NAMES = frozenset(
 )
 _SCRATCH_PREFIXES = (".loom-",)
 
+#: Scratch subpaths, not just names: long tool output is spilled into
+#: .loom/observations, and every spill is already a journal event.
+_SCRATCH_PATHS = frozenset({".loom/observations"})
+
 #: One chunk for streaming a workspace file into the zip.
 _COPY_CHUNK = 1 << 20
 
@@ -68,6 +69,26 @@ def _is_scratch(name: str) -> bool:
     return name in _SCRATCH_NAMES or name.startswith(_SCRATCH_PREFIXES)
 
 
+def _is_scratch_path(relative: Path) -> bool:
+    """True when the path itself, or any part of it, is sandbox scratch."""
+    return relative.as_posix() in _SCRATCH_PATHS or any(
+        _is_scratch(part) for part in relative.parts
+    )
+
+
+def _safe_session_id(session_id: str) -> str:
+    """One session id usable as a path/zip component: no separators, no '..'."""
+    if (
+        not session_id
+        or session_id in {".", ".."}
+        or "/" in session_id
+        or "\\" in session_id
+        or "\x00" in session_id
+    ):
+        raise ValueError(f"unsafe session id for export: {session_id!r}")
+    return session_id
+
+
 def workspace_files(
     workspace: Path, *, session_root: Path | None = None
 ) -> Iterator[tuple[str, Path]]:
@@ -75,9 +96,12 @@ def workspace_files(
 
     The walk is bounded and sorted per directory (never a full-tree sort), and
     it refuses a symlinked workspace root and files that resolve outside it.
-    The sandbox's own scratch (.cache, .mpl, tmp, .loom-*) is skipped: it is not
-    a result. When session_root is given, the resolved root must stay inside
-    it (the route checks the same containment).
+    Only regular files are yielded: a symlink to one is followed and exported
+    under its target path, while a FIFO or a device is skipped (open() would
+    block). The sandbox's own scratch (.cache, .mpl, tmp, .loom-*,
+    .loom/observations) is skipped: it is not a result. When session_root is
+    given, the resolved root must stay inside it (the route checks the same
+    containment).
     """
     if workspace.is_symlink() or not workspace.is_dir():
         return
@@ -90,7 +114,10 @@ def workspace_files(
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current = Path(dirpath)
         dirnames[:] = sorted(
-            name for name in dirnames if not _is_scratch(name) and not (current / name).is_symlink()
+            name
+            for name in dirnames
+            if not _is_scratch_path((current / name).relative_to(root))
+            and not (current / name).is_symlink()
         )
         for name in sorted(filenames):
             if _is_scratch(name):
@@ -99,7 +126,14 @@ def workspace_files(
             try:
                 resolved = path.resolve(strict=True)
                 relative = resolved.relative_to(root)
+                mode = resolved.stat().st_mode
             except (OSError, ValueError):
+                continue
+            # The scratch filter must hold for the resolved target too: a
+            # symlink into .cache is still scratch, whatever its own name.
+            if _is_scratch_path(relative) or _is_scratch_path(path.relative_to(root)):
+                continue
+            if not stat.S_ISREG(mode):
                 continue
             yield relative.as_posix(), resolved
 
@@ -158,36 +192,54 @@ def _add_journal(
     session_id: str,
     checksums: dict[str, dict[str, object]],
 ) -> None:
-    """Stream the event journal as JSONL (a long run has many rows)."""
+    """Stream the event journal as JSONL, one bounded page at a time."""
     info = zipfile.ZipInfo("journal/events.jsonl", date_time=_ZIP_DATE)
     info.compress_type = zipfile.ZIP_DEFLATED
     digest = hashlib.sha256()
     size = 0
     with archive.open(info, "w", force_zip64=True) as target:
-        for row in store.get_events(session_id):
-            payload = row.get("payload")
-            try:
-                decoded = json.loads(payload) if isinstance(payload, str) else payload
-            except json.JSONDecodeError:
-                decoded = payload
-            line = (
-                json.dumps(
-                    {
-                        "seq": row.get("seq"),
-                        "kind": row.get("kind"),
-                        "created_at": row.get("created_at"),
-                        "payload": decoded,
-                    },
-                    ensure_ascii=False,
-                    sort_keys=True,
+        after_seq = 0
+        while True:
+            rows, has_more = store.get_events_page(session_id, after_seq=after_seq)
+            for row in rows:
+                payload = row.get("payload")
+                try:
+                    decoded = json.loads(payload) if isinstance(payload, str) else payload
+                except json.JSONDecodeError:
+                    decoded = payload
+                line = (
+                    json.dumps(
+                        {
+                            "seq": row.get("seq"),
+                            "kind": row.get("kind"),
+                            "created_at": row.get("created_at"),
+                            "payload": decoded,
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+                    + "\n"
                 )
-                + "\n"
-            )
-            data = line.encode("utf-8")
-            target.write(data)
-            digest.update(data)
-            size += len(data)
+                data = line.encode("utf-8")
+                target.write(data)
+                digest.update(data)
+                size += len(data)
+            if not rows or not has_more:
+                break
+            after_seq = int(rows[-1]["seq"])
     checksums["journal/events.jsonl"] = {"sha256": digest.hexdigest(), "size": size}
+
+
+def _audit_rows(store: SessionStore, session_id: str) -> list[dict]:
+    """Every audit row of one session, newest first, read page by page."""
+    rows: list[dict] = []
+    before_id: int | None = None
+    while True:
+        page = store.list_audit(session_id=session_id, limit=1000, before_id=before_id)
+        rows.extend(page)
+        if len(page) < 1000:
+            return rows
+        before_id = int(page[-1]["id"])
 
 
 def _add_path(
@@ -219,7 +271,7 @@ def _write_export(
     session: dict,
 ) -> int:
     """Write one session package into archive; return the artifact count."""
-    session_id = str(session["session_id"])
+    session_id = _safe_session_id(str(session["session_id"]))
     checksums: dict[str, dict[str, object]] = {}
     written: set[str] = set()
 
@@ -261,7 +313,7 @@ def _write_export(
                     verdict[key] = json.loads(raw)
         add_bytes("verdict.json", _json_bytes(verdict))
 
-    add_bytes("audit.json", _json_bytes(store.list_audit(session_id=session_id, limit=1000)))
+    add_bytes("audit.json", _json_bytes(_audit_rows(store, session_id)))
 
     rows = store.get_artifacts(session_id)
     for row in rows:
@@ -280,8 +332,8 @@ def _write_export(
         local = artifacts.local_path(key)
         try:
             if local is not None and local.is_file():
-                written.add(name)
                 _add_path(archive, name, local, checksums)
+                written.add(name)
             else:
                 add_bytes(name, artifacts.read_bytes(key))
         except (FileNotFoundError, ValueError, OSError):
@@ -299,7 +351,8 @@ def _write_export(
             try:
                 written.add(name)
                 _add_path(archive, name, path, checksums)
-            except OSError:
+            except (OSError, ValueError):
+                # A file whose name is not valid UTF-8 cannot be a zip member.
                 written.discard(name)
                 continue
 
@@ -320,24 +373,6 @@ def _write_export(
     return len(rows)
 
 
-def build_export(
-    store: SessionStore,
-    artifacts: LocalStore,
-    config: LoomConfig,
-    session: dict,
-) -> bytes:
-    """Build the zip package for a session (in memory; tests and small callers).
-
-    Production routes use write_export_file so a large workspace is streamed to
-    disk instead of being held in RAM.
-    """
-    del config  # artifact paths come from the store, not a second root
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
-        _write_export(archive, store, artifacts, session)
-    return buffer.getvalue()
-
-
 def write_export_file(
     store: SessionStore,
     artifacts: LocalStore,
@@ -355,59 +390,6 @@ def write_export_file(
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
         _write_export(archive, store, artifacts, session)
     return target
-
-
-def _zip_bytes(files: dict[str, bytes]) -> bytes:
-    """One deterministic zip from a name->bytes map (fixed member timestamps)."""
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for name in sorted(files):
-            info = zipfile.ZipInfo(name, date_time=_ZIP_DATE)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            archive.writestr(info, files[name])
-    return buffer.getvalue()
-
-
-def build_export_all(
-    store: SessionStore,
-    artifacts: LocalStore,
-    config: LoomConfig,
-    sessions: list[dict],
-) -> bytes:
-    """One zip with every session's package and an index (tests/small callers)."""
-    files: dict[str, bytes] = {}
-    index: list[dict[str, object]] = []
-    for session in sessions:
-        session_id = str(session.get("session_id") or "")
-        if not session_id:
-            continue
-        try:
-            data = build_export(store, artifacts, config, session)
-        except (OSError, ValueError, RuntimeError) as exc:
-            index.append({"session_id": session_id, "error": str(exc)})
-            continue
-        files[f"sessions/{session_id}.zip"] = data
-        index.append(
-            {
-                "session_id": session_id,
-                "status": session.get("status"),
-                "mode": session.get("mode"),
-                "task_text": session.get("task_text"),
-                "created_at": session.get("created_at"),
-                "bytes": len(data),
-            }
-        )
-    files["index.json"] = _json_bytes(
-        {"export": "Loom all-sessions", "sessions": index, "count": len(index)}
-    )
-    files["README.txt"] = (
-        b"Loom all-sessions export\n"
-        b"========================\n\n"
-        b"Each sessions/<id>.zip is the same package the session page downloads: "
-        b"report, verdict, audit, artifacts, workspace (plots, logs, outputs) and "
-        b"the journal. index.json lists what is inside.\n"
-    )
-    return _zip_bytes(files)
 
 
 def write_export_all_file(
@@ -432,8 +414,9 @@ def write_export_all_file(
             session_id = str(session.get("session_id") or "")
             if not session_id:
                 continue
-            inner = Path(scratch) / f"{session_id}.zip"
             try:
+                session_id = _safe_session_id(session_id)
+                inner = Path(scratch) / f"{session_id}.zip"
                 write_export_file(store, artifacts, config, session, inner)
             except (OSError, ValueError, RuntimeError) as exc:
                 index.append({"session_id": session_id, "error": str(exc)})

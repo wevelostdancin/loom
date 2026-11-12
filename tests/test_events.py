@@ -773,6 +773,79 @@ def test_stream_global_wakes_on_a_new_inbox_notice(tmp_path: Path, monkeypatch) 
         store.close()
 
 
+def test_stream_global_recovers_when_a_delete_rewinds_the_rowid_cursor(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """delete_session rewinds MAX(rowid): the next event reused the cursor's rowid."""
+    monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    try:
+        store.create_session("old", source="test")
+        store.append_event("old", "done", json.dumps({"status": "done"}))
+        bus = EventBus(store)
+        calls = {"n": 0}
+
+        def stop() -> bool:
+            calls["n"] += 1
+            return calls["n"] > 40
+
+        stream = bus.stream_global(stop=stop)
+        assert next(stream) is None  # prime the generator: the cursor is the "done" row
+
+        assert store.delete_session("old") is True
+        store.append_event("new", "hitl_pending", json.dumps({"type": "effect_approval"}))
+
+        delivered: list[Event] = []
+        for _ in range(8):
+            event = next(stream)
+            if event is not None:
+                delivered.append(event)
+        assert [event.session_id for event in delivered] == ["new"]
+        assert delivered[0].kind == "hitl_pending"
+    finally:
+        store.close()
+
+
+def test_stream_global_takes_its_cursor_before_subscribing(tmp_path: Path, monkeypatch) -> None:
+    """An event written between subscribing and reading the cursor is in neither."""
+    monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    try:
+        bus = EventBus(store)
+        original = bus.subscribe_all
+
+        def subscribe_after_the_worker_writes() -> queue.Queue[Event]:
+            # The worker writes into the shared store at the instant the
+            # subscriber attaches: only a cursor taken earlier sees it.
+            store.append_event("worker", "hitl_pending", json.dumps({"type": "effect_approval"}))
+            return original()
+
+        monkeypatch.setattr(bus, "subscribe_all", subscribe_after_the_worker_writes)
+        calls = {"n": 0}
+
+        def stop() -> bool:
+            calls["n"] += 1
+            return calls["n"] > 4
+
+        stream = bus.stream_global(stop=stop)
+        event = next(stream)
+        assert event is not None
+        assert event.session_id == "worker"
+        assert event.kind == "hitl_pending"
+    finally:
+        store.close()
+
+
+def test_notifications_after_does_not_read_the_notice_body(store: SessionStore) -> None:
+    """The badge stream needs id and kind only: the notice body is never streamed."""
+    store.add_notification("s1", "job_done", {"job_id": "j1"})
+
+    rows = store.notifications_after(0)
+
+    assert [row["kind"] for row in rows] == ["job_done"]
+    assert "content" not in rows[0]
+
+
 def test_a_global_queue_drops_the_oldest_frame_when_it_fills(tmp_path: Path) -> None:
     """A wedged client must not grow the process by every session's events."""
     store = SessionStore(str(tmp_path / "loom.db"))
