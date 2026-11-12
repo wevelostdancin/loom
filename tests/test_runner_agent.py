@@ -225,6 +225,54 @@ def test_streamed_answer_chunks_are_live_only_and_never_journaled(
     assert [entry.content for entry in entries if entry.role == "assistant"] == ["раз два"]
 
 
+def test_the_answer_tail_is_published_before_the_settled_step(tmp_path: Path, monkeypatch) -> None:
+    """R2-B: every chunk is on the wire before the message that settles it.
+
+    All chunks of one answer carry the seq of the last durable event, so the
+    SPA accepts them only while their answer is still open. A tail flushed
+    after the settled step would paint a ghost answer over the message that
+    already replaced it; the flush therefore happens as the answer is written.
+    """
+    from langchain_core.messages import AIMessageChunk
+
+    config, store, service = make_service(tmp_path)
+    seed(config, store, tmp_path)
+    live = service.events.subscribe("s1")
+
+    class _ChunkedModel:
+        """Both chunks land inside one flush window: the tail waits for the flush."""
+
+        def bind_tools(self, tools):
+            return self
+
+        def stream(self, messages):
+            yield AIMessageChunk(content="раз")
+            yield AIMessageChunk(content=" два")
+
+    monkeypatch.setattr("loom.llm.factory.get_llm", lambda **kwargs: _ChunkedModel())
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    frames = []
+    while True:
+        try:
+            frames.append(live.get_nowait())
+        except queue.Empty:
+            break
+    kinds = [frame.kind for frame in frames]
+    settled = next(
+        index
+        for index, frame in enumerate(frames)
+        if frame.kind == "agent_step" and frame.payload.get("action") == "final"
+    )
+    deltas = [index for index, frame in enumerate(frames) if frame.kind == "answer_delta"]
+    assert deltas, f"the answer never streamed: {kinds}"
+    assert "".join(frames[index].payload["text_delta"] for index in deltas) == "раз два"
+    assert max(deltas) < settled, kinds
+
+
 class _ScriptedModel:
     """The bind_tools/invoke surface of a chat model with scripted replies."""
 

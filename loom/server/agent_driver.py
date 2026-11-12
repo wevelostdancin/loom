@@ -806,6 +806,12 @@ class AgentMixin(_RunnerBase):
         def persist(group: Sequence[TranscriptEntry]) -> None:
             """Persist a provider-visible group atomically (the loop's sink)."""
             batch = list(group)
+            if any(entry.role == ASSISTANT for entry in batch):
+                # The answer's stream is over the moment its message is written:
+                # publish the coalesced tail NOW, before the loop journals the
+                # settled step. A tail flushed after that step would paint text
+                # over the message that already replaced it (a ghost answer).
+                self._flush_deltas(session_id)
             seqs = transcript.append_many(session_id, batch)
             entries.extend(batch)
             cursor["seq"] = seqs[-1] if seqs else cursor["seq"]
@@ -2057,9 +2063,10 @@ class AgentMixin(_RunnerBase):
 
         The sink returns None: the client renders the text, the buffer emits one
         ephemeral frame per window (or size), and _flush_deltas drains the tail
-        when the drive stops. A delta never reaches the store: the settled
-        assistant message is the durable record, so the journal and the export
-        carry no chunk rows and a reload replays messages, not tokens.
+        when the answer is written (and once more when the drive stops). A delta
+        never reaches the store: the settled assistant message is the durable
+        record, so the journal and the export carry no chunk rows and a reload
+        replays messages, not tokens.
         """
 
         def emit(text: str) -> None:
@@ -2076,7 +2083,12 @@ class AgentMixin(_RunnerBase):
         buffer.push(text_delta)
 
     def _flush_deltas(self, session_id: str) -> None:
-        """Publish the tail of a coalesced answer (drive end, pause, error)."""
+        """Publish the tail of a coalesced answer.
+
+        Called as the answer is persisted (so the tail precedes the settled
+        step the SPA replaces the draft with) and again when the drive stops
+        (pause, cancellation, error) so a stream that died loses no text.
+        """
         with self._delta_lock:
             buffer = self._delta_buffers.pop(session_id, None)
         if buffer is not None:
