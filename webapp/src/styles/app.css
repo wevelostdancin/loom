@@ -45,7 +45,9 @@ a:hover {
 }
 
 /* Link-shaped buttons are buttons: the underline would read as a second
-   affordance on the same control (CompletionCard, ArtifactsPanel, ExportView). */
+   affordance on the same control (CompletionCard, ArtifactsPanel, ExportView).
+   `.btn` is the legacy recipe and needs the same reset. */
+a.btn:hover,
 a.ui-btn:hover,
 a.tx-btn:hover {
   text-decoration: none;
