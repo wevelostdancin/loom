@@ -806,6 +806,63 @@ def test_stream_global_recovers_when_a_delete_rewinds_the_rowid_cursor(
         store.close()
 
 
+def test_the_global_page_moves_the_cursor_past_ignored_kinds(store: SessionStore) -> None:
+    """A kind filter over a rowid range scans the whole tail (no index on kind).
+
+    The page is therefore read unfiltered and the cursor moves with every row
+    read, even when none of them is inbox-worthy.
+    """
+    for index in range(3):
+        store.append_event("busy", "pipeline_progress", json.dumps({"i": index}))
+
+    rows = store.events_after_rowid(0, limit=2)
+
+    assert [row["kind"] for row in rows] == ["pipeline_progress", "pipeline_progress"]
+    cursor = int(rows[-1]["event_rowid"])
+    assert cursor == 2
+    # The next poll continues from the last row read, not from the old cursor.
+    assert [row["event_rowid"] for row in store.events_after_rowid(cursor)] == [3]
+    assert store.events_after_rowid(3) == []
+
+
+def test_stream_global_advances_its_cursor_through_ignored_kinds(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Every poll used to rescan the whole tail because the cursor never moved."""
+    monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
+    monkeypatch.setattr("loom.events._POLL_INTERVAL_S", 0.01)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    try:
+        bus = EventBus(store)
+        cursors: list[int] = []
+        real = store.events_after_rowid
+
+        def spy(rowid: int, *, limit: int = 256) -> list[dict]:
+            cursors.append(rowid)
+            return real(rowid, limit=limit)
+
+        monkeypatch.setattr(store, "events_after_rowid", spy)
+        calls = {"n": 0}
+
+        def stop() -> bool:
+            calls["n"] += 1
+            return calls["n"] > 8
+
+        stream = bus.stream_global(stop=stop)
+        assert next(stream) is None  # prime the generator: the cursor is 0
+        # A busy session writes frames the badge ignores: the poll must not
+        # restart from the old cursor on every tick.
+        for index in range(300):
+            store.append_event("busy", "pipeline_progress", json.dumps({"i": index}))
+
+        for _ in range(3):
+            assert next(stream) is None
+
+        assert cursors[-1] == store.max_event_rowid()
+    finally:
+        store.close()
+
+
 def test_stream_global_takes_its_cursor_before_subscribing(tmp_path: Path, monkeypatch) -> None:
     """An event written between subscribing and reading the cursor is in neither."""
     monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)

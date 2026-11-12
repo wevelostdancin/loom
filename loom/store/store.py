@@ -14,7 +14,7 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -2327,24 +2327,20 @@ class SessionStore:
             return None
         return str(rows[0]["session_id"]), int(rows[0]["seq"])
 
-    def inbox_events_after(
-        self, rowid: int, kinds: Collection[str], *, limit: int = 256
-    ) -> list[dict]:
-        """Inbox-worthy events inserted after ``rowid``, oldest first.
+    def events_after_rowid(self, rowid: int, *, limit: int = 256) -> list[dict]:
+        """One bounded page of events inserted after ``rowid``, oldest first.
 
         The global SSE stream used to be in-process only, so an event published
         by the worker never woke the API's badge. This query is the shared
-        cursor both processes see.
+        cursor both processes see. The page is deliberately NOT filtered by
+        kind: ``kind IN (...)`` over a rowid range has no index and rescans
+        the whole tail on every poll, while the unfiltered page walks the rowid
+        index and lets the caller's cursor advance past rows it ignores.
         """
-        wanted = tuple(kinds)
-        if not wanted:
-            return []
-        placeholders = ", ".join("?" for _ in wanted)
         rows = self._query(
             "SELECT rowid AS event_rowid, session_id, seq, kind, payload, created_at"
-            f" FROM events WHERE rowid > ? AND kind IN ({placeholders})"
-            " ORDER BY rowid ASC LIMIT ?",
-            (int(rowid), *wanted, int(limit)),
+            " FROM events WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+            (int(rowid), int(limit)),
         )
         return [dict(row) for row in rows]
 
