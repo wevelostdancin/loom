@@ -87,6 +87,25 @@ export function formatArguments(args: Record<string, unknown> | null): string {
   return parts.join(" · ");
 }
 
+/**
+ * A delegated run's structured result, as the `agent_step` event carries it
+ * (R2-B1). The event only ever holds these facts, never the child's traffic.
+ */
+export interface DelegateFacts {
+  /** The id a later `delegate(continue_id=…)` names; null in a legacy event. */
+  delegateId: string | null;
+  /** recon / research / critic — the envelope the child ran in. */
+  mode: string | null;
+  /** Steps the child took; null when the event predates the fact. */
+  steps: number | null;
+  /** The transcript was saved, so the id can actually be continued. */
+  resumable: boolean | null;
+  /** The child was cut off: its evidence is incomplete, not an answer. */
+  partial: boolean;
+  /** Why the child stopped (final, budget, loop, …). */
+  stop: string | null;
+}
+
 /** One tool call of the agent chain, with why it ran and what came back. */
 export interface AgentStep {
   type: "agent-step";
@@ -108,6 +127,8 @@ export interface AgentStep {
   observation: string;
   /** Workspace-relative files the call produced (a plot is one of them). */
   artifacts: string[];
+  /** The subagent card's facts; null for every ordinary tool call. */
+  delegate: DelegateFacts | null;
   status: ToolStatus;
   statusLabel: string;
 }
@@ -428,6 +449,7 @@ function newAgentStep(event: SessionEvent, key: string, tool: string): AgentStep
     arguments: args,
     observation,
     artifacts,
+    delegate: readDelegate(payload),
     status,
     statusLabel: TOOL_STATUS_LABEL[status],
   };
@@ -438,6 +460,29 @@ function readArguments(payload: Record<string, unknown>): Record<string, unknown
   return payload.arguments && typeof payload.arguments === "object"
     ? (payload.arguments as Record<string, unknown>)
     : null;
+}
+
+/**
+ * The subagent facts of an `agent_step` result, or null for an ordinary call.
+ *
+ * The session publishes `delegate` only for a delegated run (R2-B1): a legacy
+ * event, or a payload with neither a mode nor an id, is not a subagent card.
+ */
+function readDelegate(payload: Record<string, unknown>): DelegateFacts | null {
+  const raw = payload.delegate;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const mode = str(record.mode);
+  const delegateId = str(record.delegate_id);
+  if (mode === null && delegateId === null) return null;
+  return {
+    delegateId,
+    mode,
+    steps: num(record.steps),
+    resumable: typeof record.resumable === "boolean" ? record.resumable : null,
+    partial: record.partial === true,
+    stop: str(record.stop),
+  };
 }
 
 function readArtifacts(payload: Record<string, unknown>): string[] {
@@ -468,6 +513,7 @@ function newStartedStep(event: SessionEvent, key: string, tool: string): AgentSt
     arguments: args,
     observation: "",
     artifacts: [],
+    delegate: null,
     status: "running",
     statusLabel: TOOL_STATUS_LABEL.running,
   };
@@ -490,6 +536,8 @@ function settleStep(step: AgentStep, event: SessionEvent, payload: Record<string
     step.arguments = args;
     step.args = formatArguments(args);
   }
+  const delegate = readDelegate(payload);
+  if (delegate) step.delegate = delegate;
   step.status = str(payload.outcome) === "error" ? "error" : "done";
   step.statusLabel = TOOL_STATUS_LABEL[step.status];
   const start = parseTime(step.at);

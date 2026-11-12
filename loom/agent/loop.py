@@ -412,6 +412,10 @@ def run_loop(
                 # full output, never the full dump itself (spec §4.11).
                 "observation": observation,
                 "summary": result.summary,
+                # The tool's structured result (a delegated run's mode, steps
+                # and continuation id): the session turns it into the subagent
+                # card. The decisions table ignores it (see _JOURNAL_FIELDS).
+                "data": dict(result.data),
                 "run_id": result.run_id,
                 "error_code": result.error_code,
                 "full_output": result.full_output,

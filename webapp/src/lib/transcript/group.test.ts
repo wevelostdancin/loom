@@ -907,3 +907,97 @@ describe("buildTranscript — conversation", () => {
     expect(fold.analysis).toBe(true);
   });
 });
+
+describe("buildTranscript — delegated runs", () => {
+  const task =
+    "Собери по литературе, какие гены дифференциально экспрессируются при холодовом стрессе у пшеницы, и укажи источники";
+
+  function chainStep(items: TranscriptItem[]) {
+    const agent = items[0];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+    return agent.steps[0];
+  }
+
+  it("reads the subagent facts a delegated step reports", () => {
+    const events = [
+      ev(
+        1,
+        "tool_started",
+        { call_id: "c1", tool: "delegate", arguments: { task, mode: "research" } },
+        T0,
+      ),
+      ev(
+        2,
+        "agent_step",
+        {
+          call_id: "c1",
+          tool: "delegate",
+          outcome: "ok",
+          arguments: { task, mode: "research" },
+          delegate: {
+            delegate_id: "research-1a2b3c4d5e6f",
+            mode: "research",
+            steps: 4,
+            resumable: true,
+            partial: false,
+            stop: "final",
+          },
+        },
+        T1,
+      ),
+    ];
+    const step = chainStep(buildTranscript(events, foldEvents(events), { status: "running" }));
+
+    expect(step?.tool).toBe("delegate");
+    expect(step?.delegate).toEqual({
+      delegateId: "research-1a2b3c4d5e6f",
+      mode: "research",
+      steps: 4,
+      resumable: true,
+      partial: false,
+      stop: "final",
+    });
+    // The card shows the task from its beginning, so the whole text survives.
+    expect(step?.arguments?.task).toBe(task);
+  });
+
+  it("keeps the mode while the child runs and settles the partial stop", () => {
+    const started = [
+      ev(
+        1,
+        "tool_started",
+        { call_id: "c1", tool: "delegate", arguments: { task, mode: "recon" } },
+        T0,
+      ),
+    ];
+    const running = chainStep(buildTranscript(started, foldEvents(started), { status: "running" }));
+    expect(running?.delegate).toBeNull();
+    expect(running?.arguments?.mode).toBe("recon");
+    expect(running?.status).toBe("running");
+
+    const settled = [
+      ...started,
+      ev(
+        2,
+        "agent_step",
+        {
+          call_id: "c1",
+          tool: "delegate",
+          outcome: "error",
+          arguments: { task, mode: "recon" },
+          delegate: { partial: true, steps: 2, stop: "budget", mode: "recon" },
+        },
+        T1,
+      ),
+    ];
+    const step = chainStep(buildTranscript(settled, foldEvents(settled), { status: "running" }));
+    expect(step?.status).toBe("error");
+    expect(step?.delegate).toMatchObject({ partial: true, steps: 2, stop: "budget" });
+  });
+
+  it("leaves an ordinary tool call without subagent facts", () => {
+    const events = [ev(1, "agent_step", { tool: "read_file", outcome: "ok" }, T0)];
+    const step = chainStep(buildTranscript(events, foldEvents(events), { status: "running" }));
+    expect(step?.delegate).toBeNull();
+  });
+});

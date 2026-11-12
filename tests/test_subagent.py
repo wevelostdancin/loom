@@ -1013,3 +1013,65 @@ def test_the_driver_saves_the_child_and_journals_its_steps(tmp_path, monkeypatch
     delegate_id = stored["histories"][0]["delegate_id"]
     assert delegate_id.startswith("research-")
     assert any(row["tool"] == "read_file" for row in store.decisions("s1"))
+
+
+# -- the live chain: the subagent card's facts travel in the event -------------
+
+
+def test_a_delegated_step_event_carries_its_structured_result(tmp_path) -> None:
+    """R2-B1: the chain draws a subagent card from the event, not from a slug.
+
+    result.data was a journal fact only, so the live chain saw the tool name and
+    the raw arguments: a delegation rendered as "delegate" with a task clipped
+    from its tail, and no mode, step count or continuation id.
+    """
+    from loom.agent.budget import Budget
+    from loom.agent.session import run_agent_session
+    from loom.events import EventBus
+
+    store = SessionStore(str(tmp_path / "loom.db"))
+    events = EventBus(store)
+    # A fresh registry: _parent() already holds a delegate stub, and the real
+    # tool refuses to be registered over it.
+    registry = ToolRegistry()
+    registry.register(_tool("read_file", ToolEffect.READ))
+    DelegateTool(parent=registry, recon_factory=_recon).register(registry)
+    decisions = iter(
+        [
+            ModelDecision(
+                thought="поручу разведку",
+                tool="delegate",
+                arguments={"task": "inspect /data", "mode": "recon"},
+                tool_call_id="c1",
+            ),
+            ModelDecision(thought="", tool="read_file", arguments={"path": "a"}, tool_call_id="c2"),
+            ModelDecision(thought="", final="готово"),
+        ]
+    )
+
+    run = run_agent_session(
+        store=store,
+        events=events,
+        session_id="s1",
+        workspace=tmp_path,
+        budget=Budget(max_steps=5),
+        decider=lambda observations: next(decisions),
+        registry=registry,
+    )
+
+    assert run.stop is AgentStop.FINAL
+    steps = {
+        str(event.payload["tool"]): event.payload
+        for event in events.replay("s1")
+        if event.kind == "agent_step" and event.payload.get("tool")
+    }
+    delegate = steps["delegate"]["delegate"]
+    assert delegate["mode"] == "recon"
+    assert delegate["delegate_id"].startswith("recon-")
+    assert delegate["steps"] == 1
+    assert delegate["stop"] == "final"
+    # The fields the chain already read keep their shape.
+    assert steps["delegate"]["arguments"] == {"task": "inspect /data", "mode": "recon"}
+    assert steps["delegate"]["outcome"] == "ok"
+    # An ordinary tool call carries no subagent card.
+    assert steps["read_file"]["delegate"] is None
