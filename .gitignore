@@ -65,3 +65,4 @@ webapp/.vite/
 
 # semantic code index (tools/loom-index, rebuilt on demand)
 .loom-index/
+.worktrees/
