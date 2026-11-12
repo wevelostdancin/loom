@@ -437,7 +437,6 @@ export interface InboxResponse {
   items: InboxItem[];
   /** Decisions only: notices are facts, not people waiting. */
   waiting: number;
-  notices?: number;
 }
 
 export interface DataRoot {
