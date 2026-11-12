@@ -71,7 +71,7 @@ function ArtifactPreview({
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
-  const url = artifactPath(sessionId, item.key);
+  const url = artifactPath(sessionId, item.key, item.kind);
 
   // A modal dialog takes the focus and gives it back: otherwise the keyboard
   // stays behind the overlay and Escape has nowhere to return to.
@@ -244,7 +244,7 @@ export function ArtifactsPanel({
                     {artifact.exists ? (
                       <a
                         className={buttonClassName({ variant: "ghost", size: "sm" })}
-                        href={artifactPath(sessionId, artifact.key)}
+                        href={artifactPath(sessionId, artifact.key, artifact.kind)}
                         download={artifact.key.split("/").pop() ?? "artifact"}
                       >
                         <Icon name="download" size={14} />

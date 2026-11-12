@@ -112,13 +112,21 @@ function query(params: Record<string, string | number | undefined>): string {
 /**
  * Encode a file key as a safe path.
  *
- * `runs/…` keys are journal artifacts (a report, a run's outputs); every other
- * key is a workspace file a step wrote (a plot, a notebook), served by the
- * workspace route. Both encode each segment, never the separators.
+ * The kind decides the route: a `workspace` row is a file a step wrote into the
+ * session workspace (a plot, a notebook) and the workspace route serves it;
+ * every other kind is a registered artifact under `runs/{session_id}/…`. Both
+ * encode each segment, never the separators.
+ *
+ * Without a kind the key itself decides: only this session's own run directory
+ * can hold artifacts. A workspace file the agent put in a `runs/` directory of
+ * its own is not an artifact key — the artifact route only serves the keys of
+ * the artifact table and answers 404 for it.
  */
-export function artifactPath(sessionId: string, key: string): string {
+export function artifactPath(sessionId: string, key: string, kind?: string): string {
   const encoded = key.split("/").map(encodeURIComponent).join("/");
-  const base = key.startsWith("runs/") ? "artifacts" : "workspace";
+  const artifactKey =
+    kind === undefined ? key.startsWith(`runs/${sessionId}/`) : kind !== "workspace";
+  const base = artifactKey ? "artifacts" : "workspace";
   return `/sessions/${encodeURIComponent(sessionId)}/${base}/${encoded}`;
 }
 
