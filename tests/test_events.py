@@ -212,14 +212,12 @@ def test_eventbus_contiguous_tail_is_not_truncated(store: SessionStore) -> None:
     tail = bus.replay("s1", after_seq=2)
     assert [e.seq for e in tail] == [3]
     assert tail.truncated is False
-    assert tail.snapshot_required is False
     assert tail.earliest_seq == 1
     assert tail.epoch == bus.epoch
 
     silent = bus.replay("s1", after_seq=3)
     assert list(silent) == []
     assert silent.truncated is False
-    assert silent.snapshot_required is False
 
 
 def test_eventbus_cursor_before_earliest_is_truncated(store: SessionStore) -> None:
@@ -233,7 +231,6 @@ def test_eventbus_cursor_before_earliest_is_truncated(store: SessionStore) -> No
 
     page = bus.replay("s1", after_seq=1)
     assert page.truncated is True
-    assert page.snapshot_required is True
     assert page.earliest_seq == 3
     assert [e.seq for e in page] == [3]
 

@@ -798,7 +798,7 @@ def plan_compiled_payload(plan: ExecutionPlan) -> dict[str, Any]:
                 "kind": step.kind,
                 "needs": list(step.needs),
                 # The digest the step will consume: the plan view can then show
-                # which reference a selector resolved to before it runs.
+                # which reference the plan resolved to before it runs.
                 "reference_sha256": step.reference_sha256,
             }
             for step in plan.steps

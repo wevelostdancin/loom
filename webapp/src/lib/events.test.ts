@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { EVENT_KINDS, type SessionEvent } from "../api/types";
-import { appendEvents, foldEvents, GATE_NODES, settlesDraft, type AnswerDelta } from "./events";
+import { foldEvents, GATE_NODES, settlesDraft, type AnswerDelta } from "./events";
 
 function event(seq: number, kind: string, payload: Record<string, unknown> = {}): SessionEvent {
   return { seq, kind, payload, created_at: null };
@@ -232,15 +232,6 @@ describe("foldEvents", () => {
       event(index + 1, "stage", { node: "plan" }),
     );
     expect(foldEvents(events).log).toHaveLength(500);
-  });
-});
-
-describe("appendEvents", () => {
-  it("is equivalent to folding the concatenation", () => {
-    const first = [event(1, "stage", { node: "select_pipeline" })];
-    const second = [event(2, "hitl_pending", { type: "manual_review" })];
-    const appended = appendEvents(first, second);
-    expect(appended).toEqual(foldEvents([...first, ...second]));
   });
 });
 

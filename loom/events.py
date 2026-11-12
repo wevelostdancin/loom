@@ -129,8 +129,6 @@ class Replay(list[Event]):
     Attributes:
         truncated: True when the store no longer holds the events right after
             the requested cursor — the client must refetch a snapshot.
-        snapshot_required: Alias of :attr:`truncated` for callers that think in
-            snapshot terms.
         earliest_seq: Earliest seq still stored for the session (None if the
             session has no events).
         epoch: Token of the bus that served the page; a changed epoch means
@@ -150,11 +148,6 @@ class Replay(list[Event]):
         self.truncated = truncated
         self.earliest_seq = earliest_seq
         self.epoch = epoch
-
-    @property
-    def snapshot_required(self) -> bool:
-        """True when the cursor is behind the store: refetch a snapshot."""
-        return self.truncated
 
 
 def format_sse(event: Event, epoch: str | None = None) -> str:
@@ -414,7 +407,7 @@ class EventBus:
     def replay(self, session_id: str, after_seq: int = 0) -> Replay:
         """Return stored events with ``seq > after_seq`` plus continuity metadata (§8).
 
-        ``truncated`` (alias ``snapshot_required``) is true only when the
+        ``truncated`` flag is true only when the
         cursor is real but the store no longer holds the events right after it
         — ``earliest_seq > after_seq + 1``. An empty tail behind a contiguous
         cursor stays ``truncated=False``, so a client can tell a gap from
@@ -497,11 +490,11 @@ class EventBus:
                 last_seq = event.seq
                 yield event
             while not should_stop():
-                page = self._next_events(session_id, q, last_seq)
-                if not page:
+                batch = self._next_events(session_id, q, last_seq)
+                if not batch:
                     yield None  # heartbeat tick
                     continue
-                for event in page:
+                for event in batch:
                     # An ephemeral frame has no stored seq: it is delivered,
                     # but the replay cursor stays on the last durable event.
                     if not event.ephemeral:

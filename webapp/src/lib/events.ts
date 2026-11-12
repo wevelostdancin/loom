@@ -704,21 +704,6 @@ export function foldJournal(
   return live;
 }
 
-/**
- * Merge live frames into an existing fold without replaying the whole journal.
- *
- * A fold is cheap (a few hundred events), so this simply re-folds the full
- * list; keeping one code path is deliberate — divergent incremental rules are
- * how a UI and a replay start disagreeing.
- */
-export function appendEvents(
-  events: readonly SessionEvent[],
-  incoming: readonly SessionEvent[],
-  pending?: Pending | null,
-): FoldResult {
-  return foldEvents([...events, ...incoming], pending);
-}
-
 /** The stage the run is on right now: a gate awaiting a human, else the live stage. */
 export function activeNode(graph: GraphModel): GraphNode | null {
   const waiting = graph.nodes.find((node) => node.status === "waiting_hitl");

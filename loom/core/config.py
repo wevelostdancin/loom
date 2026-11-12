@@ -101,7 +101,7 @@ class LoomConfig:
     context_max_observation_chars: int = 800
 
     # Agent-only answer path (temporary TRUST/SAFETY escape hatch, §7): when
-    # the selector concludes that NO pipeline fits the task (an explicit
+    # the model concludes that NO pipeline fits the task (an explicit
     # ``{"pipeline": null}`` answer), route the session to the plain
     # generate/execute agent loop and answer directly instead of pausing for a
     # human pipeline choice. This deliberately lets the agent answer tasks

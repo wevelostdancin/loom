@@ -348,7 +348,7 @@ class PipelineListResponse(BaseModel):
     The pipeline list is exposed under ``entries`` (checklist gate 4) — the
     same name as :meth:`loom.registry.index.RegistryIndex.entries`, so the
     response mirrors the registry API instead of inventing a parallel key.
-    Unlike the selector-facing ``entries()``, this listing includes optional
+    Unlike the registry's ``entries()``, this listing includes optional
     and draft manifests so the UI can manage them.
     """
 
