@@ -9,9 +9,11 @@
 #
 # Jobs:
 #   quality       — ruff (lint + format), mypy, pytest with coverage on 3.11/3.12/3.13
-#   webapp        — SPA typecheck + unit tests + production build, token sync
+#   webapp        — token sync, biome format + lint, typecheck, unit tests, build
+#   webapp-visual — Playwright smoke with the axe WCAG gate
 #   guards        — forbidden deps / imports (biomni, nest_asyncio), CVE audit of uv.lock
-#   docker        — image build (no push)
+#   eval-agent    — the agent hardening scenarios (pytest evals)
+#   docker        — image build, then a real Nextflow run on the synthetic fixture
 
 name: regression
 
@@ -108,6 +110,7 @@ jobs:
       # land code the hook would rewrite.
       - name: Format check (biome)
         run: npm run format:check
+        working-directory: webapp
 
       # The formatter never looked at the code; the linter does (a11y,
       # correctness, suspicious). Warnings stay visible, errors fail the job.
