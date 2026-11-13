@@ -405,8 +405,26 @@ its report, RO-Crate and export zip under the deployment's artifact root.
 
 ### 8. Updating after a GitHub push
 
-The container cannot rebuild itself (it ships no update script and no Docker socket for that), so the
-update runs on the host, from the checkout:
+The deployment updates itself from the browser: **Settings → Обновление → Проверить обновления**
+compares the running image with the `main` image CI publishes to GHCR, and **Обновить** drains the
+queue, pulls it and recreates `api`/`worker`. The previous image is parked as `loom-rollback:previous`
+and restored automatically if the new one does not answer `/health`; the `loom-data` volume (database,
+artifacts, pipeline drafts, account) is untouched, and the durable queue resumes a running session
+after the restart.
+
+Every merge to `main` publishes `ghcr.io/wevelostdancin/loom:main` (linux/amd64 + linux/arm64) after
+the quality, webapp and image jobs pass. A private GHCR package needs its own token for the updater
+container, because the host `docker login` is not visible inside it. Add both lines to the
+project-root `.env` (gitignored) once:
+
+```bash
+LOOM_GHCR_USER=<github-user>
+LOOM_GHCR_TOKEN=<fine-grained PAT with read:packages>
+```
+
+The manual fallback still works from the host, and it is the only option when the updater cannot
+reach the registry. A stack created before the `updater` service existed needs one manual update
+first (`docker compose up -d` after pulling this version); from then on the button takes over:
 
 ```bash
 git pull                         # or: unpack the new ZIP over this folder
@@ -414,10 +432,13 @@ docker compose build
 docker compose up -d
 ```
 
-The `loom-data` volume — database, artifacts, pipeline drafts, account — is untouched, and the queue is
-durable, so a running session resumes after the restart. `docker compose build --pull` also refreshes
-the base image; check the result with `curl http://localhost:8000/system/version`. Take a backup first
-if the update matters: stop the writers, copy the volume ([Backups](#backups)), start them again.
+`docker compose build --pull` also refreshes the base image; check the result with
+`curl http://localhost:8000/system/version`. Take a backup first if the update matters: stop the
+writers, copy the volume ([Backups](#backups)), start them again.
+
+The updater sidecar itself keeps running the build it was started from until the next full
+`docker compose up -d`; the check/apply protocol is stable across releases, so that never blocks a
+later update. If a release ever changes it, recreate the stack once from the host.
 
 ---
 
@@ -505,12 +526,11 @@ token-only deployment. Full contract: [`docs/api.md`](docs/api.md#authentication
 
 ### Updates: CLI
 
-Updates are a host-side operation, never an HTTP one: there is no update button and the server does
-not update itself. In a Docker deployment there is no `loom update` either — rebuild from the checkout
-(`git pull && docker compose build && docker compose up -d`, see
-[Quick start §8](#8-updating-after-a-github-push)). For a native install, `loom update` is a thin
-wrapper over `scripts/update.sh`, which runs from the checkout the CLI belongs to and prints every
-step:
+In a native install updates are a host-side operation: `loom update` is a thin wrapper over
+`scripts/update.sh`, which runs from the checkout the CLI belongs to and prints every step. A Docker
+deployment has no `loom update` (there is no checkout to pull into); it updates through the compose
+`updater` sidecar from **Settings → Обновление**, or manually from the host — see
+[Quick start §8](#8-updating-after-a-github-push). The pipeline below is the native one:
 
 1. **preflight** — the checkout has an `origin`, `HEAD` is on a branch, the working tree is clean and
    the branch can fast-forward;
@@ -561,11 +581,13 @@ WantedBy=default.target
 
 A dirty working tree or a branch that has diverged from `origin/main` is refused with an instruction
 to update manually: nothing is merged, pulled or backed up in that case, and the server keeps serving.
-Updates never run on their own — only `loom update` (or `scripts/update.sh`) starts one.
+Updates never run on their own: a native install starts one with `loom update` (or `scripts/update.sh`), a Docker deployment with the confirmed Settings button.
 
-Container deployments do not update themselves: the shipped image sets `LOOM_DEPLOY=docker` (so does
+Container deployments take a different path: the shipped image sets `LOOM_DEPLOY=docker` (so does
 `docker-compose.yml`, for every service) and ships no `scripts/update.sh`, so `loom update` refuses
-with the host command instead — `docker compose build --pull && docker compose up -d`.
+with the host command instead. The SPA's update button talks to the `updater` sidecar, which pulls
+the published image and recreates `api`/`worker` (see [Quick start §8](#8-updating-after-a-github-push));
+`docker compose build --pull && docker compose up -d` remains the manual fallback.
 
 ### Windows
 
@@ -591,15 +613,17 @@ All commands run from the repository root.
 | Follow logs | `make logs` / `docker compose logs -f api worker` |
 | Restart without rebuilding | `docker compose restart api worker` |
 | Stop, keep data | `make down` / `docker compose down` |
-| Rebuild after `git pull` | `git pull && docker compose build --pull && docker compose up -d` |
+| Update from the UI | Settings → Обновление → Проверить обновления → Обновить: pulls the GHCR image, recreates api/worker, rolls back on a failed health check |
+| Rebuild locally (development) | `git pull && docker compose build --pull && docker compose up -d` (bypasses the updater) |
 | Open a shell in the API container | `docker compose exec api bash` |
 | Run any CLI command in the container | `docker compose exec api loom <command>` |
 | Reset the web account | `docker compose exec api loom set-password`, or `docker compose exec api rm /data/auth.json` and reload the page (setup again) |
 | Destroy all local state | `docker compose down -v` ⚠️ deletes the database, run artifacts and registry drafts |
 
 **Upgrades.** The SQLite schema and artifact layout are local to the deployment; back up the
-`loom-data` volume before a version jump (see [Backups](#backups)). Rebuild the image rather than
-patching it in place.
+`loom-data` volume before a version jump (see [Backups](#backups)). Use the UI update (or rebuild the
+image) rather than patching a container in place; the updater keeps the previous image under
+`loom-rollback:previous` and restores it when the new api fails its health check.
 
 **Resetting a broken deployment.** `docker compose down -v && make up` recreates the database and the
 writable pipeline registry. Data on bind mounts is never touched by this command; named volumes are.
@@ -635,6 +659,7 @@ both sides.
 services:
   api:      # loom serve --host 0.0.0.0 --port 8000 --no-worker, published on 127.0.0.1:8000
   worker:   # loom worker, waits for api to become healthy, no published port
+  updater:  # loom update-agent on :8099 (internal only): pulls the tracked image and recreates api/worker
 volumes:
   loom-data:       # /data: sqlite db, artifacts (runs/), Nextflow work dir, the account (auth.json)
   loom-pipelines:  # /app/pipelines: writable registry (drafts, approvals, promotions)
@@ -649,6 +674,7 @@ volumes:
 | Artifacts | `loom-data` volume, mounted at `/data` |
 | Account | `/data/auth.json` on the `loom-data` volume; created on the first visit, survives restarts and rebuilds |
 | Docker socket | mounted in the default stack, because nf-core pipelines pull their tools as containers and Nextflow needs the host daemon for that. It hands the containers the daemon's root access, so run this stack only on a machine you trust; remove the mount if your pipelines run from pre-pulled images |
+| Updater | same image as api/worker, `loom update-agent` on the internal port 8099 (never published); state in `/data/update-state.json`; the only service that recreates api/worker |
 
 The runtime image runs as UID `10001` (`loom`), not root. When you bind-mount host directories instead
 of using named volumes, make sure that user can read them.
@@ -730,9 +756,22 @@ throttled; wait for the number of seconds in `Retry-After` (it doubles per extra
 stack in WSL2 or Docker Desktop, see [Windows](#windows).
 
 **`loom update` refuses with a `docker compose build --pull` hint.** The deployment reports
-`LOOM_DEPLOY=docker` — the shipped image sets it and compose passes it to every service — and the
-image ships no `scripts/update.sh`, so it cannot rebuild itself; update from the host. A container
-started from a differently built image has to set `LOOM_DEPLOY=docker` itself.
+`LOOM_DEPLOY=docker` — the shipped image sets it and compose passes it to every service — so the CLI
+will not pull into a container. Use Settings → Обновление or the host fallback; a container started
+from a differently built image has to set `LOOM_DEPLOY=docker` itself.
+
+**The update check says «updater unavailable» or «not configured».** The API could not reach the
+`updater` service (`docker compose ps updater`, then `docker compose logs updater`). `not configured`
+means `LOOM_UPDATER_URL` is empty — the stack predates the updater or runs outside compose.
+
+**The check fails with `401`/`unauthorized` on a private GHCR package.** The updater container cannot
+see the host `docker login`; set `LOOM_GHCR_USER` and `LOOM_GHCR_TOKEN` (a fine-grained PAT with
+`read:packages`) in `.env` and `docker compose up -d updater`.
+
+**The update says `rolled_back`.** The new image started but did not answer `/health` in time (or
+compose refused to recreate the services); the previous image is running again. Read
+`docker compose logs api` and the detail in the status line, then retry or fix the image. The state
+file is `/data/update-state.json` on the `loom-data` volume.
 
 ---
 
@@ -767,10 +806,17 @@ list is in [`loom/core/config.py`](loom/core/config.py).
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `LOOM_DEPLOY` | deployment shape reported by `/system/version`: `native` (a git checkout `loom update` can update) or `docker` (`loom update` refuses and asks for a host rebuild); the image and compose set `docker` | `native` |
-| `LOOM_DRAIN_TIMEOUT_S` | how long `POST /system/drain` waits for active runs before cancelling them through the normal path | `300` |
+| `LOOM_DEPLOY` | deployment shape reported by `/system/version`: `native` (a git checkout `loom update` can update) or `docker` (the updater sidecar applies image updates); the image and compose set `docker` | `native` |
+| `LOOM_DRAIN_TIMEOUT_S` | how long `POST /system/drain` (and the update button) waits for active runs before cancelling them through the normal path | `300` |
 | `LOOM_BACKUPS_DIR` | where `scripts/update.sh` keeps SQLite snapshots before a pull | `<artifact_root>/backups` |
 | `LOOM_PYTHON` | interpreter the update script uses for its inline preflight/backup helpers (read by the script, not by `LoomConfig`) | the checkout's `.venv`, else `python3` |
+| `LOOM_IMAGE` | compose image tag for api/worker/updater; the updater pulls this tag on request | `ghcr.io/wevelostdancin/loom:main` |
+| `LOOM_UPDATE_IMAGE` | image the API reports and the updater tracks (compose sets it from `LOOM_IMAGE`) | empty (native) |
+| `LOOM_UPDATER_URL` | internal URL of the updater sidecar; empty hides the UI update button | empty |
+| `LOOM_UPDATER_TOKEN` | optional shared bearer secret between the API and the updater | empty |
+| `LOOM_UPDATE_STATE` | updater phase file on the shared data volume | `<artifact_root>/update-state.json` |
+| `LOOM_UPDATE_TIMEOUT_S` | how long the API waits for the updater before it lifts maintenance again | `900` |
+| `LOOM_GHCR_USER`, `LOOM_GHCR_TOKEN` | registry credentials the updater writes into its own docker config (a private GHCR package; `read:packages`) | empty (public image) |
 
 ### Paths and runtime
 
@@ -860,8 +906,10 @@ created on the first visit — there is no token to put here.
 | **Пайплайны** | registry with loader errors, tiers, statuses and historical runtime ranges |
 | **История** | finished runs |
 
-The Welcome screen carries the first-run checklist and the composer. The SPA does not
-update the deployment: updates run from the host (`loom update`, see [Updates: CLI](#updates-cli)).
+The Welcome screen carries the first-run checklist and the composer. In a Docker deployment the SPA
+updates it from **Settings → Обновление** (check, then a confirmed install; see
+[Quick start §8](#8-updating-after-a-github-push)); a native checkout still updates from the host
+(`loom update`, see [Updates: CLI](#updates-cli)).
 
 Auth: the laptop (loopback) needs no login. From another machine the SPA shows the username/password
 form ("Запомнить меня" keeps the session for 30 days). On a fresh install it shows **Создать аккаунт**
@@ -983,6 +1031,7 @@ release and whether one is installed, and never selects one automatically.
 | `loom gc [--days N] [--apply] [--json]` | reclaim disk: deletes only the Nextflow work directories of finished runs older than `--days` (default 7); dry run unless `--apply`; the session, report, RO-Crate, corpus, notebooks and transcript are never touched |
 | `loom serve [--host] [--port] [--registry-path P] [--no-worker] [--open/--no-open]` | FastAPI + queue worker |
 | `loom update [--skip-drain]` | back up, drain, pull, sync and rebuild the web UI of this checkout via `scripts/update.sh`; the restart is separate (see [Updates: CLI](#updates-cli)) |
+| `loom update-agent [--port]` | internal updater service of a Docker deployment: `/check`, `/apply`, `/status` on :8099; started by the compose `updater` service, not by hand |
 | `loom set-password [--username]` | set the single-user web password (`~/.loom/auth.json`) |
 | `loom worker [--interval-s 1.0]` | queue worker loop without the HTTP API |
 
@@ -1369,9 +1418,12 @@ key verifies as `key missing`, not as clean.
 - **Sandbox** — generated code runs in a separate process with resource and filesystem limits, but it
   shares the kernel. Keep the API behind a credential and on a trusted network until a
   container-per-run executor exists.
-- **Updates are explicit** — nothing updates on its own; `loom update` (a host-side wrapper over
-  `scripts/update.sh`) runs a fail-closed pipeline that refuses a dirty tree or a diverged branch,
-  snapshots the database first and never merges. The server never updates itself over HTTP.
+- **Updates are explicit** — nothing updates on its own. A native checkout runs `loom update` (a
+  host-side wrapper over `scripts/update.sh`) with its fail-closed preflight; a Docker deployment
+  offers the update in Settings and applies it only after a confirmed click. The updater drains first,
+  pulls the published image, keeps the previous one for rollback and restores it when the new api
+  fails `/health`. The compose updater port is never published and sits behind the same authenticated
+  API route as every other browser action.
 - **Never commit secrets** — `.env` is gitignored; `.env.example` contains placeholders only.
 
 ---

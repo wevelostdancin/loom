@@ -96,6 +96,18 @@
   color: var(--loom-label-caption);
 }
 
+/* The 28px close box keeps its size; the touch target grows to 44px around it
+   (the same invisible hit zone the chrome controls use, tokens.css). */
+.upload-task-dismiss {
+  position: relative;
+}
+
+.upload-task-dismiss::after {
+  content: "";
+  position: absolute;
+  inset: calc((var(--loom-touch) - var(--loom-control-sm)) / -2);
+}
+
 .upload-progress {
   height: 4px;
   overflow: hidden;

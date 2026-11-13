@@ -539,6 +539,19 @@ body[data-resizing="true"] {
   line-height: var(--loom-lh-meta);
 }
 
+/* The update check result: quiet by default, louder only when it is news. */
+.settings-text[data-tone="ok"] {
+  color: var(--loom-success-text);
+}
+
+.settings-text[data-tone="warn"] {
+  color: var(--loom-warn-text);
+}
+
+.settings-text[data-tone="error"] {
+  color: var(--loom-error-text);
+}
+
 .settings-help {
   margin: -2px 0 0;
   color: var(--loom-label-caption);
@@ -583,6 +596,14 @@ body[data-resizing="true"] {
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
+}
+
+/* On a phone the update buttons are the section's only actions: give them the
+   full 44px touch target instead of the compact desktop box. */
+@media (max-width: 719.98px) {
+  .settings-update-actions .btn {
+    min-height: var(--loom-touch);
+  }
 }
 
 .shortcut-grid {

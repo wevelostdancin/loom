@@ -12,9 +12,9 @@ Auth: `secure` means the route carries the bearer/cookie dependency — on the d
 (`dependencies=secure`) or on the router it is mounted on; `open` means no dependency is
 attached. The `/auth/*` routes are open on purpose: they establish the session.
 
-**99 routes in 5 modules.**
+**102 routes in 5 modules.**
 
-## `loom/server/api.py` — 60 routes
+## `loom/server/api.py` — 63 routes
 
 | Method | Path | Handler | Summary | Auth |
 | --- | --- | --- | --- | --- |
@@ -77,6 +77,9 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | PUT | `/skills/{name}` | `update_skill` | (no docstring) | secure |
 | GET | `/support/matrix` | `get_support_matrix` | Validated/experimental (pipeline, organism pack, data kind) rows. | secure |
 | POST | `/system/drain` | `system_drain` | Enter maintenance and wait for active runs (spec §2.2.3). | secure |
+| GET | `/system/update` | `system_update_check` | Whether the registry serves a newer image than this deployment runs. | secure |
+| POST | `/system/update` | `system_update` | Drain, then let the updater pull and recreate the containers. | secure |
+| GET | `/system/update/status` | `system_update_status` | The updater's last/current phase, read from the shared state file. | secure |
 | GET | `/system/version` | `system_version` | Which build this process runs, and how it is deployed. | secure |
 
 ## `loom/server/skills_api.py` — 2 routes

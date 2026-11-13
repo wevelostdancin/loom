@@ -1,6 +1,10 @@
 # Loom: обновления, вход и лаунчер (дизайн)
 
 > Статус: proposed. Реализация — после ревью и одобрения; далее task-level план.
+> Обновление 2026-11-13: Docker-деплой теперь тоже обновляется из UI — CI публикует образ в GHCR,
+> compose-сервис `updater` тянет его и пересоздаёт api/worker (см. §2.3 и
+> `.superpowers/plans/2026-11-13-docker-self-update-and-upload-dismiss.md`). Нативная часть ниже
+> (git ls-remote + `scripts/update.sh`) не меняется.
 > Сопутствует: docs/superpowers/specs/2026-11-09-loom-explore-ecosystem.md
 > (общая механика миграций `schema_version`). Контекст: README (deploy/CLI).
 
@@ -58,10 +62,13 @@
   `loom update`.
 - Никакого merge: расхождение веток — честная ошибка с инструкцией.
 - Не обновляться посреди прогонов без drain (см. 2.2.3).
-- Docker-вариант: кнопка в UI не пересобирает собственный контейнер. Там —
-  `scripts/update.sh` рядом с compose-файлом на хосте (`docker compose build
-  --pull && up -d`) либо команда из README; кнопка UI в контейнерном деплое
-  скрыта и заменена подсказкой с командой.
+- Docker-вариант (обновление 2026-11-13): кнопка в UI не пересобирает
+  собственный контейнер. CI публикует multi-arch образ в GHCR на каждый merge
+  в `main`, а compose-сервис `updater` (тот же образ, `loom update-agent`) по
+  подтверждённой кнопке тянет образ и пересоздаёт api/worker через
+  `docker compose up -d --no-deps`; при непрошедшем `/health` возвращает
+  предыдущий образ (`loom-rollback:previous`). Ручной путь
+  (`docker compose build --pull && up -d`) остаётся запасным.
 
 ## 3. Вход: логин/пароль
 

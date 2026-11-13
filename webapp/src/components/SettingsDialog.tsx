@@ -6,6 +6,7 @@ import { MIN_PASSWORD_LENGTH, passwordLengthError, passwordMismatchError } from 
 import type { AppState } from "../store/appStore";
 import { actions } from "../store/appStore";
 import { Icon } from "./Icons";
+import { UpdateSettings } from "./UpdateSettings";
 
 export function SettingsDialog({
   state,
@@ -52,6 +53,9 @@ export function SettingsDialog({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  // The update confirm is its own modal (portal): while it is open, Escape and
+  // Tab belong to it, not to this dialog.
+  const confirmingRef = useRef(false);
 
   useEffect(() => {
     let alive = true;
@@ -163,6 +167,7 @@ export function SettingsDialog({
     panelRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing) return;
+      if (confirmingRef.current) return;
       if (event.key === "Escape") {
         event.stopPropagation();
         closeRef.current();
@@ -297,6 +302,12 @@ export function SettingsDialog({
               </button>
             </div>
           </section>
+
+          <UpdateSettings
+            onConfirmingChange={(open) => {
+              confirmingRef.current = open;
+            }}
+          />
 
           <section className="settings-section">
             <div className="settings-label">Пароль</div>

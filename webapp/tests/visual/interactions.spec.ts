@@ -339,7 +339,25 @@ test("settings describe connection state in operator language", async ({ page })
   const dialog = page.getByRole("dialog", { name: "Настройки" });
   await expect(dialog.getByRole("button", { name: "Проверить подключение" })).toBeVisible();
   await expect(dialog.getByText("/health", { exact: false })).toHaveCount(0);
-  await expect(dialog.locator("dl.settings-facts")).toBeVisible();
+  // The first facts list is the server one; "Обновление" adds its own below.
+  await expect(dialog.locator("dl.settings-facts").first()).toBeVisible();
+});
+
+test("settings explain an updater that is not configured", async ({ page }) => {
+  await page.goto(HASH);
+  await page.locator(".tx").waitFor();
+  await page.getByRole("button", { name: "Настройки" }).click();
+  const dialog = page.getByRole("dialog", { name: "Настройки" });
+  const section = dialog.locator("section", { hasText: "Обновление" });
+
+  // The running build is read on open; the fixtures report a docker deployment.
+  await expect(section.getByText("Развёртывание")).toBeVisible();
+  await expect(section.getByText("Docker-контейнер")).toBeVisible();
+
+  await section.getByRole("button", { name: "Проверить обновления" }).click();
+  await expect(section.getByText("Обновление не настроено на сервере.")).toBeVisible();
+  // An unsupported server explains the manual path instead of offering a button.
+  await expect(section.getByRole("button", { name: "Обновить" })).toHaveCount(0);
 });
 
 test("the settings dialog keeps the provider save action in view", async ({ page }) => {

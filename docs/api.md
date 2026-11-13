@@ -152,6 +152,9 @@ curl -s $BASE/sessions/$SID/export -H "$A" -o loom-$SID.zip
 | GET | `/metrics` | Prometheus text exposition computed from the durable store |
 | GET | `/system/version` | `{version, commit, started_at, deploy}`: what this process runs |
 | POST | `/system/drain` | `{draining, active_sessions}`: maintenance on, wait for active runs |
+| GET | `/system/update` | update check: `{supported, available, image, current_digest, latest_digest, checked_at, reason, detail}` |
+| POST | `/system/update` | drain, then start a container update; `202` or `409`/`503`/`500` with the reason |
+| GET | `/system/update/status` | updater phase: `{state, started_at, finished_at, detail, target_digest, previous_digest}` |
 
 `/ready` returns `{"status":"ok","nextflow":"24.10.0","llm":"ok","sqlite":"ok"}` on success. A `503`
 names the failing dependency in `detail`.
@@ -167,17 +170,36 @@ loom_session_errors_total
 
 ### Version and updates
 
-`GET /system/version` reports the running version, the checkout's commit (`null` outside a git
-checkout), the process start time and the deployment shape (`native`, or `docker` when
-`LOOM_DEPLOY=docker`). No secrets are included. It is the only system endpoint about updates: there is
-no update-check route and no HTTP update route, because the server never updates itself.
+`GET /system/version` reports the running version, the commit (the checkout's HEAD, or the image's
+`LOOM_GIT_SHA` build label in a container), the process start time and the deployment shape
+(`native`, or `docker` when `LOOM_DEPLOY=docker`). No secrets are included.
 
-Updating is a host-side operation: `loom update` (a thin wrapper) or `bash scripts/update.sh`. It
-drains through `POST /system/drain`, snapshots the SQLite database (rotation keeps five), runs
+**Native deployments** update on the host: `loom update` (a thin wrapper) or `bash scripts/update.sh`.
+It drains through `POST /system/drain`, snapshots the SQLite database (rotation keeps five), runs
 `git pull --ff-only` and `uv sync --frozen`, then `npm ci` + `npm run build` for the SPA (reported as
 `::step webapp` and `::step webapp-dist`). The restart is a separate step — `scripts/loom-serve.sh` or
-systemd — and the `commit` above changes only after it. In a `docker` deployment `loom update` refuses
-and asks for `docker compose build && docker compose up -d` on the host.
+systemd — and the `commit` above changes only after it.
+
+**Docker deployments** update through the compose `updater` sidecar (the same image, running
+`loom update-agent`), which owns the Docker socket and is reachable only on the compose network:
+
+- `GET /system/update?refresh=1` asks the sidecar to compare the running image id with the
+  `linux/<arch>` manifest on the registry (`docker manifest inspect`). `supported` is false for a
+  native checkout (`reason: "native"`) or when no updater is configured (`reason: "not-configured"`);
+  `available` is `null` when the probe itself failed — unknown is never reported as "up to date".
+- `POST /system/update` drains exactly like `/system/drain`, then asks the sidecar to pull the image
+  and recreate `api`/`worker` with `docker compose -p loom ... up -d --no-deps`; it answers `202`
+  before the containers restart. A failed drain or an unreachable sidecar lifts maintenance again
+  (`500`/`503` with the reason). The updater parks the previous image as `loom-rollback:previous` and
+  restores it when the new api does not answer `/health` in time.
+- `GET /system/update/status` reads the sidecar's state file from the shared data volume: `idle`,
+  `pulling`, `restarting`, `verifying`, `done`, `failed` or `rolled_back`, with `started_at`,
+  `finished_at`, `updated_at`, `detail`, `target_digest` and `previous_digest`.
+
+The SPA's Settings → «Обновление» section drives this flow and is the only update entry point;
+applying is always a confirmed click, never automatic. A private GHCR package needs
+`LOOM_GHCR_USER`/`LOOM_GHCR_TOKEN` (a token with `read:packages`) for the updater container: the
+host's `docker login` is not visible inside it.
 
 `POST /system/drain` turns maintenance on (new sessions get `503` until the process restarts) and waits
 up to `LOOM_DRAIN_TIMEOUT_S` (default 300 s) for active runs; runs still going at the deadline are

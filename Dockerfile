@@ -12,7 +12,10 @@
 # The browser SPA (`webapp/`) is built in a throwaway Node stage and copied in
 # as static files: the runtime image stays Python-only (no Node, no dev server),
 # and FastAPI serves the shell + hashed assets from `/app/webapp/dist`.
-FROM node:22-slim AS webapp
+# The SPA is platform-independent static output: build it on the build host
+# (BUILDPLATFORM) even when the runtime image targets another architecture.
+# Without this, a multi-arch publish runs npm/vite under QEMU for arm64.
+FROM --platform=$BUILDPLATFORM node:22-slim AS webapp
 
 WORKDIR /webapp
 # Dependencies first (cached): `npm ci` reads the committed lock verbatim.
@@ -31,14 +34,20 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /uvx /bin/
 # NXF_VER mirrors the Nextflow release baked in below (kept in sync with
 # ARG NEXTFLOW_VERSION) and NXF_HOME is fixed (instead of ~/.nextflow) so the
 # framework lives at a predictable path shared by every runtime user.
-# Deployment shape (spec §2.1): the image cannot rebuild itself — it ships no
-# `scripts/update.sh` — so /system/version must report "docker" and `loom
-# update` refuses with the host command (`docker compose build && docker
-# compose up -d`). docker-compose.yml passes the same value in each service's
-# `environment:` block, where it takes precedence over a stale `.env`.
+# Deployment shape (spec §2.1): /system/version reports "docker" and `loom
+# update` refuses with the host command, but the deployment updates itself
+# through the compose `updater` service (same image, `loom update-agent`):
+# it pulls the tracked image, recreates api/worker from the compose file baked
+# into the new image (the COPY below) and rolls back if the new image fails
+# /health. docker-compose.yml passes the same LOOM_DEPLOY value in each
+# service's `environment:` block, where it takes precedence over a stale `.env`.
+# LOOM_GIT_SHA is the commit the image was built from: the publish job and
+# `make up` pass GIT_SHA as a build arg, so /system/version (and the updater's
+# fallback of _git_head()) report it; the default keeps a bare build honest.
 # MAMBA_ROOT_PREFIX points at the writable /data volume: micromamba's package
 # cache lives there, while ensure_environment builds the per-run prefixes under
 # LOOM_ARTIFACT_ROOT/envs (/data/runs/envs). Both survive a rebuilt container.
+ARG GIT_SHA=unknown
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     NXF_VER=24.10.0 \
@@ -47,6 +56,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never \
     LOOM_DEPLOY=docker \
+    LOOM_GIT_SHA=$GIT_SHA \
     MAMBA_ROOT_PREFIX=/data/mamba \
     PATH="/app/.venv/bin:$PATH"
 
@@ -134,6 +144,30 @@ RUN curl -fsSL --retry 3 -o /usr/local/bin/nextflow \
     && nextflow -version 2>&1 | grep -q "version ${NEXTFLOW_VERSION}" \
     && nextflow -version
 
+# docker compose CLI plugin: the `updater` service recreates api/worker with
+# `docker compose -p loom ... up -d --no-deps` against the host daemon, so the
+# plugin must be in the image (Debian's docker-cli package ships only the client
+# binary). Installed into the standard system plugin directory, pinned by
+# version + per-arch sha256 like Nextflow/micromamba: the upstream release has
+# per-arch assets, and a wrong download must fail the build, not surface at
+# update time. `docker compose version` needs no daemon and fails the build if
+# the plugin is not discoverable.
+ARG COMPOSE_VERSION=5.7.1
+ARG COMPOSE_SHA256_AMD64=af426722a8af5de812fcee30cc1c39f0639f5f723cbadefb25e5d4db054064cf
+ARG COMPOSE_SHA256_ARM64=f2f49f903240895fa764c0dca3a14548b754ad9426f6b609ccaf55ec5a3aa2a5
+RUN arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+         amd64) compose_arch=x86_64; compose_sha="${COMPOSE_SHA256_AMD64}" ;; \
+         arm64) compose_arch=aarch64; compose_sha="${COMPOSE_SHA256_ARM64}" ;; \
+         *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+       esac \
+    && mkdir -p /usr/local/lib/docker/cli-plugins \
+    && curl -fsSL --retry 3 -o /usr/local/lib/docker/cli-plugins/docker-compose \
+       "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-${compose_arch}" \
+    && echo "${compose_sha}  /usr/local/lib/docker/cli-plugins/docker-compose" | sha256sum -c - \
+    && chmod +x /usr/local/lib/docker/cli-plugins/docker-compose \
+    && docker compose version
+
 # Dependency layer first (cached): the lock is the single source of versions.
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project \
@@ -150,6 +184,11 @@ COPY examples ./examples
 # (and locally), not inside the shipped container (dev extras are absent).
 # Built SPA (static files only; the SPA talks to this same origin, no CORS).
 COPY --from=webapp /webapp/dist ./webapp/dist
+# The compose definition that ships with this image: the updater extracts it
+# from a freshly pulled image (docker create + docker cp) and recreates
+# api/worker with it, so the new containers always get the compose file that
+# matches the image — never a stale copy in the host checkout.
+COPY docker-compose.yml /app/docker-compose.yml
 
 # Second sync installs the project itself (editable-free) into /app/.venv.
 # Extras: llm-openai/llm-anthropic (provider clients; Anthropic is the
