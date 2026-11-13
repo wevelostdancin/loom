@@ -406,6 +406,60 @@ export interface PasswordChangeInput {
   new_password: string;
 }
 
+// -- system: version and self-update (plan 2026-11-13) ---------------------
+
+/** `GET /system/version`: what this process runs, and how it is deployed. */
+export interface SystemVersion {
+  version: string;
+  commit: string | null;
+  /** When this process came up; a different value means a restart happened. */
+  started_at: string;
+  /** "native" (a git checkout) or "docker" (the container updates itself). */
+  deploy: string;
+}
+
+/** `GET /system/update`: whether a newer image exists (the server caches 300 s). */
+export interface UpdateCheckResponse {
+  supported: boolean;
+  /** null = unknown: the registry answered nothing usable, see `detail`. */
+  available: boolean | null;
+  image: string | null;
+  current_digest: string | null;
+  latest_digest: string | null;
+  checked_at: string | null;
+  /** Why checking is unsupported: "native" | "not-configured" | a server reason. */
+  reason: string | null;
+  detail: string | null;
+}
+
+/** `POST /system/update` (202): the drain finished and the updater was asked. */
+export interface UpdateStartResponse {
+  started: boolean;
+  draining: boolean;
+  active_sessions: number;
+  detail?: string | null;
+}
+
+/** The updater's state machine (the shared state file). */
+export type UpdateState =
+  | "idle"
+  | "pulling"
+  | "restarting"
+  | "verifying"
+  | "done"
+  | "failed"
+  | "rolled_back";
+
+/** `GET /system/update/status`: the state file of the running updater. */
+export interface UpdateStatusResponse {
+  state: UpdateState;
+  started_at: string | null;
+  finished_at: string | null;
+  detail: string | null;
+  target_digest: string | null;
+  previous_digest: string | null;
+}
+
 export interface PilotStatus {
   mode: "pilot_single_user";
   actor: string;

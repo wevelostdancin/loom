@@ -337,6 +337,21 @@ class LoomConfig:
     #: Where the update pipeline keeps SQLite snapshots (spec §2.2.2); empty
     #: means ``<artifact_root>/backups``.
     backups_dir: str = ""
+    #: Container image whose newer digest the UI offers to install; empty means
+    #: this deployment does not track one (the native `loom update` path).
+    update_image: str = ""
+    #: Internal URL of the updater service (`loom update-agent`); empty means
+    #: no updater is deployed and the UI shows the manual host command.
+    updater_url: str = ""
+    #: Optional shared secret between the API and the updater service.
+    updater_token: str = ""
+    #: Where the updater records its phase; empty means
+    #: `<artifact_root>/update-state.json`.
+    update_state: str = ""
+    #: How long `POST /system/update` waits for the updater before it lifts
+    #: maintenance again (a failed pull must not leave the server refusing
+    #: sessions until the next restart).
+    update_timeout_s: int = 900
 
     def __post_init__(self) -> None:
         """Load any environment variable overrides if they exist."""
@@ -650,6 +665,26 @@ class LoomConfig:
         # the artifact root itself may have come from the environment above.
         if not self.backups_dir:
             self.backups_dir = str(Path(self.artifact_root) / "backups")
+        # Docker self-update (spec §2.2, 2026-11-13): the image to track, the
+        # internal updater service and its shared secret. Empty values keep the
+        # host-side workflow and make the UI explain it instead of guessing.
+        env_update_image = os.getenv("LOOM_UPDATE_IMAGE")
+        if env_update_image:
+            self.update_image = env_update_image.strip()
+        env_updater_url = os.getenv("LOOM_UPDATER_URL")
+        if env_updater_url:
+            self.updater_url = env_updater_url.strip().rstrip("/")
+        env_updater_token = os.getenv("LOOM_UPDATER_TOKEN")
+        if env_updater_token:
+            self.updater_token = env_updater_token.strip()
+        env_update_state = os.getenv("LOOM_UPDATE_STATE")
+        if env_update_state:
+            self.update_state = env_update_state.strip()
+        env_update_timeout = os.getenv("LOOM_UPDATE_TIMEOUT_S")
+        if env_update_timeout:
+            self.update_timeout_s = int(env_update_timeout)
+        if not self.update_state:
+            self.update_state = str(Path(self.artifact_root) / "update-state.json")
         # Fail at config load, not mid-session: a typo in the effect list would
         # otherwise turn every agent session into a startup error.
         effects = {"read", "write", "compute", "network", "shell"}
@@ -725,4 +760,11 @@ class LoomConfig:
             "sandbox_packages": list(self.sandbox_packages),
             "sandbox_native": self.sandbox_native,
             "preflight_qc": self.preflight_qc,
+            "deploy_kind": self.deploy_kind,
+            "update_image": self.update_image,
+            "updater_url": self.updater_url,
+            # Never emit the secret itself, only whether one is configured.
+            "updater_token_set": bool(self.updater_token),
+            "update_state": self.update_state,
+            "update_timeout_s": self.update_timeout_s,
         }

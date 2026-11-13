@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import httpx
 import yaml
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -129,6 +130,7 @@ from loom.server.web_ui import (
     verify_cookie,
 )
 from loom.store import AuditJournalError, SessionStore
+from loom.update.state import read_state
 
 __all__ = ["create_app", "is_loopback_host", "require_secure_bind"]
 
@@ -345,6 +347,47 @@ class DrainResponse(BaseModel):
     draining: bool
     #: Sessions still running when the timeout expired; they were cancelled.
     active_sessions: int
+
+
+class UpdateCheckResponse(BaseModel):
+    """``GET /system/update``: can this deployment update, and is there news.
+
+    ``supported`` is false for a native checkout (the host runs ``loom
+    update``) and when no updater service is configured; ``available`` is
+    null when the probe itself failed (unknown is never reported as "no").
+    """
+
+    supported: bool
+    available: bool | None = None
+    image: str | None = None
+    current_digest: str | None = None
+    latest_digest: str | None = None
+    checked_at: str | None = None
+    reason: str | None = None
+    detail: str | None = None
+
+
+class UpdateStartResponse(BaseModel):
+    """``POST /system/update``: maintenance is on and the updater accepted."""
+
+    started: bool
+    draining: bool
+    active_sessions: int
+    detail: str | None = None
+
+
+class UpdateStatusResponse(BaseModel):
+    """``GET /system/update/status``: the updater's shared state file."""
+
+    state: Literal[
+        "idle", "pulling", "restarting", "verifying", "done", "failed", "rolled_back"
+    ] = "idle"
+    started_at: str | None = None
+    finished_at: str | None = None
+    updated_at: str | None = None
+    detail: str | None = None
+    target_digest: str | None = None
+    previous_digest: str | None = None
 
 
 class PipelineListResponse(BaseModel):
@@ -1273,8 +1316,14 @@ def _drain(service: Any, timeout_s: float, *, poll_s: float = 0.1) -> int:
         time.sleep(min(poll_s, remaining))
 
 
+def _image_commit() -> str | None:
+    """Commit baked into the image at build time (the container has no .git)."""
+    value = os.getenv("LOOM_GIT_SHA", "").strip()
+    return value or None
+
+
 def _git_head() -> str | None:
-    """Full SHA of the checked-out commit; None outside a git checkout."""
+    """Full SHA of the checked-out commit; the image label outside a checkout."""
     try:
         completed = subprocess.run(
             ["git", "rev-parse", "HEAD"],
@@ -1284,10 +1333,55 @@ def _git_head() -> str | None:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return None
+        return _image_commit()
     if completed.returncode != 0:
-        return None
-    return completed.stdout.strip() or None
+        return _image_commit()
+    return completed.stdout.strip() or _image_commit()
+
+
+#: How often the update watchdog re-reads the updater state file (seconds).
+_UPDATE_WATCH_S = 3.0
+
+
+def _update_headers(token: str) -> dict[str, str]:
+    """Bearer header for the updater; an empty token keeps the internal call open."""
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def _lift_update_maintenance(app: FastAPI, reason: str) -> None:
+    """Undo maintenance after a failed update, so the server keeps serving.
+
+    A successful update recreates this process, so only the failure paths reach
+    here: the updater reported ``failed`` before touching the stack, or it never
+    finished. Lifting twice is harmless.
+    """
+    if not app.state.draining and not app.state.updating:
+        return
+    app.state.draining = False
+    app.state.updating = False
+    logger.warning("update maintenance lifted: %s", reason)
+
+
+def _watch_update(app: FastAPI, requested_at: str) -> None:
+    """Lift maintenance when the updater fails before the restart (or hangs).
+
+    Runs in a daemon thread: the request must answer 202 before the API is
+    recreated under it. The state file is the only channel — the updater never
+    calls back into a process it is about to replace.
+    """
+    timeout_s = max(app.state.config.update_timeout_s, 0)
+
+    def watch() -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            time.sleep(_UPDATE_WATCH_S)
+            state = read_state(app.state.config.update_state)
+            if state.get("state") == "failed" and (state.get("updated_at") or "") >= requested_at:
+                _lift_update_maintenance(app, "the updater reported a failed update")
+                return
+        _lift_update_maintenance(app, f"the updater did not finish in {timeout_s} s")
+
+    threading.Thread(target=watch, name="loom-update-watch", daemon=True).start()
 
 
 def create_app(
@@ -1344,6 +1438,12 @@ def create_app(
     app.state.git_head = _git_head
     # Managed drain (spec §2.2.3): maintenance flag for POST /system/drain.
     app.state.draining = False
+    # Docker self-update (spec §2.2, 2026-11-13): this process only asks the
+    # updater sibling, which owns the Docker socket and pulls the new image.
+    # The client is shared (httpx is thread-safe) and replaceable in tests.
+    app.state.updating = False
+    app.state.update_http = httpx.Client(timeout=20.0)
+    app.state.update_lock = threading.Lock()
 
     @app.exception_handler(AuditJournalError)
     async def audit_journal_unavailable(_request: Request, exc: AuditJournalError) -> JSONResponse:
@@ -1626,6 +1726,138 @@ def create_app(
                 ),
             ) from exc
         return DrainResponse(draining=True, active_sessions=cancelled)
+
+    # -- system: Docker self-update (spec §2.2, 2026-11-13) --------------------
+
+    @app.get("/system/update", response_model=UpdateCheckResponse, dependencies=secure)
+    def system_update_check(refresh: bool = Query(default=False)) -> UpdateCheckResponse:
+        """Whether the registry serves a newer image than this deployment runs.
+
+        The updater sibling owns the Docker socket and the host registry
+        credentials, so it performs the probe (``docker manifest inspect``);
+        this authenticated route is the proxy the SPA calls. A native checkout
+        has no image to track and says so instead of guessing.
+        """
+        if app_config.deploy_kind != "docker":
+            return UpdateCheckResponse(
+                supported=False,
+                reason="native",
+                detail="native deployment: run 'loom update' on the host",
+            )
+        if not app_config.updater_url:
+            return UpdateCheckResponse(
+                supported=False,
+                reason="not-configured",
+                detail="no updater service is configured (LOOM_UPDATER_URL)",
+            )
+        try:
+            response = app.state.update_http.get(
+                f"{app_config.updater_url}/check",
+                params={"refresh": "1" if refresh else "0"},
+                headers=_update_headers(app_config.updater_token),
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            return UpdateCheckResponse(
+                supported=True,
+                image=app_config.update_image or None,
+                available=None,
+                detail=f"updater unavailable: {exc}",
+            )
+        return UpdateCheckResponse(
+            supported=True,
+            available=payload.get("available"),
+            image=payload.get("image") or app_config.update_image or None,
+            current_digest=payload.get("current_digest"),
+            latest_digest=payload.get("latest_digest"),
+            checked_at=payload.get("checked_at"),
+            reason=payload.get("reason"),
+            detail=payload.get("detail"),
+        )
+
+    @app.post(
+        "/system/update",
+        response_model=UpdateStartResponse,
+        status_code=202,
+        dependencies=secure,
+    )
+    def system_update() -> UpdateStartResponse:
+        """Drain, then let the updater pull and recreate the containers.
+
+        The response leaves before the recreate: the SPA polls
+        ``/system/update/status`` and ``/system/version`` while the API
+        disappears. Maintenance is lifted again when the updater reports a
+        pre-restart failure (or the timeout passes), so a failed pull cannot
+        leave the server refusing sessions until the next restart.
+        """
+        if app_config.deploy_kind != "docker":
+            raise HTTPException(
+                status_code=409,
+                detail="this is a native deployment: run 'loom update' on the host",
+            )
+        if not app_config.updater_url:
+            raise HTTPException(
+                status_code=503,
+                detail="no updater service is configured (LOOM_UPDATER_URL)",
+            )
+        with app.state.update_lock:
+            if app.state.updating:
+                raise HTTPException(status_code=409, detail="an update is already running")
+            app.state.updating = True
+        app.state.draining = True
+        try:
+            cancelled = _drain(app.state.service, app_config.drain_timeout_s)
+        except Exception as exc:
+            app.state.draining = False
+            app.state.updating = False
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"the drain failed: {exc}; maintenance was lifted and the server keeps serving"
+                ),
+            ) from exc
+        # The intent is attested before anything is touched: an audited action
+        # that cannot be recorded must not start a restart. The global handler
+        # turns the error into a 503; maintenance is lifted here so the server
+        # keeps serving instead of refusing sessions until the next boot.
+        try:
+            app.state.store.add_audit(
+                app_config.actor, "system.update", None, f"image={app_config.update_image}"
+            )
+        except AuditJournalError:
+            app.state.draining = False
+            app.state.updating = False
+            raise
+        # Stamped before the updater is asked: a failure can land before this
+        # request finishes, and the watchdog compares the state file against
+        # this instant to tell a stale "failed" from the run it started.
+        requested_at = datetime.now(UTC).isoformat()
+        try:
+            response = app.state.update_http.post(
+                f"{app_config.updater_url}/apply",
+                json={"image": app_config.update_image},
+                headers=_update_headers(app_config.updater_token),
+            )
+            response.raise_for_status()
+        except (httpx.HTTPError, ValueError) as exc:
+            app.state.draining = False
+            app.state.updating = False
+            raise HTTPException(
+                status_code=503,
+                detail=f"updater unavailable: {exc}; maintenance was lifted",
+            ) from exc
+        _watch_update(app, requested_at)
+        return UpdateStartResponse(started=True, draining=True, active_sessions=cancelled)
+
+    @app.get(
+        "/system/update/status",
+        response_model=UpdateStatusResponse,
+        dependencies=secure,
+    )
+    def system_update_status() -> UpdateStatusResponse:
+        """The updater's last/current phase, read from the shared state file."""
+        return UpdateStatusResponse(**read_state(app_config.update_state))
 
     # -- registry ------------------------------------------------------------
 

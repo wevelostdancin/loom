@@ -14,6 +14,10 @@ init:
 	@mkdir -p data
 	@echo "next: set your LLM model/key in .env, then run make up"
 
+# The image build arg: compose passes LOOM_GIT_SHA to the Dockerfile, so
+# /system/version reports the commit this local image was built from instead
+# of "unknown" (CI passes the same arg when it publishes the image).
+up: export LOOM_GIT_SHA := $(shell git rev-parse HEAD)
 up: init
 	docker compose up -d --build
 	@echo ""

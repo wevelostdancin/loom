@@ -46,6 +46,10 @@ import type {
   SkillListResponse,
   SkillPolicyInput,
   SkillUpdateInput,
+  SystemVersion,
+  UpdateCheckResponse,
+  UpdateStartResponse,
+  UpdateStatusResponse,
   PromoteUploadsResult,
   UploadListResponse,
   UploadStatus,
@@ -255,6 +259,19 @@ export const api = {
     }),
 
   pilot: () => request<PilotStatus>("/pilot"),
+
+  // -- system: version and self-update (plan 2026-11-13) ------------------
+
+  systemVersion: () => request<SystemVersion>("/system/version"),
+
+  /** Read-only check; `refresh` bypasses the server's 300 s cache. */
+  updateCheck: (refresh = false) =>
+    request<UpdateCheckResponse>(`/system/update${query({ refresh: refresh ? "1" : undefined })}`),
+
+  /** Drain the running sessions, then ask the updater to pull and restart. */
+  startUpdate: () => request<UpdateStartResponse>("/system/update", { method: "POST" }),
+
+  updateStatus: () => request<UpdateStatusResponse>("/system/update/status"),
 
   inbox: () => request<InboxResponse>("/inbox"),
 

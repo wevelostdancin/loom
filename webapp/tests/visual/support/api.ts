@@ -218,7 +218,7 @@ const TODOS = {
  * be exactly that).
  */
 const API_PATH =
-  /^\/(auth|sessions|corpus|pipelines|batches|batch|settings|health|ready|metrics|skills|inbox|export|uploads|data|pilot|events)\b/;
+  /^\/(auth|sessions|corpus|pipelines|batches|batch|settings|health|ready|metrics|skills|inbox|export|uploads|data|pilot|events|system)\b/;
 
 const BATCH_ID = data.batches[0]?.batch_id ?? "batch-7f21";
 
@@ -473,6 +473,42 @@ export async function stubApi(
       });
     }
     if (pathname === "/health") return json(route, { status: "ok" });
+    // Self-update surface (plan 2026-11-13). The settings dialog reads the
+    // running build on open and offers an explicit check; the fixtures are a
+    // deployment without an updater, so no update button appears in a scene.
+    if (pathname === "/system/version") {
+      return json(route, {
+        version: "0.1.0",
+        commit: "0123456789abcdef",
+        started_at: "2026-10-20T08:00:00Z",
+        deploy: "docker",
+      });
+    }
+    if (pathname === "/system/update") {
+      if (method === "POST") {
+        return json(route, { started: true, draining: true, active_sessions: 0 }, 202);
+      }
+      return json(route, {
+        supported: false,
+        available: null,
+        image: null,
+        current_digest: null,
+        latest_digest: null,
+        checked_at: null,
+        reason: "not-configured",
+        detail: null,
+      });
+    }
+    if (pathname === "/system/update/status") {
+      return json(route, {
+        state: "idle",
+        started_at: null,
+        finished_at: null,
+        detail: null,
+        target_digest: null,
+        previous_digest: null,
+      });
+    }
     if (pathname.startsWith("/settings/llm")) {
       // The settings dialog reads the provider on open; save/test answer with
       // the same view so the scene never depends on a provider being reachable.

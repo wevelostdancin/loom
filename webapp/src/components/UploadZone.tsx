@@ -54,6 +54,7 @@ export type UploadAction =
   | { type: "done"; id: number; result: UploadResult }
   | { type: "error"; id: number; detail: string }
   | { type: "cancelled"; id: number }
+  | { type: "dismiss"; ids: number[] }
   | { type: "clear" };
 
 /** Percentage a screen reader reads: whole numbers, clamped to 0..100. */
@@ -65,6 +66,7 @@ export function uploadPercent(loaded: number, total: number): number {
 /** The whole upload lifecycle of one file, as a pure reducer. */
 export function uploadReducer(state: UploadTask[], action: UploadAction): UploadTask[] {
   if (action.type === "clear") return [];
+  if (action.type === "dismiss") return state.filter((task) => !action.ids.includes(task.id));
   if (action.type === "start") {
     return [
       ...state,
@@ -100,6 +102,81 @@ export function uploadReducer(state: UploadTask[], action: UploadAction): Upload
 }
 
 /**
+ * The zone's own memory: the rows, plus "this session already received a file".
+ *
+ * A finished upload outlives its row. The composer offers "Сделать папкой
+ * данных" while the zone knows a file arrived, not while a row happens to be
+ * on screen — otherwise the affordance disappears with the auto-hidden notice.
+ */
+export interface UploadZoneState {
+  tasks: UploadTask[];
+  hasCompleted: boolean;
+}
+
+export const EMPTY_UPLOAD_ZONE: UploadZoneState = { tasks: [], hasCompleted: false };
+
+export function uploadZoneReducer(state: UploadZoneState, action: UploadAction): UploadZoneState {
+  const tasks = uploadReducer(state.tasks, action);
+  if (action.type === "done") return { tasks, hasCompleted: true };
+  // A session switch clears the list; the next session starts with a clean slate.
+  if (action.type === "clear") return { tasks, hasCompleted: false };
+  return { tasks, hasCompleted: state.hasCompleted };
+}
+
+/** Done and cancelled rows leave on their own after this long. */
+export const AUTO_HIDE_MS = 6_000;
+/** How often the list is swept for rows whose notice has expired. */
+export const AUTO_HIDE_TICK_MS = 1_000;
+
+export interface AutoHideOptions {
+  tasks: () => UploadTask[];
+  /** True while the keyboard focus is inside the list the rows live in. */
+  focusInside: () => boolean;
+  dismiss: (ids: number[]) => void;
+  now?: () => number;
+  delayMs?: number;
+  tickMs?: number;
+}
+
+/**
+ * Hide settled rows after a delay, as an interval the caller owns.
+ *
+ * Only done/cancelled rows are swept: an error is a fact the operator has to
+ * read, so it stays until it is closed. The focus check is per tick, not per
+ * row: while the keyboard is inside the list nothing disappears under the
+ * cursor (the user may be reading or tabbing through the notices), and the
+ * first tick after focus leaves hides what is already due.
+ */
+export function startAutoHide({
+  tasks,
+  focusInside,
+  dismiss,
+  now = Date.now,
+  delayMs = AUTO_HIDE_MS,
+  tickMs = AUTO_HIDE_TICK_MS,
+}: AutoHideOptions): () => void {
+  const settledAt = new Map<number, number>();
+  const sweep = () => {
+    const settled = tasks().filter((task) => task.phase === "done" || task.phase === "cancelled");
+    const present = new Set(settled.map((task) => task.id));
+    for (const id of settledAt.keys()) if (!present.has(id)) settledAt.delete(id);
+    const at = now();
+    for (const task of settled) if (!settledAt.has(task.id)) settledAt.set(task.id, at);
+    const due = settled
+      .filter((task) => at - (settledAt.get(task.id) ?? at) >= delayMs)
+      .map((task) => task.id);
+    if (due.length === 0) return;
+    if (focusInside()) return;
+    for (const id of due) settledAt.delete(id);
+    dismiss(due);
+  };
+  // Prime the clock at mount, so "six seconds" means six seconds from now.
+  sweep();
+  const timer = setInterval(sweep, tickMs);
+  return () => clearInterval(timer);
+}
+
+/**
  * Stream one file and report every step through `dispatch`.
  *
  * Returns the server's result on success and null on failure; a cancelled
@@ -132,13 +209,15 @@ export async function runUpload(
   }
 }
 
-/** One file in the progress list: name, bar, percentage, cancel. */
+/** One file in the progress list: name, bar, percentage, cancel or close. */
 export function UploadTaskRow({
   task,
   onCancel,
+  onDismiss,
 }: {
   task: UploadTask;
   onCancel: (id: number) => void;
+  onDismiss: (id: number) => void;
 }) {
   const percent = uploadPercent(task.loaded, task.total);
   return (
@@ -157,7 +236,18 @@ export function UploadTaskRow({
           >
             <Icon name="close" size={12} />
           </button>
-        ) : null}
+        ) : (
+          // A settled notice is closed by hand too: auto-hide must never be the
+          // only way out, and an error waits exactly as long as the reader needs.
+          <button
+            type="button"
+            className="ui-icon-btn ui-icon-btn-sm upload-task-dismiss"
+            aria-label={`Убрать уведомление: ${task.name}`}
+            onClick={() => onDismiss(task.id)}
+          >
+            <Icon name="close" size={12} />
+          </button>
+        )}
       </div>
       {task.phase === "uploading" ? (
         <>
@@ -202,10 +292,13 @@ export function UploadTaskRow({
  * rules, and its `detail` is what the user reads on failure.
  */
 export function UploadZone({ sessionId }: { sessionId: string | null }) {
-  const [tasks, dispatch] = useReducer(uploadReducer, []);
+  const [{ tasks, hasCompleted }, dispatch] = useReducer(uploadZoneReducer, EMPTY_UPLOAD_ZONE);
   const [dragActive, setDragActive] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLUListElement | null>(null);
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
   const controllers = useRef(new Map<number, AbortController>());
   const nextId = useRef(1);
   const previousSession = useRef(sessionId);
@@ -231,6 +324,26 @@ export function UploadZone({ sessionId }: { sessionId: string | null }) {
   const cancel = useCallback((id: number) => {
     controllers.current.get(id)?.abort();
   }, []);
+
+  const dismiss = useCallback((id: number) => {
+    dispatch({ type: "dismiss", ids: [id] });
+  }, []);
+
+  // A finished notice is a transient receipt: it leaves on its own, unless the
+  // keyboard focus is inside the list (then the tick is skipped, not the row).
+  const settled = tasks.some((task) => task.phase === "done" || task.phase === "cancelled");
+  useEffect(() => {
+    if (!settled) return;
+    return startAutoHide({
+      tasks: () => tasksRef.current,
+      focusInside: () => {
+        const list = listRef.current;
+        const active = document.activeElement;
+        return Boolean(list && active && list.contains(active));
+      },
+      dismiss: (ids) => dispatch({ type: "dismiss", ids }),
+    });
+  }, [settled]);
 
   // Drag and drop belongs to the composer, not to the little button: the whole
   // input area accepts a file, which is where a user aims the drop. The native
@@ -365,13 +478,13 @@ export function UploadZone({ sessionId }: { sessionId: string | null }) {
         </p>
       ) : null}
       {tasks.length > 0 ? (
-        <ul className="upload-tasks" aria-label="Загрузки">
+        <ul className="upload-tasks" aria-label="Загрузки" ref={listRef}>
           {tasks.map((task) => (
-            <UploadTaskRow key={task.id} task={task} onCancel={cancel} />
+            <UploadTaskRow key={task.id} task={task} onCancel={cancel} onDismiss={dismiss} />
           ))}
         </ul>
       ) : null}
-      {sessionId && tasks.some((task) => task.phase === "done") ? (
+      {sessionId && hasCompleted ? (
         <div className="upload-promote">
           <Button
             size="sm"

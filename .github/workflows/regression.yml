@@ -14,6 +14,7 @@
 #   guards        — forbidden deps / imports (biomni, nest_asyncio), CVE audit of uv.lock
 #   eval-agent    — the agent hardening scenarios (pytest evals)
 #   docker        — image build, then a real Nextflow run on the synthetic fixture
+#   publish       — multi-arch image to GHCR on push to main (the self-update source)
 
 name: regression
 
@@ -282,3 +283,52 @@ jobs:
           # checkout must be writable for Nextflow's per-run directory.
           chmod -R a+rwX .
           docker run --rm -v "$PWD:/workspace" -w /workspace -e PYTHONPATH=/workspace -e LOOM_REGISTRY_PATH=/workspace/examples/synthetic-rnaseq/registry -e LOOM_REFERENCES_PATH=/workspace/examples/synthetic-rnaseq/references.yaml --entrypoint bash loom:ci -lc 'PYTHONPATH=/workspace /app/.venv/bin/loom reproduce examples/synthetic-rnaseq/paper.yaml --profile local'
+
+  # Every merge to main publishes the image the compose `updater` service
+  # tracks. Multi-arch (amd64 + arm64) so Apple Silicon laptops and amd64
+  # servers run the same tag. The package must be visible to the machines that
+  # run loom: for a private repository run `docker login ghcr.io` once on the
+  # host (compose otherwise fails the pull with a 401).
+  publish:
+    name: publish image (ghcr)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [quality, webapp, docker]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # arm64 is built on an amd64 runner through QEMU; buildx drives both
+      # platforms into one manifest list.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.6.0
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      # GITHUB_TOKEN has packages:write from the job permissions above, so no
+      # long-lived registry secret is needed.
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      # GIT_SHA is the build arg the Dockerfile turns into LOOM_GIT_SHA, so
+      # /system/version reports the exact commit the image was built from.
+      - name: Build and push (linux/amd64, linux/arm64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:main
+            ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+          cache-from: type=gha,scope=publish
+          cache-to: type=gha,mode=max,scope=publish

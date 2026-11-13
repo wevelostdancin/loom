@@ -5,11 +5,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, uploadFile } from "../api/client";
 import type { UploadResult } from "../api/types";
 import {
+  AUTO_HIDE_MS,
+  AUTO_HIDE_TICK_MS,
+  EMPTY_UPLOAD_ZONE,
   isOversized,
   runUpload,
   SOFT_LIMIT_BYTES,
+  startAutoHide,
   uploadPercent,
   uploadReducer,
+  uploadZoneReducer,
   UploadTaskRow,
   UploadZone,
   type UploadAction,
@@ -43,6 +48,7 @@ function collect(actions: UploadAction[]): (action: UploadAction) => void {
 
 afterEach(() => {
   vi.clearAllMocks();
+  vi.useRealTimers();
 });
 
 describe("runUpload", () => {
@@ -151,7 +157,9 @@ describe("uploadReducer", () => {
 
 describe("UploadTaskRow", () => {
   function render(task: UploadTask): string {
-    return renderToStaticMarkup(createElement(UploadTaskRow, { task, onCancel: () => {} }));
+    return renderToStaticMarkup(
+      createElement(UploadTaskRow, { task, onCancel: () => {}, onDismiss: () => {} }),
+    );
   }
 
   it("renders a per-file progress bar with a readable percentage", () => {
@@ -199,6 +207,163 @@ describe("UploadTaskRow", () => {
 
     expect(html).toContain('role="alert"');
     expect(html).toContain("файл больше лимита (2048 МБ)");
+  });
+});
+
+describe("UploadTaskRow: dismiss", () => {
+  function render(task: UploadTask): string {
+    return renderToStaticMarkup(
+      createElement(UploadTaskRow, { task, onCancel: () => {}, onDismiss: () => {} }),
+    );
+  }
+
+  function task(phase: UploadTask["phase"]): UploadTask {
+    return { id: 4, name: "reads.fastq", size: 10, phase, loaded: 10, total: 10 };
+  }
+
+  it("offers a close action on a finished row instead of cancel", () => {
+    const html = render(task("done"));
+
+    expect(html).toContain("Убрать уведомление: reads.fastq");
+    expect(html).not.toContain("Отменить загрузку");
+  });
+
+  it("offers close on a failed row: an error is dismissed, never hidden by itself", () => {
+    const html = render({ ...task("error"), detail: "сервер недоступен" });
+
+    expect(html).toContain("Убрать уведомление: reads.fastq");
+    expect(html).toContain("сервер недоступен");
+  });
+
+  it("offers close on a cancelled row", () => {
+    expect(render(task("cancelled"))).toContain("Убрать уведомление: reads.fastq");
+  });
+
+  it("keeps cancel, not close, while the file is still uploading", () => {
+    const html = render(task("uploading"));
+
+    expect(html).toContain("Отменить загрузку reads.fastq");
+    expect(html).not.toContain("Убрать уведомление");
+  });
+});
+
+describe("uploadReducer: dismiss", () => {
+  it("removes exactly the closed rows and keeps the others", () => {
+    const started = uploadReducer([], { type: "start", id: 1, name: "a.tsv", size: 10 });
+    const both = uploadReducer(started, { type: "start", id: 2, name: "b.tsv", size: 20 });
+
+    expect(uploadReducer(both, { type: "dismiss", ids: [1] })).toEqual([both[1]]);
+    expect(uploadReducer(both, { type: "dismiss", ids: [1, 2] })).toEqual([]);
+  });
+});
+
+describe("uploadZoneReducer", () => {
+  it("remembers a finished upload after its row is dismissed: the promote action stays", () => {
+    let state = uploadZoneReducer(EMPTY_UPLOAD_ZONE, {
+      type: "start",
+      id: 1,
+      name: "counts.tsv",
+      size: 120,
+    });
+    state = uploadZoneReducer(state, { type: "done", id: 1, result: RESULT });
+    state = uploadZoneReducer(state, { type: "dismiss", ids: [1] });
+
+    expect(state.tasks).toEqual([]);
+    // The rows are gone, but the zone still knows this session received a file.
+    expect(state.hasCompleted).toBe(true);
+  });
+
+  it("does not remember a failure as a finished upload", () => {
+    let state = uploadZoneReducer(EMPTY_UPLOAD_ZONE, {
+      type: "start",
+      id: 1,
+      name: "big.bam",
+      size: 10,
+    });
+    state = uploadZoneReducer(state, { type: "error", id: 1, detail: "слишком большой" });
+
+    expect(state.hasCompleted).toBe(false);
+  });
+
+  it("forgets everything when the session changes", () => {
+    let state = uploadZoneReducer(EMPTY_UPLOAD_ZONE, {
+      type: "start",
+      id: 1,
+      name: "counts.tsv",
+      size: 120,
+    });
+    state = uploadZoneReducer(state, { type: "done", id: 1, result: RESULT });
+
+    expect(uploadZoneReducer(state, { type: "clear" })).toEqual({ tasks: [], hasCompleted: false });
+  });
+});
+
+describe("startAutoHide", () => {
+  function settled(phase: "done" | "cancelled" | "error", id = 1): UploadTask {
+    return { id, name: "reads.fastq", size: 10, phase, loaded: 10, total: 10 };
+  }
+
+  function setup(tasks: UploadTask[], focusInside: () => boolean) {
+    const dismiss = vi.fn<(ids: number[]) => void>();
+    const stop = startAutoHide({ tasks: () => tasks, focusInside, dismiss });
+    return { dismiss, stop };
+  }
+
+  it("hides a finished row after six seconds", () => {
+    vi.useFakeTimers();
+    const { dismiss, stop } = setup([settled("done")], () => false);
+
+    vi.advanceTimersByTime(AUTO_HIDE_MS - AUTO_HIDE_TICK_MS);
+    expect(dismiss).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(AUTO_HIDE_TICK_MS);
+    expect(dismiss).toHaveBeenCalledWith([1]);
+    stop();
+  });
+
+  it("hides cancelled rows too", () => {
+    vi.useFakeTimers();
+    const { dismiss, stop } = setup([settled("cancelled")], () => false);
+
+    vi.advanceTimersByTime(AUTO_HIDE_MS);
+
+    expect(dismiss).toHaveBeenCalledWith([1]);
+    stop();
+  });
+
+  it("never hides an error: it waits for the user to close it", () => {
+    vi.useFakeTimers();
+    const { dismiss, stop } = setup([settled("error")], () => false);
+
+    vi.advanceTimersByTime(AUTO_HIDE_MS * 5);
+
+    expect(dismiss).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("skips a tick while the keyboard focus is inside the list", () => {
+    vi.useFakeTimers();
+    let inside = true;
+    const { dismiss, stop } = setup([settled("done")], () => inside);
+
+    vi.advanceTimersByTime(AUTO_HIDE_MS * 2);
+    expect(dismiss).not.toHaveBeenCalled();
+
+    // Focus leaves the list: the next tick hides the row that is already due.
+    inside = false;
+    vi.advanceTimersByTime(AUTO_HIDE_TICK_MS);
+    expect(dismiss).toHaveBeenCalledWith([1]);
+    stop();
+  });
+
+  it("stops when the zone unmounts or the session changes", () => {
+    vi.useFakeTimers();
+    const { dismiss, stop } = setup([settled("done")], () => false);
+
+    stop();
+    vi.advanceTimersByTime(AUTO_HIDE_MS * 2);
+
+    expect(dismiss).not.toHaveBeenCalled();
   });
 });
 
