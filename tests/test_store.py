@@ -631,6 +631,77 @@ def test_cancel_if_active_rejects_an_unknown_session(store: SessionStore) -> Non
         store.cancel_if_active("nope")
 
 
+def test_cancel_if_active_does_not_regress_a_refused_session(store: SessionStore) -> None:
+    """A refusal is terminal too: a late cancel must not rewrite it.
+
+    `refused` is in SESSION_STATUSES and gc.TERMINAL_STATUSES, so a cancel that
+    only excludes done/failed/cancelled silently turned "the admission refused
+    this run" into "the operator cancelled it".
+    """
+    store.create_session("s1", source="interactive")
+    store.update_status("s1", "refused")
+
+    assert store.cancel_if_active("s1") == "refused"
+    assert store.get_session("s1")["status"] == "refused"
+
+
+# -- execution leases: claim semantics and the periodic-recovery query ----------
+
+
+def test_claim_execution_refuses_a_foreign_boot_until_the_lease_expires(
+    store: SessionStore,
+) -> None:
+    """A live lease is never stolen; a lapsed one is reclaimed (spec §4.2)."""
+    store.create_session("s1", source="interactive")
+    store.update_status("s1", "running")
+
+    # A second process (different pid -> different owner, different boot) cannot
+    # take a live lease.
+    assert store.claim_execution("s1", "host:111", "bootA", 300.0) is True
+    assert store.claim_execution("s1", "host:222", "bootB", 300.0) is False
+    # The holder renews its own lease.
+    assert store.claim_execution("s1", "host:111", "bootA", 300.0) is True
+
+    # A short lease lapses on its own; the next owner may then claim it.
+    store.create_session("s2", source="interactive")
+    store.update_status("s2", "running")
+    assert store.claim_execution("s2", "host:111", "bootA", 0.01) is True
+    time.sleep(0.05)
+    assert store.claim_execution("s2", "host:222", "bootB", 300.0) is True
+
+
+def test_sessions_with_lapsed_lease_lists_only_unprotected_running_sessions(
+    store: SessionStore,
+) -> None:
+    """The recovery sweep asks this: a live lease of any owner is excluded."""
+    # running, no lease at all: a crash between the claim and the lease
+    store.create_session("no-lease", source="interactive")
+    store.update_status("no-lease", "running")
+    # running, lease of a dead boot that already lapsed
+    store.create_session("lapsed", source="interactive")
+    store.update_status("lapsed", "running")
+    assert store.claim_execution("lapsed", "host:111", "bootA", 0.01) is True
+    # running, a live lease: somebody is still driving it
+    store.create_session("live", source="interactive")
+    store.update_status("live", "running")
+    assert store.claim_execution("live", "host:222", "bootB", 300.0) is True
+    # not running: never a recovery candidate
+    store.create_session("done", source="interactive")
+    store.update_status("done", "done")
+    assert store.claim_execution("done", "host:111", "bootA", 0.01) is True
+    time.sleep(0.05)
+
+    assert sorted(store.sessions_with_lapsed_lease()) == ["lapsed", "no-lease"]
+
+
+def test_terminal_statuses_include_refused() -> None:
+    """One set decides what a cancel may not touch (done/failed/cancelled/refused)."""
+    from loom.store.store import TERMINAL_STATUSES
+
+    assert frozenset({"done", "failed", "cancelled", "refused"}) == TERMINAL_STATUSES
+    assert TERMINAL_STATUSES <= SESSION_STATUSES
+
+
 def test_events_of_kinds_filters_in_sql_and_keeps_order(store: SessionStore) -> None:
     store.create_session("s1", source="interactive")
     store.append_event("s1", "stage", '{"node": "plan"}')

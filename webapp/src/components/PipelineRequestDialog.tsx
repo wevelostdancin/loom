@@ -214,7 +214,7 @@ export function PipelineRequestDialog({
               </div>
 
               {suggestions.length > 0 ? (
-                <div className="prd-suggestions" aria-label="Подсказки каталога">
+                <div className="prd-suggestions" role="group" aria-label="Подсказки каталога">
                   {suggestions.map((entry) => (
                     <button
                       key={entry.slug}

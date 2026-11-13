@@ -27,7 +27,12 @@ parameters:
     range: [100, 1000000]
     description: Reads per file used for the duplicate estimate
 thresholds:
-  q30_fraction_min: 0.85
+  # The same metric key must carry the same value everywhere it is declared:
+  # qc-fastq (the selector-visible core entry) also ships q30_fraction_min.
+  # A difference would make the verdict depend on which pipeline ran rather
+  # than on the data (2026-11-12 audit); tests/test_pipeline_manifests.py
+  # fails on a new divergence.
+  q30_fraction_min: 0.8
   adapter_contamination_max: 0.05
 expected_outputs:
   - name: qc_summary_table

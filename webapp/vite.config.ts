@@ -24,6 +24,17 @@ export default defineConfig({
         "/ready",
         "/metrics",
         "/system",
+        // The rest of the surface the SPA actually calls (docs/api-index.md):
+        // without these the dev server answers 404 and the skills page, the
+        // inbox badge, uploads, the data picker, the pilot status, "download
+        // all" and the global SSE stream are dead in development.
+        "/skills",
+        "/inbox",
+        "/data",
+        "/uploads",
+        "/pilot",
+        "/export",
+        "/events",
       ].map((path) => [path, { target: API_TARGET, changeOrigin: false }]),
     ),
   },

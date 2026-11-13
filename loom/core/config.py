@@ -8,6 +8,15 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+#: Extra drive workers beyond the compute concurrency: a conversation must
+#: still start while every pipeline slot is busy.
+#:
+#: It lives in the config module, not in the server package, because the
+#: queue worker needs it to decide whether to dispatch and must not import
+#: ``loom.server`` to do it (2026-11-12 audit: queue -> server was the one
+#: layer inversion in the package graph).
+DIALOG_HEADROOM = 2
+
 #: Modules the sandbox preloads before the audit hook is installed (spec §7.2).
 #: C extensions legitimately call ``ctypes.dlopen``, so importing them inside
 #: the sandbox would be indistinguishable from an escape. The set is
@@ -166,6 +175,20 @@ class LoomConfig:
     # setup window is the operator's responsibility. Off by default: without
     # it a non-loopback bind still needs a token or a password file.
     setup_allowed: bool = False
+
+    #: Extra ``Host`` names accepted from a loopback peer
+    #: (``LOOM_ALLOWED_HOSTS=loom.lab.example,box.lan``, comma-separated).
+    #:
+    #: Why the default is empty: a loopback caller is unauthenticated by design,
+    #: so the only thing that separates "the operator's own browser" from "a
+    #: page the operator happens to have open" is the request's origin. A DNS
+    #: rebinding attack resolves the attacker's name to 127.0.0.1, which makes
+    #: the peer loopback while the ``Host``/``Origin`` headers still name the
+    #: attacker; the API therefore accepts only loopback names (``localhost``,
+    #: ``127.0.0.1``, ``[::1]``, ``::1``) from a loopback peer and asks the
+    #: operator to list anything else (a same-host reverse proxy, a lab DNS
+    #: name). Non-loopback peers are unaffected: they authenticate anyway.
+    allowed_hosts: list[str] = field(default_factory=list)
 
     # LLM source (auto-detected if None)
     source: str | None = None
@@ -381,6 +404,13 @@ class LoomConfig:
         env_auth_file = os.getenv("LOOM_AUTH_FILE")
         if env_auth_file:
             self.auth_file = env_auth_file
+        env_allowed_hosts = os.getenv("LOOM_ALLOWED_HOSTS")
+        if env_allowed_hosts:
+            # Comma-separated names for a loopback peer (a same-host reverse
+            # proxy or a lab DNS name). Empty keeps the built-in loopback set.
+            self.allowed_hosts = [
+                item.strip().lower() for item in env_allowed_hosts.split(",") if item.strip()
+            ]
         env_ref_cache = os.getenv("LOOM_REFERENCE_CACHE")
         if env_ref_cache:
             self.reference_cache_dir = env_ref_cache

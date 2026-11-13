@@ -6,7 +6,9 @@ import { flushSse, parseSse, streamGlobal, streamSession, toSessionEvent } from 
 describe("parseSse", () => {
   it("parses id/event/data frames and keeps the trailing partial frame", () => {
     const parsed = parseSse('id: 4\nevent: stage\ndata: {"node":"plan"}\n\nid: 5\nevent: ver');
-    expect(parsed.frames).toEqual([{ id: "4", event: "stage", data: '{"node":"plan"}', ts: null }]);
+    expect(parsed.frames).toEqual([
+      { id: "4", event: "stage", data: '{"node":"plan"}', ts: null, epoch: null },
+    ]);
     expect(parsed.rest).toBe("id: 5\nevent: ver");
   });
 
@@ -14,7 +16,7 @@ describe("parseSse", () => {
     const parsed = parseSse(
       ": keep-alive\r\n\r\nretry: 3000\r\n\r\nid: 1\r\nevent: done\r\ndata: {}\r\n\r\n",
     );
-    expect(parsed.frames).toEqual([{ id: "1", event: "done", data: "{}", ts: null }]);
+    expect(parsed.frames).toEqual([{ id: "1", event: "done", data: "{}", ts: null, epoch: null }]);
     expect(parsed.rest).toBe("");
   });
 
@@ -25,6 +27,11 @@ describe("parseSse", () => {
 
   it("drops frames without data", () => {
     expect(parseSse("event: ping\n\n").frames).toEqual([]);
+  });
+
+  it("carries the bus epoch of the frame", () => {
+    const parsed = parseSse("id: 1\nevent: stage\nepoch: bus-7\ndata: {}\n\n");
+    expect(parsed.frames[0]?.epoch).toBe("bus-7");
   });
 });
 
@@ -43,21 +50,25 @@ describe("toSessionEvent", () => {
   });
 
   it("returns null for unknown frames or invalid JSON", () => {
-    expect(toSessionEvent({ id: null, event: null, data: "{}", ts: null })).toBeNull();
-    expect(toSessionEvent({ id: "1", event: "stage", data: "not json", ts: null })).toBeNull();
+    expect(toSessionEvent({ id: null, event: null, data: "{}", ts: null, epoch: null })).toBeNull();
+    expect(
+      toSessionEvent({ id: "1", event: "stage", data: "not json", ts: null, epoch: null }),
+    ).toBeNull();
   });
 });
 
 describe("flushSse", () => {
   it("delivers a complete frame that lost its terminating blank line", () => {
     const frames = flushSse('id: 9\nevent: done\ndata: {"status":"done"}');
-    expect(frames).toEqual([{ id: "9", event: "done", data: '{"status":"done"}', ts: null }]);
+    expect(frames).toEqual([
+      { id: "9", event: "done", data: '{"status":"done"}', ts: null, epoch: null },
+    ]);
   });
 
   it("ignores a truncated JSON payload and an empty tail", () => {
     expect(flushSse("")).toEqual([]);
     expect(flushSse('id: 9\nevent: stage\ndata: {"node"')).toEqual([
-      { id: "9", event: "stage", data: '{"node"', ts: null },
+      { id: "9", event: "stage", data: '{"node"', ts: null, epoch: null },
     ]);
   });
 });
@@ -259,6 +270,57 @@ describe("streamSession", () => {
     resume?.callback();
     await closed;
     expect(reconnects).toBe(1);
+    vi.unstubAllGlobals();
+  });
+
+  it("reports a changed bus epoch once, never the first one", async () => {
+    const epochs: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (String(input).includes("/state")) return stateResponse("done");
+        return sseResponse([
+          'id: 1\nevent: stage\nepoch: bus-a\ndata: {"node":"plan"}\n\n',
+          'id: 2\nevent: stage\nepoch: bus-a\ndata: {"node":"run"}\n\n',
+          'id: 3\nevent: stage\nepoch: bus-b\ndata: {"node":"run"}\n\n',
+        ]);
+      }),
+    );
+    await new Promise<void>((resolve) => {
+      streamSession("s7", 0, {
+        onEvent: () => {},
+        onEpochChange: (epoch) => epochs.push(epoch),
+        onClose: (reason) => {
+          if (reason === "terminal") resolve();
+        },
+      });
+    });
+    // The first token is the baseline; only the restart is announced.
+    expect(epochs).toEqual(["bus-b"]);
+    vi.unstubAllGlobals();
+  });
+
+  it("fires onClose exactly once when the caller stops twice", async () => {
+    const reasons: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (String(input).includes("/state")) return stateResponse("running");
+        // A stream that stays open: the caller owns the close.
+        return new Response(new ReadableStream<Uint8Array>({ start() {} }), {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }),
+    );
+    const stop = streamSession("s8", 0, {
+      onEvent: () => {},
+      onClose: (reason) => reasons.push(reason),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    stop();
+    stop();
+    expect(reasons).toEqual(["stopped"]);
     vi.unstubAllGlobals();
   });
 

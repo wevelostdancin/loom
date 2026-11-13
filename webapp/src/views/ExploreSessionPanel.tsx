@@ -390,6 +390,7 @@ export function ExploreSessionPanel({ state, tab }: { state: AppState; tab: TabK
     // The pane owns its scroll: a long research report must not turn the
     // shell's content column into an unfocusable scroll region (axe
     // "scrollable-region-focusable"), and the report itself is long by nature.
+    // biome-ignore lint/a11y/noNoninteractiveTabindex: the scrollable panel is focusable on purpose, so the keyboard can scroll it.
     <aside className="esp" tabIndex={0} aria-label="Панель исследования">
       {readsCorpus && factsReady && !topicId ? (
         <p className="esp-note">{SESSION_CORPUS_NOTE}</p>

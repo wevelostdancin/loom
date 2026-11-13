@@ -20,10 +20,14 @@ import uuid
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from loom.queue.worker import BATCH_PRIORITY
-from loom.server.runner_service import SessionRunnerService
-from loom.store import SessionStore
+
+if TYPE_CHECKING:
+    # Annotation only: the queue never imports the server package at runtime.
+    from loom.server.runner_service import SessionRunnerService
+from loom.store import TERMINAL_STATUSES, SessionStore
 
 __all__ = [
     "Batch",
@@ -35,7 +39,9 @@ __all__ = [
 ]
 
 #: Statuses that a cancel must not touch (§9.1: cancel the remaining ones).
-_TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled"})
+#: Owned by the store, so done/failed/cancelled AND refused survive a cancel
+#: here exactly as they do in SessionRunnerService.cancel_session.
+_TERMINAL_STATUSES = TERMINAL_STATUSES
 
 
 @dataclass

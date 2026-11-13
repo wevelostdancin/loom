@@ -36,7 +36,8 @@ def render_metrics(store: SessionStore) -> str:
     snapshot = store.metrics_snapshot()
     lines = [
         "# HELP loom_sessions_total Sessions by lifecycle status.",
-        "# TYPE loom_sessions_total counter",
+        # A gauge: the value goes down when sessions finish or are deleted.
+        "# TYPE loom_sessions_total gauge",
     ]
     for status in sorted(SESSION_STATUSES):
         count = snapshot["sessions"].get(status, 0)

@@ -57,9 +57,16 @@ from loom.store.schema import (
     _now,
 )
 
-__all__ = ["SessionStore"]
+__all__ = ["TERMINAL_STATUSES", "SessionStore"]
 
 logger = logging.getLogger(__name__)
+
+#: Lifecycle statuses a session never leaves: a cancel must not regress one of
+#: them (the conditional UPDATE in SessionStore.cancel_if_active), and recovery
+#: never re-drives one. One set, so the cancel paths, the queue and recovery
+#: cannot drift apart: refused used to be missing here while gc and recovery
+#: already treated it as terminal.
+TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled", "refused"})
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -667,10 +674,10 @@ class SessionStore:
     def cancel_if_active(self, session_id: str) -> str:
         """Move a session to ``cancelled`` unless it is already terminal.
 
-        The conditional UPDATE is the claim: a session that reached
-        ``done``/``failed``/``cancelled`` between the caller's status read and
-        this write keeps its terminal status instead of being regressed to
-        ``cancelled`` by a cancel that raced the finish.
+        The conditional UPDATE is the claim: a session that reached a terminal
+        status (TERMINAL_STATUSES: ``done``/``failed``/``cancelled``/``refused``) between the caller's status
+        read and this write keeps it instead of being regressed to ``cancelled`` by
+        a cancel that raced the finish.
 
         Returns:
             The resulting status: ``cancelled`` when applied, or the terminal
@@ -681,10 +688,11 @@ class SessionStore:
 
         """
         with self._lock:
+            placeholders = ", ".join("?" for _ in TERMINAL_STATUSES)
             self._conn.execute(
                 "UPDATE sessions SET status = 'cancelled', updated_at = ?"
-                " WHERE session_id = ? AND status NOT IN ('done', 'failed', 'cancelled')",
-                (_now(), session_id),
+                f" WHERE session_id = ? AND status NOT IN ({placeholders})",
+                (_now(), session_id, *TERMINAL_STATUSES),
             )
             self._commit()
             row = self._conn.execute(
@@ -1559,12 +1567,24 @@ class SessionStore:
         """
         key, key_problem = self._audit_key_without_creating()
         if key is None:
+            # A journal with no rows has nothing to attest and no key yet (the
+            # first audited write creates it). That is a fresh install, not a
+            # broken chain, so it is reported as such -- still ok=False: an
+            # empty journal is not evidence of integrity either (a stripped
+            # journal looks identical, which is why the answer never says
+            # "clean").
+            empty = int(self._query("SELECT COUNT(*) AS n FROM audit")[0]["n"]) == 0
             return AuditChainStatus(
                 ok=False,
                 checked=0,
                 broken_at=None,
-                reason=key_problem or "the audit key is not available",
+                reason=(
+                    "the audit journal is empty; the key is created by the first audited write"
+                    if empty
+                    else (key_problem or "the audit key is not available")
+                ),
                 key_present=False,
+                empty=empty,
             )
         rows = self._query(
             "SELECT id, actor, action, session_id, detail, created_at, prev_hash, row_hash"
@@ -1611,12 +1631,33 @@ class SessionStore:
             previous = str(stored)
             checked += 1
         if not rows:
+            if self._audit_key_path is None:
+                # In-memory store: the ephemeral key exists from construction,
+                # so an empty journal is the normal state, not a wipe.
+                return AuditChainStatus(
+                    ok=True,
+                    checked=0,
+                    broken_at=None,
+                    reason="the in-memory audit journal is empty",
+                    key_present=True,
+                    empty=True,
+                )
+            # File-backed store: the key is created by the FIRST audited write,
+            # so a key without rows means the rows were removed (or that write
+            # failed after the key landed). Reporting this as clean would
+            # launder a wiped journal -- exactly what the chain exists to make
+            # visible (review of the fixes, 2026-11-12).
             return AuditChainStatus(
-                ok=True,
+                ok=False,
                 checked=0,
                 broken_at=None,
-                reason="the audit journal is empty",
+                reason=(
+                    "the audit journal is empty while its key exists: the rows were"
+                    " removed (or the first write failed); remove the key file only"
+                    " for a genuinely fresh install"
+                ),
                 key_present=True,
+                empty=True,
             )
         return AuditChainStatus(
             ok=True,
@@ -1898,6 +1939,30 @@ class SessionStore:
                 " ORDER BY session_id",
                 (*_OPEN_RUN_STATE_VALUES, owner, boot_id),
             ).fetchall()
+        return [str(row["session_id"]) for row in rows]
+
+    def sessions_with_lapsed_lease(self) -> list[str]:
+        """Sessions still ``running`` whose execution lease is gone or expired.
+
+        The periodic recovery sweep asks this. A process that dies between the
+        lease claim and the terminal status leaves the session ``running`` with a
+        lease that outlives it (EXECUTION_LEASE_TTL_S); the startup recovery runs
+        once, while that lease is still live, so it cannot adopt the session and
+        nothing would ever try again. A live lease of ANY owner is excluded here:
+        the sweep must never steal a session somebody is still driving.
+
+        Returns:
+            Session ids, oldest first.
+
+        """
+        rows = self._query(
+            "SELECT s.session_id FROM sessions AS s"
+            " LEFT JOIN execution_leases AS l ON l.session_id = s.session_id"
+            " WHERE s.status = 'running'"
+            "   AND (l.session_id IS NULL OR l.expires_at <= ?)"
+            " ORDER BY s.created_at ASC, s.session_id ASC",
+            (_now(),),
+        )
         return [str(row["session_id"]) for row in rows]
 
     def claim_execution(

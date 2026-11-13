@@ -430,8 +430,11 @@ def test_rewind_does_not_block_the_event_loop(client: TestClient, monkeypatch) -
     monkeypatch.setattr(service, "rewind_session", blocking_rewind)
 
     async def scenario() -> None:
+        # ASGITransport's peer is loopback, so the Host must be a loopback
+        # name too (a loopback caller is unauthenticated: its origin is what
+        # separates the operator's browser from a DNS-rebinding page).
         transport = httpx.ASGITransport(app=client.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost:8000") as ac:
 
             async def probe() -> None:
                 await asyncio.sleep(0.1)

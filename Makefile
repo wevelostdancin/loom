@@ -35,14 +35,15 @@ open:
 	@echo "(first visit: create your account on that page; later: Settings -> Пароль)"
 
 test:
-	python3 -m pytest -q
+	uv run --frozen pytest tests/ -q
 
 eval:
-	python3 -m pytest evals -q
+	uv run --frozen pytest evals -q
 
 lint:
-	python3 -m ruff check loom tests ci benchmarks examples
-	python3 -m ruff format --check loom tests ci benchmarks examples
+	uv run --frozen ruff check loom tests ci benchmarks examples
+	uv run --frozen ruff format --check loom tests ci benchmarks examples
+	uv run --frozen mypy loom
 	npm --prefix webapp run typecheck
 
 # Install the hooks once per clone: they run the same checks as CI (ruff,

@@ -46,7 +46,7 @@ from loom.agent.transcript import (
     TranscriptEntry,
     TranscriptStore,
 )
-from loom.core.config import LoomConfig
+from loom.core.config import DIALOG_HEADROOM, LoomConfig
 from loom.execution.container_runtime import ContainerRuntime
 from loom.execution.executor import StepExecution, StepRunner
 from loom.execution.ledger import RunLedger, RunRecord
@@ -103,8 +103,10 @@ STEERABLE_STATUSES = frozenset({"running", "paused", "waiting_hitl"})
 _REWIND_STOP_S = 30.0
 
 #: Extra drive workers beyond the compute concurrency: a conversation must
-#: still start while every pipeline slot is busy.
-_DIALOG_HEADROOM = 2
+#: still start while every pipeline slot is busy. The value is owned by
+#: ``loom.core.config`` so the queue worker can read it without importing
+#: this package; the private name stays for the existing callers.
+_DIALOG_HEADROOM = DIALOG_HEADROOM
 
 #: Streaming deltas are coalesced into one live frame per window: a 1000
 #: chunk answer otherwise floods the SSE queue with 1000 ephemeral frames.

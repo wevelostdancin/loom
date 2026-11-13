@@ -773,7 +773,8 @@ def test_metrics_endpoint_exposes_counters(client: TestClient) -> None:
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain")
     body = response.text
-    assert "# TYPE loom_sessions_total counter" in body
+    # A gauge: sessions leave the status bucket when they finish.
+    assert "# TYPE loom_sessions_total gauge" in body
     assert 'loom_sessions_total{status="pending"} 1' in body
     assert "# TYPE loom_run_duration_seconds summary" in body
     assert "loom_run_duration_seconds_count 0" in body
@@ -994,3 +995,277 @@ def test_accepting_a_verified_run_without_an_exit_code_is_an_explicit_route(
     assert any(row["action"] == "run.accept_unverified_exit" for row in audit)
     warnings = [event for event in store.get_events(session_id) if event["kind"] == "warning"]
     assert warnings and json.loads(warnings[-1]["payload"])["code"] == "exit_code_unknown"
+
+
+# -- 2026-11-12 audit: /ready, loopback origin, pipeline estimate, promotion --
+
+
+def test_ready_probe_is_cached_between_requests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """One Nextflow probe serves many /ready calls (the route is unauthenticated).
+
+    Probing per call meant starting a JVM (1-60 s) for every monitoring request;
+    the TTL cache is what keeps a readiness poll cheap.
+    """
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("LOOM_SOURCE", "OpenAI")
+    calls: list[int] = []
+
+    def probe(config: object) -> str:
+        calls.append(1)
+        return "24.04.0"
+
+    monkeypatch.setattr(api_module, "check_nextflow", probe, raising=True)
+    app = create_app(graph_config(tmp_path))
+    client = TestClient(app)
+
+    assert client.get("/ready").status_code == 200
+    assert client.get("/ready").status_code == 200
+    assert len(calls) == 1
+
+
+async def test_ready_probe_does_not_block_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """A slow probe must not freeze /health (and therefore SSE) any more.
+
+    Before the fix the route called the blocking probe on the event loop: three
+    concurrent /ready requests took 9 s each and /health was blocked for 8.5 s.
+    """
+    import asyncio
+    import time as time_module
+
+    import httpx
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("LOOM_SOURCE", "OpenAI")
+
+    def slow_probe(config: object) -> str:
+        time_module.sleep(0.4)
+        return "24.04.0"
+
+    monkeypatch.setattr(api_module, "check_nextflow", slow_probe, raising=True)
+    app = create_app(graph_config(tmp_path))
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as ac:
+        ready_task = asyncio.create_task(ac.get("/ready"))
+        await asyncio.sleep(0.05)
+        started = time_module.monotonic()
+        health = await ac.get("/health")
+        elapsed = time_module.monotonic() - started
+        ready = await ready_task
+
+    assert health.status_code == 200
+    assert ready.status_code == 200
+    assert elapsed < 0.2, f"/health waited {elapsed:.3f}s behind /ready"
+
+
+def test_loopback_peer_rejects_a_foreign_host_header(tmp_path) -> None:
+    """DNS rebinding: the peer is loopback but the Host names the attacker.
+
+    A loopback caller needs no credential, so the Host header is the only thing
+    telling the operator's browser apart from a page it happens to have open.
+    """
+    app = create_app(graph_config(tmp_path, api_token="s3cret"))
+    client = TestClient(app, client=("127.0.0.1", 50000))
+
+    rejected = client.get("/sessions", headers={"host": "evil.example"})
+    assert rejected.status_code == 403
+    assert "LOOM_ALLOWED_HOSTS" in rejected.json()["detail"]
+
+    assert client.get("/sessions", headers={"host": "localhost:8000"}).status_code == 200
+    assert client.get("/sessions", headers={"host": "127.0.0.1:8000"}).status_code == 200
+
+
+def test_loopback_peer_accepts_a_declared_proxy_host(tmp_path) -> None:
+    """A same-host reverse proxy is a supported deployment, once declared."""
+    app = create_app(graph_config(tmp_path, api_token="s3cret", allowed_hosts=["loom.lab.example"]))
+    client = TestClient(app, client=("127.0.0.1", 50000))
+
+    response = client.get("/sessions", headers={"host": "loom.lab.example"})
+    assert response.status_code == 200
+
+
+def test_loopback_unsafe_methods_reject_a_cross_site_origin(tmp_path) -> None:
+    """The Origin/Sec-Fetch-Site check now runs before the loopback shortcut."""
+    app = create_app(graph_config(tmp_path, api_token="s3cret"))
+    client = TestClient(app, client=("127.0.0.1", 50000))
+
+    # A real browser on the operator's machine: Host is loopback (the proxy or
+    # the page itself), so the Host rule passes and the Origin rule decides.
+    browser = {"host": "localhost:8000"}
+
+    foreign = client.post("/system/drain", headers={**browser, "origin": "http://evil.example"})
+    assert foreign.status_code == 403
+
+    null_origin = client.post("/system/drain", headers={**browser, "origin": "null"})
+    assert null_origin.status_code == 403
+
+    cross_site = client.post("/system/drain", headers={**browser, "sec-fetch-site": "cross-site"})
+    assert cross_site.status_code == 403
+
+    # The Vite dev server proxies with changeOrigin:false, so both the Host and
+    # the Origin stay on localhost:5173 -- still the operator's own machine.
+    dev = client.post(
+        "/system/drain",
+        headers={"host": "localhost:5173", "origin": "http://localhost:5173"},
+    )
+    assert dev.status_code == 200
+
+    # A CLI or a script sends no Origin at all.
+    assert client.post("/system/drain", headers=browser).status_code == 200
+
+
+def test_pipeline_estimate_reports_history_and_manifest_resources(client: TestClient) -> None:
+    """GET /pipelines/{name}/estimate is the route the SPA has always called."""
+    store = client.app.state.store
+    for seconds in (10.0, 30.0):
+        session_id = client.post("/sessions", json={"task_text": "t"}).json()["session_id"]
+        store.set_pipeline_name(session_id, "qc-fastq")
+        store.update_status(session_id, "done")
+        store.add_cost(session_id, "openai", 0, 0, seconds)
+
+    body = client.get("/pipelines/qc-fastq/estimate").json()
+    assert body["pipeline"] == "qc-fastq"
+    assert body["available"] is True
+    assert body["samples"] == 2
+    assert body["seconds_min"] == 10.0
+    assert body["seconds_max"] == 30.0
+    assert body["seconds_median"] == 20.0
+    assert body["resources"] == {"cpus": 2, "memory_gb": 4}
+
+
+def test_pipeline_estimate_without_history_is_explicit(client: TestClient) -> None:
+    """A clean install answers available=False instead of a bare 404."""
+    body = client.get("/pipelines/qc-fastq/estimate").json()
+    assert body["available"] is False
+    assert body["samples"] == 0
+    assert body["seconds_median"] is None
+    assert body["resources"] == {"cpus": 2, "memory_gb": 4}
+
+
+def test_audit_verify_calls_a_fresh_journal_empty_not_broken(client: TestClient) -> None:
+    """A fresh install has no rows and no key: that is "empty", not "tampered"."""
+    body = client.get("/audit/verify").json()
+    assert body["ok"] is False  # an empty journal is not evidence of integrity
+    assert body["empty"] is True
+    assert "empty" in body["reason"]
+    assert body["key_present"] is False
+
+    client.app.state.store.add_audit("pilot", "test.action", None, "detail")
+    verified = client.get("/audit/verify").json()
+    assert verified["ok"] is True
+    assert verified["empty"] is False
+    assert verified["key_present"] is True
+
+
+def test_lifespan_retries_a_stalled_session(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Recovery retries after startup: a killed process leaves a live lease.
+
+    The startup pass runs once, immediately, while the dead process's lease is
+    still within its TTL; without the periodic sweep a --no-worker deployment
+    would never pick the session up (2026-11-12 audit, P1-2).
+    """
+    calls: list[int] = []
+
+    class FakeService:
+        def resume_running_sessions(self) -> list[str]:
+            return []
+
+        def sweep_stalled_sessions(self) -> list[str]:
+            calls.append(1)
+            return ["s1"] if len(calls) == 1 else []
+
+        def shutdown(self, wait: bool = True) -> None:
+            return None
+
+    monkeypatch.setattr(api_module, "_RECOVERY_SWEEP_INTERVAL_S", 0.01, raising=True)
+    app = create_app(graph_config(tmp_path), service=FakeService())
+
+    with TestClient(app) as running:
+        time.sleep(0.1)
+        assert running.get("/health").status_code == 200
+
+    assert calls, "the sweep must run while the app is up"
+
+    # The task is cancelled on shutdown: no further sweeps on a closing store.
+    ticks = len(calls)
+    time.sleep(0.05)
+    assert len(calls) == ticks
+
+
+def test_loopback_origin_is_enforced_without_any_credential(tmp_path) -> None:
+    """The default `loom serve` (no token, no password) is where this matters.
+
+    The credential-less branch returns early; the check used to sit after it, so
+    the P1 was still open in exactly the deployment the audit named (review of
+    the fixes, 2026-11-12).
+    """
+    app = create_app(graph_config(tmp_path))  # no token, no password
+    client = TestClient(app, client=("127.0.0.1", 50000))
+
+    assert client.get("/sessions", headers={"host": "evil.example"}).status_code == 403
+    assert (
+        client.post(
+            "/system/drain", headers={"host": "localhost:8000", "origin": "http://evil.example"}
+        ).status_code
+        == 403
+    )
+
+    # The operator's own page is still open: no login on the laptop.
+    assert client.get("/sessions", headers={"host": "localhost:8000"}).status_code == 200
+    assert client.post("/system/drain", headers={"host": "localhost:8000"}).status_code == 200
+
+
+def test_loopback_host_and_origin_edge_cases(tmp_path) -> None:
+    """Absolute DNS names, same-site ports and a declared proxy name stay usable."""
+    app = create_app(graph_config(tmp_path, api_token="s3cret"))
+    client = TestClient(app, client=("127.0.0.1", 50000))
+
+    # "localhost." is the absolute form of the same name a browser may send.
+    assert client.get("/sessions", headers={"host": "localhost.:8000"}).status_code == 200
+
+    # same-site = another port on the operator's machine (a local dev tool).
+    same_site = client.post(
+        "/system/drain",
+        headers={
+            "host": "localhost:8000",
+            "sec-fetch-site": "same-site",
+            "origin": "http://localhost:3000",
+        },
+    )
+    assert same_site.status_code == 200
+
+    # A same-host proxy that rewrites Host: the operator declares both names.
+    proxied = create_app(
+        graph_config(
+            tmp_path, api_token="s3cret", allowed_hosts=["api.internal", "loom.lab.example"]
+        )
+    )
+    proxy_client = TestClient(proxied, client=("127.0.0.1", 50000))
+    behind_proxy = proxy_client.post(
+        "/system/drain",
+        headers={"host": "api.internal", "origin": "https://loom.lab.example"},
+    )
+    assert behind_proxy.status_code == 200
+
+
+def test_ready_caches_a_failed_probe(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """A missing binary must not become a probe storm either.
+
+    The docstring promised failures were cached; they were not, so every
+    monitoring call started another subprocess (review of the fixes).
+    """
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("LOOM_SOURCE", "OpenAI")
+    calls: list[int] = []
+
+    def boom(config: object) -> str:
+        calls.append(1)
+        raise RuntimeError("nextflow binary not found")
+
+    monkeypatch.setattr(api_module, "check_nextflow", boom, raising=True)
+    client = TestClient(create_app(graph_config(tmp_path)))
+
+    for _ in range(3):
+        assert client.get("/ready").status_code == 503
+    assert len(calls) == 1

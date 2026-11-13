@@ -1027,3 +1027,71 @@ class TestResourceCleanup:
         assert session_id not in service._futures
         assert session_id not in service._step_log
         service.shutdown()
+
+
+class TestStalledSessionSweep:
+    """P1-2: a crash-restart must recover a session, not leave it running forever.
+
+    The startup recovery runs once, immediately after the restart: the execution
+    lease of the process that just died is still live (EXECUTION_LEASE_TTL_S), so
+    that single pass cannot claim the session and nothing used to try again. The
+    periodic sweep is the retry; a live foreign lease stays untouched.
+    """
+
+    @staticmethod
+    def _stalled_session(store: SessionStore, session_id: str, ttl: float) -> None:
+        """A session left running by a dead boot holding a lease of ttl seconds.
+
+        runtime=None makes the re-driven session stop deterministically for a human
+        (no model, no Nextflow): the test only has to prove the drive ran.
+        """
+        store.create_session(session_id, source="interactive", task_text="stalled", runtime=None)
+        store.update_status(session_id, "running")
+        assert store.claim_execution(session_id, "deadhost:111", "bootDEAD", ttl) is True
+
+    def test_sweep_redrives_a_session_whose_lease_expired(self, tmp_path) -> None:
+        _config, store, service, _runner, _llm, _analysis = make_service(tmp_path)
+        self._stalled_session(store, "stalled", ttl=0.01)
+        time.sleep(0.05)
+
+        # The startup pass is exactly what used to give up: the lease is live
+        # for the first 300 s, so a restart cannot adopt the session.
+        assert service.sweep_stalled_sessions() == ["stalled"]
+        # The drive claimed the session and recovered it to a human gate.
+        assert wait_for_status(store, "stalled", {"waiting_hitl"}, timeout=10.0) == "waiting_hitl"
+        assert store.get_pending("stalled") is not None
+        service.shutdown()
+
+    def test_sweep_never_touches_a_live_foreign_lease(self, tmp_path) -> None:
+        _config, store, service, runner, _llm, _analysis = make_service(tmp_path)
+        self._stalled_session(store, "busy", ttl=300.0)
+
+        assert service.sweep_stalled_sessions() == []
+        assert store.get_session("busy")["status"] == "running"
+        # The foreign owner keeps its lease: the sweep did not even try to claim.
+        assert store.claim_execution("busy", "deadhost:111", "bootDEAD", 300.0) is True
+        assert store.claim_execution("busy", "other:222", "bootOTHER", 300.0) is False
+        assert runner.calls == []
+        service.shutdown()
+
+    def test_resume_running_sessions_twice_is_idempotent(self, tmp_path) -> None:
+        _config, store, service, _runner, _llm, _analysis = make_service(tmp_path)
+        self._stalled_session(store, "once", ttl=0.01)
+        time.sleep(0.05)
+
+        assert service.resume_running_sessions() == ["once"]
+        # The second call either sees the drive in flight or the session no
+        # longer running; it must never submit a second drive.
+        assert service.resume_running_sessions() == []
+        service.shutdown()
+
+
+def test_cancel_session_keeps_a_refused_session_terminal(tmp_path) -> None:
+    """A refusal is a terminal status: a late cancel must not rewrite it."""
+    _config, store, service, _runner, _llm, _analysis = make_service(tmp_path)
+    store.create_session("refused", source="interactive", task_text="refused at admission")
+    store.update_status("refused", "refused")
+
+    assert service.cancel_session("refused") == "refused"
+    assert store.get_session("refused")["status"] == "refused"
+    service.shutdown()

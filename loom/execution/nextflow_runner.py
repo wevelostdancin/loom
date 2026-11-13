@@ -474,10 +474,16 @@ def _launched_environment(env_dir: Path | None) -> Iterator[None]:
     duration of the launch call: the child snapshots it when it forks, and the
     lock keeps two concurrent launches from seeing each other's prefix.
     """
-    if env_dir is None:
-        yield
-        return
+    # The lock is taken even when the step declared no environment: an
+    # env-less launch that forked while another thread had a prefix patched
+    # into os.environ inherited it, and its provenance then claimed the
+    # deployment environment while it ran another step's binaries
+    # (2026-11-12 audit). run_pipeline is non-blocking (Popen), so the lock
+    # covers validation plus the fork, not the run itself.
     with _LAUNCH_ENV_LOCK:
+        if env_dir is None:
+            yield
+            return
         patched = environment_process_env(env_dir, os.environ)
         previous = {key: os.environ.get(key) for key in _ENV_KEYS}
         for key in _ENV_KEYS:

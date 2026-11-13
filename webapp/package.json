@@ -16,6 +16,7 @@
     "sync-tokens:check": "node scripts/sync-tokens.mjs --check",
     "format": "biome format --write .",
     "format:check": "biome format .",
+    "lint": "biome lint src tests scripts",
     "check:contrast": "node scripts/check-contrast.mjs"
   },
   "dependencies": {

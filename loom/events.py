@@ -173,6 +173,15 @@ def format_sse(event: Event, epoch: str | None = None) -> str:
 #: a complete history: the client refetches the inbox on any frame.
 _GLOBAL_QUEUE_SIZE = 256
 
+#: Bound of one session subscriber's live queue.
+#:
+#: Durable frames are also replayed from the store, so dropping one here
+#: costs nothing: the stream's cursor re-reads it on the next poll. Ephemeral
+#: frames (answer deltas) are live-only and may be lost -- a wedged client
+#: must not grow the process or, worse, block the publisher (2026-11-12
+#: audit: the session queue was unbounded while the global one was not).
+_SESSION_QUEUE_SIZE = _GLOBAL_QUEUE_SIZE
+
 
 class EventBus:
     """Durable + live event bus on top of :class:`SessionStore` (WP3, §8).
@@ -262,7 +271,16 @@ class EventBus:
             queues = list(self._subscribers.get(event.session_id, ()))
             inbox_queues = list(self._global_subscribers) if event.kind in self.INBOX_KINDS else []
         for q in queues:
-            q.put(event)
+            try:
+                q.put_nowait(event)
+            except queue.Full:
+                # Drop the oldest, never block the publisher: a subscriber
+                # that stopped reading must not stall the run (durable frames
+                # come back through the store cursor on the next poll).
+                with suppress(queue.Empty):
+                    q.get_nowait()
+                with suppress(queue.Full):
+                    q.put_nowait(event)
         for q in inbox_queues:
             try:
                 q.put_nowait(event)
@@ -389,8 +407,13 @@ class EventBus:
             self.unsubscribe_all(q)
 
     def subscribe(self, session_id: str) -> queue.Queue[Event]:
-        """Attach a live queue for ``session_id``; returns it (unsub via :meth:`unsubscribe`)."""
-        q: queue.Queue[Event] = queue.Queue()
+        """Attach a live queue for ``session_id``; returns it (unsub via :meth:`unsubscribe`).
+
+        Bounded, like the global queue: a client that stops reading loses the
+        oldest frames instead of growing the process (durable ones are replayed
+        from the store, so the stream recovers).
+        """
+        q: queue.Queue[Event] = queue.Queue(maxsize=_SESSION_QUEUE_SIZE)
         with self._lock:
             self._subscribers.setdefault(session_id, []).append(q)
         return q

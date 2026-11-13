@@ -21,13 +21,16 @@ Error policy: unknown session/batch → 404; invalid request body → 422
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import importlib.util
 import ipaddress
 import json
 import logging
 import os
+import statistics
 import subprocess
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -42,6 +45,7 @@ import yaml
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.gzip import GZipMiddleware
 
 from loom import __version__
@@ -90,6 +94,7 @@ from loom.registry.on_demand import (
     PipelineStateError,
     approve_pipeline,
     promote_pipeline,
+    promotion_readiness,
     request_pipeline,
 )
 from loom.runner.nextflow import check_nextflow
@@ -395,6 +400,35 @@ class PipelineRequestResponse(BaseModel):
     entry: dict
     checks: dict[str, str]
     warnings: list[str]
+
+
+class PipelinePromoteRequest(BaseModel):
+    """Optional body of POST /pipelines/{name}/promote."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: Promote a manifest the readiness check flags (no thresholds, glob
+    #: outputs). Recorded in the audit journal; never the default.
+    acknowledge_unverified: bool = False
+
+
+class PipelineEstimateResponse(BaseModel):
+    """Historical runtime range for one pipeline (GET /pipelines/{name}/estimate)."""
+
+    pipeline: str
+    #: False when no finished run has recorded compute time yet (a clean
+    #: install, or a pipeline that never ran).
+    available: bool
+    samples: int
+    seconds_min: float | None = None
+    seconds_max: float | None = None
+    seconds_median: float | None = None
+    #: Where the numbers come from; a future estimator adds its own value.
+    source: str
+    note: str
+    version: str
+    #: The manifest's declared resources (cpus / memory_gb), or None.
+    resources: dict[str, int] | None = None
 
 
 class PipelineMutationResponse(BaseModel):
@@ -979,6 +1013,41 @@ def _validated_reproduce_manifest(config: LoomConfig, text: str) -> AnalysisSpec
 # ---------------------------------------------------------------------------
 
 
+#: How often the API process retries a session whose execution lease lapsed.
+#:
+#: The startup recovery (``resume_running_sessions``) runs once, immediately —
+#: while the killed process's lease is still live (TTL 300 s) — so on its own it
+#: never picks a crashed session up. The queue worker retries every
+#: ``RECOVERY_SWEEP_INTERVAL_S``, but a ``--no-worker`` deployment (or a split
+#: one whose worker is down) has nothing to retry with: this task is that
+#: retry. It is safe next to a worker: the sweep only returns sessions with a
+#: lapsed or missing lease, and the claim is atomic, so a live drive is never
+#: taken over (2026-11-12 audit, P1-2).
+_RECOVERY_SWEEP_INTERVAL_S = 30.0
+
+
+async def _recovery_sweep_loop(service: Any) -> None:
+    """Re-drive stalled sessions until cancelled (one thread-pool call per tick)."""
+    while True:
+        await asyncio.sleep(_RECOVERY_SWEEP_INTERVAL_S)
+        sweep = getattr(service, "sweep_stalled_sessions", None)
+        if not callable(sweep):
+            continue
+        try:
+            resumed = await run_in_threadpool(sweep)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("recovery sweep failed — continuing")
+            continue
+        if resumed:
+            logger.info(
+                "recovery sweep re-drove %d stalled session(s): %s",
+                len(resumed),
+                resumed,
+            )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """FastAPI lifespan: resume interrupted sessions on startup, shut down on exit.
@@ -989,11 +1058,180 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     (``SessionRunnerService.shutdown``, audit fix №8), then close the
     durable store connection (T10.9).
     """
+    sweep_task: asyncio.Task[None] | None = None
     if app.state.resume_on_start:
         app.state.service.resume_running_sessions()
-    yield
-    app.state.service.shutdown()
-    app.state.store.close()
+        # The startup pass above is a single attempt; a lease left by a killed
+        # process is still live for its TTL, so recovery has to retry (see
+        # _RECOVERY_SWEEP_INTERVAL_S). It runs only when this process owns
+        # recovery: LOOM_RESUME_ON_START=0 is the operator saying the worker
+        # process owns it, and a sweep here would quietly contradict that.
+        sweep_task = asyncio.create_task(_recovery_sweep_loop(app.state.service))
+    try:
+        yield
+    finally:
+        if sweep_task is not None:
+            sweep_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await sweep_task
+        app.state.service.shutdown()
+        app.state.store.close()
+
+
+#: How long a Nextflow probe result is reused by ``/ready`` (seconds).
+#:
+#: ``nextflow -version`` starts a JVM (1-3 s on a laptop, up to 60 s on a cold
+#: container), and ``/ready`` is unauthenticated: probing on every call made a
+#: single monitoring client freeze the whole event loop (measured: three
+#: concurrent probes -> 9 s each, ``/health`` blocked 8.5 s, SSE not accepted).
+#: The version of a binary cannot change under a running process often enough to
+#: justify that cost, so a short TTL keeps readiness honest and the loop free.
+_READY_PROBE_TTL_S = 30.0
+_ready_probe_cache: dict[str, tuple[float, str | None, str | None]] = {}
+_ready_probe_lock = threading.Lock()
+#: Serialises the probe itself: concurrent cold callers share one JVM.
+_ready_probe_inflight = threading.Lock()
+
+
+def _nextflow_version_cached(config: Any) -> str:
+    """Cached ``nextflow -version`` for ``/ready`` (thread-pool safe).
+
+    One probe at a time: three concurrent cold ``/ready`` calls used to start
+    three JVMs and occupy three pool threads (the review of the fixes caught
+    that the cache only helped warm callers). A failure is cached for the same
+    TTL, so a monitoring client cannot turn a missing binary into a probe
+    storm; a fixed install becomes ready within one TTL, no restart.
+
+    Raises:
+        RuntimeError: The probe failed (missing binary, non-zero exit, timeout),
+            re-raised from the cached message while the entry is fresh.
+
+    """
+    key = str(getattr(config, "nextflow_path", None) or "nextflow")
+    hit, version, error = _probe_cache_lookup(key)
+    if hit:
+        return _probe_result(version, error)
+    with _ready_probe_inflight:
+        # A second waiter re-reads: the probe it was queued behind may have
+        # just filled the cache.
+        hit, version, error = _probe_cache_lookup(key)
+        if hit:
+            return _probe_result(version, error)
+        expires = time.monotonic() + _READY_PROBE_TTL_S
+        try:
+            version = check_nextflow(config)
+        except RuntimeError as exc:
+            with _ready_probe_lock:
+                _ready_probe_cache[key] = (expires, None, str(exc))
+            raise
+        with _ready_probe_lock:
+            _ready_probe_cache[key] = (expires, version, None)
+        return version
+
+
+def _probe_cache_lookup(key: str) -> tuple[bool, str | None, str | None]:
+    """A fresh cache entry for ``key``: (hit, version, error)."""
+    now = time.monotonic()
+    with _ready_probe_lock:
+        entry = _ready_probe_cache.get(key)
+    if entry is None or entry[0] <= now:
+        return False, None, None
+    return True, entry[1], entry[2]
+
+
+def _probe_result(version: str | None, error: str | None) -> str:
+    """The cached answer: the version, or the cached failure re-raised."""
+    if error is not None:
+        raise RuntimeError(error)
+    return str(version)
+
+
+#: Host names a loopback caller may use (its own machine).
+_LOOPBACK_HOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _header_host_name(value: str | None) -> str:
+    """Host name of a Host header or an Origin netloc, lowercased, no port."""
+    raw = (value or "").strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):  # [::1]:8000
+        end = raw.find("]")
+        name = raw[: end + 1] if end != -1 else raw
+    else:
+        # One colon is a port separator; more means a bare IPv6 literal.
+        name = raw.rsplit(":", 1)[0] if raw.count(":") == 1 else raw
+    # "localhost." is the absolute form of the same name: a browser can send
+    # it, and rejecting it was a false 403.
+    return name[:-1] if name.endswith(".") else name
+
+
+def _is_loopback_host(name: str) -> bool:
+    """Whether a host name is the local machine (localhost / a loopback IP)."""
+    if not name:
+        return False
+    if name in _LOOPBACK_HOST_NAMES:
+        return True
+    try:
+        return ipaddress.ip_address(name.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def _enforce_loopback_origin(request: Request, allowed_hosts: list[str]) -> None:
+    """Refuse a loopback request whose Host/Origin names a foreign site.
+
+    A loopback peer is unauthenticated by design (spec §3.2), so the request's
+    own origin is the only thing telling the operator's browser apart from a
+    page it happens to have open. DNS rebinding keeps the peer loopback while
+    the headers name the attacker's domain, which handed that page the whole
+    API (read /export/all and /settings/llm, create sessions) even with a
+    password set. Safe methods are exempt from the Origin rule (a plain GET
+    cannot change state) but not from the Host rule.
+
+    Raises:
+        HTTPException: 403 when the Host is not a loopback name (and not in
+            ``LOOM_ALLOWED_HOSTS``), or when an unsafe method arrives from a
+            cross-site context.
+
+    """
+    host = _header_host_name(request.headers.get("host"))
+    trusted = {item.strip().lower().rstrip(".") for item in allowed_hosts if item.strip()}
+    if host and not _is_loopback_host(host) and host not in trusted:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"untrusted Host header {host!r} for a loopback caller; "
+                "add it to LOOM_ALLOWED_HOSTS if this is a same-host proxy"
+            ),
+        )
+    if request.method in _SAFE_METHODS:
+        return
+    site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    # same-site is the operator's own machine on another port (the Vite dev
+    # server, a notebook): still local, and the Origin rule below decides.
+    if site and site not in {"same-origin", "none", "same-site"}:
+        raise HTTPException(status_code=403, detail="cross-site request rejected")
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin:
+        return
+    if origin == "null":
+        raise HTTPException(status_code=403, detail="cross-site request rejected")
+    origin_host = _header_host_name(urlsplit(origin).netloc)
+    # The request Host is what the browser typed, which a same-host proxy may
+    # rewrite to an internal name; LOOM_ALLOWED_HOSTS is the operator's list of
+    # trusted names for this install, so an Origin naming one of them is the
+    # same deployment talking to itself.
+    if _is_loopback_host(origin_host) or origin_host == host or origin_host in trusted:
+        return
+    raise HTTPException(status_code=403, detail="cross-site request rejected")
+
+
+def _reset_ready_probe_cache() -> None:
+    """Forget cached probes (tests and an explicit operator refresh)."""
+    with _ready_probe_lock:
+        _ready_probe_cache.clear()
 
 
 def _resume_on_start_default() -> bool:
@@ -1146,6 +1384,16 @@ def create_app(
         defence, this is the second).
         """
         record = auth_state.record
+        # A loopback caller is unauthenticated by design, so its own origin is
+        # the only thing separating the operator's browser from a page it has
+        # open (DNS rebinding). This runs FIRST: the credential-less branch
+        # below returns early, and that branch is the DEFAULT `loom serve`
+        # install -- exactly where the check must not be skipped (review of
+        # the fixes, 2026-11-12: it was, and the P1 was still open).
+        if request_is_loopback(request):
+            _enforce_loopback_origin(
+                request, list(getattr(app.state.config, "allowed_hosts", []) or [])
+            )
         if not api_token and record is None:
             # No credential configured at all. Loopback stays open (spec §3.2).
             # Setup mode is the only state where a credential-less non-loopback
@@ -1306,7 +1554,11 @@ def create_app(
         llm_status = _llm_config_status(app.state.config)
         sqlite_status = _sqlite_status(app.state.config)
         try:
-            version = check_nextflow(app.state.config.nextflow)
+            # Off the event loop: nextflow -version starts a JVM (1-60 s). A
+            # sync call here froze every HTTP and SSE response for its whole
+            # duration, and this route needs no credential (measured in the
+            # 2026-11-12 audit: three probes -> 9 s each, /health blocked 8.5 s).
+            version = await run_in_threadpool(_nextflow_version_cached, app.state.config.nextflow)
         except RuntimeError as exc:
             # §2.5 fail-fast: report before the first session, not at call time.
             raise HTTPException(
@@ -1489,11 +1741,24 @@ def create_app(
         response_model=PipelineMutationResponse,
         dependencies=secure,
     )
-    async def promote_pipeline_route(name: str) -> PipelineMutationResponse:
-        """Add an approved optional pipeline to the curated selector core."""
+    async def promote_pipeline_route(
+        name: str, body: PipelinePromoteRequest | None = None
+    ) -> PipelineMutationResponse:
+        """Add an approved optional pipeline to the curated selector core.
+
+        ``tier=core`` is the selector gate, so the route refuses a pipeline whose
+        manifest still has no calibrated thresholds or only glob placeholders
+        for its outputs (2026-11-12 audit: an empty draft became selector-visible
+        in two requests). An operator who accepts that risk sends
+        ``{"acknowledge_unverified": true}``; the acknowledgement is audited.
+        """
+        acknowledge = bool(body and body.acknowledge_unverified)
         try:
             spec = promote_pipeline(
-                app.state.config.registry_path, name, actor=app.state.config.actor
+                app.state.config.registry_path,
+                name,
+                actor=app.state.config.actor,
+                acknowledge_unverified=acknowledge,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1508,7 +1773,62 @@ def create_app(
         app.state.store.add_audit(
             app.state.config.actor, "pipeline.promote", None, f"name={spec.name}"
         )
+        if acknowledge:
+            # A second row: the promotion itself keeps its stable detail, and
+            # the acknowledgement is never silent (core is a promise).
+            app.state.store.add_audit(
+                app.state.config.actor,
+                "pipeline.promote.acknowledged",
+                None,
+                f"name={spec.name} unverified={promotion_readiness(spec)}",
+            )
         return PipelineMutationResponse(entry=_pipeline_entry(spec))
+
+    @app.get(
+        "/pipelines/{name}/estimate",
+        response_model=PipelineEstimateResponse,
+        dependencies=secure,
+    )
+    async def pipeline_estimate(name: str) -> PipelineEstimateResponse:
+        """Historical wall-clock range of finished runs plus manifest resources.
+
+        The SPA has always called this route (webapp/src/api/client.ts) and the
+        server never had it: the promise silently degraded to "Нет истории"
+        even with a long run history (2026-11-12 audit). The numbers come from
+        the same rows the cost view aggregates, so both views agree.
+        """
+        registry = _get_registry(app)
+        spec = next((item for item in registry.all_specs() if item.name == name), None)
+        if spec is None:
+            raise HTTPException(status_code=404, detail=f"unknown pipeline: {name}")
+        resources = (
+            {"cpus": spec.resources.cpus, "memory_gb": spec.resources.memory_gb}
+            if spec.resources is not None
+            else None
+        )
+        samples = app.state.store.estimate_for_pipeline(spec.name)
+        if not samples:
+            return PipelineEstimateResponse(
+                pipeline=spec.name,
+                available=False,
+                samples=0,
+                source="runs",
+                note="no finished run with recorded compute time yet",
+                version=spec.version,
+                resources=resources,
+            )
+        return PipelineEstimateResponse(
+            pipeline=spec.name,
+            available=True,
+            samples=len(samples),
+            seconds_min=min(samples),
+            seconds_max=max(samples),
+            seconds_median=float(statistics.median(samples)),
+            source="runs",
+            note="wall-clock seconds of finished runs (costs.compute_seconds)",
+            version=spec.version,
+            resources=resources,
+        )
 
     # -- skills (docs/agent-auto.md §7; the management UI) --------------------
 

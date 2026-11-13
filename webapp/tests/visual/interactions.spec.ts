@@ -196,7 +196,7 @@ test("placeholders meet AA in both themes", async ({ page }) => {
       const luminance = (color: { r: number; g: number; b: number }) => {
         const channel = (value: number) => {
           const v = value / 255;
-          return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+          return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
         };
         return 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
       };
@@ -370,10 +370,57 @@ test("the settings dialog keeps the provider save action in view", async ({ page
 });
 
 test("the welcome status dot follows the data-roots warning", async ({ page }) => {
+  // The pilot status is the source of the root count (App.tsx), and the stub
+  // reports none: the warning must come from that answer, not from a 404.
+  await stubApi(page, { dataRoots: 0 });
   await page.goto("/");
   const status = page.locator(".welcome-status");
   await expect(status).toContainText("каталоги данных не заданы");
   await expect(status.locator(".status-dot")).toHaveAttribute("data-tone", "wait");
+});
+
+test("the welcome status dot turns green once a data root is configured", async ({ page }) => {
+  // The other half of the same branch: a ready system with a root must not
+  // show the warning, and the dot must say the same thing as the sentence.
+  await stubApi(page, { dataRoots: 1 });
+  await page.goto("/");
+  const status = page.locator(".welcome-status");
+  await expect(status).toContainText("Система готова: можно начинать");
+  await expect(status).not.toContainText("каталоги данных не заданы");
+  await expect(status.locator(".status-dot")).toHaveAttribute("data-tone", "run");
+  await expect(status.getByText("данные доступны")).toBeVisible();
+});
+
+test("the inspector lists the session uploads from the API", async ({ page }) => {
+  // `GET /uploads` used to escape the stub (it was not in API_PATH) and 404 on
+  // the dev server: the files tab rendered an error and the screenshot froze
+  // that state. The fixtures are the contract now.
+  await page.goto(HASH);
+  await page.locator(".tx").waitFor();
+  const files = page.locator("ul.files-list");
+  await expect(files.getByText("counts.csv")).toBeVisible();
+  await expect(files.getByText("variants.vcf")).toBeVisible();
+});
+
+test("the axe gate is not vacuous: an injected violation is reported", async ({ page }) => {
+  // The suite asserts "no violations" inline; if the axe wiring silently broke
+  // (wrong tags, a stubbed analyze), every screen would pass. One element that
+  // is certainly below AA keeps the gate honest.
+  await page.goto("/");
+  await page.locator(".main-head").waitFor();
+  await page.evaluate(() => {
+    // A self-contained probe: #777 on #888 is ~1.2:1, far below AA, and it does
+    // not depend on the app's own markup or palette.
+    const probe = document.createElement("p");
+    probe.textContent = "low-contrast probe";
+    probe.style.cssText =
+      "color:#777777;background:#888888;font-size:16px;position:fixed;top:0;left:0;z-index:9999";
+    document.body.appendChild(probe);
+  });
+  const results = await new AxeBuilder({ page })
+    .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+    .analyze();
+  expect(results.violations.map((item) => item.id)).toContain("color-contrast");
 });
 
 test("welcome explains the outcome without pipeline jargon", async ({ page }) => {
@@ -587,6 +634,76 @@ test("open mode sets the first password from the settings dialog", async ({ page
   await expect(dialog.getByLabel("Текущий пароль")).toBeVisible();
   expect(posted).toEqual([{ username: "operator", password: "s3cret-pass" }]);
   expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("the data picker is a real modal: focus moves in, Tab stays, Escape restores", async ({
+  page,
+}) => {
+  // The dialog declared aria-modal but never moved the focus: the keyboard
+  // walked the background the screen reader had been told was inert.
+  await stubApi(page, { dataRoots: 1 });
+  await page.goto("/");
+  const trigger = page.locator(".composer").getByRole("button", { name: "Данные", exact: true });
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "Выбор данных" });
+  await dialog.waitFor();
+
+  const inside = () =>
+    page.evaluate(() => document.activeElement?.closest('[role="dialog"]') !== null);
+  expect(await inside(), "focus moves into the dialog on open").toBe(true);
+
+  for (let step = 1; step <= 10; step += 1) {
+    await page.keyboard.press("Tab");
+    expect(await inside(), `Tab ${step} stays inside the modal`).toBe(true);
+  }
+
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+});
+
+test("an irreversible gate needs a second Y press", async ({ page }) => {
+  // One unmodified letter used to approve a tool that deletes run artifacts:
+  // the first press now arms the decision, the second one sends it.
+  const { unhandled } = await stubApi(page, { effectApproval: true });
+  const approvals: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/approve")) {
+      approvals.push(request.postDataJSON());
+    }
+  });
+
+  await page.goto(`/#/s/${WAIT_ID}/transcript`);
+  const card = page.locator(".tx-hitl");
+  await card.waitFor();
+  await expect(card.getByText("Подтвердить действие инструмента")).toBeVisible();
+  await expect(card.locator(".tx-hitl-keys")).toContainText("(2 нажатия)");
+
+  await page.keyboard.press("y");
+  await expect(card.locator(".tx-hitl-keys")).toContainText("Y ещё раз");
+  expect(approvals, "one press must not approve").toEqual([]);
+
+  await page.keyboard.press("y");
+  await expect.poll(() => approvals.length).toBe(1);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("a reversible gate still approves with one Y press", async ({ page }) => {
+  // The confirmation is reserved for irreversible gates: a manual review must
+  // not get slower for the operator.
+  await stubApi(page);
+  const approvals: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/approve")) {
+      approvals.push(request.postDataJSON());
+    }
+  });
+  await page.goto(`/#/s/${WAIT_ID}/transcript`);
+  const card = page.locator(".tx-hitl");
+  await card.waitFor();
+  await expect(card.locator(".tx-hitl-keys")).not.toContainText("2 нажатия");
+  await page.keyboard.press("y");
+  await expect.poll(() => approvals.length).toBe(1);
 });
 
 test("the hitl toggle patches the open session and stays a touch target", async ({ page }) => {

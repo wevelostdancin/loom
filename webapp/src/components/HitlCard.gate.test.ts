@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { HitlCard } from "./HitlCard";
+import { HitlCard, needsArming } from "./HitlCard";
 
 function render(pending: { type: string; content: unknown }): string {
   return renderToStaticMarkup(
@@ -40,5 +40,29 @@ describe("HitlCard gate preview", () => {
 
     expect(html).toContain("notes/a.txt");
     expect(html).toContain("средний риск");
+  });
+});
+
+describe("needsArming", () => {
+  const gate = (type: string) => ({ type, content: null, created_at: null });
+
+  it("requires a confirming press only where the decision cannot be undone", () => {
+    for (const type of ["effect_approval", "verified_without_exit_code", "interrupted_run"]) {
+      expect(needsArming(gate(type)), type).toBe(true);
+    }
+  });
+
+  it("keeps the one-press shortcut for a review that can be answered again", () => {
+    for (const type of ["manual_review", "qc_gate", "admission", "agent_step", "agent_question"]) {
+      expect(needsArming(gate(type)), type).toBe(false);
+    }
+  });
+
+  it("marks the two-press hint on the card", () => {
+    const html = render({
+      type: "effect_approval",
+      content: { tool: "bash", arguments: { command: "rm -rf runs/x" }, risk: "high" },
+    });
+    expect(html).toContain("2 нажатия");
   });
 });

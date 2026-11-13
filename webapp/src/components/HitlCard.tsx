@@ -158,6 +158,28 @@ export interface HitlCardProps {
 }
 
 /**
+ * Gates whose approve is irreversible: a tool runs with a side effect, a run
+ * is accepted without an exit code, or a possibly-live process is continued.
+ *
+ * The Y shortcut is a single unmodified letter that works while the card is on
+ * screen — even scrolled out of view — so for these the first press only arms
+ * the decision and the second one sends it.
+ */
+const ARMING_TYPES: ReadonlySet<string> = new Set([
+  "effect_approval",
+  "verified_without_exit_code",
+  "interrupted_run",
+]);
+
+/** Whether this gate's keyboard approve needs a second, confirming press. */
+export function needsArming(pending: Pending): boolean {
+  return ARMING_TYPES.has(pending.type);
+}
+
+/** How long an armed decision waits for its confirmation. */
+const ARM_WINDOW_MS = 4000;
+
+/**
  * Whether the gate offers its approve action at all.
  *
  * An interrupted run may only be continued once its process is confirmed
@@ -328,8 +350,11 @@ export function HitlCard({
   const [comment, setComment] = useState("");
   const [rejecting, setRejecting] = useState(false);
   const [locked, setLocked] = useState(false);
+  // A keyboard approve of an irreversible gate waits for a second press.
+  const [armed, setArmed] = useState(false);
   const submittedRef = useRef(false);
   const timerRef = useRef<number | null>(null);
+  const armTimerRef = useRef<number | null>(null);
 
   const contentRecord =
     pending.content && typeof pending.content === "object" && !Array.isArray(pending.content)
@@ -366,7 +391,10 @@ export function HitlCard({
     setQuestionIndex(0);
     setComment("");
     setRejecting(false);
+    setArmed(false);
     if (timerRef.current != null) window.clearTimeout(timerRef.current);
+    if (armTimerRef.current != null) window.clearTimeout(armTimerRef.current);
+    armTimerRef.current = null;
   }, [pending]);
 
   // Focus only when the user is not already busy elsewhere: a gate arriving
@@ -412,6 +440,29 @@ export function HitlCard({
 
   const disabled = busy || locked;
 
+  /**
+   * The keyboard approve of a gate that cannot be undone.
+   *
+   * Returns true when the press was consumed to arm the decision: the operator
+   * sees the hint change and presses again. A pointer click never arms — a
+   * click on the button is already deliberate.
+   */
+  const armOrApprove = useCallback((): boolean => {
+    if (!needsArming(pending) || armed) {
+      if (armTimerRef.current != null) window.clearTimeout(armTimerRef.current);
+      armTimerRef.current = null;
+      setArmed(false);
+      return false;
+    }
+    setArmed(true);
+    if (armTimerRef.current != null) window.clearTimeout(armTimerRef.current);
+    armTimerRef.current = window.setTimeout(() => {
+      armTimerRef.current = null;
+      setArmed(false);
+    }, ARM_WINDOW_MS);
+    return true;
+  }, [armed, pending]);
+
   const approve = useCallback(() => {
     if (disabled || !canApprove) return;
     if (pending.type === "agent_question") {
@@ -448,6 +499,9 @@ export function HitlCard({
       const key = event.key.toLowerCase();
       if (key === "y" || key === "н") {
         event.preventDefault();
+        // A single letter must not fire an irreversible decision: the first
+        // press arms it, the second one sends it.
+        if (armOrApprove()) return;
         approve();
       } else if (key === "n" || key === "т") {
         event.preventDefault();
@@ -457,7 +511,7 @@ export function HitlCard({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [approve, disabled, reject, rejecting]);
+  }, [approve, armOrApprove, disabled, reject, rejecting]);
 
   // The wizard shows one question at a time; every draft stays in `answers`,
   // so moving back and forth never loses what was typed or selected.
@@ -753,8 +807,12 @@ export function HitlCard({
             >
               {rejectLabel}…
             </button>
-            <span className="tx-hitl-keys">
-              {canApprove ? `Y — ${approveLabel.toLowerCase()} · ` : ""}
+            <span className="tx-hitl-keys" aria-live="polite">
+              {canApprove
+                ? armed
+                  ? `Y ещё раз — ${approveLabel.toLowerCase()} · `
+                  : `Y — ${approveLabel.toLowerCase()}${needsArming(pending) ? " (2 нажатия)" : ""} · `
+                : ""}
               {`N — ${rejectLabel.toLowerCase()}`}
             </span>
           </>

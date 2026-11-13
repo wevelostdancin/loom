@@ -1014,3 +1014,28 @@ def test_a_global_queue_drops_the_oldest_frame_when_it_fills(tmp_path: Path) -> 
         assert kinds == [2, 3]
     finally:
         store.close()
+
+
+def test_a_session_subscriber_queue_is_bounded_and_never_blocks(store: SessionStore) -> None:
+    """A wedged SSE reader must not grow the process or stall the publisher.
+
+    The session queue used to be unbounded while the global one was capped; a
+    client that stopped reading therefore accumulated every frame forever
+    (2026-11-12 audit). Dropping the oldest is safe: durable frames are replayed
+    from the store by the stream cursor, so only live-only deltas can be lost.
+    """
+    from loom.events import _SESSION_QUEUE_SIZE
+
+    bus = EventBus(store)
+    q = bus.subscribe("s1")
+
+    total = _SESSION_QUEUE_SIZE + 25
+    for index in range(total):
+        bus.publish("s1", "agent_step", {"n": index})
+
+    assert q.qsize() == _SESSION_QUEUE_SIZE
+    # The newest frames survived, the oldest were dropped.
+    first = q.get_nowait()
+    assert first.payload["n"] == total - _SESSION_QUEUE_SIZE
+
+    bus.unsubscribe("s1", q)

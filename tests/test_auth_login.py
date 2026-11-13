@@ -318,8 +318,12 @@ def test_logout_clears_the_password_session(make_auth_app: AppFactory) -> None:
 
 
 def test_loopback_requests_are_open_without_password(make_auth_app: AppFactory) -> None:
-    """A loopback client needs no login even when a password is configured."""
-    client = TestClient(make_auth_app(), client=LOCAL)
+    """A loopback client needs no login even when a password is configured.
+
+    The Host is the browser's: a loopback caller is unauthenticated, so the API
+    only accepts loopback Host names from it (a foreign name is DNS rebinding).
+    """
+    client = TestClient(make_auth_app(), client=LOCAL, base_url="http://localhost:8000")
     me = client.get("/auth/me").json()
     assert me["open_mode"] is True
     assert me["authenticated"] is True
@@ -656,7 +660,10 @@ def test_setup_mode_answers_401_to_a_credential_less_network_caller(
     assert response.status_code == 401
     assert response.json()["detail"] == "authentication is not configured yet"
     # Loopback stays open (spec §3.2): the operator's own machine needs nothing.
-    assert TestClient(app, client=LOCAL).get("/sessions").status_code == 200
+    assert (
+        TestClient(app, client=LOCAL, base_url="http://localhost:8000").get("/sessions").status_code
+        == 200
+    )
 
 
 def test_without_setup_mode_a_credential_less_network_caller_stays_open(

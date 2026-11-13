@@ -69,7 +69,7 @@ function ToolDetail({ step }: { step: AgentStep }) {
   const args = step.arguments ?? {};
   if (step.tool === "bash" && typeof args.command === "string") {
     return (
-      <pre className="tx-tool-cmd" aria-label="Команда">
+      <pre className="tx-tool-cmd" role="group" aria-label="Команда">
         <span className="tx-tool-prompt" aria-hidden="true">
           $
         </span>{" "}
@@ -81,7 +81,7 @@ function ToolDetail({ step }: { step: AgentStep }) {
     const lines = args.code.split("\n");
     const shown = lines.slice(0, 12).join("\n");
     return (
-      <pre className="tx-tool-code" aria-label="Код">
+      <pre className="tx-tool-code" role="group" aria-label="Код">
         {shown}
         {lines.length > 12 ? "\n…" : ""}
       </pre>
@@ -92,7 +92,7 @@ function ToolDetail({ step }: { step: AgentStep }) {
     const lines = args.source.split("\n");
     const shown = lines.slice(0, 12).join("\n");
     return (
-      <pre className="tx-tool-code" aria-label="Код ячейки">
+      <pre className="tx-tool-code" role="group" aria-label="Код ячейки">
         {shown}
         {lines.length > 12 ? "\n…" : ""}
       </pre>
@@ -208,14 +208,17 @@ function FigureLightbox({ src, alt, onClose }: { src: string; alt: string; onClo
   }, [onClose]);
 
   return (
-    <div className="tx-figure-backdrop" role="presentation" onClick={onClose}>
-      <div
-        className="tx-figure-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label="График шага"
-        onClick={(event) => event.stopPropagation()}
-      >
+    <div
+      className="tx-figure-backdrop"
+      role="presentation"
+      // A pointer-only dismissal: the same pattern the command palette uses.
+      // The dialog owns Escape and the focus trap, and a presentation element
+      // must not be focusable.
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="tx-figure-dialog" role="dialog" aria-modal="true" aria-label="График шага">
         <img className="tx-figure-image" src={src} alt={alt} />
         <button
           ref={closeRef}

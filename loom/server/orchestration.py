@@ -11,7 +11,7 @@ import dataclasses
 import json
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -68,6 +68,7 @@ from loom.server.runner_common import (
     _runtime_of,
     logger,
 )
+from loom.store.store import TERMINAL_STATUSES
 
 #: The gates an unanswered timeout may close. Only these two have a rejection
 #: the model can work around -- a denied effect, a declined question. Every
@@ -645,15 +646,41 @@ class OrchestrationMixin(_RunnerBase):
             Session ids that were resumed.
 
         """
+        return self._redrive_running(
+            str(session["session_id"]) for session in self.store.list_sessions(status="running")
+        )
+
+    def sweep_stalled_sessions(self) -> list[str]:
+        """Re-drive ``running`` sessions whose execution lease lapsed (P1-2).
+
+        The startup recovery above runs once, immediately after a restart, and a
+        process that was killed leaves its lease live for EXECUTION_LEASE_TTL_S:
+        that single pass is refused and, without a retry, the session stays
+        ``running`` forever -- no terminal status, a permanently occupied
+        concurrency slot and a blocked delete. This is the retry: it only sees
+        sessions with no lease or an expired one, so a live foreign owner is never
+        touched (the store query excludes it before any claim is attempted).
+
+        Returns:
+            Session ids that were resumed.
+
+        """
+        return self._redrive_running(self.store.sessions_with_lapsed_lease())
+
+    def _redrive_running(self, session_ids: Iterable[str]) -> list[str]:
+        """Submit a resume drive for each id; shared by startup and the sweep.
+
+        A session this process is already driving is skipped: a second concurrent
+        drive of the same thread_id would race on the checkpoint (§13.1 resume is
+        for restarts only). A submit that cannot start fails the session, exactly
+        like the startup recovery always did.
+        """
         resumed: list[str] = []
-        for session in self.store.list_sessions(status="running"):
-            session_id = session["session_id"]
+        for session_id in session_ids:
             future = self._futures.get(session_id)
             if future is not None and not future.done():
                 # Already executing in THIS process (e.g. the FastAPI startup
-                # hook fires while a just-submitted run is still in flight) —
-                # a second concurrent drive of the same thread_id would race
-                # on the checkpoint (§13.1 resume is for restarts only).
+                # hook fires while a just-submitted run is still in flight).
                 continue
             try:
                 self._submit(session_id, _MODE_RESUME)
@@ -851,7 +878,7 @@ class OrchestrationMixin(_RunnerBase):
 
         Returns:
             The resulting status: ``"cancelled"``, or the already-terminal
-            status (``done``/``failed``/``cancelled``) — a no-op then.
+            status (TERMINAL_STATUSES: ``done``/``failed``/``cancelled``/``refused``) — a no-op then.
 
         Raises:
             ValueError: Unknown session.
@@ -861,7 +888,10 @@ class OrchestrationMixin(_RunnerBase):
         if session is None:
             raise ValueError(f"unknown session: {session_id}")
         status = session["status"]
-        if status in {"done", "failed", "cancelled"}:
+        if status in TERMINAL_STATUSES:
+            # done/failed/cancelled/refused: a late cancel never rewrites a
+            # terminal status (refused used to be missing from this set, so a
+            # refusal was silently relabelled "cancelled").
             return status
         run_id = self._active_run_ids.get(session_id)
         if run_id is not None:

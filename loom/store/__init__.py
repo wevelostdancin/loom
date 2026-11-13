@@ -36,7 +36,7 @@ from loom.store.schema import (
     SESSION_STATUSES,
     SequenceTable,
 )
-from loom.store.store import SessionStore
+from loom.store.store import TERMINAL_STATUSES, SessionStore
 
 __all__ = [
     "AGENT_MODES",
@@ -50,6 +50,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "SESSION_RUNTIMES",
     "SESSION_STATUSES",
+    "TERMINAL_STATUSES",
     "AuditChainError",
     "AuditChainStatus",
     "AuditJournalError",

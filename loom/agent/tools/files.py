@@ -105,6 +105,19 @@ class WorkspaceFiles:
     def _relative(self, path: Path) -> str:
         return path.relative_to(self.root).as_posix()
 
+    def _display(self, path: Path) -> str:
+        """How a hit is named in a tool answer: workspace-relative when it can be.
+
+        A read-only root is not under the workspace, so a match there has no
+        workspace-relative name. Reporting the absolute path keeps the hit
+        useful; raising ValueError (pathlib's refusal) would fail the whole
+        call instead of answering it.
+        """
+        try:
+            return self._relative(path)
+        except ValueError:
+            return str(path)
+
     def _read_path(self, raw: Any) -> Path:
         """Read paths may be absolute inside a declared read-only root."""
         if isinstance(raw, str) and Path(raw).is_absolute():
@@ -310,8 +323,6 @@ class WorkspaceFiles:
                 if not path.is_file() or not self._allowed(path):
                     skipped += 1
                     continue
-                    skipped += 1
-                    continue
                 size = path.stat().st_size
                 if size > _MAX_GREP_BYTES:
                     skipped += 1
@@ -324,7 +335,7 @@ class WorkspaceFiles:
             scanned_bytes += len(text)
             for number, line in enumerate(text.splitlines(), start=1):
                 if regex.search(line):
-                    hits.append(f"{self._relative(path)}:{number}: {line.strip()}")
+                    hits.append(f"{self._display(path)}:{number}: {line.strip()}")
                     if len(hits) >= _MAX_GREP:
                         break
         output = "\n".join(hits)

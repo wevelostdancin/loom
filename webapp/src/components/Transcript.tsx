@@ -177,7 +177,9 @@ export function Transcript({
       if (el) el.scrollTop = el.scrollHeight;
     };
     const timers = [0, 120, 400].map((delay) => window.setTimeout(pin, delay));
-    return () => timers.forEach((timer) => window.clearTimeout(timer));
+    return () => {
+      for (const timer of timers) window.clearTimeout(timer);
+    };
   }, [items.length, newCount]);
   const activeGroup = useMemo(() => activeStage(items), [items]);
   // Where the header chip goes: the live stage, or the live agent chain when

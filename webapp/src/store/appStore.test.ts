@@ -1194,6 +1194,56 @@ describe("steer queue counter resets (M5)", () => {
     expect(getState().steerQueued).toBe(0);
     held.controller?.close();
   });
+
+  it("refetches the snapshot when the server announces a journal gap", async () => {
+    const { actions, getState } = await import("./appStore");
+    const encoder = new TextEncoder();
+    const held: { controller?: ReadableStreamDefaultController<Uint8Array> } = {};
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        held.controller = c;
+      },
+    });
+    let details = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events")) {
+          return new Response(body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/sessions/A")) {
+          details += 1;
+          return json(detail("A", "running"));
+        }
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    await actions.openSession("A");
+    expect(details).toBe(1);
+    const toasts = getState().toasts.length;
+
+    // The synthetic frame carries the client's own cursor as its seq, so a
+    // dedupe by seq would swallow it: the gap must still be acted on.
+    held.controller?.enqueue(
+      encoder.encode(
+        'id: 0\nevent: replay_gap\ndata: {"from_seq":0,"earliest_seq":40,"epoch":"bus-b"}\n\n',
+      ),
+    );
+    await sleep(30);
+
+    expect(details, "the snapshot is refetched").toBe(2);
+    expect(getState().toasts.length, "the operator is told").toBe(toasts + 1);
+    // It is not a run frame: the status must not be rewritten by it.
+    expect(getState().current?.session.status).toBe("running");
+    held.controller?.close();
+  });
 });
 
 describe("answer draft retention (live turn)", () => {

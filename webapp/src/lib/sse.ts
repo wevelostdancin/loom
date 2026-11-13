@@ -16,6 +16,14 @@ export interface SseFrame {
   data: string;
   /** Server-side timestamp of the stored event (the `ts:` field). */
   ts: string | null;
+  /**
+   * Token of the event bus that served the frame (the `epoch:` field).
+   *
+   * Every frame carries it; a changed token means the server process
+   * restarted, so the client refetches its snapshot instead of trusting the
+   * view it built against the previous process (see `onEpochChange`).
+   */
+  epoch: string | null;
 }
 
 export interface ParsedSse {
@@ -40,6 +48,7 @@ export function parseSse(buffer: string): ParsedSse {
     let id: string | null = null;
     let event: string | null = null;
     let ts: string | null = null;
+    let epoch: string | null = null;
     const data: string[] = [];
     for (const line of block.split("\n")) {
       if (!line || line.startsWith(":")) continue;
@@ -50,9 +59,10 @@ export function parseSse(buffer: string): ParsedSse {
       if (field === "id") id = value;
       else if (field === "event") event = value;
       else if (field === "ts") ts = value || null;
+      else if (field === "epoch") epoch = value || null;
       else if (field === "data") data.push(value);
     }
-    if (data.length > 0) frames.push({ id, event, data: data.join("\n"), ts });
+    if (data.length > 0) frames.push({ id, event, data: data.join("\n"), ts, epoch });
   }
   return { frames, rest };
 }
@@ -128,6 +138,12 @@ export interface StreamHandlers {
   onEvents?: (events: SessionEvent[]) => void;
   onOpen?: () => void;
   onReconnect?: (attempt: number) => void;
+  /**
+   * The bus token changed: the server restarted and the view built against the
+   * previous process may be stale (the journal survives, the in-memory run
+   * state does not). The caller refetches its snapshot.
+   */
+  onEpochChange?: (epoch: string) => void;
   onClose?: (reason: "terminal" | "stopped" | "forbidden" | "error") => void;
 }
 
@@ -198,6 +214,8 @@ export function streamSession(
   let cursor = afterSeq;
   let stopped = false;
   let attempt = 0;
+  // Bus token of the last frame seen: a change means a server restart.
+  let epoch: string | null = null;
   // Every connection owns a token: a watchdog that drops a stalled reader must
   // not let the stale read deliver frames after the resume started.
   let connection = 0;
@@ -205,7 +223,9 @@ export function streamSession(
   let timer: unknown = null;
 
   const finish = (reason: "terminal" | "stopped" | "forbidden" | "error") => {
-    if (stopped && reason !== "stopped") return;
+    // Exactly once: a stop() on an already-closed stream must not fire a
+    // second onClose (the caller would refetch everything for nothing).
+    if (stopped) return;
     stopped = true;
     controller?.abort();
     if (timer !== null) timers.clear(timer);
@@ -262,6 +282,14 @@ export function streamSession(
       const deliver = (frames: SseFrame[]): void => {
         const events: SessionEvent[] = [];
         for (const frame of frames) {
+          // A new bus token means the server restarted under this stream. The
+          // journal is durable, so the frames stay usable; the caller refetches
+          // the snapshot the in-memory process can no longer vouch for.
+          if (frame.epoch !== null && frame.epoch !== epoch) {
+            const restarted = epoch !== null;
+            epoch = frame.epoch;
+            if (restarted) handlers.onEpochChange?.(frame.epoch);
+          }
           const event = toSessionEvent(frame);
           if (!event) continue;
           if (event.seq > cursor) cursor = event.seq;

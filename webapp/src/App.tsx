@@ -750,6 +750,7 @@ export function App() {
 
   return (
     <div className="app" style={{ "--loom-sidebar-w": `${state.sidebarWidth}px` } as CSSProperties}>
+      {/* biome-ignore lint/a11y/useValidAnchor: a skip link must be an anchor; the fragment is also the session route, so the click focuses the target instead of rewriting the hash. */}
       <a
         className="skip-link"
         href="#main-content"

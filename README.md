@@ -3,7 +3,7 @@
 **Reproducible agro/biotech analysis platform with a built-in audit trail.**
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue.svg)](pyproject.toml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](pyproject.toml)
 
 Loom turns a natural-language analysis request — or an explicit `analysis.yaml` — into a
 **reproducible, audited pipeline run**: it selects a curated Nextflow pipeline, validates the
@@ -97,8 +97,9 @@ time. One request produces one recorded run:
    schema.
 3. **Run** — the pipeline executes through Nextflow (shell-free `subprocess` with an argument list and
    a YAML params file), either locally or through the container profile.
-4. **Heal** — common failures (out of memory, missing index, version mismatch) are retried
-   automatically, followed by one agent retry and, if needed, a manual-review gate.
+4. **Heal** — an out-of-memory kill is retried automatically with doubled memory (up to 64 GB);
+   every other failure is classified and handed to the agent, followed by one agent retry and, if
+   needed, a manual-review gate.
 5. **Prove** — the run ends with a verdict, an RO-Crate 1.1 provenance record and a Markdown report
    with metrics vs thresholds, interventions and cost.
 
@@ -168,7 +169,8 @@ was started.
 - Shell-free Nextflow runner with pydantic parameter validation.
 - Durable SQLite store (WAL), queue worker and batch API.
 - SSE progress streaming with replay (`Last-Event-ID` / `?after=`) and keep-alive.
-- Self-healing v0: memory doubling up to 64 GB, missing index and version-mismatch strategies.
+- Self-healing v0: one deterministic strategy — OOM memory doubling capped at 64 GB; every other
+  failure is classified, remembered as a failure pattern and handed to the agent.
 - Paged file tools (`read_file` offset/limit, `edit_file`) and a read-only research subagent
   (`delegate(mode="research")`) that keeps raw literature and database traffic out of the main context.
 - A text-only session can run a reference-required pipeline: a plan step names the reference by
@@ -243,7 +245,7 @@ was started.
 | Requirement | Needed for | Notes |
 |---|---|---|
 | **Docker Engine + Compose v2** | the recommended path | `docker compose ...`; no host JVM, Nextflow or Node required |
-| **Python ≥ 3.11** + `pip` or [`uv`](https://docs.astral.sh/uv/) | native development | the image uses Python 3.12; CI also tests 3.11 |
+| **Python ≥ 3.11** + `pip` or [`uv`](https://docs.astral.sh/uv/) | native development | the image uses Python 3.12; CI tests 3.11, 3.12 and 3.13 |
 | **JVM + Nextflow** | native non-Docker runs | the container image already includes both |
 | **An LLM provider key** | planning, selection, interpretation | Anthropic, OpenAI, Azure OpenAI, Gemini, Groq, Bedrock, Ollama or any OpenAI-compatible endpoint |
 | **≈ 4 GB RAM** | a real pipeline run | reference-based nf-core runs are heavier; see the [runbook](docs/nf-core-runbook.md) |
@@ -807,6 +809,7 @@ little memory, it cannot make a host run more at once than it has resources for)
 | `LOOM_UPLOAD_ROOT` | where browser uploads land, one directory per session | first data root + `/uploads`, else `~/.loom/uploads` |
 | `LOOM_UPLOAD_MAX_MB` | cap of one uploaded file (413 above it) | `2048` |
 | `LOOM_EXPLORE_REQUIRE_APPROVAL` | explore mode always confirms the plan before compute | `true` |
+| `LOOM_AGENT_APPROVAL_TIMEOUT_MIN` | minutes before an unanswered effect approval or agent question is declined and the drive resumes; `0` disables the sweep | `30` |
 
 ### Sandbox and QC
 
@@ -1006,9 +1009,12 @@ or pipeline failure.
 
 ### HTTP API
 
-`loom serve` exposes a JSON API on the same origin as the SPA. Except for `GET /health` and
-`GET /ready`, a credential is required when one is configured — and a loopback request counts as
-authenticated, so the operator's own machine needs none. Network clients send the bearer header:
+`loom serve` exposes a JSON API on the same origin as the SPA. When a credential is configured it is
+required for every API route except the liveness/readiness probes (`GET /health`, `GET /ready`), the
+login surface itself (`GET /`, the SPA fallback, `/auth/*`) and — when `LOOM_API_TOKEN` is unset — the
+interactive docs (`/docs`, `/redoc`, `/openapi.json`). The route inventory with its open/secure column
+is in [`docs/api-index.md`](docs/api-index.md). A loopback request counts as authenticated, so the
+operator's own machine needs none. Network clients send the bearer header:
 
 ```bash
 -H "Authorization: Bearer <token>"
@@ -1113,9 +1119,12 @@ The graph can stop at four gates (all off by default, or as configured in `hitl`
 A rejected gate returns the flow to the previous stage with the reviewer's comment. A paused run cannot
 be forgotten: **Ждут меня** lists every `waiting_hitl` run oldest-first with its age; `GET /inbox`
 answers the same waiting list plus finished-job notices, and only decisions count toward `waiting`
-(`notices` are reported separately and can be dismissed). There is no timer-driven escalation and no
-auto-cancel: a waiting run stays waiting until a human decides. Every approve/reject/cancel is
-attributed in the audit trail.
+(`notices` are reported separately and can be dismissed). The four graph gates have no timer-driven
+escalation and no auto-cancel: they stay waiting until a human decides. Two agent-loop pauses are
+different — an effect approval and the agent's own question are **declined automatically** after
+`LOOM_AGENT_APPROVAL_TIMEOUT_MIN` (default 30 minutes; `0` disables the sweep), with a `warning`
+event (`approval_timeout`) and an audit row, so the drive resumes instead of parking forever. Every
+approve/reject/cancel is attributed in the audit trail.
 
 An open run has its own two pauses (not graph gates). The same decisions are also explicit
 operator routes — `POST /sessions/{id}/runs/{run_id}/cancel` and `.../accept`, both audited:
@@ -1163,8 +1172,9 @@ The generate/execute loop does not run generated code in the API process:
 - Bash/R are **disabled by default**. If enabled explicitly, `bash` runs under macOS
   `sandbox-exec` or Linux `bwrap` when the host supports it (`LOOM_SHELL_SANDBOX=auto`, the
   default); `require` fails closed without a wrapper, and `off` is the explicit escape hatch.
-  A sandboxed command gets a private `HOME` and `TMPDIR` inside the session workspace. R execution
-  is not implemented.
+  A sandboxed command gets a private `HOME` and `TMPDIR` inside the session workspace. R code
+  follows the same gate and the same wrapper: a `#!R` block runs `Rscript` under the sandbox
+  policy, so it is off by default and fails closed without a wrapper.
 - This is a process sandbox, not a hypervisor or a container per run; the worker still shares the
   kernel.
 
@@ -1393,7 +1403,9 @@ reproduces the exact CI environment and `uv lock --check` fails when it drifts f
 ### Tests and lint
 
 ```bash
+uv lock --check
 uv run pytest                       # offline; no API keys needed
+uv run pytest evals -q              # the eval-agent CI job
 uv run ruff check loom tests ci benchmarks examples
 uv run ruff format --check loom tests ci benchmarks examples
 uv run mypy loom
@@ -1446,7 +1458,7 @@ the sync check fails on drift.
 
 | Job | Checks |
 |---|---|
-| `quality` | Python 3.11 and 3.12: `uv lock --check`, frozen sync, ruff check + format, mypy, pytest with an 82% coverage gate |
+| `quality` | Python 3.11, 3.12 and 3.13: `uv lock --check`, frozen sync, ruff check + format, mypy, pytest with an 82% coverage gate |
 | `webapp` | token sync, biome format, `tsc --noEmit`, vitest, WCAG-AA token contrast, production build |
 | `webapp-visual` | Playwright smoke with axe WCAG A/AA assertions (snapshots ignored on Linux) |
 | `guards` | forbidden dependencies/imports (`biomni`, `nest_asyncio`), `pip-audit` over the locked dependency set, and the generated API index (`docs/api-index.md`) is in sync with the routes |
@@ -1525,7 +1537,12 @@ Makefile                    # init / up / down / logs / check / open / test / li
   rotated key makes the existing rows unverifiable. The chain cannot see the newest rows being
   deleted, and an attacker holding both files can recompute it.
 - **No outbound notifications** — the in-app inbox and badge are the contract; email/Slack/webhooks are
-  not implemented. Auto-cancel on timeout is opt-in and off by default.
+  not implemented. Auto-cancel of a *run* on its wall-clock timeout is opt-in and off by default
+  (`LOOM_RUN_TIMEOUT_SECONDS`, unset means no limit).
+- **Two agent pauses expire** — an unanswered effect approval or agent question is declined after
+  `LOOM_AGENT_APPROVAL_TIMEOUT_MIN` (default 30 minutes, `0` disables the sweep) and the drive
+  resumes with the denial. The four graph gates and the recovery pauses (interrupted run, unknown exit
+  code, QC verdict, admission) never expire.
 - **Uploads are pipeline inputs only through promotion** — `POST /uploads/promote` moves the session's
   uploads into `<upload_root>/<session>/data` and sets it as `data_dir`; that works without a
   `LOOM_DATA_ROOTS` mount because the path is app-owned and containment-checked. A directory picked
@@ -1535,10 +1552,15 @@ Makefile                    # init / up / down / logs / check / open / test / li
   operator approval per command, `on` allows non-hardline commands); provably read-only commands
   (`ls`, `grep`, `samtools flagstat`, `seqkit stats`, `bcftools stats`, ...) run without asking, and
   "allow for the session" grants a scope (a database, the workspace) rather than one exact call.
-  Every executed command is journaled into the run record and the RO-Crate. R execution is not
-  implemented.
+  Every executed command is journaled into the run record and the RO-Crate. R code follows the same
+  gate: a `#!R` block runs `Rscript` under the sandbox policy, off by default and fail-closed without
+  a wrapper.
 - **One execution path** — there is no runtime switch: interactive sessions run the agent loop and
   an explicit manifest or chain runs the deterministic PlanService driver.
+- **Explore self-checks are not wired** — `loom/provenance/verify/` (structural checks, MultiQC
+  metric extraction, range rules) is written and tested but imported by no production module, so no
+  run publishes its `pass|warn|review` bundle yet. The pilot spec
+  ([`docs/pilot.md`](docs/pilot.md)) marks the related artifacts as plan.
 - **Not implemented** — pipeline chaining (`follow_up` must be `null`), a real-paper tool-defaults
   registry, an embedding-retrieval selector, OAuth, DOI minting, diagnostic reports, threshold
   calibration, an R SDK, Postgres-backed workflows, and cloud executors

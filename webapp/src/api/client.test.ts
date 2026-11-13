@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { artifactPath } from "./client";
+import { api, artifactPath } from "./client";
 
 describe("artifactPath", () => {
   it("serves a workspace row through the workspace route", () => {
@@ -36,5 +36,28 @@ describe("artifactPath", () => {
     expect(artifactPath("s1", "plots/a b.png", "workspace")).toBe(
       "/sessions/s1/workspace/plots/a%20b.png",
     );
+  });
+});
+describe("promotePipeline", () => {
+  it("sends the explicit acknowledgement the server needs for a draft", async () => {
+    // `core` is a production-readiness promise: without the flag the server
+    // answers 409 for a manifest with no thresholds or placeholder outputs, and
+    // the SPA had no way to say "I accept that" (review of the fixes).
+    const bodies: unknown[] = [];
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      bodies.push(init?.body ? JSON.parse(String(init.body)) : null);
+      return new Response(JSON.stringify({ entry: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await api.promotePipeline("rnaseq", true);
+      await api.promotePipeline("rnaseq");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(bodies).toEqual([{ acknowledge_unverified: true }, { acknowledge_unverified: false }]);
   });
 });

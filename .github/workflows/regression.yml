@@ -8,7 +8,7 @@
 # tag sits in the trailing comment); Dependabot (.github/dependabot.yml) bumps both.
 #
 # Jobs:
-#   quality       — ruff (lint + format), mypy, pytest with coverage on 3.11/3.12
+#   quality       — ruff (lint + format), mypy, pytest with coverage on 3.11/3.12/3.13
 #   webapp        — SPA typecheck + unit tests + production build, token sync
 #   guards        — forbidden deps / imports (biomni, nest_asyncio), CVE audit of uv.lock
 #   docker        — image build (no push)
@@ -36,8 +36,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.12 is what the runtime image ships; 3.11 is the documented floor.
-        python-version: ["3.11", "3.12"]
+        # 3.12 is what the runtime image ships; 3.11 is the documented floor and
+        # 3.13 is the newest supported (pyproject requires-python).
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -107,6 +108,11 @@ jobs:
       # land code the hook would rewrite.
       - name: Format check (biome)
         run: npm run format:check
+
+      # The formatter never looked at the code; the linter does (a11y,
+      # correctness, suspicious). Warnings stay visible, errors fail the job.
+      - name: Lint (biome)
+        run: npm run lint
         working-directory: webapp
 
       - name: Type check (tsc --noEmit)

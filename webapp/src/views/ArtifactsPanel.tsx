@@ -120,13 +120,20 @@ function ArtifactPreview({
   }, [onClose]);
 
   return (
-    <div className="artifact-preview-backdrop" role="presentation" onClick={onClose}>
+    <div
+      className="artifact-preview-backdrop"
+      role="presentation"
+      // Pointer-only dismissal, as in the command palette: the dialog handles
+      // Escape, and role="presentation" is deliberately not focusable.
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
       <div
         className="artifact-preview"
         role="dialog"
         aria-modal="true"
         aria-label={`Предпросмотр: ${artifactLabel(item.kind, item.key)}`}
-        onClick={(event) => event.stopPropagation()}
       >
         <div className="artifact-preview-head">
           <span className="artifact-preview-title">{artifactLabel(item.kind, item.key)}</span>

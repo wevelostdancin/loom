@@ -256,6 +256,7 @@ def build_system_router(
             "broken_at": status.broken_at,
             "reason": status.reason,
             "key_present": status.key_present,
+            "empty": status.empty,
         }
 
     return router

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { api } from "../api/client";
 import type { DataListing, DataRoot } from "../api/types";
@@ -17,6 +17,11 @@ export function DataPicker({
   const [listing, setListing] = useState<DataListing | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const panelRef = useRef<HTMLDivElement>(null);
+  // A stable handle: the focus effect must not re-run (and steal the focus
+  // again) when the parent re-renders with a new onClose identity.
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
 
   useEffect(() => {
     let alive = true;
@@ -40,13 +45,43 @@ export function DataPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // A modal dialog owns the keyboard: focus moves in on open, Tab cycles
+  // inside, and Escape returns it to whatever opened the picker. Without this
+  // the background stayed focusable even though it is `aria-modal`.
   useEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    panelRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing) onClose();
+      if (event.isComposing) return;
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        closeRef.current();
+        return;
+      }
+      if (event.key !== "Tab" || !panelRef.current) return;
+      const focusable = panelRef.current.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])',
+      );
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!first || !last) return;
+      if (
+        event.shiftKey &&
+        (document.activeElement === first || document.activeElement === panelRef.current)
+      ) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
     };
     document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      previous?.focus();
+    };
+  }, []);
 
   async function openRoot(next: DataRoot, relative = "") {
     setRoot(next);
@@ -70,7 +105,14 @@ export function DataPicker({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className="dialog dialog-data" role="dialog" aria-modal="true" aria-label="Выбор данных">
+      <div
+        className="dialog dialog-data"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Выбор данных"
+        tabIndex={-1}
+        ref={panelRef}
+      >
         <div className="dialog-head">
           Данные на сервере
           <button type="button" className="icon-btn ml-auto" onClick={onClose} aria-label="Закрыть">

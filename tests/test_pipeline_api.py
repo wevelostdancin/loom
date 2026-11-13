@@ -127,7 +127,7 @@ def test_approve_then_promote_is_the_selector_gate(client: TestClient) -> None:
     assert approved.json()["entry"]["state"] == "executable"
     assert approved.json()["entry"]["selector_visible"] is False
 
-    promoted = client.post("/pipelines/rnaseq/promote")
+    promoted = client.post("/pipelines/rnaseq/promote", json={"acknowledge_unverified": True})
     assert promoted.status_code == 200, promoted.text
     assert promoted.json()["entry"]["tier"] == "core"
     assert promoted.json()["entry"]["selector_visible"] is True
@@ -160,3 +160,34 @@ def test_registry_mutations_require_authentication(tmp_path: Path, registry: Pat
     client = TestClient(create_app(config))
     assert client.get("/pipelines/catalog").status_code == 401
     assert client.post("/pipelines/requests", json={"name": "nf-core/rnaseq"}).status_code == 401
+
+
+def test_promote_refuses_an_unverified_draft(client: TestClient) -> None:
+    """core is a production-readiness promise: an empty draft needs an ack.
+
+    Before the audit, two POSTs turned a placeholder manifest (no thresholds,
+    glob outputs) into a selector-visible core pipeline.
+    """
+    client.post("/pipelines/requests", json={"name": "nf-core/rnaseq"})
+    assert client.post("/pipelines/rnaseq/approve").status_code == 200
+
+    refused = client.post("/pipelines/rnaseq/promote")
+    assert refused.status_code == 409
+    assert "not production-ready" in refused.json()["detail"]
+    assert "thresholds" in refused.json()["detail"]
+
+    acknowledged = client.post("/pipelines/rnaseq/promote", json={"acknowledge_unverified": True})
+    assert acknowledged.status_code == 200
+    assert acknowledged.json()["entry"]["tier"] == "core"
+
+    actions = {
+        (row["action"], row["detail"]) for row in client.app.state.store.list_audit(limit=20)
+    }
+    assert ("pipeline.promote", "name=rnaseq") in actions
+    acknowledged_rows = [
+        row
+        for row in client.app.state.store.list_audit(limit=20)
+        if row["action"] == "pipeline.promote.acknowledged"
+    ]
+    assert acknowledged_rows, "the acknowledgement must be audited"
+    assert "unverified=" in acknowledged_rows[0]["detail"]

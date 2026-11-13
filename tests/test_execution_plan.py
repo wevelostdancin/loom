@@ -44,6 +44,7 @@ from loom.execution.models import (
     seal_plan,
 )
 from loom.execution.nextflow_runner import NextflowStepRunner, _script_pipeline
+from loom.execution.outputs import verify_outputs
 from loom.execution.service import PlanService
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import PipelineSpec
@@ -216,6 +217,39 @@ def test_output_contract_matches_are_sorted_with_a_canonical_first(tmp_path: Pat
     matches = contract.resolve_matches(work_dir)
     assert [path.name for path in matches] == ["a.tsv", "b.tsv"]
     assert matches[0] == (results / "a.tsv").resolve()
+
+
+def test_a_contract_cannot_certify_the_runners_own_bookkeeping_file(tmp_path: Path) -> None:
+    """A step must not "succeed" on files the runner wrote itself.
+
+    runner.log/trace.txt/params.yaml/.nextflow.log exist in every attempt work
+    dir before any pipeline output, so a contract naming one proves nothing.
+    Only the run-dir root is reserved: a real pipeline may write
+    results/trace.txt, and that stays a valid output.
+    """
+    work_dir = tmp_path / "run"
+    results = work_dir / "results"
+    results.mkdir(parents=True)
+    for name in ("runner.log", "trace.txt", "params.yaml", ".nextflow.log"):
+        (work_dir / name).write_text("bookkeeping\n", encoding="utf-8")
+    (results / "trace.txt").write_text("real output\n", encoding="utf-8")
+
+    def step(glob: str) -> PlanStep:
+        return PlanStep(
+            id="script-step",
+            pipeline="agent-script",
+            pipeline_content_hash="a" * 64,
+            outputs=(OutputContract(name="result", glob=glob),),
+        )
+
+    for name in ("runner.log", "trace.txt", "params.yaml", ".nextflow.log"):
+        verdict = verify_outputs(step(name), work_dir)
+        assert verdict.ok is False, name
+        assert verdict.error_code == "reserved_output", name
+        assert verdict.artifacts == () and not verdict.hashes
+
+    # A genuine artifact under results/ still verifies, even with that name.
+    assert verify_outputs(step("results/trace.txt"), work_dir).ok is True
 
 
 def test_duplicate_step_ids_are_rejected(
@@ -1990,3 +2024,83 @@ def test_the_runner_refuses_a_script_edited_after_compilation(
 
     with pytest.raises(ValueError, match="changed"):
         _script_pipeline(plan.steps[0])
+
+
+def test_a_step_without_an_environment_never_sees_another_steps_prefix(
+    registry: RegistryIndex, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The launch lock must cover the env=None branch too.
+
+    run_pipeline starts Popen with the inherited os.environ, and
+    _launched_environment patches it globally for the duration of the call. A
+    step that declared no environment must not inherit the prefix of a step
+    launching at the same time.
+    """
+    import os
+    import threading
+    import time
+
+    import loom.execution.nextflow_runner as step_runner
+    from loom.execution.executor import CancellationToken
+    from loom.runner.nextflow import RunHandle
+
+    env_root = tmp_path / "envs"
+    (env_root / "myenv" / "bin").mkdir(parents=True)
+    work = tmp_path / "work"
+    a_inside = threading.Event()
+    release_a = threading.Event()
+    seen: dict[str, str] = {}
+
+    def fake_run_pipeline(
+        request: Any, config: Any, *, run_id: Any = None, work_dir: Any = None, resume: bool = False
+    ) -> RunHandle:
+        first = os.environ.get("PATH", "").split(os.pathsep)[0]
+        if request.session_id == "A":
+            a_inside.set()
+            release_a.wait(10)
+        seen[request.session_id] = first
+        directory = Path(work_dir)
+        return RunHandle(
+            run_id=run_id or "run",
+            work_dir=directory,
+            trace_path=directory / "trace.txt",
+            params_file=directory / "params.yaml",
+            command=[],
+            process=None,
+        )
+
+    monkeypatch.setattr(step_runner, "run_pipeline", fake_run_pipeline)
+
+    step = PlanStep(
+        id="demo",
+        pipeline="demo",
+        pipeline_content_hash="a" * 64,
+        outputs=(OutputContract(name="summary", glob="results/summary.tsv"),),
+    )
+    env_bin = str((env_root / "myenv" / "bin").resolve())
+
+    def launch(session: str, declared_env: str | None) -> None:
+        runner = NextflowStepRunner(
+            registry, NextflowConfig(), session_id=session, env_root=env_root
+        )
+        runner.run(
+            step.model_copy(update={"env": declared_env}),
+            {},
+            CancellationToken(),
+            run_id=session,
+            work_dir=work / session,
+        )
+
+    a = threading.Thread(target=launch, args=("A", "myenv"))
+    a.start()
+    assert a_inside.wait(5)
+    b = threading.Thread(target=launch, args=("B", None))
+    b.start()
+    # B had its chance to reach the launch: the env step is still inside.
+    time.sleep(0.3)
+    release_a.set()
+    a.join(10)
+    b.join(10)
+
+    assert seen["A"] == env_bin  # control: the env step saw its own prefix
+    assert seen["B"] != env_bin  # the env-less step must not inherit it

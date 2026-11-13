@@ -975,13 +975,31 @@ export const actions = {
       onReconnect: () => {
         if (isCurrent()) set({ connected: false });
       },
+      // The bus token changed: the server restarted. The journal survived, the
+      // snapshot this view was built from may not have (artifacts, cost, the
+      // open gate), so it is refetched instead of trusted.
+      onEpochChange: () => {
+        if (!isCurrent()) return;
+        void actions.refreshDetail();
+        void actions.refreshState();
+      },
       // One store update per read: a burst of frames used to re-fold and
       // re-render once per frame, which is what made a long journal lag.
       onEvents: (batch) => {
         if (!isCurrent()) return;
         let lastSeq = getState().lastSeq;
         const incoming: SessionEvent[] = [];
+        let gap = false;
         for (const event of batch) {
+          // A synthetic frame announcing that the store no longer holds the
+          // events right after the cursor. It carries the client's own cursor
+          // as its seq, so the dedupe below would drop it silently: catch it
+          // here, refetch the snapshot and say so (a gap in an audit trail is
+          // never silent).
+          if (event.kind === "replay_gap") {
+            gap = true;
+            continue;
+          }
           // Streamed answer chunks never enter the journal fold: they go to the
           // draft store, which repaints once per frame and re-renders only the
           // streaming block. Re-folding per token was the lag.
@@ -1011,6 +1029,10 @@ export const actions = {
           if (event.seq <= lastSeq) continue;
           lastSeq = event.seq;
           incoming.push(event);
+        }
+        if (gap) {
+          toast("Часть журнала больше недоступна — экран перечитан с сервера", "info");
+          void actions.refreshDetail();
         }
         if (incoming.length === 0) return;
         const previous = getState();

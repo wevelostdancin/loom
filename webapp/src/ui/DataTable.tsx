@@ -83,9 +83,9 @@ export function DataTable<T>({
     if (!sort) return rows;
     const column = columns.find((item) => item.id === sort.columnId);
     if (!column?.sortValue) return rows;
-    const valueOf = column.sortValue;
+    const readValue = column.sortValue;
     return rows
-      .map((row, index) => ({ row, index, value: valueOf(row) }))
+      .map((row, index) => ({ row, index, value: readValue(row) }))
       .sort((left, right) => {
         const order = compareValues(left.value, right.value);
         const directed = sort.direction === "asc" ? order : -order;
@@ -165,6 +165,7 @@ export function DataTable<T>({
           <tbody>
             {loading ? (
               Array.from({ length: loadingRows }, (_, index) => (
+                // biome-ignore lint/a11y/noAriaHiddenOnFocusable: a loading placeholder has no focusable content and must stay out of the a11y tree.
                 <tr key={`skeleton-${index}`} className="ui-skeleton-row" aria-hidden="true">
                   <td colSpan={columns.length}>
                     <div className="skeleton ui-skeleton-line" />

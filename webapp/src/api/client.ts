@@ -319,9 +319,13 @@ export const api = {
       method: "POST",
     }),
 
-  promotePipeline: (name: string) =>
+  // `core` is a production-readiness promise: the server refuses a manifest
+  // with no calibrated thresholds or placeholder outputs unless the operator
+  // acknowledges the risk explicitly (409 otherwise).
+  promotePipeline: (name: string, acknowledgeUnverified = false) =>
     request<PipelineMutationResult>("/pipelines/" + encodeURIComponent(name) + "/promote", {
       method: "POST",
+      body: JSON.stringify({ acknowledge_unverified: acknowledgeUnverified }),
     }),
 
   batches: (limit = 20) => request<{ items: BatchSummary[] }>(`/batches${query({ limit })}`),

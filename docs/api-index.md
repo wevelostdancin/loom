@@ -12,9 +12,9 @@ Auth: `secure` means the route carries the bearer/cookie dependency — on the d
 (`dependencies=secure`) or on the router it is mounted on; `open` means no dependency is
 attached. The `/auth/*` routes are open on purpose: they establish the session.
 
-**98 routes in 5 modules.**
+**99 routes in 5 modules.**
 
-## `loom/server/api.py` — 59 routes
+## `loom/server/api.py` — 60 routes
 
 | Method | Path | Handler | Summary | Auth |
 | --- | --- | --- | --- | --- |
@@ -34,6 +34,7 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | GET | `/pipelines/catalog` | `pipeline_catalog` | Search the curated nf-core index; discovery never selects automatically. | secure |
 | POST | `/pipelines/requests` | `create_pipeline_request` | Create a non-selectable draft for an nf-core pipeline. | secure |
 | POST | `/pipelines/{name}/approve` | `approve_pipeline_route` | Approve a reviewed draft; it remains optional until promoted. | secure |
+| GET | `/pipelines/{name}/estimate` | `pipeline_estimate` | Historical wall-clock range of finished runs plus manifest resources. | secure |
 | POST | `/pipelines/{name}/promote` | `promote_pipeline_route` | Add an approved optional pipeline to the curated selector core. | secure |
 | GET | `/ready` | `ready` | (no docstring) | open |
 | POST | `/sessions` | `create_session` | (no docstring) | secure |

@@ -1,7 +1,7 @@
 # AGENTS.md — loom
 
 Reproducible agro/biotech analysis platform (Nextflow pipelines, RO-Crate, audit trail).
-Python 3.11/3.12 + uv, FastAPI backend, React SPA in `webapp/`.
+Python 3.11/3.12/3.13 + uv, FastAPI backend, React SPA in `webapp/`.
 
 ## Окружение
 
@@ -12,17 +12,21 @@ Python 3.11/3.12 + uv, FastAPI backend, React SPA in `webapp/`.
 ## Проверки перед «готово»
 
 ```bash
+uv lock --check
 uv run --frozen ruff check loom tests ci benchmarks examples
 uv run --frozen ruff format --check loom tests ci benchmarks examples
 uv run --frozen mypy loom
 uv run --frozen pytest tests/ -q --cov=loom --cov-fail-under=82
+uv run --frozen pytest evals -q
 
 cd webapp
+npm run sync-tokens:check
 npm run typecheck && npm test && npm run format:check && npm run check:contrast && npm run build
 npx playwright test --ignore-snapshots
 ```
 
-CI: `.github/workflows/regression.yml` — джобы `quality`, `guards`, `webapp`, `webapp-visual`, `docker`. Локальные проверки выше должны совпадать с CI.
+CI: `.github/workflows/regression.yml` — джобы `quality` (Python 3.11, 3.12 и 3.13), `guards`,
+`webapp`, `webapp-visual`, `eval-agent`, `docker`. Локальные проверки выше должны совпадать с CI.
 
 ## Правила
 

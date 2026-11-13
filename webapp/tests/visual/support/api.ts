@@ -20,6 +20,8 @@ import type {
   BatchSummary,
   CorpusEntity,
   CostSummary,
+  DataRoot,
+  Pending,
   PipelineSummary,
   SessionDetail,
   SessionEvent,
@@ -140,6 +142,12 @@ const SKILLS = [
   },
 ];
 
+/** Mounted data roots: the pilot status counts them, the picker browses them. */
+const DATA_ROOTS: DataRoot[] = [
+  { label: "Локальные данные", path: "/data/rice", exists: true, writable: false },
+  { label: "Песочница", path: "/data/sandbox", exists: true, writable: true },
+];
+
 /** Uploads of the finished session (the file viewer scene). */
 const UPLOADS = [
   { name: "counts.csv", size: 2048, mtime: 1761000000, kind: "table" as const },
@@ -200,11 +208,22 @@ const TODOS = {
     { text: "Проверить отчёт перед отправкой", status: "pending" },
   ],
 };
-/** Paths the SPA owns; everything else is a static asset. */
+/**
+ * Paths the SPA owns; everything else is a static asset.
+ *
+ * The list must cover every prefix `src/api/client.ts` and `src/lib/sse.ts`
+ * call: a prefix missing here sends the request to the dev server, where it
+ * 404s outside the `unhandled` ledger — a fixture gap that the "every API call
+ * must be stubbed" assertion cannot see (uploads and the pilot status used to
+ * be exactly that).
+ */
 const API_PATH =
-  /^\/(auth|sessions|corpus|pipelines|batches|batch|settings|health|ready|metrics|skills|inbox|export)\b/;
+  /^\/(auth|sessions|corpus|pipelines|batches|batch|settings|health|ready|metrics|skills|inbox|export|uploads|data|pilot|events)\b/;
 
 const BATCH_ID = data.batches[0]?.batch_id ?? "batch-7f21";
+
+/** Scene-level gate override (an irreversible effect approval). */
+let pendingOverride: Pending | null = null;
 
 /** Journal events carry a fixed timestamp so the log column is deterministic. */
 function events(sessionId: string): SessionEvent[] {
@@ -275,7 +294,7 @@ function detail(
   return {
     session: status ? { ...summary, status } : summary,
     analysis_yaml: "analysis_yaml: rnaseq-de\nsamples: 12\n",
-    pending: waiting ? data.pending : null,
+    pending: waiting ? (pendingOverride ?? data.pending) : null,
     verdict: waiting ? null : data.verdict,
     cost: data.cost,
     artifacts: artifacts(sessionId),
@@ -306,9 +325,27 @@ export async function stubApi(
     explore?: boolean;
     /** Adds an Explore session without a topic (session corpus fallback). */
     exploreNoTopic?: boolean;
+    /** How many data roots the pilot reports (the welcome status and picker). */
+    dataRoots?: number;
+    /** Replace the pending gate of WAIT_ID with an irreversible effect approval. */
+    effectApproval?: boolean;
   } = {},
 ): Promise<Stub> {
   const unhandled: string[] = [];
+  // A gate whose approve cannot be undone: the Y shortcut must ask twice.
+  pendingOverride = options.effectApproval
+    ? {
+        type: "effect_approval",
+        interaction_type: "approval",
+        content: {
+          tool: "bash",
+          arguments: { command: "rm -rf runs/demo-done-0001" },
+          risk: "high",
+          findings: ["удаление артефактов прогона"],
+        },
+        created_at: "2026-10-20T09:11:00Z",
+      }
+    : null;
   // The server's auth state changes when a scene sets a password: the SPA
   // re-probes `/auth/me` after `POST /auth/setup`, so the stub must answer like
   // the real server would or the card would never give way to the shell.
@@ -371,6 +408,52 @@ export async function stubApi(
     }
     if (pathname === "/inbox") {
       return json(route, { items: [], waiting: 0 });
+    }
+    // The pilot status carries the configured data roots; the welcome screen
+    // and the settings facts read it (App.tsx, SettingsDialog.tsx). The default
+    // deployment has none configured, which is what the welcome baseline shows.
+    if (pathname === "/pilot") {
+      return json(route, {
+        mode: "pilot_single_user",
+        actor: "operator",
+        data_roots: DATA_ROOTS.slice(0, options.dataRoots ?? 0),
+        preflight_qc: false,
+        sandbox: { enabled: false, allow_shell: false, memory_mb: 0 },
+      });
+    }
+    // The data picker (composer → "Данные на сервере") reads the roots, then
+    // browses one of them. Two entries keep the tree renderable.
+    if (pathname === "/data/roots") {
+      const roots = DATA_ROOTS.slice(0, options.dataRoots ?? 0);
+      return json(route, { roots, enabled: roots.length > 0 });
+    }
+    if (pathname === "/data/browse") {
+      const params = new URL(route.request().url()).searchParams;
+      const relative = params.get("path") ?? "";
+      const root = params.get("root") ?? DATA_ROOTS[0]?.path ?? "/data";
+      return json(route, {
+        root,
+        relative,
+        path: relative ? `${root}/${relative}` : root,
+        entries: relative
+          ? [
+              {
+                name: "sample.fastq.gz",
+                relative: `${relative}/sample.fastq.gz`,
+                path: `${root}/${relative}/sample.fastq.gz`,
+              },
+            ]
+          : [{ name: "rice", relative: "rice", path: `${root}/rice` }],
+      });
+    }
+    // The cross-session stream (the HITL badge). One keep-alive frame: the
+    // client reconnects with backoff, which is exactly what a quiet server does.
+    if (pathname === "/events/global") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: ": keep-alive\n\n",
+      });
     }
     if (pathname.startsWith("/inbox/")) {
       // Dismiss/clear: the visual scenes never assert the count, only that the
@@ -516,7 +599,7 @@ export async function stubApi(
             updated_at: summaryOf(sessionId, extra)?.updated_at ?? null,
             last_seq: journal.at(-1)?.seq ?? 0,
             event_count: journal.length,
-            pending: sessionId === WAIT_ID ? data.pending : null,
+            pending: sessionId === WAIT_ID ? (pendingOverride ?? data.pending) : null,
             verdict: sessionId === WAIT_ID ? null : data.verdict,
           });
         case "events":

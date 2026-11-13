@@ -266,6 +266,10 @@ def run_loop(
     previous_hash: str | None = state.previous_hash
     repeats = state.repeats
     idle = state.idle
+    # Whether the turn being executed produced a new artifact. The idle
+    # ladder counts STEPS, so this is set by any fresh call and consumed once
+    # per turn (declared here: turn_handle binds it with nonlocal).
+    turn_fresh = False
     # One recovery prompt per run: a second no-progress step is terminal.
     nudged = False
     seen_outputs: set[str] = set()
@@ -379,7 +383,7 @@ def run_loop(
             return ToolResult(ok=False, error_code=TOOL_ERROR, error=f"{call.tool} failed: {exc}")
 
     def turn_handle(turn: _Turn, call: ToolCallArgs, result: ToolResult) -> None:
-        nonlocal halted, idle, step_observation
+        nonlocal halted, step_observation, turn_fresh
         if spill is not None:
             # A bounded preview travels in the transcript; the full text is an
             # artifact the model can read explicitly (Hermes tool budget).
@@ -435,9 +439,12 @@ def run_loop(
         fresh = bool(result.artifacts or fresh_output)
         if fresh:
             # A new artifact is progress: the ladder re-arms its counters (the
-            # once-per-run warning stays spent).
+            # once-per-run warning stays spent). The idle counter is a STEP
+            # counter (docs/agent-auto.md §9): one fresh call marks the whole
+            # turn as progress, and the increment happens once per turn, after
+            # the batch, never per call.
             guard.reset(keep_action=_action_hash(call.tool, call.arguments))
-        idle = 0 if fresh else idle + 1
+            turn_fresh = True
         if observation:
             step_observation = observation
 
@@ -563,6 +570,9 @@ def run_loop(
             cost_usd=decision.cost_usd,
         )
         step_observation = ""
+        # Whether any call of this turn produced a new artifact: the idle
+        # ladder counts STEPS, so the counter moves once, after the batch.
+        turn_fresh = False
         for call in turn.calls:
             if should_stop is not None and should_stop():
                 # A stop mid-batch: what did not run is still answered.
@@ -628,7 +638,8 @@ def run_loop(
                 )
                 turn_answer(turn, call, f"{call.tool}: error: {exc}")
                 observations.append(f"{call.tool}: error: {exc}")
-                idle += 1  # an error is no new artifact
+                # An error is no new artifact; the step-level counter is
+                # updated once per turn, after the batch.
                 continue
             if not spec.parallel_safe:
                 # An exclusive call is a barrier: the parallel group before it
@@ -661,7 +672,8 @@ def run_loop(
                         }
                     )
                     observations.append(text)
-                    idle += 1  # a refused action is no new artifact
+                    # A refused action is no new artifact; the step counter is
+                    # updated once per turn, after the batch.
                     continue
                 if verdict.action is PolicyAction.ASK:
                     if on_approval is None:
@@ -671,7 +683,8 @@ def run_loop(
                         )
                         turn_answer(turn, call, text)
                         observations.append(text)
-                        idle += 1  # a refused action is no new artifact
+                        # A refused action is no new artifact; the step counter
+                        # is updated once per turn, after the batch.
                         continue
                     # The calls declared before this one were collected for the
                     # next parallel group. They need no approval and are ordered
@@ -711,6 +724,9 @@ def run_loop(
                 raise QuestionRequired(outcome.questions, call_id=call.tool_call_id) from outcome
             turn_handle(turn, call, outcome)
         turn_flush(turn)
+        # One completed turn is one step: a turn whose every call failed (or
+        # was refused) is one idle step, whatever the batch size.
+        idle = 0 if turn_fresh else idle + 1
         result_verdict = guard.observe_result(step_observation)
         if result_verdict is not None:
             if result_verdict.action is GuardrailAction.WARN:

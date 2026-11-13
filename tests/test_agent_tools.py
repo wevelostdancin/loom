@@ -158,3 +158,20 @@ def test_declared_read_roots_are_readable_but_not_writable(tmp_path: Path) -> No
 
     assert files.read_file({"path": str(data / "reads.fastq")}).ok
     assert files.write_file({"path": str(data / "new.txt"), "content": "x"}).ok is False
+
+
+def test_grep_reports_matches_inside_a_declared_read_root(tmp_path: Path) -> None:
+    """A read root is not under the workspace: the hit keeps its absolute path."""
+    data = tmp_path / "data"
+    data.mkdir()
+    target = data / "reads.fastq"
+    target.write_text("@r1\nACGT\n+\nIIII\n", encoding="utf-8")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    files = WorkspaceFiles(workspace, read_roots=(data,))
+
+    result = files.grep({"pattern": "ACGT", "path": str(data)})
+
+    assert result.ok is True
+    assert str(target.resolve()) in result.output
+    assert "ACGT" in result.output
