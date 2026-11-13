@@ -66,3 +66,6 @@ webapp/.vite/
 # semantic code index (tools/loom-index, rebuilt on demand)
 .loom-index/
 .worktrees/
+
+# GitHub CLI cache (kept out of the tree)
+.gh-cache/
