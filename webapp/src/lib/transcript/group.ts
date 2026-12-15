@@ -331,6 +331,9 @@ export function stepLabel(event: SessionEvent): string | null {
       return `Запрос решения · ${str(payload.type) ?? "?"}`;
     case "hitl_resolved":
       return `Решение · ${str(payload.decision) ?? "принято"}`;
+    case "corpus_summary":
+      // A legacy journal row of the removed Explore layer stays readable.
+      return str(payload.text) ?? "Сводка сессии";
     case "error":
       return `Ошибка · ${str(payload.error) ?? str(payload.exit_code) ?? "?"}`;
     case "warning":
