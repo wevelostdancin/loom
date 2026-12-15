@@ -126,7 +126,6 @@ def test_a_memory_store_failure_does_not_kill_the_drive(tmp_path: Path, monkeypa
         source="test",
         task_text="собери отчёт",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
 

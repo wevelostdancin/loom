@@ -5,7 +5,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
-from loom.agent.guardrails import FREE_GUARDRAILS
 from loom.agent.loop import AgentRun, AgentStop, ModelDecision
 from loom.agent.model import ChatModelDecider
 from loom.agent.output import apply_output_budget
@@ -165,20 +164,6 @@ def test_a_recon_child_cannot_delegate_again() -> None:
     # the same names on its own side.
     assert "delegate" in NEVER_DELEGATED
     assert "memory_add" in NEVER_DELEGATED
-
-
-def test_a_research_child_cannot_queue_promotion_proposals() -> None:
-    """promote declares READ; a recon child must not queue operator decisions."""
-    from loom.agent.tools.research import NEVER_DELEGATED, research_registry
-
-    parent = _parent()
-    parent.register(_tool("promote", ToolEffect.READ))
-
-    child = research_registry(parent)
-
-    assert "promote" in NEVER_DELEGATED
-    assert "promote" not in child.all()
-    assert "read_file" in child.all()
 
 
 def test_the_model_cannot_ask_for_an_unbounded_run() -> None:
@@ -811,26 +796,6 @@ def test_a_child_tool_call_goes_through_the_session_effect_policy(tmp_path) -> N
     assert "read_file ok" not in (result.error or "")
 
 
-def test_a_child_inherits_the_presets_guardrails() -> None:
-    """B4: an Explore child must not be cut off at the smart ladder."""
-    default_steps = (
-        DelegateTool(parent=_parent(), model_factory=_AlwaysCallingModel)
-        .run({"task": "sweep", "mode": "research", "max_steps": 20})
-        .data["steps"]
-    )
-    free_steps = (
-        DelegateTool(
-            parent=_parent(),
-            model_factory=_AlwaysCallingModel,
-            guardrails=FREE_GUARDRAILS,
-        )
-        .run({"task": "sweep", "mode": "research", "max_steps": 20})
-        .data["steps"]
-    )
-
-    assert default_steps < free_steps
-
-
 def test_the_child_decider_gets_the_parent_summarizer_and_fallbacks() -> None:
     """B5: compaction and the provider fallback chain reach the child."""
 
@@ -985,9 +950,7 @@ def test_the_driver_saves_the_child_and_journals_its_steps(tmp_path, monkeypatch
     from tests.test_runner_agent import make_service
 
     _config, store, service = make_service(tmp_path)
-    store.create_session(
-        "s1", source="test", task_text="обзор", mode="explore", agent_mode="explore"
-    )
+    store.create_session("s1", source="test", task_text="обзор", mode="explore")
     service._injected_llm = _ChildModel()
     turns = {"n": 0}
 

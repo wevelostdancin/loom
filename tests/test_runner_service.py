@@ -127,7 +127,7 @@ def make_service(
 ):
     """Build (store, service, fake runner, fake llm, analysis) on a tmp db."""
     make_data_dir(tmp_path)
-    config = graph_config(tmp_path, explore_requires_pipeline_approval=False)
+    config = graph_config(tmp_path)
     store = SessionStore(config.db_path)
     runner = FakeRunner(exit_code=exit_code, block=block)
     llm = FakeLLM([AIMessage(content="<solution>done</solution>")])
@@ -315,7 +315,6 @@ class TestEndToEnd:
         config = graph_config(
             tmp_path,
             registry_path=str(tmp_path / "pipelines"),
-            explore_requires_pipeline_approval=False,
         )
         store = SessionStore(config.db_path)
         service = SessionRunnerService(store, config, llm=FakeLLM([AIMessage(content="ok")]))

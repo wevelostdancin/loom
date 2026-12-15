@@ -1,4 +1,3 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Loom CLI (typer): run / validate / pipelines / serve (tech-spec §1, T0.10).
 
 ``loom run`` executes an analysis.yaml through ``SessionRunnerService`` —
@@ -973,8 +972,8 @@ def gc(
     """Reclaim finished-run work dirs or unused environments (dry run unless --apply).
 
     By default it deletes only the Nextflow work directories of terminal
-    sessions: the session, its report, its RO-Crate, the corpus, the notebooks
-    and the transcript are never touched. Every pruned run is recorded, so a
+    sessions: the session, its report, its RO-Crate, the notebooks and the
+    transcript are never touched. Every pruned run is recorded, so a
     later projection reports the recorded outcome instead of invalidating a
     success whose bytes were archived on purpose.
 

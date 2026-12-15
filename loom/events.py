@@ -1,4 +1,3 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Hybrid event bus — durable store + in-process live fan-out (WP3, §8).
 
 Every session event (graph steps, trace deltas, HITL requests, verdicts,
@@ -70,9 +69,6 @@ EVENT_KINDS = (
     "recovery_adopted",
     "recovery_resumed",
     "recovery_hitl",
-    # The closing attachment summary of an agent session (spec §8.4): what it
-    # fixed in the corpus, or the explicit "не удалось зафиксировать" line.
-    "corpus_summary",
     # The model's commentary for a turn that also calls tools: its words are a
     # chat message of their own, published before the first tool starts so the
     # streamed text does not vanish when a tool call begins.

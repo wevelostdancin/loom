@@ -1,4 +1,3 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Jupyter notebooks as the experiment journal (spec §7.1).
 
 A notebook is the durable record of one experiment: the code that ran, what it
@@ -53,9 +52,7 @@ from loom.agent.tools.code import (
     write_plot,
 )
 from loom.core.execution import ExecutionContext, ExecutionResult, execute
-from loom.corpus.service import attach_notebook_run
 from loom.provenance.artifacts import ArtifactStore
-from loom.store import SessionStore
 
 __all__ = ["DEFAULT_CELL_TIMEOUT_S", "NotebookTools"]
 
@@ -511,8 +508,7 @@ class NotebookTools:
         contexts: An existing per-notebook kernel map to adopt (a session keeps
             its kernels between turns); omitted means this tool owns them.
         artifacts: Artifact store the executed ``.ipynb`` is copied into.
-        corpus: Store the run's Algorithm/ExperimentNote attachments land in.
-        session_id: Session the artifacts and corpus entities belong to.
+        session_id: Session the artifacts belong to.
         budget: Session budget (or a callable returning it, because the budget
             is built after the registry); it shortens the per-run timeout.
         timeout_s: Wall-clock cap of one notebook run.
@@ -526,7 +522,6 @@ class NotebookTools:
         workspace: str | Path,
         sandbox_factory: Callable[[], ExecutionContext],
         artifacts: ArtifactStore | None = None,
-        corpus: SessionStore | None = None,
         session_id: str = "",
         budget: Budget | Callable[[], Budget | None] | None = None,
         timeout_s: float = DEFAULT_CELL_TIMEOUT_S,
@@ -548,7 +543,6 @@ class NotebookTools:
         self._prepared: set[Path] = set()
         self._prepare_error: str | None = None
         self._artifacts = artifacts
-        self._corpus = corpus
         self._session_id = session_id
         self._budget = budget
         self._timeout_s = max(1.0, float(timeout_s))
@@ -607,8 +601,8 @@ class NotebookTools:
                 description=(
                     "Execute one code cell (cell_index) or the whole notebook in the sandbox "
                     "and write stdout, tables and figures back into the .ipynb; the executed "
-                    "notebook is stored as an artifact and attached to the corpus, and the "
-                    "figures come back as images. Cells run on the base environment, or on "
+                    "notebook is stored as an artifact, and the figures come back as images. "
+                    "Cells run on the base environment, or on "
                     "an ensure_environment prefix when env=<name> names one. Kernel magics "
                     "(%pip, %sh, !cmd) are disabled. fresh=true restarts the kernel and "
                     "runs every cell from the top (Restart & Run All)."
@@ -845,7 +839,7 @@ class NotebookTools:
         clean_run = fresh and not errors
         # The notebook itself says whether it ever passed a clean run: a reader
         # who opens the .ipynb (in JupyterLab or in the SPA viewer) must be able
-        # to tell evidence from a scratch run without consulting the corpus.
+        # to tell evidence from a scratch run.
         # Only deterministic fields land here: a timestamp would make the same
         # experiment byte-different on every run.
         notebook.metadata["loom"] = {
@@ -861,21 +855,6 @@ class NotebookTools:
         results = len(self._outputs(notebook, indexes, "execute_result"))
         figures = len(self._outputs(notebook, indexes, "display_data"))
         images = self._save_figures(notebook, indexes)
-        attached: tuple[str, ...] = ()
-        attach_error: str | None = None
-        # Only a run that produced an observation without a failure is
-        # evidence: a cell that raised leaves a partial record whose numbers a
-        # stale kernel may have produced, so it never reaches the corpus.
-        if not errors and (stdout or results or figures):
-            attached, attach_error = self._attach(
-                run_id=run_id,
-                relative=relative,
-                artifact_key=artifact_key,
-                digest=digest,
-                text=self._note_text(
-                    relative, indexes, stdout, results, figures, errors, clean_run=clean_run
-                ),
-            )
         lines = [
             f"ran {len(indexes)} code cell(s) of {relative} (run {run_id})"
             + (" — clean run: restart & run all" if clean_run else "")
@@ -888,29 +867,19 @@ class NotebookTools:
             lines.append(f"{figures} figure(s) written into the notebook")
         if errors:
             lines.append(f"{len(errors)} cell(s) failed")
-        if attach_error:
-            # §8.4: a run whose record could not reach the corpus says so
-            # instead of looking like a run that had nothing to attach.
-            lines.append(f"corpus attachment failed: {attach_error}")
         first_error = str(errors[0].get("evalue") or "") if errors else None
         return ToolResult(
             ok=not errors,
             output="\n".join(lines),
             error=first_error,
             error_code=TOOL_ERROR if errors else None,
-            summary=(
-                f"notebook_run: {relative}, {len(indexes)} cell(s),"
-                f" {len(attached)} corpus attachment(s)"
-                + ("; corpus attachment failed" if attach_error else "")
-            ),
+            summary=f"notebook_run: {relative}, {len(indexes)} cell(s)",
             data={
                 "path": relative,
                 "run_id": run_id,
                 "cells": len(indexes),
                 "artifact": artifact_key,
                 "sha256": digest,
-                "attached": list(attached),
-                "attach_error": attach_error,
                 "clean_run": clean_run,
             },
             artifacts=(artifact_key,),
@@ -1085,58 +1054,6 @@ class NotebookTools:
             for output in notebook.cells[index].get("outputs") or ()
             if output.get("output_type") == kind
         ]
-
-    def _note_text(
-        self,
-        relative: str,
-        indexes: list[int],
-        stdout: str,
-        results: int,
-        figures: int,
-        errors: list[Any],
-        *,
-        clean_run: bool = False,
-    ) -> str:
-        """What the run observed, as the experiment note's text."""
-        parts = [f"notebook {relative}: ran {len(indexes)} code cell(s)"]
-        if clean_run:
-            parts.append("clean run (restart & run all)")
-        if stdout:
-            parts.append(f"stdout: {_clip(stdout, 1_200)}")
-        if results:
-            parts.append(f"{results} cell result(s)")
-        if figures:
-            parts.append(f"{figures} figure(s)")
-        if errors:
-            parts.append(f"errors: {_clip(str(errors[0].get('evalue') or ''), 300)}")
-        return "; ".join(parts)
-
-    def _attach(
-        self,
-        *,
-        run_id: str,
-        relative: str,
-        artifact_key: str,
-        digest: str,
-        text: str,
-    ) -> tuple[tuple[str, ...], str | None]:
-        """Attach Algorithm + ExperimentNote; report a miss instead of hiding it."""
-        if self._corpus is None or self._artifacts is None:
-            return (), None
-        try:
-            attached = attach_notebook_run(
-                self._corpus,
-                session_id=self._session_id,
-                notebook=relative,
-                artifact_path=artifact_key,
-                sha256=digest,
-                run_id=run_id,
-                text=text,
-            )
-        except Exception as exc:  # a corpus miss costs the attachment, not the run
-            logger.exception("notebook run %s: corpus attachment failed", run_id)
-            return (), _clip(f"{type(exc).__name__}: {exc}", 300)
-        return attached, None
 
     # -- files -----------------------------------------------------------------
 

@@ -1,4 +1,3 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """System HTTP surface: modes, data roots, inbox, export, audit.
 
 All routes are additive to the JSON API. The private router is mounted behind
@@ -90,7 +89,6 @@ def build_system_router(
             "actor": _actor(config),
             "api_token_set": config.api_token is not None,
             "data_roots": [entry.as_dict() for entry in configured_roots(config)],
-            "explore_requires_pipeline_approval": config.explore_requires_pipeline_approval,
             "sandbox": {
                 "enabled": config.sandbox_enabled,
                 "allow_shell": config.sandbox_allow_shell,

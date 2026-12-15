@@ -1,4 +1,3 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Browser-facing web UI: cookie auth, session browser API, SPA hosting (WP11).
 
 The SPA in ``webapp/`` is a thin client over the same HTTP API the CLI uses:
@@ -54,7 +53,7 @@ from loom.server.auth import (
     verify_password,
 )
 from loom.server.runner_service import SessionRunnerService, hitl_profile_name
-from loom.store import AGENT_MODE_ALIASES, SESSION_STATUSES, SessionStore
+from loom.store import SESSION_STATUSES, SessionStore
 
 __all__ = [
     "LOGIN_COOKIE",
@@ -93,7 +92,6 @@ _API_PREFIXES = (
     "sessions",
     "batch",
     "batches",
-    "corpus",
     "pipelines",
     "health",
     "ready",
@@ -267,10 +265,7 @@ class SessionSummary(BaseModel):
     has_report: bool = False
     #: Pilot trust contract: reproduce (authoritative) or explore.
     mode: str | None = None
-    #: Run mode of the agent: auto or explore. A legacy ``manual`` row reads as
-    #: auto, with the manual preset carried by ``hitl_profile`` (spec §3.2).
-    agent_mode: str | None = None
-    #: HITL preset of the run: free (Explore), smart (Auto default) or manual.
+    #: HITL preset of the run: smart (default) or manual.
     hitl_profile: str | None = None
     actor: str | None = None
     pipeline_name: str | None = None
@@ -424,15 +419,8 @@ def _decode_json(raw: Any) -> Any:
 
 
 def _session_row(store: SessionStore, row: dict[str, Any]) -> dict[str, Any]:
-    """A row with the legacy mode alias and the HITL preset resolved.
-
-    ``manual`` is no longer a run mode: a stored legacy row reports auto plus
-    the manual preset (spec §3.2), so a client never has to know the alias.
-    """
+    """A row with the HITL preset resolved (a legacy manual row reads manual)."""
     enriched = dict(row)
-    enriched["agent_mode"] = AGENT_MODE_ALIASES.get(
-        str(row.get("agent_mode") or "").strip().lower(), row.get("agent_mode")
-    )
     enriched["hitl_profile"] = hitl_profile_name(store, row["session_id"], row)
     return enriched
 
@@ -450,7 +438,6 @@ def _summary(row: dict[str, Any]) -> SessionSummary:
         pending_type=row.get("pending_type"),
         has_report=bool(row.get("has_report")),
         mode=row.get("mode"),
-        agent_mode=row.get("agent_mode"),
         hitl_profile=row.get("hitl_profile"),
         actor=row.get("actor"),
         pipeline_name=row.get("pipeline_name"),

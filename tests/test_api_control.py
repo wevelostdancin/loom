@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 import loom.server.api as api_module
 from loom.agent.loop import ModelDecision
 from loom.agent.model import ChatModelDecider
-from loom.agent.transcript import CORPUS_SUMMARY_PREFIX, TranscriptStore, validate
+from loom.agent.transcript import TranscriptStore, validate
 from loom.core.config import LoomConfig
 from loom.server.api import create_app
 
@@ -36,7 +36,6 @@ def _seed(client: TestClient) -> None:
         source="test",
         task_text="проанализируй данные",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     # The queue worker claims a pending session before dispatching it.
@@ -247,17 +246,10 @@ def test_rewind_cuts_the_transcript_to_the_user_turn_and_re_drives(
     contents = [entry.content for entry in entries]
     assert "первый ответ" not in contents  # the rewound turn is gone
     assert "второй ответ" in contents
-    # The cut happened exactly at the user turn: the synthetic closing summary
-    # (§8.4) is not a turn boundary, so the task stays the only real user turn.
-    user_turns = [
-        entry
-        for entry in entries
-        if entry.role == "user" and not entry.content.startswith(CORPUS_SUMMARY_PREFIX)
-    ]
+    user_turns = [entry for entry in entries if entry.role == "user"]
     assert len(user_turns) == 1
     assert user_turns[0].content.startswith("проанализируй данные")
-    assert entries[-2].role == "assistant"
-    assert entries[-1].content.startswith(CORPUS_SUMMARY_PREFIX)
+    assert entries[-1].role == "assistant"
 
 
 def test_flow_control_only_applies_to_a_drive_that_exists(client: TestClient) -> None:

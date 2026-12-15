@@ -1,4 +1,3 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """The agent's plan tools: run_plan and read_run (spec section 6).
 
 A model proposal is compiled by the server into an immutable ExecutionPlan,
@@ -96,7 +95,7 @@ class RunPlanArgs(ToolArgs):
         description=(
             "Start the plan and return immediately with a job id instead of "
             "blocking the turn until it finishes. Use it for long computations "
-            "(Nextflow, many samples): keep reading literature while the run "
+            "(Nextflow, many samples): keep inspecting data while the run "
             "proceeds, then poll read_run(run_id) or read_job(job_id). The "
             "session is woken automatically when the run completes."
         ),
@@ -247,8 +246,8 @@ class PipelineTools:
     def _start_background(self, plan: ExecutionPlan) -> ToolResult:
         """Execute the saved plan on its own thread and return its job id.
 
-        The turn is not blocked: the model gets the job id and can keep reading
-        literature or inspecting data while the plan runs. The job registry's
+        The turn is not blocked: the model gets the job id and can keep
+        inspecting data while the plan runs. The job registry's
         completion hook wakes the owning session when the run ends, so the
         agent resumes with the result instead of a human poking it.
         """

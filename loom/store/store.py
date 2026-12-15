@@ -1,4 +1,3 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """SessionStore - the durable SQLite session store (tech-spec §11).
 
 Schema, migrations and shared helpers live in loom.store.schema; this module
@@ -41,12 +40,9 @@ from loom.store.schema import (
     _SCHEMA,
     _SEQUENCE_TABLES,
     _WAL_ATTEMPTS,
-    AGENT_MODES,
     COMPUTE_PROVIDER,
     FACT_KINDS,
-    HITL_PROFILE_FACT,
     MEMORY_KINDS,
-    MODE_HITL_PROFILES,
     NOTIFICATION_KINDS,
     SCHEMA_VERSION,
     SESSION_RUNTIMES,
@@ -469,15 +465,13 @@ class SessionStore:
         data_dir: str | None = None,
         actor: str | None = None,
         pipeline_name: str | None = None,
-        agent_mode: str = "auto",
         runtime: str | None = "agent",
     ) -> None:
         """Insert a new session row with ``status='pending'``.
 
         ``mode`` is the pilot's trust contract: ``reproduce`` runs an explicit
         manifest and may carry an authoritative verdict; ``explore`` runs are
-        explicitly non-authoritative. ``agent_mode`` is the run mode the operator
-        picked (docs/agent-auto.md §4); it stays fixed for the session's life.
+        explicitly non-authoritative.
         ``runtime`` is written with the row, so recovery routes on the recorded
         marker instead of guessing (spec §4.2). None records "the creator did not
         declare one": the drive then stops for a human instead of choosing a path.
@@ -486,14 +480,13 @@ class SessionStore:
             raise ValueError(
                 f"invalid runtime {runtime!r}: expected one of {sorted(SESSION_RUNTIMES)}"
             )
-        run_mode = str(agent_mode or "").strip().lower()
         now = _now()
         with self._lock:
             self._conn.execute(
                 "INSERT INTO sessions (session_id, batch_id, source, task_text,"
                 " analysis_yaml, manifest_dir, status, created_at, updated_at,"
-                " mode, data_dir, actor, pipeline_name, agent_mode, runtime)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " mode, data_dir, actor, pipeline_name, runtime)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     session_id,
                     batch_id,
@@ -508,7 +501,6 @@ class SessionStore:
                     data_dir,
                     actor,
                     pipeline_name,
-                    run_mode,
                     runtime,
                 ),
             )
@@ -1315,28 +1307,6 @@ class SessionStore:
             self._commit()
         if cursor.rowcount == 0:
             raise ValueError(f"unknown session: {session_id}")
-
-    @_rollback_on_error
-    def set_agent_mode(self, session_id: str, agent_mode: str) -> None:
-        """Fix the run mode of a still-pending session (docs/agent-auto.md §4).
-
-        An explicit mode also refreshes the preset fact, so re-picking Auto
-        after a manual run does not leave the per-step pause behind.
-        """
-        requested = str(agent_mode or "").strip().lower()
-        if requested not in AGENT_MODES:
-            raise ValueError(
-                f"invalid agent mode {agent_mode!r}: expected one of {sorted(AGENT_MODES)}"
-            )
-        with self._lock:
-            cursor = self._conn.execute(
-                "UPDATE sessions SET agent_mode = ?, updated_at = ? WHERE session_id = ?",
-                (requested, _now(), session_id),
-            )
-            self._commit()
-        if cursor.rowcount == 0:
-            raise ValueError(f"unknown session: {session_id}")
-        self.set_fact(session_id, HITL_PROFILE_FACT, {"profile": MODE_HITL_PROFILES[requested]})
 
     @_rollback_on_error
     def set_pipeline_name(self, session_id: str, pipeline_name: str) -> None:

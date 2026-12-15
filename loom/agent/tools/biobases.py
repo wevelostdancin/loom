@@ -1,7 +1,6 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Real-world bio data: GEO/SRA/ENA records and functional interpretation.
 
-The literature tool answers "what was published"; these two tools answer the
+These two tools answer the
 next questions a study design asks: where the raw data lives (GEO series, SRA
 runs, ENA FASTQ links) and what a gene list means (Enrichr terms, STRING
 interactions). Both ride the session's NetworkTools transport, cache and
@@ -9,8 +8,8 @@ politeness, so a repeated lookup costs nothing and every URL passes the same
 SSRF floor.
 
 A record lookup is read-only. A download writes into the workspace, so it is a
-NETWORK effect the operator approves; it is bounded by a per-file cap and by
-the session DiskBudget, and every written file carries its sha256. Errors are
+NETWORK effect the operator approves; it is bounded by a per-file cap, and
+every written file carries its sha256. Errors are
 ToolResult(ok=False) with a code, never exceptions: the model reads the reason
 and tries another form instead of crashing the run.
 """
@@ -30,7 +29,6 @@ from typing import Any, Literal
 
 from pydantic import Field
 
-from loom.agent.policy import DiskBudget
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
 from loom.agent.tools.network import (
     NCBI_MIN_INTERVAL_S,
@@ -743,7 +741,6 @@ class BioBasesTools:
         cache_dir: str | Path | None = None,
         workspace: str | Path | None = None,
         timeout_s: float = 20.0,
-        disk_budget: DiskBudget | None = None,
         min_interval_s: float = NCBI_MIN_INTERVAL_S,
         ncbi_api_key: str = "",
         ncbi_email: str = "",
@@ -755,7 +752,6 @@ class BioBasesTools:
             cache_dir=cache_dir,
             workspace=workspace,
             timeout_s=timeout_s,
-            disk_budget=disk_budget,
             min_interval_s=min_interval_s,
             ncbi_api_key=ncbi_api_key,
             ncbi_email=ncbi_email,
@@ -1131,7 +1127,6 @@ class BioBasesTools:
         if directory != workspace and workspace not in directory.parents:
             raise _Failure("unsafe_path", "dest escapes the workspace")
         limit_bytes = max(1, min(int(args.get("max_mb") or 100), 500)) * 1024 * 1024
-        budget = self._network._disk_budget
         files: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
         for index, url in enumerate(urls, start=1):
@@ -1145,9 +1140,6 @@ class BioBasesTools:
                         "too_large",
                         f"{safe_url} is larger than {limit_bytes // (1024 * 1024)} MB",
                     )
-                refusal = budget.refuse("download", len(payload)) if budget is not None else None
-                if refusal is not None:
-                    raise _Failure("disk_budget", refusal)
                 target = directory / _download_name(safe_url, index)
                 if target.exists():
                     target = directory / f"{index}-{target.name}"
@@ -1155,8 +1147,6 @@ class BioBasesTools:
                 temporary = target.with_suffix(target.suffix + ".tmp")
                 temporary.write_bytes(payload)
                 temporary.replace(target)
-                if budget is not None:
-                    budget.add_download(len(payload))
                 files.append(
                     {
                         "url": safe_url,

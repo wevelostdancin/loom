@@ -1,13 +1,11 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
-"""Research delegation policy: what a literature/database child may call.
+"""Research delegation policy: what a research child may call.
 
 The `delegate` tool (`loom/agent/subagent.py`) owns the one child loop; this
 module owns the research mode's envelope. The parent conversation never sees the
-child's raw tool traffic: only the synthesis comes back. A literature sweep or a
-database lookup therefore does not grow the main context, and the child cannot
-write files, run plans or ask the operator — its registry is built from
-READ/NETWORK tools, plus the corpus attachment tool and (in Explore) the
-sandboxed `run_python`.
+child's raw tool traffic: only the synthesis comes back. A database lookup
+therefore does not grow the main context, and the child cannot write files, run
+plans or ask the operator — its registry is built from READ/NETWORK tools, plus
+the sandboxed `run_python`.
 
 Nesting is allowed, with a depth counter: a research child may delegate once
 more (spec §9, depth ≤ 2), and the third level is refused with
@@ -39,11 +37,10 @@ __all__ = [
 
 #: Effects a research subagent may use: read-only sources and files.
 READ_ONLY_EFFECTS = frozenset({ToolEffect.READ, ToolEffect.NETWORK})
-#: Compute tools the Explore child may call although their effect is not read.
+#: Compute tools the research child may call although their effect is not read.
 #:
 #: "run_python" is the sandboxed REPL: it writes nothing outside the session
-#: workspace, and §9 gives it to the Explore research child. "run_plan" stays
-#: out — it is a plan execution, not a computation.
+#: workspace. "run_plan" stays out — it is a plan execution, not a computation.
 CHILD_COMPUTE_TOOLS = frozenset({"run_python"})
 #: Tools that are never delegated even when their effect looks read-only.
 #:
@@ -52,18 +49,12 @@ CHILD_COMPUTE_TOOLS = frozenset({"run_python"})
 #: bound on the nesting. Research delegation is different — its child registry
 #: gets a depth-scoped instance (see `research_registry`) — and the rest mutate
 #: durable state (memory, skills, todos) or block on an operator nobody is
-#: waiting for while the parent believes it only read. "promote" declares READ
-#: but records a HITL proposal: a recon child that inherited it could queue
-#: human decisions the parent never asked for.
-NEVER_DELEGATED = frozenset(
-    {"delegate", "ask_user", "todo_write", "skill_write", "memory_add", "promote"}
-)
+#: waiting for while the parent believes it only read.
+NEVER_DELEGATED = frozenset({"delegate", "ask_user", "todo_write", "skill_write", "memory_add"})
 #: Deepest allowed delegation: the root plus two nested research levels.
 MAX_DEPTH = 2
-#: Hard ceiling of one research run, whatever the model asked for. 12 steps
-#: could not read one paper's full text and record its claims (search + 2-3
-#: section reads + 2 corpus writes already exhausts it), so a real literature
-#: sweep needs room; the per-run budget and the wall clock still bound it.
+#: Hard ceiling of one research run, whatever the model asked for; the
+#: per-run budget and the wall clock still bound it.
 MAX_STEPS_CAP = 24
 
 #: Tools a cold-context critic may use: read the evidence, recompute a number,
@@ -79,8 +70,6 @@ CRITIC_ALLOWED = frozenset(
         "notebook_read",
         "read_run",
         "read_job",
-        "corpus_list",
-        "literature",
         "ncbi",
         "uniprot",
         "ensembl",
@@ -118,13 +107,9 @@ CRITIC_SYSTEM = (
 RESEARCH_SYSTEM = (
     "You are a read-only research subagent. Use the available tools to answer "
     "the task with evidence. Never write files, never run a plan, never ask the "
-    "user. An abstract rarely carries the numbers a design decision needs: when "
-    "the task asks how a study was done, read the full text "
-    "(literature action=fulltext with the PMC id) and report the concrete "
-    "parameters -- library preparation, sequencing depth, replicates, "
-    "thresholds, software versions -- each next to the section it came from. "
-    "Before you answer, record what you found in the corpus with corpus_add: a "
-    "claim always names the paper and the locator of its quote. "
+    "user. When a design decision needs concrete parameters -- library "
+    "preparation, sequencing depth, replicates, thresholds, software versions -- "
+    "look them up and report them next to the source you got them from. "
     "Finish with a compact synthesis: the answer, the key facts and numbers, "
     "and the source identifiers (accessions, DOIs, PMC ids) you used."
 )
@@ -137,8 +122,8 @@ def critic_registry(
 ) -> ToolRegistry:
     """The cold-context critic's envelope: read the evidence and recompute it.
 
-    The critic is deliberately not the research child: it gets no corpus
-    writes and no plan execution, so it cannot "fix" the analysis it reviews.
+    The critic is deliberately not the research child: it gets no writes and
+    no plan execution, so it cannot "fix" the analysis it reviews.
     run_python is allowed because a reviewer that cannot recompute a p-value
     can only restate the author's claim.
     """

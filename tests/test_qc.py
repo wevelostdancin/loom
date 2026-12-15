@@ -197,7 +197,6 @@ def _preflight_session(tmp_path: Path, metrics: dict, *, calls: list | None = No
         artifact_root=str(tmp_path / "runs"),
         data_roots=[str(data)],
         nextflow=NextflowConfig(work_dir=str(tmp_path / "nextflow")),
-        explore_requires_pipeline_approval=False,
         preflight_qc=True,
     )
     store = SessionStore(config.db_path)

@@ -1,4 +1,3 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """
 Loom Configuration Management
 
@@ -213,23 +212,9 @@ class LoomConfig:
     #: Hard cap of one uploaded file, in megabytes; a larger body is a 413.
     upload_max_mb: int = 2048
 
-    #: Explore's opt-in gate for ``run_plan`` (spec §5.2): off by default, so
-    #: the free profile runs a plan without a forced question; ``true`` restores
-    #: the operator gate for conservative deployments.
-    explore_requires_pipeline_approval: bool = False
-
-    #: Session disk caps of the free (Explore) profile: the corpus plus
-    #: downloads together, and downloads alone. 0 disables a cap.
-    disk_budget_mb: int = 2048
-    download_limit_mb: int = 500
-
     #: Agent profiling (docs/agent-auto.md §3.1): measure the input folder and
     #: publish a report before the drive. Off by default.
     agent_profiling: bool = False
-    #: How the agent reports: "auto" runs to the end and reports once,
-    #: "manual" pauses after the profile and after every step, "explore"
-    #: researches first and gates run_plan behind an approval.
-    agent_mode: str = "auto"
     #: Caps of the tool-calling loop; 0 = unlimited (cost is a report, not a
     #: gate). The anti-loop guards (repeats, no-progress) always stay on.
     agent_max_steps: int = 0
@@ -506,20 +491,6 @@ class LoomConfig:
             self.upload_root = (
                 str(Path(self.data_roots[0]) / "uploads") if self.data_roots else "~/.loom/uploads"
             )
-        env_explore_approval = os.getenv("LOOM_EXPLORE_REQUIRE_APPROVAL")
-        if env_explore_approval is not None:
-            self.explore_requires_pipeline_approval = env_explore_approval.strip().lower() in {
-                "1",
-                "true",
-                "yes",
-                "on",
-            }
-        env_disk_budget = os.getenv("LOOM_AGENT_DISK_BUDGET_MB")
-        if env_disk_budget:
-            self.disk_budget_mb = max(0, int(env_disk_budget))
-        env_download_limit = os.getenv("LOOM_AGENT_DOWNLOAD_LIMIT_MB")
-        if env_download_limit:
-            self.download_limit_mb = max(0, int(env_download_limit))
         env_reference_policy = os.getenv("LOOM_REFERENCE_POLICY")
         if env_reference_policy:
             policy = env_reference_policy.strip().lower()
@@ -605,14 +576,6 @@ class LoomConfig:
                 "no",
                 "off",
             }
-        env_agent_mode = os.getenv("LOOM_AGENT_MODE")
-        if env_agent_mode:
-            agent_mode = env_agent_mode.strip().lower()
-            if agent_mode not in {"auto", "manual", "explore"}:
-                raise ValueError(
-                    f"LOOM_AGENT_MODE must be 'auto', 'manual' or 'explore', got {env_agent_mode!r}"
-                )
-            self.agent_mode = agent_mode
         env_sandbox = os.getenv("LOOM_SANDBOX")
         if env_sandbox is not None:
             self.sandbox_enabled = env_sandbox.strip().lower() not in {"0", "false", "no", "off"}
@@ -734,9 +697,6 @@ class LoomConfig:
             "data_roots": list(self.data_roots),
             "upload_root": self.upload_root,
             "upload_max_mb": self.upload_max_mb,
-            "explore_requires_pipeline_approval": self.explore_requires_pipeline_approval,
-            "disk_budget_mb": self.disk_budget_mb,
-            "download_limit_mb": self.download_limit_mb,
             "agent_profiling": self.agent_profiling,
             "agent_max_steps": self.agent_max_steps,
             "agent_max_usd": self.agent_max_usd,
@@ -753,7 +713,6 @@ class LoomConfig:
             "agent_approval_timeout_minutes": self.agent_approval_timeout_minutes,
             "agent_deny_globs": self.agent_deny_globs,
             "agent_allow_globs": self.agent_allow_globs,
-            "agent_mode": self.agent_mode,
             "reference_policy": self.reference_policy,
             "sandbox_enabled": self.sandbox_enabled,
             "sandbox_allow_shell": self.sandbox_allow_shell,

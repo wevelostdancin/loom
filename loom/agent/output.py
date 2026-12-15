@@ -1,4 +1,3 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Per-tool output budgets: preview in the prompt, full text on disk.
 
 A tool result can be megabytes (a grep over a genome, a run log). The model
@@ -23,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from loom.agent.tools.base import ToolResult
-from loom.agent.tools.sources.base import SOURCE_CLOSE
+from loom.agent.tools.fence import SOURCE_CLOSE
 
 __all__ = [
     "CHARS_PER_TOKEN",

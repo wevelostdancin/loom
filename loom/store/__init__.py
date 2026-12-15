@@ -1,4 +1,3 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Store layer: the durable SQLite session store and its schema.
 
 This package is the kernel the server, the execution driver, the agent and the
@@ -24,13 +23,10 @@ from loom.store.audit import (
 )
 from loom.store.schema import _OPEN_RUN_STATE_VALUES as _OPEN_RUN_STATE_VALUES
 from loom.store.schema import (
-    AGENT_MODE_ALIASES,
-    AGENT_MODES,
     COMPUTE_PROVIDER,
     FACT_KINDS,
     HITL_PROFILE_FACT,
     MEMORY_KINDS,
-    MODE_HITL_PROFILES,
     NOTIFICATION_KINDS,
     SCHEMA_VERSION,
     SESSION_RUNTIMES,
@@ -40,13 +36,10 @@ from loom.store.schema import (
 from loom.store.store import TERMINAL_STATUSES, SessionStore
 
 __all__ = [
-    "AGENT_MODES",
-    "AGENT_MODE_ALIASES",
     "COMPUTE_PROVIDER",
     "FACT_KINDS",
     "HITL_PROFILE_FACT",
     "MEMORY_KINDS",
-    "MODE_HITL_PROFILES",
     "NOTIFICATION_KINDS",
     "SCHEMA_VERSION",
     "SESSION_RUNTIMES",

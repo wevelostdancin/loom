@@ -1,19 +1,18 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Delegated exploration: one isolated loop that returns only its answer.
 
 Reconnaissance is the work that ruins a main transcript: forty FASTQ files,
 three metadata tables with broken headers, a reference of unknown build. The
-parent needs the conclusion, not the forty reads that produced it. Literature
-and database sweeps are the same shape: the parent wants the synthesis, not
-the page fetch.
+parent needs the conclusion, not the forty reads that produced it. Database
+sweeps are the same shape: the parent wants the synthesis, not the page
+fetch.
 
 `delegate(task, mode)` is the one tool for both:
 
 - `recon` — a read-only subset of the parent registry (read/network effects
   only) and the session model bound to its own history;
-- `research` — the literature/database envelope of
-  `loom/agent/tools/research.py`: the corpus attachment tool, the sandboxed
-  `run_python` in Explore, the research prompt and one more nesting level.
+- `research` — the database envelope of
+  `loom/agent/tools/research.py`: the sandboxed `run_python`, the research
+  prompt and one more nesting level.
 
 Either way the child runs the same bounded loop as the parent, with its own
 budget and its own transcript, and returns the final answer plus a step count.
@@ -77,14 +76,12 @@ __all__ = [
 #: The shared part is literally the research deny-list (`NEVER_DELEGATED`), so
 #: the two modes cannot drift: a name added there is forbidden here too. On top
 #: of it, this registry keeps what a recon child cannot bound or must not do:
-#: run_plan/run_python spend compute or run code, corpus_add writes durable
-#: entities/audit facts, and write_file/edit_file mutate the workspace while
-#: declaring a read effect.
+#: run_plan/run_python spend compute or run code, and write_file/edit_file
+#: mutate the workspace while declaring a read effect.
 FORBIDDEN_TOOLS = frozenset(
     {
         *NEVER_DELEGATED,
         "run_plan",
-        "corpus_add",
         "write_file",
         "edit_file",
     }
@@ -463,7 +460,7 @@ class DelegateArgs(ToolArgs):
     """One delegated task: what to do and which envelope it runs in."""
 
     task: str = Field(min_length=1)
-    #: recon — data reconnaissance; research — literature/databases;
+    #: recon — data reconnaissance; research — databases;
     #: critic — a cold-context statistical review of one claim and its evidence.
     mode: Literal["recon", "research", "critic"]
     #: research/critic only: narrow the child registry to these tool names.
@@ -506,7 +503,6 @@ class DelegateTool:
         should_stop: Callable[[], bool] | None = None,
         depth: int = 0,
         allow_compute: bool = False,
-        on_review: Callable[[str], None] | None = None,
         spill: Callable[[str, str], str] | None = None,
         config: Any | None = None,
         history_store: DelegateHistoryStore | None = None,
@@ -534,10 +530,6 @@ class DelegateTool:
         # Explore (the free preset) hands the research child the sandboxed
         # run_python; the asking presets keep the read-only registry.
         self._allow_compute = allow_compute
-        #: Called with the critic's verdict text. The runner records it as the
-        #: session's critic_review fact, which is what the goal driver checks
-        #: before it lets an investigation close.
-        self._on_review = on_review
         #: Writes one oversized tool output into the session workspace and
         #: returns the reference the child can read. The workspace belongs to
         #: the driver, so it passes this seam; without it the child still gets
@@ -584,7 +576,7 @@ class DelegateTool:
                     "Delegate one bounded task to an isolated subagent and get only "
                     'its conclusion back. mode="recon" is data reconnaissance '
                     '(many files, unknown headers); mode="research" is a '
-                    'literature/database sweep; mode="critic" is a cold-context '
+                    'database sweep; mode="critic" is a cold-context '
                     "statistical review of a claim, its code and its numbers. The "
                     "child's raw tool traffic never enters this conversation; it "
                     "cannot run plans, write files or ask the operator. sources "
@@ -730,7 +722,7 @@ class DelegateTool:
             },
         )
 
-    # -- research: the literature/database envelope ------------------------------
+    # -- research: the database envelope ------------------------------------------
 
     def _child_decider(
         self,
@@ -916,7 +908,7 @@ class DelegateTool:
         """One independent review: same loop, a reviewer's envelope and prompt.
 
         The critic is a fresh child with no parent history, so it cannot be
-        anchored by the author's reasoning. It gets no corpus writes and no
+        anchored by the author's reasoning. It gets no writes and no
         plan execution: it reviews the evidence, it does not repair it.
         """
         if self._depth >= MAX_DEPTH:
@@ -992,8 +984,6 @@ class DelegateTool:
                 delegate_id=delegate_id,
                 resumable=resumable,
             )
-        if self._on_review is not None:
-            self._on_review(run.final)
         return ToolResult(
             ok=True,
             output=run.final,
@@ -1229,7 +1219,6 @@ class DelegateTool:
             should_stop=self._should_stop,
             depth=self._depth + 1,
             allow_compute=self._allow_compute,
-            on_review=self._on_review,
             spill=self._spill,
             config=self._config,
             history_store=self._history_store,

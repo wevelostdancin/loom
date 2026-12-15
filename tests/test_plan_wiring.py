@@ -394,7 +394,6 @@ def agent_config(tmp_path: Path, registry: RegistryIndex, **overrides: Any) -> A
         references_path=str(tmp_path / "references"),
         data_roots=[str(data)],
         nextflow=NextflowConfig(work_dir=str(tmp_path / "work"), max_concurrent_runs=2),
-        agent_mode=overrides.pop("agent_mode", "auto"),
         agent_profiling=False,
         **overrides,
     )

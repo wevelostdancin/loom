@@ -19,7 +19,6 @@ from pathlib import Path
 
 import pytest
 
-from loom.agent.policy import DiskBudget
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.biobases import BioBasesTools
 from loom.agent.tools.network import NetworkTools
@@ -61,8 +60,6 @@ def _no_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
 def make_network(
     tmp_path: Path,
     routes: dict[str, bytes],
-    *,
-    disk_budget: DiskBudget | None = None,
 ) -> tuple[NetworkTools, FakeTransport]:
     transport = FakeTransport(routes)
     network = NetworkTools(
@@ -70,7 +67,6 @@ def make_network(
         cache_dir=tmp_path / "cache",
         workspace=tmp_path / "workspace",
         min_interval_s=0,
-        disk_budget=disk_budget,
     )
     return network, transport
 
@@ -78,10 +74,8 @@ def make_network(
 def make_tools(
     tmp_path: Path,
     routes: dict[str, bytes],
-    *,
-    disk_budget: DiskBudget | None = None,
 ) -> tuple[BioBasesTools, FakeTransport]:
-    network, transport = make_network(tmp_path, routes, disk_budget=disk_budget)
+    network, transport = make_network(tmp_path, routes)
     return BioBasesTools(network=network), transport
 
 
@@ -599,22 +593,6 @@ def test_download_refuses_a_file_over_the_size_cap(tmp_path: Path) -> None:
     assert not (tmp_path / "workspace" / "raw" / "big").exists()
 
 
-def test_download_refuses_a_file_over_the_session_budget(tmp_path: Path) -> None:
-    budget = DiskBudget(download_limit_mb=1)
-    tools, _ = make_tools(
-        tmp_path, {"example.org/big": b"x" * (2 * 1024 * 1024)}, disk_budget=budget
-    )
-
-    result = tools.data_sources(
-        {"action": "download", "urls": ["https://example.org/big"], "dest": "raw"}
-    )
-
-    assert not result.ok
-    assert result.error_code == "disk_budget"
-    assert budget.download_bytes == 0
-    assert not (tmp_path / "workspace" / "raw" / "big").exists()
-
-
 # -- enrichment ---------------------------------------------------------------
 
 ENRICHR_ADD = b'{"userListId": 42, "summary": {}}'
@@ -703,171 +681,6 @@ def test_string_network_returns_edges_and_degrees(tmp_path: Path) -> None:
     assert result.data["degrees"] == {"TP53": 2, "MDM2": 1, "BAX": 1}
     assert "TP53 -- MDM2 (score 0.990)" in result.output
     assert "identifiers=TP53%0DMDM2%0DBAX" in transport.calls[0][1]
-
-
-# -- literature supplementary and references ----------------------------------
-
-REFERENCES_XML = b"""<?xml version="1.0"?>
-<response>
-  <referenceList>
-    <reference>
-      <id>111</id><source>MED</source><pubYear>2019</pubYear>
-      <title>Drought response in rice</title>
-      <authorString>Doe J, Roe R</authorString>
-      <journalAbbreviation>Plant Cell</journalAbbreviation>
-      <doi>10.1000/xyz</doi><pubmedId>111</pubmedId>
-    </reference>
-    <reference>
-      <id>222</id><source>MED</source><pubYear>2020</pubYear>
-      <title>Second reference</title>
-      <authorString>Smith A</authorString>
-      <journalTitle>Nature</journalTitle>
-    </reference>
-  </referenceList>
-</response>"""
-
-
-def test_supplementary_unpacks_a_pmc_archive(tmp_path: Path) -> None:
-    files = {"table.csv": b"a,b\n1,2\n", "docs/readme.txt": b"hi"}
-    tools, transport = make_network(tmp_path, {"supplementaryFiles": _zip(files)})
-
-    result = tools.literature({"action": "supplementary", "identifier": "pmc10234567"})
-
-    assert result.ok, result.error
-    root = tmp_path / "workspace" / "suppl" / "PMC10234567"
-    assert (root / "table.csv").read_bytes() == files["table.csv"]
-    assert (root / "docs" / "readme.txt").read_bytes() == b"hi"
-    assert result.data["total_bytes"] == sum(len(item) for item in files.values())
-    assert result.data["directory"] == "suppl/PMC10234567"
-    assert result.artifacts == (
-        "suppl/PMC10234567/table.csv",
-        "suppl/PMC10234567/docs/readme.txt",
-    )
-    assert "pandas" in result.output and "duckdb" in result.output
-    assert "/PMC/PMC10234567/supplementaryFiles" in transport.calls[0][1]
-
-
-def test_supplementary_refuses_path_traversal(tmp_path: Path) -> None:
-    tools, _ = make_network(
-        tmp_path, {"supplementaryFiles": _zip({"../evil.txt": b"x", "ok.txt": b"y"})}
-    )
-
-    result = tools.literature({"action": "supplementary", "identifier": "PMC1"})
-
-    assert not result.ok
-    assert result.error_code == "unsafe_archive"
-    assert not (tmp_path / "workspace" / "suppl" / "PMC1").exists()
-    assert not (tmp_path / "workspace" / "suppl" / "evil.txt").exists()
-    assert not (tmp_path / "workspace" / "evil.txt").exists()
-
-
-def test_supplementary_reports_a_non_zip_response(tmp_path: Path) -> None:
-    tools, _ = make_network(tmp_path, {"supplementaryFiles": b"<html>not a zip</html>"})
-
-    result = tools.literature({"action": "supplementary", "identifier": "PMC1"})
-
-    assert not result.ok
-    assert result.error_code == "not_a_zip"
-
-
-def test_supplementary_reports_an_empty_archive(tmp_path: Path) -> None:
-    tools, _ = make_network(tmp_path, {"supplementaryFiles": _zip({})})
-
-    result = tools.literature({"action": "supplementary", "identifier": "PMC1"})
-
-    assert not result.ok
-    assert result.error_code == "empty_archive"
-
-
-def test_supplementary_refuses_a_file_over_the_cap(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("loom.agent.tools.network.MAX_SUPPL_FILE_BYTES", 4)
-    tools, _ = make_network(tmp_path, {"supplementaryFiles": _zip({"big.bin": b"0123456789"})})
-
-    result = tools.literature({"action": "supplementary", "identifier": "PMC1"})
-
-    assert not result.ok
-    assert result.error_code == "file_too_large"
-    assert not (tmp_path / "workspace" / "suppl" / "PMC1").exists()
-
-
-def test_supplementary_respects_the_disk_budget(tmp_path: Path) -> None:
-    budget = DiskBudget(download_limit_mb=1)
-    tools, _ = make_network(
-        tmp_path,
-        {"supplementaryFiles": _zip({"big.bin": b"x" * (2 * 1024 * 1024)})},
-        disk_budget=budget,
-    )
-
-    result = tools.literature({"action": "supplementary", "identifier": "PMC1"})
-
-    assert not result.ok
-    assert result.error_code == "disk_budget"
-    assert budget.download_bytes == 0
-    assert not (tmp_path / "workspace" / "suppl" / "PMC1").exists()
-
-
-def test_references_parse_the_xml_list(tmp_path: Path) -> None:
-    tools, transport = make_network(tmp_path, {"references": REFERENCES_XML})
-
-    result = tools.literature({"action": "references", "identifier": "123", "limit": 1})
-
-    assert result.ok, result.error
-    assert result.data["count"] == 1
-    assert result.data["references"][0] == {
-        "title": "Drought response in rice",
-        "authors": "Doe J, Roe R",
-        "journal": "Plant Cell",
-        "year": "2019",
-        "doi": "10.1000/xyz",
-        "pmid": "111",
-    }
-    assert "/MED/123/references" in transport.calls[0][1]
-    assert "Plant Cell" in result.output
-
-
-@pytest.mark.parametrize(
-    ("identifier", "fragment"),
-    [
-        ("PMC42", "/PMC/PMC42/references"),
-        ("10.1000/xyz", "/DOI/10.1000/xyz/references"),
-    ],
-)
-def test_references_map_every_identifier_form(
-    tmp_path: Path, identifier: str, fragment: str
-) -> None:
-    tools, transport = make_network(tmp_path, {"references": REFERENCES_XML})
-
-    result = tools.literature({"action": "references", "identifier": identifier})
-
-    assert result.ok, result.error
-    assert fragment in transport.calls[0][1]
-
-
-def test_cited_still_reads_the_json_reference_list(tmp_path: Path) -> None:
-    payload = json.dumps(
-        {
-            "referenceList": {
-                "reference": [
-                    {
-                        "authorString": "Doe J",
-                        "pubYear": "2019",
-                        "title": "A reference",
-                        "doi": "10.1/x",
-                        "pubmedId": "1",
-                    }
-                ]
-            }
-        }
-    ).encode()
-    tools, transport = make_network(tmp_path, {"references?format=json": payload})
-
-    result = tools.literature({"action": "cited", "identifier": "123"})
-
-    assert result.ok, result.error
-    assert result.data["count"] == 1
-    assert "references?format=json" in transport.calls[0][1]
 
 
 # -- registration -------------------------------------------------------------

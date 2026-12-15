@@ -1,4 +1,3 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Bounded tool-calling loop: plan -> act -> observe (docs/agent-auto.md §5).
 
 The model is injected, so the loop is deterministic in tests and the S3
@@ -691,7 +690,7 @@ def run_loop(
                     # next parallel group. They need no approval and are ordered
                     # before the pause, so run them now: a gate on one call must
                     # not throw away the work of its siblings (a live run lost
-                    # literature/ncbi/glob calls exactly this way).
+                    # ncbi/glob calls exactly this way).
                     turn_flush(turn)
                     payload = on_approval(_call_decision(decision, call), verdict) or {}
                     # The runner persists the pending gate and catches this to end

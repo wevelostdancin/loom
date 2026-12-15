@@ -1,4 +1,3 @@
-# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Agent driver: tools, prompts, the model loop, research state and delegation.
 
 Part of the SessionRunnerService split: this mixin owns one concern and
@@ -9,7 +8,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -34,20 +32,16 @@ from loom.agent.output import (
 from loom.agent.policy import (
     HITL_PROFILES,
     ApprovalRequired,
-    DiskBudget,
     PolicyDecision,
     hitl_profile,
 )
-from loom.agent.research_state import render_research_state, research_state_fingerprint
 from loom.agent.session import run_agent_session
 from loom.agent.skills_service import SkillsService, make_skill_write_tool, overrides_from_store
 from loom.agent.subagent import DELEGATE_HISTORY_FACT, DelegateHistoryStore, DelegateTool
 from loom.agent.tools.ask import AskUserTool, QuestionRequired
 from loom.agent.tools.base import ToolDispatcher, ToolEffect, ToolRegistry
 from loom.agent.tools.biobases import BioBasesTools
-from loom.agent.tools.cite import CiteTools
 from loom.agent.tools.code import CodeTools
-from loom.agent.tools.corpus import CorpusTools
 from loom.agent.tools.design import DesignTools
 from loom.agent.tools.environments import EnvironmentTools
 from loom.agent.tools.files import WorkspaceFiles
@@ -57,16 +51,13 @@ from loom.agent.tools.knowledge import SkillTools
 from loom.agent.tools.network import NetworkTools
 from loom.agent.tools.notebook import NotebookTools
 from loom.agent.tools.pipeline import PipelineTools
-from loom.agent.tools.promote import PromoteTools
 from loom.agent.tools.references import ReferenceTools
 from loom.agent.tools.run_tool import CliTools
 from loom.agent.tools.shell import ShellTools
 from loom.agent.tools.tasks import TaskTools
 from loom.agent.transcript import (
     ASSISTANT,
-    CORPUS_SUMMARY_PREFIX,
     TOOL,
-    USER,
     MessageSink,
     TranscriptEntry,
     TranscriptInvalid,
@@ -77,9 +68,6 @@ from loom.agent.transcript import (
 from loom.core.execution import ExecutionContext
 from loom.core.hitl import pending_payload
 from loom.core.sandbox import sandbox_available, sandbox_policy_for
-from loom.corpus.models import payload_size
-from loom.corpus.store import SqliteCorpusStore
-from loom.corpus.topics import set_topic_summary
 from loom.execution.container_runtime import ContainerRuntime, detect, pipeline_state
 from loom.execution.models import (
     ExecutionPlan,
@@ -99,19 +87,16 @@ from loom.provenance.finalize import (
     ProvenanceResult,
     finalize_agent_run,
 )
-from loom.provenance.report_sections import render_research_report
 from loom.registry.index import RegistryIndex
 from loom.registry.loader import PipelineSpec
 from loom.server.runner_common import (
     _AGENT_SYSTEM_PROMPT,
     _COMPACTION_PROMPT,
-    _EXPLORE_SYSTEM_PROMPT,
     _SUBAGENT_SYSTEM_PROMPT,
     _DeltaBuffer,
     _grant_scope,
     _plan_reference,
     _RunnerBase,
-    _stored_download_bytes,
     hitl_profile_name,
     logger,
     plan_compiled_payload,
@@ -119,42 +104,15 @@ from loom.server.runner_common import (
 )
 
 
-def configured_ask_effects(config: Any, profile: str) -> frozenset[ToolEffect] | None:
+def configured_ask_effects(config: Any) -> frozenset[ToolEffect] | None:
     """The operator's effect gates, or None to keep the preset's own set.
 
     An unset LOOM_AGENT_ASK_EFFECTS means "no override": passing an empty set
     instead would silently disable the manual preset's own shell/network gates,
-    which is exactly what docs/agent-auto.md promises it keeps. The free
-    (Explore) preset never asks, so it always keeps its empty set.
+    which is exactly what docs/agent-auto.md promises it keeps.
     """
-    if profile == "free":
-        return None
     values = [item.strip() for item in config.agent_ask_effects.split(",") if item.strip()]
     return frozenset(ToolEffect(item) for item in values) if values else None
-
-
-#: The verdict line the critic prompt demands: ``VERDICT: PASS`` or
-#: ``VERDICT: FAIL``. The legacy words sound/weak/unsound are still accepted.
-_VERDICT_MARKER = re.compile(r"VERDICT\s*:\s*([A-Za-z_-]+)", re.IGNORECASE)
-_PASS_VERDICTS = frozenset({"pass", "sound"})
-
-
-def critic_verdict(text: str) -> dict[str, Any]:
-    """Parse the critic's marker into the durable review fact (spec §2.3).
-
-    Only an explicit PASS/sound unlocks goal completion: a FAIL, a legacy
-    weak/unsound and an answer with no marker at all are all recorded as not
-    reviewed. The gate must never treat "the model forgot the marker" as a
-    passing review, so the absence of evidence is a failure, not a pass; an
-    answer that states both verdicts is a failure too, because a review that
-    cannot decide did not approve anything.
-    """
-    words = [match.group(1).strip().lower() for match in _VERDICT_MARKER.finditer(str(text))]
-    if not words:
-        return {"reviewed": False, "verdict": "no-verdict"}
-    if all(word in _PASS_VERDICTS for word in words):
-        return {"reviewed": True, "verdict": "pass"}
-    return {"reviewed": False, "verdict": "fail"}
 
 
 class _SessionKernels:
@@ -291,12 +249,7 @@ class AgentMixin(_RunnerBase):
         # The autonomy preset of this run (spec §5.4): the session fact the
         # operator's toggle writes, else the legacy run mode. The old "manual"
         # mode is the manual preset, not a separate run mode.
-        hitl = hitl_profile(
-            hitl_profile_name(self.store, session_id, session),
-            require_plan_approval=self.config.explore_requires_pipeline_approval,
-            disk_budget_mb=self.config.disk_budget_mb,
-            download_limit_mb=self.config.download_limit_mb,
-        )
+        hitl = hitl_profile(hitl_profile_name(self.store, session_id, session))
         profile = self._profile_summary(session_id)
         if profile:
             task = f"{task}\n\nПрофиль данных (посчитан до запуска, используй в отчёте):\n{profile}"
@@ -325,23 +278,6 @@ class AgentMixin(_RunnerBase):
         stored = self.store.get_fact(session_id, "agent_state") or {}
         state = LoopState.from_payload(stored.get("state"))
         resume_steps = state.steps
-        # The free profile's disk counter: corpus bytes are the durable total,
-        # downloads are charged by the download tool as they are written. The
-        # asking presets cap nothing, so they get no counter at all.
-        # The download half is a session counter, not a per-drive one: a
-        # resumed drive (question, approval, follow-up, restart) continues from
-        # what earlier drives downloaded instead of getting a fresh
-        # download_limit_mb. The corpus half is refreshed at every boundary
-        # from the corpus store (see persist_state).
-        disk_budget = (
-            DiskBudget(
-                disk_budget_mb=hitl.disk_budget_mb,
-                download_limit_mb=hitl.download_limit_mb,
-                download_bytes=_stored_download_bytes(stored),
-            )
-            if hitl.disk_budget_mb or hitl.download_limit_mb
-            else None
-        )
         # The ROOT revision the previous drive executed. A resumed drive has no
         # in-memory projection, and the root is not the active plan: a second
         # plan of the session sits at a later session revision (no revision-1
@@ -437,37 +373,12 @@ class AgentMixin(_RunnerBase):
         WorkspaceFiles(workspace, read_roots=read_roots).register(registry)
         SkillTools(skills).register(registry)
         registry.register(make_skill_write_tool(self.skills_service()))
-        # Promotion is the one mandatory human decision of the research loop
-        # (spec §11): the agent writes the SKILL.md/pipeline.yaml text and the
-        # tool records a pending proposal; the API endpoint writes the file
-        # after a human approves it, re-verifying the content digest.
-        PromoteTools(
-            store=self.store,
-            session_id=session_id,
-            skills_root=self.config.skills_path,
-            registry_root=self.config.registry_path,
-        ).register(registry)
         MemoryTools(self.store).register(registry)
-        # The research memory of the session (spec §8): a claim always names its
-        # paper and locator, an algorithm its artifact sha256, a note its run.
-        # READ effect: the corpus, not the workspace, and a delegated research
-        # child inherits the tool through its read-only registry.
-        CorpusTools(
-            store=self.store,
-            session_id=session_id,
-            topic_id=lambda: (self.store.get_fact(session_id, "topic_id") or {}).get("topic_id"),
-        ).register(registry)
         AskUserTool().register(registry)
         # The agent's own handle on the multi-round driver (goals.py): without
         # it a long investigation can neither declare itself done nor ask for a
         # human, and the driver burns the whole round budget blindly.
-        GoalTools(
-            self.store,
-            session_id,
-            # Explore may not close an investigation whose hypotheses never
-            # faced an independent reviewer (delegate mode="critic").
-            require_critic=lambda: self._critic_gate(session_id),
-        ).register(registry)
+        GoalTools(self.store, session_id).register(registry)
         # The shell gets the same policy the Python sandbox uses, so an enabled
         # bash is wrapped by sandbox-exec/bwrap instead of running on the host
         # (LOOM_SHELL_SANDBOX=auto|require|off, see ShellTools._launch).
@@ -523,7 +434,6 @@ class AgentMixin(_RunnerBase):
             ncbi_email=self.config.ncbi_email,
             workspace=workspace,
             timeout_s=self.config.network_timeout_s,
-            disk_budget=disk_budget,
         )
         network.register(registry)
         # Real-world data and functional biology on top of the same transport:
@@ -557,16 +467,8 @@ class AgentMixin(_RunnerBase):
             workspace=workspace,
         ).register(registry)
 
-        # A literature review ends with a bibliography: the papers already in
-        # the corpus become a .bib artifact, and nothing is invented (spec §10).
-        CiteTools(
-            corpus=SqliteCorpusStore(self.store),
-            artifacts=LocalStore(self.config.artifact_root),
-            session_id=session_id,
-        ).register(registry)
-
-        # A read-only research subagent (audit A7): raw literature/database
-        # traffic stays out of the main context, only the synthesis returns.
+        # A read-only research subagent (audit A7): raw database traffic stays
+        # out of the main context, only the synthesis returns.
         def research_usage(usage: Mapping[str, Any] | None) -> None:
             # Same provider label the decider uses: a cost row attributed to
             # "agent" would split one provider into two in the cost view.
@@ -633,23 +535,8 @@ class AgentMixin(_RunnerBase):
         session_budget: dict[str, Budget] = {}
 
         # One delegation tool, two envelopes: recon reads the data, research
-        # sweeps literature and databases. Both keep their raw traffic out of
-        # this transcript and charge the child's usage to the session budget.
-        def record_review(text: str) -> None:
-            """Persist the critic's verdict: it is what unlocks goal completion.
-
-            The verdict is parsed from the marker the critic prompt demands; a
-            review that fails or never states one is stored as not reviewed, so
-            the gate cannot mistake a weak answer for an approval.
-            """
-            try:
-                raw = str(text)
-                self.store.set_fact(
-                    session_id, "critic_review", {"text": raw[:8_000], **critic_verdict(raw)}
-                )
-            except Exception:
-                logger.exception("session %s: critic review was not recorded", session_id)
-
+        # sweeps databases. Both keep their raw traffic out of this transcript
+        # and charge the child's usage to the session budget.
         def delegated_spill(tool_name: str, body: str) -> str:
             """Full output of a delegated tool, spilled into this workspace.
 
@@ -702,7 +589,6 @@ class AgentMixin(_RunnerBase):
             model_factory=research_model,
             cost_of=research_cost,
             on_usage=research_usage,
-            on_review=record_review,
             # A delegated run's big results get the same full-output artifact
             # the parent's own tools get.
             spill=delegated_spill,
@@ -723,9 +609,9 @@ class AgentMixin(_RunnerBase):
             # lazily and charges the child's steps and dollars back into it
             # (spec §9: a delegation cannot multiply the ceiling).
             budget_source=lambda: session_budget.get("budget"),
-            # Explore (the free preset) hands the research child the sandboxed
-            # run_python; the asking presets keep the read-only registry.
-            allow_compute=hitl.name == "free",
+            # The child registry is read-only: a delegation returns text, not
+            # actions in the parent's workspace.
+            allow_compute=False,
             # Every delegation stops with the session.
             should_stop=lambda: self._is_cancelled(session_id),
             # A delegated step is auditable and gated like the parent's own
@@ -820,19 +706,12 @@ class AgentMixin(_RunnerBase):
         def persist_state(current: LoopState) -> None:
             """Counters, deadline, cursor and plan reference after a boundary."""
             root["ref"] = plan_service.root_reference or root["ref"]
-            # The corpus half of the disk budget is durable state: refresh it at
-            # every boundary so a resumed drive counts what an earlier one wrote.
-            if disk_budget is not None:
-                corpus_bytes = self._corpus_disk_bytes(session_id)
-                if corpus_bytes is not None:
-                    disk_budget.set_corpus_bytes(corpus_bytes)
             self._persist_agent_state(
                 session_id,
                 current,
                 paused=False,
                 transcript_seq=cursor["seq"],
                 plan=root["ref"],
-                disk=disk_budget,
             )
 
         if state.absolute_deadline_epoch is None and self.config.agent_max_minutes > 0:
@@ -858,7 +737,7 @@ class AgentMixin(_RunnerBase):
             workspace=workspace,
             # The operator's effect list still tunes the asking presets; an
             # unset list keeps the preset's own gates, and free never asks.
-            ask_effects=configured_ask_effects(self.config, hitl.name),
+            ask_effects=configured_ask_effects(self.config),
             deny_globs=tuple(
                 item.strip() for item in self.config.agent_deny_globs.split(",") if item.strip()
             ),
@@ -956,7 +835,6 @@ class AgentMixin(_RunnerBase):
             contexts=kernels.notebooks,
             env_root=env_root,
             artifacts=LocalStore(self.config.artifact_root),
-            corpus=self.store,
             session_id=session_id,
             budget=lambda: session_budget.get("budget"),
         )
@@ -1008,8 +886,7 @@ class AgentMixin(_RunnerBase):
                     "budget",
                     Budget(
                         max_usd=self.config.agent_max_usd,
-                        # Explore gets the wider default step budget (spec §5.2).
-                        max_steps=hitl.step_budget(self.config.agent_max_steps),
+                        max_steps=self.config.agent_max_steps,
                         max_wall_minutes=self.config.agent_max_minutes,
                         absolute_deadline_epoch=state.absolute_deadline_epoch,
                     ),
@@ -1038,7 +915,6 @@ class AgentMixin(_RunnerBase):
                 paused=True,
                 transcript_seq=cursor["seq"],
                 plan=root["ref"],
-                disk=disk_budget,
             )
             return
         except QuestionRequired as question:
@@ -1056,7 +932,6 @@ class AgentMixin(_RunnerBase):
                 paused=True,
                 transcript_seq=cursor["seq"],
                 plan=root["ref"],
-                disk=disk_budget,
             )
             logger.info("session %s: the agent waits for an answer", session_id)
             return
@@ -1076,7 +951,6 @@ class AgentMixin(_RunnerBase):
                 paused=True,
                 transcript_seq=cursor["seq"],
                 plan=root["ref"],
-                disk=disk_budget,
             )
             if session_id in self._pause_requested:
                 # Operator pause (spec §1.2): stopped at a step boundary with
@@ -1100,7 +974,6 @@ class AgentMixin(_RunnerBase):
             paused=False,
             transcript_seq=cursor["seq"],
             plan=root["ref"],
-            disk=disk_budget,
         )
         if result.stop.value == "cancelled":
             self.events.publish(
@@ -1130,7 +1003,6 @@ class AgentMixin(_RunnerBase):
             if record.state in (RunState.PRELAUNCH, RunState.RUNNING)
         ]
         if self._jobs.running_for_session(session_id) or executing:
-            self._record_attachment_summary(session_id)
             self.events.publish(
                 session_id,
                 "done",
@@ -1142,16 +1014,6 @@ class AgentMixin(_RunnerBase):
                 },
             )
             self._stop_session(session_id, "done")
-            return
-        # The author is the worst auditor of their own analysis: an Explore
-        # session that closed hypotheses must have faced the cold-context critic
-        # before it may call itself done (spec §2.3). This is the terminal
-        # enforcement of the same gate manage_goal(complete) consults.
-        critic = self._critic_gate(session_id)
-        if critic is not None:
-            self.events.publish(session_id, "error", {"code": "critic_required", "error": critic})
-            self._stop_session(session_id, "failed")
-            self._cleanup_session(session_id)
             return
         # The provenance is built from plans and runs, never from the answer:
         # the facts carry the root revision's plan body, every RunRecord, the
@@ -1225,15 +1087,6 @@ class AgentMixin(_RunnerBase):
         # reproducibility verdict. The answer and the tool chain are the
         # deliverable; the report belongs to a pipeline run.
         if not facts.analysis_performed:
-            # §8.4: the stop states what this session attached, so nothing it
-            # found disappears without a trace -- and it must land BEFORE the
-            # terminal frame: the SPA stops reading the stream on done, so a
-            # summary published after it is never rendered live.
-            self._record_attachment_summary(session_id)
-            # An answer-only Explore session still owes the reader its research
-            # report: it read papers and recorded claims, so the corpus IS the
-            # report even though no pipeline ran (spec §10).
-            self._store_research_report(session_id)
             self.events.publish(
                 session_id,
                 "done",
@@ -1287,10 +1140,6 @@ class AgentMixin(_RunnerBase):
             self._cleanup_session(session_id)
             return
         self._publish_accept_warnings(session_id)
-        # §8.4: the stop states what this session attached to the corpus, and
-        # it is published before the terminal frame -- a live SSE client stops
-        # reading on done and would never render a summary sent after it.
-        self._record_attachment_summary(session_id)
         self.events.publish(
             session_id, "done", {"status": "done", "analysis": True, "final": result.final}
         )
@@ -1306,7 +1155,6 @@ class AgentMixin(_RunnerBase):
         paused: bool,
         transcript_seq: int,
         plan: tuple[str, int] | None,
-        disk: DiskBudget | None = None,
     ) -> None:
         """Record the counters a restart continues from (spec section 4).
 
@@ -1315,9 +1163,7 @@ class AgentMixin(_RunnerBase):
         provider history and replaying one would answer a turn twice. The plan
         reference is the ROOT revision of the last executed lineage, not the
         active plan: a repair revision is a different plan_id and a second plan
-        sits at a later session revision, so neither identifies the root. The
-        disk counter's download half is durable for the same reason as the
-        other counters: a resumed drive must not get a fresh allowance.
+        sits at a later session revision, so neither identifies the root.
         """
         payload: dict[str, Any] = {
             "paused": paused,
@@ -1326,8 +1172,6 @@ class AgentMixin(_RunnerBase):
         }
         if plan is not None:
             payload["plan"] = {"plan_id": plan[0], "revision": plan[1]}
-        if disk is not None:
-            payload["disk"] = {"download_bytes": disk.download_bytes}
         self.store.set_fact(session_id, "agent_state", payload)
 
     @staticmethod
@@ -1392,130 +1236,13 @@ class AgentMixin(_RunnerBase):
             lines.append(str(line))
         return "\n".join(lines)
 
-    def _corpus_disk_bytes(self, session_id: str) -> int | None:
-        """Bytes the session's corpus holds, or None when the store failed.
-
-        Best-effort accounting: a failure keeps the last known total and never
-        costs the drive.
-        """
-        try:
-            entities = SqliteCorpusStore(self.store).by_session(session_id)
-        except Exception:  # the counter is accounting, not a gate
-            logger.exception("session %s: corpus disk accounting failed", session_id)
-            return None
-        return sum(payload_size(entity.payload) for entity in entities)
-
-    def _record_attachment_summary(self, session_id: str) -> None:
-        """Close a stop with what the session attached to the corpus (spec §8.4).
-
-        The summary is written to every home the contract names: the durable
-        ``corpus_summary`` event (the session journal the UI transcript is
-        folded from), an audit line, the provider transcript of the session and
-        the topic it belongs to. What cannot be read becomes the explicit
-        "не удалось зафиксировать" line the contract asks for, never a silent
-        gap; recording never fails the stop.
-
-        Called from :meth:`_stop_session`, so every path a drive stops on --
-        done, failed, cancelled, refused or parked for a human -- records it.
-        """
-        transcript = TranscriptStore(self.store)
-        entries = transcript.load(session_id)
-        try:
-            entities = SqliteCorpusStore(self.store).by_session(session_id)
-        except Exception as exc:  # the summary is evidence, not a gate
-            text = f"не удалось зафиксировать: сводка вложений недоступна ({exc})"
-            self._write_attachment_summary(session_id, text, [], transcript, entries)
-            logger.warning("session %s: %s", session_id, text, exc_info=True)
-            return
-        if not entities and not entries:
-            # A session that never reached its loop (a refused admission, a
-            # missing runtime, the deterministic driver) said nothing and
-            # attached nothing: there is no summary to lose, and a "вложений
-            # нет" line in a journal that has nothing else would be noise.
-            return
-        counts: dict[str, int] = {}
-        for entity in entities:
-            counts[entity.kind] = counts.get(entity.kind, 0) + 1
-        if counts:
-            detail = ", ".join(f"{kind}: {count}" for kind, count in sorted(counts.items()))
-            text = f"Итог сессии: зафиксировано вложений — {len(entities)} ({detail})."
-        else:
-            text = "Итог сессии: вложений в корпус нет."
-        topic_id = (self.store.get_fact(session_id, "topic_id") or {}).get("topic_id")
-        self._write_attachment_summary(
-            session_id,
-            text,
-            [{"id": entity.id, "kind": entity.kind} for entity in entities],
-            transcript,
-            entries,
-            topic_id=str(topic_id) if topic_id else None,
-        )
-
-    def _write_attachment_summary(
-        self,
-        session_id: str,
-        text: str,
-        entities: list[dict[str, str]],
-        transcript: TranscriptStore,
-        entries: list[TranscriptEntry],
-        *,
-        topic_id: str | None = None,
-    ) -> None:
-        """Record one summary: journal, audit, transcript row and topic (§8.4).
-
-        The journal, the audit line and the topic are written once per distinct
-        summary: a manual session stops at every step boundary, and repeating
-        the same line would fill the history with noise instead of evidence.
-        The transcript row is checked against the transcript itself, so a rewind
-        that cut the row away gets it back at the next stop.
-        """
-        try:
-            stored = self.store.get_fact(session_id, "corpus_summary") or {}
-            if stored.get("text") != text:
-                self.events.publish(
-                    session_id,
-                    "corpus_summary",
-                    {"text": text, "topic_id": topic_id, "entities": entities},
-                )
-                self.store.add_audit("agent", "corpus.summary", session_id, text)
-                self.store.set_fact(session_id, "corpus_summary", {"text": text})
-                if topic_id:
-                    set_topic_summary(self.store, topic_id, text)
-            self._append_summary_row(session_id, text, transcript, entries)
-        except Exception:  # evidence of the close, never a reason to fail it
-            logger.exception("session %s: the attachment summary was not recorded", session_id)
-
-    def _append_summary_row(
-        self,
-        session_id: str,
-        text: str,
-        transcript: TranscriptStore,
-        entries: list[TranscriptEntry],
-    ) -> None:
-        """Put the summary in the provider transcript the session already has.
-
-        A session without a transcript (the deterministic driver) has nothing
-        to append to. A transcript that still declares unanswered tool calls is
-        left alone as well: a provider requires the answers right after the
-        call, so a note between them would make the history invalid. The
-        journal and the topic keep the summary either way, and the next stop
-        appends it once the history is whole again.
-        """
-        if not entries or pending_calls(entries):
-            return
-        row = f"{CORPUS_SUMMARY_PREFIX}{text}"
-        if any(entry.content == row for entry in entries):
-            return
-        transcript.append(session_id, TranscriptEntry(role=USER, content=row))
-
     def _remembered_context(self, session_id: str, task: str) -> str:
-        """Memories and the topic's accumulated corpus for the prompt (spec §8.3).
+        """Memories relevant to the prompt (spec §1.3).
 
         Best-effort: a store failure costs the hint, never the drive.
         """
         try:
-            topic = (self.store.get_fact(session_id, "topic_id") or {}).get("topic_id")
-            return collect_prompt_memories(self.store, task, topic_id=str(topic) if topic else None)
+            return collect_prompt_memories(self.store, task)
         except Exception:  # memories are best-effort: a store failure never kills the drive
             return ""
 
@@ -1912,68 +1639,12 @@ class AgentMixin(_RunnerBase):
         )
 
     def _session_system_prompt(self, session_id: str) -> str:
-        """The protocol of this session: research (Explore) or delivery (Auto).
+        """The protocol of one agent session.
 
-        The preset is read from the session fact, not from the deployment
-        default, so the operator's mid-session toggle applies to the next
-        drive. A subagent passes its own prompt and never reaches this.
+        A subagent passes its own prompt and never reaches this. The session id
+        stays in the signature because the decider reads the prompt lazily.
         """
-        session = self.store.get_session(session_id) or {}
-        name = hitl_profile_name(self.store, session_id, session)
-        base = _EXPLORE_SYSTEM_PROMPT if name == "free" else _AGENT_SYSTEM_PROMPT
-        # The research memory lives outside the chat: compaction may summarise
-        # the middle of a long transcript, but the hypotheses, their evidence
-        # and the canonical datasets are rebuilt from durable state every turn.
-        return base + self._research_state_block(session_id)
-
-    def _critic_gate(self, session_id: str) -> str | None:
-        """Refuse to close an investigation that never faced an independent critic.
-
-        The author of an analysis is the worst person to audit it, and the
-        failure mode of an LLM researcher is confirmation bias, not laziness.
-        Explore therefore requires one delegate(mode="critic") pass once a
-        hypothesis is closed; the verdict is a durable fact, so a restart keeps
-        the review and a delivery preset (which never writes hypotheses) is not
-        asked for one. A later closure invalidates that fact (update_hypothesis
-        stores a stale verdict), so a review cannot vouch for a hypothesis
-        closed after it.
-        """
-        try:
-            session = self.store.get_session(session_id) or {}
-            if hitl_profile_name(self.store, session_id, session) != "free":
-                return None
-            closed = [
-                entity
-                for entity in SqliteCorpusStore(self.store).by_session(session_id)
-                if entity.kind == "hypothesis"
-                and str((entity.payload or {}).get("status") or "") in {"supported", "refuted"}
-            ]
-            if not closed:
-                return None
-            # A closure invalidates the previous verdict (update_hypothesis
-            # stores a stale one), so only a fact that still says reviewed
-            # unlocks completion: a new closure needs a fresh review.
-            review = self.store.get_fact(session_id, "critic_review")
-            if review:
-                # A rejected analysis is not a missing review: the agent must
-                # fix what the critic found, not simply ask again.
-                if str(review.get("verdict") or "") == "fail":
-                    return (
-                        "the independent review rejected this analysis (VERDICT: FAIL); "
-                        "fix the statistical flaws it named, then re-run "
-                        'delegate(mode="critic", task=...) over the corrected evidence'
-                    )
-                if review.get("reviewed") is not False:
-                    return None
-            return (
-                "the investigation has closed hypotheses but never faced an independent "
-                'review; run delegate(mode="critic", task=...) over the hypothesis, its '
-                "notebook and its statistics first, then complete the goal"
-            )
-        except Exception:
-            # A gate that cannot read the corpus must not trap the session.
-            logger.debug("session %s: critic gate unavailable", session_id, exc_info=True)
-            return None
+        return _AGENT_SYSTEM_PROMPT
 
     def _continues_after_done(self, session_id: str) -> bool:
         """Whether another turn of this session starts at the terminal point.
@@ -1989,75 +1660,6 @@ class AgentMixin(_RunnerBase):
         return goal.get("phase") == "active" and int(goal.get("rounds") or 0) < int(
             goal.get("max_rounds") or 0
         )
-
-    def _store_research_report(self, session_id: str) -> str | None:
-        """Store the Explore research report of an answer-only session (spec 10).
-
-        A session that only read papers and recorded claims is still a research
-        session: the report is rendered from the typed corpus, never from the
-        answer, and stored as the session's "report" artifact so the report
-        view has something to show after done. A session without corpus
-        entities gets no report (an empty one would look like a finished
-        literature review).
-        """
-        try:
-            corpus = SqliteCorpusStore(self.store).by_session(session_id)
-            if not corpus:
-                return None
-            session = self.store.get_session(session_id) or {}
-            artifacts = [
-                {
-                    "path": entity.payload.get("artifact_path"),
-                    "sha256": entity.payload.get("sha256"),
-                }
-                for entity in corpus
-                if entity.kind == "algorithm"
-            ]
-            text = render_research_report(
-                session_id=session_id,
-                question=str(session.get("task_text") or ""),
-                corpus=corpus,
-                artifacts=artifacts,
-                journal_steps=self.store.decisions(session_id),
-            )
-            key = LocalStore(self.config.artifact_root).put_bytes(
-                session_id, "report.md", text.encode("utf-8")
-            )
-            self.store.add_artifact(session_id, "report", key)
-            return key
-        except Exception:
-            # A report is a convenience of the stop, never its precondition: an
-            # unreadable corpus must not turn a finished turn into a crash. The
-            # journal already says the corpus was unreadable.
-            logger.exception("session %s: the research report was not stored", session_id)
-            return None
-
-    def _research_state_block(self, session_id: str) -> str:
-        """The durable research state injected into this turn's prompt.
-
-        Rebuilt from the corpus, the goal and the workspace, never from the
-        transcript. The fingerprint keeps the block byte-identical while
-        nothing scientific changed, so a provider prefix cache survives the
-        turn; it moves when a hypothesis changes status, a dataset appears or
-        the goal advances.
-        """
-        try:
-            workspace = Path(self.config.artifact_root) / session_id / "workspace"
-            fingerprint = research_state_fingerprint(self.store, session_id, workspace=workspace)
-            stored = self.store.get_fact(session_id, "research_state") or {}
-            if stored.get("fingerprint") == fingerprint and stored.get("text") is not None:
-                return str(stored["text"])
-            block = render_research_state(self.store, session_id, workspace=workspace)
-            text = f"\n\n{block}" if block else ""
-            self.store.set_fact(
-                session_id, "research_state", {"text": text, "fingerprint": fingerprint}
-            )
-            return text
-        except Exception:
-            # The prompt is not the place to fail a drive: a broken corpus
-            # costs the block, never the turn.
-            logger.debug("session %s: research state unavailable", session_id, exc_info=True)
-            return ""
 
     def _publish_delta(self, session_id: str, text_delta: str) -> None:
         """One streaming answer chunk, coalesced into a live-only frame (spec §1.1).
