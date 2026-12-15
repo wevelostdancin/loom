@@ -13,9 +13,9 @@ Markdown report) that can be handed to a reviewer or attached to a paper.
 The design principle is *"one core, many pipelines, the agent is the selector"*: adding a pipeline
 means adding a registry entry, not rewriting the core.
 
-![Loom web UI: a run in progress with pipeline progress, a human approval card and the session transcript](web/design/preview.png)
+![Loom web UI: a completed analysis with pipeline progress, verdict and the session inspector](web/design/preview.png)
 
-*The browser client: live run progress, a human-in-the-loop gate, and the session transcript.*
+*The browser client: an analysis transcript with pipeline progress, verdict, and the session inspector.*
 
 > **Project status:** MVP `0.1.0`. The platform is functional end-to-end with a curated five-pipeline
 > core (QC, data retrieval, RNA-seq, variant calling, 16S) plus a deterministic synthetic fixture used
@@ -160,7 +160,7 @@ was started.
 **Analysis and orchestration**
 
 - One runtime per session: the agent loop for conversations, a deterministic PlanService driver
-  for explicit manifests and chains — with HITL gates and a reject-and-retry flow.
+  for explicit manifests and chains — with typed HITL pauses and restart recovery.
 - One durable execution core: the agent plan, explicit chains, single pipelines, QC preflight,
   healing and reproduce all compile to a typed plan and run through one write-ahead executor
   (`run_plan` / `read_run`), with restart recovery, a durable transcript and a facts-first report.
@@ -199,7 +199,8 @@ was started.
 **User interface and operations**
 
 - React SPA served by `loom serve` at `/`, with a three-panel workbench (transcript, session
-  inspector, composer), HITL cards, report, cost, batches, pipelines, history, inbox and data picker.
+  inspector, composer), HITL cards, report and token tabs, batches, pipelines, skills, inbox and
+  data picker.
 - Skills catalog: search, category chips and per-skill switches; pin (default-on) and require
   (cannot be turned off) policies at the deployment level, plus per-session toggles in the inspector —
   the agent sees the effective set of that session.
@@ -888,17 +889,15 @@ created on the first visit — there is no token to put here.
 
 | Screen | Purpose |
 |---|---|
-| **Сессии** | session list and transcript with live SSE, HITL cards, composer with the HITL preset toggle and the mounted-root data picker |
+| **Анализы** | session list and the active analysis: **Ход** (live SSE transcript, pipeline progress, HITL cards, goal/checklist context), **Отчёт** (Markdown report, verdict, artifacts) and **Токены** (token and compute spend); the inspector adds **Файлы**, **Скиллы**, **Метрики** and **Отчёт** |
 | **Ждут меня** | HITL inbox: every waiting run, oldest first, with its age; finished-job notices are facts and can be dismissed |
-| **Граф** | live node statuses derived from the event journal |
-| **Отчёт** | Markdown report, verdict, export zip |
-| **Экспорт** | one zip per session, or one zip with every session: report, artifacts, workspace files (plots, logs, notebooks) and the journal |
-| **Токены** | token and compute spend |
 | **Партии** | create/list batches, cancel, drill down into items |
+| **Экспорт** | one zip per session, or one zip with every session: report, artifacts, workspace files (plots, logs, notebooks) and the journal |
 | **Пайплайны** | registry with loader errors, tiers, statuses and historical runtime ranges |
-| **История** | finished runs |
+| **Скиллы** | skills catalog: search, category chips, per-skill switches and deployment-level pin/require policy |
 
-The Welcome screen carries the first-run checklist and the composer. In a Docker deployment the SPA
+The Welcome screen carries the composer and a system-readiness line; an active session adds the
+context dock with the agent's checklist, goal and background jobs. In a Docker deployment the SPA
 updates it from **Settings → Обновление** (check, then a confirmed install; see
 [Quick start §8](#8-updating-after-a-github-push)); a native checkout still updates from the host
 (`loom update`, see [Updates: CLI](#updates-cli)).
@@ -1048,10 +1047,10 @@ The curated endpoint reference, auth/cookie flow, SSE semantics and error codes 
 ### analysis.yaml
 
 The schema is `AnalysisSpec` in [`loom/registry/loader.py`](loom/registry/loader.py). Required keys are
-`schema_version`, `session` and `inputs`; `pipeline`, `reference`, `parameters`, `ground_truth`, `hitl`
-and `follow_up` are optional (unknown keys are rejected by validation). The agent path is driven by
-`pipeline: null` **plus** a task string (`--task` on the CLI, `task_text` in the API) — the task is not
-a YAML field.
+`schema_version`, `session` and `inputs`; `pipeline`, `reference`, `parameters`, `ground_truth`,
+`expected_results` and `follow_up` are optional (unknown keys are rejected by validation). The agent
+path is driven by `pipeline: null` **plus** a task string (`--task` on the CLI, `task_text` in the
+API) — the task is not a YAML field.
 
 Explicit pipeline:
 
@@ -1072,10 +1071,6 @@ parameters:
   contrast: stress_vs_control
   min_quality: 20
   paired_end: true
-hitl:
-  approve_plan: true
-  approve_params: true
-  approve_conclusion: false
 follow_up: null                   # pipeline chaining is future work; must be null in the MVP
 ```
 
@@ -1096,8 +1091,10 @@ follow_up: null
 loom run analysis-agent.yaml --task "Differential expression for rice stress RNA-seq"
 ```
 
-A ground-truth block (`ground_truth`) is optional; without it no verdict is computed and the report
-omits it.
+There is no `hitl` key in `analysis.yaml`: an explicit manifest has no plan, parameter or conclusion
+gates. Agent sessions use the `smart`/`manual` preset, and `LOOM_PREFLIGHT_QC` enables the optional
+`qc_gate`. A `ground_truth` block or file-backed `expected_results` is optional; without either
+(outside QC) no reproducibility verdict is computed and the report omits it.
 
 ### Data input
 
@@ -1110,27 +1107,30 @@ omits it.
 
 ### Human-in-the-loop
 
-The graph can stop at four gates (all off by default, or as configured in `hitl`):
+A session that needs a human pauses as `waiting_hitl` and exposes a typed pending point. The
+`smart`/`manual` preset controls how often the agent stops; an explicit manifest has no design gates
+and pauses only for the operational cases below.
 
-| Gate | When |
+| Pause | When |
 |---|---|
-| `approve_pipeline_choice` | the human picks a pipeline from the top-3 keyword shortlist |
-| `approve_plan` | after the plan is produced |
-| `approve_params` | after parameter validation |
-| `approve_conclusion` | after metrics are compared with thresholds |
+| `agent_step` | the `manual` HITL preset stopped after an agent step |
+| `effect_approval` | an agent tool would perform a gated side effect (shell, network, write) |
+| `agent_question` | the agent needs a decision or a missing fact |
+| `qc_gate` | pre-flight QC (`LOOM_PREFLIGHT_QC=true`) did not pass; the operator can still continue |
+| `manual_review` | a manifest run needs an operator decision: an unpinned reference, an interrupted run, or a failed run that still has interventions |
+| `interrupted_run` | a run may still be live after a restart; cancel, or continue only once the process is confirmed dead |
+| `verified_without_exit_code` | the outputs verify but the exit code is unknown; accept the unverified exit or cancel |
 
-A rejected gate returns the flow to the previous stage with the reviewer's comment. A paused run cannot
-be forgotten: **Ждут меня** lists every `waiting_hitl` run oldest-first with its age; `GET /inbox`
-answers the same waiting list plus finished-job notices, and only decisions count toward `waiting`
-(`notices` are reported separately and can be dismissed). The four graph gates have no timer-driven
-escalation and no auto-cancel: they stay waiting until a human decides. Two agent-loop pauses are
-different — an effect approval and the agent's own question are **declined automatically** after
+A paused run cannot be forgotten: **Ждут меня** lists every `waiting_hitl` run oldest-first with its
+age; `GET /inbox` answers the same waiting list plus finished-job notices, and only decisions count
+toward `waiting` (`notices` are reported separately and can be dismissed). An unanswered
+`effect_approval` or `agent_question` is **declined automatically** after
 `LOOM_AGENT_APPROVAL_TIMEOUT_MIN` (default 30 minutes; `0` disables the sweep), with a `warning`
-event (`approval_timeout`) and an audit row, so the drive resumes instead of parking forever. Every
-approve/reject/cancel is attributed in the audit trail.
+event (`approval_timeout`) and an audit row, so the drive resumes instead of parking forever. The
+other pauses do not expire. Every approve/reject/cancel is attributed in the audit trail.
 
-An open run has its own two pauses (not graph gates). The same decisions are also explicit
-operator routes — `POST /sessions/{id}/runs/{run_id}/cancel` and `.../accept`, both audited:
+The open-run pauses also have explicit operator routes — `POST /sessions/{id}/runs/{run_id}/cancel`
+and `.../accept`, both audited:
 
 | Pause | What the operator decides |
 |---|---|
@@ -1453,9 +1453,8 @@ npm --prefix webapp run check:contrast
 ```
 
 The visual system (tokens, hairlines, elevation, composer) is documented in
-[`web/design/tokens.css`](web/design/tokens.css) and previewed in
-[`web/design/preview.html`](web/design/preview.html). The SPA imports a generated copy of the tokens;
-the sync check fails on drift.
+[`web/design/tokens.css`](web/design/tokens.css); [`web/design/preview.png`](web/design/preview.png)
+shows the current SPA. The SPA imports a generated copy of the tokens; the sync check fails on drift.
 
 ### Continuous integration
 
@@ -1481,7 +1480,7 @@ locally: `python ci/check_forbidden_deps.py`; the API index is regenerated with
 
 ```text
 loom/                       # Python package
-  agent/                    # auto-mode agent: loop, tools, memory, policy, skills
+  agent/                    # agent loop, tools, memory, policy, skills
   app/                      # application layer shared by CLI, HTTP and worker
   cli/                      # Typer entry point (loom/cli/main.py)
   core/                     # execution core, context, prompts, sandbox, config
@@ -1501,7 +1500,7 @@ loom/                       # Python package
   events.py                 # the event bus behind SSE (durable store + live fan-out)
   gc.py                     # disk reclamation for finished runs (loom gc)
 webapp/                     # React SPA served by loom serve
-web/design/                 # design-token source (tokens.css, preview.html)
+web/design/                 # design-token source and README UI screenshot
 pipelines/                  # curated pipeline registry entries
 references/                 # reference registry (registry.yaml)
 examples/                   # synthetic RNA-seq fixture + minimal nf-core dataset
@@ -1547,8 +1546,8 @@ Makefile                    # init / up / down / logs / check / open / test / li
   (`LOOM_RUN_TIMEOUT_SECONDS`, unset means no limit).
 - **Two agent pauses expire** — an unanswered effect approval or agent question is declined after
   `LOOM_AGENT_APPROVAL_TIMEOUT_MIN` (default 30 minutes, `0` disables the sweep) and the drive
-  resumes with the denial. The four graph gates and the recovery pauses (interrupted run, unknown exit
-  code, QC verdict, admission) never expire.
+  resumes with the denial. The other HITL pauses (agent step, QC, manual review, interrupted run,
+  unknown exit code) never expire.
 - **Uploads are pipeline inputs only through promotion** — `POST /uploads/promote` moves the session's
   uploads into `<upload_root>/<session>/data` and sets it as `data_dir`; that works without a
   `LOOM_DATA_ROOTS` mount because the path is app-owned and containment-checked. A directory picked
@@ -1563,7 +1562,7 @@ Makefile                    # init / up / down / logs / check / open / test / li
   a wrapper.
 - **One execution path** — there is no runtime switch: interactive sessions run the agent loop and
   an explicit manifest or chain runs the deterministic PlanService driver.
-- **Explore self-checks are not wired** — `loom/provenance/verify/` (structural checks, MultiQC
+- **Pilot self-checks are not wired** — `loom/provenance/verify/` (structural checks, MultiQC
   metric extraction, range rules) is written and tested but imported by no production module, so no
   run publishes its `pass|warn|review` bundle yet. The pilot spec
   ([`docs/pilot.md`](docs/pilot.md)) marks the related artifacts as plan.
