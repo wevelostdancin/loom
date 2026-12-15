@@ -56,7 +56,6 @@ means adding a registry entry, not rewriting the core.
 - [Using the platform](#using-the-platform)
   - [Web UI](#web-ui)
   - [Run modes](#run-modes)
-  - [Loom Explore](#loom-explore)
   - [Pipeline registry](#pipeline-registry)
   - [CLI](#cli)
   - [HTTP API](#http-api)
@@ -108,7 +107,7 @@ Two contracts keep the evidence honest:
 | Mode | Input | Guarantee |
 |---|---|---|
 | **Reproduce** | `analysis.yaml` with an explicit pipeline | authoritative verdict, RO-Crate and audit trail |
-| **Explore** | natural-language task (or a manifest) | no reproducibility verdict; the agent's plan is confirmed by a human before compute |
+| **Explore** | natural-language task (or a manifest) | no reproducibility verdict; the agent picks the pipeline and runs it under the HITL preset |
 
 Colleagues who do not need an account receive a portable export zip.
 
@@ -144,7 +143,7 @@ was started.
 | Component | Responsibility |
 |---|---|
 | **Agent core** (`loom/agent`, `loom/core`) | Tool-calling loop, deterministic plan driver, context and observations, sandboxed code execution |
-| **Explore** (`loom/explore`, `loom/intake`) | data profile, research state, corpus contracts, data roots and input validation |
+| **Explore** (`loom/explore`, `loom/intake`) | data-first layer: data profile, data roots and input validation |
 | **Plan** (`loom/execution`) | immutable ExecutionPlan, the one compiler (agent proposal or explicit pipeline), plan store, ledger, host capability detection |
 | **Registry** (`loom/registry`) | pipeline and paper manifests, lifecycle tiers, reference registry, reference packs, discovery catalog |
 | **Runner** (`loom/runner`) | shell-free Nextflow invocation, parameter validation, trace streaming |
@@ -854,7 +853,6 @@ little memory, it cannot make a host run more at once than it has resources for)
 | `LOOM_DATA_ROOTS` | comma-separated roots the browser may browse | empty (picker disabled) |
 | `LOOM_UPLOAD_ROOT` | where browser uploads land, one directory per session | first data root + `/uploads`, else `~/.loom/uploads` |
 | `LOOM_UPLOAD_MAX_MB` | cap of one uploaded file (413 above it) | `2048` |
-| `LOOM_EXPLORE_REQUIRE_APPROVAL` | explore mode always confirms the plan before compute | `true` |
 | `LOOM_AGENT_APPROVAL_TIMEOUT_MIN` | minutes before an unanswered effect approval or agent question is declined and the drive resumes; `0` disables the sweep | `30` |
 
 ### Sandbox and QC
@@ -896,7 +894,7 @@ created on the first visit — there is no token to put here.
 
 | Screen | Purpose |
 |---|---|
-| **Сессии** | session list and transcript with live SSE, HITL cards, composer with reproduce/explore modes and the mounted-root data picker |
+| **Сессии** | session list and transcript with live SSE, HITL cards, composer with the HITL preset toggle and the mounted-root data picker |
 | **Ждут меня** | HITL inbox: every waiting run, oldest first, with its age; finished-job notices are facts and can be dismissed |
 | **Граф** | live node statuses derived from the event journal |
 | **Отчёт** | Markdown report, verdict, export zip |
@@ -926,53 +924,15 @@ The run contract is fixed at session creation:
 - **Reproduce** — the request carries an `analysis.yaml` with an explicit pipeline. Loom does not
   choose anything; the verdict is authoritative.
 - **Explore** — the request is a natural-language task (optionally with a manifest). The agent picks
-  a pipeline, a human confirms the plan before compute, and no reproducibility verdict is issued.
+  a pipeline and runs it under the HITL preset; no reproducibility verdict is issued.
 
 A report always starts with a trust banner; the verdict event carries `authoritative: true|false`.
-The UI names the two contracts by what they guarantee — «Авторитетно» and «Без вердикта» — and the
-word «Explore» is reserved for the research ecosystem below.
+The UI names the two contracts by what they guarantee — «Авторитетно» and «Без вердикта».
 Runs created before modes existed are treated as `explore`.
 
-### Loom Explore
-
-The welcome screen offers two entry points: **Auto** (a chat session where the agent carries the task
-out on its own) and **Loom Explore** (the research ecosystem). Both use the same execution core,
-workspace and budgets; data stays read-only.
-
-Explore is built around a **topic** — a durable thread over a series of sessions:
-
-- **Corpus** — typed knowledge with provenance: papers, claims (each with the paper and the locator it
-  was read at), datasets, methods, algorithms (each with its artifact and `sha256`), hypotheses and
-  experiment notes. Nothing enters the corpus without the evidence it came from; a number in a note
-  always points at the run or artifact that produced it.
-- **Deep reading** — `literature read` returns one citable chunk of a full text with a stable locator
-  (`section:Methods#p3`); fetched text is fenced as source data, never as instructions.
-- **Notebooks as the lab journal** — `notebook_create/edit/run/read` executes cells in the same sandbox
-  as `run_python` (no network, no subprocesses, magics disabled) and writes code, stdout and figures
-  back into a standard `.ipynb` that opens in JupyterLab.
-- **Research tools** — `run_tool` starts an allowlisted bioinformatics binary (blast+, samtools,
-  bcftools, seqkit, minimap2, fastqc, …) with bounded timeout/memory/disk; `env_info` reports the real
-  versions, the available environment managers and the environments already built. `ensure_environment`
-  builds an isolated pixi/conda environment (the runtime image ships `micromamba`) and `env_lock`
-  records its lock file with a `sha256` in provenance; `run_tool` and `bash` then take `env=<name>` to
-  run inside that environment instead of the base one. The same manager and tool registry serve Auto
-  and Explore, so a Bioconda tool is not a mode-specific privilege.
-- **Autonomy profile `free`** — no per-action approvals inside the session: containment comes from the
-  sandbox, the budgets and the hardline floors (`rm -rf /`, deny-globs and read-only data stay
-  impossible in every profile). The no-question shell needs that sandbox: on a host without
-  `sandbox-exec`/`bwrap` (and without the container backend) `bash` and `run_tool` fall back to the
-  operator's approval instead of running unwrapped — fail-closed, never a silent host process. Set
-  `LOOM_EXPLORE_REQUIRE_APPROVAL=true` to put the `run_plan` gate back. The session gets a doubled
-  step budget and a disk counter over the corpus plus downloads.
-- **Report with citations** — the research report renders Вопрос → Что прочитано → Синтез → Гипотезы →
-  Эксперименты → Алгоритмы → Источники; synthesis statements carry `[C12]` markers that resolve to a
-  paper, a locator and the quote. `bibtex_export` turns the topic's papers into a `.bib`.
-- **Promote** — turning an algorithm into a skill, pipeline or chain step is the one human decision of
-  the loop: the proposal waits for approval, and an unapproved algorithm simply stays in the corpus.
-
-In Auto, the HITL toggle under the composer chooses how the agent works: **Сам** (`smart`, the
-default — it asks only when genuinely blocked) or **По шагам** (`manual` — it stops after every step).
-The toggle can be switched mid-session and is stored as a session fact.
+In the agent contour the HITL toggle under the composer chooses how the agent works: **Сам**
+(`smart`, the default — it asks only when genuinely blocked) or **По шагам** (`manual` — it stops
+after every step). The toggle can be switched mid-session and is stored as a session fact.
 
 ### Pipeline registry
 
