@@ -62,6 +62,9 @@ class NextflowConfig:
     #: Wall-clock cap for one Nextflow run (seconds). None waits forever;
     #: the runner service fills it from LoomConfig.timeout_seconds.
     run_timeout_s: float | None = None
+    #: Wall-clock cap for one preparation command (seconds). LOOM_PRE_COMMAND_TIMEOUT_S
+    #: fills it; the runner service copies the deployment value here.
+    pre_command_timeout_s: float = 3600.0
 
 
 @dataclass
@@ -92,6 +95,10 @@ class LoomConfig:
     #: hours, so this is opt-in. A hung run otherwise owns its queue slot.
     run_timeout_seconds: float | None = None
 
+    #: Wall-clock cap for one preparation command (an index build is minutes
+    #: long). LOOM_PRE_COMMAND_TIMEOUT_S overrides the one-hour default.
+    pre_command_timeout_s: float = 3600.0
+
     # LLM settings (API keys still from environment)
     llm: str = "claude-sonnet-4-6"
     temperature: float = 0.7
@@ -108,16 +115,6 @@ class LoomConfig:
     # ``context_max_observation_chars`` (no LLM summarization call).
     context_recent_turns: int = 3
     context_max_observation_chars: int = 800
-
-    # Agent-only answer path (temporary TRUST/SAFETY escape hatch, §7): when
-    # the model concludes that NO pipeline fits the task (an explicit
-    # ``{"pipeline": null}`` answer), route the session to the plain
-    # generate/execute agent loop and answer directly instead of pausing for a
-    # human pipeline choice. This deliberately lets the agent answer tasks
-    # outside the pipeline/bioinformatics contour; it is intended to be
-    # RESTRICTED once the product decides the agent must stay inside the
-    # pipeline contour (set ``LOOM_AGENT_FALLBACK=0`` or default False).
-    agent_fallback_enabled: bool = True
 
     # Pipeline registry and references
     registry_path: str = "./pipelines"
@@ -212,23 +209,9 @@ class LoomConfig:
     #: Hard cap of one uploaded file, in megabytes; a larger body is a 413.
     upload_max_mb: int = 2048
 
-    #: Explore's opt-in gate for ``run_plan`` (spec §5.2): off by default, so
-    #: the free profile runs a plan without a forced question; ``true`` restores
-    #: the operator gate for conservative deployments.
-    explore_requires_pipeline_approval: bool = False
-
-    #: Session disk caps of the free (Explore) profile: the corpus plus
-    #: downloads together, and downloads alone. 0 disables a cap.
-    disk_budget_mb: int = 2048
-    download_limit_mb: int = 500
-
     #: Agent profiling (docs/agent-auto.md §3.1): measure the input folder and
     #: publish a report before the drive. Off by default.
     agent_profiling: bool = False
-    #: How the agent reports: "auto" runs to the end and reports once,
-    #: "manual" pauses after the profile and after every step, "explore"
-    #: researches first and gates run_plan behind an approval.
-    agent_mode: str = "auto"
     #: Caps of the tool-calling loop; 0 = unlimited (cost is a report, not a
     #: gate). The anti-loop guards (repeats, no-progress) always stay on.
     agent_max_steps: int = 0
@@ -365,6 +348,9 @@ class LoomConfig:
         env_run_timeout = os.getenv("LOOM_RUN_TIMEOUT_SECONDS")
         if env_run_timeout:
             self.run_timeout_seconds = float(env_run_timeout)
+        env_pre_command_timeout = os.getenv("LOOM_PRE_COMMAND_TIMEOUT_S")
+        if env_pre_command_timeout:
+            self.pre_command_timeout_s = float(env_pre_command_timeout)
         env_llm = os.getenv("LOOM_LLM") or os.getenv("LOOM_LLM_MODEL")
         if env_llm:
             self.llm = env_llm
@@ -392,16 +378,6 @@ class LoomConfig:
         env_source = os.getenv("LOOM_SOURCE")
         if env_source:
             self.source = env_source
-        # Agent-only answer fallback (temporary, see the field doc): accept
-        # the usual truthy spellings; anything else disables it.
-        env_agent_fallback = os.getenv("LOOM_AGENT_FALLBACK")
-        if env_agent_fallback is not None:
-            self.agent_fallback_enabled = env_agent_fallback.strip().lower() in {
-                "1",
-                "true",
-                "yes",
-                "on",
-            }
         env_artifact_root = os.getenv("LOOM_ARTIFACT_ROOT")
         if env_artifact_root:
             self.artifact_root = env_artifact_root
@@ -505,20 +481,6 @@ class LoomConfig:
             self.upload_root = (
                 str(Path(self.data_roots[0]) / "uploads") if self.data_roots else "~/.loom/uploads"
             )
-        env_explore_approval = os.getenv("LOOM_EXPLORE_REQUIRE_APPROVAL")
-        if env_explore_approval is not None:
-            self.explore_requires_pipeline_approval = env_explore_approval.strip().lower() in {
-                "1",
-                "true",
-                "yes",
-                "on",
-            }
-        env_disk_budget = os.getenv("LOOM_AGENT_DISK_BUDGET_MB")
-        if env_disk_budget:
-            self.disk_budget_mb = max(0, int(env_disk_budget))
-        env_download_limit = os.getenv("LOOM_AGENT_DOWNLOAD_LIMIT_MB")
-        if env_download_limit:
-            self.download_limit_mb = max(0, int(env_download_limit))
         env_reference_policy = os.getenv("LOOM_REFERENCE_POLICY")
         if env_reference_policy:
             policy = env_reference_policy.strip().lower()
@@ -604,14 +566,6 @@ class LoomConfig:
                 "no",
                 "off",
             }
-        env_agent_mode = os.getenv("LOOM_AGENT_MODE")
-        if env_agent_mode:
-            agent_mode = env_agent_mode.strip().lower()
-            if agent_mode not in {"auto", "manual", "explore"}:
-                raise ValueError(
-                    f"LOOM_AGENT_MODE must be 'auto', 'manual' or 'explore', got {env_agent_mode!r}"
-                )
-            self.agent_mode = agent_mode
         env_sandbox = os.getenv("LOOM_SANDBOX")
         if env_sandbox is not None:
             self.sandbox_enabled = env_sandbox.strip().lower() not in {"0", "false", "no", "off"}
@@ -733,9 +687,6 @@ class LoomConfig:
             "data_roots": list(self.data_roots),
             "upload_root": self.upload_root,
             "upload_max_mb": self.upload_max_mb,
-            "explore_requires_pipeline_approval": self.explore_requires_pipeline_approval,
-            "disk_budget_mb": self.disk_budget_mb,
-            "download_limit_mb": self.download_limit_mb,
             "agent_profiling": self.agent_profiling,
             "agent_max_steps": self.agent_max_steps,
             "agent_max_usd": self.agent_max_usd,
@@ -752,7 +703,6 @@ class LoomConfig:
             "agent_approval_timeout_minutes": self.agent_approval_timeout_minutes,
             "agent_deny_globs": self.agent_deny_globs,
             "agent_allow_globs": self.agent_allow_globs,
-            "agent_mode": self.agent_mode,
             "reference_policy": self.reference_policy,
             "sandbox_enabled": self.sandbox_enabled,
             "sandbox_allow_shell": self.sandbox_allow_shell,

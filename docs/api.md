@@ -16,7 +16,6 @@ new route cannot silently go undocumented.
 - [Authentication endpoints](#authentication-endpoints)
 - [Pipeline registry](#pipeline-registry)
 - [Sessions](#sessions)
-- [Research corpus and topics](#research-corpus-and-topics)
 - [Session evidence](#session-evidence)
 - [Batches](#batches)
 - [Pilot operations](#pilot-operations)
@@ -276,7 +275,7 @@ never makes it selectable automatically; approval and promotion are two separate
 | POST | `/sessions` | create a session → `{"session_id"}` (`201`) |
 | POST | `/sessions/{id}/task` | submit `task_text` or `analysis_yaml`; enqueues the session |
 | POST | `/sessions/{id}/messages` | follow-up turn of a finished agent session: `{"task_text": "..."}` |
-| PATCH | `/sessions/{id}/hitl` | HITL toggle mid-session: `{"profile": "smart"\|"manual"}`; `400` for an Explore session (its profile is `free`) |
+| PATCH | `/sessions/{id}/hitl` | HITL toggle mid-session: `{"profile": "smart"\|"manual"}` |
 | GET | `/sessions` | session browser: `status`, `q`, `limit`, `offset` → `items` + `total` |
 | GET | `/sessions/{id}` | session header in one call: pending, verdict, cost, artifacts, `last_seq` |
 | GET | `/sessions/{id}/state` | cheap status + `last_seq` poll (reconnect cursor) |
@@ -319,62 +318,15 @@ exactly one of:
 The agent path is driven by `pipeline: null` in the manifest **plus** `task_text`; the task is not a
 YAML field. Invalid manifests are rejected synchronously with `422`.
 
-### Agent run mode and the HITL preset
+### HITL preset
 
-`agent_mode` is the run mode: `auto` (the agent works on its own) or `explore` (the research path).
-The deprecated `agent_mode: "manual"` input is removed: the manual preset is a `hitl_profile` of Auto,
-switched with `PATCH /sessions/{id}/hitl`.
-
-`PATCH /sessions/{id}/hitl` switches the preset of an Auto session while it runs: the fact is written
-immediately and a drive reads it at every step boundary, so the change applies from the next step.
-`smart` (the default) asks only when the agent is genuinely blocked; `manual` stops after every step.
-Explore sessions run the `free` preset (no forced questions inside the workspace) and the route
-answers `400` for them.
+Session payloads expose the current preset as `hitl_profile` (`smart` by default, `manual` after the
+operator turns the toggle on). `PATCH /sessions/{id}/hitl` with `{"profile": "smart"|"manual"}`
+switches the preset while the session runs: the fact is written immediately and a drive reads it at
+every step boundary, so the change applies from the next step. `smart` asks only when the agent is
+genuinely blocked; `manual` stops after every step.
 
 Session statuses: `pending`, `running`, `waiting_hitl`, `done`, `failed`, `cancelled`.
-
-### Run mode and the HITL toggle
-
-`POST /sessions` and `POST /sessions/{id}/task` take `agent_mode`:
-
-| Value | Meaning |
-|---|---|
-| `auto` | the agent works on its own; the HITL toggle says how much it asks |
-| `explore` | a Loom Explore research session (autonomy profile `free`) |
-
-`manual` is a preset of Auto, not a mode: send `agent_mode: "auto"` and toggle the profile instead.
-Session payloads expose the current preset as `hitl_profile` (`smart` by default, `manual` after the
-operator turns the toggle on); `PATCH /sessions/{id}/hitl` writes the new preset as a session fact,
-effective from the next step. An Explore session runs the `free` profile and refuses the toggle with
-`400`.
-
----
-
-## Research corpus and topics
-
-The research corpus is the durable knowledge layer of Loom Explore: typed entities (papers, claims,
-datasets, methods, algorithms, hypotheses, experiment notes) with the provenance each kind requires. A
-claim names the paper it came from and the locator it was read at; an algorithm names the artifact and
-its `sha256`. A topic is the stable thread over a series of sessions; its corpus is the union of its
-sessions' corpora plus the entities attached to the topic directly.
-
-| Method | Path | Description |
-|---|---|---|
-| POST | `/corpus/topics` | create a topic: `{"title": "...", "question": "..."}` (`201`) |
-| GET | `/corpus/topics` | topics with counters `counts.{papers,claims,algorithms,hypotheses}` |
-| GET | `/corpus/topics/{id}/entities` | the topic corpus, optionally filtered by `kind` |
-| POST | `/sessions/{id}/topic` | link a session to a topic: `{"topic_id": "..."}` |
-| GET | `/sessions/{id}/report/research` | the research report (Markdown; `404` without corpus entities) |
-| GET | `/corpus/promotions` | the approval queue: proposals of one session (`session_id`, `status=pending` by default) |
-| POST | `/corpus/promote/{proposal_id}/approve` | approve a `promote` proposal: the algorithm becomes a skill, pipeline or chain step; a pipeline promotion also copies the script next to the manifest after verifying its `sha256` |
-
-The research report is a projection of the corpus and the ledger, never of the model's text: sections
-are Вопрос → Что прочитано → Синтез → Гипотезы → Эксперименты → Алгоритмы → Источники, synthesis
-statements carry `[C12]` markers and the Источники section maps each marker to its paper, locator and
-quote. Promotion is the one mandatory human decision of the loop: an unapproved proposal changes
-nothing and the algorithm stays in the corpus. A `pipeline` promotion refuses before a human is asked
-when the recorded artifact is unreadable or its `sha256` no longer matches, and on approval writes the
-manifest plus the script itself beside it in the registry.
 
 ---
 
@@ -464,7 +416,7 @@ a run to someone else.
 
 Disk is reclaimed by `loom gc [--days N] [--apply] [--envs]` (a dry run by default): it deletes only
 the Nextflow work directories of finished runs, or with `--envs` the environments no session
-references, and never touches the session, its report, the RO-Crate, the corpus, the notebooks or the
+references, and never touches the session, its report, the RO-Crate, the notebooks or the
 transcript. The environment manager's own package cache (`MAMBA_ROOT_PREFIX`, `/data/mamba` in the
 image) is not part of `loom gc`: it keeps every downloaded package and grows to gigabytes, so
 reclaim it with `micromamba clean --all --yes` (or `--packages --tarballs`).
@@ -489,7 +441,7 @@ data: {"stage":"plan","status":"done"}
 Event kinds: `stage`, `agent_step`, `pipeline_progress`, `plan_compiled`, `intervention`,
 `hitl_pending`, `hitl_resolved`, `profile_report`, `verdict`, `error`, `warning`, `done`,
 `recovery_started`, `recovery_adopted`, `recovery_resumed`, `recovery_hitl`, `answer_delta`,
-`corpus_summary`, `assistant`, `user_message`, `tool_started`. The `verdict` payload carries
+`assistant`, `user_message`, `tool_started`. The `verdict` payload carries
 `authoritative: true|false`, matching the run mode. `hitl_resolved` carries `{"decision": …}`
 (`approve`, `reject`, `rewind`, `resume` or `cancel`) and only means the badge can be
 refreshed; `user_message` is the operator's own turn, `assistant` the model's words before
@@ -519,7 +471,7 @@ The SPA uses `GET /journal` for the initial replay and then the SSE stream for l
 | `400` | empty username or a password shorter than 8 characters on `/auth/setup` and `/auth/password` |
 | `401` | missing or invalid credential; a credential-less network caller in setup mode; a wrong current password |
 | `403` | cross-site request on the cookie auth path |
-| `404` | unknown session, artifact or corpus entity |
+| `404` | unknown session or artifact |
 | `409` | HITL mismatch, nothing pending, batch/pipeline state conflict, promotion state conflict; setup already configured, no password account to change |
 | `422` | invalid body, unknown status filter or invalid manifest |
 | `429` | too many credential attempts from one source address (`Retry-After` header) |

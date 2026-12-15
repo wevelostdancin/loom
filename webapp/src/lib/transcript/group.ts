@@ -313,7 +313,7 @@ function clockOf(iso: string | null | undefined): string | null {
   return clock ? clock : null;
 }
 
-/** Human label of one journal event; exported for the Explore journal pane. */
+/** Human label of one journal event; exported for the journal pane. */
 export function stepLabel(event: SessionEvent): string | null {
   const payload = event.payload ?? {};
   switch (event.kind) {
@@ -332,9 +332,8 @@ export function stepLabel(event: SessionEvent): string | null {
     case "hitl_resolved":
       return `Решение · ${str(payload.decision) ?? "принято"}`;
     case "corpus_summary":
-      // §8.4: the closing summary is what the session fixed in the corpus (or
-      // the explicit "не удалось зафиксировать" line).
-      return str(payload.text) ?? "сводка вложений недоступна";
+      // A legacy journal row of the removed Explore layer stays readable.
+      return str(payload.text) ?? "Сводка сессии";
     case "error":
       return `Ошибка · ${str(payload.error) ?? str(payload.exit_code) ?? "?"}`;
     case "warning":
@@ -369,8 +368,6 @@ function stepStatus(event: SessionEvent): ToolStatus {
       return "warn";
     case "hitl_pending":
       return "waiting";
-    case "corpus_summary":
-      return "info";
     case "recovery_started":
     case "recovery_adopted":
     case "recovery_resumed":
@@ -992,17 +989,6 @@ export function buildTranscript(
         }
         break;
       }
-      case "corpus_summary": {
-        // §8.4: the closing attachment summary is its own block, so the
-        // operator sees what the session fixed even when nothing else ran.
-        open = null;
-        const summary = makeGroup(`summary:${key}`, "Итог сессии", null, key);
-        summary.status = "info";
-        summary.steps.push(newStep(event, key));
-        builder.blocks.push(summary);
-        builder.points.push({ time, step: summary.steps[0] ?? null, block: summary });
-        break;
-      }
       case "profile_report": {
         open = null;
         const report = (payload.report ?? {}) as Record<string, unknown>;
@@ -1222,7 +1208,7 @@ export function activeStage(items: readonly TranscriptItem[]): StageGroupItem | 
 
 /**
  * Where the header's "Сейчас" chip jumps: the live stage group, or — in a
- * session that has no stage ledger at all (an Explore conversation) — the
+ * session that has no stage ledger at all (a conversation) — the
  * live agent chain. Without the fallback the chip does nothing there.
  */
 export function jumpTarget(items: readonly TranscriptItem[]): StageGroupItem | AgentItem | null {

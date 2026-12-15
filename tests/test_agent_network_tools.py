@@ -64,7 +64,6 @@ def test_registry_exposes_the_database_surface(tmp_path: Path) -> None:
         "uniprot",
         "ensembl",
         "pdb",
-        "literature",
         "kegg",
         "web_fetch",
         "download",
@@ -192,29 +191,6 @@ def test_an_unparsed_search_response_says_the_integrity_facts_are_unknown(
     assert "[[source: ncbi pubmed search CRISPR]]" in result.output
 
 
-def test_pubmed_search_degrades_like_the_ncbi_search(tmp_path: Path) -> None:
-    dropped = _esearch(
-        "2965687",
-        "Oryza sativa[Organism] OR Oryza sativa[All Fields]",
-        ["10", "11"],
-        errorlist={"phrasesnotfound": ["OsNAC9"]},
-    )
-    tools, transport = make_tools(
-        tmp_path,
-        {"esearch.fcgi": dropped, "esummary.fcgi": b'{"result":{}}'},
-    )
-
-    result = tools.literature({"action": "pubmed", "query": "OsNAC9 Oryza sativa"})
-
-    assert not result.ok
-    assert result.error_code == "query_degraded"
-    assert "OsNAC9" in (result.error or "")
-    assert "2965687" in (result.error or "")
-    assert result.data["dropped_terms"] == ["OsNAC9"]
-    # The unrelated esummary records were never fetched, let alone presented.
-    assert len(transport.calls) == 1
-
-
 def test_ncbi_fetch_requires_ids(tmp_path: Path) -> None:
     tools, _ = make_tools(tmp_path, {})
     result = tools.ncbi({"action": "fetch", "db": "nuccore"})
@@ -233,19 +209,6 @@ def test_uniprot_and_pdb_urls(tmp_path: Path) -> None:
     method, url, body = transport.calls[1]
     assert method == "POST" and url.endswith("/rcsbsearch/v2/query")
     assert body is not None and b"hemoglobin" in body
-
-
-def test_pubmed_search_combines_esearch_and_esummary(tmp_path: Path) -> None:
-    tools, transport = make_tools(
-        tmp_path,
-        {
-            "esearch.fcgi": b'{"esearchresult":{"idlist":["10","11"]}}',
-            "esummary.fcgi": b'{"result":{"10":{"title":"A"}}}',
-        },
-    )
-    result = tools.literature({"action": "pubmed", "query": "assembly", "limit": 2})
-    assert result.ok and "esummary" in transport.calls[1][1]
-    assert "id=10%2C11" in transport.calls[1][1] or "id=10,11" in transport.calls[1][1]
 
 
 def test_web_fetch_refuses_local_and_non_http_targets(tmp_path: Path) -> None:
@@ -300,19 +263,6 @@ def test_cache_avoids_a_second_request(tmp_path: Path) -> None:
     assert len(transport.calls) == 1
 
 
-def test_papers_is_registered_as_a_read_only_parallel_safe_tool(tmp_path: Path) -> None:
-    tools, _ = make_tools(tmp_path, {})
-    registry = ToolRegistry()
-    tools.register(registry)
-
-    spec = registry.get("papers")
-
-    assert spec.effect.value == "read"
-    assert spec.parallel_safe is True
-    assert registry.get("ncbi").parallel_safe is True
-    assert registry.get("download").parallel_safe is False
-
-
 # -- external text is data: every network read is fenced (§12.1) ---------------
 
 JATS = b"""<?xml version="1.0"?>
@@ -353,9 +303,6 @@ READ_ROUTES: dict[str, bytes] = {
         ("pdb", lambda t: t.pdb({"action": "entry", "pdb_id": "1A2B"})),
         ("kegg", lambda t: t.kegg({"action": "find", "query": "glycolysis"})),
         ("kegg", lambda t: t.kegg({"action": "get", "entries": "hsa00010"})),
-        ("literature", lambda t: t.literature({"action": "pubmed", "query": "assembly"})),
-        ("literature", lambda t: t.literature({"action": "europepmc", "query": "assembly"})),
-        ("literature", lambda t: t.literature({"action": "fulltext", "identifier": "PMC1"})),
         ("web", lambda t: t.web_fetch({"url": "https://example.org/page"})),
     ],
 )
@@ -448,32 +395,3 @@ def test_cache_puts_on_one_key_never_share_a_temporary_file(
     assert len(temporary_names) == 2
     assert len(set(temporary_names)) == 2, temporary_names
     assert cache.get(key) == b"two"
-
-
-def test_a_download_over_the_session_budget_is_refused(tmp_path: Path) -> None:
-    from loom.agent.policy import DiskBudget
-
-    transport = FakeTransport(
-        {
-            "example.org/big": b"x" * (2 * 1024 * 1024),
-            "example.org/small": b"ACGT",
-        }
-    )
-    budget = DiskBudget(download_limit_mb=1)
-    tools = NetworkTools(
-        transport=transport,
-        cache_dir=tmp_path / "cache",
-        workspace=tmp_path / "workspace",
-        min_interval_s=0,
-        disk_budget=budget,
-    )
-
-    refused = tools.download({"url": "https://example.org/big", "path": "big.bin"})
-    assert not refused.ok
-    assert "download budget" in (refused.error or "")
-    assert not (tmp_path / "workspace" / "big.bin").exists()
-    assert budget.download_bytes == 0
-
-    accepted = tools.download({"url": "https://example.org/small", "path": "small.bin"})
-    assert accepted.ok
-    assert budget.download_bytes == 4

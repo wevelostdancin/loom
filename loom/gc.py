@@ -2,7 +2,7 @@
 
 A completed Nextflow run leaves its work directory behind, and that is where a
 deployment disk goes: the evidence a session keeps -- the frozen output hashes,
-the report, the RO-Crate, the corpus, the notebooks and the transcript -- lives
+the report, the RO-Crate, the notebooks and the transcript -- lives
 elsewhere and is never touched here.
 
 Pruning is durable and honest. Every pruned run is recorded in the session

@@ -81,7 +81,9 @@ class NextflowSpec(BaseModel):
 
     #: Both values land in the Nextflow argv: a leading '-' or whitespace
     #: would be parsed as a CLI option instead of a pipeline/revision name.
-    pipeline: str = Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_./-]*$")
+    #: An absolute path is a valid pipeline too: the runner synthesizes a
+    #: local script spec with the script's absolute path.
+    pipeline: str = Field(pattern=r"^(?:/|[A-Za-z0-9_])[A-Za-z0-9_./-]*$")
     revision: str = Field(min_length=1, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_./+-]*$")
     #: Optional per-pipeline Nextflow profile (e.g. "local" for a pipeline
     #: that runs without a container engine). None inherits the deployment

@@ -515,3 +515,12 @@ describe("foldEvents — background jobs (Task 6)", () => {
     expect(fold.jobs).toEqual([]);
   });
 });
+
+describe("legacy journal rows", () => {
+  it("labels a removed Explore corpus_summary row instead of its raw kind", () => {
+    const fold = foldEvents([
+      event(1, "corpus_summary", { text: "Итог сессии: зафиксировано вложений — 1." }),
+    ]);
+    expect(fold.log.some((entry) => entry.text.includes("итог сессии"))).toBe(true);
+  });
+});

@@ -1,7 +1,6 @@
 /** Thin typed wrapper over the Loom HTTP API (same origin, cookie auth). */
 
 import type {
-  AgentMode,
   ArtifactItem,
   AuthMe,
   BatchItem,
@@ -21,16 +20,12 @@ import type {
   PipelineListResponse,
   PipelineMutationResult,
   PipelineRequestInput,
-  PromotionListResponse,
   PipelineRequestResult,
   PilotStatus,
   PauseResult,
   RewindResult,
   SteerResult,
   SessionDetail,
-  SessionEntitiesResponse,
-  SessionFactsResponse,
-  SessionTopicView,
   DataListing,
   DataRoot,
   SessionListResponse,
@@ -56,10 +51,6 @@ import type {
   UploadResult,
   TaskAcceptance,
   TodosResponse,
-  TopicCreateInput,
-  TopicEntitiesResponse,
-  TopicListResponse,
-  TopicView,
   Verdict,
 } from "./types";
 
@@ -193,7 +184,6 @@ export const api = {
     task_text?: string;
     analysis_yaml?: string;
     mode?: "reproduce" | "explore";
-    agent_mode?: AgentMode;
     data_dir?: string;
   }) =>
     request<{ session_id: string }>("/sessions", {
@@ -207,7 +197,6 @@ export const api = {
       task_text?: string;
       analysis_yaml?: string;
       mode?: "reproduce" | "explore";
-      agent_mode?: AgentMode;
       data_dir?: string;
     },
   ) =>
@@ -393,53 +382,6 @@ export const api = {
     request<{ deleted: string; trash: string }>("/skills/" + encodeURIComponent(name), {
       method: "DELETE",
     }),
-
-  // -- research corpus and topics (spec §4.1) -----------------------------
-
-  topics: () => request<TopicListResponse>("/corpus/topics"),
-
-  createTopic: (body: TopicCreateInput) =>
-    request<TopicView>("/corpus/topics", { method: "POST", body: JSON.stringify(body) }),
-
-  /** The accumulated corpus of a topic; `kind` narrows it to one entity kind. */
-  topicEntities: (id: string, kind?: string) =>
-    request<TopicEntitiesResponse>(
-      `/corpus/topics/${encodeURIComponent(id)}/entities${query({ kind })}`,
-    ),
-
-  /**
-   * The corpus a session wrote, for a session that has no topic: the Explore
-   * panes show it instead of an empty "not linked to a topic" state.
-   */
-  sessionEntities: (id: string, kind?: string) =>
-    request<SessionEntitiesResponse>(
-      `/sessions/${encodeURIComponent(id)}/corpus${query({ kind })}`,
-    ),
-
-  /** Point a session at a research topic (an append-only session fact). */
-  attachTopic: (id: string, topicId: string) =>
-    request<SessionTopicView>(`/sessions/${encodeURIComponent(id)}/topic`, {
-      method: "POST",
-      body: JSON.stringify({ topic_id: topicId }),
-    }),
-
-  sessionFacts: (id: string) =>
-    request<SessionFactsResponse>(`/sessions/${encodeURIComponent(id)}/facts`),
-
-  /** Promotions of one session waiting for a human decision. */
-  promotions: (sessionId: string, status = "pending") =>
-    request<PromotionListResponse>(`/corpus/promotions${query({ session_id: sessionId, status })}`),
-
-  /** Approve one promotion: writes the skill/manifest and its provenance. */
-  approvePromotion: (proposalId: string) =>
-    request<{ proposal_id: string; status: string; target: string; target_path: string }>(
-      `/corpus/promote/${encodeURIComponent(proposalId)}/approve`,
-      { method: "POST" },
-    ),
-
-  /** The rendered research report of an Explore session (markdown text). */
-  researchReport: (id: string) =>
-    request<string>(`/sessions/${encodeURIComponent(id)}/report/research`),
 
   // -- goal / todos (Task 6) ---------------------------------------------
 

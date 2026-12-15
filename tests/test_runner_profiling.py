@@ -16,12 +16,11 @@ def write_pair(root: Path, sample: str = "S1", reads: int = 600) -> None:
         (root / f"{sample}_R{mate}.fastq.gz").write_bytes(gzip.compress(text.encode("utf-8")))
 
 
-def make_service(tmp_path: Path, *, profiling: bool = True, agent_mode: str = "auto"):
+def make_service(tmp_path: Path, *, profiling: bool = True):
     config = LoomConfig(
         db_path=str(tmp_path / "loom.db"),
         artifact_root=str(tmp_path / "runs"),
         agent_profiling=profiling,
-        agent_mode=agent_mode,
     )
     store = SessionStore(config.db_path)
     service = SessionRunnerService(store, config)
@@ -38,8 +37,9 @@ def seed_session(store: SessionStore, tmp_path: Path, agent_mode: str = "auto") 
         task_text="wgs full cycle",
         data_dir=str(data),
         mode="explore",
-        agent_mode=agent_mode,
     )
+    if agent_mode == "manual":
+        store.set_fact("s1", "hitl_profile", {"profile": "manual"})
     return str(data)
 
 
@@ -94,7 +94,7 @@ def test_the_profile_report_is_not_a_gate(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_auto_mode_does_not_pause(tmp_path: Path, monkeypatch) -> None:
-    _, store, service = make_service(tmp_path, agent_mode="auto")
+    _, store, service = make_service(tmp_path)
     seed_session(store, tmp_path)
 
     def boom(*args, **kwargs):

@@ -1034,13 +1034,7 @@ class OrchestrationMixin(_RunnerBase):
         self.store.set_fact(session_id, "agent_state", stored)
 
     def _stop_session(self, session_id: str, status: str) -> None:
-        """Record the §8.4 summary and write the status the drive stops at.
-
-        Every stop of a drive -- terminal (done/failed/cancelled/refused) or
-        parked for a human (waiting_hitl/paused) -- goes through here, so the
-        closing summary can never be kept by one path and lost by another.
-        """
-        self._record_attachment_summary(session_id)
+        """Write the status the drive stops at."""
         self.store.update_status(session_id, status)
 
     def _pause_for_runtime(self, session_id: str) -> None:

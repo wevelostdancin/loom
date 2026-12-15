@@ -54,18 +54,6 @@ from loom.agent import goals
 from loom.agent.skills_service import SkillError, SkillsService
 from loom.core.config import LoomConfig
 from loom.core.hitl import interaction_type_of
-from loom.corpus import topics as corpus_topics
-from loom.corpus.models import ENTITY_MODELS
-from loom.corpus.promote import (
-    PromoteError,
-    PromoteNotFound,
-    PromoteStateError,
-    approve_proposal,
-    get_proposal,
-    list_proposals,
-)
-from loom.corpus.service import list_entities
-from loom.corpus.store import SqliteCorpusStore
 from loom.events import format_sse
 from loom.explore.models import (
     DataProfile,
@@ -77,7 +65,7 @@ from loom.intake.roots import validate_analysis_inputs, validate_data_dir
 from loom.llm.cost import detect_provider
 from loom.llm.settings import LlmSettings, load_llm_settings, mask_key, save_llm_settings
 from loom.provenance.artifacts import ArtifactStore, LocalStore
-from loom.provenance.report_sections import render_explore_report, render_research_report
+from loom.provenance.report_sections import render_explore_report
 from loom.queue.batch import (
     batch_items as list_batch_items,
 )
@@ -107,7 +95,7 @@ from loom.server.auth import (
     verify_login_cookie,
 )
 from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
-from loom.server.runner_service import STEERABLE_STATUSES, SessionRunnerService, _agent_mode_of
+from loom.server.runner_service import STEERABLE_STATUSES, SessionRunnerService
 from loom.server.skill_models import (
     SkillCreateRequest,
     SkillDetail,
@@ -489,8 +477,8 @@ class TaskRequest(BaseModel):
 
     mode is the pilot trust contract, not a UI hint: reproduce requires an
     explicit pipeline in analysis.yaml and may carry an authoritative verdict;
-    explore is explicitly non-authoritative, and the selector pipeline is
-    confirmed by a human before compute is spent.
+    explore is explicitly non-authoritative; the agent's plan is recorded and
+    gated by the HITL preset.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -498,10 +486,6 @@ class TaskRequest(BaseModel):
     task_text: str | None = None
     analysis_yaml: str | None = None
     mode: Literal["reproduce", "explore"] = "explore"
-    #: How the agent runs the task (docs/agent-auto.md §4): auto runs to the
-    #: end, explore keeps the human in front of the pipeline choice. Omitted
-    #: keeps the deployment default.
-    agent_mode: Literal["auto", "explore"] | None = None
     #: Folder picked from a configured data root (never a free-form host path).
     data_dir: str | None = None
 
@@ -553,10 +537,9 @@ class HitlToggleRequest(BaseModel):
 
 
 class HitlToggleResponse(BaseModel):
-    """The session after the switch: the run mode plus its HITL preset."""
+    """The session after the switch: its HITL preset."""
 
     session_id: str
-    agent_mode: str
     hitl_profile: str
 
 
@@ -791,113 +774,6 @@ class BatchCancelResponse(BaseModel):
 
     batch_id: str
     cancelled: int
-
-
-class TopicCreateRequest(BaseModel):
-    """Create a research topic (spec §4.1): its title and the question it asks."""
-
-    title: str = Field(min_length=1, max_length=200)
-    question: str = ""
-
-
-class TopicView(BaseModel):
-    """One research topic."""
-
-    id: str
-    title: str
-    question: str
-    created_at: str
-
-
-class TopicCounts(BaseModel):
-    """Accumulated corpus of a topic by kind (spec §4.1 home counters)."""
-
-    papers: int = 0
-    claims: int = 0
-    algorithms: int = 0
-    hypotheses: int = 0
-
-
-class TopicSummary(TopicView):
-    """A topic with its counters, as the Explore home lists it."""
-
-    counts: TopicCounts
-
-
-class TopicListResponse(BaseModel):
-    """Every topic, oldest first."""
-
-    topics: list[TopicSummary]
-
-
-class SessionTopicRequest(BaseModel):
-    """Attach a session to a research topic."""
-
-    topic_id: str = Field(min_length=1)
-
-
-class SessionTopicView(BaseModel):
-    """The session→topic link that was stored."""
-
-    session_id: str
-    topic_id: str
-
-
-class CorpusEntityView(BaseModel):
-    """One corpus entity as the API returns it."""
-
-    id: str
-    kind: str
-    topic_id: str | None = None
-    session_id: str | None = None
-    created_at: str
-    payload: dict[str, Any]
-
-
-class TopicEntitiesResponse(BaseModel):
-    """The accumulated corpus of one topic."""
-
-    topic_id: str
-    entities: list[CorpusEntityView]
-
-
-class SessionEntitiesResponse(BaseModel):
-    """The corpus one session attached: the session panel's research memory."""
-
-    session_id: str
-    entities: list[CorpusEntityView]
-
-
-class PromotionView(BaseModel):
-    """One promotion proposal as the approval queue shows it."""
-
-    proposal_id: str
-    algorithm_id: str
-    session_id: str | None = None
-    target: str
-    status: str
-    name: str
-    target_path: str
-    created_at: str
-    approved_at: str | None = None
-    approved_by: str | None = None
-    payload: dict[str, Any] = Field(default_factory=dict)
-
-
-class PromotionListResponse(BaseModel):
-    """Pending promotions of one session (the human decision queue)."""
-
-    items: list[PromotionView]
-
-
-class PromoteApproveResponse(BaseModel):
-    """The file a human approval created, and the chain it certifies (spec §11)."""
-
-    proposal_id: str
-    status: str
-    target: str
-    target_path: str
-    provenance: dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
@@ -2199,7 +2075,6 @@ def create_app(
             data_dir=data_dir,
             actor=app.state.config.actor,
             pipeline_name=pipeline_name,
-            agent_mode=request.agent_mode or app.state.config.agent_mode,
         )
         app.state.store.add_audit(
             app.state.config.actor,
@@ -2223,10 +2098,6 @@ def create_app(
         # The mode is fixed at creation: a client cannot turn a reproduce run
         # into an exploratory one (or vice versa) after the fact.
         session_mode = session.get("mode") or "explore"
-        if request.agent_mode is not None:
-            # The SPA creates and submits in one round trip; the run mode it
-            # names applies while the session has not started yet.
-            app.state.store.set_agent_mode(session_id, request.agent_mode)
         selected_dir: str | None = None
         if request.data_dir is not None:
             selected_dir = _validated_data_dir(app.state.config, request.data_dir)
@@ -2447,23 +2318,12 @@ def create_app(
         dependencies=secure,
     )
     async def set_hitl_profile(session_id: str, request: HitlToggleRequest) -> HitlToggleResponse:
-        """Switch the HITL preset of an Auto session (spec §3.2).
+        """Switch the HITL preset of a session (spec §3.2).
 
         The fact is written immediately and a running drive reads it at every
-        step boundary, so the switch applies from the next step. Explore runs
-        the free preset by definition: there is nothing to toggle, so the call
-        is refused instead of silently ignored.
+        step boundary, so the switch applies from the next step.
         """
-        session = _get_session(app, session_id)
-        agent_mode = _agent_mode_of(session)
-        if agent_mode == "explore":
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "explore sessions run the free HITL profile; "
-                    "the toggle applies to Auto sessions"
-                ),
-            )
+        _get_session(app, session_id)
         app.state.store.set_fact(session_id, "hitl_profile", {"profile": request.profile})
         app.state.store.add_audit(
             app.state.config.actor,
@@ -2473,7 +2333,6 @@ def create_app(
         )
         return HitlToggleResponse(
             session_id=session_id,
-            agent_mode=agent_mode,
             hitl_profile=request.profile,
         )
 
@@ -2949,38 +2808,6 @@ def create_app(
         )
         return Response(content=text, media_type="text/markdown")
 
-    @app.get("/sessions/{session_id}/report/research", dependencies=secure)
-    async def get_research_report(session_id: str) -> Response:
-        """Render the Explore research report from the session's corpus (§10).
-
-        Every statement comes from a typed corpus entity, so the report cites
-        only what the session attached. 404 until at least one entity exists:
-        an empty report would look like a finished literature review.
-        """
-        session = _get_session(app, session_id)
-        corpus = SqliteCorpusStore(app.state.store).by_session(session_id)
-        if not corpus:
-            raise HTTPException(
-                status_code=404,
-                detail="this session has no corpus entities yet",
-            )
-        artifacts = [
-            {
-                "path": entity.payload.get("artifact_path"),
-                "sha256": entity.payload.get("sha256"),
-            }
-            for entity in corpus
-            if entity.kind == "algorithm"
-        ]
-        text = render_research_report(
-            session_id=session_id,
-            question=str(session.get("task_text") or ""),
-            corpus=corpus,
-            artifacts=artifacts,
-            journal_steps=app.state.store.decisions(session_id),
-        )
-        return Response(content=text, media_type="text/markdown")
-
     @app.get("/support/matrix", dependencies=secure)
     async def get_support_matrix(status: str | None = None) -> dict[str, Any]:
         """Validated/experimental (pipeline, organism pack, data kind) rows.
@@ -2994,178 +2821,6 @@ def create_app(
                 status_code=422, detail="status must be 'experimental' or 'validated'"
             )
         return {"items": app.state.store.list_validations(status=status)}
-
-    # -- research topics (spec §4.1) -----------------------------------------
-
-    @app.post("/corpus/topics", response_model=TopicView, status_code=201, dependencies=secure)
-    async def create_research_topic(request: TopicCreateRequest) -> TopicView:
-        """Create a research topic: the shell around a series of sessions."""
-        try:
-            topic = corpus_topics.create_topic(app.state.store, request.title, request.question)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return TopicView(
-            id=topic.id,
-            title=topic.title,
-            question=topic.question,
-            created_at=topic.created_at,
-        )
-
-    @app.get("/corpus/topics", response_model=TopicListResponse, dependencies=secure)
-    async def list_research_topics() -> TopicListResponse:
-        """Topics with the accumulated corpus counters the Explore home shows."""
-        return TopicListResponse(
-            topics=[
-                TopicSummary.model_validate(item)
-                for item in corpus_topics.list_topics(app.state.store)
-            ]
-        )
-
-    @app.get(
-        "/corpus/topics/{topic_id}/entities",
-        response_model=TopicEntitiesResponse,
-        dependencies=secure,
-    )
-    async def list_topic_entities(topic_id: str, kind: str | None = None) -> TopicEntitiesResponse:
-        """Union of the corpora of the topic's sessions and its own attachments."""
-        store = app.state.store
-        if corpus_topics.get_topic(store, topic_id) is None:
-            raise HTTPException(status_code=404, detail=f"unknown topic: {topic_id}")
-        if kind is not None and kind not in ENTITY_MODELS:
-            raise HTTPException(status_code=422, detail=f"unknown corpus kind: {kind}")
-        entities = corpus_topics.topic_corpus(SqliteCorpusStore(store), store, topic_id)
-        return TopicEntitiesResponse(
-            topic_id=topic_id,
-            entities=[
-                CorpusEntityView(
-                    id=entity.id,
-                    kind=entity.kind,
-                    topic_id=entity.topic_id,
-                    session_id=entity.session_id,
-                    created_at=entity.created_at,
-                    payload=entity.payload,
-                )
-                for entity in entities
-                if kind is None or entity.kind == kind
-            ],
-        )
-
-    @app.get(
-        "/sessions/{session_id}/corpus",
-        response_model=SessionEntitiesResponse,
-        dependencies=secure,
-    )
-    async def list_session_corpus(
-        session_id: str, kind: str | None = None
-    ) -> SessionEntitiesResponse:
-        """The research memory of one session: what it already attached, newest last.
-
-        The Explore panel renders this instead of the topic union: a session's
-        own corpus is what its report cites (§8.1), and a kind filter is the
-        same one the topic view accepts.
-        """
-        _get_session(app, session_id)
-        if kind is not None and kind not in ENTITY_MODELS:
-            raise HTTPException(status_code=422, detail=f"unknown corpus kind: {kind}")
-        entities = list_entities(app.state.store, session_id=session_id, kind=kind)
-        return SessionEntitiesResponse(
-            session_id=session_id,
-            entities=[
-                CorpusEntityView(
-                    id=entity["id"],
-                    kind=entity["kind"],
-                    topic_id=entity["topic_id"],
-                    session_id=entity["session_id"],
-                    created_at=entity["created_at"],
-                    payload=entity["payload"],
-                )
-                for entity in entities
-            ],
-        )
-
-    @app.post(
-        "/sessions/{session_id}/topic",
-        response_model=SessionTopicView,
-        dependencies=secure,
-    )
-    async def attach_session_topic(
-        session_id: str, request: SessionTopicRequest
-    ) -> SessionTopicView:
-        """Point a session at a research topic (an append-only session fact)."""
-        _get_session(app, session_id)
-        try:
-            corpus_topics.set_session_topic(app.state.store, session_id, request.topic_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return SessionTopicView(session_id=session_id, topic_id=request.topic_id)
-
-    # -- promotion: the one mandatory human decision of the loop (§11) --------
-
-    @app.get(
-        "/corpus/promotions",
-        response_model=PromotionListResponse,
-        dependencies=secure,
-    )
-    async def list_corpus_promotions(
-        session_id: str | None = None,
-        status: str | None = "pending",
-    ) -> PromotionListResponse:
-        """The promotions waiting for a human, for one session by default.
-
-        The agent's promote tool only proposes; this is the queue the session
-        panel renders so the human decides from the research screen instead of
-        calling the approval endpoint by hand.
-        """
-        rows = list_proposals(app.state.store, session_id=session_id, status=status or None)
-        return PromotionListResponse(items=[PromotionView(**row.as_dict()) for row in rows])
-
-    @app.post(
-        "/corpus/promote/{proposal_id}/approve",
-        response_model=PromoteApproveResponse,
-        dependencies=secure,
-    )
-    async def approve_corpus_promotion(proposal_id: str) -> PromoteApproveResponse:
-        """Approve a pending promotion: write the skill/manifest and its provenance.
-
-        The agent's ``promote`` tool only proposes. This endpoint is the human
-        gate: it writes the target file and one ``promote.approve`` audit event
-        naming the algorithm, its sha256, the experiment notes it produced, the
-        session/step and who approved it when. An unapproved algorithm is never
-        removed from the corpus.
-        """
-        # The promoted code may live in the artifact store or in the session's
-        # workspace; the approval may read those two roots and nothing else.
-        promotion = get_proposal(app.state.store, proposal_id)
-        workspace = (
-            Path(app.state.config.artifact_root) / promotion.session_id / "workspace"
-            if promotion is not None and promotion.session_id
-            else None
-        )
-        artifact_roots: tuple[str | Path, ...] = (
-            (app.state.config.artifact_root,)
-            if workspace is None
-            else (app.state.config.artifact_root, workspace)
-        )
-        try:
-            result = approve_proposal(
-                app.state.store,
-                proposal_id,
-                actor=app.state.config.actor,
-                skills_root=app.state.config.skills_path,
-                registry_root=app.state.config.registry_path,
-                artifact_roots=artifact_roots,
-            )
-        except PromoteNotFound as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except PromoteStateError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except PromoteError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except OSError as exc:
-            raise HTTPException(
-                status_code=503, detail=f"promotion target is not writable: {exc}"
-            ) from exc
-        return PromoteApproveResponse(**result)
 
     # Registered last: the SPA fallback must only see paths the API did not
     # claim, otherwise an unknown /sessions/... would answer HTML.

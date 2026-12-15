@@ -326,7 +326,6 @@ def healing_session(
         artifact_root=str(tmp_path / "runs"),
         data_roots=[str(data)],
         nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
-        explore_requires_pipeline_approval=False,
     )
     store = SessionStore(config.db_path)
     service = SessionRunnerService(
@@ -570,7 +569,6 @@ class TestHealingSession:
             artifact_root=str(tmp_path / "runs"),
             data_roots=[str(data)],
             nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
-            explore_requires_pipeline_approval=False,
         )
         store = SessionStore(config.db_path)
         llm = FakeLLM([AIMessage(content="<solution>done</solution>")])

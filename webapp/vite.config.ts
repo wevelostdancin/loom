@@ -14,7 +14,6 @@ export default defineConfig({
     proxy: Object.fromEntries(
       [
         "/sessions",
-        "/corpus",
         "/batch",
         "/batches",
         "/pipelines",

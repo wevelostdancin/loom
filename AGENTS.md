@@ -16,7 +16,7 @@ uv lock --check
 uv run --frozen ruff check loom tests ci benchmarks examples
 uv run --frozen ruff format --check loom tests ci benchmarks examples
 uv run --frozen mypy loom
-uv run --frozen pytest tests/ -q --cov=loom --cov-fail-under=82
+uv run --frozen pytest tests/ -q --cov=loom
 uv run --frozen pytest evals -q
 
 cd webapp

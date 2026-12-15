@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 import loom.server.api as api_module
 from loom.agent.loop import ModelDecision
-from loom.agent.transcript import CORPUS_SUMMARY_PREFIX, TranscriptStore
+from loom.agent.transcript import TranscriptStore
 from loom.core.config import LoomConfig
 from loom.server.api import create_app
 
@@ -72,7 +72,6 @@ def test_a_message_during_the_drive_is_queued_and_delivered_at_the_next_step(
         source="test",
         task_text="привет",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     store.update_status("s2", "running")
@@ -112,13 +111,7 @@ def test_a_message_during_the_drive_is_queued_and_delivered_at_the_next_step(
     assert store.get_session("s2")["status"] == "done"
 
     entries = TranscriptStore(store).load("s2")
-    assert [
-        (entry.role, entry.content)
-        for entry in entries
-        if not entry.content.startswith(CORPUS_SUMMARY_PREFIX)
-    ] == [("user", "считай только R1")]
-    # §8.4: the close appended what the session attached as the last row.
-    assert entries[-1].content.startswith(CORPUS_SUMMARY_PREFIX)
+    assert [(entry.role, entry.content) for entry in entries] == [("user", "считай только R1")]
     # The queue drained at the step boundary: nothing waits for the next one.
     assert store.get_fact("s2", "steer_queue")["messages"] == []
 
@@ -131,7 +124,6 @@ def test_steer_publishes_the_operator_message_on_the_journal(client: TestClient)
         source="test",
         task_text="привет",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     store.update_status("s3", "running")
@@ -155,7 +147,6 @@ def test_a_follow_up_turn_publishes_the_operator_message(
         source="test",
         task_text="привет",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     store.update_status("s4", "done")
@@ -194,7 +185,6 @@ def test_queue_message_publishes_the_operator_turn_before_the_append(
         source="test",
         task_text="привет",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     store.update_status("s6", "running")
@@ -228,7 +218,6 @@ def test_a_steer_during_the_last_model_call_lands_before_done(
         source="test",
         task_text="привет",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     store.update_status("s7", "running")

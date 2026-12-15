@@ -427,6 +427,7 @@ class ManifestMixin(_RunnerBase):
             nextflow=dataclasses.replace(
                 self.config.nextflow,
                 run_timeout_s=self.config.run_timeout_seconds,
+                pre_command_timeout_s=self.config.pre_command_timeout_s,
             ),
         )
 

@@ -68,13 +68,12 @@ jobs:
 
       - name: Tests (pytest + coverage gate)
         # Coverage is measured on the agent core + API (branch coverage).
-        # Measured baseline with the locked toolchain is ~83.5%; the gate
-        # leaves room for platform-specific skips on Linux CI. Raise it only
-        # together with new tests.
+        # The gate itself lives in pyproject.toml ([tool.coverage.report]
+        # fail_under); measured baseline with the locked toolchain is ~83.5%.
+        # Raise it only together with new tests.
         run: |
           uv run --frozen pytest tests/ -q \
-            --cov=loom --cov-report=term-missing --cov-report=xml \
-            --cov-fail-under=82
+            --cov=loom --cov-report=term-missing --cov-report=xml
 
       - name: Upload coverage
         if: matrix.python-version == '3.11'

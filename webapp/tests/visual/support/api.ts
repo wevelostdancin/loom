@@ -18,7 +18,6 @@ import type {
   ArtifactItem,
   BatchItem,
   BatchSummary,
-  CorpusEntity,
   CostSummary,
   DataRoot,
   Pending,
@@ -26,17 +25,12 @@ import type {
   SessionDetail,
   SessionEvent,
   SessionSummary,
-  TopicSummary,
 } from "../../../src/api/types";
 
 export const DONE_ID = "demo-done-0001";
 export const WAIT_ID = "demo-wait-0002";
 /** A conversation (no plan, no report) — only scenes that opt in get it. */
 export const CHAT_ID = "demo-chat-0005";
-/** An Explore session (research panes, research report) — opt-in like the chat. */
-export const EXPLORE_ID = "demo-explore-0006";
-/** An Explore session without a topic: its panes read the session's own corpus. */
-export const EXPLORE_NO_TOPIC_ID = "demo-explore-0007";
 
 const CONVERSATION: SessionSummary = {
   session_id: CHAT_ID,
@@ -49,43 +43,6 @@ const CONVERSATION: SessionSummary = {
   pending_type: null,
   has_report: false,
   mode: "explore",
-  agent_mode: "auto",
-  hitl_profile: "smart",
-  actor: "pilot",
-  pipeline_name: null,
-  data_dir: null,
-};
-
-const EXPLORE_SESSION: SessionSummary = {
-  session_id: EXPLORE_ID,
-  status: "done",
-  source: "interactive",
-  batch_id: null,
-  task_text: "Собрать корпус по солевому стрессу риса",
-  created_at: "2026-10-18T09:30:00Z",
-  updated_at: "2026-10-18T12:10:00Z",
-  pending_type: null,
-  has_report: false,
-  mode: "explore",
-  agent_mode: "explore",
-  hitl_profile: "smart",
-  actor: "pilot",
-  pipeline_name: null,
-  data_dir: "/data/rice",
-};
-
-const EXPLORE_NO_TOPIC: SessionSummary = {
-  session_id: EXPLORE_NO_TOPIC_ID,
-  status: "done",
-  source: "interactive",
-  batch_id: null,
-  task_text: "Проверить гипотезу без темы",
-  created_at: "2026-10-18T09:30:00Z",
-  updated_at: "2026-10-18T10:10:00Z",
-  pending_type: null,
-  has_report: false,
-  mode: "explore",
-  agent_mode: "explore",
   hitl_profile: "smart",
   actor: "pilot",
   pipeline_name: null,
@@ -96,7 +53,6 @@ const read = (name: string): string =>
   readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
 
 const REPORT = read("report.md");
-const RESEARCH_REPORT = read("research-report.md");
 /** Fixture shapes mirror `src/api/types.ts`; the JSON is data, not a contract. */
 const data = JSON.parse(read("data.json")) as {
   sessions: SessionSummary[];
@@ -107,8 +63,6 @@ const data = JSON.parse(read("data.json")) as {
   pipelines: PipelineSummary[];
   batches: BatchSummary[];
   batchItems: BatchItem[];
-  topics: TopicSummary[];
-  corpus: Record<string, CorpusEntity[]>;
 };
 /** Skills are small enough to inline: no fixture file is needed. */
 const SKILLS = [
@@ -218,7 +172,7 @@ const TODOS = {
  * be exactly that).
  */
 const API_PATH =
-  /^\/(auth|sessions|corpus|pipelines|batches|batch|settings|health|ready|metrics|skills|inbox|export|uploads|data|pilot|events|system)\b/;
+  /^\/(auth|sessions|pipelines|batches|batch|settings|health|ready|metrics|skills|inbox|export|uploads|data|pilot|events|system)\b/;
 
 const BATCH_ID = data.batches[0]?.batch_id ?? "batch-7f21";
 
@@ -227,16 +181,6 @@ let pendingOverride: Pending | null = null;
 
 /** Journal events carry a fixed timestamp so the log column is deterministic. */
 function events(sessionId: string): SessionEvent[] {
-  if (sessionId === EXPLORE_ID) {
-    return [
-      { seq: 1, kind: "agent_step", payload: { tool: "read_article", outcome: "ok" } },
-      { seq: 2, kind: "agent_step", payload: { tool: "corpus_add", outcome: "ok" } },
-      { seq: 3, kind: "done", payload: { status: "done", analysis: false } },
-    ].map((event) => ({
-      ...event,
-      created_at: `2026-10-18T12:0${event.seq}:00Z`,
-    })) as SessionEvent[];
-  }
   if (sessionId === CHAT_ID) {
     return [
       { seq: 1, kind: "assistant", payload: { text: "Привет!" } },
@@ -255,22 +199,6 @@ function events(sessionId: string): SessionEvent[] {
 function artifacts(sessionId: string): ArtifactItem[] {
   // A conversation produces no run artifacts, so it has no report to download.
   if (sessionId === CHAT_ID) return [];
-  if (sessionId === EXPLORE_ID) {
-    return [
-      {
-        kind: "metrics",
-        key: `runs/${sessionId}/metrics.json`,
-        exists: true,
-        size: 1_024,
-      },
-      {
-        kind: "script",
-        key: `runs/${sessionId}/scripts/deseq_salt.py`,
-        exists: true,
-        size: 4_096,
-      },
-    ];
-  }
   return [
     { kind: "report", key: `runs/${sessionId}/report.md`, exists: true, size: 2_048 },
     { kind: "verdict", key: `runs/${sessionId}/verdict.json`, exists: true, size: 512 },
@@ -321,10 +249,6 @@ export async function stubApi(
     status?: SessionDetail["session"]["status"];
     /** Adds a finished conversation (no plan, no report) to the fixtures. */
     conversation?: boolean;
-    /** Adds a finished Explore session (research panes) to the fixtures. */
-    explore?: boolean;
-    /** Adds an Explore session without a topic (session corpus fallback). */
-    exploreNoTopic?: boolean;
     /** How many data roots the pilot reports (the welcome status and picker). */
     dataRoots?: number;
     /** Replace the pending gate of WAIT_ID with an irreversible effect approval. */
@@ -358,11 +282,7 @@ export async function stubApi(
   // composer loses the steer channel. `POST pause|resume` moves it, as the
   // server does.
   let driveStatus = options.status;
-  const extra = [
-    ...(options.conversation ? [CONVERSATION] : []),
-    ...(options.explore ? [EXPLORE_SESSION] : []),
-    ...(options.exploreNoTopic ? [EXPLORE_NO_TOPIC] : []),
-  ];
+  const extra = [...(options.conversation ? [CONVERSATION] : [])];
   const json = (route: Route, body: unknown, status = 200): Promise<void> =>
     route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
 
@@ -591,26 +511,8 @@ export async function stubApi(
       return json(route, { batch_id: BATCH_ID, cancelled: 1 });
     }
 
-    if (pathname === "/corpus/topics") return json(route, { topics: data.topics });
-    if (pathname === "/corpus/promotions") {
-      // The approval queue of the Explore session panel: no proposals in scenes.
-      return json(route, { items: [] });
-    }
-    const corpus = /^\/corpus\/topics\/([^/]+)\/entities$/.exec(pathname);
-    if (corpus) {
-      const topicId = decodeURIComponent(corpus[1] ?? "");
-      const kind = new URL(route.request().url()).searchParams.get("kind");
-      const entities = (data.corpus[topicId] ?? []).filter(
-        (entity) => !kind || entity.kind === kind,
-      );
-      return json(route, { topic_id: topicId, entities });
-    }
-
     // Two-segment session routes the leaf regex below cannot see.
     if (pathname.endsWith("/goal/close")) return json(route, { phase: "complete" });
-    if (pathname.endsWith("/report/research")) {
-      return route.fulfill({ status: 200, contentType: "text/markdown", body: RESEARCH_REPORT });
-    }
 
     if (sessionId && !summaryOf(sessionId, extra)) {
       unhandled.push(`${method} ${pathname} (unknown session)`);
@@ -684,39 +586,10 @@ export async function stubApi(
         case "rewind":
           driveStatus = "running";
           return json(route, { status: "running" });
-        case "corpus": {
-          // A session without a topic reads its own corpus (spec §4.2). The
-          // fixtures only hold topic corpora, so the session view flattens them
-          // and keeps the rows this session wrote.
-          const kind = new URL(route.request().url()).searchParams.get("kind");
-          const entities = Object.values(data.corpus)
-            .flat()
-            .filter((entity) => entity.session_id === sessionId && (!kind || entity.kind === kind));
-          return json(route, { session_id: sessionId, entities });
-        }
-        case "facts":
-          return json(route, {
-            session_id: sessionId,
-            facts:
-              sessionId === EXPLORE_ID
-                ? {
-                    topic_id: "topic-1",
-                    hitl_profile: "smart",
-                    critic_review: { reviewed: true },
-                  }
-                : { hitl_profile: "smart" },
-            // EXPLORE_NO_TOPIC_ID intentionally has no topic_id: its panes must
-            // fall back to GET /sessions/{id}/corpus.
-          });
-        case "topic": {
-          const body = (route.request().postDataJSON() ?? {}) as { topic_id?: string };
-          return json(route, { session_id: sessionId, topic_id: body.topic_id ?? "topic-1" });
-        }
         case "hitl": {
           // The toggle mid-session (spec §3.2): the server echoes the new fact.
           const body = (route.request().postDataJSON() ?? {}) as { profile?: string };
           return json(route, {
-            agent_mode: summaryOf(sessionId, extra)?.agent_mode ?? "auto",
             hitl_profile: body.profile === "manual" ? "manual" : "smart",
           });
         }

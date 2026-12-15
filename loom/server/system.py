@@ -89,7 +89,6 @@ def build_system_router(
             "actor": _actor(config),
             "api_token_set": config.api_token is not None,
             "data_roots": [entry.as_dict() for entry in configured_roots(config)],
-            "explore_requires_pipeline_approval": config.explore_requires_pipeline_approval,
             "sandbox": {
                 "enabled": config.sandbox_enabled,
                 "allow_shell": config.sandbox_allow_shell,

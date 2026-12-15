@@ -26,8 +26,19 @@ UPDATE_SCRIPT = REPO_ROOT / "scripts" / "update.sh"
 
 
 def _git(cwd: Path, *args: str) -> str:
-    """Run one git command and return its trimmed stdout."""
-    completed = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
+    """Run one git command and return its trimmed stdout.
+
+    The throwaway repositories must not see the operator's global commit hooks:
+    a hook that enforces this project's commit contract rejects the fixture's
+    ``init`` commit before the test even starts.
+    """
+    completed = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
     return completed.stdout.strip()
 
 

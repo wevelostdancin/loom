@@ -154,12 +154,10 @@ def test_read_only_tools_are_parallel_safe_but_mutating_ones_are_not(
     WorkspaceFiles(tmp_path).register(registry)
 
     for name in (
-        "papers",
         "ncbi",
         "uniprot",
         "ensembl",
         "pdb",
-        "literature",
         "kegg",
         "web_fetch",
     ):

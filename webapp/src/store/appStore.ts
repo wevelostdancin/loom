@@ -11,7 +11,6 @@ import { useRef, useSyncExternalStore } from "react";
 
 import { ApiError, api, type SessionQuery } from "../api/client";
 import type {
-  AgentMode,
   ArtifactItem,
   AuthMe,
   CostSummary,
@@ -32,7 +31,6 @@ import type {
   TodoItem,
 } from "../api/types";
 import { appendDraft, getDraft, resetDraft } from "../lib/draft";
-import { agentModeRequest, tabForSession } from "../lib/mode";
 import { MIN_PASSWORD_LENGTH } from "../lib/password";
 import { foldJournal, settlesDraft, type FoldResult, type LiveFold } from "../lib/events";
 import { streamSession } from "../lib/sse";
@@ -420,17 +418,16 @@ function safeDecode(value: string): string {
   }
 }
 
+const HASH_TABS: TabKey[] = ["transcript", "report", "cost", "artifacts", "journal"];
+
 function parseHash(): { sessionId: string | null; tab: TabKey } {
-  const match =
-    /^#\/s\/([^/?#]+)(?:\/(transcript|report|cost|corpus|hypotheses|artifacts|journal))?(?:\?node=[^&]+)?/.exec(
-      window.location.hash,
-    );
+  const match = /^#\/s\/([^/?#]+)(?:\/([^/?#]+))?(?:\?node=[^&]+)?/.exec(window.location.hash);
   if (!match) return { sessionId: null, tab: "transcript" };
-  return {
-    sessionId: safeDecode(match[1] ?? ""),
-    // A legacy `graph` deep link (and any `?node=` tail) opens the transcript.
-    tab: (match[2] as TabKey | undefined) ?? "transcript",
-  };
+  const raw = match[2];
+  // A legacy tab (a removed research pane, `graph`) opens the transcript
+  // instead of dropping the deep link to the session.
+  const tab = HASH_TABS.find((item) => item === raw) ?? "transcript";
+  return { sessionId: safeDecode(match[1] ?? ""), tab };
 }
 
 function writeHash(sessionId: string | null, tab: TabKey): void {
@@ -909,11 +906,7 @@ export const actions = {
       // gate journaled in between must not be demoted by it.
       liveFold = foldJournal(events, detail.pending, detail.last_seq);
       const fold = liveFold.fold;
-      // The session decides which panes exist (spec §4.2): a tab carried over
-      // from the previous session — the cost view of an Auto analysis, say —
-      // would leave the Explore panel blank, so it falls back to the chat.
-      const tab = tabForSession(getState().tab, detail.session);
-      if (tab !== getState().tab) writeHash(sessionId, tab);
+      const tab = getState().tab;
       set({
         current: detail,
         events,
@@ -1175,18 +1168,15 @@ export const actions = {
   async setTab(tab: TabKey): Promise<void> {
     const sessionId = getState().currentId;
     const generation = openGeneration;
-    // A palette command or a pasted hash can ask for an Auto pane inside an
-    // Explore session; the panel would render nothing for it (spec §4.2).
-    const resolved = tabForSession(tab, getState().current?.session);
-    set({ tab: resolved });
-    writeHash(sessionId, resolved);
-    if (resolved === "report" && !getState().report) {
+    set({ tab });
+    writeHash(sessionId, tab);
+    if (tab === "report" && !getState().report) {
       // Only ask the server when a report can exist: a conversation has none,
       // and a 404 per click surfaces as a console error for no reason.
       const current = getState().current;
       if (current?.session.has_report) await actions.loadReport();
     }
-    if (resolved === "cost" && !getState().cost && sessionId) {
+    if (tab === "cost" && !getState().cost && sessionId) {
       try {
         const cost = await api.cost(sessionId);
         if (generation === openGeneration && getState().currentId === sessionId) set({ cost });
@@ -1227,32 +1217,25 @@ export const actions = {
     taskText?: string;
     analysisYaml?: string;
     mode?: RunMode;
-    agentMode?: AgentMode;
     /** HITL toggle of the new session (spec §3.2); written with the hitl route. */
     hitlProfile?: HitlProfile;
-    /** Research topic the session writes its corpus into (spec §4.1). */
-    topicId?: string;
     dataDir?: string;
   }): Promise<string | null> {
-    const agentMode = agentModeRequest(input.agentMode);
     let created: { session_id: string } | null = null;
     try {
       created = await api.createSession({
         task_text: input.taskText,
         analysis_yaml: input.analysisYaml,
         mode: input.mode,
-        agent_mode: agentMode,
         data_dir: input.dataDir,
       });
-      if (input.hitlProfile === "manual" && agentMode === "auto") {
+      if (input.hitlProfile === "manual") {
         await api.setHitl(created.session_id, "manual");
       }
-      if (input.topicId) await api.attachTopic(created.session_id, input.topicId);
       await api.submitTask(created.session_id, {
         task_text: input.taskText,
         analysis_yaml: input.analysisYaml,
         mode: input.mode,
-        agent_mode: agentMode,
         data_dir: input.dataDir,
       });
     } catch (error) {
@@ -1606,7 +1589,6 @@ export const actions = {
       taskText: text || undefined,
       analysisYaml,
       mode: session?.mode ?? "explore",
-      agentMode: session?.agent_mode ?? undefined,
       dataDir: session?.data_dir ?? undefined,
     });
     // The retry button has no inline slot of its own; it keeps its error

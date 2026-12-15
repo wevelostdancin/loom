@@ -13,8 +13,9 @@
 > **Статус реализации на 2026-11-12.** Разделы 1–15 — нормативный контракт, но не всё
 > описанное в нём уже есть в дереве. Реализовано и используется: execution spine
 > (durable-очередь, Nextflow runner, HITL, provenance/verdict, RO-Crate 1.1,
-> Markdown-отчёт, журнал событий), intake-профилирование, corpus/topics и
-> explore-инструменты. **Не реализовано** (описания ниже — план, а не текущее
+> Markdown-отчёт, журнал событий), intake-профилирование и data-first explore-слой.
+> Corpus/topics, литература и research-режим удалены 2026-12-15 (см.
+> docs/superpowers/specs/2026-12-15-remove-loom-explore-design.md). **Не реализовано** (описания ниже — план, а не текущее
 > поведение): JSON-артефакты `decision.json`, `verification.json`,
 > `data-profile.json`, `reference.json`, `attestation.json`, `claims.json`;
 > модули `loom/decision/`, `loom/chains/`, `loom/registry/harmonize.py`,

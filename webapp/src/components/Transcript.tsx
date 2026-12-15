@@ -183,7 +183,7 @@ export function Transcript({
   }, [items.length, newCount]);
   const activeGroup = useMemo(() => activeStage(items), [items]);
   // Where the header chip goes: the live stage, or the live agent chain when
-  // the session has no stage ledger at all (an Explore conversation).
+  // the session has no stage ledger at all (a conversation).
   const jump = useMemo(() => jumpTarget(items), [items]);
 
   // Why the live chain waits (UI brief §3): a gate, a running process, or

@@ -85,8 +85,6 @@ LEGACY_PID = "nextflow.pid"
 PRE_COMMANDS_MARKER = "pre_commands.done"
 #: Durable copy of the preparation output: a fresh launch truncates runner.log.
 PRE_COMMANDS_LOG = "pre_commands.log"
-#: Wall-clock cap for one preparation command (an index build is minutes long).
-_PRE_COMMAND_TIMEOUT_S = 3600.0
 #: A process ended by a signal: abnormal, never retried as a plain failure.
 SIGNALLED = "signalled"
 _POLL_S = 0.05
@@ -528,7 +526,7 @@ def _script_pipeline(step: PlanStep) -> PipelineSpec:
         raise ValueError(f"local script is unreadable: {script}: {exc}") from exc
     if step.script_sha256 is not None and digest != step.script_sha256:
         raise ValueError(f"local script changed since the plan was compiled: {script}")
-    return PipelineSpec.model_construct(
+    return PipelineSpec(
         schema_version=1,
         name=step.pipeline,
         version="0.0.0",
@@ -539,7 +537,7 @@ def _script_pipeline(step: PlanStep) -> PipelineSpec:
         reference_required=False,
         tier="optional",
         status="approved",
-        nextflow=NextflowSpec.model_construct(pipeline=str(script), revision="local", profile=None),
+        nextflow=NextflowSpec(pipeline=str(script), revision="local", profile=None),
         parameters=[],
         thresholds={},
         expected_outputs=[],
@@ -573,6 +571,8 @@ class NextflowStepRunner:
             config.run_timeout_s (which the session service fills from
             LOOM_RUN_TIMEOUT_SECONDS). A timed-out run is cancelled and reaped,
             never left owning the session's concurrency slot.
+        config.pre_command_timeout_s: Wall-clock cap for one preparation
+            command, read from LOOM_PRE_COMMAND_TIMEOUT_S by the session service.
         env_root: Root of the environments ensure_environment builds. A step
             that names an environment runs Nextflow in that prefix; None means
             this runner cannot honour an env step, which is a launch-time
@@ -601,6 +601,7 @@ class NextflowStepRunner:
         # pinned mid-session (the runner was built before the pin) is found.
         self._references_path = Path(references_path) if references_path is not None else None
         self._run_timeout_s = config.run_timeout_s if run_timeout_s is None else run_timeout_s
+        self._pre_command_timeout_s = config.pre_command_timeout_s
         self._env_root = Path(env_root) if env_root is not None else None
 
     def _entries(self) -> Sequence[ReferenceEntry]:
@@ -735,11 +736,11 @@ class NextflowStepRunner:
         token.on_cancel(on_cancel)
         try:
             try:
-                raw, _ = process.communicate(timeout=_PRE_COMMAND_TIMEOUT_S)
+                raw, _ = process.communicate(timeout=self._pre_command_timeout_s)
             except subprocess.TimeoutExpired:
                 on_cancel()
                 process.communicate()
-                message = f"pre-command {label!r} timed out after {_PRE_COMMAND_TIMEOUT_S:g}s"
+                message = f"pre-command {label!r} timed out after {self._pre_command_timeout_s:g}s"
                 _append_pre_command_log(work_dir, header + f"[pre-command] {message}\n")
                 return StepExecution(
                     state=RunState.FAILED,

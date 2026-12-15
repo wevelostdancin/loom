@@ -1,58 +1,18 @@
-"""The agent driver's turn boundaries: settings, kernels, report and wiring.
+"""The agent driver's turn boundaries: settings, kernels and wiring.
 
 A drive is one turn of a long conversation. These probes pin what must survive
 a boundary (the Python kernels), what the decider must receive from the
-deployment (the fallback chain and the context window), what an answer-only
-Explore session still owes the reader (its research report) and how the tool
-wiring reaches the session (workspace and environment roots).
+deployment (the fallback chain and the context window) and how the tool wiring
+reaches the session (workspace and environment roots).
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi.testclient import TestClient
-
 from loom.agent.loop import ModelDecision
 from loom.agent.tools.base import ToolRegistry
-from loom.corpus.models import Claim
-from loom.corpus.service import attach_claim, attach_entity, update_hypothesis
-from loom.server.api import create_app
 from tests.test_runner_agent import make_service, seed
-
-#: Every field a closing status must carry (loom.corpus.service).
-STATISTICS = {
-    "test": "Welch t-test",
-    "n": 12,
-    "effect_size": -1.8,
-    "p_value": 0.004,
-    "padj": 0.012,
-    "confounders_checked": ["batch", "library depth"],
-    "negative_control": "shuffled labels gave no enrichment",
-}
-
-
-def _explore_session(store, task: str = "обзор литературы") -> None:
-    store.create_session("s1", source="test", task_text=task, mode="explore", agent_mode="explore")
-
-
-def _closed_hypothesis(store, text: str = "H1: суберин растёт при засухе") -> str:
-    note = attach_entity(
-        store,
-        "experiment_note",
-        {"text": "suberin rose 3.1x (p=0.004)", "run_id": "run-1"},
-        session_id="s1",
-    )
-    hypothesis = attach_entity(store, "hypothesis", {"text": text}, session_id="s1")
-    update_hypothesis(
-        store,
-        hypothesis,
-        status="supported",
-        evidence_ids=[note],
-        statistics=STATISTICS,
-        session_id="s1",
-    )
-    return hypothesis
 
 
 def test_the_decider_receives_the_fallback_chain_and_the_context_window(
@@ -64,7 +24,7 @@ def test_the_decider_receives_the_fallback_chain_and_the_context_window(
         agent_model_fallback="backup-one, backup-two",
         agent_context_tokens=64_000,
     )
-    store.create_session("s1", source="test", task_text="x", mode="explore", agent_mode="auto")
+    store.create_session("s1", source="test", task_text="x", mode="explore")
     built: list[str | None] = []
 
     class _Model:
@@ -163,65 +123,6 @@ def test_a_variable_survives_the_ask_user_pause(tmp_path: Path, monkeypatch) -> 
     assert any("kept=42" in text for text in answers), answers
 
 
-def test_an_answer_only_explore_session_stores_its_research_report(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """Read papers, close a hypothesis, answer: the corpus becomes a report."""
-    config, store, service = make_service(tmp_path)
-    _explore_session(store, "Что известно о суберине корня?")
-    paper = attach_entity(
-        store,
-        "paper",
-        {
-            "title": "Suberin and drought",
-            "authors": ("Ivanova A.", "Petrov B."),
-            "year": 2021,
-            "abstract": "Root suberin correlates with drought tolerance.",
-            "pmcid": "PMC2000001",
-            "pmid": "31729706",
-        },
-        session_id="s1",
-    )
-    attach_claim(
-        store,
-        Claim(
-            text="Suberin deposition rose under drought.",
-            paper_id=paper,
-            locator="section:Methods#p1",
-            quote="We observed a 3.1x rise in suberin.",
-        ),
-        session_id="s1",
-    )
-    _closed_hypothesis(store)
-    # The cold-context critic approved what is closed; without it the terminal
-    # gate refuses the done (pinned in test_agent_critic).
-    store.set_fact(
-        "s1", "critic_review", {"text": "VERDICT: PASS", "reviewed": True, "verdict": "pass"}
-    )
-    monkeypatch.setattr(
-        service,
-        "_build_decider",
-        lambda *args, **kwargs: (
-            lambda observations: ModelDecision(
-                thought="готово", final="Синтез: суберин связан с засухоустойчивостью [C1]."
-            )
-        ),
-    )
-    try:
-        service._execute_inner("s1", "start")
-    finally:
-        service.shutdown()
-
-    session = store.get_session("s1")
-    assert session is not None and session["status"] == "done"
-    client = TestClient(create_app(config))
-    response = client.get("/sessions/s1/report")
-    assert response.status_code == 200, response.text
-    assert "[C1]" in response.text
-    assert "PMC2000001" in response.text
-    assert "section:Methods#p1" in response.text
-
-
 def test_the_reference_tools_get_the_workspace_and_its_read_root(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -269,7 +170,7 @@ def test_the_agent_step_runner_gets_the_environment_root(tmp_path: Path, monkeyp
 
     monkeypatch.setattr(manifest_driver, "NextflowStepRunner", _SpyRunner)
     config, store, service = make_service(tmp_path)
-    store.create_session("s1", source="test", task_text="x", mode="explore", agent_mode="auto")
+    store.create_session("s1", source="test", task_text="x", mode="explore")
     try:
         service.recovery_plan_service("s1")
     finally:

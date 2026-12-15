@@ -34,7 +34,6 @@ def write_pair(root: Path, sample: str = "S1", reads: int = 600) -> None:
 def make_service(
     tmp_path: Path,
     *,
-    agent_mode: str = "auto",
     step_runner=None,
     agent_max_steps: int = 5,
     registry_path: str | None = None,
@@ -44,7 +43,6 @@ def make_service(
         db_path=str(tmp_path / "loom.db"),
         artifact_root=str(tmp_path / "runs"),
         agent_profiling=True,
-        agent_mode=agent_mode,
         agent_max_steps=agent_max_steps,
         **({"registry_path": registry_path} if registry_path else {}),
         **overrides,
@@ -68,8 +66,9 @@ def seed(config: LoomConfig, store: SessionStore, tmp_path: Path, agent_mode: st
         task_text="профилируй и отчитайся",
         data_dir=str(data),
         mode="explore",
-        agent_mode=agent_mode,
     )
+    if agent_mode == "manual":
+        store.set_fact("s1", "hitl_profile", {"profile": "manual"})
     return str(data)
 
 
@@ -452,45 +451,6 @@ def test_manual_mode_pauses_after_each_agent_step(tmp_path: Path, monkeypatch) -
     assert actions[-1] == "final"
 
 
-def test_explore_mode_runs_the_agent_and_gates_run_plan(tmp_path: Path, monkeypatch) -> None:
-    """Explore is the agent's research mode, not the legacy graph: it reads and
-    asks, and run_plan stops for the operator before compute is spent.
-
-    Explore asks nothing by default (spec §5.2); the operator restores the
-    run_plan gate with LOOM_EXPLORE_REQUIRE_APPROVAL=true, which is what this
-    test pins.
-    """
-    config, store, service = make_service(tmp_path, explore_requires_pipeline_approval=True)
-    seed(config, store, tmp_path, agent_mode="explore")
-    decisions = iter(
-        [
-            ModelDecision(
-                thought="предложу план",
-                tool="run_plan",
-                arguments={"proposal": {"goal": "test", "steps": []}},
-                tool_call_id="call_plan",
-            )
-        ]
-    )
-    monkeypatch.setattr(
-        service,
-        "_build_decider",
-        lambda session_id, task, registry: lambda observations: next(decisions),
-    )
-    try:
-        service._execute_inner("s1", "start")
-    finally:
-        service.shutdown()
-
-    session = store.get_session("s1")
-    assert session is not None and session["status"] == "waiting_hitl"
-    pending = store.get_pending("s1")
-    assert pending is not None and pending["type"] == "effect_approval"
-    actions = [row["action"] for row in store.decisions("s1")]
-    assert actions[0] == "profile"
-    assert "final" not in actions
-
-
 def test_agent_calls_land_in_the_costs_table(tmp_path: Path, monkeypatch) -> None:
     """A loop session used to report 0 tokens: the decider priced calls but the
     costs table (the one the UI reads) never saw them."""
@@ -762,7 +722,6 @@ def test_a_manual_resume_reconciles_an_unanswered_plan_call_from_the_ledger(
         tmp_path,
         step_runner=runner,
         registry_path=str(registry.path),
-        agent_mode="manual",
     )
     seed(config, store, tmp_path, agent_mode="manual")
     proposal = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
@@ -1011,7 +970,7 @@ def test_a_resumed_session_after_two_plans_projects_the_ledger_truth(
     registry = write_registry(tmp_path / "pipelines")
     runner = FakeStepRunner(trace=True)
     config, store, service = make_service(
-        tmp_path, step_runner=runner, registry_path=str(registry.path), agent_mode="manual"
+        tmp_path, step_runner=runner, registry_path=str(registry.path)
     )
     seed(config, store, tmp_path, agent_mode="manual")
     first = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
@@ -1062,7 +1021,7 @@ def test_a_resumed_session_after_a_repaired_plan_projects_the_ledger_truth(
     registry = write_registry(tmp_path / "pipelines")
     runner = StepRunner(fail=frozenset({"step-a"}), fail_times=1, oom=True)
     config, store, service = make_service(
-        tmp_path, step_runner=runner, registry_path=str(registry.path), agent_mode="manual"
+        tmp_path, step_runner=runner, registry_path=str(registry.path)
     )
     seed(config, store, tmp_path, agent_mode="manual")
     proposal = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
@@ -1102,7 +1061,7 @@ def test_a_resumed_session_whose_only_plan_was_invalid_is_not_failed(
     registry = write_registry(tmp_path / "pipelines")
     runner = FakeStepRunner(trace=True)
     config, store, service = make_service(
-        tmp_path, step_runner=runner, registry_path=str(registry.path), agent_mode="manual"
+        tmp_path, step_runner=runner, registry_path=str(registry.path)
     )
     seed(config, store, tmp_path, agent_mode="manual")
     ghost = {"goal": "x", "steps": [{"id": "a", "pipeline": "ghost"}]}
@@ -1293,7 +1252,6 @@ def test_a_session_without_data_is_a_conversation(tmp_path: Path, monkeypatch) -
         source="test",
         task_text="привет",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     monkeypatch.setattr(

@@ -25,7 +25,6 @@ function summary(id: string): SessionSummary {
     pending_type: null,
     has_report: false,
     mode: "reproduce",
-    agent_mode: "auto",
     actor: "tester",
     pipeline_name: null,
     data_dir: null,

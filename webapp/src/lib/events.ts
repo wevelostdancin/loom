@@ -267,7 +267,8 @@ function logText(event: SessionEvent): string {
     case "profile_report":
       return "профиль данных готов";
     case "corpus_summary":
-      return `итог сессии · ${str(payload.text) ?? "сводка вложений недоступна"}`;
+      // A legacy journal row of the removed Explore layer stays readable.
+      return `итог сессии · ${str(payload.text) ?? "сводка недоступна"}`;
     case "verdict":
       return `вердикт · ${str(payload.verdict) ?? "?"}`;
     case "error":

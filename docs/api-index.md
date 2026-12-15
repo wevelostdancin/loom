@@ -12,9 +12,9 @@ Auth: `secure` means the route carries the bearer/cookie dependency — on the d
 (`dependencies=secure`) or on the router it is mounted on; `open` means no dependency is
 attached. The `/auth/*` routes are open on purpose: they establish the session.
 
-**102 routes in 5 modules.**
+**94 routes in 5 modules.**
 
-## `loom/server/api.py` — 63 routes
+## `loom/server/api.py` — 55 routes
 
 | Method | Path | Handler | Summary | Auth |
 | --- | --- | --- | --- | --- |
@@ -22,11 +22,6 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | GET | `/batch/{batch_id}` | `get_batch_status` | Batch aggregate: counts per lifecycle status (§9.1). | secure |
 | POST | `/batch/{batch_id}/cancel` | `post_batch_cancel` | Cancel the unfinished elements of a batch (§9.1). | secure |
 | GET | `/batch/{batch_id}/items` | `get_batch_items` | Batch elements with their session ids and statuses (§9.1). | secure |
-| POST | `/corpus/promote/{proposal_id}/approve` | `approve_corpus_promotion` | Approve a pending promotion: write the skill/manifest and its provenance. | secure |
-| GET | `/corpus/promotions` | `list_corpus_promotions` | The promotions waiting for a human, for one session by default. | secure |
-| GET | `/corpus/topics` | `list_research_topics` | Topics with the accumulated corpus counters the Explore home shows. | secure |
-| POST | `/corpus/topics` | `create_research_topic` | Create a research topic: the shell around a series of sessions. | secure |
-| GET | `/corpus/topics/{topic_id}/entities` | `list_topic_entities` | Union of the corpora of the topic's sessions and its own attachments. | secure |
 | GET | `/events/global` | `global_events` | SSE stream of inbox-worthy events across every session. | secure |
 | GET | `/health` | `health` | (no docstring) | open |
 | GET | `/metrics` | `metrics` | Prometheus text exposition (T15). | secure |
@@ -40,7 +35,6 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | POST | `/sessions` | `create_session` | (no docstring) | secure |
 | GET | `/sessions/search` | `search_sessions` | Past sessions whose task or transcript mentions the query. | secure |
 | POST | `/sessions/{session_id}/approve` | `approve` | (no docstring) | secure |
-| GET | `/sessions/{session_id}/corpus` | `list_session_corpus` | The research memory of one session: what it already attached, newest last. | secure |
 | GET | `/sessions/{session_id}/cost` | `cost` | Session token-usage aggregate (WP6, plan §2 WP6; §11 ``costs`` table). | secure |
 | GET | `/sessions/{session_id}/events` | `session_events` | SSE stream of session events (WP3, §8). | secure |
 | GET | `/sessions/{session_id}/facts` | `get_session_facts` | Every explore fact stored for a session (profile, decision, verification). | secure |
@@ -49,7 +43,7 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | POST | `/sessions/{session_id}/goal/close` | `close_goal` | Close the goal: the round-driver stops at the next terminal point. | secure |
 | POST | `/sessions/{session_id}/goal/pause` | `pause_goal` | Pause the goal: no new round starts, the drive stops at the boundary. | secure |
 | POST | `/sessions/{session_id}/goal/resume` | `resume_goal` | Re-arm a paused goal: the round-driver continues from the next round. | secure |
-| PATCH | `/sessions/{session_id}/hitl` | `set_hitl_profile` | Switch the HITL preset of an Auto session (spec §3.2). | secure |
+| PATCH | `/sessions/{session_id}/hitl` | `set_hitl_profile` | Switch the HITL preset of a session (spec §3.2). | secure |
 | POST | `/sessions/{session_id}/messages` | `continue_session` | Append a follow-up turn to a finished agent session (one dialogue). | secure |
 | GET | `/sessions/{session_id}/observations` | `observations` | Agent journal and aggregates for one session (docs/agent-auto.md §8). | secure |
 | POST | `/sessions/{session_id}/pause` | `pause_session` | Pause the drive at the next step boundary (the state is kept). | secure |
@@ -57,7 +51,6 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | POST | `/sessions/{session_id}/reject` | `reject` | (no docstring) | secure |
 | GET | `/sessions/{session_id}/report` | `report` | Markdown provenance report (WP5, §12/§14.2). | secure |
 | GET | `/sessions/{session_id}/report/explore` | `get_explore_report` | Render the five explore sections from the facts stored on the session. | secure |
-| GET | `/sessions/{session_id}/report/research` | `get_research_report` | Render the Explore research report from the session's corpus (§10). | secure |
 | POST | `/sessions/{session_id}/resume` | `resume_session` | Continue a paused drive from its kept LoopState. | secure |
 | POST | `/sessions/{session_id}/rewind` | `rewind` | Cut the transcript to the last user turn and restart the drive. | secure |
 | POST | `/sessions/{session_id}/runs/{run_id}/accept` | `accept_run` | Accept a verified run whose exit code was lost (terminal, with actor). | secure |
@@ -65,7 +58,6 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | POST | `/sessions/{session_id}/steer` | `steer` | Queue an operator message: a user turn at the next step boundary. | secure |
 | POST | `/sessions/{session_id}/task` | `submit_task` | (no docstring) | secure |
 | GET | `/sessions/{session_id}/todos` | `get_todos` | The todo list the agent keeps in the todo_state fact. | secure |
-| POST | `/sessions/{session_id}/topic` | `attach_session_topic` | Point a session at a research topic (an append-only session fact). | secure |
 | GET | `/settings/llm` | `get_llm_settings` | Effective provider of the next session; the key is masked. | secure |
 | PUT | `/settings/llm` | `put_llm_settings` | Persist the provider override; it applies without a restart. | secure |
 | POST | `/settings/llm/test` | `test_llm_settings` | One tiny call with the posted (or saved) settings; never saves. | secure |

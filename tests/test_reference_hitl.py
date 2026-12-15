@@ -108,7 +108,6 @@ def make_service(tmp_path: Path, *, sha256: str = "a" * 64):
         artifact_root=str(tmp_path / "runs"),
         data_roots=[str(data)],
         nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
-        explore_requires_pipeline_approval=False,
     )
     store = SessionStore(config.db_path)
     runner = LaunchRecordingRunner()

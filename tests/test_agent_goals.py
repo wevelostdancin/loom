@@ -131,7 +131,6 @@ def test_an_active_goal_keeps_driving_the_session_until_its_round_limit(
         source="test",
         task_text="собери отчёт",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     goals.set_active(store, "s1", "сделай отчёт по данным")
@@ -174,7 +173,6 @@ def test_a_closed_goal_does_not_continue_the_session(tmp_path: Path, monkeypatch
         source="test",
         task_text="собери отчёт",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     goals.set_active(store, "s1", "сделай отчёт")
