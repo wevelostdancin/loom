@@ -498,23 +498,32 @@ def test_agent_progress_keeps_the_pipeline_progress_payload(tmp_path: Path) -> N
         ]
     )
     service._build_decider = lambda session_id, task, tools: decider  # type: ignore[method-assign]
+    # The trace poller races the step callback; make it win so the filter below
+    # is exercised, not left to the scheduler.
+    service._trace_interval_s = 0.01
     try:
         service._execute_inner(SESSION_ID, "start")
     finally:
         service.shutdown()
 
-    events = [
-        event for event in store.get_events(SESSION_ID) if event["kind"] == "pipeline_progress"
+    # The background trace poller may also publish a process-shaped
+    # pipeline_progress row; the contract under test is the PlanRun step
+    # payload the bar consumes.
+    payloads = [
+        json.loads(event["payload"])
+        for event in store.get_events(SESSION_ID)
+        if event["kind"] == "pipeline_progress"
     ]
-    assert len(events) == 1
-    payload = json.loads(events[0]["payload"])
-    assert payload == {
-        "step": "step-a",
-        "status": "ok",
-        "completed_steps": 1,
-        "total_steps": 1,
-        "percent": 100,
-    }
+    step_payloads = [payload for payload in payloads if "step" in payload]
+    assert step_payloads == [
+        {
+            "step": "step-a",
+            "status": "ok",
+            "completed_steps": 1,
+            "total_steps": 1,
+            "percent": 100,
+        }
+    ]
 
 
 def test_an_invalid_agent_proposal_creates_no_run_record(tmp_path: Path) -> None:
@@ -708,15 +717,22 @@ def test_agent_progress_counts_a_skipped_step_as_completed(tmp_path: Path) -> No
         ]
     )
     service._build_decider = lambda session_id, task, tools: decider  # type: ignore[method-assign]
+    # The trace poller races the step callback; make it win so the filter below
+    # is exercised, not left to the scheduler.
+    service._trace_interval_s = 0.01
     try:
         service._execute_inner(SESSION_ID, "start")
     finally:
         service.shutdown()
 
     payloads = [
-        json.loads(event["payload"])
-        for event in store.get_events(SESSION_ID)
-        if event["kind"] == "pipeline_progress"
+        payload
+        for payload in (
+            json.loads(event["payload"])
+            for event in store.get_events(SESSION_ID)
+            if event["kind"] == "pipeline_progress"
+        )
+        if "step" in payload
     ]
     assert payloads == [
         {"step": "a", "status": "failed", "completed_steps": 1, "total_steps": 2, "percent": 50},
