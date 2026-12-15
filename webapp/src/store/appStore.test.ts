@@ -1,15 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { InboxItem, SessionDetail } from "../api/types";
-import { EXPLORE_TAB_KEYS } from "../lib/mode";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function detail(
-  id: string,
-  status = "done",
-  agentMode: SessionDetail["session"]["agent_mode"] = "auto",
-): SessionDetail {
+function detail(id: string, status = "done"): SessionDetail {
   return {
     session: {
       session_id: id,
@@ -22,7 +17,6 @@ function detail(
       pending_type: null,
       has_report: false,
       mode: "explore",
-      agent_mode: agentMode,
       actor: "tester",
       pipeline_name: null,
       data_dir: null,
@@ -1402,7 +1396,7 @@ describe("hitl toggle (spec §3.2)", () => {
       calls.push({ method, url, body: String(init?.body ?? "") });
       if (url.endsWith(`/sessions/${id}/hitl`)) {
         const body = JSON.parse(String(init?.body ?? "{}")) as { profile: string };
-        return json({ agent_mode: "auto", hitl_profile: body.profile });
+        return json({ hitl_profile: body.profile });
       }
       if (url.includes(`/sessions/${id}/journal`)) {
         return json({ events: [], last_seq: 0, has_more: false });
@@ -1440,189 +1434,21 @@ describe("hitl toggle (spec §3.2)", () => {
 
     const created = calls.find((call) => call.method === "POST" && call.url === "/sessions");
     const submitted = calls.find((call) => call.url.endsWith("/sessions/H2/task"));
-    expect(JSON.parse(created?.body ?? "{}")).toMatchObject({ agent_mode: "auto" });
-    expect(JSON.parse(submitted?.body ?? "{}")).toMatchObject({ agent_mode: "auto" });
+    expect(JSON.parse(created?.body ?? "{}")).not.toHaveProperty("agent_mode");
+    expect(JSON.parse(submitted?.body ?? "{}")).not.toHaveProperty("agent_mode");
     const patch = calls.find((call) => call.method === "PATCH");
     expect(patch?.url).toBe("/sessions/H2/hitl");
     expect(JSON.parse(patch?.body ?? "{}")).toEqual({ profile: "manual" });
   });
 
-  it("keeps smart as plain auto and leaves an Explore session alone", async () => {
+  it("sends no PATCH for the smart default", async () => {
     const { actions } = await import("./appStore");
     const calls: { method: string; url: string; body: string }[] = [];
     vi.stubGlobal("fetch", sessionStubs("H3", calls));
 
     await actions.sendTask({ taskText: "посчитать", hitlProfile: "smart" });
-    const smart = calls.find((call) => call.method === "POST" && call.url === "/sessions");
-    expect(JSON.parse(smart?.body ?? "{}")).toMatchObject({ agent_mode: "auto" });
 
-    calls.length = 0;
-    await actions.sendTask({
-      taskText: "исследовать",
-      agentMode: "explore",
-      hitlProfile: "manual",
-    });
-    const explore = calls.find((call) => call.method === "POST" && call.url === "/sessions");
-    expect(JSON.parse(explore?.body ?? "{}")).toMatchObject({ agent_mode: "explore" });
-  });
-});
-
-describe("explore routing and topics (spec §4.1)", () => {
-  beforeEach(() => {
-    vi.stubGlobal("window", {
-      location: { hash: "", pathname: "/", search: "" },
-      history: { replaceState: vi.fn() },
-      addEventListener: vi.fn(),
-    });
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
-  });
-
-  it("opens the corpus tab from a deep link", async () => {
-    const { actions, getState } = await import("./appStore");
-    const location = { hash: "#/s/EX1/corpus", pathname: "/", search: "" };
-    vi.stubGlobal("window", {
-      location,
-      history: { replaceState: vi.fn() },
-      addEventListener: vi.fn(),
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: string) => {
-        const url = String(input);
-        if (url === "/auth/me") {
-          return json({
-            ok: true,
-            authenticated: true,
-            open_mode: false,
-            auth_required: false,
-            username: "operator",
-          });
-        }
-        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
-        if (url.endsWith("/goal")) return json(null);
-        if (url.endsWith("/todos")) return json({ items: [] });
-        if (url.endsWith("/sessions/EX1")) return json(detail("EX1"));
-        return json({ items: [], total: 0, limit: 60, offset: 0 });
-      }),
-    );
-
-    await actions.boot();
-
-    expect(getState().currentId).toBe("EX1");
-    expect(getState().tab).toBe("corpus");
-  });
-
-  it("attaches a new explore session to the chosen topic", async () => {
-    const { actions } = await import("./appStore");
-    const posted: { url: string; body: unknown }[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: string, init?: RequestInit) => {
-        const url = String(input);
-        if (init?.method === "POST") posted.push({ url, body: JSON.parse(String(init.body)) });
-        if (url.endsWith("/journal")) return json({ events: [], last_seq: 0, has_more: false });
-        if (url.endsWith("/goal")) return json(null);
-        if (url.endsWith("/todos")) return json({ items: [] });
-        if (url === "/sessions") return json({ session_id: "EX2" });
-        if (url.endsWith("/sessions/EX2")) return json(detail("EX2"));
-        return json({ items: [], total: 0, limit: 60, offset: 0 });
-      }),
-    );
-
-    await actions.sendTask({
-      taskText: "найти статьи",
-      agentMode: "explore",
-      topicId: "topic-1",
-    });
-
-    const attach = posted.find((call) => call.url === "/sessions/EX2/topic");
-    expect(attach?.body).toEqual({ topic_id: "topic-1" });
-  });
-});
-
-describe("explore session panes (spec §4.2)", () => {
-  beforeEach(() => {
-    vi.stubGlobal("window", {
-      location: { hash: "", pathname: "/", search: "" },
-      history: { replaceState: vi.fn() },
-      addEventListener: vi.fn(),
-    });
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
-  });
-
-  /** Answer everything openSession touches for one terminal Explore session. */
-  function exploreStubs(id: string) {
-    return vi.fn(async (input: string) => {
-      const url = String(input);
-      if (url.includes(`/sessions/${id}/journal`))
-        return json({ events: [], last_seq: 0, has_more: false });
-      if (url.endsWith(`/sessions/${id}/goal`)) return json(null);
-      if (url.endsWith(`/sessions/${id}/todos`)) return json({ items: [] });
-      if (url.endsWith(`/sessions/${id}`)) return json(detail(id, "done", "explore"));
-      return json({ items: [], total: 0, limit: 60, offset: 0 });
-    });
-  }
-
-  it("opens the transcript when the carried tab is not an Explore pane", async () => {
-    const { actions, getState } = await import("./appStore");
-    vi.stubGlobal("fetch", exploreStubs("EX10"));
-    // The user left an Auto analysis on its tokens view; an Explore session has
-    // no such pane, so the carried tab must not open an empty panel.
-    await actions.setTab("cost");
-    expect(getState().tab).toBe("cost");
-
-    await actions.openSession("EX10");
-
-    expect(getState().tab).toBe("transcript");
-    expect(getState().current?.session.agent_mode).toBe("explore");
-  });
-
-  it("keeps every pane the Explore session offers", async () => {
-    const { actions, getState } = await import("./appStore");
-    vi.stubGlobal("fetch", exploreStubs("EX11"));
-
-    for (const tab of EXPLORE_TAB_KEYS) {
-      await actions.openSession("EX11", { tab });
-      expect(getState().tab).toBe(tab);
-    }
-  });
-
-  it("keeps the tokens view for an Auto session", async () => {
-    const { actions, getState } = await import("./appStore");
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: string) => {
-        const url = String(input);
-        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
-        if (url.endsWith("/goal")) return json(null);
-        if (url.endsWith("/todos")) return json({ items: [] });
-        if (url.endsWith("/sessions/EX12")) return json(detail("EX12"));
-        return json({ items: [], total: 0, limit: 60, offset: 0 });
-      }),
-    );
-
-    await actions.openSession("EX12", { tab: "cost" });
-
-    expect(getState().tab).toBe("cost");
-  });
-
-  it("maps a foreign tab requested while the Explore session is open", async () => {
-    const { actions, getState } = await import("./appStore");
-    vi.stubGlobal("fetch", exploreStubs("EX13"));
-    await actions.openSession("EX13", { tab: "corpus" });
-
-    // The palette and a pasted hash can still ask for the Auto cost view.
-    await actions.setTab("cost");
-
-    expect(getState().tab).toBe("transcript");
+    expect(calls.find((call) => call.method === "PATCH")).toBeUndefined();
   });
 });
 

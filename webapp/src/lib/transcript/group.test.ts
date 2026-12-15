@@ -620,34 +620,6 @@ describe("buildTranscript — warnings and recovery", () => {
   });
 });
 
-describe("buildTranscript — the closing attachment summary (§8.4)", () => {
-  it("renders what the session attached as its own informational block", () => {
-    const text = "Итог сессии: зафиксировано вложений — 1 (algorithm: 1).";
-    const events = [
-      ev(1, "agent_step", { tool: "read_file", action: "read_file", observation: "ok" }, T0),
-      ev(2, "done", { status: "done", analysis: false }, T1),
-      ev(3, "corpus_summary", { text, entities: [{ id: "e1", kind: "algorithm" }] }, T2),
-    ];
-    const items = buildTranscript(events, foldEvents(events), { status: "done" });
-
-    const summary = group(items, items.length - 1);
-    expect(summary.label).toBe("Итог сессии");
-    expect(summary.status).toBe("info");
-    expect(summary.statusLabel).toBe("сведения");
-    expect(summary.steps.map((step) => step.kind)).toEqual(["corpus_summary"]);
-    expect(summary.steps[0]?.label).toBe(text);
-  });
-
-  it("keeps the explicit failure line visible instead of dropping the event", () => {
-    const text = "не удалось зафиксировать: сводка вложений недоступна (corpus unavailable)";
-    const events = [ev(1, "corpus_summary", { text, entities: [] }, T0)];
-    const items = buildTranscript(events, foldEvents(events), { status: "failed" });
-
-    expect(types(items)).toEqual(["stage"]);
-    expect(group(items, 0).steps[0]?.label).toBe(text);
-  });
-});
-
 describe("buildTranscript — live conversation", () => {
   it("renders an assistant commentary event as a chat message", () => {
     const events = [ev(1, "assistant", { text: "Сначала посмотрю данные" }, T0)];
@@ -844,7 +816,7 @@ describe("buildTranscript — tool_started and its result", () => {
 });
 
 describe("jumpTarget", () => {
-  it("points at the live agent chain when there is no stage ledger (Explore)", () => {
+  it("points at the live agent chain when there is no stage ledger", () => {
     const events = [
       ev(1, "user_message", { text: "привет" }, T0),
       ev(2, "tool_started", { call_id: "c1", tool: "list_dir" }, T1),
