@@ -44,7 +44,6 @@ from loom.server.runner_common import (  # noqa: F401
     _DeltaBuffer,
     _grant_scope,
     _resolve_manifest_inputs,
-    _stored_download_bytes,
     _TracedStepRunner,
     hitl_profile_name,
 )

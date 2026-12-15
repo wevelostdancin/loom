@@ -477,8 +477,8 @@ class TaskRequest(BaseModel):
 
     mode is the pilot trust contract, not a UI hint: reproduce requires an
     explicit pipeline in analysis.yaml and may carry an authoritative verdict;
-    explore is explicitly non-authoritative, and the selector pipeline is
-    confirmed by a human before compute is spent.
+    explore is explicitly non-authoritative; the agent's plan is recorded and
+    gated by the HITL preset.
     """
 
     model_config = ConfigDict(extra="forbid")

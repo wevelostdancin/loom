@@ -92,6 +92,9 @@ _API_PREFIXES = (
     "sessions",
     "batch",
     "batches",
+    # No /corpus route exists any more, but the prefix stays so an old client
+    # gets a JSON 404 instead of the SPA shell.
+    "corpus",
     "pipelines",
     "health",
     "ready",

@@ -1765,3 +1765,47 @@ describe("inbox refresh and optimistic dismiss (C1-7)", () => {
     expect(ids(getState().inbox)).toEqual([2, "S1"]);
   });
 });
+
+describe("legacy explore deep links", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "#/s/EX/corpus", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("opens the transcript for a removed research tab", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url === "/auth/me") {
+          return json({
+            ok: true,
+            authenticated: true,
+            open_mode: false,
+            auth_required: false,
+            username: "operator",
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/sessions/EX")) return json(detail("EX"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.boot();
+
+    expect(getState().currentId).toBe("EX");
+    expect(getState().tab).toBe("transcript");
+  });
+});

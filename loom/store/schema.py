@@ -169,6 +169,9 @@ FACT_KINDS = frozenset(
         # so delegate(continue_id=...) can resume one. Bounded in subagent.py:
         # three transcripts, each capped by entry count and serialized size.
         "delegate_histories",
+        # A durable insight distilled from a finished conversation
+        # (loom.agent.memory.extract_memories); it also lives in MEMORY_KINDS.
+        "domain_insight",
     }
 )
 

@@ -154,7 +154,7 @@ repair-ревизию с `parent_run_id`, а не мутирует план.
 | `read` | `read_file`, `list_dir`, `glob`, `grep` | свободно в пределах workspace и read-roots (данные, work dir) |
 | `write` | `write_file` | только workspace сессии |
 | `compute` | `run_plan`, `read_run`, `run_python` | бюджет + очередь; `run_python` — песочница без сети |
-| `network` | `ncbi`, `uniprot`, `ensembl`, `pdb`, `literature`, `kegg`, `web_fetch` | поиск/чтение — без спроса, кэшируется |
+| `network` | `ncbi`, `uniprot`, `ensembl`, `pdb`, `kegg`, `web_fetch` | поиск/чтение — без спроса, кэшируется |
 | `network` | `download` | **аппрув человека**: файл или запись базы в workspace |
 | `knowledge` | `skill(name)` | тело скилла в контекст по требованию |
 | `ask` | `ask_user(questions)` | HITL-пауза; ответ становится tool-answer |

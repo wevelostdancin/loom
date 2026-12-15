@@ -171,20 +171,14 @@ was started.
 - Self-healing v0: one deterministic strategy — OOM memory doubling capped at 64 GB; every other
   failure is classified, remembered as a failure pattern and handed to the agent.
 - Paged file tools (`read_file` offset/limit, `edit_file`) and a read-only research subagent
-  (`delegate(mode="research")`) that keeps raw literature and database traffic out of the main context.
+  (`delegate(mode="research")`) that keeps raw database traffic out of the main context.
 - A text-only session can run a reference-required pipeline: a plan step names the reference by
   identity (`reference {organism, assembly}`), resolved against the live registry, so
   `pin_reference` followed by `run_plan` works without an `analysis.yaml`. A manifest session
   keeps its pinned reference: a pipeline choice cannot silently replace the human's choice.
-- The research loop closes in the corpus: `corpus_update_hypothesis` moves a hypothesis to
-  `supported`/`refuted` only with evidence (an experiment note, a claim, an algorithm or a run id of the
-  session), and `corpus_list` shows the inventory the agent plans from. Pending promotions are listed in
-  the session panel (`GET /corpus/promotions`) and approved there with one click.
 - Experiment design on the agent's own surface: `profile_data` measures a folder before compute, and
-  the agent drafts groups, depth, confounders and risks itself from that profile and the literature it
+  the agent drafts groups, depth, confounders and risks itself from that profile and the sources it
   read — there is no one-shot design or interpretation tool to call.
-- `literature action=fulltext` reads the Europe PMC JATS and returns METHODS/RESULTS, so a design
-  can cite sequencing depth and library preparation instead of an abstract.
 - Cross-session memory with FTS5 search; `domain_insight` / `dataset_lesson` memories keep the
   session and run that produced them.
 - `pin_reference` pins a PLACEHOLDER reference from a local file or the registry locator as one
@@ -385,7 +379,7 @@ docker compose exec api loom pipelines         # registry inside the container
 Put your reads under a directory mounted into the API container (`LOOM_DATA_ROOTS`,
 `/data` inside the compose stack) and open the UI. In the composer, attach the folder
 (or pick it in the data picker), describe the goal and send. The agent profiles the
-inputs, proposes a pipeline and stops at the approval gate before compute.
+inputs, proposes a pipeline and runs it under the current HITL preset.
 
 `make check` confirms that the API and the worker are healthy; a real run then writes
 its report, RO-Crate and export zip under the deployment's artifact root.
@@ -988,7 +982,7 @@ release and whether one is installed, and never selects one automatically.
 | `loom provenance verify <path> [--json]` | check an exported RO-Crate: descriptor, root dataset, every declared part |
 | `loom audit verify` | verify the HMAC chain of the audit journal; non-zero exit on a break or a missing key |
 | `loom audit seal` | accept a journal written before the chain existed (one-time upgrade); refuses when a sealed prefix does not verify |
-| `loom gc [--days N] [--apply] [--json]` | reclaim disk: deletes only the Nextflow work directories of finished runs older than `--days` (default 7); dry run unless `--apply`; the session, report, RO-Crate, corpus, notebooks and transcript are never touched |
+| `loom gc [--days N] [--apply] [--json]` | reclaim disk: deletes only the Nextflow work directories of finished runs older than `--days` (default 7); dry run unless `--apply`; the session, report, RO-Crate, notebooks and transcript are never touched |
 | `loom serve [--host] [--port] [--registry-path P] [--no-worker] [--open/--no-open]` | FastAPI + queue worker |
 | `loom update [--skip-drain]` | back up, drain, pull, sync and rebuild the web UI of this checkout via `scripts/update.sh`; the restart is separate (see [Updates: CLI](#updates-cli)) |
 | `loom update-agent [--port]` | internal updater service of a Docker deployment: `/check`, `/apply`, `/status` on :8099; started by the compose `updater` service, not by hand |
@@ -1163,7 +1157,7 @@ Nextflow work directories live under `./loom_work/` (`trace.txt`, `params.yaml`,
   to someone who has no account.
 - **Disk** is reclaimed by `loom gc [--days N] [--apply]` — a dry run unless `--apply`
   (`--days` defaults to 7). It deletes only the Nextflow work directories of finished runs and records
-  the fact as `workdir_pruned`; the session, its report, the RO-Crate, the corpus, the notebooks and
+  the fact as `workdir_pruned`; the session, its report, the RO-Crate, the notebooks and
   the transcript are never touched.
 - **Environment package cache** is not reclaimed by `loom gc`: micromamba keeps every downloaded
   package under `MAMBA_ROOT_PREFIX` (`/data/mamba` in the image), which grows to gigabytes. Clean it
@@ -1318,7 +1312,7 @@ directory called `loom` it is `loom_loom-data`. Restore into the same volume, th
 Nextflow work directories are large and reproducible — back them up only if a resumed run matters.
 They are also the part that grows without bound: `loom gc` reclaims the work dirs of finished runs
 (dry run by default, `--apply` to delete, `--days` to change the 7-day floor) without touching the
-session, its report, the RO-Crate, the corpus, the notebooks or the transcript.
+session, its report, the RO-Crate, the notebooks or the transcript.
 The tarball also contains the environment manager's package cache (`/data/mamba`), which can be
 several gigabytes: run `micromamba clean --all --yes` before the backup, or exclude it with
 `--exclude='./mamba'` when only the evidence matters.
@@ -1491,7 +1485,6 @@ loom/                       # Python package
   app/                      # application layer shared by CLI, HTTP and worker
   cli/                      # Typer entry point (loom/cli/main.py)
   core/                     # execution core, context, prompts, sandbox, config
-  corpus/                   # typed research corpus: entities, links, topics, promotion
   execution/                # immutable ExecutionPlan, compilers, ledger, plan store, recovery
   explore/                  # data-first explore layer (docs/pilot.md)
   healing/                  # self-healing strategies and failure classification

@@ -87,3 +87,14 @@ def test_invalidation_is_documented_as_an_operator_path_without_owner_check() ->
     doc = RunLedger.mark_verification.__doc__ or ""
     assert "INVALID" in doc
     assert "owner" in doc.lower()
+
+
+def test_the_manifest_driver_copies_the_pre_command_timeout_into_the_run_config() -> None:
+    from types import SimpleNamespace
+
+    from loom.server.manifest_driver import ManifestMixin
+
+    config = LoomConfig(pre_command_timeout_s=7.5)
+    run_config = ManifestMixin._run_config(SimpleNamespace(config=config))
+    assert run_config.nextflow.pre_command_timeout_s == 7.5
+    assert run_config.nextflow.run_timeout_s == config.run_timeout_seconds

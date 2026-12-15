@@ -412,22 +412,6 @@ def hitl_profile_name(
     return "manual" if legacy == "manual" else "smart"
 
 
-def _stored_download_bytes(stored: Mapping[str, Any]) -> int:
-    """The session's durable download total from ``agent_state``.
-
-    The counter is rebuilt on every drive, so the half the download tool
-    charges must be read back from the durable state; a missing or malformed
-    record means "nothing downloaded yet", never a failed resume.
-    """
-    disk = stored.get("disk")
-    if not isinstance(disk, Mapping):
-        return 0
-    try:
-        return max(0, int(disk.get("download_bytes") or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
 def _runtime_of(session: Mapping[str, Any] | None) -> str | None:
     """The recorded runtime of a session, or None when it was never declared."""
     value = str((session or {}).get("runtime") or "").strip().lower()

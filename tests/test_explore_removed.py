@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import re
 import sqlite3
 from pathlib import Path
 
@@ -131,3 +132,27 @@ def test_legacy_explore_session_reads_as_smart(tmp_path: Path) -> None:
         assert hitl_profile_name(store, "legacy", store.get_session("legacy")) == "smart"
     finally:
         store.close()
+
+
+def test_removed_corpus_routes_answer_json_404(client: TestClient) -> None:
+    response = client.get("/corpus/topics")
+    assert response.status_code == 404
+    assert response.headers["content-type"].startswith("application/json")
+
+
+def test_legacy_free_hitl_fact_reads_as_smart(tmp_path: Path) -> None:
+    store = SessionStore(str(tmp_path / "legacy-free.db"))
+    try:
+        store.create_session("legacy", source="interactive", task_text="old explore")
+        store.set_fact("legacy", "hitl_profile", {"profile": "free"})
+        assert hitl_profile_name(store, "legacy", store.get_session("legacy")) == "smart"
+    finally:
+        store.close()
+
+
+def test_bundled_skill_bodies_do_not_name_removed_tools() -> None:
+    removed = ("literature", "corpus_add", "corpus_list", "corpus_update_hypothesis", "corpus_ref")
+    for path in sorted((ROOT / "skills").rglob("SKILL.md")):
+        body = path.read_text(encoding="utf-8").split("---", 2)[-1]
+        for name in removed:
+            assert not re.search(rf"\b{name}\b", body), f"{path}: removed tool {name!r}"
