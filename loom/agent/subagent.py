@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Delegated exploration: one isolated loop that returns only its answer.
 
 Reconnaissance is the work that ruins a main transcript: forty FASTQ files,

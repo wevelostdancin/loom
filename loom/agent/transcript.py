@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """The durable provider-visible transcript of one agent session (spec section 4).
 
 The transcript is the ONLY history a provider sees. The loop observations are a

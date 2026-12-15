@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """The agent's plan tools: run_plan and read_run (spec section 6).
 
 A model proposal is compiled by the server into an immutable ExecutionPlan,

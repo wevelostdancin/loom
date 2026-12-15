@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Reclaim the intermediate files a finished run no longer needs.
 
 A completed Nextflow run leaves its work directory behind, and that is where a

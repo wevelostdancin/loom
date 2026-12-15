@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Read-only public database tools: NCBI, UniProt, Ensembl, PDB, literature, KEGG.
 
 The agent's network surface follows docs/agent-auto.md §6: a search is a

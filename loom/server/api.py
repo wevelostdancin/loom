@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """FastAPI application — HTTP API (tech-spec §9.3; Этап 0 scaffold + WP2 wiring).
 
 Working endpoints: ``/health``, ``/ready``, ``/pipelines``, ``POST /sessions``

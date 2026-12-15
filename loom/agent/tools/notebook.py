@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Jupyter notebooks as the experiment journal (spec §7.1).
 
 A notebook is the durable record of one experiment: the code that ran, what it

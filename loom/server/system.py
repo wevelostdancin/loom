@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """System HTTP surface: modes, data roots, inbox, export, audit.
 
 All routes are additive to the JSON API. The private router is mounted behind

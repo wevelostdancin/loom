@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """SessionStore - the durable SQLite session store (tech-spec §11).
 
 Schema, migrations and shared helpers live in loom.store.schema; this module

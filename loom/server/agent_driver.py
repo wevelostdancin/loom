@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Agent driver: tools, prompts, the model loop, research state and delegation.
 
 Part of the SessionRunnerService split: this mixin owns one concern and

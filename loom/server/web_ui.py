@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Browser-facing web UI: cookie auth, session browser API, SPA hosting (WP11).
 
 The SPA in ``webapp/`` is a thin client over the same HTTP API the CLI uses:

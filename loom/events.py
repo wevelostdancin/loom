@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Hybrid event bus — durable store + in-process live fan-out (WP3, §8).
 
 Every session event (graph steps, trace deltas, HITL requests, verdicts,

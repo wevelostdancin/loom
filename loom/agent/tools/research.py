@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Research delegation policy: what a literature/database child may call.
 
 The `delegate` tool (`loom/agent/subagent.py`) owns the one child loop; this

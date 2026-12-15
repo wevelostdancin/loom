@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Bounded tool-calling loop: plan -> act -> observe (docs/agent-auto.md §5).
 
 The model is injected, so the loop is deterministic in tests and the S3

@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Store layer: the durable SQLite session store and its schema.
 
 This package is the kernel the server, the execution driver, the agent and the

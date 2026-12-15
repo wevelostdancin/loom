@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Provenance finalization: verdict → artifacts → report (WP5, §12, §14).
 
 Extracted from [loom/server/runner_service.py](loom/server/runner_service.py)

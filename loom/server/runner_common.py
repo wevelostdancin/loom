@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Session execution service: runs one session on its one runtime (WP2, §2).
 
 Two execution paths, one execution core:

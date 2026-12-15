@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Agent memory: durable cross-session facts, extracted at session end (spec §1.3).
 
 The pattern follows Hermes' memory_manager: the session end is the extraction

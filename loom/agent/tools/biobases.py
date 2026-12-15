@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Real-world bio data: GEO/SRA/ENA records and functional interpretation.
 
 The literature tool answers "what was published"; these two tools answer the

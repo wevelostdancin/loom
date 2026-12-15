@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Five deterministic sections of an explore report (docs/pilot.md D8).
 
 Every number rendered here comes from a typed model (DataProfile, Decision,

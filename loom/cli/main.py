@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Loom CLI (typer): run / validate / pipelines / serve (tech-spec §1, T0.10).
 
 ``loom run`` executes an analysis.yaml through ``SessionRunnerService`` —

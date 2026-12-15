@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Store schema: tables, ordered migrations and shared helpers (tech-spec §11).
 
 This module is the leaf of the store package: it imports nothing from loom, so

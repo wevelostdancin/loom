@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Session runner: the composition root of the orchestration/agent/manifest mixins.
 
 The service used to be one 5k-line class. It is now three mixins (orchestration,

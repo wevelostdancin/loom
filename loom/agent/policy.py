@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Effect policy: hardline floors, workspace bounds and approval gates.
 
 The policy answers one question before the dispatcher can touch anything: may

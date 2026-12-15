@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """manage_goal: the agent's handle on the multi-round goal driver (spec §2.4).
 
 The driver itself lives in :mod:`loom.agent.goals` and

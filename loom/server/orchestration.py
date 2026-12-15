@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Orchestration: threads, leases, the HITL control plane and session lifecycle.
 
 Part of the SessionRunnerService split: this mixin owns one concern and

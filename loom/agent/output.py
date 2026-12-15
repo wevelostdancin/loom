@@ -1,3 +1,4 @@
+# TODO: #plan-1 — убрать Loom Explore (corpus/литература/режим Explore) по плану
 """Per-tool output budgets: preview in the prompt, full text on disk.
 
 A tool result can be megabytes (a grep over a genome, a run log). The model
