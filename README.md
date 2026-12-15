@@ -838,8 +838,8 @@ list is in [`loom/core/config.py`](loom/core/config.py).
 | `LOOM_WEBAPP_DIST` | override the served SPA directory | `webapp/dist` |
 | `LOOM_TIMEOUT_SECONDS` | code-execution timeout | `600` |
 | `LOOM_RUN_TIMEOUT_SECONDS` | wall-clock cap for one Nextflow run | no limit |
+| `LOOM_PRE_COMMAND_TIMEOUT_S` | wall-clock cap for one preparation command (index build etc.) | `3600` |
 | `LOOM_MAX_CONCURRENT_RUNS` | pipeline runs in flight per worker (see below) | `2` |
-| `LOOM_AGENT_FALLBACK` | allow the agent-only answer path when no pipeline fits | `true` |
 
 Parallel runs per worker are controlled by `nextflow.max_concurrent_runs` in `LoomConfig` (default `2`)
 or by `LOOM_MAX_CONCURRENT_RUNS`. Nextflow runs are wall-clock bound, so this is the throughput lever
@@ -1572,10 +1572,11 @@ Makefile                    # init / up / down / logs / check / open / test / li
   ([docs/references-pinning.md](docs/references-pinning.md)); until an operator pins them, runs that
   require a reference are blocked. The agent can pin one from a session with `pin_reference`.
 - **No object storage** — only the local artifact store; MinIO/S3 is not implemented.
-- **SQLite, one shared connection** — [`loom/store/`](loom/store/) holds one
-  `sqlite3.connect` handle guarded by a process-local lock. WAL lets the compose `api` + `worker` pair
-  share the file, but this does not scale to many processes; a production deployment needs a real
-  DBMS.
+- **SQLite, one writer plus a reader pool** — [`loom/store/`](loom/store/) keeps one write
+  connection guarded by a process-local re-entrant lock, plus a bounded pool of per-thread
+  read-only connections (WAL lets readers run without waiting on the writer). WAL lets the compose
+  `api` + `worker` pair share the file, but this does not scale to many processes; a production
+  deployment needs a real DBMS.
 - **WAL with `synchronous=NORMAL`** — the store commits once per event/append, so it runs WAL with
   `synchronous=NORMAL` instead of SQLite's `FULL`: a power loss or hard reboot can lose the last
   committed transactions while the database itself stays consistent. Artifact files on disk are

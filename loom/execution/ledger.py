@@ -1003,6 +1003,11 @@ class RunLedger:
         and the session event. Invalid is final and can never be resurrected.
         Verified may not be set on an interrupted run: that outcome needs human
         reconciliation first.
+
+        INVALID is the operator/recovery path: it deliberately has no owner
+        check, because a run whose outputs vanished must be invalidated no
+        matter which live owner wrote it. The actor is attribution for the
+        audit trail, not an authentication check.
         """
         target = VerificationState(state)
         if target is VerificationState.INVALID and (not actor or not actor.strip()):

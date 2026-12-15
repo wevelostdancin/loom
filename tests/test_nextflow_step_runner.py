@@ -857,8 +857,11 @@ def test_a_resume_does_not_rerun_a_completed_pre_command(tmp_path: Path, monkeyp
 def test_a_pre_command_that_hangs_is_a_bounded_failure(tmp_path: Path, monkeypatch) -> None:
     seen: list[dict] = []
     monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
-    monkeypatch.setattr("loom.execution.nextflow_runner._PRE_COMMAND_TIMEOUT_S", 0.2)
-    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+    runner = NextflowStepRunner(
+        FakeRegistry(),
+        NextflowConfig(work_dir=str(tmp_path / "nf"), profile="docker", pre_command_timeout_s=0.2),
+        session_id="s1",
+    )
     step = make_step(
         kind="repair",
         parent_run_id="run-parent",

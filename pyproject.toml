@@ -131,4 +131,6 @@ branch = true
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
-
+# The single source of truth for the coverage gate: `make test` and CI both
+# read it from here instead of repeating the number on the command line.
+fail_under = 82

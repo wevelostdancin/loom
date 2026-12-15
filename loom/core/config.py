@@ -62,6 +62,9 @@ class NextflowConfig:
     #: Wall-clock cap for one Nextflow run (seconds). None waits forever;
     #: the runner service fills it from LoomConfig.timeout_seconds.
     run_timeout_s: float | None = None
+    #: Wall-clock cap for one preparation command (seconds). LOOM_PRE_COMMAND_TIMEOUT_S
+    #: fills it; the runner service copies the deployment value here.
+    pre_command_timeout_s: float = 3600.0
 
 
 @dataclass
@@ -92,6 +95,10 @@ class LoomConfig:
     #: hours, so this is opt-in. A hung run otherwise owns its queue slot.
     run_timeout_seconds: float | None = None
 
+    #: Wall-clock cap for one preparation command (an index build is minutes
+    #: long). LOOM_PRE_COMMAND_TIMEOUT_S overrides the one-hour default.
+    pre_command_timeout_s: float = 3600.0
+
     # LLM settings (API keys still from environment)
     llm: str = "claude-sonnet-4-6"
     temperature: float = 0.7
@@ -108,16 +115,6 @@ class LoomConfig:
     # ``context_max_observation_chars`` (no LLM summarization call).
     context_recent_turns: int = 3
     context_max_observation_chars: int = 800
-
-    # Agent-only answer path (temporary TRUST/SAFETY escape hatch, §7): when
-    # the model concludes that NO pipeline fits the task (an explicit
-    # ``{"pipeline": null}`` answer), route the session to the plain
-    # generate/execute agent loop and answer directly instead of pausing for a
-    # human pipeline choice. This deliberately lets the agent answer tasks
-    # outside the pipeline/bioinformatics contour; it is intended to be
-    # RESTRICTED once the product decides the agent must stay inside the
-    # pipeline contour (set ``LOOM_AGENT_FALLBACK=0`` or default False).
-    agent_fallback_enabled: bool = True
 
     # Pipeline registry and references
     registry_path: str = "./pipelines"
@@ -351,6 +348,9 @@ class LoomConfig:
         env_run_timeout = os.getenv("LOOM_RUN_TIMEOUT_SECONDS")
         if env_run_timeout:
             self.run_timeout_seconds = float(env_run_timeout)
+        env_pre_command_timeout = os.getenv("LOOM_PRE_COMMAND_TIMEOUT_S")
+        if env_pre_command_timeout:
+            self.pre_command_timeout_s = float(env_pre_command_timeout)
         env_llm = os.getenv("LOOM_LLM") or os.getenv("LOOM_LLM_MODEL")
         if env_llm:
             self.llm = env_llm
@@ -378,16 +378,6 @@ class LoomConfig:
         env_source = os.getenv("LOOM_SOURCE")
         if env_source:
             self.source = env_source
-        # Agent-only answer fallback (temporary, see the field doc): accept
-        # the usual truthy spellings; anything else disables it.
-        env_agent_fallback = os.getenv("LOOM_AGENT_FALLBACK")
-        if env_agent_fallback is not None:
-            self.agent_fallback_enabled = env_agent_fallback.strip().lower() in {
-                "1",
-                "true",
-                "yes",
-                "on",
-            }
         env_artifact_root = os.getenv("LOOM_ARTIFACT_ROOT")
         if env_artifact_root:
             self.artifact_root = env_artifact_root
