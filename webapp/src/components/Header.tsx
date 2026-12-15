@@ -1,4 +1,4 @@
-import type { AgentMode, CostSummary, RunMode, SessionStatus, TabKey } from "../api/types";
+import type { CostSummary, RunMode, SessionStatus, TabKey } from "../api/types";
 import {
   STATUS_LABEL,
   STATUS_TONE,
@@ -7,7 +7,7 @@ import {
   formatTokens,
   taskTitle,
 } from "../lib/format";
-import { MODE_HINT, MODE_LABEL, agentModeOf, modeOf } from "../lib/mode";
+import { MODE_HINT, MODE_LABEL, modeOf } from "../lib/mode";
 import { Icon } from "./Icons";
 
 export const TABS: { key: TabKey; label: string }[] = [
@@ -16,22 +16,9 @@ export const TABS: { key: TabKey; label: string }[] = [
   { key: "cost", label: "Токены" },
 ];
 
-/**
- * An Explore session's panes (spec §4.2): the same chat, plus the research
- * views — corpus, hypotheses, artifacts, journal — and the research report.
- */
-export const EXPLORE_TABS: { key: TabKey; label: string }[] = [
-  { key: "transcript", label: "Ход" },
-  { key: "corpus", label: "Корпус" },
-  { key: "hypotheses", label: "Гипотезы" },
-  { key: "artifacts", label: "Артефакты" },
-  { key: "journal", label: "Журнал" },
-  { key: "report", label: "Отчёт" },
-];
-
 /** The label of any pane, for the screen-reader announcement. */
 export function tabLabel(tab: TabKey): string {
-  return [...TABS, ...EXPLORE_TABS].find((item) => item.key === tab)?.label ?? "Ход";
+  return TABS.find((item) => item.key === tab)?.label ?? "Ход";
 }
 
 export function Header({
@@ -53,7 +40,6 @@ export function Header({
   busy,
   onJumpToNow,
   mode,
-  agentMode,
   analysis,
   cost = null,
   phase = null,
@@ -63,7 +49,6 @@ export function Header({
   status: SessionStatus | null;
   sessionId: string | null;
   mode?: RunMode | null;
-  agentMode?: AgentMode | null;
   /** False for a conversation: the report tab is hidden. */
   analysis?: boolean | null;
   updatedAt: string | null;
@@ -98,15 +83,11 @@ export function Header({
   // An open gate makes the human the blocker: the chip says so, plainly.
   const chipText = pending ? "ждёт вас" : status ? STATUS_LABEL[status] : "";
   const phaseText = canStop && phase ? phase : null;
-  // A conversation has no report. Tokens are real for any
-  // session (the strip above shows the live count), so an Auto session keeps
-  // the cost view in the header instead of it being a palette dead end.
-  // An Explore session owns the research panes instead: its token count stays
-  // in the strip, and its run panes give way to the research report.
-  const explore = agentModeOf(agentMode) === "explore";
-  const tabs = explore
-    ? EXPLORE_TABS
-    : analysis === false
+  // A conversation has no report. Tokens are real for any session (the strip
+  // above shows the live count), so a chat keeps the cost view in the header
+  // instead of it being a palette dead end.
+  const tabs =
+    analysis === false
       ? TABS.filter((item) => item.key === "transcript" || item.key === "cost")
       : TABS;
   return (
@@ -170,9 +151,7 @@ export function Header({
                 )
               ) : null}
               {/* The trust chip names the contract of the run in trust terms
-                  (spec §3.3): authoritative, or explicitly without a verdict.
-                  The ecosystem has no chip here: "Explore" names the research
-                  home and the rail, never the run header. */}
+                  (spec §3.3): authoritative, or explicitly without a verdict. */}
               {mode ? (
                 <span
                   className="chip chip-mode"

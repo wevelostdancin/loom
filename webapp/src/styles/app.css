@@ -560,35 +560,6 @@ textarea::placeholder {
   inset: -9px 0;
 }
 
-/* The run-mode toggle of a new session (spec §3.1): same recipe, same hit zone. */
-.composer-mode button {
-  position: relative;
-}
-
-.composer-mode button::after {
-  content: "";
-  position: absolute;
-  inset: -9px 0;
-}
-
-.composer-topic select {
-  height: 26px;
-  max-width: 240px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: var(--loom-r-sm);
-  background: var(--loom-bg-l1);
-  color: var(--loom-label-2);
-  font-size: var(--loom-fs-micro);
-  box-shadow: var(--loom-elev-stroke);
-  cursor: pointer;
-}
-
-.composer-topic select:focus-visible {
-  outline: 2px solid var(--loom-focus);
-  outline-offset: 2px;
-}
-
 /* ------------------------------------------------------------- status */
 
 .conn {
@@ -977,50 +948,6 @@ textarea::placeholder {
 
 .rail-btn {
   position: relative;
-}
-
-.mode-switch {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-
-.mode-option {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 10px 12px;
-  border: var(--loom-hairline) solid var(--loom-border-1);
-  border-radius: var(--loom-r-md);
-  background: var(--loom-bg-l1);
-  color: var(--loom-label-2);
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background var(--loom-t-fast) var(--loom-ease),
-    border-color var(--loom-t-fast) var(--loom-ease);
-}
-
-.mode-option:hover {
-  background: var(--loom-hover);
-}
-
-.mode-option[data-active="true"] {
-  border-color: var(--loom-accent-text);
-  background: var(--loom-accent-weak);
-  color: var(--loom-label-1);
-}
-
-.mode-option-title {
-  font-size: var(--loom-fs-ui);
-  font-weight: 600;
-}
-
-.mode-option-hint {
-  font-size: var(--loom-fs-caption);
-  color: var(--loom-label-caption);
-  line-height: 1.35;
 }
 
 .chip[data-mode="reproduce"] {

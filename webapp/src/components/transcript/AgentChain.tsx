@@ -58,8 +58,6 @@ const TOOL_ICON: Record<string, IconName> = {
   notebook_run: "terminal",
   notebook_verify: "check",
   manage_goal: "list",
-  corpus_add: "archive",
-  corpus_update_hypothesis: "archive",
   data_sources: "search",
   enrichment: "pipelines",
 };

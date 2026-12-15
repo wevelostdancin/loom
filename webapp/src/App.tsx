@@ -1,8 +1,7 @@
 import type { CSSProperties } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { api } from "./api/client";
-import type { AgentMode, HitlProfile, TopicSummary } from "./api/types";
+import type { HitlProfile } from "./api/types";
 import type { Command } from "./components/CommandPalette";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer, type ComposerInput } from "./components/Composer";
@@ -21,7 +20,6 @@ import { ChainBar } from "./components/transcript/ChainBar";
 import { SessionTimeline } from "./components/transcript/SessionTimeline";
 import { activeNode, foldEvents } from "./lib/events";
 import { STATUS_LABEL, taskTitle } from "./lib/format";
-import { isExploreSession } from "./lib/mode";
 import { streamGlobal } from "./lib/sse";
 import { useHotkeys } from "./lib/useHotkeys";
 import { useMediaQuery } from "./lib/useMediaQuery";
@@ -31,7 +29,6 @@ import { actions, authMode, expireSession, shellUnlocked, useAppState } from "./
 import { ArtifactsPanel } from "./views/ArtifactsPanel";
 import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
-import { ExploreSessionPanel } from "./views/ExploreSessionPanel";
 import { ExportView } from "./views/ExportView";
 import { InboxView } from "./views/InboxView";
 import { LoginView } from "./views/LoginView";
@@ -90,32 +87,9 @@ function Welcome({
   hitlProfile: HitlProfile;
   onHitl: (profile: HitlProfile) => void;
 }) {
-  // The composer is the entry point: typing works with zero extra clicks
-  // (spec §3.1). The mode is a segment in the composer bar; Auto/Explore stay
-  // as quick presets.
-  const [agentMode, setAgentMode] = useState<AgentMode>("auto");
-  const [topics, setTopics] = useState<TopicSummary[]>([]);
-  const [topicId, setTopicId] = useState<string | null>(null);
   // A ready system without data roots is a warning, not a green light: the dot
   // must say what the sentence says (ui-brief §5: colour never lies alone).
   const readyTone = ready?.ok && dataRoots > 0 ? "run" : "wait";
-
-  useEffect(() => {
-    let cancelled = false;
-    void api
-      .topics()
-      .then((response) => {
-        if (!cancelled) setTopics(response.topics ?? []);
-      })
-      .catch(() => {
-        // A failed topic list costs the select, not the composer: "Без темы"
-        // still starts an Explore session that keeps its own corpus.
-        if (!cancelled) setTopics([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   return (
     <div className="content welcome">
@@ -130,16 +104,8 @@ function Welcome({
         busy={busy}
         initialValue={seed}
         autoFocus={Boolean(seed)}
-        hitlProfile={agentMode === "auto" ? hitlProfile : null}
-        onHitl={agentMode === "auto" ? onHitl : undefined}
-        agentMode={agentMode}
-        onAgentMode={(mode) => {
-          setAgentMode(mode);
-          if (mode === "auto") setTopicId(null);
-        }}
-        topics={topics}
-        topicId={topicId}
-        onTopicId={setTopicId}
+        hitlProfile={hitlProfile}
+        onHitl={onHitl}
       />
       <div className="welcome-status" aria-live="polite">
         <span className="status-dot" data-tone={readyTone} aria-hidden="true" />
@@ -321,13 +287,9 @@ export function App() {
 
   const current = state.current;
   const status = current?.session.status ?? null;
-  const explore = isExploreSession(current?.session);
 
   // The open session's fact wins; the local toggle only seeds the next one.
-  // An Explore session runs its own `free` profile, so it has no toggle.
-  const activeHitl: HitlProfile | null = explore
-    ? null
-    : (current?.session.hitl_profile ?? hitlProfile);
+  const activeHitl: HitlProfile | null = current?.session.hitl_profile ?? hitlProfile;
 
   const changeHitl = (profile: HitlProfile) => {
     setHitlProfile(profile);
@@ -537,13 +499,9 @@ export function App() {
     }
     // A conversation has no report: the command would open an empty inspector
     // (and ask the server for a 404). Tokens stay — they exist for a chat too.
-    // An Explore session always has its research report, so the command stays;
-    // it has no cost view (spec §4.2), so its tokens command would be a dead end.
-    const noReport = fold.analysis === false && !isExploreSession(state.current?.session);
-    return list.filter(
-      (command) => !(noReport && command.id === "report") && !(explore && command.id === "cost"),
-    );
-  }, [status, theme, fold.analysis, explore, navigate, stop, openSettings, openShortcuts]);
+    const noReport = fold.analysis === false;
+    return list.filter((command) => !(noReport && command.id === "report"));
+  }, [status, theme, fold.analysis, navigate, stop, openSettings, openShortcuts]);
 
   useHotkeys(
     {
@@ -595,21 +553,19 @@ export function App() {
 
   // A conversation has the transcript and its token usage. A deep link or a
   // previous tab that points at a report of a chat moves back to the chat
-  // instead of showing an empty report. An Explore session has no run report
-  // either, but its "report" pane is the research report, so it stays.
+  // instead of showing an empty report.
   useEffect(() => {
     // Wait for the journal: an empty fold is "unknown", not "chat". A chat
     // with a deep-linked report tab is moved back once its events arrive.
     if (
       view === "sessions" &&
-      !explore &&
       fold.analysis === false &&
       state.events.length > 0 &&
       state.tab === "report"
     ) {
       void actions.setTab("transcript");
     }
-  }, [explore, fold.analysis, state.events.length, state.tab, view]);
+  }, [fold.analysis, state.events.length, state.tab, view]);
 
   if (!state.booted) {
     return <div className="empty">Загружаю Loom…</div>;
@@ -632,10 +588,8 @@ export function App() {
     );
   }
 
-  // The composer stays mounted on every Explore pane too: the chat is the left
-  // column of the research workbench, never replaced by a pane.
   const composerVisible =
-    view === "sessions" && Boolean(state.currentId) && (state.tab === "transcript" || explore);
+    view === "sessions" && Boolean(state.currentId) && state.tab === "transcript";
 
   const composer = composerVisible ? (
     // A live drive (running/paused) mounts the Composer with its flow
@@ -700,21 +654,6 @@ export function App() {
         </div>
       );
     }
-    if (explore)
-      return (
-        <div className="content">
-          <Transcript
-            state={state}
-            fold={fold}
-            busy={answering}
-            onApprove={(choice, content) => void answer("approve", { choice, content })}
-            onReject={(comment) => void answer("reject", { comment })}
-            onRetry={() => void actions.retrySession()}
-            onOpenReport={() => void actions.setTab("report")}
-            jumpRef={transcriptJump}
-          />
-        </div>
-      );
     switch (state.tab) {
       case "report":
         return (
@@ -833,7 +772,6 @@ export function App() {
               : undefined
           }
           mode={current?.session.mode ?? null}
-          agentMode={current?.session.agent_mode ?? null}
           analysis={fold.analysis}
           cost={state.cost}
           phase={phase}
@@ -853,18 +791,7 @@ export function App() {
         {view === "sessions" && state.tab === "transcript" && state.currentId ? (
           <SessionTimeline events={state.events} />
         ) : null}
-        {view === "sessions" && explore && state.currentId && state.tab !== "transcript" ? (
-          // Split research workbench (spec §4.2): the transcript and the
-          // composer stay on the left for every research pane; the pane is the
-          // right column. On narrow screens the pane stacks under the chat.
-          <div className="workbench workbench-research">
-            <div className="workbench-main">
-              <div className="main-body">{body()}</div>
-              {composer}
-            </div>
-            <ExploreSessionPanel state={state} tab={state.tab} />
-          </div>
-        ) : view === "sessions" && !explore && state.tab === "transcript" && state.currentId ? (
+        {view === "sessions" && state.tab === "transcript" && state.currentId ? (
           <div className="workbench">
             <div className="workbench-main">
               <div className="main-body">{body()}</div>
