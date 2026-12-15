@@ -37,6 +37,8 @@ const LABEL: Record<string, string> = {
   assistant: "ответ агента",
   user_message: "сообщение оператора",
   tool_started: "инструмент",
+  // A legacy journal row of the removed Explore layer stays readable.
+  corpus_summary: "итог сессии",
 };
 
 interface Point {
