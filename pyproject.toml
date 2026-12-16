@@ -53,6 +53,7 @@ dev = [
     "pre-commit>=3.7,<5",
     "types-PyYAML",
     "ruff>=0.6,<1",
+    "hypothesis>=6.177.0",
 ]
 
 [project.scripts]
