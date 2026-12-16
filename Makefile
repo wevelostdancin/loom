@@ -39,7 +39,7 @@ open:
 	@echo "(first visit: create your account on that page; later: Settings -> Пароль)"
 
 test:
-	uv run --frozen pytest tests/ -q --cov=loom
+	uv run --frozen pytest tests/ -q --cov=loom --cov-report=term-missing --cov-report=xml
 
 eval:
 	uv run --frozen pytest evals -q

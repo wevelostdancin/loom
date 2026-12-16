@@ -18,6 +18,7 @@ uv run --frozen ruff format --check loom tests ci benchmarks examples
 uv run --frozen mypy loom
 uv run --frozen pytest tests/ -q --cov=loom
 uv run --frozen pytest evals -q
+./scripts/diff-cover.sh origin/main   # diff coverage 80% на изменённые строки (после make test)
 
 cd webapp
 npm run sync-tokens:check
