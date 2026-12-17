@@ -12,7 +12,6 @@ import json
 import os
 import select
 import subprocess
-import sys
 import textwrap
 import time
 from pathlib import Path
@@ -24,8 +23,7 @@ from loom.core.config import DEFAULT_SANDBOX_PACKAGES, LoomConfig
 from loom.core.execution import ExecutionContext, execute
 from loom.core.sandbox import SandboxedPython, SandboxPolicy, sandbox_policy_for
 from loom.provenance.environment import sandbox_environment_facts
-
-WORKER = Path(__file__).resolve().parents[1] / "loom" / "core" / "sandbox_worker.py"
+from tests.support import worker_coverage
 
 
 def _context(tmp_path: Path, *, packages: tuple[str, ...] | None = None) -> ExecutionContext:
@@ -477,7 +475,7 @@ class _Channel:
 
 def _raw_worker(
     tmp_path: Path, packages: list[str]
-) -> tuple[subprocess.Popen[bytes], int, _Channel]:
+) -> tuple[subprocess.Popen[bytes], int, _Channel, Path]:
     """Start sandbox_worker.py directly, without SandboxedPython's handshake."""
     workspace = tmp_path / "worker"
     workspace.mkdir()
@@ -500,17 +498,18 @@ def _raw_worker(
         encoding="utf-8",
     )
     process = subprocess.Popen(
-        [sys.executable, "-I", str(WORKER), str(config)],
+        worker_coverage.worker_command(config),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         cwd=str(workspace),
+        env={**os.environ, **worker_coverage.coverage_env(workspace)},
         pass_fds=(command_r, response_w),
         start_new_session=True,
     )
     os.close(command_r)
     os.close(response_w)
-    return process, command_w, _Channel(response_r)
+    return process, command_w, _Channel(response_r), workspace
 
 
 def test_the_worker_preloads_after_the_ready_handshake(tmp_path: Path) -> None:
@@ -522,7 +521,7 @@ def test_the_worker_preloads_after_the_ready_handshake(tmp_path: Path) -> None:
     the preload's completion and reads no command before it, so a command
     written during the preload still runs only after the environment exists.
     """
-    process, command_w, channel = _raw_worker(tmp_path, ["numpy"])
+    process, command_w, channel, workspace = _raw_worker(tmp_path, ["numpy"])
     try:
         assert channel.next()["ready"] is True
         # Written while the worker may still be preloading: it must be buffered
@@ -535,10 +534,12 @@ def test_the_worker_preloads_after_the_ready_handshake(tmp_path: Path) -> None:
         os.write(command_w, b'{"shutdown": true}\n')
         assert process.wait(timeout=30) == 0
     finally:
-        channel.close()
-        os.close(command_w)
         if process.poll() is None:
             process.kill()
+        process.wait(timeout=30)
+        worker_coverage.collect(workspace)
+        channel.close()
+        os.close(command_w)
 
 
 def test_a_slow_preload_does_not_look_like_a_dead_worker(
