@@ -41,6 +41,7 @@ __all__ = [
     "SandboxPolicy",
     "SandboxedPython",
     "sandbox_available",
+    "sandbox_env",
     "sandbox_policy_for",
 ]
 
@@ -74,6 +75,62 @@ READY_TIMEOUT_S = 10.0
 #: than it takes to start the interpreter, and that must not be mistaken for a
 #: hung run (nor be charged to the first code execution's timeout).
 PRELOAD_TIMEOUT_S = 300.0
+
+
+#: Safe variables an agent-started process may inherit from the server. Values
+#: are preserved (the agent's PATH still finds the CLI tools it had before),
+#: while everything not named here is dropped (S1).
+_AGENT_ENV_PASSTHROUGH = ("PATH", "LANG", "LC_ALL", "TERM")
+
+#: Explicit secret-name denylist, applied on top of the allowlist so a future
+#: addition to _AGENT_ENV_PASSTHROUGH cannot silently reintroduce credentials.
+_SECRET_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
+_DENIED_AGENT_ENV_NAMES = frozenset(
+    {
+        "LOOM_AUTH_FILE",
+        "LOOM_UPDATER_TOKEN",
+        "LOOM_API_TOKEN",
+        "LOOM_CUSTOM_API_KEY",
+    }
+)
+
+
+def _is_secret_env_name(name: str) -> bool:
+    upper = name.upper()
+    return upper in _DENIED_AGENT_ENV_NAMES or any(
+        marker in upper for marker in _SECRET_ENV_MARKERS
+    )
+
+
+def sandbox_env(workspace: str | Path) -> dict[str, str]:
+    """Secret-free environment for an agent-started host process (S1).
+
+    The agent can copy ``env`` into the session transcript, SSE and RO-Crate,
+    so this is an allowlist, not ``dict(os.environ)``. Provider keys, API
+    tokens, ``*_SECRET``/``*_PASSWORD`` names and ``LOOM_AUTH_FILE`` never
+    reach it. Bash and run_tool share this helper through
+    :func:`loom.agent.tools.shell.sandbox_launch`; :meth:`SandboxedPython._start`
+    mirrors the same allowlist for the Python worker.
+    """
+    ws = Path(workspace)
+    env: dict[str, str] = {
+        name: os.environ[name]
+        for name in _AGENT_ENV_PASSTHROUGH
+        if name in os.environ and not _is_secret_env_name(name)
+    }
+    env.setdefault("PATH", "/usr/bin:/bin")
+    env.update(
+        {
+            "HOME": str(ws),
+            "TMPDIR": str(ws / "tmp"),
+            "MPLCONFIGDIR": str(ws / ".mpl"),
+            "MPLBACKEND": "Agg",
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "LANG": env.get("LANG") or "C.UTF-8",
+        }
+    )
+    return env
 
 
 def _system_read_roots() -> tuple[Path, ...]:
