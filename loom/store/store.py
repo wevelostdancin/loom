@@ -54,7 +54,7 @@ from loom.store.schema import (
     _now,
 )
 
-__all__ = ["TERMINAL_STATUSES", "SessionStore"]
+__all__ = ["ALLOWED_TRANSITIONS", "TERMINAL_STATUSES", "SessionStore"]
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,18 @@ logger = logging.getLogger(__name__)
 #: cannot drift apart: refused used to be missing here while gc and recovery
 #: already treated it as terminal.
 TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled", "refused"})
+
+#: Legal outgoing transitions of a *live* session. A terminal status has no
+#: outgoing edge here: ``update_status`` never writes over one (B1/B6), and a
+#: follow-up/restart goes through ``restart_status`` instead so that an approve
+#: racing a cancel cannot revive the row. ``pending`` is deliberately open —
+#: callers (queue worker, tests, direct control) seed it into any live state.
+ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "pending": frozenset(SESSION_STATUSES),
+    "running": frozenset({"waiting_hitl", "paused", "done", "failed", "cancelled", "refused"}),
+    "waiting_hitl": frozenset({"running", "paused", "done", "failed", "cancelled", "refused"}),
+    "paused": frozenset({"running", "waiting_hitl", "done", "failed", "cancelled", "refused"}),
+}
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -644,10 +656,19 @@ class SessionStore:
 
     @_rollback_on_error
     def update_status(self, session_id: str, status: str) -> None:
-        """Set ``sessions.status`` (one of SESSION_STATUSES) and bump updated_at.
+        """Move ``sessions.status`` along :data:`ALLOWED_TRANSITIONS` (B1/B6).
+
+        The write is a CAS on the status read under the store lock: a terminal
+        status is sticky (it has no outgoing edge), an illegal transition is
+        ignored, and a concurrent writer that changed the row in between wins.
+        Silently ignoring a refused transition is deliberate — every caller
+        (finish, fail, approve…) is one branch of a race and must not turn
+        "another writer won" into an exception on its own thread. An explicit
+        follow-up uses :meth:`restart_status` instead.
 
         Raises:
             ValueError: If ``status`` is not an allowed lifecycle status.
+                Also for an unknown session, as before.
 
         """
         if status not in SESSION_STATUSES:
@@ -655,13 +676,82 @@ class SessionStore:
                 f"invalid status {status!r}: expected one of {sorted(SESSION_STATUSES)}"
             )
         with self._lock:
-            cursor = self._conn.execute(
-                "UPDATE sessions SET status = ?, updated_at = ? WHERE session_id = ?",
-                (status, _now(), session_id),
+            row = self._conn.execute(
+                "SELECT status FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"unknown session: {session_id}")
+            current = str(row["status"])
+            if current == status:
+                return
+            if current in TERMINAL_STATUSES or status not in ALLOWED_TRANSITIONS.get(
+                current, frozenset()
+            ):
+                logger.info("session %s: ignored transition %s -> %s", session_id, current, status)
+                return
+            self._conn.execute(
+                "UPDATE sessions SET status = ?, updated_at = ?"
+                " WHERE session_id = ? AND status = ?",
+                (status, _now(), session_id, current),
             )
             self._commit()
-        if cursor.rowcount == 0:
-            raise ValueError(f"unknown session: {session_id}")
+
+    @_rollback_on_error
+    def transition_status(self, session_id: str, status: str, *, expected: str) -> bool:
+        """Compare-and-set ``expected -> status``; True only when this call won.
+
+        This is the durable claim the control plane needs: approve/cancel/finish
+        can read a status, do slow work, and only then try to move it. A second
+        caller that raced the transition gets ``False`` and must not drive.
+        Unlike :meth:`update_status` this does not consult the transition table
+        (the caller names both ends explicitly), but it still refuses to write
+        an invalid status and still uses the ``WHERE status = ?`` guard.
+        """
+        if status not in SESSION_STATUSES:
+            raise ValueError(
+                f"invalid status {status!r}: expected one of {sorted(SESSION_STATUSES)}"
+            )
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE sessions SET status = ?, updated_at = ?"
+                " WHERE session_id = ? AND status = ?",
+                (status, _now(), session_id, expected),
+            )
+            self._commit()
+        return cursor.rowcount > 0
+
+    @_rollback_on_error
+    def restart_status(self, session_id: str) -> str:
+        """CAS a terminal session back to ``running`` for an explicit follow-up.
+
+        ``update_status`` keeps terminal statuses sticky (B1/B6); a rewind or a
+        user follow-up is a *new turn*, not a transition of the old one, so it
+        goes through this method. It still fails against a concurrent writer:
+        the ``WHERE status = ?`` predicate is the same CAS as everywhere else.
+
+        Returns:
+            ``"running"`` when applied, or the status that won the race.
+
+        Raises:
+            ValueError: Unknown session.
+
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"unknown session: {session_id}")
+            current = str(row["status"])
+            if current not in TERMINAL_STATUSES:
+                return current
+            cursor = self._conn.execute(
+                "UPDATE sessions SET status = 'running', updated_at = ?"
+                " WHERE session_id = ? AND status = ?",
+                (_now(), session_id, current),
+            )
+            self._commit()
+        return "running" if cursor.rowcount > 0 else current
 
     @_rollback_on_error
     def cancel_if_active(self, session_id: str) -> str:
