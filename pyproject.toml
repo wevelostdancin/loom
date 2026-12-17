@@ -3,7 +3,7 @@ name = "loom"
 version = "0.1.0"
 description = "Reproducible agro/biotech analysis platform with audit"
 requires-python = ">=3.11"
-license = "Apache-2.0"
+license = "PolyForm-Noncommercial-1.0.0"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",

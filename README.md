@@ -2,7 +2,7 @@
 
 **Reproducible agro/biotech analysis platform with a built-in audit trail.**
 
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](pyproject.toml)
 
 Loom turns a natural-language analysis request — or an explicit `analysis.yaml` — into a
@@ -23,8 +23,9 @@ means adding a registry entry, not rewriting the core.
 > [Pipelines and references](#pipelines-and-references) and [Known limitations](#known-limitations).
 
 > **Attribution:** the agent core is based on [Biomni](https://github.com/snap-stanford/biomni)
-> (snap-stanford), Apache-2.0. This repository is Apache-2.0 as well; see [`LICENSE`](LICENSE) and
-> [`NOTICE`](NOTICE).
+> (snap-stanford), Apache-2.0. Loom itself is source-available under the
+> [PolyForm Noncommercial License 1.0.0](LICENSE); commercial use requires a separate license.
+> See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 
 ---
 
@@ -1621,7 +1622,10 @@ Makefile                    # init / up / down / logs / check / open / test / li
 
 ## License and attribution
 
-Apache License 2.0 — see [`LICENSE`](LICENSE). The agent core is derived from
-[Biomni](https://github.com/snap-stanford/biomni); see [`NOTICE`](NOTICE) for the attribution details.
+PolyForm Noncommercial License 1.0.0 — see [`LICENSE`](LICENSE). Loom is source-available and not
+OSI-approved open source: noncommercial use is permitted, while commercial use requires a separate
+written license. The agent core is derived from
+[Biomni](https://github.com/snap-stanford/biomni), licensed under Apache-2.0; see [`NOTICE`](NOTICE)
+for the attribution details.
 
 Copyright 2026 Loom contributors.
