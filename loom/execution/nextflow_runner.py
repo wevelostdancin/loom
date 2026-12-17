@@ -23,9 +23,8 @@ import logging
 import os
 import signal
 import subprocess
-import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
@@ -50,6 +49,7 @@ from loom.registry.references import (
 from loom.runner.nextflow import (
     CANCEL_GRACE_S,
     PipelineRunRequest,
+    build_run_env,
     cancel,
     get_active_run,
     process_cmdline,
@@ -454,48 +454,20 @@ def _append_pre_command_log(work_dir: Path, text: str) -> None:
             logger.warning("cannot append the pre-command log in %s", work_dir, exc_info=True)
 
 
-#: Serializes the process-environment patch of one launch. The launcher starts
-#: Nextflow with the inherited environment (it takes no env mapping), so a
-#: step's prefix is made visible for the duration of the launch call only.
-_LAUNCH_ENV_LOCK = threading.Lock()
-
-#: The process-environment keys a step's environment overrides.
-_ENV_KEYS = ("PATH", "CONDA_PREFIX")
-
-
-@contextlib.contextmanager
-def _launched_environment(env_dir: Path | None) -> Iterator[None]:
-    """Run one launch with an environment's bin/ first on PATH.
+def _step_run_env(env_dir: Path | None) -> dict[str, str]:
+    """The explicit child env of one step: allowlist plus its prefix overrides.
 
     A conda prefix is not usable by activation alone when the caller is not a
     shell: bin/ on PATH is what makes samtools resolve, and CONDA_PREFIX is
-    what lets the packaged scripts find their own libraries. The launcher takes
-    no env mapping, so the patch is applied to the process environment for the
-    duration of the launch call: the child snapshots it when it forks, and the
-    lock keeps two concurrent launches from seeing each other's prefix.
+    what lets the packaged scripts find their own libraries. The env is built
+    here and handed to each Popen — the server's os.environ is never patched,
+    so another thread cannot inherit a prefix that belongs to this step
+    (B2), and no server secret reaches a pipeline child (B1/B27, S1).
     """
-    # The lock is taken even when the step declared no environment: an
-    # env-less launch that forked while another thread had a prefix patched
-    # into os.environ inherited it, and its provenance then claimed the
-    # deployment environment while it ran another step's binaries
-    # (2026-11-12 audit). run_pipeline is non-blocking (Popen), so the lock
-    # covers validation plus the fork, not the run itself.
-    with _LAUNCH_ENV_LOCK:
-        if env_dir is None:
-            yield
-            return
-        patched = environment_process_env(env_dir, os.environ)
-        previous = {key: os.environ.get(key) for key in _ENV_KEYS}
-        for key in _ENV_KEYS:
-            os.environ[key] = patched[key]
-        try:
-            yield
-        finally:
-            for key, value in previous.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
+    base = build_run_env()
+    if env_dir is None:
+        return base
+    return environment_process_env(env_dir, base)
 
 
 def _script_pins_container(step: PlanStep) -> bool:
@@ -680,6 +652,7 @@ class NextflowStepRunner:
         token: CancellationToken,
         *,
         resume: bool,
+        env: Mapping[str, str],
     ) -> StepExecution | None:
         """Run the step's argv preparation commands; None when all succeeded.
 
@@ -700,14 +673,18 @@ class NextflowStepRunner:
                 )
             if (index, argv) in completed:
                 continue
-            outcome = self._run_pre_command(argv, work_dir, token)
+            outcome = self._run_pre_command(argv, work_dir, token, env)
             if outcome is not None:
                 return outcome
             _record_pre_command(work_dir, index, argv)
         return None
 
     def _run_pre_command(
-        self, argv: tuple[str, ...], work_dir: Path, token: CancellationToken
+        self,
+        argv: tuple[str, ...],
+        work_dir: Path,
+        token: CancellationToken,
+        env: Mapping[str, str],
     ) -> StepExecution | None:
         """Run one preparation command in the work dir; None on success."""
         label = " ".join(argv)
@@ -721,6 +698,9 @@ class NextflowStepRunner:
                 # Own session, like the launcher: a timeout can end the whole
                 # group instead of a wrapper whose children keep writing.
                 start_new_session=True,
+                # Same secret-free env as the launcher (B27): a repair command
+                # must not see the server's keys either.
+                env=dict(env),
             )
         except OSError as exc:
             _append_pre_command_log(work_dir, header + f"[pre-command] cannot start: {exc}\n")
@@ -909,10 +889,23 @@ class NextflowStepRunner:
                 # intent is replaced by the new one below (the lock this process
                 # now holds stays).
                 _remove_launch_intent(work_dir)
+            # Resolve the step's environment before ANY child starts: a repair
+            # pre-command needs the same prefix as Nextflow. The env is passed
+            # explicitly to each Popen; the server's os.environ is untouched.
+            try:
+                environment = self._environment(step)
+            except (KeyError, OSError, ValueError) as exc:
+                return StepExecution(
+                    state=RunState.FAILED,
+                    work_dir=work_dir,
+                    error_code="prelaunch_failed",
+                    error=str(exc),
+                )
+            child_env = _step_run_env(environment)
             # Preparation happens before the launch intent exists: a command
             # that fails leaves no phantom run behind, and the step never
             # starts Nextflow on an unprepared work dir.
-            prepared = self._run_pre_commands(step, work_dir, token, resume=resume)
+            prepared = self._run_pre_commands(step, work_dir, token, resume=resume, env=child_env)
             if prepared is not None:
                 return prepared
             try:
@@ -949,18 +942,14 @@ class NextflowStepRunner:
                     ),
                 )
                 run_config = self._launch_config(spec, step)
-                # The environment a step named is made visible to the launcher
-                # for the duration of this call: bin/ first on PATH and
-                # CONDA_PREFIX pointing at the prefix.
-                environment = self._environment(step)
-                with _launched_environment(environment):
-                    handle = run_pipeline(
-                        request,
-                        run_config,
-                        run_id=run_id,
-                        work_dir=work_dir,
-                        resume=resume,
-                    )
+                handle = run_pipeline(
+                    request,
+                    run_config,
+                    run_id=run_id,
+                    work_dir=work_dir,
+                    resume=resume,
+                    env=child_env,
+                )
             except (KeyError, OSError, RuntimeError, ValueError) as exc:
                 _remove_quiet(work_dir / LAUNCH_JSON)
                 _remove_quiet(work_dir / f"{LAUNCH_JSON}.tmp")

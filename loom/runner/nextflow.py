@@ -27,6 +27,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,22 @@ from loom.runner.params import (
 logger = logging.getLogger(__name__)
 
 _VERSION_RE = re.compile(r"version\s+(\S+)")
+
+#: Env names a pipeline child may inherit from the server process (S1/B1/B27).
+#: Everything else — LLM keys, tokens, DSNs, auth-file paths — is dropped.
+_RUN_ENV_NAMES = frozenset({"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"})
+_RUN_ENV_PREFIXES = ("NXF_", "JAVA_")
+#: A caller may add explicit step/env variables, never a secret-looking one.
+_SECRET_ENV_SUFFIXES = (
+    "_KEY",
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASSWD",
+    "_DSN",
+    "_CREDENTIALS",
+)
+_SECRET_ENV_NAMES = frozenset({"LOOM_AUTH_FILE"})
 
 #: Timeout for the ``ps`` command-line probe in :func:`process_cmdline`; a
 #: hung ``ps`` must never stall a cancellation.
@@ -114,6 +131,38 @@ def _resolve_nextflow_binary(config: NextflowConfig) -> str:
     return found
 
 
+def _is_run_secret(name: str) -> bool:
+    """Whether an env name looks like a credential that must not reach a child."""
+    upper = name.upper()
+    return upper in _SECRET_ENV_NAMES or upper.endswith(_SECRET_ENV_SUFFIXES)
+
+
+def build_run_env(
+    overrides: Mapping[str, str] | None = None,
+    *,
+    base: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build the environment of a Nextflow/pre-command child (S1, B1, B27).
+
+    The base is an allowlist of the server process: PATH, HOME, TMPDIR,
+    LANG/LC_ALL and the NXF_*/JAVA_* families the runtime needs. Explicit
+    overrides (a step's environment: the prefix's bin/ on PATH, CONDA_PREFIX,
+    ...) are merged on top. A secret-looking name is refused in BOTH sources:
+    an allowed prefix is not a bypass (NXF_AUTH_TOKEN, JAVA_SECRET_KEY), and a
+    pipeline or repair command must not be able to echo server credentials.
+    """
+    source = os.environ if base is None else base
+    env = {
+        name: value
+        for name, value in source.items()
+        if (name in _RUN_ENV_NAMES or name.startswith(_RUN_ENV_PREFIXES))
+        and not _is_run_secret(name)
+    }
+    if overrides:
+        env.update((name, value) for name, value in overrides.items() if not _is_run_secret(name))
+    return env
+
+
 def run_pipeline(
     request: PipelineRunRequest,
     config: NextflowConfig,
@@ -121,6 +170,7 @@ def run_pipeline(
     run_id: str | None = None,
     work_dir: str | Path | None = None,
     resume: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> RunHandle:
     """Validate, assemble and launch a pipeline run (non-blocking).
 
@@ -133,6 +183,8 @@ def run_pipeline(
         resume: Attach to an existing run (``-resume``) instead of starting
             a fresh one — used when a previous process was interrupted by a
             server restart (§13.1).
+        env: Explicit step/environment overrides merged into the allowlist
+            built from the server environment; None means allowlist only.
 
     Returns:
         Handle with run id, work dir, trace path, params-file path and the
@@ -224,6 +276,8 @@ def run_pipeline(
             stdout=log_handle,
             stderr=subprocess.STDOUT,
             cwd=str(work_dir),  # the run executes inside its work dir (T11.4)
+            # Secrets of the server process never reach the pipeline's children.
+            env=build_run_env(env),
             # Own session → nextflow is a process-group leader, so cancel()
             # can signal the whole group (launcher + JVM children), not just
             # the launcher pid (T6.2).
@@ -331,6 +385,7 @@ def check_nextflow(config: NextflowConfig) -> str:
             text=True,
             timeout=60,
             check=False,
+            env=build_run_env(),  # the version probe starts a JVM too (S1)
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"nextflow -version timed out: {binary}") from exc
@@ -494,6 +549,7 @@ def wait(run_handle: RunHandle, timeout_s: float | None = None) -> int:
 __all__ = [
     "PipelineRunRequest",
     "RunHandle",
+    "build_run_env",
     "cancel",
     "check_nextflow",
     "get_active_run",

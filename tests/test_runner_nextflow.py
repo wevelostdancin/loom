@@ -6,6 +6,7 @@ version line for ``-version``, and honours ``$FAKE_NEXTFLOW_SLEEP`` /
 ``$FAKE_NEXTFLOW_EXIT_CODE`` for wait/cancel tests.
 """
 
+import os
 import signal
 import stat
 import subprocess
@@ -76,6 +77,11 @@ def make_pipeline(**overrides):
 @pytest.fixture
 def fake_nextflow(tmp_path, monkeypatch):
     """Create the fake nextflow script; return its path."""
+    # The fake binary's control channel is env-based; with the production
+    # allowlist in place it must be named explicitly as a test-only prefix.
+    monkeypatch.setattr(
+        "loom.runner.nextflow._RUN_ENV_PREFIXES", ("NXF_", "JAVA_", "FAKE_NEXTFLOW_")
+    )
     script = tmp_path / "nextflow"
     script.write_text(FAKE_SCRIPT, encoding="utf-8")
     script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -458,3 +464,174 @@ def test_wait_escalates_to_sigkill_when_sigterm_is_ignored(tmp_path, monkeypatch
         wait(handle, timeout_s=0.3)
     assert handle.process is not None
     assert handle.process.poll() is not None
+
+
+# --- #plan-31: child env allowlist (B1/B27, S1) -------------------------------
+
+
+def test_nextflow_child_env_excludes_server_secrets_and_keeps_the_allowlist(tmp_path, monkeypatch):
+    """A real child process sees PATH/HOME/TMPDIR/NXF_*/JAVA_* but no secrets."""
+    record = tmp_path / "child-env.txt"
+    binary = tmp_path / "nextflow-env"
+    binary.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/bin/bash
+            env > "{record}"
+            exit 0
+            """
+        ),
+        encoding="utf-8",
+    )
+    binary.chmod(binary.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    for name, value in {
+        "AUDIT_SECRET_TOKEN": "s3cr3t-do-not-leak",
+        "OPENAI_API_KEY": "sk-audit-canary",
+        "LOOM_API_TOKEN": "loom-audit-canary",
+        "NXF_AUTH_TOKEN": "nxf-token-canary",
+        "JAVA_SECRET_KEY": "java-key-canary",
+        "NXF_AUDIT_FLAG": "nxf-kept",
+        "JAVA_AUDIT_FLAG": "java-kept",
+        "NXF_OPTS": "-Dnxf.kept=true",
+        "JAVA_HOME": "/opt/java-home",
+        "TMPDIR": str(tmp_path / "tmp"),
+        "LC_ALL": "C",
+    }.items():
+        monkeypatch.setenv(name, value)
+    config = NextflowConfig(nextflow_path=str(binary), work_dir=str(tmp_path / "work"))
+
+    handle = run_pipeline(make_request(make_pipeline()), config)
+
+    assert wait(handle) == 0
+    child = dict(
+        line.split("=", 1)
+        for line in record.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    for name in (
+        "AUDIT_SECRET_TOKEN",
+        "OPENAI_API_KEY",
+        "LOOM_API_TOKEN",
+        "NXF_AUTH_TOKEN",
+        "JAVA_SECRET_KEY",
+    ):
+        assert name not in child, f"{name} leaked into the Nextflow child env"
+    assert child["PATH"] == os.environ["PATH"]
+    assert child["HOME"] == os.environ["HOME"]
+    assert child["TMPDIR"] == str(tmp_path / "tmp")
+    assert child["LC_ALL"] == "C"
+    assert child["NXF_AUDIT_FLAG"] == "nxf-kept"
+    assert child["JAVA_AUDIT_FLAG"] == "java-kept"
+    assert child["NXF_OPTS"] == "-Dnxf.kept=true"
+    assert child["JAVA_HOME"] == "/opt/java-home"
+
+
+def test_run_pipeline_passes_an_explicit_env_to_popen(fake_nextflow, tmp_path, monkeypatch):
+    """The launcher hands Popen an env mapping, not the inherited os.environ."""
+    captured: dict[str, object] = {}
+
+    class FakeProcess:
+        pid = 4242
+
+    def fake_popen(command, **kwargs):
+        captured["env"] = kwargs.get("env")
+        return FakeProcess()
+
+    monkeypatch.setattr("loom.runner.nextflow.subprocess.Popen", fake_popen)
+    monkeypatch.setenv("AUDIT_SECRET_TOKEN", "canary")
+    monkeypatch.setenv("NXF_KEEP", "kept")
+
+    handle = run_pipeline(make_request(make_pipeline()), make_config(fake_nextflow, tmp_path))
+
+    env = captured["env"]
+    assert isinstance(env, dict), "Popen was called without an explicit env mapping"
+    assert handle.process is not None and handle.process.pid == 4242
+    assert "AUDIT_SECRET_TOKEN" not in env
+    assert env["NXF_KEEP"] == "kept"
+    assert env["PATH"] == os.environ["PATH"]
+
+
+def test_run_pipeline_merges_explicit_env_overrides_without_secrets(
+    fake_nextflow, tmp_path, monkeypatch
+):
+    """Step/env overrides (PATH, CONDA_PREFIX) travel explicitly; secrets never do."""
+    captured: dict[str, object] = {}
+
+    class FakeProcess:
+        pid = 4242
+
+    def fake_popen(command, **kwargs):
+        captured["env"] = kwargs.get("env")
+        return FakeProcess()
+
+    monkeypatch.setattr("loom.runner.nextflow.subprocess.Popen", fake_popen)
+
+    run_pipeline(
+        make_request(make_pipeline()),
+        make_config(fake_nextflow, tmp_path),
+        env={
+            "CONDA_PREFIX": "/opt/env",
+            "STEP_VALUE": "v",
+            "AUDIT_SECRET_TOKEN": "smuggled-canary",
+        },
+    )
+
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env["CONDA_PREFIX"] == "/opt/env"
+    assert env["STEP_VALUE"] == "v"
+    assert "AUDIT_SECRET_TOKEN" not in env
+
+
+def test_build_run_env_is_the_shared_allowlist_seam(monkeypatch):
+    """The single env builder is reusable by the launcher and pre-commands."""
+    from loom.runner import nextflow as nf
+
+    build = getattr(nf, "build_run_env", None)
+    assert callable(build), "the shared build_run_env seam is missing"
+    monkeypatch.setenv("AUDIT_SECRET_TOKEN", "canary")
+    monkeypatch.setenv("NXF_KEEP", "kept")
+
+    env = build({"CONDA_PREFIX": "/opt/env"})
+
+    assert "AUDIT_SECRET_TOKEN" not in env
+    assert env["NXF_KEEP"] == "kept"
+    assert env["CONDA_PREFIX"] == "/opt/env"
+
+
+def test_build_run_env_refuses_secret_names_inside_allowed_prefixes(monkeypatch):
+    """NXF_*/JAVA_* are allowed families, not a bypass of the secret deny."""
+    from loom.runner import nextflow as nf
+
+    monkeypatch.setenv("NXF_AUTH_TOKEN", "nxf-token-canary")
+    monkeypatch.setenv("JAVA_SECRET_KEY", "java-key-canary")
+    monkeypatch.setenv("NXF_OPTS", "-Dnxf.kept=true")
+    monkeypatch.setenv("JAVA_HOME", "/opt/java-home")
+
+    env = nf.build_run_env()
+
+    assert "NXF_AUTH_TOKEN" not in env
+    assert "JAVA_SECRET_KEY" not in env
+    assert env["NXF_OPTS"] == "-Dnxf.kept=true"
+    assert env["JAVA_HOME"] == "/opt/java-home"
+
+
+def test_check_nextflow_probe_also_uses_the_allowlist(fake_nextflow, tmp_path, monkeypatch):
+    """The version probe starts a JVM too; it must not inherit server secrets."""
+    captured: dict[str, object] = {}
+
+    def fake_run(command, **kwargs):
+        captured["env"] = kwargs.get("env")
+        return subprocess.CompletedProcess(
+            command, 0, "N E X T F L O W  version 23.10.0 build 5888\n", ""
+        )
+
+    monkeypatch.setattr("loom.runner.nextflow.subprocess.run", fake_run)
+    monkeypatch.setenv("AUDIT_SECRET_TOKEN", "probe-canary")
+    monkeypatch.setenv("NXF_KEEP", "kept")
+
+    assert check_nextflow(make_config(fake_nextflow, tmp_path)) == "23.10.0"
+    env = captured["env"]
+    assert isinstance(env, dict), "the version probe inherited os.environ"
+    assert "AUDIT_SECRET_TOKEN" not in env
+    assert env["NXF_KEEP"] == "kept"

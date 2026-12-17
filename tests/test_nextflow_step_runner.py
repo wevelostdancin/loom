@@ -93,7 +93,7 @@ def fake_launch(
 ):
     """A run_pipeline look-alike: asserts the lock, starts a real subprocess."""
 
-    def launch(request, cfg, *, run_id: str, work_dir, resume: bool) -> RunHandle:
+    def launch(request, cfg, *, run_id: str, work_dir, resume: bool, env=None) -> RunHandle:
         work_dir = Path(work_dir)
         if seen is not None:
             record = {
@@ -105,6 +105,7 @@ def fake_launch(
                 "inputs": dict(request.inputs),
                 "reference": request.reference,
                 "metadata": dict(request.metadata),
+                "launch_env": env,
                 "lock_exists": (work_dir / "launch.lock").exists(),
                 "launch_json": (
                     json.loads((work_dir / "launch.json").read_text(encoding="utf-8"))
@@ -340,7 +341,7 @@ def test_launch_json_is_durable_while_the_run_is_live(tmp_path: Path, monkeypatc
 
 
 def test_a_prelaunch_failure_removes_the_lock(tmp_path: Path, monkeypatch) -> None:
-    def explode(request, cfg, *, run_id, work_dir, resume):
+    def explode(request, cfg, *, run_id, work_dir, resume, env=None):
         raise ValueError("input validation failed: bad fastq")
 
     monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", explode)
@@ -357,7 +358,7 @@ def test_a_prelaunch_failure_removes_the_lock(tmp_path: Path, monkeypatch) -> No
 
 
 def test_a_missing_pipeline_is_a_prelaunch_failure(tmp_path: Path, monkeypatch) -> None:
-    def explode(request, cfg, *, run_id, work_dir, resume):
+    def explode(request, cfg, *, run_id, work_dir, resume, env=None):
         raise AssertionError("must not launch an unknown pipeline")
 
     class UnknownRegistry:
@@ -599,7 +600,9 @@ def test_a_timeout_that_cannot_reap_the_process_keeps_its_launch_record(
     """
     processes: list[subprocess.Popen] = []
 
-    def unkillable_launch(request, cfg, *, run_id: str, work_dir, resume: bool) -> RunHandle:
+    def unkillable_launch(
+        request, cfg, *, run_id: str, work_dir, resume: bool, env=None
+    ) -> RunHandle:
         work_dir = Path(work_dir)
         log = (work_dir / "runner.log").open("w", encoding="utf-8")
         try:
@@ -892,3 +895,53 @@ def test_a_pre_command_that_hangs_is_a_bounded_failure(tmp_path: Path, monkeypat
     assert result.error_code == "pre_command_failed"
     assert "timed out" in (result.error or "")
     assert seen == []
+
+
+# --- #plan-31: the step's children get the allowlist, not the server env -------
+
+
+def test_a_step_pre_command_uses_the_same_secret_free_env_as_nextflow(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A REPAIR pre-command gets the allowlist plus the step env, no secrets."""
+    record = tmp_path / "pre-env.txt"
+    dump_env = (
+        "import os, pathlib; "
+        f"pathlib.Path({str(record)!r}).write_text("
+        "'\\n'.join(f'{k}={v}' for k, v in sorted(os.environ.items())))"
+    )
+    env_root = tmp_path / "envs"
+    env_dir = env_root / "bio-tools"
+    (env_dir / "bin").mkdir(parents=True)
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    monkeypatch.setenv("AUDIT_SECRET_TOKEN", "pre-canary")
+    monkeypatch.setenv("OPENAI_API_KEY", "pre-key-canary")
+    monkeypatch.setenv("NXF_PRE_FLAG", "pre-kept")
+    runner = NextflowStepRunner(
+        FakeRegistry(), config(tmp_path), session_id="s1", env_root=env_root
+    )
+    step = make_step(
+        kind="repair",
+        parent_run_id="run-parent",
+        env="bio-tools",
+        pre_commands=((sys.executable, "-c", dump_env),),
+    )
+
+    result = run_step(runner, tmp_path / "work", step=step)
+
+    assert result.state is RunState.SUCCEEDED, result.error
+    child = dict(
+        line.split("=", 1)
+        for line in record.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    for name in ("AUDIT_SECRET_TOKEN", "OPENAI_API_KEY"):
+        assert name not in child, f"{name} leaked into the pre-command env"
+    assert child["NXF_PRE_FLAG"] == "pre-kept"
+    assert child["PATH"].startswith(f"{env_dir / 'bin'}{os.pathsep}")
+    assert child["CONDA_PREFIX"] == str(env_dir)
+    launch_env = seen[0]["launch_env"]
+    assert isinstance(launch_env, dict), "run_pipeline received no explicit env mapping"
+    assert "AUDIT_SECRET_TOKEN" not in launch_env
+    assert launch_env["CONDA_PREFIX"] == str(env_dir)
