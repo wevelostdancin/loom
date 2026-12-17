@@ -10,6 +10,7 @@
 import { useRef, useSyncExternalStore } from "react";
 
 import { ApiError, api, type SessionQuery } from "../api/client";
+import type { ShellView } from "../components/Rail";
 import type {
   ArtifactItem,
   AuthMe,
@@ -97,23 +98,35 @@ export interface AppState {
   booted: boolean;
   auth: AuthMe | null;
   authError: string | null;
+  /** The rail destination; part of the URL so reload/back-forward work. */
+  view: ShellView;
   sessions: SessionSummary[];
   sessionsTotal: number;
   /** Server-side rows consumed; distinct from `sessions.length` after dedupe. */
   sessionsOffset: number;
   sessionsLoading: boolean;
   sessionsLoadingMore: boolean;
+  /** Human message when the session list request failed — never "no sessions". */
+  sessionsError: string | null;
   inbox: InboxItem[];
   inboxLoading: boolean;
+  inboxError: string | null;
   pilot: PilotStatus | null;
+  pilotError: string | null;
   ready: { ok: boolean; detail: string } | null;
   filter: { status?: SessionStatus; q: string };
   currentId: string | null;
   current: SessionDetail | null;
+  /** Human message when opening the current session failed (retry/back screen). */
+  detailError: string | null;
   events: SessionEvent[];
   lastSeq: number;
   fold: FoldResult | null;
   connected: boolean;
+  /** Failed reconnect attempts of the session stream; 0 while connected. */
+  streamAttempt: number;
+  /** The view was built before the stream dropped: it may be stale. */
+  dataStale: boolean;
   loadingSession: boolean;
   tab: TabKey;
   sidebarOpen: boolean;
@@ -121,6 +134,8 @@ export interface AppState {
   paletteOpen: boolean;
   report: string | null;
   reportLoading: boolean;
+  /** Set on a 500 report response; 404 and an empty body are not errors. */
+  reportError: string | null;
   cost: CostSummary | null;
   artifacts: ArtifactItem[];
   toasts: Toast[];
@@ -136,22 +151,29 @@ const initial: AppState = {
   booted: false,
   auth: null,
   authError: null,
+  view: "sessions",
   sessions: [],
   sessionsTotal: 0,
   sessionsOffset: 0,
   sessionsLoading: false,
   sessionsLoadingMore: false,
+  sessionsError: null,
   inbox: [],
   inboxLoading: false,
+  inboxError: null,
   pilot: null,
+  pilotError: null,
   ready: null,
   filter: { q: "" },
   currentId: null,
   current: null,
+  detailError: null,
   events: [],
   lastSeq: 0,
   fold: null,
   connected: false,
+  streamAttempt: 0,
+  dataStale: false,
   loadingSession: false,
   tab: "transcript",
   sidebarOpen: false,
@@ -159,6 +181,7 @@ const initial: AppState = {
   paletteOpen: false,
   report: null,
   reportLoading: false,
+  reportError: null,
   cost: null,
   artifacts: [],
   toasts: [],
@@ -396,9 +419,13 @@ async function fetchInbox(epoch: number): Promise<void> {
   set({ inboxLoading: true });
   try {
     const inbox = await api.inbox();
-    if (epoch === inboxEpoch) set({ inbox: inbox.items, inboxLoading: false });
+    if (epoch === inboxEpoch) {
+      set({ inbox: inbox.items, inboxLoading: false, inboxError: null });
+    }
   } catch (error) {
-    if (epoch === inboxEpoch) set({ inboxLoading: false });
+    if (epoch === inboxEpoch) {
+      set({ inboxLoading: false, inboxError: "Не удалось загрузить уведомления" });
+    }
     if (error instanceof ApiError && error.status === 401) expireSession();
   } finally {
     inboxInFlight = null;
@@ -420,20 +447,45 @@ function safeDecode(value: string): string {
 
 const HASH_TABS: TabKey[] = ["transcript", "report", "cost", "artifacts", "journal"];
 
-function parseHash(): { sessionId: string | null; tab: TabKey } {
-  const match = /^#\/s\/([^/?#]+)(?:\/([^/?#]+))?(?:\?node=[^&]+)?/.exec(window.location.hash);
-  if (!match) return { sessionId: null, tab: "transcript" };
+/** A URL route: either a rail destination or an open session with a pane. */
+interface Route {
+  view: ShellView;
+  sessionId: string | null;
+  tab: TabKey;
+}
+
+function parseHash(): Route {
+  const hash = window.location.hash;
+  const rail = /^#\/(inbox|batch|export|pipelines|skills|sessions)(?:[/?#]|$)/.exec(hash);
+  if (rail) return { view: rail[1] as ShellView, sessionId: null, tab: "transcript" };
+  const match = /^#\/s\/([^/?#]+)(?:\/([^/?#]+))?(?:\?node=[^&]+)?/.exec(hash);
+  if (!match) return { view: "sessions", sessionId: null, tab: "transcript" };
   const raw = match[2];
   // A legacy tab (a removed research pane, `graph`) opens the transcript
   // instead of dropping the deep link to the session.
   const tab = HASH_TABS.find((item) => item === raw) ?? "transcript";
-  return { sessionId: safeDecode(match[1] ?? ""), tab };
+  return { view: "sessions", sessionId: safeDecode(match[1] ?? ""), tab };
 }
 
-function writeHash(sessionId: string | null, tab: TabKey): void {
-  const next = sessionId ? `#/s/${encodeURIComponent(sessionId)}/${tab}` : "";
-  if (window.location.hash !== next) {
-    window.history.replaceState(null, "", next || window.location.pathname);
+function routeHash(route: Route): string {
+  if (route.view !== "sessions") return `#/${route.view}`;
+  return route.sessionId ? `#/s/${encodeURIComponent(route.sessionId)}/${route.tab}` : "";
+}
+
+/**
+ * A user action adds a history entry; boot, popstate and hashchange only
+ * restore one. The fallback keeps the store usable in environments (tests,
+ * older browsers) where `pushState` is absent.
+ */
+function writeRoute(route: Route, push = false): void {
+  const next = routeHash(route);
+  if (window.location.hash === next) return;
+  const target = next || window.location.pathname;
+  const history = window.history;
+  if (push && typeof history.pushState === "function") {
+    history.pushState(null, "", target);
+  } else {
+    history.replaceState(null, "", target);
   }
 }
 
@@ -467,8 +519,9 @@ async function loadShell(): Promise<void> {
   void actions.refreshInbox();
   void actions.refreshPilot();
   void actions.refreshReady();
-  const { sessionId } = parseHash();
-  if (sessionId) await actions.openSession(sessionId);
+  const { view, sessionId, tab } = parseHash();
+  if (sessionId) await actions.openSession(sessionId, { tab, push: false });
+  else set({ view, tab });
 }
 
 /**
@@ -506,7 +559,9 @@ export const actions = {
   toast,
 
   async boot(): Promise<void> {
-    window.addEventListener("hashchange", () => {
+    // Back/forward and pasted links both change the hash; popstate covers
+    // history traversal where a route keeps the same fragment length.
+    const applyRoute = (): void => {
       // A pasted launch link reloads nothing, so the token arrives as a hash
       // change; exchange it before treating the rest as a route.
       const bootstrap = takeBootstrapToken();
@@ -514,13 +569,21 @@ export const actions = {
         void actions.loginWithToken(bootstrap);
         return;
       }
-      const { sessionId, tab } = parseHash();
-      if (sessionId && sessionId !== getState().currentId) {
-        void actions.openSession(sessionId, { tab });
-      } else if (tab !== getState().tab) {
-        void actions.setTab(tab);
+      const { view, sessionId, tab } = parseHash();
+      const current = getState();
+      if (view !== current.view) set({ view });
+      if (sessionId) {
+        if (sessionId !== current.currentId) {
+          void actions.openSession(sessionId, { tab, push: false });
+          return;
+        }
+        if (tab !== current.tab) void actions.setTab(tab, { write: false });
+      } else if (view === "sessions" && tab !== current.tab) {
+        void actions.setTab(tab, { write: false });
       }
-    });
+    };
+    window.addEventListener("hashchange", applyRoute);
+    window.addEventListener("popstate", applyRoute);
 
     const bootstrap = takeBootstrapToken();
     if (bootstrap) {
@@ -541,9 +604,9 @@ export const actions = {
       void actions.refreshInbox();
       void actions.refreshPilot();
       void actions.refreshReady();
-      const { sessionId, tab } = parseHash();
-      if (sessionId) await actions.openSession(sessionId, { tab });
-      else set({ tab });
+      const { view, sessionId, tab } = parseHash();
+      if (sessionId) await actions.openSession(sessionId, { tab, push: false });
+      else set({ view, tab });
     } catch (error) {
       set({
         booted: true,
@@ -705,7 +768,7 @@ export const actions = {
       booted: true,
       sidebarWidth: getState().sidebarWidth,
     });
-    writeHash(null, "transcript");
+    writeRoute({ view: "sessions", sessionId: null, tab: "transcript" });
   },
 
   async refreshSessions(): Promise<void> {
@@ -725,12 +788,14 @@ export const actions = {
         sessionsTotal: page.total,
         sessionsOffset: page.offset + page.items.length,
         sessionsLoadingMore: false,
+        sessionsError: null,
       });
     } catch (error) {
       if (generation !== listGeneration) return;
       if (error instanceof ApiError && error.status === 401) {
         expireSession();
       } else {
+        set({ sessionsError: "Не удалось загрузить анализы" });
         toast(error instanceof Error ? error.message : String(error), "error");
       }
     } finally {
@@ -821,14 +886,19 @@ export const actions = {
     reconnectAttempt = 0;
     resetDraft();
     settledSeq = 0;
-    writeHash(null, "transcript");
+    writeRoute({ view: "sessions", sessionId: null, tab: "transcript" });
     set({
+      view: "sessions",
       currentId: null,
       current: null,
+      detailError: null,
+      reportError: null,
       events: [],
       lastSeq: 0,
       fold: null,
       connected: false,
+      streamAttempt: 0,
+      dataStale: false,
       report: null,
       cost: null,
       artifacts: [],
@@ -840,7 +910,25 @@ export const actions = {
     });
   },
 
-  async openSession(sessionId: string, options: { tab?: TabKey } = {}): Promise<void> {
+  /** Rail destination: a URL-worthy state, unlike the old local `useState`. */
+  navigateView(view: ShellView): void {
+    const { currentId, tab } = getState();
+    set({ view, sidebarOpen: false });
+    writeRoute({ view, sessionId: view === "sessions" ? currentId : null, tab }, true);
+  },
+
+  /** Restart the session stream after an operator-visible connection drop. */
+  retryConnection(): void {
+    const sessionId = getState().currentId;
+    if (!sessionId) return;
+    set({ streamAttempt: 0, dataStale: false });
+    actions.connect(sessionId);
+  },
+
+  async openSession(
+    sessionId: string,
+    options: { tab?: TabKey; push?: boolean } = {},
+  ): Promise<void> {
     const generation = ++openGeneration;
     // Any await below may outlive the click that started it; every commit
     // checks that this session is still the one on screen.
@@ -855,11 +943,14 @@ export const actions = {
     resetDraft();
     settledSeq = 0;
     const tab = options.tab ?? getState().tab;
-    writeHash(sessionId, tab);
+    writeRoute({ view: "sessions", sessionId, tab }, options.push ?? true);
     set({
+      view: "sessions",
       sidebarOpen: false,
       currentId: sessionId,
       current: null,
+      detailError: null,
+      reportError: null,
       events: [],
       lastSeq: 0,
       fold: null,
@@ -873,6 +964,8 @@ export const actions = {
       artifacts: [],
       tab,
       connected: false,
+      streamAttempt: 0,
+      dataStale: false,
       goal: null,
       todos: [],
     });
@@ -942,13 +1035,16 @@ export const actions = {
       if (tab === "report" && detail.session.has_report) void actions.loadReport();
     } catch (error) {
       if (stale()) return;
-      set({ loadingSession: false });
+      set({ loadingSession: false, dataStale: true });
       if (error instanceof ApiError && error.status === 401) {
         expireSession();
       } else if (error instanceof ApiError && error.status === 404) {
-        toast(`Сессия ${sessionId.slice(0, 8)} не найдена`, "error");
+        // An unknown id must not leave a broken deep link behind.
+        writeRoute({ view: "sessions", sessionId: null, tab: "transcript" });
+        set({ detailError: "Сессия не найдена" });
       } else {
-        toast(error instanceof Error ? error.message : String(error), "error");
+        // The error screen is the feedback; never show a draft session.
+        set({ detailError: "Не удалось загрузить сессию" });
       }
     }
   },
@@ -963,10 +1059,10 @@ export const actions = {
     stopStream?.();
     stopStream = streamSession(sessionId, getState().lastSeq, {
       onOpen: () => {
-        if (isCurrent()) set({ connected: true });
+        if (isCurrent()) set({ connected: true, streamAttempt: 0, dataStale: false });
       },
-      onReconnect: () => {
-        if (isCurrent()) set({ connected: false });
+      onReconnect: (attempt) => {
+        if (isCurrent()) set({ connected: false, streamAttempt: attempt, dataStale: true });
       },
       // The bus token changed: the server restarted. The journal survived, the
       // snapshot this view was built from may not have (artifacts, cost, the
@@ -1073,12 +1169,14 @@ export const actions = {
           lastSeq,
           current,
           connected: true,
+          streamAttempt: 0,
+          dataStale: false,
           steerQueued,
         });
       },
       onClose: (reason) => {
         if (!isCurrent()) return;
-        set({ connected: false });
+        set({ connected: false, dataStale: true });
         if (reason === "forbidden") {
           expireSession();
           return;
@@ -1165,11 +1263,20 @@ export const actions = {
     }
   },
 
-  async setTab(tab: TabKey): Promise<void> {
+  async setTab(tab: TabKey, options: { write?: boolean; push?: boolean } = {}): Promise<void> {
     const sessionId = getState().currentId;
+    // A tab only exists inside an open session. A palette command or a stale
+    // deep link must not flip the rail destination without a session to show.
+    if (!sessionId) return;
     const generation = openGeneration;
-    set({ tab });
-    writeHash(sessionId, tab);
+    // A session pane implies the sessions view, even from a palette command
+    // issued while the rail shows another destination.
+    set({ tab, view: "sessions" });
+    // A history restore already has the right URL; writing it again would add
+    // an entry and break the back button.
+    if (options.write !== false && sessionId) {
+      writeRoute({ view: "sessions", sessionId, tab }, options.push ?? true);
+    }
     if (tab === "report" && !getState().report) {
       // Only ask the server when a report can exist: a conversation has none,
       // and a 404 per click surfaces as a console error for no reason.
@@ -1193,7 +1300,7 @@ export const actions = {
     const generation = openGeneration;
     const stale = (): boolean =>
       generation !== openGeneration || getState().currentId !== sessionId;
-    set({ reportLoading: true });
+    set({ reportLoading: true, reportError: null });
     try {
       const report = await api.report(sessionId);
       if (stale()) return;
@@ -1204,9 +1311,10 @@ export const actions = {
         return;
       }
       if (error instanceof ApiError && error.status === 404) {
+        // Not generated yet — not a failure. An empty body is a different state.
         set({ report: null });
       } else {
-        toast(error instanceof Error ? error.message : String(error), "error");
+        set({ report: null, reportError: "Не удалось загрузить отчёт" });
       }
     } finally {
       if (!stale()) set({ reportLoading: false });
@@ -1481,9 +1589,10 @@ export const actions = {
   async refreshPilot(): Promise<void> {
     try {
       const pilot = await api.pilot();
-      set({ pilot });
+      set({ pilot, pilotError: null });
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) expireSession();
+      else set({ pilotError: "Не удалось прочитать каталоги" });
     }
   },
 

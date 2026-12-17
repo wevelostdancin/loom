@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { HitlProfile } from "./api/types";
 import type { Command } from "./components/CommandPalette";
 import { CommandPalette } from "./components/CommandPalette";
+import { ConnectionBanner } from "./components/ConnectionBanner";
 import { Composer, type ComposerInput } from "./components/Composer";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { Header, tabLabel } from "./components/Header";
@@ -16,6 +17,7 @@ import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { Toasts } from "./components/Toasts";
 import { Transcript } from "./components/Transcript";
+import { WelcomeExamples } from "./components/WelcomeExamples";
 import { ChainBar } from "./components/transcript/ChainBar";
 import { SessionTimeline } from "./components/transcript/SessionTimeline";
 import { activeNode, foldEvents } from "./lib/events";
@@ -26,14 +28,16 @@ import { useMediaQuery } from "./lib/useMediaQuery";
 import { useResizable } from "./lib/useResizable";
 import { WELCOME_SUB, WELCOME_TITLE } from "./lib/welcome";
 import { actions, authMode, expireSession, shellUnlocked, useAppState } from "./store/appStore";
-import { ArtifactsPanel } from "./views/ArtifactsPanel";
+import { AsyncState } from "./ui/AsyncState";
+import { Button } from "./ui/Button";
+import { ArtifactsDrawer } from "./views/ArtifactsDrawer";
 import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
 import { ExportView } from "./views/ExportView";
 import { InboxView } from "./views/InboxView";
 import { LoginView } from "./views/LoginView";
 import { PipelinesView } from "./views/PipelinesView";
-import { ReportView } from "./views/ReportView";
+import { artifactCountLabel, ReportView } from "./views/ReportView";
 import { SetupView } from "./views/SetupView";
 import { SkillsView } from "./views/SkillsView";
 
@@ -73,9 +77,13 @@ function Welcome({
   seed,
   seedKey,
   ready,
+  pilotError,
   dataRoots,
   hitlProfile,
   onHitl,
+  onPickExample,
+  onRetryReady,
+  onRetryPilot,
 }: {
   /** Sends the input; resolves to an inline error message (or null on success). */
   onSend: (input: ComposerInput) => Promise<string | null>;
@@ -83,14 +91,14 @@ function Welcome({
   seed: string;
   seedKey: number;
   ready: { ok: boolean; detail: string } | null;
+  pilotError: string | null;
   dataRoots: number;
   hitlProfile: HitlProfile;
   onHitl: (profile: HitlProfile) => void;
+  onPickExample: (text: string) => void;
+  onRetryReady: () => void;
+  onRetryPilot: () => void;
 }) {
-  // A ready system without data roots is a warning, not a green light: the dot
-  // must say what the sentence says (ui-brief §5: colour never lies alone).
-  const readyTone = ready?.ok && dataRoots > 0 ? "run" : "wait";
-
   return (
     <div className="content welcome">
       <div className="welcome-brand">loom</div>
@@ -107,15 +115,45 @@ function Welcome({
         hitlProfile={hitlProfile}
         onHitl={onHitl}
       />
+      <WelcomeExamples onPick={onPickExample} />
       <div className="welcome-status" aria-live="polite">
-        <span className="status-dot" data-tone={readyTone} aria-hidden="true" />
-        {ready?.ok
-          ? dataRoots > 0
-            ? "Система готова: можно начинать"
-            : "Система готова, но каталоги данных не заданы"
-          : "Проверяю систему — LLM и Nextflow ещё не отвечают"}
-        {ready?.ok && dataRoots > 0 ? (
-          <span className="welcome-status-more">данные доступны</span>
+        {ready === null ? (
+          <>
+            <span className="status-dot" data-tone="wait" aria-hidden="true" />
+            <span>Проверяю систему — LLM и Nextflow ещё не отвечают</span>
+          </>
+        ) : !ready.ok ? (
+          <>
+            <span className="status-dot" data-tone="error" aria-hidden="true" />
+            <span>Не удалось проверить систему: {ready.detail}</span>
+            <Button size="sm" variant="ghost" onClick={onRetryReady}>
+              Повторить проверку
+            </Button>
+          </>
+        ) : pilotError ? null : (
+          <>
+            {/* A ready system without data roots is a warning, not a green light. */}
+            <span
+              className="status-dot"
+              data-tone={dataRoots > 0 ? "run" : "wait"}
+              aria-hidden="true"
+            />
+            <span>
+              {dataRoots > 0
+                ? "Система готова: можно начинать"
+                : "Система готова, но каталоги данных не заданы"}
+            </span>
+            {dataRoots > 0 ? <span className="welcome-status-more">данные доступны</span> : null}
+          </>
+        )}
+        {pilotError ? (
+          <>
+            <span className="status-dot" data-tone="error" aria-hidden="true" />
+            <span>{pilotError}</span>
+            <Button size="sm" variant="ghost" onClick={onRetryPilot}>
+              Повторить
+            </Button>
+          </>
         ) : null}
       </div>
       <div className="welcome-foot">
@@ -138,7 +176,8 @@ function Welcome({
 export function App() {
   const state = useAppState();
   const [theme, setTheme] = useTheme();
-  const [view, setView] = useState<ShellView>("sessions");
+  // The rail destination lives in the store because it is a URL state.
+  const view = state.view;
   const [settings, setSettings] = useState(false);
   const [shortcuts, setShortcuts] = useState(false);
   const [sending, setSending] = useState(false);
@@ -152,6 +191,9 @@ export function App() {
   const [seedKey, setSeedKey] = useState(0);
   const [announcement, setAnnouncement] = useState("");
   const [confirmStop, setConfirmStop] = useState(false);
+  // The artifacts list is an overlay, never a permanent column next to the
+  // report. It stays closed when a different session is opened.
+  const [artifactsOpen, setArtifactsOpen] = useState(false);
   // Filled by Transcript while the log is mounted; the header chip calls it.
   const transcriptJump = useRef<(() => void) | null>(null);
 
@@ -161,6 +203,10 @@ export function App() {
   useEffect(() => {
     void actions.boot();
   }, []);
+
+  useEffect(() => {
+    setArtifactsOpen(false);
+  }, [state.currentId]);
 
   // The shell's background work runs behind a session and behind loopback
   // open mode; only the password card has nothing to refresh yet. Gating on
@@ -304,8 +350,7 @@ export function App() {
   });
 
   const navigate = (next: ShellView) => {
-    setView(next);
-    actions.toggleSidebar(false);
+    actions.navigateView(next);
   };
 
   const send = async (input: ComposerInput): Promise<string | null> => {
@@ -324,7 +369,6 @@ export function App() {
           : await actions.sendTask(input);
       if (!error) {
         setSeed("");
-        setView("sessions");
       }
       return error;
     } finally {
@@ -451,7 +495,6 @@ export function App() {
         label: "Отчёт",
         icon: "report",
         run: () => {
-          setView("sessions");
           void actions.setTab("report");
         },
       },
@@ -461,7 +504,6 @@ export function App() {
         label: "Токены",
         icon: "cost",
         run: () => {
-          setView("sessions");
           void actions.setTab("cost");
         },
       },
@@ -531,7 +573,7 @@ export function App() {
         void actions.refreshSessions();
       },
     },
-    !settings && !shortcuts && !state.paletteOpen && !confirmStop,
+    !settings && !shortcuts && !state.paletteOpen && !confirmStop && !artifactsOpen,
   );
 
   const title = current ? taskTitle(current.session.task_text, current.session.session_id) : null;
@@ -563,7 +605,7 @@ export function App() {
       state.events.length > 0 &&
       state.tab === "report"
     ) {
-      void actions.setTab("transcript");
+      void actions.setTab("transcript", { push: false });
     }
   }, [fold.analysis, state.events.length, state.tab, view]);
 
@@ -613,12 +655,12 @@ export function App() {
         <InboxView
           items={state.inbox}
           loading={state.inboxLoading}
+          error={state.inboxError}
           onOpen={(id) => {
             // Opening a session acknowledges every notice it produced: a
             // session can have several finished jobs, and leaving N-1 rows
             // behind is the accumulation this page exists to stop.
             void actions.clearNotifications(id);
-            setView("sessions");
             void actions.openSession(id);
           }}
           onRefresh={() => void actions.refreshInbox()}
@@ -640,11 +682,40 @@ export function App() {
           seed={seed}
           seedKey={seedKey}
           ready={state.ready}
+          pilotError={state.pilotError}
           dataRoots={state.pilot?.data_roots.length ?? 0}
           hitlProfile={hitlProfile}
           onHitl={changeHitl}
+          onPickExample={(text) => {
+            // Remount the composer with the example as its draft: it focuses
+            // the textarea, but nothing calls `send`.
+            setSeed(text);
+            setSeedKey((key) => key + 1);
+          }}
+          onRetryReady={() => void actions.refreshReady()}
+          onRetryPilot={() => void actions.refreshPilot()}
         />
       );
+    // A failed detail request must not turn into a blank draft session.
+    if (state.detailError && !current) {
+      return (
+        <div className="content">
+          <AsyncState
+            phase="error"
+            title={state.detailError}
+            description="Сессия не открылась. Повторите запрос или вернитесь к списку анализов."
+            onRetry={() => {
+              if (state.currentId) void actions.openSession(state.currentId);
+            }}
+            extraAction={
+              <Button variant="ghost" onClick={() => actions.resetSession()}>
+                Назад
+              </Button>
+            }
+          />
+        </div>
+      );
+    }
     if (state.loadingSession && !current) {
       return (
         <div className="content" aria-busy="true">
@@ -657,16 +728,31 @@ export function App() {
     switch (state.tab) {
       case "report":
         return (
-          <div className="content-wide split">
-            <ReportView state={state} onReload={() => void actions.loadReport()} />
-            <ArtifactsPanel sessionId={state.currentId} artifacts={state.artifacts} />
-          </div>
+          <ReportView
+            state={state}
+            onReload={() => void actions.loadReport()}
+            onOpenArtifacts={() => setArtifactsOpen(true)}
+          />
         );
       case "cost":
         return (
-          <div className="content-wide split">
+          <div className="content-wide">
+            <div className="artifacts-launch">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setArtifactsOpen(true)}
+                title="Открыть список артефактов сессии"
+              >
+                <Icon name="list" size={14} />
+                Артефакты{" "}
+                {artifactCountLabel(
+                  state.artifacts.filter((a) => a.exists).length,
+                  state.artifacts.length,
+                )}
+              </Button>
+            </div>
             <CostView cost={state.cost} />
-            <ArtifactsPanel sessionId={state.currentId} artifacts={state.artifacts} />
           </div>
         );
       default:
@@ -724,7 +810,6 @@ export function App() {
       ) : null}
       <Sidebar
         onOpen={(id) => {
-          setView("sessions");
           void actions.openSession(id);
         }}
         onNew={() => {
@@ -738,6 +823,7 @@ export function App() {
         onClose={() => actions.toggleSidebar(false)}
         onLoadMore={() => void actions.loadMoreSessions()}
         onClearFilters={() => actions.clearFilters()}
+        onRetrySessions={() => void actions.refreshSessions()}
         inert={overlay && !state.sidebarOpen}
       />
       {!overlay ? (
@@ -749,12 +835,20 @@ export function App() {
         />
       ) : null}
       <main className="main" id="main-content" tabIndex={-1}>
+        {state.streamAttempt > 0 && !state.connected && state.currentId ? (
+          <ConnectionBanner
+            attempt={state.streamAttempt}
+            stale={state.dataStale}
+            onRetry={() => actions.retryConnection()}
+          />
+        ) : null}
         <Header
           title={view === "sessions" ? title : null}
           status={view === "sessions" ? status : null}
           sessionId={view === "sessions" ? state.currentId : null}
           updatedAt={current?.session.updated_at ?? null}
           connected={state.connected}
+          streamAttempt={state.streamAttempt}
           tab={state.tab}
           onTab={(tab) => void actions.setTab(tab)}
           onToggleSidebar={() => actions.toggleSidebar()}
@@ -844,6 +938,12 @@ export function App() {
         />
       ) : null}
       <Toasts items={state.toasts} onDismiss={(id) => actions.dismissToast(id)} />
+      <ArtifactsDrawer
+        open={artifactsOpen}
+        onClose={() => setArtifactsOpen(false)}
+        sessionId={state.currentId}
+        artifacts={state.artifacts}
+      />
     </div>
   );
 }
