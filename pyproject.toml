@@ -51,7 +51,7 @@ dev = [
     "pytest-cov>=5,<8",
     "mypy>=1.11,<2",
     "pre-commit>=3.7,<5",
-    "types-PyYAML",
+    "types-PyYAML>=6,<7",
     "ruff>=0.6,<1",
     "hypothesis>=6.177.0",
     "diff-cover>=12.0.0",

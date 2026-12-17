@@ -1866,7 +1866,7 @@ requires-dist = [
     { name = "seaborn", specifier = ">=0.13,<1" },
     { name = "statsmodels", specifier = ">=0.14,<1" },
     { name = "typer", specifier = ">=0.9,<1" },
-    { name = "types-pyyaml", marker = "extra == 'dev'" },
+    { name = "types-pyyaml", marker = "extra == 'dev'", specifier = ">=6,<7" },
     { name = "uvicorn", specifier = ">=0.30,<1" },
 ]
 provides-extras = ["provenance", "llm-openai", "llm-anthropic", "llm-ollama", "llm-bedrock", "dev"]

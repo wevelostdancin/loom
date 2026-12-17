@@ -79,7 +79,7 @@ WORKDIR /app
 #                             `docker.io` (which now only ships dockerd); the
 #                             `docker.io` package alone leaves `/usr/bin/docker`
 #                             absent, which is exactly what `loom doctor` flags.
-#   samtools                — SAM/BAM/CRAM utilities that pair with pysam (below):
+#   samtools                — SAM/BAM/CRAM utilities that pair with pysam:
 #                             `samtools faidx`, flagstat and sort for the BAMs the
 #                             agent produces. Version pinned to the trixie revision
 #                             both CI (amd64) and this host (arm64) resolve.
@@ -196,24 +196,23 @@ COPY docker-compose.yml /app/docker-compose.yml
 RUN uv sync --frozen --extra llm-openai --extra llm-anthropic --extra provenance
 
 # Bioinformatics Python tooling on top of the locked set:
-#   pysam   — htslib bindings: BAM/CRAM I/O and FASTA reading (`pysam.FastaFile`)
 #   pyfaidx — indexed FASTA access via `.faidx` files (maintained pyfasta
 #             replacement), so the agent stops hand-writing FASTQ/FASTA parsers.
+#   pysam   — htslib bindings (BAM/CRAM I/O, `pysam.FastaFile`) is a locked
+#             project dependency installed by `uv sync`, not pinned here.
 #
 # Installed *after* the final `uv sync` on purpose: that command is an exact sync
 # and prunes anything the lock does not name. The lock stays the single source of
-# truth for project dependencies; these are image-level tools, so they are pinned
-# here and never touch pyproject.toml / uv.lock. `--no-cache` keeps the wheels out
-# of the image.
+# truth for project dependencies; pyfaidx is an image-level tool, so it is pinned
+# here and never touches pyproject.toml / uv.lock. `--no-cache` keeps the wheels
+# out of the image.
 #
 # NOTE: pyfasta itself is deliberately absent — not an oversight. 0.5.2 is its only
 # release (2016) and it is Python-2-only (`from fasta import ...`, `import cPickle`,
 # `from collections import Mapping`), so it cannot even be imported on 3.12.
 # pyfaidx is the maintained replacement; `samtools faidx` backs the same indexing.
-ARG PYSAM_VERSION=0.24.1
 ARG PYFAIDX_VERSION=0.9.2.2
 RUN uv pip install --python /app/.venv --no-cache \
-        "pysam==${PYSAM_VERSION}" \
         "pyfaidx==${PYFAIDX_VERSION}" \
     && /app/.venv/bin/python -c "import pysam, pyfaidx; print('pysam', pysam.__version__, '| pyfaidx', pyfaidx.__version__)"
 
