@@ -7,9 +7,10 @@ guarantee does not claim multi-process execution support.
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 
@@ -207,8 +208,12 @@ def test_nested_failure_rolls_back_only_the_inner_block(db: str) -> None:
         store.close()
 
 
-def test_outer_transaction_rolls_back_an_unowned_implicit_transaction(db: str) -> None:
-    """A leftover transaction from legacy code must not be committed by a new write."""
+def test_write_transaction_discards_a_foreign_implicit_transaction(db: str) -> None:
+    """A stray transaction from direct SQL must not be committed by a later write.
+
+    The legacy writer layer is gone; this guard stays only because tests,
+    migrations and operators still execute raw SQL on ``_conn``.
+    """
     store = SessionStore(db)
     try:
         store.create_session("s1", source="interactive")
@@ -224,7 +229,7 @@ def test_outer_transaction_rolls_back_an_unowned_implicit_transaction(db: str) -
         store.close()
 
 
-def test_legacy_writer_does_not_commit_an_outer_transaction_early(db: str) -> None:
+def test_write_method_does_not_commit_an_outer_transaction_early(db: str) -> None:
     store = SessionStore(db)
     try:
         store.create_session("s1", source="interactive")
@@ -232,13 +237,15 @@ def test_legacy_writer_does_not_commit_an_outer_transaction_early(db: str) -> No
             store.add_artifact("s1", "report", "sessions/s1/report.md")
             assert store._conn.in_transaction is True
             raise RuntimeError("abort")
-        # The legacy execute+commit stayed inside the outer block and rolled back.
+        # The nested write stayed inside the outer block and rolled back with it.
         assert store.get_artifacts("s1") == []
     finally:
         store.close()
 
 
-def test_legacy_rollback_inside_outer_transaction_preserves_earlier_writes(db: str) -> None:
+def test_write_method_failure_inside_outer_transaction_preserves_earlier_writes(
+    db: str,
+) -> None:
     store = SessionStore(db)
     try:
         store.create_session("s1", source="interactive")
@@ -259,6 +266,88 @@ def test_legacy_rollback_inside_outer_transaction_preserves_earlier_writes(db: s
         assert reopened.list_queue() == []
     finally:
         reopened.close()
+
+
+def test_write_method_error_leaves_no_open_transaction(db: str) -> None:
+    """A failed write must not leave the shared connection mid-transaction."""
+    store = SessionStore(db)
+    try:
+        store.create_session("s1", source="interactive")
+        with pytest.raises(sqlite3.IntegrityError):
+            store.create_batch_sessions([("dup", "a"), ("dup", "b")], batch_id="b1", priority=0)
+        assert store._conn.in_transaction is False
+        # A later unrelated write commits normally and stays durable.
+        store.append_event("s1", "stage", "{}")
+        assert [event["seq"] for event in store.get_events("s1")] == [1]
+    finally:
+        store.close()
+
+
+def test_every_write_method_routes_through_write_transaction(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B17: no write method may fall back to implicit execute + commit.
+
+    A spy on the single transaction boundary catches any method still on the
+    removed legacy path, including ones whose old decorator happened to
+    emulate the same outcome.
+    """
+    store = SessionStore(db)
+    try:
+        store.create_session("s1", source="interactive")
+        real = store.write_transaction
+        entries = 0
+
+        @contextlib.contextmanager
+        def spy() -> Generator[sqlite3.Connection, None, None]:
+            nonlocal entries
+            entries += 1
+            with real() as conn:
+                yield conn
+
+        monkeypatch.setattr(store, "write_transaction", spy)
+        calls: list[tuple[str, Callable[[], object]]] = [
+            ("create_session", lambda: store.create_session("s2", source="interactive")),
+            ("update_task", lambda: store.update_task("s2", task_text="t")),
+            (
+                "create_batch_sessions",
+                lambda: store.create_batch_sessions([("s3", "x")], batch_id="b1", priority=10),
+            ),
+            ("update_status", lambda: store.update_status("s2", "running")),
+            (
+                "transition_status",
+                lambda: store.transition_status("s2", "waiting_hitl", expected="running"),
+            ),
+            ("restart_status", lambda: store.restart_status("s2")),
+            ("cancel_if_active", lambda: store.cancel_if_active("s2")),
+            ("set_fact", lambda: store.set_fact("s2", "snapshot", {"a": 1})),
+            ("prune_memories", lambda: store.prune_memories("fact", 5)),
+            ("set_manifest_dir", lambda: store.set_manifest_dir("s2", None)),
+            ("set_data_dir", lambda: store.set_data_dir("s2", None)),
+            ("set_pipeline_name", lambda: store.set_pipeline_name("s2", "p")),
+            ("add_notification", lambda: store.add_notification("s2", "job_done", {"a": 1})),
+            ("dismiss_notification", lambda: store.dismiss_notification(999999)),
+            ("clear_notifications", lambda: store.clear_notifications()),
+            ("add_audit", lambda: store.add_audit("tester", "test")),
+            ("enqueue", lambda: store.enqueue("s2", 0)),
+            ("dequeue", lambda: store.dequeue()),
+            ("remove", lambda: store.remove("s2")),
+            ("set_pending", lambda: store.set_pending("s2", "admission", "{}")),
+            ("clear_pending", lambda: store.clear_pending("s2")),
+            (
+                "save_verdict",
+                lambda: store.save_verdict("s2", "not_reproduced", "[]", 0),
+            ),
+            ("add_artifact", lambda: store.add_artifact("s2", "report", "k")),
+            ("add_cost", lambda: store.add_cost("s2", "compute", 1, 1, 1.0)),
+            ("delete_session", lambda: store.delete_session("s3")),
+        ]
+        for name, call in calls:
+            entries = 0
+            call()
+            assert entries >= 1, f"{name} did not use write_transaction"
+    finally:
+        store.close()
 
 
 def test_stored_open_run_states_mirror_the_execution_contract() -> None:

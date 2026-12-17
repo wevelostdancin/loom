@@ -221,6 +221,15 @@ def test_costs(store: SessionStore) -> None:
     assert costs[1]["compute_seconds"] == pytest.approx(2.0)
 
 
+def test_add_cost_clamps_negative_usage(store: SessionStore) -> None:
+    """Negative usage reported by a provider must not poison token accounting."""
+    store.add_cost("s1", "openai", -100, -50, compute_seconds=-2.5)
+    cost = store.get_costs("s1")[0]
+    assert cost["input_tokens"] == 0
+    assert cost["output_tokens"] == 0
+    assert cost["compute_seconds"] == 0.0
+
+
 def test_wal_mode_enabled(tmp_path) -> None:
     db = str(tmp_path / "wal.db")
     store = SessionStore(db)
