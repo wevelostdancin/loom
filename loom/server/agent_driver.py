@@ -16,6 +16,8 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from loom.agent.budget import Budget
+from loom.agent.compaction import estimate_tokens as estimate_view_tokens
+from loom.agent.compaction import provider_view
 from loom.agent.loop import AgentRun, LoopState, ModelDecision
 from loom.agent.memory import (
     MemoryTools,
@@ -80,6 +82,7 @@ from loom.intake.profiling import profile_dataset
 from loom.intake.report import ProfileReport
 from loom.llm.cost import (
     detect_provider,
+    extract_usage,
 )
 from loom.provenance.agent_facts import AgentFacts, build_agent_facts
 from loom.provenance.artifacts import LocalStore
@@ -864,11 +867,15 @@ class AgentMixin(_RunnerBase):
         price_per_1k = self.config.agent_price_per_1k_tokens
 
         def estimate_cost() -> float:
-            """Reserve the next call's likely cost from the live prompt size."""
+            """Reserve the next call from the view the provider actually sees."""
             if price_per_1k <= 0:
                 return 0.0
-            chars = sum(len(entry.content) for entry in entries)
-            return (chars / 4 + 4096) / 1000 * price_per_1k
+            # The model receives the pruned/compacted view, not the durable
+            # transcript; a flat chars/4 over the full history both overbills
+            # pruned tool results and undercounts Cyrillic (B19/B20/B35).
+            view = provider_view(entries, prune_chars=self.config.agent_prune_tool_chars)
+            prompt_tokens = estimate_view_tokens(view)
+            return (prompt_tokens + 4096) / 1000 * price_per_1k
 
         self._transcripts[session_id] = (entries, persist)
         try:
@@ -1540,7 +1547,8 @@ class AgentMixin(_RunnerBase):
                     HumanMessage(content=text),
                 ]
             )
-            on_usage(getattr(response, "usage_metadata", None))
+            record = extract_usage(response)
+            on_usage(record.as_mapping() if record is not None else None)
             content = getattr(response, "content", "")
             return content if isinstance(content, str) else str(content)
 

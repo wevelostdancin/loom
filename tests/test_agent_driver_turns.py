@@ -227,3 +227,68 @@ def test_a_notebook_tool_borrows_the_session_kernel_map(tmp_path: Path) -> None:
 
     owned.close()
     assert owned._contexts == {}
+
+
+def _capture_reserve(tmp_path: Path, monkeypatch, entries: list):
+    """Drive one session with the loop stubbed and return its reserve callable."""
+    from loom.agent.loop import AgentRun, AgentStop, LoopState
+    from loom.agent.transcript import TranscriptStore
+    from loom.server import agent_driver
+    from loom.server.runner_service import SessionRunnerService
+    from loom.store import SessionStore
+    from tests.support.fake_step_runner import graph_config
+
+    config = graph_config(tmp_path, agent_price_per_1k_tokens=1.0, agent_prune_tool_chars=50)
+    store = SessionStore(config.db_path)
+    service = SessionRunnerService(store, config)
+    store.create_session("s1", source="test", task_text="x", mode="explore")
+    TranscriptStore(store).append_many("s1", entries)
+    monkeypatch.setattr(service, "_build_decider", lambda *a, **k: lambda obs: None)
+    captured: dict = {}
+
+    def fake_run_agent_session(**kwargs):
+        captured["estimate"] = kwargs["estimate_cost"]
+        return AgentRun(
+            stop=AgentStop.FINAL,
+            reason="final",
+            steps=1,
+            final="ok",
+            state=LoopState(steps=1),
+        )
+
+    monkeypatch.setattr(agent_driver, "run_agent_session", fake_run_agent_session)
+    try:
+        service._run_agent("s1")
+    finally:
+        service.shutdown()
+        store.close()
+    return captured["estimate"]()
+
+
+def test_the_reserve_counts_cyrillic_with_the_shared_estimate(tmp_path: Path, monkeypatch) -> None:
+    """B19/B20: a Cyrillic prompt must not be billed at the Latin chars/4 rate."""
+    from loom.agent.transcript import USER, TranscriptEntry
+
+    reserve = _capture_reserve(
+        tmp_path, monkeypatch, [TranscriptEntry(role=USER, content="ж" * 40_000, seq=1)]
+    )
+    # 40k Cyrillic /2 = 20k tokens (not /4 = 10k), plus the 4096 output hold.
+    assert reserve > 24.0
+
+
+def test_the_reserve_counts_the_pruned_provider_view(tmp_path: Path, monkeypatch) -> None:
+    """B20/B35: a pruned tool result must not be billed at full-history size."""
+    from loom.agent.transcript import ASSISTANT, TOOL, TranscriptEntry
+
+    entries = [
+        TranscriptEntry(
+            role=ASSISTANT,
+            content="",
+            tool_calls=({"id": "c1", "name": "list_dir", "args": {}},),
+            seq=1,
+        ),
+        TranscriptEntry(role=TOOL, content="a" * 40_000, tool_call_id="c1", seq=2),
+    ]
+    reserve = _capture_reserve(tmp_path, monkeypatch, entries)
+    # Full history would be (40000 / 4 + 4096) / 1000 = 14.1; the view is tiny.
+    assert reserve < 10.0
