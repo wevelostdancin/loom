@@ -240,6 +240,7 @@ def test_full_run_not_reproduced_exits_1(tmp_path, fake_nextflow, monkeypatch):
     assert result.metrics[0].value == pytest.approx(0.5)
 
 
+@pytest.mark.slow
 def test_failed_pipeline_reports_log_tail(tmp_path, fake_nextflow, monkeypatch):
     monkeypatch.setenv("FAKE_EXIT_CODE", "1")
     paper, _ = make_workspace(tmp_path)
@@ -449,6 +450,7 @@ def test_tampered_reference_cache_is_refused(tmp_path, fake_nextflow):
     assert "modified after extraction" in "\n".join(lines)
 
 
+@pytest.mark.slow
 def test_two_runs_in_the_same_second_get_separate_directories(tmp_path, fake_nextflow, monkeypatch):
     monkeypatch.setenv("FAKE_GENE_A", "Os01g0100100")
     monkeypatch.setenv("FAKE_GENE_B", "Os01g0100200")
@@ -460,6 +462,7 @@ def test_two_runs_in_the_same_second_get_separate_directories(tmp_path, fake_nex
     assert first.work_dir != second.work_dir
 
 
+@pytest.mark.slow
 def test_explicit_work_dir_is_a_parent_not_a_shared_run_dir(tmp_path, fake_nextflow, monkeypatch):
     monkeypatch.setenv("FAKE_GENE_A", "Os01g0100100")
     monkeypatch.setenv("FAKE_GENE_B", "Os01g0100200")
@@ -529,6 +532,7 @@ def test_smoke_run_ignores_broken_expected_results(tmp_path, fake_nextflow):
     assert result.exit_code == 0, "\n".join(lines)
 
 
+@pytest.mark.slow
 def test_failed_run_keeps_the_previous_report(tmp_path, fake_nextflow, monkeypatch):
     monkeypatch.setenv("FAKE_GENE_A", "Os01g0100100")
     monkeypatch.setenv("FAKE_GENE_B", "Os01g0100200")
@@ -617,6 +621,7 @@ def test_reproduce_executes_a_one_step_plan_through_the_executor(
     assert runs[0]["work_dir"] == str(work_dir)
 
 
+@pytest.mark.slow
 def test_a_hung_pipeline_times_out_instead_of_hanging(tmp_path, fake_nextflow, monkeypatch) -> None:
     """`--timeout` bounds a reproduction (Task 6b fix).
 

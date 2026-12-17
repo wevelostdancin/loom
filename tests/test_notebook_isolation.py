@@ -108,6 +108,9 @@ def _kernel(
     return code, notebook, contexts, calls
 
 
+pytestmark = pytest.mark.slow
+
+
 def test_a_run_python_variable_is_not_visible_in_a_notebook_cell(tmp_path: Path) -> None:
     """Isolation: the scratch REPL is not the experiment's kernel."""
     code, notebook, _contexts, _calls = _kernel(tmp_path)

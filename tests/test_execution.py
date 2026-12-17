@@ -14,6 +14,8 @@ from loom.core.execution import (
 )
 from loom.core.sandbox import SandboxPolicy, SandboxResponse, SandboxStartError, sandbox_available
 
+pytestmark = pytest.mark.slow
+
 
 class _FakeSandbox:
     """Test double for a started worker: records calls, never spawns a process."""

@@ -1417,7 +1417,9 @@ reproduces the exact CI environment and `uv lock --check` fails when it drifts f
 
 ```bash
 uv lock --check
-uv run pytest                       # offline; no API keys needed
+uv run pytest                       # full offline suite; no API keys needed
+uv run pytest -m "not slow"         # fast PR subset (~2.5 min)
+uv run pytest -m slow               # sandbox/kernel/process tests (~5 min)
 uv run pytest evals -q              # the eval-agent CI job
 uv run ruff check loom tests ci benchmarks examples
 uv run ruff format --check loom tests ci benchmarks examples
@@ -1433,6 +1435,9 @@ branch coverage with an 82% CI gate, ruff and mypy. The mypy hook runs at `pre-p
 package is too slow for every commit) with the same command as CI: `uv run --frozen mypy loom`. Tests
 that need optional dependencies skip themselves via `importorskip`; [`tests/conftest.py`](tests/conftest.py)
 injects a scripted `FakeLLM` and strips ambient environment variables, so runs are hermetic and offline.
+Tests that start real sandbox workers, notebook kernels or detached processes carry the `slow`
+marker; `make test-fast` / `make test-slow` are the two halves, and `make test` is the full suite
+with the coverage gate.
 
 The synthetic fixture is the fastest real Nextflow test:
 
@@ -1470,7 +1475,9 @@ shows the current SPA. The SPA imports a generated copy of the tokens; the sync 
 
 | Job | Checks |
 |---|---|
-| `quality` | Python 3.11, 3.12 and 3.13: `uv lock --check`, frozen sync, ruff check + format, mypy, pytest with an 82% coverage gate |
+| `quality` | Python 3.11, 3.12 and 3.13: `uv lock --check`, frozen sync, ruff check + format, mypy, fast pytest subset (`-m "not slow"`) |
+| `full` | Python 3.11: complete pytest with the 82% coverage gate and diff-cover 80% on changed lines |
+| `nightly-full` | Python 3.11, 3.12 and 3.13: complete pytest, only on `schedule`/`workflow_dispatch` |
 | `webapp` | token sync, biome format, `tsc --noEmit`, vitest, WCAG-AA token contrast, production build |
 | `webapp-visual` | Playwright smoke with axe WCAG A/AA assertions (snapshots ignored on Linux) |
 | `guards` | forbidden dependencies/imports (`biomni`, `nest_asyncio`), `pip-audit` over the locked dependency set, and the generated API index (`docs/api-index.md`) is in sync with the routes |

@@ -16,6 +16,8 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from loom.core.config import NextflowConfig
 from loom.execution.executor import CancellationToken
 from loom.execution.models import OutputContract, PlanStep
@@ -165,6 +167,7 @@ def test_a_step_runs_in_the_environment_it_named(tmp_path: Path, monkeypatch) ->
     assert "CONDA_PREFIX" not in os.environ
 
 
+@pytest.mark.slow
 def test_the_launched_process_inherits_the_environment(tmp_path: Path, monkeypatch) -> None:
     """The real launcher path: the child sees the prefix, not just the parent."""
     env_root = tmp_path / "envs"

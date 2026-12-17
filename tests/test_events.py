@@ -786,6 +786,7 @@ def test_the_global_subscriber_sees_only_inbox_kinds(tmp_path: Path) -> None:
         store.close()
 
 
+@pytest.mark.slow
 def test_stream_global_yields_events_and_heartbeats(tmp_path: Path, monkeypatch) -> None:
     # The real heartbeat is 15 s: the test must not wait for it.
     monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
@@ -814,6 +815,7 @@ def test_stream_global_yields_events_and_heartbeats(tmp_path: Path, monkeypatch)
         store.close()
 
 
+@pytest.mark.slow
 def test_stream_global_sees_events_written_by_another_process(tmp_path: Path, monkeypatch) -> None:
     """The split api/worker deployment publishes into the store, not the API queue."""
     monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
@@ -842,6 +844,7 @@ def test_stream_global_sees_events_written_by_another_process(tmp_path: Path, mo
         store.close()
 
 
+@pytest.mark.slow
 def test_stream_global_wakes_on_a_new_inbox_notice(tmp_path: Path, monkeypatch) -> None:
     """A finished job is a notifications row, not a journal event: still wake."""
     monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
@@ -867,6 +870,7 @@ def test_stream_global_wakes_on_a_new_inbox_notice(tmp_path: Path, monkeypatch) 
         store.close()
 
 
+@pytest.mark.slow
 def test_stream_global_recovers_when_a_delete_rewinds_the_rowid_cursor(
     tmp_path: Path, monkeypatch
 ) -> None:

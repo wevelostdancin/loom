@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from loom.agent.loop import ModelDecision
 from loom.agent.tools.base import ToolRegistry
 from tests.test_runner_agent import make_service, seed
@@ -49,6 +51,7 @@ def test_the_decider_receives_the_fallback_chain_and_the_context_window(
         service.shutdown()
 
 
+@pytest.mark.slow
 def test_a_variable_survives_the_ask_user_pause(tmp_path: Path, monkeypatch) -> None:
     """The session kernel is not closed at a turn boundary.
 

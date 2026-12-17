@@ -740,6 +740,7 @@ def test_agent_progress_counts_a_skipped_step_as_completed(tmp_path: Path) -> No
     ]
 
 
+@pytest.mark.slow
 def test_an_agent_repair_reaches_the_session_as_an_event(tmp_path: Path) -> None:
     """A matched failure is repaired by a revision the session hears about."""
     from loom.agent.loop import ModelDecision
@@ -822,6 +823,7 @@ def test_an_agent_session_whose_plan_failed_is_not_done(tmp_path: Path) -> None:
     assert records[0].state is RunState.FAILED
 
 
+@pytest.mark.slow
 def test_an_agent_session_with_an_unrepaired_root_failure_is_not_done(tmp_path: Path) -> None:
     """A repair revision must not hide a still-failed root step.
 

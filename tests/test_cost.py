@@ -296,6 +296,7 @@ class TestCostEndpoint:
 class TestRunnerWritesCosts:
     """The service wraps the session LLM and records compute time (WP6)."""
 
+    @pytest.mark.slow
     def test_fake_run_writes_costs(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
         monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
         monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)

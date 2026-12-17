@@ -88,6 +88,7 @@ def test_bash_a_failing_command_reports_exit_code_and_output(tmp_path: Path) -> 
     assert "out" in error and "err" in error
 
 
+@pytest.mark.slow
 def test_bash_timeout_kills_the_process_group(tmp_path: Path) -> None:
     started = time.monotonic()
 

@@ -586,6 +586,7 @@ def test_a_run_that_exceeds_the_wall_clock_cap_fails_as_timeout(
         os.kill(result.pid, 0)
 
 
+@pytest.mark.slow
 def test_a_timeout_that_cannot_reap_the_process_keeps_its_launch_record(
     tmp_path: Path, monkeypatch
 ) -> None:

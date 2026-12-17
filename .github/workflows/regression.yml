@@ -8,7 +8,9 @@
 # tag sits in the trailing comment); Dependabot (.github/dependabot.yml) bumps both.
 #
 # Jobs:
-#   quality       — ruff (lint + format), mypy, pytest with coverage on 3.11/3.12/3.13
+#   quality       — ruff (lint + format), mypy, fast pytest (-m "not slow") on 3.11/3.12/3.13
+#   full          — complete pytest with the coverage gate on 3.11, mandatory before publish
+#   nightly-full  — complete pytest on 3.11/3.12/3.13, only on schedule/workflow_dispatch
 #   webapp        — token sync, biome format + lint, typecheck, unit tests, build
 #   webapp-visual — Playwright smoke with the axe WCAG gate
 #   guards        — forbidden deps / imports (biomni, nest_asyncio), CVE audit of uv.lock
@@ -21,6 +23,10 @@ name: regression
 on:
   push:
   pull_request:
+  schedule:
+    # Nightly full suite across every supported Python (03:17 UTC).
+    - cron: "17 3 * * *"
+  workflow_dispatch:
 
 env:
   UV_VERSION: "0.12.17"
@@ -28,8 +34,9 @@ env:
   SYNC_EXTRAS: "--extra dev --extra llm-openai --extra llm-anthropic --extra provenance"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # The event name keeps a push to main from cancelling an in-flight nightly.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
   quality:
@@ -68,17 +75,37 @@ jobs:
       - name: Type check (mypy)
         run: uv run --frozen mypy loom
 
-      - name: Tests (pytest + coverage gate)
-        # Coverage is measured on the agent core + API (branch coverage).
-        # The gate itself lives in pyproject.toml ([tool.coverage.report]
-        # fail_under); measured baseline with the locked toolchain is ~83.5%.
-        # Raise it only together with new tests.
+      - name: Tests (fast pytest subset)
+        # The slow tests (sandbox kernels, notebook execution, real process
+        # waits) run in the mandatory `full` job below and in nightly-full.
+        run: uv run --frozen pytest tests/ -q -m "not slow" --no-cov
+
+  full:
+    name: full (pytest + coverage gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+
+      - name: Install loom (frozen lock, all extras)
+        run: uv sync --frozen --python 3.11 ${{ env.SYNC_EXTRAS }}
+
+      # Branch coverage of loom; fail_under=82 and diff-cover 80 both live in
+      # pyproject.toml / scripts/diff-cover.sh — neither gate is relaxed here.
+      - name: Tests (full pytest + coverage gate)
         run: |
           uv run --frozen pytest tests/ -q \
             --cov=loom --cov-report=term-missing --cov-report=xml
 
       - name: Upload coverage
-        if: matrix.python-version == '3.11'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: coverage-xml
@@ -86,10 +113,34 @@ jobs:
           if-no-files-found: ignore
 
       - name: Diff coverage
-        if: matrix.python-version == '3.11'
         env:
           DIFF_COVER_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: ./scripts/diff-cover.sh
+
+  nightly-full:
+    name: nightly-full (py${{ matrix.python-version }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+
+      - name: Install loom
+        run: uv sync --frozen --python ${{ matrix.python-version }} ${{ env.SYNC_EXTRAS }}
+
+      # No -m filter: this is the one job that always exercises every test.
+      - name: Full pytest (no marker filter)
+        run: uv run --frozen pytest tests/ -q --no-cov
 
   webapp:
     name: webapp (typecheck / test / build)
@@ -202,6 +253,7 @@ jobs:
           fi
           echo "OK: no nest_asyncio imports"
 
+
       # The exhaustive route inventory is generated; a route added without
       # regenerating it fails here instead of drifting silently.
       - name: API index is in sync (docs/api-index.md)
@@ -297,7 +349,7 @@ jobs:
   publish:
     name: publish image (ghcr)
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [quality, webapp, webapp-visual, guards, eval-agent, docker]
+    needs: [quality, full, webapp, webapp-visual, guards, eval-agent, docker]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:

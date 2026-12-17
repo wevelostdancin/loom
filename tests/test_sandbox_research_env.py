@@ -35,6 +35,9 @@ def _context(tmp_path: Path, *, packages: tuple[str, ...] | None = None) -> Exec
     return ExecutionContext(policy)
 
 
+pytestmark = pytest.mark.slow
+
+
 def test_sandbox_preloads_configured_packages(tmp_path: Path) -> None:
     """The default set is preloaded: the modules are in the worker's sys.modules
     before user code imports anything, so ``import scipy``/``import duckdb`` work."""

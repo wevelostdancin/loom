@@ -25,6 +25,9 @@ def _context(tmp_path: Path, *, read_root: Path | None = None) -> ExecutionConte
     )
 
 
+pytestmark = pytest.mark.slow
+
+
 def test_read_outside_allowed_roots_is_denied(tmp_path: Path) -> None:
     outside = tmp_path / "secret.txt"
     outside.write_text("not-for-the-agent", encoding="utf-8")

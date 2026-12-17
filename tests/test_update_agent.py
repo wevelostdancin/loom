@@ -353,6 +353,7 @@ def test_apply_reports_a_failed_rollback(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert "rollback also failed" in str(result["detail"])
 
 
+@pytest.mark.slow
 def test_apply_retries_a_transient_pull(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr("loom.update.agent.platform_arch", lambda: "arm64")
     attempts = {"n": 0}

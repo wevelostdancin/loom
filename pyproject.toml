@@ -167,6 +167,10 @@ follow_imports = "skip"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: sandbox/kernel/pipeline tests that take seconds (use -m 'not slow' for the fast suite)",
+]
+addopts = "--strict-markers"
 # A hung test must fail the job instead of stalling CI (post-review, P1-7).
 timeout = 180
 asyncio_mode = "auto"

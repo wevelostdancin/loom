@@ -95,6 +95,7 @@ def test_run_tool_refuses_a_path_and_reports_a_missing_binary(cli: CliTools) -> 
     assert missing.error_code == "tool_not_found"
 
 
+@pytest.mark.slow
 def test_run_tool_respects_timeout_and_logs_full_command(
     workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

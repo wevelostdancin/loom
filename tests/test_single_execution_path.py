@@ -310,6 +310,7 @@ def test_the_legacy_execution_modules_are_deleted(relative: str) -> None:
     assert not (ROOT / relative).exists(), f"{relative} is dead production code"
 
 
+@pytest.mark.slow
 def test_the_legacy_dag_chain_api_has_no_definition_and_no_reference() -> None:
     """run_dag/run_chain/resolve_outputs must not come back."""
     for name in sorted(LEGACY_CHAIN_API):

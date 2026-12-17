@@ -222,6 +222,7 @@ def test_run_executes_graph_and_prints_report(
     assert fake.calls[0]["run_id"].startswith("run-")
 
 
+@pytest.mark.slow
 def test_run_session_id_unique_per_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The session_id (checkpointer thread_id) is unique per run; `spec.session`
     is only a label prefix (T7.3)."""
@@ -262,6 +263,7 @@ def test_run_selector_path_requires_task(tmp_path: Path) -> None:
     assert "requires --task" in result.output
 
 
+@pytest.mark.slow
 def test_cli_and_server_identical_node_sequence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

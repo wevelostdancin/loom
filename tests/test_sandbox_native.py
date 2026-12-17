@@ -448,6 +448,7 @@ def test_a_fork_is_refused_without_the_native_flag(tmp_path: Path) -> None:
     assert "escaped" not in output
 
 
+@pytest.mark.slow
 def test_the_native_flag_lets_the_worker_fork(tmp_path: Path) -> None:
     code = (
         "import subprocess\n"
