@@ -25,6 +25,7 @@ export function IconButton({
     <button
       {...rest}
       type={type}
+      aria-busy={rest["aria-busy"] ?? (spinning ? true : undefined)}
       aria-label={label}
       title={rest.title ?? label}
       className={["ui-icon-btn", `ui-icon-btn-${size}`, className].filter(Boolean).join(" ")}

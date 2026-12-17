@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes } from "react";
+import { forwardRef, type ButtonHTMLAttributes } from "react";
 
 import "./ui.css";
 
@@ -23,14 +23,34 @@ export function buttonClassName({
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
   size?: ButtonSize;
+  /** Shows a spinner, marks the button busy and blocks a second press. */
+  loading?: boolean;
 }
 
-export function Button({
-  variant = "secondary",
-  size = "md",
-  className,
-  type = "button",
-  ...rest
-}: ButtonProps) {
-  return <button {...rest} type={type} className={buttonClassName({ variant, size, className })} />;
-}
+export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
+  {
+    variant = "secondary",
+    size = "md",
+    loading = false,
+    className,
+    type = "button",
+    disabled,
+    children,
+    ...rest
+  },
+  ref,
+) {
+  return (
+    <button
+      {...rest}
+      ref={ref}
+      type={type}
+      disabled={disabled || loading}
+      aria-busy={rest["aria-busy"] ?? (loading ? true : undefined)}
+      data-loading={loading ? "true" : undefined}
+      className={buttonClassName({ variant, size, className })}
+    >
+      {children}
+    </button>
+  );
+});
