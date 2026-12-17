@@ -226,13 +226,16 @@ class TestDispatch:
 
     def test_execute_without_context_closes_the_one_shot_context(self, monkeypatch):
         closed: list[ExecutionContext] = []
-        real_close = ExecutionContext.close
 
-        def tracking_close(self):
-            closed.append(self)
-            real_close(self)
+        class TrackingContext(ExecutionContext):
+            def close(self):
+                closed.append(self)
+                super().close()
 
-        monkeypatch.setattr(ExecutionContext, "close", tracking_close)
+        # Patch the factory instead of the class method: a monkeypatched close
+        # on the base class is called from __del__ during fixture teardown,
+        # which can crash the interpreter on Python 3.11 + coverage.
+        monkeypatch.setattr(execution_module, "ExecutionContext", TrackingContext)
 
         result = execute("print('one-shot')")
 
