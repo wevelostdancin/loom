@@ -1180,6 +1180,11 @@ The generate/execute loop does not run generated code in the API process:
   A sandboxed command gets a private `HOME` and `TMPDIR` inside the session workspace. R code
   follows the same gate and the same wrapper: a `#!R` block runs `Rscript` under the sandbox
   policy, so it is off by default and fails closed without a wrapper.
+- `LOOM_SANDBOX_NATIVE=on` is an explicit operator escape hatch, **not** an OS boundary: with the
+  process backend it removes the `subprocess`/`ctypes` audit blocks without a working wrapper, so
+  generated code can reach the host shell. It emits a `UserWarning`; prefer
+  `LOOM_SANDBOX_BACKEND=container` or a working `LOOM_SANDBOX_OS_WRAPPER=1`. The default `auto`
+  stays blocked unless that wrapper probe actually passes.
 - This is a process sandbox, not a hypervisor or a container per run; the worker still shares the
   kernel.
 

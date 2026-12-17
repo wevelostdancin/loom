@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import warnings
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -53,6 +54,8 @@ BACKENDS = ("process", "container")
 #: Env switch for native extensions: may the worker call ctypes and start
 #: processes? "auto" (default) says yes only where an OS boundary already
 #: contains them; "on"/"off" pin the answer for an operator who knows the host.
+#: "on" with the process backend is an unsafe escape hatch (it removes the
+#: process/ctypes audit blocks with only the Python hook left) and warns.
 NATIVE_ENV = "LOOM_SANDBOX_NATIVE"
 NATIVE_MODES = ("auto", "on", "off")
 
@@ -61,6 +64,15 @@ OS_WRAPPER_ENV = "LOOM_SANDBOX_OS_WRAPPER"
 
 #: Worker argv flag mirroring an explicit native decision (see worker_command).
 NATIVE_FLAG = "--native"
+
+#: The unsafe escape hatch is warned about from the resolved policy, so the
+#: config spelling (`sandbox_native: on`) and the env spelling behave the same.
+_NATIVE_UNSAFE_WARNING = (
+    "LOOM_SANDBOX_NATIVE=on with the process backend skips the OS-wrapper "
+    "probe and removes the subprocess/ctypes audit blocks: generated code "
+    "can reach the host shell. Prefer LOOM_SANDBOX_BACKEND=container or a "
+    "working LOOM_SANDBOX_OS_WRAPPER=1."
+)
 
 #: The worker script this executor starts (a test seam: a fake worker pins the
 #: handshake without paying for the real research stack).
@@ -181,7 +193,9 @@ class SandboxPolicy:
             is True, "off" is False, and "auto" is True for the container
             backend (the container is the boundary) while the process backend
             stays undecided until :attr:`native_isolated` asks the wrapper.
-            An explicit value wins over the environment.
+            An explicit value wins over the environment. "on" on the process
+            backend is a deliberately unsafe operator escape hatch, not a host
+            fact: it warns at construction and leaves only the Python hook.
     """
 
     read_roots: tuple[Path, ...] = ()
@@ -203,6 +217,7 @@ class SandboxPolicy:
             # An explicit decision is the operator's: the environment only
             # fills in the default, it does not override a policy that was
             # built with an answer already.
+            self._warn_unsafe_native(backend)
             return
         mode = (os.environ.get(NATIVE_ENV, "") or "auto").strip().lower()
         if mode not in NATIVE_MODES:
@@ -218,6 +233,12 @@ class SandboxPolicy:
             # property) keeps the container path free of subprocess probes.
             object.__setattr__(self, "native_extensions", True)
         # "auto" on the process backend stays undecided: see native_isolated.
+        self._warn_unsafe_native(backend)
+
+    def _warn_unsafe_native(self, backend: str) -> None:
+        """Surface the operator escape hatch without changing its decision (S17)."""
+        if self.native_extensions is True and backend == "process":
+            warnings.warn(_NATIVE_UNSAFE_WARNING, UserWarning, stacklevel=2)
 
     @property
     def native_isolated(self) -> bool:
@@ -229,7 +250,9 @@ class SandboxPolicy:
         and per tool call, so the probe is deferred to the one caller that needs
         the answer — the worker start — and sandbox_available caches the verdict
         per workspace. An explicit True (env "on") deliberately skips the probe:
-        it is the operator's documented escape hatch, not a host fact.
+        it is the operator's documented escape hatch, not a host fact. On the
+        process backend that leaves only the Python audit hook (the constructor
+        warns), so it is not an OS boundary.
         """
         if self.native_extensions is not None:
             return self.native_extensions
@@ -239,7 +262,12 @@ class SandboxPolicy:
         return sandbox_available(self)
 
     def resolved_read_roots(self) -> tuple[Path, ...]:
+        # $HOME itself is never a data root: the `~` shorthand in LOOM_DATA_ROOTS
+        # would otherwise hand the agent the whole home directory, including
+        # secrets a deny-list cannot enumerate exhaustively (audit S15).
+        home = Path.home().resolve(strict=False)
         roots = {Path(item).resolve(strict=False) for item in self.read_roots}
+        roots.discard(home)
         roots.update(_system_read_roots())
         if self.workspace is not None:
             roots.add(self.workspace.resolve(strict=False))

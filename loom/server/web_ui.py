@@ -904,7 +904,14 @@ def build_private_router(
         return FileResponse(
             resolved,
             media_type=media_type,
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                # An artifact is agent-authored: never let HTML/SVG from a run
+                # execute on the app origin (stored XSS next to the login cookie).
+                "Content-Security-Policy": "sandbox",
+                "Content-Disposition": _attachment_disposition(Path(key).name),
+            },
         )
 
     @router.get("/sessions/{session_id}/workspace/{key:path}")

@@ -399,6 +399,19 @@ def test_auth_record_never_reaches_api_responses(make_auth_app: AppFactory) -> N
     assert PASSWORD not in body
 
 
+def test_interactive_docs_are_closed_with_password_only_auth(make_auth_app: AppFactory) -> None:
+    """S6: a password-only deployment must not publish the API map anonymously."""
+    app = make_auth_app()
+    assert app.state.auth_record is not None
+    assert app.state.config.api_token is None
+
+    client = TestClient(app, client=REMOTE)
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        response = client.get(path)
+        # Disabled routes answer 404; an auth-protected route answers 401/403.
+        assert response.status_code in {401, 403, 404}, (path, response.status_code)
+
+
 # ---------------------------------------------------------------------------
 # 4. CLI
 # ---------------------------------------------------------------------------
