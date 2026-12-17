@@ -1251,6 +1251,42 @@
   line-height: 16px;
 }
 
+/* A session-wide grant outlives this gate, so it gets its own explicit
+ * confirmation block with the consequences spelled out. */
+.tx-hitl-confirm {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--loom-border-3);
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l2);
+}
+
+.tx-hitl-confirm h3 {
+  margin: 0;
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-ui);
+  line-height: var(--loom-lh-ui);
+}
+
+.tx-hitl-confirm p {
+  margin: 0;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.tx-hitl-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tx-hitl-confirm-actions .tx-btn {
+  min-height: var(--loom-touch);
+}
+
 /* ---------------------------------------------------- process card */
 
 .tx-proc {
