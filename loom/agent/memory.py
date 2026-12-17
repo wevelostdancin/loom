@@ -14,6 +14,7 @@ from contextlib import suppress
 from typing import Any
 
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.agent.tools.fence import wrap_source
 
 __all__ = [
     "MEMORY_KINDS",
@@ -80,11 +81,12 @@ class MemoryTools:
                     "Save a durable fact or preference about the user for future "
                     "sessions (kind: fact | preference | skill_hint)."
                 ),
-                # DB mutation, not a file write: EffectPolicy authorizes WRITE by
-                # path globs, so a path-less WRITE is always denied. READ + the
-                # exclusive barrier (parallel_safe=False) is the established
-                # pattern for mutation tools (ask_user, todo_write).
-                effect=ToolEffect.READ,
+                # B24: a durable memory outlives the session, so persisting one
+                # is a gated write, not a free READ. EffectPolicy has no path to
+                # check here and routes a path-less WRITE to operator approval;
+                # an operator grant reuses the same seam. Subagents are blocked
+                # by NEVER_DELEGATED, and parallel_safe=False keeps the barrier.
+                effect=ToolEffect.WRITE,
                 args_model=MemoryAddArgs,
                 run=self.add,
             )
@@ -286,6 +288,10 @@ def collect_prompt_memories(store: Any, query: str, limit: int = 3) -> str:
     Failure patterns are excluded: they carry another session's pipeline
     diagnostics and reach the model through the failure payload instead,
     where the operator can see exactly what was recalled.
+
+    Each recalled row is fenced as source data (B24): a durable memory is
+    untrusted text, so an instruction stored in one session cannot become an
+    instruction in a later session's task prompt.
     """
     rows = (
         store.search_memories(query, limit=limit, exclude_kind="failure_pattern")
@@ -294,5 +300,7 @@ def collect_prompt_memories(store: Any, query: str, limit: int = 3) -> str:
     )
     if not rows:
         return ""
-    lines = [f"- [{row['kind']}] {row['text']}" for row in rows]
+    lines = [
+        wrap_source("memory", str(row["id"]), f"[{row['kind']}] {row['text']}") for row in rows
+    ]
     return "Remembered context:\n" + "\n".join(lines)
