@@ -12,28 +12,7 @@ import pytest
 
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.network import NetworkTools, UrllibTransport, _Cache
-
-
-class FakeTransport:
-    """Map URL fragments to fixtures; record every request (no network)."""
-
-    def __init__(self, routes: dict[str, bytes]) -> None:
-        self.routes = routes
-        self.calls: list[tuple[str, str, bytes | None]] = []
-
-    def request(
-        self,
-        url: str,
-        *,
-        method: str = "GET",
-        body: bytes | None = None,
-        content_type: str = "",
-    ) -> bytes:
-        self.calls.append((method, url, body))
-        for fragment, payload in self.routes.items():
-            if fragment in url:
-                return payload
-        raise RuntimeError(f"no fixture for {url}")
+from tests.support.fake_transport import FakeTransport
 
 
 def _esearch(count: str, translation: str, ids: list[str], **extra: Any) -> bytes:

@@ -22,28 +22,7 @@ import pytest
 from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.biobases import BioBasesTools
 from loom.agent.tools.network import NetworkTools
-
-
-class FakeTransport:
-    """Map a URL fragment to fixture bytes; an unmatched URL fails the test."""
-
-    def __init__(self, routes: dict[str, bytes]) -> None:
-        self.routes = routes
-        self.calls: list[tuple[str, str, bytes | None]] = []
-
-    def request(
-        self,
-        url: str,
-        *,
-        method: str = "GET",
-        body: bytes | None = None,
-        content_type: str = "",
-    ) -> bytes:
-        self.calls.append((method, url, body))
-        for fragment, payload in self.routes.items():
-            if fragment in url:
-                return payload
-        raise AssertionError(f"unexpected network request: {method} {url}")
+from tests.support.fake_transport import FakeTransport
 
 
 @pytest.fixture(autouse=True)
@@ -61,7 +40,12 @@ def make_network(
     tmp_path: Path,
     routes: dict[str, bytes],
 ) -> tuple[NetworkTools, FakeTransport]:
-    transport = FakeTransport(routes)
+    # A stray fetch must fail this suite loudly, not merely miss a fixture.
+    transport = FakeTransport(
+        routes,
+        error_type=AssertionError,
+        error_message="unexpected network request: {method} {url}",
+    )
     network = NetworkTools(
         transport=transport,
         cache_dir=tmp_path / "cache",
