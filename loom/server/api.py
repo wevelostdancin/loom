@@ -1283,9 +1283,10 @@ def create_app(
 
     """
     app_config = config or LoomConfig()
-    # The interactive docs are registered outside the auth dependency, so an
-    # unauthenticated deployment would publish the whole API schema.
-    docs_enabled = not app_config.api_token
+    # The interactive docs are registered outside the auth dependency, so a
+    # password-only deployment would publish the whole API schema: a password
+    # is a credential just like the bearer token (audit S6).
+    docs_enabled = not app_config.api_token and not auth_configured(app_config.auth_file)
     app = FastAPI(
         title="Loom",
         version=__version__,

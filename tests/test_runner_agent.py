@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from langchain_core.messages import AIMessage
 
 from loom.agent.loop import ModelDecision
@@ -955,6 +956,7 @@ def test_an_old_agent_state_with_observations_does_not_replay_them(
 # --- the lineage root of a resumed drive (fix round 1) ----------------------
 
 
+@pytest.mark.slow
 def test_a_resumed_session_after_two_plans_projects_the_ledger_truth(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1006,6 +1008,7 @@ def test_a_resumed_session_after_two_plans_projects_the_ledger_truth(
     assert "done" in [event["kind"] for event in store.get_events("s1")]
 
 
+@pytest.mark.slow
 def test_a_resumed_session_after_a_repaired_plan_projects_the_ledger_truth(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1157,6 +1160,7 @@ class _PrelaunchFailRunner(FakeStepRunner):
         return super().run(step, inputs, token, run_id=run_id, work_dir=work_dir, resume=resume)
 
 
+@pytest.mark.slow
 def test_an_optional_step_failing_before_launch_does_not_block_done(
     tmp_path: Path, monkeypatch
 ) -> None:

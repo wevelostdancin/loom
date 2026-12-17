@@ -90,7 +90,7 @@ def build_system_router(
             "api_token_set": config.api_token is not None,
             "data_roots": [entry.as_dict() for entry in configured_roots(config)],
             "sandbox": {
-                "enabled": config.sandbox_enabled,
+                "enabled": True,
                 "allow_shell": config.sandbox_allow_shell,
                 "memory_mb": config.sandbox_memory_mb,
             },

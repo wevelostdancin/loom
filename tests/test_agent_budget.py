@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from loom.agent.budget import Budget, BudgetExceeded
 from loom.agent.loop import ModelDecision, run_loop
 from loom.agent.tools.base import ToolRegistry
+
+_MONEY = st.floats(min_value=0.0, max_value=1_000.0, allow_nan=False, allow_infinity=False)
 
 
 def test_a_reservation_holds_money_before_the_call() -> None:
@@ -158,3 +162,33 @@ def test_the_anti_loop_guards_stay_on_when_the_budget_is_unlimited(tmp_path) -> 
     )
 
     assert run.stop.value == "loop"
+
+
+@given(_MONEY, _MONEY, _MONEY)
+def test_reserve_holds_or_refuses_without_overspending(
+    max_usd: float, spent_usd: float, requested: float
+) -> None:
+    budget = Budget(max_usd=max_usd, spent_usd=spent_usd)
+    try:
+        budget.reserve(requested)
+    except BudgetExceeded:
+        assert requested > 0.0 and max_usd > 0.0
+        assert budget.reserved_usd == 0.0
+        assert spent_usd + requested > max_usd
+    else:
+        if requested > 0.0:
+            assert budget.reserved_usd == requested
+            if max_usd > 0.0:
+                assert spent_usd + budget.reserved_usd <= max_usd + 1e-9
+        else:
+            assert budget.reserved_usd == 0.0
+
+
+@given(_MONEY, _MONEY, _MONEY, _MONEY)
+def test_settle_releases_the_hold_and_charges_only_nonnegative(
+    reserved_usd: float, released_usd: float, actual_usd: float, spent_usd: float
+) -> None:
+    budget = Budget(reserved_usd=reserved_usd, spent_usd=spent_usd)
+    budget.settle(released_usd, actual_usd)
+    assert budget.reserved_usd == max(0.0, reserved_usd - max(0.0, released_usd))
+    assert budget.spent_usd == spent_usd + max(0.0, actual_usd)

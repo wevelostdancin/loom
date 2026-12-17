@@ -287,9 +287,6 @@ class LoomConfig:
     reference_policy: str = "curated"
 
     # -- Sandbox (agent-generated code) --------------------------------------
-    #: Run Python code in an isolated child process with an audit hook and
-    #: resource limits. Disabling this is a deliberate local-only escape hatch.
-    sandbox_enabled: bool = True
     #: Shell/R execution stays off unless explicitly allowed; it then runs
     #: through the platform sandbox (sandbox-exec/bwrap) or fails closed.
     sandbox_allow_shell: bool = False
@@ -566,9 +563,6 @@ class LoomConfig:
                 "no",
                 "off",
             }
-        env_sandbox = os.getenv("LOOM_SANDBOX")
-        if env_sandbox is not None:
-            self.sandbox_enabled = env_sandbox.strip().lower() not in {"0", "false", "no", "off"}
         env_shell = os.getenv("LOOM_SANDBOX_ALLOW_SHELL")
         if env_shell is not None:
             self.sandbox_allow_shell = env_shell.strip().lower() in {
@@ -676,7 +670,8 @@ class LoomConfig:
                 "max_concurrent_runs": self.nextflow.max_concurrent_runs,
             },
             "base_url": self.base_url,
-            "api_key": self.api_key,
+            # Never emit the secret itself, only whether one is configured.
+            "api_key_set": bool(self.api_key),
             # T11.1: the raw api_token secret is never emitted — only whether
             # one is configured.
             "api_token_set": self.api_token is not None,
@@ -704,7 +699,6 @@ class LoomConfig:
             "agent_deny_globs": self.agent_deny_globs,
             "agent_allow_globs": self.agent_allow_globs,
             "reference_policy": self.reference_policy,
-            "sandbox_enabled": self.sandbox_enabled,
             "sandbox_allow_shell": self.sandbox_allow_shell,
             "sandbox_memory_mb": self.sandbox_memory_mb,
             "sandbox_packages": list(self.sandbox_packages),

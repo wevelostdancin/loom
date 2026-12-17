@@ -27,6 +27,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,8 +47,24 @@ logger = logging.getLogger(__name__)
 
 _VERSION_RE = re.compile(r"version\s+(\S+)")
 
-#: Timeout for the ``ps`` command-line probe in :func:`detect_run_state`; a
-#: hung ``ps`` must never stall a resume.
+#: Env names a pipeline child may inherit from the server process (S1/B1/B27).
+#: Everything else — LLM keys, tokens, DSNs, auth-file paths — is dropped.
+_RUN_ENV_NAMES = frozenset({"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"})
+_RUN_ENV_PREFIXES = ("NXF_", "JAVA_")
+#: A caller may add explicit step/env variables, never a secret-looking one.
+_SECRET_ENV_SUFFIXES = (
+    "_KEY",
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASSWD",
+    "_DSN",
+    "_CREDENTIALS",
+)
+_SECRET_ENV_NAMES = frozenset({"LOOM_AUTH_FILE"})
+
+#: Timeout for the ``ps`` command-line probe in :func:`process_cmdline`; a
+#: hung ``ps`` must never stall a cancellation.
 _PS_PROBE_TIMEOUT_S = 5.0
 
 #: Live runs started by this process, keyed by run_id (cancel/wait bookkeeping).
@@ -114,6 +131,38 @@ def _resolve_nextflow_binary(config: NextflowConfig) -> str:
     return found
 
 
+def _is_run_secret(name: str) -> bool:
+    """Whether an env name looks like a credential that must not reach a child."""
+    upper = name.upper()
+    return upper in _SECRET_ENV_NAMES or upper.endswith(_SECRET_ENV_SUFFIXES)
+
+
+def build_run_env(
+    overrides: Mapping[str, str] | None = None,
+    *,
+    base: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build the environment of a Nextflow/pre-command child (S1, B1, B27).
+
+    The base is an allowlist of the server process: PATH, HOME, TMPDIR,
+    LANG/LC_ALL and the NXF_*/JAVA_* families the runtime needs. Explicit
+    overrides (a step's environment: the prefix's bin/ on PATH, CONDA_PREFIX,
+    ...) are merged on top. A secret-looking name is refused in BOTH sources:
+    an allowed prefix is not a bypass (NXF_AUTH_TOKEN, JAVA_SECRET_KEY), and a
+    pipeline or repair command must not be able to echo server credentials.
+    """
+    source = os.environ if base is None else base
+    env = {
+        name: value
+        for name, value in source.items()
+        if (name in _RUN_ENV_NAMES or name.startswith(_RUN_ENV_PREFIXES))
+        and not _is_run_secret(name)
+    }
+    if overrides:
+        env.update((name, value) for name, value in overrides.items() if not _is_run_secret(name))
+    return env
+
+
 def run_pipeline(
     request: PipelineRunRequest,
     config: NextflowConfig,
@@ -121,6 +170,7 @@ def run_pipeline(
     run_id: str | None = None,
     work_dir: str | Path | None = None,
     resume: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> RunHandle:
     """Validate, assemble and launch a pipeline run (non-blocking).
 
@@ -133,6 +183,8 @@ def run_pipeline(
         resume: Attach to an existing run (``-resume``) instead of starting
             a fresh one — used when a previous process was interrupted by a
             server restart (§13.1).
+        env: Explicit step/environment overrides merged into the allowlist
+            built from the server environment; None means allowlist only.
 
     Returns:
         Handle with run id, work dir, trace path, params-file path and the
@@ -224,6 +276,8 @@ def run_pipeline(
             stdout=log_handle,
             stderr=subprocess.STDOUT,
             cwd=str(work_dir),  # the run executes inside its work dir (T11.4)
+            # Secrets of the server process never reach the pipeline's children.
+            env=build_run_env(env),
             # Own session → nextflow is a process-group leader, so cancel()
             # can signal the whole group (launcher + JVM children), not just
             # the launcher pid (T6.2).
@@ -231,16 +285,6 @@ def run_pipeline(
         )
     finally:
         log_handle.close()  # the child inherited the fd; parent must not leak it
-
-    # Liveness marker (WP2 graceful shutdown): detect_run_state() reads this
-    # pid to tell a live run from a finished/interrupted one. The process is
-    # already running, so a marker-write failure must never turn the launch
-    # into a reported failure (launch.json is the liveness source since the
-    # execution layer was added).
-    try:
-        (work_dir / "nextflow.pid").write_text(str(process.pid), encoding="utf-8")
-    except OSError:
-        logger.warning("cannot write the legacy nextflow.pid marker in %s", work_dir, exc_info=True)
 
     handle = RunHandle(
         run_id=run_id,
@@ -318,90 +362,6 @@ def _process_cmdline(pid: int) -> str | None:
     return probe.stdout.strip()
 
 
-def detect_run_state(work_dir: str | Path) -> str:
-    """Classify a work dir as ``"live" | "finished" | "none"`` (WP2, §13.1).
-
-    A run is *live* when its ``nextflow.pid`` marker (written by
-    :func:`run_pipeline`) holds a pid that still exists **and** whose process
-    command line is attributable and mentions ``nextflow`` — a bare pid check
-    alone would misclassify a recycled pid (the OS may hand it to an unrelated
-    process after a crash or server restart) as a live run.
-
-    State rules (first match wins):
-
-    ===================================  ===================================  ============
-    Observation                          Meaning                              Result
-    no pid marker, no ``.nextflow.log``  never launched                       ``none``
-    no pid marker, log present          no liveness marker                   ``finished``
-    pid dead / marker unparseable       process gone                         ``finished``
-    pid alive, probe failed (``None``)   exited mid-probe / unattributable    ``live``
-    pid alive, empty cmdline (probe ok)  zombie; not a pipeline               ``finished``
-    pid alive, cmdline has no nextflow   recycled pid                         ``finished``
-    pid alive, cmdline has nextflow      run still active                     ``live``
-    ===================================  ===================================  ============
-
-    Failure policy (post-review hardening, P1-3): when the command line cannot
-    be read at all (no ``/proc``, no ``ps``, sandbox denial, non-zero probe)
-    the pid is still alive and is reported as ``"live"`` — a duplicate launch
-    into the same work dir is worse than a conservative answer. A zombie (the
-    probe succeeded but returned an empty command line) is *not* running a
-    pipeline and classifies as ``"finished"``; a process that exits between
-    the liveness check and the ``ps`` probe makes the probe exit non-zero, so
-    it is unattributable and stays ``"live"``. A probe error never raises: the
-    caller (the graph's run node) resumes instead of failing the session.
-
-    Args:
-        work_dir: Run work directory.
-
-    Returns:
-        One of ``"live"``, ``"finished"``, ``"none"``.
-
-    """
-    work_dir = Path(work_dir)
-    pid_path = work_dir / "nextflow.pid"
-    log_path = work_dir / ".nextflow.log"
-    if not pid_path.exists() and not log_path.exists():
-        return "none"
-    if not pid_path.exists():
-        return "finished"
-    try:
-        pid = int(pid_path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return "finished"
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return "finished"
-    except PermissionError:
-        return "live"  # exists, owned by another user
-    except OSError:
-        # Sandboxed/Windows quirk: liveness itself is undeterminable.
-        return "live"
-    # PID-reuse guard: the pid exists, but it may have been recycled by an
-    # unrelated process — verify the command line actually is nextflow.
-    try:
-        cmdline = _process_cmdline(pid)
-    except Exception:
-        logger.warning("detect_run_state: command-line probe failed for pid %s", pid, exc_info=True)
-        return "live"
-    if cmdline is None:
-        logger.warning(
-            "detect_run_state: cannot read command line of live pid %s; "
-            "treating run as live (conservative, avoids a duplicate launch)",
-            pid,
-        )
-        return "live"  # alive but unattributable → conservative
-    normalized = cmdline.strip().lower()
-    # Zombie/defunct marker: the process table still has the pid, but nothing
-    # is running a pipeline there (``[nextflow] <defunct>``, ``[nextflow]``,
-    # ``nextflow <defunct>``, or empty output from a successful probe).
-    if not normalized or normalized.startswith("[") or "<defunct>" in normalized:
-        return "finished"
-    if "nextflow" not in normalized:
-        return "finished"  # pid was recycled by an unrelated process
-    return "live"
-
-
 def check_nextflow(config: NextflowConfig) -> str:
     """Return the nextflow version (``nextflow -version``) — for /ready (§2.5).
 
@@ -425,6 +385,7 @@ def check_nextflow(config: NextflowConfig) -> str:
             text=True,
             timeout=60,
             check=False,
+            env=build_run_env(),  # the version probe starts a JVM too (S1)
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"nextflow -version timed out: {binary}") from exc
@@ -588,9 +549,9 @@ def wait(run_handle: RunHandle, timeout_s: float | None = None) -> int:
 __all__ = [
     "PipelineRunRequest",
     "RunHandle",
+    "build_run_env",
     "cancel",
     "check_nextflow",
-    "detect_run_state",
     "get_active_run",
     "process_cmdline",
     "run_pipeline",

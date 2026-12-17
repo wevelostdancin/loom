@@ -258,6 +258,7 @@ def test_submit_task_twice_after_dispatch_409(client: TestClient, tmp_path) -> N
     assert "concurrent" not in detail
 
 
+@pytest.mark.slow
 def test_submit_task_respects_max_concurrent_runs(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
@@ -500,6 +501,7 @@ def test_observations_of_unknown_session_are_404(client: TestClient) -> None:
     assert client.get("/sessions/missing/observations").status_code == 404
 
 
+@pytest.mark.slow
 def test_events_stream_heartbeat(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     # WP3 (§8): the SSE stream is a real replay+live stream; keep-alive is a
     # comment chunk every ~15 s (interval patched down to keep the test fast).
@@ -745,6 +747,7 @@ def test_metrics_endpoint_exposes_counters(client: TestClient) -> None:
     assert "loom_session_errors_total 0" in body
 
 
+@pytest.mark.slow
 def test_metrics_after_completed_run(client: TestClient, tmp_path) -> None:
     """A completed run moves the session counter to `done` and records a
     run duration (costs.compute_seconds, WP6)."""

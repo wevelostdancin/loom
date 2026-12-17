@@ -357,6 +357,7 @@ class TestEndToEnd:
         )
         assert second.status_code == 409
 
+    @pytest.mark.slow
     def test_provenance_finalization_reuses_loaded_context(self, tmp_path) -> None:
         """T11.5: the provenance finalizer must not re-call _load_context."""
         _config, store, service, _runner, _llm, analysis = make_service(tmp_path)
@@ -520,6 +521,7 @@ class TestHitlApproveReject:
         store.update_status(session_id, "waiting_hitl")
         store.set_pending(session_id, hitl_type, json.dumps({"reason": "run_interrupted"}))
 
+    @pytest.mark.slow
     def test_a_manifest_without_design_gates_never_pauses(self, tmp_path) -> None:
         config, store, service, runner, _llm, _analysis = make_service(tmp_path)
         app = create_app(config, service=service)
@@ -656,6 +658,7 @@ class TestHitlConcurrency:
 class TestSessionConcurrency:
     """T5.9: graph execution serializes per session, not globally."""
 
+    @pytest.mark.slow
     def test_two_sessions_run_concurrently(self, tmp_path) -> None:
         _config, store, service, runner, _llm, analysis = make_service(tmp_path, block=True)
         store.create_session(
@@ -687,6 +690,7 @@ class TestSessionConcurrency:
         wait_for_status(store, "sess-a", {"done"})
         wait_for_status(store, "sess-b", {"done"})
 
+    @pytest.mark.slow
     def test_same_session_operations_serialize(self, tmp_path) -> None:
         _config, store, service, runner, _llm, analysis = make_service(tmp_path, block=True)
         store.create_session(

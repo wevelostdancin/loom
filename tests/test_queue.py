@@ -141,6 +141,7 @@ def test_interactive_preempts_batch_at_limit_1(store: SessionStore, config: Loom
     assert wait_for_status(store, interactive, {"done"}) == "done"
 
 
+@pytest.mark.slow
 def test_fifo_within_same_priority(store: SessionStore, config: LoomConfig) -> None:
     """§9.2: inside one priority class the queue is FIFO by enqueued_at."""
     config.nextflow.max_concurrent_runs = 1
@@ -212,6 +213,7 @@ def test_stale_queue_entry_is_not_double_launched(store: SessionStore, config: L
     assert len(runner.started) == 1
 
 
+@pytest.mark.slow
 def test_max_concurrent_runs_limit(store: SessionStore, config: LoomConfig) -> None:
     """§9.2: the second session waits while running_count == max_concurrent_runs."""
     config.nextflow.max_concurrent_runs = 1
@@ -370,6 +372,7 @@ def test_worker_startup_redrives_session_left_running(
     assert [call["pipeline"] for call in runner.calls] == ["rnaseq-de-rice"]
 
 
+@pytest.mark.slow
 def test_worker_sweeps_a_session_whose_lease_expired(
     store: SessionStore, config: LoomConfig, monkeypatch
 ) -> None:
@@ -619,6 +622,7 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
     return TestClient(app)
 
 
+@pytest.mark.slow
 def test_batch_of_three_e2e(client: TestClient) -> None:
     """§17: a batch of 3 analysis.yaml runs to done through the queue worker."""
     app = client.app

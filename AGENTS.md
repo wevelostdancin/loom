@@ -16,8 +16,10 @@ uv lock --check
 uv run --frozen ruff check loom tests ci benchmarks examples
 uv run --frozen ruff format --check loom tests ci benchmarks examples
 uv run --frozen mypy loom
-uv run --frozen pytest tests/ -q --cov=loom
+uv run --frozen pytest tests/ -q -m "not slow"   # fast PR subset
+uv run --frozen pytest tests/ -q --cov=loom       # full suite + coverage gate (make test)
 uv run --frozen pytest evals -q
+./scripts/diff-cover.sh origin/main   # diff coverage 80% на изменённые строки (после make test)
 
 cd webapp
 npm run sync-tokens:check
@@ -25,8 +27,10 @@ npm run typecheck && npm test && npm run format:check && npm run check:contrast 
 npx playwright test --ignore-snapshots
 ```
 
-CI: `.github/workflows/regression.yml` — джобы `quality` (Python 3.11, 3.12 и 3.13), `guards`,
-`webapp`, `webapp-visual`, `eval-agent`, `docker`. Локальные проверки выше должны совпадать с CI.
+CI: `.github/workflows/regression.yml` — джобы `quality` (fast-подмножество на Python 3.11, 3.12 и
+3.13), `full` (полный pytest + coverage gate на 3.11), `nightly-full` (полный прогон на всех
+версиях по расписанию), `guards`, `webapp`, `webapp-visual`, `eval-agent`, `docker`. Локальные
+проверки выше должны совпадать с CI.
 
 ## Правила
 

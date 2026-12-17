@@ -482,6 +482,22 @@ def test_artifacts_list_metadata_and_download(client: TestClient) -> None:
     assert download.headers["content-type"].startswith("text/markdown")
 
 
+def test_artifact_download_is_a_sandboxed_attachment(client: TestClient) -> None:
+    """Agent-authored files must not render as documents on the app origin (S19)."""
+    session_id = _create(client, "artifact headers")
+    artifacts = client.app.state.artifacts
+    key = artifacts.put_bytes(session_id, "page.html", b"<script>alert('xss')</script>")
+    client.app.state.store.add_artifact(session_id, "report", key)
+
+    download = client.get(f"/sessions/{session_id}/artifacts/{key}")
+
+    assert download.status_code == 200
+    assert download.headers["content-type"].startswith("text/html")
+    assert download.headers["x-content-type-options"] == "nosniff"
+    assert download.headers["content-security-policy"] == "sandbox"
+    assert download.headers["content-disposition"].startswith("attachment;")
+
+
 def test_artifact_download_rejects_traversal(client: TestClient) -> None:
     """A crafted ../ key cannot escape runs/{session_id}/ (400/404, never 200)."""
     session_id = _create(client, "traversal target")

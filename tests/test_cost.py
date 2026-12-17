@@ -9,6 +9,8 @@ token usage in the ``costs`` table on a fake run. No USD is computed.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage
@@ -59,9 +61,33 @@ class TestExtractUsage:
     def test_no_usage_returns_none(self) -> None:
         assert extract_usage(AIMessage(content="ok")) is None
 
+    def test_usage_metadata_with_openai_keys(self) -> None:
+        """B21: prompt_tokens/completion_tokens in usage_metadata are usage too."""
+        # A plain response: LangChain's AIMessage validates usage_metadata's
+        # keys, so a provider that emits OpenAI keys there is seen after parsing.
+        response = SimpleNamespace(
+            content="ok", usage_metadata={"prompt_tokens": 1200, "completion_tokens": 300}
+        )
+        assert extract_usage(response) == UsageRecord(1200, 300, estimated=False)
+
+    def test_usage_attribute_with_token_attributes(self) -> None:
+        """B22: Anthropic-style .usage is a usage block, not None."""
+        response = SimpleNamespace(
+            content="ok", usage=SimpleNamespace(input_tokens=6, output_tokens=2)
+        )
+        assert extract_usage(response) == UsageRecord(6, 2, estimated=False)
+
     def test_estimate_tokens_chars_over_four(self) -> None:
         assert estimate_tokens("a" * 40) == 10
         assert estimate_tokens("") == 0
+
+    def test_estimate_tokens_non_ascii_uses_the_denser_rate(self) -> None:
+        """B19: Cyrillic/CJK must not be priced at the Latin chars/4 rate."""
+        cyrillic = "Дифференциальный экспрессионный анализ успешно завершён. " * 6
+        assert len(cyrillic) == 342
+        # 306 non-ASCII chars /2 + 36 spaces and dots /4 — same as compaction.
+        assert estimate_tokens(cyrillic) == 162
+        assert estimate_tokens("ж" * 400) == 200
 
 
 class TestCostTrackingLLM:
@@ -96,6 +122,38 @@ class TestCostTrackingLLM:
         assert calls == [("Ollama", 4, 4)]
         assert wrapper.last_record is not None
         assert wrapper.last_record.estimated is True
+
+    def test_an_image_block_is_not_estimated_as_zero(self) -> None:
+        """B23: a base64 image priced at 0 tokens lets a huge prompt pass free."""
+        image = {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64," + "A" * 100_000},
+        }
+        calls: list[tuple[str, int, int]] = []
+        wrapper = CostTrackingLLM(
+            FakeLLM([AIMessage(content="ok")]),
+            provider="OpenAI",
+            on_usage=lambda p, i, o: calls.append((p, i, o)),
+        )
+        wrapper.invoke([HumanMessage(content=[{"type": "text", "text": "what is this"}, image])])
+
+        assert wrapper.last_record is not None
+        assert wrapper.last_record.estimated is True
+        assert wrapper.last_record.input_tokens >= 1_000
+        assert calls == [("OpenAI", wrapper.last_record.input_tokens, 0)]
+
+    def test_a_tool_only_response_estimates_the_call_args(self) -> None:
+        """B24: empty answer text does not mean zero output tokens."""
+        reply = AIMessage(
+            content="",
+            tool_calls=[{"name": "write_file", "args": {"content": "x" * 400}, "id": "call_1"}],
+        )
+        wrapper = CostTrackingLLM(FakeLLM([reply]), provider="OpenAI", on_usage=lambda *_: None)
+        wrapper.invoke([HumanMessage(content="write it")])
+
+        assert wrapper.last_record is not None
+        assert wrapper.last_record.estimated is True
+        assert wrapper.last_record.output_tokens >= 100
 
     def test_delegates_unknown_attributes(self) -> None:
         inner = FakeLLM([AIMessage(content="ok")])
@@ -238,6 +296,7 @@ class TestCostEndpoint:
 class TestRunnerWritesCosts:
     """The service wraps the session LLM and records compute time (WP6)."""
 
+    @pytest.mark.slow
     def test_fake_run_writes_costs(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
         monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
         monkeypatch.setattr(api_module, "check_nextflow", lambda config: "24.04.0", raising=True)

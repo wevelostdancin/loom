@@ -2029,12 +2029,10 @@ def test_the_runner_refuses_a_script_edited_after_compilation(
 def test_a_step_without_an_environment_never_sees_another_steps_prefix(
     registry: RegistryIndex, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The launch lock must cover the env=None branch too.
+    """A step without an environment never sees another step's prefix.
 
-    run_pipeline starts Popen with the inherited os.environ, and
-    _launched_environment patches it globally for the duration of the call. A
-    step that declared no environment must not inherit the prefix of a step
-    launching at the same time.
+    The child env travels explicitly to run_pipeline (B2), so a concurrent
+    env step's prefix cannot leak through a global os.environ patch.
     """
     import os
     import threading
@@ -2052,9 +2050,15 @@ def test_a_step_without_an_environment_never_sees_another_steps_prefix(
     seen: dict[str, str] = {}
 
     def fake_run_pipeline(
-        request: Any, config: Any, *, run_id: Any = None, work_dir: Any = None, resume: bool = False
+        request: Any,
+        config: Any,
+        *,
+        run_id: Any = None,
+        work_dir: Any = None,
+        resume: bool = False,
+        env=None,
     ) -> RunHandle:
-        first = os.environ.get("PATH", "").split(os.pathsep)[0]
+        first = (env or {}).get("PATH", "").split(os.pathsep)[0]
         if request.session_id == "A":
             a_inside.set()
             release_a.wait(10)
