@@ -8,6 +8,8 @@ import {
   taskTitle,
 } from "../lib/format";
 import { MODE_HINT, MODE_LABEL, modeOf } from "../lib/mode";
+import { Button } from "../ui/Button";
+import { IconButton } from "../ui/IconButton";
 import { Icon } from "./Icons";
 
 export const TABS: { key: TabKey; label: string }[] = [
@@ -27,6 +29,7 @@ export function Header({
   sessionId,
   updatedAt,
   connected,
+  streamAttempt = 0,
   tab,
   onTab,
   onToggleSidebar,
@@ -53,6 +56,8 @@ export function Header({
   analysis?: boolean | null;
   updatedAt: string | null;
   connected: boolean;
+  /** Failed SSE reconnects; shown as "повтор N" instead of a silent dot. */
+  streamAttempt?: number;
   tab: TabKey;
   onTab: (tab: TabKey) => void;
   onToggleSidebar: () => void;
@@ -92,18 +97,17 @@ export function Header({
       : TABS;
   return (
     <header className="main-head">
-      <button
-        type="button"
+      <IconButton
         id="sidebar-toggle"
-        className="icon-btn sidebar-toggle"
-        aria-label="Открыть список анализов"
+        className="sidebar-toggle"
+        label="Открыть список анализов"
         aria-expanded={sidebarOpen}
         aria-controls="session-sidebar"
         title="Список анализов (⌘B)"
         onClick={onToggleSidebar}
       >
         <Icon name="menu" />
-      </button>
+      </IconButton>
       <div className="main-title-wrap">
         {sessionId && tab === "transcript" ? (
           <h1 className="main-title" title={title ?? "Loom"}>
@@ -174,10 +178,25 @@ export function Header({
               ) : null}
               <span
                 className="conn"
-                title={connected ? "Поток событий подключён" : "Поток событий отключён"}
+                title={
+                  connected
+                    ? "Поток событий подключён"
+                    : streamAttempt > 0
+                      ? `Поток событий отключён — повтор ${streamAttempt}`
+                      : "Поток событий отключён"
+                }
               >
-                <span className="status-dot" data-tone={connected ? "run" : "idle"} />
-                <span className="hide-sm">{connected ? "на связи" : "нет связи"}</span>
+                <span
+                  className="status-dot"
+                  data-tone={connected ? "run" : streamAttempt > 0 ? "wait" : "idle"}
+                />
+                <span>
+                  {connected
+                    ? "на связи"
+                    : streamAttempt > 0
+                      ? `повтор ${streamAttempt}`
+                      : "нет связи"}
+                </span>
               </span>
             </>
           ) : (
@@ -217,41 +236,35 @@ export function Header({
       ) : null}
       <div className="header-actions">
         {sessionId && canStop && onStop ? (
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm stop-btn"
+          <Button
+            variant="ghost"
+            size="sm"
+            className="stop-btn"
             onClick={onStop}
-            disabled={stopping}
+            loading={stopping}
             title="Остановить запуск"
           >
             <Icon name="stop" size={14} />
             <span className="btn-label">{stopping ? "Останавливаю…" : "Остановить"}</span>
-          </button>
+          </Button>
         ) : null}
         {stopError ? (
           <span className="form-error header-stop-error" role="alert">
             {stopError}
           </span>
         ) : null}
-        <button
-          type="button"
-          className="icon-btn"
-          title="Команды (⌘K)"
-          aria-label="Команды"
-          onClick={onPalette}
-        >
+        <IconButton label="Команды" title="Команды (⌘K)" onClick={onPalette}>
           <Icon name="search" size={16} />
-        </button>
-        <button
-          type="button"
-          className={refreshing ? "icon-btn is-spinning" : "icon-btn"}
+        </IconButton>
+        <IconButton
+          label="Обновить"
           title="Обновить (R)"
-          aria-label="Обновить"
+          spinning={refreshing}
           onClick={onRefresh}
           disabled={busy || refreshing}
         >
           <Icon name="refresh" size={15} />
-        </button>
+        </IconButton>
       </div>
     </header>
   );
