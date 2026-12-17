@@ -63,6 +63,21 @@ class TestLoomConfigDefaults:
         assert d["api_token_set"] is False
         assert d["hitl_defaults"] == {}
 
+    def test_to_dict_masks_api_key(self):
+        """#plan-16: to_dict() never emits the raw api_key, only a presence flag."""
+        config = LoomConfig(api_key="secret-key")
+        d = config.to_dict()
+
+        assert d["api_key_set"] is True
+        assert "api_key" not in d
+        assert "secret-key" not in str(d)
+
+    def test_to_dict_api_key_unset_flag(self):
+        """#plan-16: without a key the flag is False (not absent)."""
+        d = LoomConfig().to_dict()
+
+        assert d["api_key_set"] is False
+
 
 class TestLoomConfigEnvOverrides:
     def test_backups_dir_follows_the_artifact_root(self, monkeypatch):

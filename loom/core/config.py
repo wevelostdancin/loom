@@ -676,7 +676,8 @@ class LoomConfig:
                 "max_concurrent_runs": self.nextflow.max_concurrent_runs,
             },
             "base_url": self.base_url,
-            "api_key": self.api_key,
+            # Never emit the secret itself, only whether one is configured.
+            "api_key_set": bool(self.api_key),
             # T11.1: the raw api_token secret is never emitted — only whether
             # one is configured.
             "api_token_set": self.api_token is not None,

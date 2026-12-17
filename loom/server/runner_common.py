@@ -733,10 +733,6 @@ def _trace_payload(trace_event: TraceEvent) -> dict[str, Any]:
     }
 
 
-#: Max self-healing interventions per run (WP4, plan §2: «макс. 2 вмешательства»).
-_MAX_INTERVENTIONS_PER_RUN = 2
-
-
 class _TracedStepRunner:
     """Run one plan step inside the session concerns every drive always had.
 

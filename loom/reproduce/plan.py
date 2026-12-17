@@ -79,19 +79,6 @@ class ReproducePlan:
 #: Session ids become directory names: keep them boring on purpose.
 _SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
-#: Threshold keys a paper may override in ``expected_results.metrics``.
-KNOWN_THRESHOLD_KEYS = frozenset(
-    {
-        "overlap_de_genes",
-        "log2fc_correlation",
-        "spearman_log2fc",
-        "concordant_direction_fraction",
-        "overlap_taxa_genus",
-        "variant_f1",
-        "assembly_n50_ratio",
-    }
-)
-
 
 def _check_reference(
     paper: PaperSpec, pipeline: PipelineSpec, entries: Sequence[ReferenceEntry]
@@ -180,13 +167,6 @@ def _check_expected_results(paper: PaperSpec, paper_dir: Path, pipeline: Pipelin
             blocking=False,
         )
     if spec is None:
-        if paper.smoke:
-            return Check(
-                "expected_results",
-                True,
-                "smoke run: no verdict expected",
-                blocking=False,
-            )
         return Check(
             "expected_results",
             False,
