@@ -5,9 +5,11 @@ import { foldEvents } from "../events";
 import {
   activeStage,
   buildTranscript,
+  defaultExpanded,
   formatSeconds,
   jumpTarget,
   stepsLabel,
+  type AgentItem,
   type StageGroupItem,
   type TranscriptItem,
 } from "./group";
@@ -971,5 +973,116 @@ describe("buildTranscript — delegated runs", () => {
     const events = [ev(1, "agent_step", { tool: "read_file", outcome: "ok" }, T0)];
     const step = chainStep(buildTranscript(events, foldEvents(events), { status: "running" }));
     expect(step?.delegate).toBeNull();
+  });
+});
+
+describe("buildTranscript — authoritative status wins over a done frame", () => {
+  const journal = () => [
+    ev(1, "stage", { node: "plan" }, T0),
+    ev(2, "verdict", { verdict: "supported" }, T1),
+    ev(3, "done", { status: "done", analysis: true }, T2),
+  ];
+
+  it("does not render a completion or verdict for a running session with a done frame", () => {
+    const events = journal();
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    expect(types(items)).toEqual(["stage"]);
+    expect(items.some((item) => item.type === "completion")).toBe(false);
+    expect(items.some((item) => item.type === "verdict")).toBe(false);
+    // The last ledger row is still the live one — status did not flip to done.
+    expect(group(items).active).toBe(true);
+    expect(group(items).status).toBe("running");
+  });
+
+  it("does not finish a paused session from a done frame", () => {
+    const events = [ev(1, "stage", { node: "plan" }, T0), ev(2, "done", { status: "done" }, T1)];
+    const items = buildTranscript(events, foldEvents(events), { status: "paused" });
+    expect(types(items)).toEqual(["stage"]);
+    expect(group(items).active).toBe(true);
+    expect(group(items).statusLabel).toBe("выполняется");
+  });
+
+  it("keeps the completion and verdict of a genuinely terminal session", () => {
+    const events = journal();
+    const items = buildTranscript(events, foldEvents(events), {
+      status: "done",
+      created_at: T0,
+      updated_at: T2,
+    });
+    expect(types(items)).toEqual(["stage", "verdict", "completion"]);
+    expect(group(items).active).toBe(false);
+    expect(items.at(-1)).toMatchObject({
+      type: "completion",
+      status: "done",
+      verdict: "supported",
+    });
+  });
+
+  it("still trusts a terminal verdict carried by a frame when the summary lags", () => {
+    for (const status of ["cancelled", "refused", "failed"] as const) {
+      const events = [ev(1, "done", { status, analysis: true }, T1)];
+      const items = buildTranscript(events, foldEvents(events), { status: "running" });
+      expect(items[0], status).toMatchObject({ type: "completion", status });
+    }
+  });
+});
+
+describe("defaultExpanded", () => {
+  function stage(overrides: Partial<StageGroupItem> = {}): StageGroupItem {
+    return {
+      type: "stage",
+      id: "stage-1",
+      key: "stage:plan",
+      label: "План",
+      node: "plan",
+      status: "done",
+      statusLabel: "готово",
+      durationSeconds: null,
+      durationLabel: null,
+      stepCount: 1,
+      stepsLabel: "1 шаг",
+      steps: [],
+      active: false,
+      ...overrides,
+    };
+  }
+
+  function agent(overrides: Partial<AgentItem> = {}): AgentItem {
+    return {
+      type: "agent",
+      id: "agent-1",
+      label: "Агент",
+      status: "done",
+      statusLabel: "готово",
+      durationSeconds: null,
+      durationLabel: null,
+      stepCount: 2,
+      stepsLabel: "2 шага",
+      steps: [],
+      active: false,
+      ...overrides,
+    };
+  }
+
+  it("collapses a finished agent chain even when it is the last chain", () => {
+    expect(defaultExpanded(agent(), "agent-1", true)).toBe(false);
+  });
+
+  it("collapses the last completed stage of a finished session", () => {
+    expect(defaultExpanded(stage(), "stage-1", true)).toBe(false);
+  });
+
+  it("keeps an active chain and an errored chain open", () => {
+    expect(defaultExpanded(agent({ active: true }), "other", true)).toBe(true);
+    expect(defaultExpanded(stage({ status: "error" }), "other", true)).toBe(true);
+  });
+
+  it("opens the last chain or stage while the session still runs", () => {
+    expect(defaultExpanded(agent(), "agent-1", false)).toBe(true);
+    expect(defaultExpanded(stage(), "stage-1", false)).toBe(true);
+  });
+
+  it("keeps an earlier finished chain collapsed while the session runs", () => {
+    expect(defaultExpanded(agent(), "agent-2", false)).toBe(false);
   });
 });

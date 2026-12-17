@@ -967,8 +967,12 @@ textarea::placeholder {
 .composer-tools-left {
   display: inline-flex;
   align-items: center;
+  /* A phone cannot fit the segmented switch, the data picker and the upload
+     button on one line: wrap the group instead of widening main-body. */
+  flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .composer-data {

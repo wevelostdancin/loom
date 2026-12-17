@@ -1,0 +1,64 @@
+/* Starter prompts — new file so shell.css stays with its owner. */
+
+.welcome-examples {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  max-width: 100%;
+  min-width: 0;
+  margin-top: 8px;
+}
+
+.welcome-examples-label {
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-ui);
+}
+
+.welcome-examples-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.welcome-example {
+  max-width: 100%;
+  min-width: 0;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: var(--loom-label-2);
+  font: inherit;
+  font-size: var(--loom-fs-ui);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.welcome-example::before {
+  content: "→ ";
+  color: var(--loom-label-3);
+}
+
+.welcome-example:hover {
+  color: var(--loom-label-1);
+}
+
+.welcome-example:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: 2px;
+}
+
+@media (max-width: 719.98px) {
+  .welcome-examples,
+  .welcome-examples-list {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .welcome-example {
+    white-space: normal;
+  }
+}

@@ -89,6 +89,26 @@
   padding: 24px 14px;
 }
 
+.artifacts-more {
+  width: 100%;
+  min-height: 44px;
+  border: 0;
+  border-top: var(--loom-hairline) solid var(--loom-border-1);
+  background: none;
+  color: var(--loom-accent-text);
+  font-size: var(--loom-fs-caption);
+  cursor: pointer;
+}
+
+.artifacts-more:hover {
+  background: var(--loom-hover);
+}
+
+.artifacts-more:focus-visible {
+  outline: 2px solid var(--loom-focus);
+  outline-offset: -2px;
+}
+
 /* ---- inline artifact preview -------------------------------------------
  * A plot, the RO-Crate metadata or the Nextflow trace used to require a
  * download before it could be read. The preview renders images directly and

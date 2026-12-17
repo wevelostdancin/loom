@@ -81,3 +81,23 @@
   font-size: var(--loom-fs-caption);
   line-height: var(--loom-lh-caption);
 }
+
+@media (max-width: 720px) {
+  /* Four short numeric columns fit a phone; the 440px floor only produced a
+     horizontal scrollbar that hid the last provider's numbers. */
+  .cost-table table {
+    min-width: 0;
+  }
+
+  .cost-table .ui-table thead th,
+  .cost-table .ui-table tbody td,
+  .cost-table .ui-table tbody th {
+    padding-inline: 6px;
+  }
+
+  .cost-provider {
+    max-width: none;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+}

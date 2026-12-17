@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "../api/client";
 import type { PipelineCatalogEntry, PipelineRequestResult, PipelineSummary } from "../api/types";
-import { Icon } from "./Icons";
 import { Button } from "../ui/Button";
+import { IconButton } from "../ui/IconButton";
+import { Icon } from "./Icons";
 
 const ANALYSIS_TYPES = [
   "rnaseq_de",
@@ -156,9 +157,9 @@ export function PipelineRequestDialog({
       >
         <div className="dialog-head">
           <span id="pipeline-request-title">Запросить пайплайн</span>
-          <button type="button" className="icon-btn ml-auto" onClick={onClose} aria-label="Закрыть">
+          <IconButton className="ml-auto" label="Закрыть" onClick={onClose}>
             <Icon name="close" />
-          </button>
+          </IconButton>
         </div>
 
         <div className="dialog-body">

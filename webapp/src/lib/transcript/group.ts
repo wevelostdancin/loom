@@ -273,6 +273,29 @@ const TERMINAL: ReadonlySet<SessionStatus> = new Set<SessionStatus>([
   "refused",
 ]);
 
+/**
+ * The authoritative session status decides whether the run is over.
+ *
+ * A `done` frame in the replay window is not enough: a resumed/goal session
+ * keeps its old done frame while the server reports it running again (T5).
+ */
+export function sessionFinished(session: TranscriptSession | null): boolean {
+  return TERMINAL.has(session?.status ?? "running");
+}
+
+/**
+ * Whether a chain or stage opens by default. The view layers a manual toggle
+ * on top; completed chains (including the last one of a finished session)
+ * stay collapsed so a log reads as history, not as a live run (T1/T2).
+ */
+export function defaultExpanded(
+  item: StageGroupItem | AgentItem,
+  lastId: string | null,
+  finished: boolean,
+): boolean {
+  return item.active || item.status === "error" || (!finished && item.id === lastId);
+}
+
 /** Events that belong to a step already on screen and must not end its chain. */
 const CHAIN_NEUTRAL: ReadonlySet<string> = new Set(["pipeline_progress", "tool_started"]);
 
@@ -676,7 +699,9 @@ function completionStatus(
     if (doneStatus === "cancelled") return "cancelled";
     if (doneStatus === "refused") return "refused";
     if (doneStatus === "failed" || fold.error) return "failed";
-    return "done";
+    // A plain done frame cannot end a session the authoritative snapshot still
+    // reports as running/paused — that is a resumed run, not a completion.
+    return null;
   }
   return null;
 }
@@ -746,6 +771,11 @@ export function buildTranscript(
   const builder: Builder = { blocks: [], points: [], seen: new Set<string>() };
   const task = str(session?.task_text);
   const items: TranscriptItem[] = [];
+  // Authoritative status, never the journal's done frame (T5).
+  const finished = sessionFinished(session);
+  // Only an explicit live snapshot hides a journal verdict. While the session
+  // summary is still loading (null), the journal is all we have to show.
+  const authoritativeLive = session !== null && !TERMINAL.has(session.status);
   const gateKey = activeGateKey(events, fold.pending, answeredGateKeys(events));
   const tailTime = parseTime(session?.updated_at);
   let open: StageGroupItem | null = null;
@@ -1014,15 +1044,19 @@ export function buildTranscript(
       case "verdict": {
         open = null;
         verdictText = str(payload.verdict) ?? "unknown";
-        const verdict: VerdictItem = {
-          type: "verdict",
-          id: `verdict-${key}`,
-          verdict: verdictText,
-          interventions: num(payload.interventions_count),
-          clock: clockOf(event.created_at),
-        };
-        builder.blocks.push(verdict);
-        builder.points.push({ time, step: null, block: verdict });
+        // A verdict is the conclusion of a finished run: a still-running
+        // session keeps its journal row out of the visible log (T5).
+        if (!authoritativeLive) {
+          const verdict: VerdictItem = {
+            type: "verdict",
+            id: `verdict-${key}`,
+            verdict: verdictText,
+            interventions: num(payload.interventions_count),
+            clock: clockOf(event.created_at),
+          };
+          builder.blocks.push(verdict);
+          builder.points.push({ time, step: null, block: verdict });
+        }
         break;
       }
       case "error": {
@@ -1074,7 +1108,6 @@ export function buildTranscript(
 
   const lastStage = [...builder.blocks].reverse().find((block) => block.type === "stage");
   const lastAgent = [...builder.blocks].reverse().find((block) => block.type === "agent");
-  const finished = TERMINAL.has(session?.status ?? "running") || doneEvent !== null;
 
   for (const block of builder.blocks) {
     if (block.type === "agent") {

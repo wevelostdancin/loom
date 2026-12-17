@@ -11,8 +11,13 @@ import { NotebookViewer } from "./NotebookViewer";
 
 import "./ArtifactsPanel.css";
 
+/** Rows per page in the list — a 120-file run must not put 240 buttons in the DOM. */
+export const ARTIFACT_PAGE_SIZE = 30;
+
 const ARTIFACT_LABELS: Record<string, string> = {
   report: "Отчёт",
+  verdict: "Вердикт",
+  metrics: "Метрики",
   trace: "Nextflow trace",
   nextflow_trace: "Nextflow trace",
   ro_crate: "RO-Crate",
@@ -26,7 +31,7 @@ const ARTIFACT_LABELS: Record<string, string> = {
 const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg"]);
 const TEXT_EXT = new Set(["json", "jsonld", "txt", "tsv", "csv", "log", "md", "yaml", "yml", "nf"]);
 
-function artifactLabel(kind: string, key?: string): string {
+export function artifactLabel(kind: string, key?: string): string {
   // The extension is the honest label for a notebook: a server that files the
   // file under a generic kind still gets the reader's name for it.
   if (key && extensionOf(key) === "ipynb") return "Ноутбук (.ipynb)";
@@ -39,7 +44,7 @@ function extensionOf(key: string): string {
   return dot === -1 ? "" : name.slice(dot + 1).toLowerCase();
 }
 
-function previewKind(key: string): "image" | "text" | "notebook" | null {
+export function previewKind(key: string): "image" | "text" | "notebook" | null {
   const extension = extensionOf(key);
   if (IMAGE_EXT.has(extension)) return "image";
   // An .ipynb is JSON, but rendering it as raw JSON would hide the cells,
@@ -57,7 +62,7 @@ function previewKind(key: string): "image" | "text" | "notebook" | null {
  * trace. Images render directly, text is fetched and shown as a bounded
  * excerpt (the full file stays one download away).
  */
-function ArtifactPreview({
+export function ArtifactPreview({
   sessionId,
   item,
   onClose,
@@ -183,10 +188,12 @@ export function ArtifactsPanel({
   artifacts: ArtifactItem[];
 }) {
   const [preview, setPreview] = useState<ArtifactItem | null>(null);
+  const [visible, setVisible] = useState(ARTIFACT_PAGE_SIZE);
   // A preview belongs to the session it was opened in: keeping it across a
   // switch made the dialog request the old key from the new session (404).
   useEffect(() => {
     setPreview(null);
+    setVisible(ARTIFACT_PAGE_SIZE);
   }, [sessionId]);
   return (
     <>
@@ -226,7 +233,7 @@ export function ArtifactsPanel({
           />
         ) : (
           <ul className="artifact-list">
-            {artifacts.map((artifact) => {
+            {artifacts.slice(0, visible).map((artifact) => {
               const label = artifactLabel(artifact.kind, artifact.key);
               return (
                 <li className="artifact-item" key={`${artifact.kind}-${artifact.key}`}>
@@ -266,6 +273,16 @@ export function ArtifactsPanel({
             })}
           </ul>
         )}
+
+        {sessionId && artifacts.length > visible ? (
+          <button
+            type="button"
+            className="artifacts-more"
+            onClick={() => setVisible((count) => count + ARTIFACT_PAGE_SIZE)}
+          >
+            Показать ещё {Math.min(ARTIFACT_PAGE_SIZE, artifacts.length - visible)}
+          </button>
+        ) : null}
       </aside>
       {preview && sessionId ? (
         <ArtifactPreview sessionId={sessionId} item={preview} onClose={() => setPreview(null)} />

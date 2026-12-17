@@ -5,6 +5,8 @@ import type { LlmSettingsView } from "../api/types";
 import { MIN_PASSWORD_LENGTH, passwordLengthError, passwordMismatchError } from "../lib/password";
 import type { AppState } from "../store/appStore";
 import { actions } from "../store/appStore";
+import { Button } from "../ui/Button";
+import { IconButton } from "../ui/IconButton";
 import { Icon } from "./Icons";
 import { UpdateSettings } from "./UpdateSettings";
 
@@ -217,9 +219,9 @@ export function SettingsDialog({
       >
         <div className="dialog-head">
           Настройки
-          <button type="button" className="icon-btn ml-auto" onClick={onClose} aria-label="Закрыть">
+          <IconButton className="ml-auto" label="Закрыть" onClick={onClose}>
             <Icon name="close" />
-          </button>
+          </IconButton>
         </div>
         <div className="dialog-body">
           <section className="settings-section">
@@ -285,9 +287,8 @@ export function SettingsDialog({
               ) : null}
             </dl>
             <div className="settings-row">
-              <button
-                type="button"
-                className="btn btn-sm"
+              <Button
+                size="sm"
                 onClick={async () => {
                   try {
                     const response = await fetch("/health");
@@ -299,7 +300,7 @@ export function SettingsDialog({
                 }}
               >
                 Проверить подключение
-              </button>
+              </Button>
             </div>
           </section>
 
@@ -387,14 +388,9 @@ export function SettingsDialog({
               />
             </div>
             <div className="settings-row">
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={passwordBusy}
-                onClick={() => void submitPassword()}
-              >
+              <Button size="sm" disabled={passwordBusy} onClick={() => void submitPassword()}>
                 {passwordBusy ? "Сохраняю…" : hasPassword ? "Сменить пароль" : "Задать пароль"}
-              </button>
+              </Button>
             </div>
             {passwordError ? (
               <p className="form-error" role="alert">
@@ -475,22 +471,17 @@ export function SettingsDialog({
                 sticks to the bottom of the scrollport while the section is in
                 view, so the action is never below the fold. */}
             <div className="settings-row settings-save-row">
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={llmBusy || !llm}
-                onClick={() => void saveLlm()}
-              >
+              <Button size="sm" disabled={llmBusy || !llm} onClick={() => void saveLlm()}>
                 {llmAction === "save" ? "Сохраняю…" : "Сохранить"}
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
                 disabled={llmBusy || !llm}
                 onClick={() => void testLlm()}
               >
                 {llmAction === "test" ? "Проверяю…" : "Проверить"}
-              </button>
+              </Button>
             </div>
             {llmError ? (
               <p className="form-error" role="alert">
@@ -510,9 +501,8 @@ export function SettingsDialog({
             <div className="settings-label">Партии</div>
             <p className="settings-help">Служебная сводка о последней партии.</p>
             <div className="settings-row">
-              <button
-                type="button"
-                className="btn btn-sm"
+              <Button
+                size="sm"
                 disabled={batching}
                 onClick={async () => {
                   setBatching(true);
@@ -531,10 +521,10 @@ export function SettingsDialog({
                 }}
               >
                 {batching ? "Проверяю…" : "Показать последнюю партию"}
-              </button>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={onShortcuts}>
+              </Button>
+              <Button variant="ghost" size="sm" onClick={onShortcuts}>
                 <Icon name="keyboard" size={14} /> Клавиши
-              </button>
+              </Button>
             </div>
             {batchStatus ? <div className="settings-text">{batchStatus}</div> : null}
           </section>
@@ -543,13 +533,9 @@ export function SettingsDialog({
             <div className="settings-label">Сессия</div>
             <p className="settings-help">Выйти из Loom на этом устройстве.</p>
             <div className="settings-row">
-              <button
-                type="button"
-                className="btn btn-danger"
-                onClick={() => void actions.logout()}
-              >
+              <Button variant="danger" onClick={() => void actions.logout()}>
                 Выйти из сессии
-              </button>
+              </Button>
             </div>
           </section>
         </div>

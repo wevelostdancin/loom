@@ -10,6 +10,7 @@ import type { AppState } from "../store/appStore";
 import { Button, buttonClassName } from "../ui/Button";
 import { EmptyState } from "../ui/EmptyState";
 import { IconButton } from "../ui/IconButton";
+import { AsyncState } from "../ui/AsyncState";
 import { PageHeader } from "../ui/PageHeader";
 import { parseReportOutline, type ReportSection } from "../ui/reportOutline";
 
@@ -34,7 +35,15 @@ export function artifactCountLabel(present: number, total: number): string {
   return present === total ? String(present) : `${present} / ${total}`;
 }
 
-export function ReportView({ state, onReload }: { state: AppState; onReload: () => void }) {
+export function ReportView({
+  state,
+  onReload,
+  onOpenArtifacts,
+}: {
+  state: AppState;
+  onReload: () => void;
+  onOpenArtifacts: () => void;
+}) {
   const [copyState, setCopyState] = useState<CopyState>("idle");
   const [sectionCopy, setSectionCopy] = useState<{ id: string; ok: boolean } | null>(null);
   const report = state.report;
@@ -43,6 +52,7 @@ export function ReportView({ state, onReload }: { state: AppState; onReload: () 
   const reportArtifact = state.artifacts.find((artifact) => artifact.kind === "report");
   const downloadHref =
     sessionId && reportArtifact?.exists ? artifactPath(sessionId, reportArtifact.key) : null;
+  const artifactsPresent = state.artifacts.filter((artifact) => artifact.exists).length;
 
   const sections = useMemo(() => parseReportOutline(report ?? ""), [report]);
   const toc = useMemo(
@@ -153,6 +163,15 @@ export function ReportView({ state, onReload }: { state: AppState; onReload: () 
         description={hasReport ? "Markdown · готов" : "Markdown · ещё не готов"}
         actions={
           <div className="report-actions">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={onOpenArtifacts}
+              title="Открыть список артефактов сессии"
+            >
+              <Icon name="list" size={14} />
+              Артефакты {artifactCountLabel(artifactsPresent, state.artifacts.length)}
+            </Button>
             <Button variant="ghost" size="sm" onClick={onReload} disabled={state.reportLoading}>
               <Icon name="refresh" size={14} />
               {state.reportLoading ? "Обновляю…" : "Обновить"}
@@ -203,7 +222,16 @@ export function ReportView({ state, onReload }: { state: AppState; onReload: () 
       ) : null}
 
       <div className="report-body" aria-busy={state.reportLoading}>
-        {state.reportLoading && !report ? (
+        {state.reportError ? (
+          <AsyncState
+            phase="error"
+            compact
+            className="report-error"
+            title={state.reportError}
+            description="Отчёт не был получен — повторите запрос."
+            onRetry={onReload}
+          />
+        ) : state.reportLoading && !report ? (
           <ReportSkeleton />
         ) : report ? (
           <div className={toc.length > 0 ? "report-layout" : "report-layout report-layout-plain"}>
@@ -252,6 +280,13 @@ export function ReportView({ state, onReload }: { state: AppState; onReload: () 
               </ReactMarkdown>
             </article>
           </div>
+        ) : report === "" ? (
+          <EmptyState
+            className="report-empty"
+            icon={<Icon name="report" size={20} />}
+            title="Отчёт пуст"
+            description="Сервер вернул пустой отчёт — содержимого пока нет."
+          />
         ) : (
           <EmptyState
             className="report-empty"

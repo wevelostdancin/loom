@@ -152,6 +152,17 @@
     transform: none;
   }
 }
+
+/* On phones the fixed nav owns the bottom 56px of the viewport. The floating
+ * toggle must clear that bar (plus safe-area and a finger of breathing room)
+ * and paint above it, otherwise the only path to artifacts is untappable. */
+@media (max-width: 719.98px) {
+  .inspector-toggle {
+    bottom: calc(56px + env(safe-area-inset-bottom) + 8px);
+    z-index: 31;
+  }
+}
+
 /* ---- verdict metrics: one bullet chart per calibration row ------------ */
 
 .inspector-metrics {
