@@ -39,6 +39,7 @@ __all__ = [
     "HttpTransport",
     "NetworkTools",
     "UrllibTransport",
+    "open_public_url",
     "resolve_public_url",
 ]
 
@@ -265,6 +266,24 @@ def _redirecting_opener(resolver: Resolver | None = None) -> urllib.request.Open
         _PinnedHTTPHandler(),
         _PinnedHTTPSHandler(),
     )
+
+
+def open_public_url(
+    url: str, *, resolver: Resolver | None = None, timeout_s: float = DEFAULT_TIMEOUT_S
+) -> Any:
+    """Return an open response for a validated http(s) URL, pinned to a public IP.
+
+    The body is streamable and the caller must close the response. This is the
+    same floor ``UrllibTransport`` applies: the URL is validated, every DNS
+    answer is checked and the connection is pinned, so a resolve/connect rebind
+    cannot turn a public URL into a request to an internal host.
+    """
+    target = resolve_public_url(url, resolver=resolver)
+    request = urllib.request.Request(
+        target.url, headers={"User-Agent": "loom/0.1 (reference pin)", "Accept": "*/*"}
+    )
+    request._loom_pinned_ip = target.address  # type: ignore[attr-defined]
+    return _redirecting_opener(resolver).open(request, timeout=timeout_s)
 
 
 class HttpStatusError(RuntimeError):

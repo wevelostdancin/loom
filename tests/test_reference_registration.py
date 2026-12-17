@@ -37,12 +37,17 @@ def _tools(
     read_roots: tuple[Path, ...] = (),
     workspace: Path | None = None,
     fetcher: object = None,
+    resolver: object = None,
 ) -> tuple[ToolDispatcher, ToolRegistry]:
+    extra: dict[str, object] = {}
+    if resolver is not None:
+        extra["resolver"] = resolver
     tools = ReferenceTools(
         registry_path=registry_path,
         read_roots=read_roots,
         workspace=workspace,
         fetcher=fetcher,  # type: ignore[arg-type]
+        **extra,
     )
     registry = ToolRegistry()
     tools.register(registry)
@@ -105,7 +110,10 @@ def test_a_locator_registers_a_reference_and_is_downloaded_once(tmp_path: Path) 
         downloads.append(url)
         Path(destination).write_bytes(payload)
 
-    dispatcher, registry = _tools(registry_path, fetcher=fetcher)
+    def resolver(host: str, port: int, **kwargs: object) -> list[tuple[object, ...]]:
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    dispatcher, registry = _tools(registry_path, fetcher=fetcher, resolver=resolver)
     url = "https://example.org/references/b73.tar.gz"
 
     result = dispatcher.run(
