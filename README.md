@@ -854,7 +854,6 @@ little memory, it cannot make a host run more at once than it has resources for)
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `LOOM_SANDBOX` | run agent Python in an isolated worker (`0` is an unsafe local escape hatch) | `true` |
 | `LOOM_SANDBOX_ALLOW_SHELL` | permit bash/R behind the platform sandbox (fail-closed if unavailable) | `false` |
 | `LOOM_SANDBOX_MEMORY_MB` | address-space limit for the code worker | `4096` |
 | `LOOM_PREFLIGHT_QC` | run `qc-fastq` before the main pipeline and gate poor-quality data | `false` |

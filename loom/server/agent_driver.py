@@ -782,7 +782,6 @@ class AgentMixin(_RunnerBase):
             allow_shell=False,
             memory_mb=self.config.sandbox_memory_mb,
             packages=self.config.sandbox_packages,
-            enabled=self.config.sandbox_enabled,
             native=self.config.sandbox_native,
         )
         # run_python keeps its own scratch kernel; every notebook gets a kernel

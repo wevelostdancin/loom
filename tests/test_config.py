@@ -26,6 +26,14 @@ class TestLoomConfigDefaults:
         assert not hasattr(config, "protocols_io_access_token")
         assert not hasattr(config, "commercial_mode")
 
+    def test_no_sandbox_enable_switch(self, monkeypatch):
+        """LOOM_SANDBOX=0 is no longer an escape hatch: the sandbox is mandatory."""
+        monkeypatch.setenv("LOOM_SANDBOX", "0")
+        config = LoomConfig()
+
+        assert not hasattr(config, "sandbox_enabled")
+        assert "sandbox_enabled" not in config.to_dict()
+
     def test_wp2_fields(self):
         config = LoomConfig()
 

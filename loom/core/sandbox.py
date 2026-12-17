@@ -133,7 +133,6 @@ class SandboxPolicy:
     memory_mb: int = 4096
     file_size_mb: int = 256
     packages: tuple[str, ...] = DEFAULT_SANDBOX_PACKAGES
-    enabled: bool = True
     backend: str | None = None
     native_extensions: bool | None = None
 
@@ -382,8 +381,6 @@ class SandboxedPython:
     # -- execution ------------------------------------------------------------
 
     def run(self, code: str, timeout_s: float = 600) -> SandboxResponse:
-        if not self.policy.enabled:
-            raise SandboxStartError("sandbox is disabled")
         self._start()
         assert self._command_fd is not None
         payload = json.dumps({"code": code}).encode() + b"\n"
@@ -615,7 +612,6 @@ def sandbox_policy_for(
     allow_shell: bool = False,
     memory_mb: int = 4096,
     packages: tuple[str, ...] = DEFAULT_SANDBOX_PACKAGES,
-    enabled: bool = True,
     native: str | None = None,
 ) -> SandboxPolicy:
     """Build a policy from app config without importing the server layer.
@@ -629,6 +625,5 @@ def sandbox_policy_for(
         allow_shell=allow_shell,
         memory_mb=memory_mb,
         packages=packages,
-        enabled=enabled,
         native_extensions=_native_flag(native),
     )

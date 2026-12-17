@@ -77,7 +77,7 @@ def _run_subprocess(
     group so a timeout also kills grandchildren: a shell that started a
     long-lived child cannot outlive the request.
     """
-    if policy is not None and policy.enabled:
+    if policy is not None:
         # Fail closed when the wrapper exists but cannot actually run a trivial
         # command (e.g. macOS 27 deprecates sandbox-exec): otherwise the script
         # is handed to a broken wrapper and dies with a signal instead of a
@@ -143,7 +143,7 @@ def run_r_code(
     Returns:
         Output of the R code, or an Error ... message on failure/timeout.
     """
-    if policy is not None and policy.enabled and not policy.allow_shell:
+    if policy is not None and not policy.allow_shell:
         return (
             "Error running R code: execution is disabled by the sandbox policy "
             "(set LOOM_SANDBOX_ALLOW_SHELL=1 only on a trusted host)"
@@ -188,7 +188,7 @@ def run_bash_script(
         policy: Sandbox policy. When enabled, shell must be explicitly allowed
             and the process runs inside the platform sandbox.
     """
-    if policy is not None and policy.enabled and not policy.allow_shell:
+    if policy is not None and not policy.allow_shell:
         return (
             "Error running Bash script: execution is disabled by the sandbox "
             "policy (set LOOM_SANDBOX_ALLOW_SHELL=1 only on a trusted host)"

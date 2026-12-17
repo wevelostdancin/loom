@@ -186,3 +186,17 @@ def test_container_backend_without_docker_fails_closed(
     assert result.exit_code == 1
     assert "SANDBOX_UNAVAILABLE" in (result.error or "")
     assert "must-not-run" not in result.output
+
+
+# -- the sandbox is unconditional (Task #plan-19) ------------------------------
+
+
+def test_sandbox_policy_has_no_enabled_switch(tmp_path: Path) -> None:
+    policy = SandboxPolicy(workspace=tmp_path)
+
+    assert not hasattr(policy, "enabled")
+
+
+def test_sandbox_policy_for_has_no_enabled_parameter(tmp_path: Path) -> None:
+    with pytest.raises(TypeError, match="enabled"):
+        sandbox_policy_for(workspace=tmp_path / "workspace", enabled=False)
