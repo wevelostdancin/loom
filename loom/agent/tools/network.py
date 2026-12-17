@@ -12,10 +12,13 @@ tests use a fake that maps URLs to fixtures and never touches the network.
 from __future__ import annotations
 
 import email.utils
+import functools
 import hashlib
+import http.client
 import ipaddress
 import json
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -36,6 +39,7 @@ __all__ = [
     "HttpTransport",
     "NetworkTools",
     "UrllibTransport",
+    "resolve_public_url",
 ]
 
 DEFAULT_TIMEOUT_S = 20.0
@@ -63,6 +67,102 @@ MAX_RETRY_WAIT_S = 30.0
 #: or two hops; a longer chain is refused instead of chased.
 MAX_REDIRECTS = 5
 
+#: A getaddrinfo-compatible resolver. Tests inject a fake; production uses
+#: ``socket.getaddrinfo`` (looked up at call time, so it stays patchable).
+Resolver = Callable[..., Sequence[tuple[Any, ...]]]
+
+#: Names that never denote an agent-reachable service. ``.internal`` and
+#: ``.local`` are refused wholesale: cloud metadata endpoints live there and
+#: their DNS answers are link-local, which is blocked below as well.
+_BLOCKED_HOSTNAMES = frozenset({"localhost", "localhost.localdomain", "metadata", "metadata.goog"})
+_BLOCKED_SUFFIXES = (".local", ".internal")
+
+
+def _literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse an IP written in any inet_aton form, not just dotted quad.
+
+    ``ipaddress`` deliberately rejects the legacy forms a URL accepts --
+    ``2130706433``, ``0x7f000001``, ``0177.0.0.1`` and ``127.1`` all mean
+    loopback. ``socket.inet_aton`` parses exactly those strings without any
+    network access, so the canonical address can be checked like any other.
+    """
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    try:
+        packed = socket.inet_aton(host)
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return ipaddress.IPv4Address(packed)
+
+
+def _is_forbidden_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """True for every address an agent request must never reach."""
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None and _is_forbidden_ip(mapped):
+        return True
+    return bool(
+        address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_reserved
+        or address.is_multicast
+        or address.is_unspecified
+        # CGNAT (100.64/10), documentation and benchmark ranges are not
+        # globally routable even where ipaddress calls them "private".
+        or not address.is_global
+    )
+
+
+def _check_public_host(host: str) -> None:
+    """Refuse local/internal names and private IP literals (no DNS)."""
+    lowered = host.lower().rstrip(".")
+    if lowered in _BLOCKED_HOSTNAMES or lowered.endswith(_BLOCKED_SUFFIXES):
+        raise ValueError(f"local/internal hosts are not reachable from the agent: {host}")
+    address = _literal_ip(lowered)
+    if address is not None and _is_forbidden_ip(address):
+        raise ValueError(f"private/loopback addresses are not reachable: {host}")
+
+
+@dataclass(frozen=True)
+class _Target:
+    """A validated URL and the single address the connection is pinned to."""
+
+    url: str
+    host: str
+    address: str
+
+
+def resolve_public_url(url: str, *, resolver: Resolver | None = None) -> _Target:
+    """Validate the URL, resolve its host and check EVERY DNS answer.
+
+    A single private answer in a mixed response is enough to refuse: a host
+    must not be able to serve a public address to the validator and a private
+    one to the connection. The returned address is what the transport pins,
+    closing the resolve/connect (DNS rebinding) gap.
+    """
+    text = _validate_public_url(url)
+    parsed = urllib.parse.urlsplit(text)
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    getaddrinfo = resolver if resolver is not None else socket.getaddrinfo
+    try:
+        answers = getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"cannot resolve {host}: {exc}") from exc
+    if not answers:
+        raise ValueError(f"cannot resolve {host}: no addresses")
+    for answer in answers:
+        answer_ip = answer[-1][0]
+        try:
+            address = ipaddress.ip_address(answer_ip)
+        except ValueError as exc:
+            raise ValueError(f"invalid DNS answer for {host}: {answer_ip}") from exc
+        if _is_forbidden_ip(address):
+            raise ValueError(f"DNS answer for {host} is not public: {answer_ip}")
+    return _Target(text, host, ipaddress.ip_address(answers[0][-1][0]).compressed)
+
 
 class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Follow a redirect only when its target is a public URL (SSRF floor).
@@ -71,22 +171,100 @@ class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
     localhost, a link-local address or a private range is refused, and so is a
     chain longer than MAX_REDIRECTS. Refusing all redirects broke DOI links,
     Ensembl downloads and Europe PMC full text, so the floor moves to the hop
-    instead of the whole request.
+    instead of the whole request. DNS is resolved again for the new host and
+    the new Request carries the pinned address for that hop.
     """
 
     max_redirections = MAX_REDIRECTS
+
+    def __init__(self, resolver: Resolver | None = None) -> None:
+        self._resolver = resolver
 
     def redirect_request(
         self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
     ) -> Any:
         target = urllib.parse.urljoin(req.full_url, newurl)
-        _validate_public_url(target)
-        return super().redirect_request(req, fp, code, msg, headers, target)
+        resolved = resolve_public_url(target, resolver=self._resolver)
+        redirected = super().redirect_request(req, fp, code, msg, headers, target)
+        if redirected is not None:
+            redirected._loom_pinned_ip = resolved.address  # type: ignore[attr-defined]
+        return redirected
 
 
-def _redirecting_opener() -> urllib.request.OpenerDirector:
-    """An opener whose redirect handler validates every hop."""
-    return urllib.request.build_opener(_ValidatedRedirectHandler())
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTP connection to a validated IP while keeping the original Host."""
+
+    def __init__(self, host: str, *, pinned_ip: str, **kwargs: Any) -> None:
+        super().__init__(host, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,  # type: ignore[attr-defined]
+        )
+        if self._tunnel_host:  # type: ignore[attr-defined]
+            self.sock = sock
+            self._tunnel()  # type: ignore[attr-defined]
+        else:
+            self.sock = sock
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """TLS connection to a validated IP; SNI/cert use the original host name."""
+
+    def __init__(self, host: str, *, pinned_ip: str, **kwargs: Any) -> None:
+        # Python 3.12+ handlers pass check_hostname; the context already holds
+        # it, and 3.13's HTTPSConnection does not take the keyword at all.
+        kwargs.pop("check_hostname", None)
+        super().__init__(host, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,  # type: ignore[attr-defined]
+        )
+        if self._tunnel_host:  # type: ignore[attr-defined]
+            self.sock = sock
+            self._tunnel()  # type: ignore[attr-defined]
+            sock = self.sock
+        self.sock = self._context.wrap_socket(  # type: ignore[attr-defined]
+            sock, server_hostname=self.host
+        )
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: Any) -> Any:
+        address = getattr(req, "_loom_pinned_ip", None)
+        if not address:
+            return super().http_open(req)
+        return self.do_open(functools.partial(_PinnedHTTPConnection, pinned_ip=address), req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: Any) -> Any:
+        address = getattr(req, "_loom_pinned_ip", None)
+        if not address:
+            return super().https_open(req)
+        options: dict[str, Any] = {"context": self._context}  # type: ignore[attr-defined]
+        check_hostname = getattr(self, "_check_hostname", None)
+        if check_hostname is not None:
+            options["check_hostname"] = check_hostname
+        return self.do_open(
+            functools.partial(_PinnedHTTPSConnection, pinned_ip=address), req, **options
+        )
+
+
+def _redirecting_opener(resolver: Resolver | None = None) -> urllib.request.OpenerDirector:
+    """An opener that validates every hop and pins each connection's IP."""
+    return urllib.request.build_opener(
+        _ValidatedRedirectHandler(resolver),
+        _PinnedHTTPHandler(),
+        _PinnedHTTPSHandler(),
+    )
 
 
 class HttpStatusError(RuntimeError):
@@ -140,11 +318,19 @@ class HttpTransport(Protocol):
 
 @dataclass(frozen=True)
 class UrllibTransport:
-    """Stdlib HTTP transport with a hard response cap."""
+    """Stdlib HTTP transport with a hard response cap.
+
+    ``validate_ssrf`` is enabled by ``NetworkTools`` for every production
+    fetch: it resolves the host, refuses private DNS answers and pins the
+    connection to the checked IP. Direct construction without it is kept for
+    the low-level redirect test, which deliberately talks to a local server.
+    """
 
     timeout_s: float = DEFAULT_TIMEOUT_S
     max_bytes: int = DEFAULT_MAX_BYTES
     user_agent: str = "loom/0.1 (bioinformatics agent)"
+    validate_ssrf: bool = False
+    resolver: Resolver | None = None
 
     def request(
         self,
@@ -158,8 +344,14 @@ class UrllibTransport:
         if content_type:
             headers["Content-Type"] = content_type
         request = urllib.request.Request(url, data=body, method=method, headers=headers)
+        if self.validate_ssrf:
+            request._loom_pinned_ip = resolve_public_url(  # type: ignore[attr-defined]
+                url, resolver=self.resolver
+            ).address
         try:
-            with _redirecting_opener().open(request, timeout=self.timeout_s) as response:
+            with _redirecting_opener(self.resolver).open(
+                request, timeout=self.timeout_s
+            ) as response:
                 payload = response.read(self.max_bytes + 1)
         except urllib.error.HTTPError as exc:
             detail = exc.read(2_000).decode("utf-8", errors="replace").strip()
@@ -409,21 +601,22 @@ def _require(value: str, name: str) -> str:
 
 
 def _validate_public_url(url: str) -> str:
-    """Refuse non-HTTP schemes and obvious local/private targets (SSRF floor)."""
+    """Refuse non-HTTP schemes, local names and private IP literals (SSRF floor).
+
+    Pure and DNS-free: every tool boundary calls it, including the ones with
+    an injected fake transport. ``resolve_public_url`` adds the DNS answers
+    and the pinned address for real connections.
+    """
     parsed = urllib.parse.urlsplit(url.strip())
     if parsed.scheme not in {"http", "https"}:
         raise ValueError(f"only http(s) URLs are allowed, got {parsed.scheme or 'none'!r}")
-    host = parsed.hostname
+    try:
+        host = parsed.hostname
+    except ValueError as exc:
+        raise ValueError(f"invalid URL host: {exc}") from exc
     if not host:
         raise ValueError("URL has no host")
-    if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
-        raise ValueError(f"local hosts are not reachable from the agent: {host}")
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return url
-    if address.is_private or address.is_loopback or address.is_link_local:
-        raise ValueError(f"private/loopback addresses are not reachable: {host}")
+    _check_public_host(host)
     return url
 
 
@@ -442,12 +635,19 @@ class NetworkTools:
         min_interval_s: float = NCBI_MIN_INTERVAL_S,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        resolver: Resolver | None = None,
     ) -> None:
-        self._transport = transport or UrllibTransport(timeout_s=timeout_s)
+        self._resolver = resolver
+        self._transport = transport or UrllibTransport(
+            timeout_s=timeout_s, validate_ssrf=True, resolver=resolver
+        )
         # Downloads may be far larger than a search response; the same injected
         # transport is reused in tests, and production gets a bigger cap.
         self._download_transport = transport or UrllibTransport(
-            timeout_s=timeout_s, max_bytes=MAX_DOWNLOAD_BYTES
+            timeout_s=timeout_s,
+            max_bytes=MAX_DOWNLOAD_BYTES,
+            validate_ssrf=True,
+            resolver=resolver,
         )
         self._cache = _Cache(Path(cache_dir) if cache_dir is not None else None)
         self._workspace = Path(workspace).resolve() if workspace is not None else None
