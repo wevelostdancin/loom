@@ -1144,8 +1144,11 @@ With the default `LOOM_ARTIFACT_ROOT=./runs`, a session writes to `runs/runs/<se
 - `ro-crate-metadata.json` — RO-Crate 1.1 provenance (plus `interventions.jsonld` and
   `verdict.jsonld` when applicable).
 
-Nextflow work directories live under `./loom_work/` (`trace.txt`, `params.yaml`, `nextflow.pid`,
-`runner.log`). Artifacts are also registered in the SQLite `artifacts` table with kinds
+Nextflow work directories live under `./loom_work/` (`trace.txt`, `params.yaml`, `runner.log`,
+and the durable `launch.json`/`launch.lock` pair). `launch.json` is the only liveness record:
+a legacy work dir that still has `nextflow.pid` but no `launch.json` is refused as
+`interrupted_run` until an operator reconciles it. Artifacts are also registered in the
+SQLite `artifacts` table with kinds
 `report | ro_crate | trace | outputs`. Object storage (MinIO/S3) is not implemented.
 
 ### Export

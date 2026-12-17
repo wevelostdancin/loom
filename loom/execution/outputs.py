@@ -68,7 +68,6 @@ _RESERVED_RUN_FILES = frozenset(
         "launch.lock",
         "pre_commands.log",
         "pre_commands.done",
-        "nextflow.pid",
     }
 )
 

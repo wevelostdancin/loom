@@ -390,36 +390,54 @@ def test_a_lock_without_a_pid_is_interrupted_not_relaunched(tmp_path: Path, monk
     assert (work_dir / "launch.lock").exists()
 
 
-def test_a_live_run_is_not_launched_twice(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("resume", [False, True])
+def test_a_legacy_pid_marker_is_hitl_without_a_launch(
+    tmp_path: Path, monkeypatch, resume: bool
+) -> None:
+    """A work dir with nextflow.pid but no launch.json predates the durable record.
+
+    There is no modern liveness evidence for such a dir. Relaunching into it
+    risks a duplicate Nextflow process, so the step is interrupted for an
+    operator even when a resume was explicitly requested.
+    """
     seen: list[dict] = []
     monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait(timeout=10)
     work_dir = tmp_path / "work"
     work_dir.mkdir()
-    process = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)", "nextflow-fake"],
-        start_new_session=True,
+    (work_dir / "nextflow.pid").write_text(str(gone.pid), encoding="utf-8")
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    result = runner.run(
+        make_step(),
+        {"in": "/data/s.fastq"},
+        CancellationToken(),
+        run_id="run-1",
+        work_dir=work_dir,
+        resume=resume,
     )
-    try:
-        (work_dir / "nextflow.pid").write_text(str(process.pid), encoding="utf-8")
-        runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
 
-        result = run_step(runner, work_dir)
-
-        assert result.state is RunState.INTERRUPTED
-        assert result.error_code == "open_run"
-        assert seen == []
-    finally:
-        process.kill()
-        process.wait(timeout=10)
+    assert result.state is RunState.INTERRUPTED
+    assert result.error_code == "open_run"
+    assert "nextflow.pid" in (result.error or "")
+    assert seen == []
+    assert not (work_dir / "launch.json").exists()
+    assert not (work_dir / "launch.lock").exists()
 
 
 def test_a_finished_run_is_not_launched_twice(tmp_path: Path, monkeypatch) -> None:
+    """A dead launch.json record is still an existing_run, not a fresh launch."""
     seen: list[dict] = []
     monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    monkeypatch.setattr("loom.execution.nextflow_runner._pid_alive", lambda pid: False)
     work_dir = tmp_path / "work"
     work_dir.mkdir()
-    (work_dir / "nextflow.pid").write_text("999999", encoding="utf-8")
-    (work_dir / ".nextflow.log").write_text("done", encoding="utf-8")
+    (work_dir / "launch.json").write_text(
+        json.dumps({"run_id": "run-0", "pid": 424242, "start_time": "gone", "cmdline": ""}),
+        encoding="utf-8",
+    )
+    # No launch.lock: the dead record alone must still refuse a fresh launch.
     runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
 
     result = run_step(runner, work_dir)

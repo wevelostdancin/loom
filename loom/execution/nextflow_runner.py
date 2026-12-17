@@ -9,7 +9,9 @@ stays in the executor.
 launch.json is the liveness source. A record with a null pid means the launch
 intent exists but the process id was not recorded yet (the Popen-to-write
 window); recovery treats it as interrupted, never as finished and never as a
-reason to launch again. nextflow.pid remains a legacy fallback only.
+reason to launch again. A work dir holding a legacy nextflow.pid but no
+launch.json predates that record: it is refused as interrupted/HITL until an
+operator reconciles it, never relaunched automatically.
 """
 
 from __future__ import annotations
@@ -49,7 +51,6 @@ from loom.runner.nextflow import (
     CANCEL_GRACE_S,
     PipelineRunRequest,
     cancel,
-    detect_run_state,
     get_active_run,
     process_cmdline,
     run_pipeline,
@@ -79,8 +80,9 @@ LAUNCH_LOCK = "launch.lock"
 #: Atomic durable record of the launched process: run_id, pid, start_time,
 #: cmdline. pid is null between the lock and the post-Popen write.
 LAUNCH_JSON = "launch.json"
-#: Legacy liveness marker written by run_pipeline (fallback/diagnostic only).
-LEGACY_PID = "nextflow.pid"
+#: Legacy marker from work dirs created before launch.json existed. Read only
+#: to refuse those dirs as HITL; this runner never writes it.
+LEGACY_PID_MARKER = "nextflow.pid"
 #: Records which preparation commands a resume must NOT run again.
 PRE_COMMANDS_MARKER = "pre_commands.done"
 #: Durable copy of the preparation output: a fresh launch truncates runner.log.
@@ -827,6 +829,20 @@ class NextflowStepRunner:
             return StepExecution(
                 state=RunState.CANCELLED, work_dir=work_dir, error_code="cancelled"
             )
+        # An old work dir can carry nextflow.pid from a run launched before
+        # launch.json existed. No modern record proves that process is gone, so
+        # a second launch here could start Nextflow twice. Refuse it for the
+        # operator to reconcile; do not even take the lock.
+        if (work_dir / LEGACY_PID_MARKER).exists() and not (work_dir / LAUNCH_JSON).exists():
+            return StepExecution(
+                state=RunState.INTERRUPTED,
+                work_dir=work_dir,
+                error_code="open_run",
+                error=(
+                    "this work dir has a legacy nextflow.pid but no launch.json; "
+                    "reconcile it manually before relaunching (nothing was started)"
+                ),
+            )
         lock = work_dir / LAUNCH_LOCK
         try:
             descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
@@ -893,21 +909,6 @@ class NextflowStepRunner:
                 # intent is replaced by the new one below (the lock this process
                 # now holds stays).
                 _remove_launch_intent(work_dir)
-            state = detect_run_state(work_dir)  # legacy nextflow.pid fallback
-            if state == "live":
-                return StepExecution(
-                    state=RunState.INTERRUPTED,
-                    work_dir=work_dir,
-                    error_code="open_run",
-                    error="a live run already owns this work dir",
-                )
-            if state == "finished" and not resume:
-                return StepExecution(
-                    state=RunState.INTERRUPTED,
-                    work_dir=work_dir,
-                    error_code="existing_run",
-                    error="this work dir already contains a finished run",
-                )
             # Preparation happens before the launch intent exists: a command
             # that fails leaves no phantom run behind, and the step never
             # starts Nextflow on an unprepared work dir.

@@ -22,7 +22,6 @@ from loom.runner.nextflow import (
     _process_cmdline,
     cancel,
     check_nextflow,
-    detect_run_state,
     get_active_run,
     run_pipeline,
     unregister_run,
@@ -200,6 +199,16 @@ def test_run_pipeline_run_id_and_paths(fake_nextflow, tmp_path):
         wait(handle, timeout_s=10)
 
 
+def test_run_pipeline_writes_no_legacy_pid_marker(fake_nextflow, tmp_path):
+    """launch.json is the only liveness source: run_pipeline leaves no nextflow.pid."""
+    config = make_config(fake_nextflow, tmp_path)
+    handle = run_pipeline(make_request(make_pipeline()), config)
+    try:
+        assert not (handle.work_dir / "nextflow.pid").exists()
+    finally:
+        wait(handle, timeout_s=10)
+
+
 def test_run_pipeline_injection_value_never_reaches_command(fake_nextflow, tmp_path):
     malicious = '"; rm -rf / #'
     config = make_config(fake_nextflow, tmp_path)
@@ -337,90 +346,7 @@ def test_popen_without_shell(fake_nextflow, tmp_path, monkeypatch):
             handle.process.wait(timeout=5)
 
 
-# ---------------------------------------------------------------- detect_run_state (T6.1)
-
-
-def test_detect_run_state_none_without_artifacts(tmp_path):
-    assert detect_run_state(tmp_path / "never-launched") == "none"
-
-
-def test_detect_run_state_finished_without_pid(tmp_path):
-    work_dir = tmp_path / "run"
-    work_dir.mkdir()
-    (work_dir / ".nextflow.log").touch()
-    assert detect_run_state(work_dir) == "finished"
-
-
-def test_detect_run_state_finished_with_gone_pid(tmp_path):
-    gone = subprocess.Popen(["sleep", "0"])  # exits immediately
-    gone.wait(timeout=5)
-    work_dir = tmp_path / "run"
-    work_dir.mkdir()
-    (work_dir / "nextflow.pid").write_text(str(gone.pid), encoding="utf-8")
-    (work_dir / ".nextflow.log").touch()
-    assert detect_run_state(work_dir) == "finished"
-
-
-def test_detect_run_state_pid_reuse_foreign_process(tmp_path, monkeypatch):
-    """A live pid whose command is NOT nextflow must classify as finished (T6.1).
-
-    The probe is injected instead of shelling out to ``ps``: the rule under
-    test is "attributed, non-nextflow → finished", not ``ps`` availability.
-    """
-    foreign = subprocess.Popen(["sleep", "5"])  # command line has no "nextflow"
-    try:
-        monkeypatch.setattr("loom.runner.nextflow._process_cmdline", lambda pid: "sleep 5")
-        work_dir = tmp_path / "run"
-        work_dir.mkdir()
-        (work_dir / "nextflow.pid").write_text(str(foreign.pid), encoding="utf-8")
-        (work_dir / ".nextflow.log").touch()
-        assert detect_run_state(work_dir) == "finished"
-    finally:
-        foreign.kill()
-        foreign.wait(timeout=5)
-
-
-def test_detect_run_state_unattributable_pid_is_live(tmp_path, monkeypatch):
-    """Probe unavailable (no /proc, no usable ps) → conservative "live" (P1-3).
-
-    Relaunching into a work dir that may still be in use is worse than
-    reporting a possibly-finished run as live.
-    """
-    alive = subprocess.Popen(["sleep", "5"])
-    try:
-        monkeypatch.setattr("loom.runner.nextflow._process_cmdline", lambda pid: None)
-        work_dir = tmp_path / "run"
-        work_dir.mkdir()
-        (work_dir / "nextflow.pid").write_text(str(alive.pid), encoding="utf-8")
-        (work_dir / ".nextflow.log").touch()
-        assert detect_run_state(work_dir) == "live"
-    finally:
-        alive.kill()
-        alive.wait(timeout=5)
-
-
-def test_detect_run_state_probe_error_never_raises(tmp_path, monkeypatch):
-    """A probe that raises must not fail the resume path (P1-3)."""
-    alive = subprocess.Popen(["sleep", "5"])
-    try:
-
-        def _boom(pid):
-            raise PermissionError("Operation not permitted: 'ps'")
-
-        monkeypatch.setattr("loom.runner.nextflow._process_cmdline", _boom)
-        work_dir = tmp_path / "run"
-        work_dir.mkdir()
-        (work_dir / "nextflow.pid").write_text(str(alive.pid), encoding="utf-8")
-        (work_dir / ".nextflow.log").touch()
-        assert detect_run_state(work_dir) == "live"
-    finally:
-        alive.kill()
-        alive.wait(timeout=5)
-
-
-def _raise_no_proc(self: Path) -> bytes:
-    """Simulate a host without readable ``/proc/<pid>/cmdline``."""
-    raise OSError("no /proc entry")
+# ---------------------------------------------------------------- cmdline probe
 
 
 def test_process_cmdline_probe_nonzero_rc_is_unknown(monkeypatch):
@@ -439,75 +365,6 @@ def test_process_cmdline_successful_empty_output_is_empty(monkeypatch):
         lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, "", ""),
     )
     assert _process_cmdline(2_000_000_000) == ""
-
-
-def test_detect_run_state_probe_nonzero_rc_is_live(tmp_path, monkeypatch):
-    """ps non-zero rc means the command line is unknown → conservative "live"."""
-    alive = subprocess.Popen(["sleep", "5"])
-    try:
-        monkeypatch.setattr(Path, "read_bytes", _raise_no_proc)
-        monkeypatch.setattr(
-            "loom.runner.nextflow.subprocess.run",
-            lambda *args, **kwargs: subprocess.CompletedProcess(args, 1, "", ""),
-        )
-        work_dir = tmp_path / "run"
-        work_dir.mkdir()
-        (work_dir / "nextflow.pid").write_text(str(alive.pid), encoding="utf-8")
-        (work_dir / ".nextflow.log").touch()
-        assert detect_run_state(work_dir) == "live"
-    finally:
-        alive.kill()
-        alive.wait(timeout=5)
-
-
-@pytest.mark.parametrize(
-    "cmdline",
-    ["[nextflow] <defunct>", "[nextflow]", "nextflow <defunct>", ""],
-)
-def test_detect_run_state_zombie_is_finished(tmp_path, monkeypatch, cmdline):
-    """A zombie/defunct or empty command line is not running a pipeline."""
-    alive = subprocess.Popen(["sleep", "5"])
-    try:
-        monkeypatch.setattr("loom.runner.nextflow._process_cmdline", lambda pid: cmdline)
-        work_dir = tmp_path / "run"
-        work_dir.mkdir()
-        (work_dir / "nextflow.pid").write_text(str(alive.pid), encoding="utf-8")
-        (work_dir / ".nextflow.log").touch()
-        assert detect_run_state(work_dir) == "finished"
-    finally:
-        alive.kill()
-        alive.wait(timeout=5)
-
-
-def test_detect_run_state_nextflow_cmdline_is_live(tmp_path, monkeypatch):
-    """A readable nextflow command line attributes the pid to the live run."""
-    alive = subprocess.Popen(["sleep", "5"])
-    try:
-        monkeypatch.setattr(
-            "loom.runner.nextflow._process_cmdline",
-            lambda pid: "/usr/bin/nextflow run nf-core/rnaseq",
-        )
-        work_dir = tmp_path / "run"
-        work_dir.mkdir()
-        (work_dir / "nextflow.pid").write_text(str(alive.pid), encoding="utf-8")
-        (work_dir / ".nextflow.log").touch()
-        assert detect_run_state(work_dir) == "live"
-    finally:
-        alive.kill()
-        alive.wait(timeout=5)
-
-
-def test_detect_run_state_live_for_nextflow_process(fake_nextflow, tmp_path, monkeypatch):
-    """Positive control: a genuinely running nextflow launcher is still 'live'."""
-    monkeypatch.setenv("FAKE_NEXTFLOW_SLEEP", "30")
-    config = make_config(fake_nextflow, tmp_path)
-    handle = run_pipeline(make_request(make_pipeline()), config)
-    try:
-        assert detect_run_state(handle.work_dir) == "live"
-    finally:
-        if handle.process and handle.process.poll() is None:
-            handle.process.kill()
-            handle.process.wait(timeout=5)
 
 
 # ---------------------------------------------------------------- cancel / registry (T6.2, T6.3)
