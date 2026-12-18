@@ -216,6 +216,12 @@ def test_on_finished_fires_after_on_done_even_when_on_done_raises(tmp_path: Path
     started = jobs.start(session_id=None, command="echo hi", cwd=tmp_path, timeout_s=10)
     wait_for_status(jobs, started.job_id)
 
+    # The status flips before the waiter thread runs the completion hooks; wait
+    # for both hook events instead of racing them.
+    deadline = time.time() + 10
+    while len(events) < 2 and time.time() < deadline:
+        time.sleep(0.02)
+
     assert events == [("done", "done"), ("finished", "done")]
 
 
