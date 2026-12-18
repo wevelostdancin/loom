@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -589,6 +590,12 @@ def test_pinned_https_connection_keeps_sni_and_cert_host(
     wrapped: list[tuple[Any, str]] = []
 
     class FakeContext:
+        # Python 3.11's HTTPSConnection.__init__ reads verify_mode even when a
+        # caller supplies an explicit context, then falls back to the
+        # context's check_hostname.
+        verify_mode = ssl.CERT_REQUIRED
+        check_hostname = True
+
         def wrap_socket(self, sock: Any, *, server_hostname: str) -> Any:
             wrapped.append((sock, server_hostname))
             return sock

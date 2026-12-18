@@ -9,6 +9,7 @@ token usage in the ``costs`` table on a fake run. No USD is computed.
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -320,7 +321,14 @@ class TestRunnerWritesCosts:
         assert run_once(app.state.store, app.state.service, config)
         wait_for_status(app.state.store, session_id, {"done"})
 
+        # _execute records compute_seconds in its finally block, just after the
+        # terminal status becomes visible; wait for that best-effort row rather
+        # than racing it on a fast CI runner.
+        deadline = time.monotonic() + 2.0
         summary = app.state.store.get_cost_summary(session_id)
+        while summary["total_compute_seconds"] <= 0.0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+            summary = app.state.store.get_cost_summary(session_id)
         # A deterministic plan run consults no model: no provider row at all.
         # (An interactive agent session records its LLM calls; the driver is
         # the one path that must not.)
