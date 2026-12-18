@@ -5,11 +5,11 @@ LLM extras installed; missing extras raise a clear ImportError pointing at
 the corresponding `loom[llm-*]` extra.
 """
 
+import importlib.metadata
 import logging
 import os
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast, get_args
 
-import httpx
 from langchain_core.language_models.chat_models import BaseChatModel
 from pydantic import SecretStr
 
@@ -27,6 +27,7 @@ SourceType = Literal[
 #: `__args__` attribute of the typing special form).
 ALLOWED_SOURCES: frozenset[str] = frozenset(get_args(SourceType))
 
+
 #: Inactivity budget for one model call. The provider SDK defaults (10 minutes
 #: for the OpenAI and Anthropic clients) keep a session's turn open long after
 #: a dead endpoint should have been noticed. The connect budget fails a
@@ -35,7 +36,29 @@ ALLOWED_SOURCES: frozenset[str] = frozenset(get_args(SourceType))
 #: invokes models without streaming, so the read budget also covers the
 #: generation itself: 300 s leaves room for a full 8k-token answer and still
 #: halves the default wait before the agent gives up.
-_LLM_TIMEOUT = httpx.Timeout(300.0, connect=10.0)
+def _timeout_module() -> Any:
+    """Pick the HTTP library the installed OpenAI SDK uses for timeout objects.
+
+    ``openai>=3`` is backed by ``httpx2`` while older SDKs use ``httpx``; a
+    timeout built with the other library is rejected by the SDK client.
+    """
+    try:
+        openai_major = int(importlib.metadata.version("openai").split(".", 1)[0])
+    except (importlib.metadata.PackageNotFoundError, ValueError):
+        openai_major = 0
+    if openai_major >= 3:
+        try:
+            import httpx2
+        except ImportError:
+            pass
+        else:
+            return httpx2
+    import httpx
+
+    return httpx
+
+
+_LLM_TIMEOUT = _timeout_module().Timeout(300.0, connect=10.0)
 
 
 def _as_source(value: str | None) -> SourceType | None:

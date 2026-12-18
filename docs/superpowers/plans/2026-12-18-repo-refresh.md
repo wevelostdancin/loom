@@ -30,6 +30,12 @@
 - Проверка: `npm ci`, typecheck, unit, format, lint, contrast, build,
   Playwright `--ignore-snapshots`.
 
+### #plan-37 — Стабилизация visual-тестов
+
+- `palette-a11y`: ждать монтирования оболочки до снятия baseline `inert`.
+- `responsive`: прокрутить `.tx-brief` в зону видимости перед проверкой
+  перекрытия (транскрипт стартует прокрученным к концу).
+
 ## Вне рамок
 
 - Мажорный TypeScript 7 — отдельная миграция компилятора.

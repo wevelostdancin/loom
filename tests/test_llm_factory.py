@@ -4,13 +4,14 @@ No real API calls are made: provider classes are replaced with fakes and
 missing extras are simulated, so even the positive branches run offline.
 """
 
+import importlib.metadata
 import sys
 import types
 from typing import Any
 
-import httpx
 import pytest
 
+from loom.llm import factory as llm_factory
 from loom.llm.factory import ALLOWED_SOURCES, get_llm
 
 
@@ -194,9 +195,38 @@ class TestCallTimeout:
 
         timeout = get_llm("gpt-4o").request_timeout
 
-        assert isinstance(timeout, httpx.Timeout)
         assert timeout.read == 300.0
         assert timeout.connect == 10.0
+
+    def test_timeout_module_uses_httpx2_for_openai_v3(self, monkeypatch):
+        pytest.importorskip("httpx2")
+        monkeypatch.setattr(importlib.metadata, "version", lambda name: "3.73.0")
+
+        assert llm_factory._timeout_module().__name__ == "httpx2"
+
+    def test_timeout_module_uses_httpx_for_older_openai(self, monkeypatch):
+        monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.9.0")
+
+        assert llm_factory._timeout_module().__name__ == "httpx"
+
+    def test_timeout_module_falls_back_when_openai_metadata_is_missing(self, monkeypatch):
+        def missing(name: str) -> str:
+            raise importlib.metadata.PackageNotFoundError(name)
+
+        monkeypatch.setattr(importlib.metadata, "version", missing)
+
+        assert llm_factory._timeout_module().__name__ == "httpx"
+
+    def test_timeout_module_falls_back_on_unparseable_openai_version(self, monkeypatch):
+        monkeypatch.setattr(importlib.metadata, "version", lambda name: "dev")
+
+        assert llm_factory._timeout_module().__name__ == "httpx"
+
+    def test_timeout_module_falls_back_when_httpx2_is_unavailable(self, monkeypatch):
+        monkeypatch.setattr(importlib.metadata, "version", lambda name: "3.73.0")
+        monkeypatch.setitem(sys.modules, "httpx2", None)
+
+        assert llm_factory._timeout_module().__name__ == "httpx"
 
     def test_anthropic_client_carries_a_request_budget(self, monkeypatch):
         pytest.importorskip("langchain_anthropic")
@@ -204,5 +234,5 @@ class TestCallTimeout:
 
         llm = get_llm("claude-3-5-sonnet-20241022", source="Anthropic")
 
-        # This client takes a float, not an httpx.Timeout (see the factory).
+        # This client takes a float, not a timeout object (see the factory).
         assert llm.default_request_timeout == 300.0

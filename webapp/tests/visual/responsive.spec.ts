@@ -195,6 +195,9 @@ test.describe("responsive shell", () => {
     await open(page, `#/s/${WAIT_ID}/transcript`);
     const brief = page.locator(".tx-brief");
     await expect(brief).toBeVisible();
+    // A loaded transcript starts pinned to the end; bring the brief back into
+    // view so the geometry check does not race the auto-scroll settle.
+    await brief.scrollIntoViewIfNeeded();
     const hits = await brief.evaluate((element) => {
       const rect = element.getBoundingClientRect();
       const points: [number, number][] = [
