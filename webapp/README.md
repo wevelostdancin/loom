@@ -1,6 +1,6 @@
 # Loom webapp (SPA)
 
-Browser client for the Loom HTTP API. React 18 + TypeScript + Vite, no server-side rendering, no
+Browser client for the Loom HTTP API. React 19 + TypeScript + Vite, no server-side rendering, no
 framework beyond `react-markdown` and `@tanstack/react-virtual`.
 
 The SPA is served by `loom serve` from the same origin as the API (`webapp/dist` → FastAPI static
