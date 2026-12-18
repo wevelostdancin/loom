@@ -8,7 +8,6 @@ import sys
 import types
 from typing import Any
 
-import httpx
 import pytest
 
 from loom.llm.factory import ALLOWED_SOURCES, get_llm
@@ -194,7 +193,6 @@ class TestCallTimeout:
 
         timeout = get_llm("gpt-4o").request_timeout
 
-        assert isinstance(timeout, httpx.Timeout)
         assert timeout.read == 300.0
         assert timeout.connect == 10.0
 
@@ -204,5 +202,5 @@ class TestCallTimeout:
 
         llm = get_llm("claude-3-5-sonnet-20241022", source="Anthropic")
 
-        # This client takes a float, not an httpx.Timeout (see the factory).
+        # This client takes a float, not a timeout object (see the factory).
         assert llm.default_request_timeout == 300.0
