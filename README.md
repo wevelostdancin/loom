@@ -1454,7 +1454,7 @@ docker run --rm -v "$PWD:/workspace" -w /workspace \
 
 ### Web client
 
-The SPA lives in [`webapp/`](webapp/README.md) (React 18 + TypeScript + Vite) and talks only to the
+The SPA lives in [`webapp/`](webapp/README.md) (React 19 + TypeScript + Vite) and talks only to the
 HTTP API.
 
 ```bash

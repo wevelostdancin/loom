@@ -47,7 +47,7 @@ function prefersReducedMotion(): boolean {
  *   then lands exactly at the end.
  */
 export function useStickToBottom(
-  rootRef: RefObject<HTMLElement>,
+  rootRef: RefObject<HTMLElement | null>,
   itemCount = 0,
   options: { threshold?: number } = {},
 ): StickToBottom {
