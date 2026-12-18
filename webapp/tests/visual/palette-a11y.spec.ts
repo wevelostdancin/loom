@@ -100,6 +100,12 @@ test("background is inert while the palette is open and restored after Escape", 
   page,
 }) => {
   await page.goto(HASH);
+  // Wait for the shell to mount before snapshotting the baseline: otherwise a
+  // slow first render records `null` for every landmark and the restore check
+  // compares against the wrong state.
+  await expect(page.locator(".rail")).toBeVisible();
+  await expect(page.locator(".sidebar")).toBeVisible();
+  await expect(page.locator(".main")).toBeVisible();
   const before = await inertState(page);
   await page.getByRole("button", { name: PALETTE }).click();
   const dialog = page.getByRole("dialog", { name: PALETTE });
