@@ -321,13 +321,7 @@ export interface UpdateStartResponse {
 
 /** The updater's state machine (the shared state file). */
 export type UpdateState =
-  | "idle"
-  | "pulling"
-  | "restarting"
-  | "verifying"
-  | "done"
-  | "failed"
-  | "rolled_back";
+  "idle" | "pulling" | "restarting" | "verifying" | "done" | "failed" | "rolled_back";
 
 /** `GET /system/update/status`: the state file of the running updater. */
 export interface UpdateStatusResponse {
