@@ -266,6 +266,10 @@ def run_loop(
     previous_hash: str | None = state.previous_hash
     repeats = state.repeats
     idle = state.idle
+    # Whether the turn being executed produced a new artifact. The idle
+    # ladder counts STEPS, so this is set by any fresh call and consumed once
+    # per turn (declared here: turn_handle binds it with nonlocal).
+    turn_fresh = False
     # One recovery prompt per run: a second no-progress step is terminal.
     nudged = False
     seen_outputs: set[str] = set()
@@ -322,6 +326,20 @@ def run_loop(
             on_state(current)
         return current
 
+    def drain_steer() -> None:
+        """Persist the operator turns queued since the last boundary.
+
+        Called at every step boundary and once more when the loop ends: a
+        message that arrived during the final model call is still a turn the
+        operator wrote, not something the session may forget.
+        """
+        if steer is None:
+            return
+        for text in steer():
+            message = str(text).strip()
+            if message and on_message is not None:
+                on_message([TranscriptEntry(role=USER, content=message)])
+
     def stop(kind: AgentStop, reason: str, **extra: Any) -> AgentRun:
         record(
             {
@@ -365,7 +383,7 @@ def run_loop(
             return ToolResult(ok=False, error_code=TOOL_ERROR, error=f"{call.tool} failed: {exc}")
 
     def turn_handle(turn: _Turn, call: ToolCallArgs, result: ToolResult) -> None:
-        nonlocal halted, idle, step_observation
+        nonlocal halted, step_observation, turn_fresh
         if spill is not None:
             # A bounded preview travels in the transcript; the full text is an
             # artifact the model can read explicitly (Hermes tool budget).
@@ -398,6 +416,10 @@ def run_loop(
                 # full output, never the full dump itself (spec §4.11).
                 "observation": observation,
                 "summary": result.summary,
+                # The tool's structured result (a delegated run's mode, steps
+                # and continuation id): the session turns it into the subagent
+                # card. The decisions table ignores it (see _JOURNAL_FIELDS).
+                "data": dict(result.data),
                 "run_id": result.run_id,
                 "error_code": result.error_code,
                 "full_output": result.full_output,
@@ -417,9 +439,12 @@ def run_loop(
         fresh = bool(result.artifacts or fresh_output)
         if fresh:
             # A new artifact is progress: the ladder re-arms its counters (the
-            # once-per-run warning stays spent).
+            # once-per-run warning stays spent). The idle counter is a STEP
+            # counter (docs/agent-auto.md §9): one fresh call marks the whole
+            # turn as progress, and the increment happens once per turn, after
+            # the batch, never per call.
             guard.reset(keep_action=_action_hash(call.tool, call.arguments))
-        idle = 0 if fresh else idle + 1
+            turn_fresh = True
         if observation:
             step_observation = observation
 
@@ -479,15 +504,11 @@ def run_loop(
         except BudgetExceeded as exc:
             return stop(AgentStop.BUDGET, exc.reason)
 
-        if steer is not None:
-            # Steer (spec §1.2): messages the operator queued while the drive
-            # ran become user turns here -- at the step boundary, before the
-            # next model call -- so the history stays paired and the model
-            # reads the correction in the order the operator wrote it.
-            for text in steer():
-                message = str(text).strip()
-                if message and on_message is not None:
-                    on_message([TranscriptEntry(role=USER, content=message)])
+        # Steer (spec §1.2): messages the operator queued while the drive ran
+        # become user turns here -- at the step boundary, before the next model
+        # call -- so the history stays paired and the model reads the
+        # correction in the order the operator wrote it.
+        drain_steer()
 
         reserved = 0.0
         if estimate_cost is not None:
@@ -506,6 +527,10 @@ def run_loop(
         budget.steps += 1
 
         if decision.final is not None:
+            # The closing drain: a message the operator sent while this last
+            # call was in flight is history, even though the model never reads
+            # it in this turn.
+            drain_steer()
             record(
                 {
                     "kind": "step",
@@ -545,6 +570,9 @@ def run_loop(
             cost_usd=decision.cost_usd,
         )
         step_observation = ""
+        # Whether any call of this turn produced a new artifact: the idle
+        # ladder counts STEPS, so the counter moves once, after the batch.
+        turn_fresh = False
         for call in turn.calls:
             if should_stop is not None and should_stop():
                 # A stop mid-batch: what did not run is still answered.
@@ -610,7 +638,8 @@ def run_loop(
                 )
                 turn_answer(turn, call, f"{call.tool}: error: {exc}")
                 observations.append(f"{call.tool}: error: {exc}")
-                idle += 1  # an error is no new artifact
+                # An error is no new artifact; the step-level counter is
+                # updated once per turn, after the batch.
                 continue
             if not spec.parallel_safe:
                 # An exclusive call is a barrier: the parallel group before it
@@ -643,7 +672,8 @@ def run_loop(
                         }
                     )
                     observations.append(text)
-                    idle += 1  # a refused action is no new artifact
+                    # A refused action is no new artifact; the step counter is
+                    # updated once per turn, after the batch.
                     continue
                 if verdict.action is PolicyAction.ASK:
                     if on_approval is None:
@@ -653,13 +683,14 @@ def run_loop(
                         )
                         turn_answer(turn, call, text)
                         observations.append(text)
-                        idle += 1  # a refused action is no new artifact
+                        # A refused action is no new artifact; the step counter
+                        # is updated once per turn, after the batch.
                         continue
                     # The calls declared before this one were collected for the
                     # next parallel group. They need no approval and are ordered
                     # before the pause, so run them now: a gate on one call must
                     # not throw away the work of its siblings (a live run lost
-                    # literature/ncbi/glob calls exactly this way).
+                    # ncbi/glob calls exactly this way).
                     turn_flush(turn)
                     payload = on_approval(_call_decision(decision, call), verdict) or {}
                     # The runner persists the pending gate and catches this to end
@@ -693,6 +724,9 @@ def run_loop(
                 raise QuestionRequired(outcome.questions, call_id=call.tool_call_id) from outcome
             turn_handle(turn, call, outcome)
         turn_flush(turn)
+        # One completed turn is one step: a turn whose every call failed (or
+        # was refused) is one idle step, whatever the batch size.
+        idle = 0 if turn_fresh else idle + 1
         result_verdict = guard.observe_result(step_observation)
         if result_verdict is not None:
             if result_verdict.action is GuardrailAction.WARN:

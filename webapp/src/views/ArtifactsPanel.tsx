@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
-import { artifactPath } from "../api/client";
+import { artifactPath, exportPath } from "../api/client";
 import type { ArtifactItem } from "../api/types";
 import { Icon } from "../components/Icons";
 import { formatBytes } from "../lib/format";
@@ -11,20 +11,27 @@ import { NotebookViewer } from "./NotebookViewer";
 
 import "./ArtifactsPanel.css";
 
+/** Rows per page in the list — a 120-file run must not put 240 buttons in the DOM. */
+export const ARTIFACT_PAGE_SIZE = 30;
+
 const ARTIFACT_LABELS: Record<string, string> = {
   report: "Отчёт",
+  verdict: "Вердикт",
+  metrics: "Метрики",
   trace: "Nextflow trace",
   nextflow_trace: "Nextflow trace",
   ro_crate: "RO-Crate",
   log: "Лог",
   notebook: "Ноутбук (.ipynb)",
+  // A file the agent wrote into the session workspace (plot, log, output).
+  workspace: "Файл сессии",
 };
 
 /** Extensions the browser can render without downloading the file. */
 const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg"]);
 const TEXT_EXT = new Set(["json", "jsonld", "txt", "tsv", "csv", "log", "md", "yaml", "yml", "nf"]);
 
-function artifactLabel(kind: string, key?: string): string {
+export function artifactLabel(kind: string, key?: string): string {
   // The extension is the honest label for a notebook: a server that files the
   // file under a generic kind still gets the reader's name for it.
   if (key && extensionOf(key) === "ipynb") return "Ноутбук (.ipynb)";
@@ -37,7 +44,7 @@ function extensionOf(key: string): string {
   return dot === -1 ? "" : name.slice(dot + 1).toLowerCase();
 }
 
-function previewKind(key: string): "image" | "text" | "notebook" | null {
+export function previewKind(key: string): "image" | "text" | "notebook" | null {
   const extension = extensionOf(key);
   if (IMAGE_EXT.has(extension)) return "image";
   // An .ipynb is JSON, but rendering it as raw JSON would hide the cells,
@@ -55,7 +62,7 @@ function previewKind(key: string): "image" | "text" | "notebook" | null {
  * trace. Images render directly, text is fetched and shown as a bounded
  * excerpt (the full file stays one download away).
  */
-function ArtifactPreview({
+export function ArtifactPreview({
   sessionId,
   item,
   onClose,
@@ -69,7 +76,7 @@ function ArtifactPreview({
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
-  const url = artifactPath(sessionId, item.key);
+  const url = artifactPath(sessionId, item.key, item.kind);
 
   // A modal dialog takes the focus and gives it back: otherwise the keyboard
   // stays behind the overlay and Escape has nowhere to return to.
@@ -118,13 +125,20 @@ function ArtifactPreview({
   }, [onClose]);
 
   return (
-    <div className="artifact-preview-backdrop" role="presentation" onClick={onClose}>
+    <div
+      className="artifact-preview-backdrop"
+      role="presentation"
+      // Pointer-only dismissal, as in the command palette: the dialog handles
+      // Escape, and role="presentation" is deliberately not focusable.
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
       <div
         className="artifact-preview"
         role="dialog"
         aria-modal="true"
         aria-label={`Предпросмотр: ${artifactLabel(item.kind, item.key)}`}
-        onClick={(event) => event.stopPropagation()}
       >
         <div className="artifact-preview-head">
           <span className="artifact-preview-title">{artifactLabel(item.kind, item.key)}</span>
@@ -174,10 +188,12 @@ export function ArtifactsPanel({
   artifacts: ArtifactItem[];
 }) {
   const [preview, setPreview] = useState<ArtifactItem | null>(null);
+  const [visible, setVisible] = useState(ARTIFACT_PAGE_SIZE);
   // A preview belongs to the session it was opened in: keeping it across a
   // switch made the dialog request the old key from the new session (404).
   useEffect(() => {
     setPreview(null);
+    setVisible(ARTIFACT_PAGE_SIZE);
   }, [sessionId]);
   return (
     <>
@@ -186,9 +202,22 @@ export function ArtifactsPanel({
           <h2 className="artifacts-title" id="artifacts-title">
             Артефакты
           </h2>
-          {sessionId && artifacts.length > 0 ? (
-            <Badge className="artifacts-count">{artifacts.length}</Badge>
-          ) : null}
+          <div className="artifacts-head-actions">
+            {sessionId && artifacts.length > 0 ? (
+              <Badge className="artifacts-count">{artifacts.length}</Badge>
+            ) : null}
+            {sessionId ? (
+              <a
+                className={buttonClassName({ variant: "ghost", size: "sm" })}
+                href={exportPath(sessionId)}
+                download={`loom-${sessionId}.zip`}
+                title="Скачать отчёт, артефакты, файлы workspace и журнал одним zip"
+              >
+                <Icon name="download" size={14} />
+                Скачать всё
+              </a>
+            ) : null}
+          </div>
         </div>
 
         {!sessionId || artifacts.length === 0 ? (
@@ -204,7 +233,7 @@ export function ArtifactsPanel({
           />
         ) : (
           <ul className="artifact-list">
-            {artifacts.map((artifact) => {
+            {artifacts.slice(0, visible).map((artifact) => {
               const label = artifactLabel(artifact.kind, artifact.key);
               return (
                 <li className="artifact-item" key={`${artifact.kind}-${artifact.key}`}>
@@ -229,7 +258,7 @@ export function ArtifactsPanel({
                     {artifact.exists ? (
                       <a
                         className={buttonClassName({ variant: "ghost", size: "sm" })}
-                        href={artifactPath(sessionId, artifact.key)}
+                        href={artifactPath(sessionId, artifact.key, artifact.kind)}
                         download={artifact.key.split("/").pop() ?? "artifact"}
                       >
                         <Icon name="download" size={14} />
@@ -244,6 +273,16 @@ export function ArtifactsPanel({
             })}
           </ul>
         )}
+
+        {sessionId && artifacts.length > visible ? (
+          <button
+            type="button"
+            className="artifacts-more"
+            onClick={() => setVisible((count) => count + ARTIFACT_PAGE_SIZE)}
+          >
+            Показать ещё {Math.min(ARTIFACT_PAGE_SIZE, artifacts.length - visible)}
+          </button>
+        ) : null}
       </aside>
       {preview && sessionId ? (
         <ArtifactPreview sessionId={sessionId} item={preview} onClose={() => setPreview(null)} />

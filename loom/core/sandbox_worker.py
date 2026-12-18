@@ -125,7 +125,19 @@ def _blocked_sets(native: bool) -> tuple[frozenset[str], frozenset[str]]:
     )
 
 
-_SECRET_NAMES = frozenset({".env", ".env.local", ".env.production", "id_rsa", "id_ed25519"})
+_SECRET_NAMES = frozenset(
+    {
+        ".env",
+        ".env.local",
+        ".env.production",
+        "id_rsa",
+        "id_ed25519",
+        "auth.json",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+    }
+)
 
 _WRITE_EVENTS = frozenset(
     {
@@ -430,7 +442,11 @@ class _Policy:
         return False
 
     def _secret(self, path: Path) -> bool:
-        return any(part in _SECRET_NAMES for part in path.parts) or path.name.startswith(".env.")
+        return (
+            any(part in _SECRET_NAMES for part in path.parts)
+            or any(part.endswith(".db") for part in path.parts)
+            or path.name.startswith(".env.")
+        )
 
     def check_path(self, raw: Any, *, write: bool) -> None:
         if isinstance(raw, int):

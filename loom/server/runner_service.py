@@ -36,18 +36,14 @@ from loom.server.orchestration import OrchestrationMixin
 from loom.server.runner_common import (  # noqa: F401
     _AGENT_SYSTEM_PROMPT,
     _DIALOG_HEADROOM,
-    _EXPLORE_SYSTEM_PROMPT,
     _SUBAGENT_SYSTEM_PROMPT,
     _TRACE_INTERVAL_S,
     STATE_FACT,
     STEERABLE_STATUSES,
     SessionAbort,
-    _agent_mode_of,
     _DeltaBuffer,
     _grant_scope,
-    _hitl_profile_of,
     _resolve_manifest_inputs,
-    _stored_download_bytes,
     _TracedStepRunner,
     hitl_profile_name,
 )
@@ -102,9 +98,9 @@ class SessionRunnerService(ManifestMixin, AgentMixin, OrchestrationMixin):
         # registry itself. Locks are dropped at a terminal status.
         self._session_locks: dict[str, threading.Lock] = {}
         self._session_locks_guard = threading.Lock()
-        # Streaming answers are coalesced (spec §1.1): one SQLite row per
-        # window instead of one per provider chunk, so a long answer does not
-        # take the store's single writer lock a thousand times.
+        # Streaming answers are coalesced (spec §1.1): one ephemeral live frame
+        # per window instead of one per provider chunk, and no SQLite row at
+        # all — the settled assistant message is the durable record.
         self._delta_buffers: dict[str, _DeltaBuffer] = {}
         self._delta_lock = threading.Lock()
         # Plan ownership (spec §4.5): every RunRecord this process writes is

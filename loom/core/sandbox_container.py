@@ -332,8 +332,6 @@ class DockerExecutor:
 
         Same contract as SandboxedPython.run.
         """
-        if not self.policy.enabled:
-            raise SandboxStartError("sandbox is disabled")
         self._start()
         assert self._process is not None
         stdin = self._process.stdin
@@ -381,8 +379,6 @@ class DockerExecutor:
         self, command: str, timeout_s: float = 120, *, cwd: Path | None = None
     ) -> SandboxResponse:
         """Run one bash command in a fresh container (the bash tool's executor)."""
-        if not self.policy.enabled:
-            raise SandboxStartError("sandbox is disabled")
         self._ensure_docker()
         name = f"loom-sbx-{uuid.uuid4().hex[:12]}"
         argv = self.docker_run(

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
 from loom.agent.budget import Budget
 from loom.agent.loop import AgentStop, LoopState, ModelDecision, run_loop
@@ -94,6 +94,17 @@ def assistant(content: str, calls: Sequence[tuple[str, str]] = ()) -> AIMessage:
         content=content,
         tool_calls=[{"name": name, "args": {}, "id": call_id} for call_id, name in calls],
     )
+
+
+class StreamModel:
+    """The stream surface of a chat model: it answers in pieces, never at once."""
+
+    def __init__(self, chunks: list[str]) -> None:
+        self.chunks = chunks
+
+    def stream(self, messages: list[Any]):
+        for chunk in self.chunks:
+            yield AIMessageChunk(content=chunk)
 
 
 def assert_provider_valid(messages: Sequence[Any]) -> None:
@@ -193,6 +204,29 @@ def test_the_transcript_round_trips_in_seq_order(tmp_path: Path) -> None:
     assert loaded[1].tool_calls == ({"id": "call_1", "name": "look", "args": {"path": "."}},)
     assert loaded[2].tool_call_id == "call_1"
     assert [entry.seq for entry in loaded] == [1, 2, 3]
+
+
+def test_a_streamed_answer_reloads_as_one_settled_turn(tmp_path: Path) -> None:
+    """R2-A1: the chunks are a live view; the durable transcript holds the joined turn."""
+    store = make_store(tmp_path)
+    transcript = Transcript(store)
+    deltas: list[str] = []
+    decider = ChatModelDecider(
+        StreamModel(["раз", " два"]),
+        task="t",
+        transcript=transcript.entries,
+        on_message=transcript,
+        on_delta=deltas.append,
+    )
+
+    decision = decider.decide([])
+
+    assert deltas == ["раз", " два"]
+    assert decision.final == "раз два"
+    assert [(entry.role, entry.content) for entry in transcript.load()] == [
+        ("user", "t"),
+        ("assistant", "раз два"),
+    ]
 
 
 def test_append_many_writes_one_transaction(

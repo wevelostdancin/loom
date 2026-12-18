@@ -18,7 +18,6 @@ def test_a_follow_up_appends_a_user_turn_to_the_same_transcript(
         source="test",
         task_text="привет",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     finals = iter(["привет!", "умею читать данные и базы"])
@@ -51,7 +50,6 @@ def test_a_follow_up_is_refused_while_the_session_is_running(tmp_path: Path) -> 
         source="test",
         task_text="привет",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     try:

@@ -7,8 +7,8 @@ import {
 } from "react";
 
 import { api } from "../api/client";
-import type { AgentMode, HitlProfile, SkillItem, TopicSummary } from "../api/types";
-import { AGENT_MODES, HITL_HINT, HITL_LABEL, HITL_PROFILES } from "../lib/mode";
+import type { HitlProfile, SkillItem } from "../api/types";
+import { HITL_HINT, HITL_LABEL, HITL_PROFILES } from "../lib/mode";
 import { actions, useAppState } from "../store/appStore";
 import { DataPicker } from "./DataPicker";
 import { Icon } from "./Icons";
@@ -40,14 +40,7 @@ export interface ComposerInput {
   dataDir?: string;
   /** How often the agent stops for a human; the session keeps it as a fact. */
   hitlProfile?: HitlProfile;
-  /** Mode of a session that does not exist yet (spec §3.1): Auto or Explore. */
-  agentMode?: AgentMode;
-  /** Research topic of a new Explore session (spec §4.1); optional. */
-  topicId?: string;
 }
-
-/** The mode segment reads as the product words, not the wire values. */
-const AGENT_MODE_LABEL: Record<AgentMode, string> = { auto: "Auto", explore: "Explore" };
 
 export function Composer({
   onSend,
@@ -57,11 +50,6 @@ export function Composer({
   autoFocus = false,
   hitlProfile = "smart",
   onHitl,
-  agentMode = "auto",
-  onAgentMode,
-  topics = [],
-  topicId = null,
-  onTopicId,
 }: {
   /** Sends the input; resolves to an inline error message (or null on success). */
   onSend: (input: ComposerInput) => Promise<string | null>;
@@ -69,16 +57,9 @@ export function Composer({
   disabled?: boolean;
   initialValue?: string;
   autoFocus?: boolean;
-  /** null hides the toggle: an Explore session runs its own `free` profile. */
+  /** null hides the toggle (a live drive locks it). */
   hitlProfile?: HitlProfile | null;
   onHitl?: (profile: HitlProfile) => void;
-  /** Present for a not-yet-created session: the mode is chosen in the bar. */
-  agentMode?: AgentMode;
-  onAgentMode?: (mode: AgentMode) => void;
-  /** Topics a new Explore session may join; the select says "Без темы" too. */
-  topics?: TopicSummary[];
-  topicId?: string | null;
-  onTopicId?: (topicId: string | null) => void;
 }) {
   const [value, setValue] = useState(initialValue);
   const [dataDir, setDataDir] = useState<string | null>(null);
@@ -232,8 +213,6 @@ export function Composer({
       dataDir: dataDir ?? undefined,
       taskText: text,
       hitlProfile: hitlProfile ?? undefined,
-      ...(onAgentMode ? { agentMode } : {}),
-      ...(agentMode === "explore" && topicId ? { topicId } : {}),
     });
     setError(failure);
     // Keep the draft on failure: an expired session must not destroy it.
@@ -332,46 +311,9 @@ export function Composer({
         ) : null}
         <div className="composer-tools">
           <div className="composer-tools-left">
-            {/* The mode of a session that does not exist yet: the choice lives
-                in the composer bar, so typing needs no extra click (spec §3.1). */}
-            {onAgentMode ? (
-              <div className="segmented composer-mode" role="group" aria-label="Режим запуска">
-                {AGENT_MODES.map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    data-active={agentMode === mode}
-                    aria-pressed={agentMode === mode}
-                    onClick={() => onAgentMode(mode)}
-                  >
-                    {AGENT_MODE_LABEL[mode]}
-                  </button>
-                ))}
-              </div>
-            ) : null}
-            {/* Explore writes its corpus into a topic; "Без темы" is a legal
-                session that keeps its own corpus (spec §4.2). With no topics
-                the select would offer only that one meaningless option. */}
-            {agentMode === "explore" && onTopicId && topics.length > 0 ? (
-              <div className="composer-topic">
-                <select
-                  aria-label="Тема исследования"
-                  title="Тема объединяет сессии в общий корпус; «Без темы» — сессия со своим корпусом"
-                  value={topicId ?? ""}
-                  onChange={(event) => onTopicId(event.target.value || null)}
-                >
-                  <option value="">Без темы</option>
-                  {topics.map((topic) => (
-                    <option key={topic.id} value={topic.id}>
-                      {topic.title}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : null}
             {/* The HITL toggle stays reachable mid-session: the switch is a
                 session fact and applies from the next step (spec §3.2). */}
-            {hitlProfile && onHitl && agentMode !== "explore" ? (
+            {hitlProfile && onHitl ? (
               <div className="segmented hitl-toggle" role="group" aria-label="Подтверждение шагов">
                 {HITL_PROFILES.map((profile) => (
                   <button

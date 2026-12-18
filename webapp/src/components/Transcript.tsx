@@ -11,13 +11,16 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+import { exportPath } from "../api/client";
 import { useDraft } from "../lib/draft";
 import type { FoldResult } from "../lib/events";
 import { formatVerdict, plural } from "../lib/format";
 import {
   activeStage,
   buildTranscript,
+  defaultExpanded,
   jumpTarget,
+  sessionFinished,
   type AgentItem,
   type AssistantItem,
   type StageGroupItem,
@@ -121,6 +124,7 @@ export function Transcript({
   jumpRef,
 }: TranscriptProps) {
   const session = state.current?.session ?? null;
+  const finished = sessionFinished(session);
   const items = useMemo(
     () => buildTranscript(state.events, fold, session),
     [state.events, fold, session],
@@ -150,9 +154,8 @@ export function Transcript({
 
   const isExpanded = useCallback(
     (item: StageGroupItem | AgentItem): boolean =>
-      overrides.get(item.id) ??
-      (item.type === "agent" || item.active || item.status === "error" || item.id === lastStageId),
-    [lastStageId, overrides],
+      overrides.get(item.id) ?? defaultExpanded(item, lastStageId, finished),
+    [finished, lastStageId, overrides],
   );
 
   const expandedIds = useMemo(() => {
@@ -176,11 +179,13 @@ export function Transcript({
       if (el) el.scrollTop = el.scrollHeight;
     };
     const timers = [0, 120, 400].map((delay) => window.setTimeout(pin, delay));
-    return () => timers.forEach((timer) => window.clearTimeout(timer));
+    return () => {
+      for (const timer of timers) window.clearTimeout(timer);
+    };
   }, [items.length, newCount]);
   const activeGroup = useMemo(() => activeStage(items), [items]);
   // Where the header chip goes: the live stage, or the live agent chain when
-  // the session has no stage ledger at all (an Explore conversation).
+  // the session has no stage ledger at all (a conversation).
   const jump = useMemo(() => jumpTarget(items), [items]);
 
   // Why the live chain waits (UI brief §3): a gate, a running process, or
@@ -317,6 +322,7 @@ export function Transcript({
               computeSeconds={computeSeconds}
               onOpenReport={onOpenReport}
               onRetry={onRetry}
+              downloadHref={state.currentId ? exportPath(state.currentId) : undefined}
             />
           );
         default:

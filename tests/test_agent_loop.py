@@ -6,7 +6,15 @@ from pathlib import Path
 from typing import Any
 
 from loom.agent.budget import Budget
-from loom.agent.loop import PROMPT_PREFIX, AgentStop, LoopState, ModelDecision, run_loop
+from loom.agent.loop import (
+    NO_PROGRESS_NUDGE,
+    PROMPT_PREFIX,
+    AgentStop,
+    LoopState,
+    ModelDecision,
+    ToolCallArgs,
+    run_loop,
+)
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolSpec
 from loom.agent.tools.files import WorkspaceFiles
 
@@ -145,6 +153,98 @@ def test_a_nudge_lets_a_stuck_loop_finish_with_an_answer(tmp_path: Path) -> None
     assert run.stop is AgentStop.FINAL
     assert run.final == "отчёт по собранному"
     assert any(item.startswith(PROMPT_PREFIX) for item in run.observations)
+
+
+def parallel_reads(*paths: str) -> ModelDecision:
+    """One model turn declaring a batch of read_file calls."""
+    calls = tuple(
+        ToolCallArgs(tool="read_file", arguments={"path": path}, tool_call_id=f"call_{index}")
+        for index, path in enumerate(paths)
+    )
+    first = calls[0]
+    return ModelDecision(
+        thought="read the batch",
+        tool=first.tool,
+        arguments=dict(first.arguments),
+        tool_call_id=first.tool_call_id,
+        tool_calls=calls,
+    )
+
+
+def test_one_turn_with_four_failed_parallel_calls_is_a_single_step(tmp_path: Path) -> None:
+    """The idle ladder counts steps, not calls (docs/agent-auto.md §9)."""
+    decide = scripted(
+        [
+            parallel_reads("missing1.txt", "missing2.txt", "missing3.txt", "missing4.txt"),
+            ModelDecision(thought="итог", final="данных нет"),
+        ]
+    )
+
+    run = run_loop(decide=decide, registry=make_registry(tmp_path), budget=Budget(max_steps=10))
+
+    assert run.stop is AgentStop.FINAL
+    assert run.steps == 2
+    assert not any(NO_PROGRESS_NUDGE in item for item in run.observations)
+
+
+def test_a_mixed_batch_with_one_fresh_result_is_not_an_idle_step(tmp_path: Path) -> None:
+    """One successful call re-arms the ladder; its failed siblings are one step."""
+    for index in range(4):
+        (tmp_path / f"ok{index}.txt").write_text(f"content {index}", encoding="utf-8")
+    turns = [
+        parallel_reads(
+            f"ok{index}.txt",
+            f"missing{index}-a.txt",
+            f"missing{index}-b.txt",
+            f"missing{index}-c.txt",
+        )
+        for index in range(4)
+    ]
+    decide = scripted([*turns, ModelDecision(thought="итог", final="ok")])
+
+    run = run_loop(decide=decide, registry=make_registry(tmp_path), budget=Budget(max_steps=10))
+
+    assert run.stop is AgentStop.FINAL
+    assert run.steps == 5
+    assert not any(NO_PROGRESS_NUDGE in item for item in run.observations)
+
+
+def test_three_idle_steps_nudge_and_do_not_halt(tmp_path: Path) -> None:
+    idle_turns = [
+        ModelDecision(thought="read", tool="read_file", arguments={"path": f"missing{index}.txt"})
+        for index in range(3)
+    ]
+    decide = scripted([*idle_turns, ModelDecision(thought="итог", final="по собранному")])
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=10),
+        no_progress_window=3,
+    )
+
+    assert run.stop is AgentStop.FINAL
+    assert run.final == "по собранному"
+    assert any(NO_PROGRESS_NUDGE in item for item in run.observations)
+
+
+def test_four_idle_steps_halt_with_the_step_count_in_the_reason(tmp_path: Path) -> None:
+    decide = evolving(
+        lambda step: ModelDecision(
+            thought="read", tool="read_file", arguments={"path": f"missing{step}.txt"}
+        )
+    )
+
+    run = run_loop(
+        decide=decide,
+        registry=make_registry(tmp_path),
+        budget=Budget(max_steps=20),
+        no_progress_window=3,
+    )
+
+    assert run.stop is AgentStop.NO_PROGRESS
+    assert run.steps == 4
+    assert run.reason == "4 steps in a row produced no new artifacts"
 
 
 def test_cost_is_charged_and_checked_before_the_next_call(tmp_path: Path) -> None:

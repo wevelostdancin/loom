@@ -54,7 +54,7 @@ function resolveVar(name, theme, depth = 0) {
 
 function parseColor(value) {
   const text = value.trim();
-  let match = /^#([0-9a-f]{3,8})$/i.exec(text);
+  const match = /^#([0-9a-f]{3,8})$/i.exec(text);
   if (!match) throw new Error(`unsupported colour: ${value}`);
   let hex = match[1];
   if (hex.length === 3) hex = [...hex].map((part) => part + part).join("");

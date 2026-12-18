@@ -87,6 +87,25 @@ export function formatArguments(args: Record<string, unknown> | null): string {
   return parts.join(" · ");
 }
 
+/**
+ * A delegated run's structured result, as the `agent_step` event carries it
+ * (R2-B1). The event only ever holds these facts, never the child's traffic.
+ */
+export interface DelegateFacts {
+  /** The id a later `delegate(continue_id=…)` names; null in a legacy event. */
+  delegateId: string | null;
+  /** recon / research / critic — the envelope the child ran in. */
+  mode: string | null;
+  /** Steps the child took; null when the event predates the fact. */
+  steps: number | null;
+  /** The transcript was saved, so the id can actually be continued. */
+  resumable: boolean | null;
+  /** The child was cut off: its evidence is incomplete, not an answer. */
+  partial: boolean;
+  /** Why the child stopped (final, budget, loop, …). */
+  stop: string | null;
+}
+
 /** One tool call of the agent chain, with why it ran and what came back. */
 export interface AgentStep {
   type: "agent-step";
@@ -108,6 +127,8 @@ export interface AgentStep {
   observation: string;
   /** Workspace-relative files the call produced (a plot is one of them). */
   artifacts: string[];
+  /** The subagent card's facts; null for every ordinary tool call. */
+  delegate: DelegateFacts | null;
   status: ToolStatus;
   statusLabel: string;
 }
@@ -252,6 +273,29 @@ const TERMINAL: ReadonlySet<SessionStatus> = new Set<SessionStatus>([
   "refused",
 ]);
 
+/**
+ * The authoritative session status decides whether the run is over.
+ *
+ * A `done` frame in the replay window is not enough: a resumed/goal session
+ * keeps its old done frame while the server reports it running again (T5).
+ */
+export function sessionFinished(session: TranscriptSession | null): boolean {
+  return TERMINAL.has(session?.status ?? "running");
+}
+
+/**
+ * Whether a chain or stage opens by default. The view layers a manual toggle
+ * on top; completed chains (including the last one of a finished session)
+ * stay collapsed so a log reads as history, not as a live run (T1/T2).
+ */
+export function defaultExpanded(
+  item: StageGroupItem | AgentItem,
+  lastId: string | null,
+  finished: boolean,
+): boolean {
+  return item.active || item.status === "error" || (!finished && item.id === lastId);
+}
+
 /** Events that belong to a step already on screen and must not end its chain. */
 const CHAIN_NEUTRAL: ReadonlySet<string> = new Set(["pipeline_progress", "tool_started"]);
 
@@ -292,7 +336,7 @@ function clockOf(iso: string | null | undefined): string | null {
   return clock ? clock : null;
 }
 
-/** Human label of one journal event; exported for the Explore journal pane. */
+/** Human label of one journal event; exported for the journal pane. */
 export function stepLabel(event: SessionEvent): string | null {
   const payload = event.payload ?? {};
   switch (event.kind) {
@@ -308,10 +352,11 @@ export function stepLabel(event: SessionEvent): string | null {
       return `Самолечение · ${str(payload.strategy) ?? str(payload.reason) ?? "зарегистрировано"}`;
     case "hitl_pending":
       return `Запрос решения · ${str(payload.type) ?? "?"}`;
+    case "hitl_resolved":
+      return `Решение · ${str(payload.decision) ?? "принято"}`;
     case "corpus_summary":
-      // §8.4: the closing summary is what the session fixed in the corpus (or
-      // the explicit "не удалось зафиксировать" line).
-      return str(payload.text) ?? "сводка вложений недоступна";
+      // A legacy journal row of the removed Explore layer stays readable.
+      return str(payload.text) ?? "Сводка сессии";
     case "error":
       return `Ошибка · ${str(payload.error) ?? str(payload.exit_code) ?? "?"}`;
     case "warning":
@@ -346,8 +391,6 @@ function stepStatus(event: SessionEvent): ToolStatus {
       return "warn";
     case "hitl_pending":
       return "waiting";
-    case "corpus_summary":
-      return "info";
     case "recovery_started":
     case "recovery_adopted":
     case "recovery_resumed":
@@ -426,6 +469,7 @@ function newAgentStep(event: SessionEvent, key: string, tool: string): AgentStep
     arguments: args,
     observation,
     artifacts,
+    delegate: readDelegate(payload),
     status,
     statusLabel: TOOL_STATUS_LABEL[status],
   };
@@ -436,6 +480,29 @@ function readArguments(payload: Record<string, unknown>): Record<string, unknown
   return payload.arguments && typeof payload.arguments === "object"
     ? (payload.arguments as Record<string, unknown>)
     : null;
+}
+
+/**
+ * The subagent facts of an `agent_step` result, or null for an ordinary call.
+ *
+ * The session publishes `delegate` only for a delegated run (R2-B1): a legacy
+ * event, or a payload with neither a mode nor an id, is not a subagent card.
+ */
+function readDelegate(payload: Record<string, unknown>): DelegateFacts | null {
+  const raw = payload.delegate;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const mode = str(record.mode);
+  const delegateId = str(record.delegate_id);
+  if (mode === null && delegateId === null) return null;
+  return {
+    delegateId,
+    mode,
+    steps: num(record.steps),
+    resumable: typeof record.resumable === "boolean" ? record.resumable : null,
+    partial: record.partial === true,
+    stop: str(record.stop),
+  };
 }
 
 function readArtifacts(payload: Record<string, unknown>): string[] {
@@ -466,6 +533,7 @@ function newStartedStep(event: SessionEvent, key: string, tool: string): AgentSt
     arguments: args,
     observation: "",
     artifacts: [],
+    delegate: null,
     status: "running",
     statusLabel: TOOL_STATUS_LABEL.running,
   };
@@ -488,6 +556,8 @@ function settleStep(step: AgentStep, event: SessionEvent, payload: Record<string
     step.arguments = args;
     step.args = formatArguments(args);
   }
+  const delegate = readDelegate(payload);
+  if (delegate) step.delegate = delegate;
   step.status = str(payload.outcome) === "error" ? "error" : "done";
   step.statusLabel = TOOL_STATUS_LABEL[step.status];
   const start = parseTime(step.at);
@@ -555,25 +625,64 @@ function graphLabel(fold: FoldResult, node: string | null, fallback: string): st
 }
 
 /**
+ * The gate events a later `hitl_resolved` already answered.
+ *
+ * The render loop learns this too, but only while drawing: the live gate has to
+ * be told apart from the answered ones before any row is built.
+ */
+function answeredGateKeys(events: readonly SessionEvent[]): Set<string> {
+  const answered = new Set<string>();
+  let open: string | null = null;
+  events.forEach((event, index) => {
+    if (event.kind === "hitl_pending") {
+      open = seqKeyOf(event, index);
+    } else if (event.kind === "hitl_resolved" && open !== null) {
+      answered.add(open);
+      open = null;
+    }
+  });
+  return answered;
+}
+
+/**
  * The journal event that produced the current pending gate, if any.
  *
  * The gate from the server snapshot wins; the matching `hitl_pending` event is
  * only used to place the card in the timeline. Resolved gates keep their event
  * row, so the transcript still reads chronologically.
+ *
+ * A gate of the pending type is not necessarily the pending one: the replay
+ * window is bounded (ten pages of 500 events), so the snapshot may name a gate
+ * that was never loaded while an older gate of the same type is in the window.
+ * An answered gate, or one the snapshot row postdates, is history — matching by
+ * type alone put a dead card in the middle of the timeline and dropped the
+ * card the human had to act on.
  */
-function activeGateKey(events: readonly SessionEvent[], pending: Pending | null): string | null {
+function activeGateKey(
+  events: readonly SessionEvent[],
+  pending: Pending | null,
+  answered: ReadonlySet<string>,
+): string | null {
   if (!pending) return null;
-  const pendingTime = parseTime(pending.created_at);
-  let found: string | null = null;
-  events.forEach((event, index) => {
-    if (event.kind !== "hitl_pending") return;
+  // The snapshot does not carry the journal seq, and its created_at is a
+  // separate clock read from the event timestamp: matching by time was a
+  // millisecond race that could render the active gate twice. The last gate of
+  // the pending type is the candidate; the checks below tell whether it can be
+  // the pending one at all.
+  const pendingAt = parseTime(pending.created_at);
+  let found: { key: string; at: number | null } | null = null;
+  for (const [index, event] of events.entries()) {
+    if (event.kind !== "hitl_pending") continue;
     const payload = event.payload ?? {};
-    if (str(payload.type) !== pending.type) return;
-    const eventTime = parseTime(event.created_at);
-    if (pendingTime != null && eventTime != null && pendingTime !== eventTime) return;
-    found = seqKeyOf(event, index);
-  });
-  return found;
+    if (str(payload.type) !== pending.type) continue;
+    found = { key: seqKeyOf(event, index), at: parseTime(event.created_at) };
+  }
+  if (found === null) return null;
+  if (answered.has(found.key)) return null;
+  // The pending row is written before its event is published, so a row newer
+  // than the event cannot belong to it: it is a later gate of the same type.
+  if (pendingAt !== null && found.at !== null && pendingAt > found.at) return null;
+  return found.key;
 }
 
 function completionStatus(
@@ -590,7 +699,9 @@ function completionStatus(
     if (doneStatus === "cancelled") return "cancelled";
     if (doneStatus === "refused") return "refused";
     if (doneStatus === "failed" || fold.error) return "failed";
-    return "done";
+    // A plain done frame cannot end a session the authoritative snapshot still
+    // reports as running/paused — that is a resumed run, not a completion.
+    return null;
   }
   return null;
 }
@@ -660,7 +771,12 @@ export function buildTranscript(
   const builder: Builder = { blocks: [], points: [], seen: new Set<string>() };
   const task = str(session?.task_text);
   const items: TranscriptItem[] = [];
-  const gateKey = activeGateKey(events, fold.pending);
+  // Authoritative status, never the journal's done frame (T5).
+  const finished = sessionFinished(session);
+  // Only an explicit live snapshot hides a journal verdict. While the session
+  // summary is still loading (null), the journal is all we have to show.
+  const authoritativeLive = session !== null && !TERMINAL.has(session.status);
+  const gateKey = activeGateKey(events, fold.pending, answeredGateKeys(events));
   const tailTime = parseTime(session?.updated_at);
   let open: StageGroupItem | null = null;
   let openAgent: AgentItem | null = null;
@@ -672,6 +788,11 @@ export function buildTranscript(
   // The last assistant message, so every call of its batch drops the echoed
   // commentary instead of only the first one (whose row precedes the rest).
   let lastAssistantText: string | null = null;
+  // Gates that received a hitl_resolved: their row is a record, not a question.
+  const resolvedGates = new Set<string>();
+  // The journal echo of the initial task (legacy journals) has no source
+  // marker; a real operator turn always carries one and must stay visible even
+  // when it repeats the task text.
 
   for (const [index, event] of events.entries()) {
     const key = seqKeyOf(event, index);
@@ -768,7 +889,7 @@ export function buildTranscript(
         // so a journal echo of it would be the same message twice.
         const text = str(payload.text);
         if (!text) break;
-        if (task && text === task) break;
+        if (task && text === task && payload.source !== "operator") break;
         open = null;
         openAgent = null;
         const turn: UserTurnItem = {
@@ -883,15 +1004,19 @@ export function buildTranscript(
         }
         break;
       }
-      case "corpus_summary": {
-        // §8.4: the closing attachment summary is its own block, so the
-        // operator sees what the session fixed even when nothing else ran.
-        open = null;
-        const summary = makeGroup(`summary:${key}`, "Итог сессии", null, key);
-        summary.status = "info";
-        summary.steps.push(newStep(event, key));
-        builder.blocks.push(summary);
-        builder.points.push({ time, step: summary.steps[0] ?? null, block: summary });
+      case "hitl_resolved": {
+        // The gate card is gone from the live fold; the timeline keeps the
+        // decision as a settled row instead of a card that waits forever.
+        const resolved = [...builder.blocks]
+          .reverse()
+          .find((block): block is StageGroupItem =>
+            block.type === "stage" ? block.key.startsWith("gate:") : false,
+          );
+        if (resolved) {
+          resolvedGates.add(resolved.key);
+          resolved.steps.push(newStep(event, key));
+          builder.points.push({ time, step: resolved.steps.at(-1) ?? null, block: resolved });
+        }
         break;
       }
       case "profile_report": {
@@ -919,15 +1044,19 @@ export function buildTranscript(
       case "verdict": {
         open = null;
         verdictText = str(payload.verdict) ?? "unknown";
-        const verdict: VerdictItem = {
-          type: "verdict",
-          id: `verdict-${key}`,
-          verdict: verdictText,
-          interventions: num(payload.interventions_count),
-          clock: clockOf(event.created_at),
-        };
-        builder.blocks.push(verdict);
-        builder.points.push({ time, step: null, block: verdict });
+        // A verdict is the conclusion of a finished run: a still-running
+        // session keeps its journal row out of the visible log (T5).
+        if (!authoritativeLive) {
+          const verdict: VerdictItem = {
+            type: "verdict",
+            id: `verdict-${key}`,
+            verdict: verdictText,
+            interventions: num(payload.interventions_count),
+            clock: clockOf(event.created_at),
+          };
+          builder.blocks.push(verdict);
+          builder.points.push({ time, step: null, block: verdict });
+        }
         break;
       }
       case "error": {
@@ -979,7 +1108,6 @@ export function buildTranscript(
 
   const lastStage = [...builder.blocks].reverse().find((block) => block.type === "stage");
   const lastAgent = [...builder.blocks].reverse().find((block) => block.type === "agent");
-  const finished = TERMINAL.has(session?.status ?? "running") || doneEvent !== null;
 
   for (const block of builder.blocks) {
     if (block.type === "agent") {
@@ -1023,7 +1151,10 @@ export function buildTranscript(
     if (error) {
       block.status = "error";
     } else if (block.key.startsWith("gate:")) {
-      block.status = "waiting";
+      // A gate is resolved when its event says so, or when the authoritative
+      // snapshot says no gate is pending at all (older journals, paths that
+      // cleared the row without publishing hitl_resolved).
+      block.status = resolvedGates.has(block.key) || fold.pending === null ? "done" : "waiting";
     } else if (block.key.startsWith("intervention:") || block.key.startsWith("warning:")) {
       block.status = "warn";
     } else if (block.key.startsWith("recovery:")) {
@@ -1110,7 +1241,7 @@ export function activeStage(items: readonly TranscriptItem[]): StageGroupItem | 
 
 /**
  * Where the header's "Сейчас" chip jumps: the live stage group, or — in a
- * session that has no stage ledger at all (an Explore conversation) — the
+ * session that has no stage ledger at all (a conversation) — the
  * live agent chain. Without the fallback the chip does nothing there.
  */
 export function jumpTarget(items: readonly TranscriptItem[]): StageGroupItem | AgentItem | null {

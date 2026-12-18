@@ -4,7 +4,7 @@ import { useMediaQuery } from "../lib/useMediaQuery";
 import { MODE_LABEL, modeOf } from "../lib/mode";
 
 import { api } from "../api/client";
-import type { ArtifactItem, SessionEvent, UploadItem, VerdictMetric } from "../api/types";
+import type { ArtifactItem, UploadItem, VerdictMetric } from "../api/types";
 import type { FoldResult } from "../lib/events";
 import { formatBytes } from "../lib/format";
 import type { AppState } from "../store/appStore";
@@ -20,130 +20,14 @@ import { UPLOADS_CHANGED_EVENT } from "./UploadZone";
 
 import "./inspectorPanel.css";
 
-type InspectorTab = "plan" | "files" | "skills" | "metrics" | "report";
+type InspectorTab = "files" | "skills" | "metrics" | "report";
 
 const TABS: { key: InspectorTab; label: string }[] = [
-  { key: "plan", label: "План" },
   { key: "files", label: "Файлы" },
   { key: "skills", label: "Скиллы" },
   { key: "metrics", label: "Метрики" },
   { key: "report", label: "Отчёт" },
 ];
-
-interface StepRow {
-  seq: number;
-  label: string;
-  tone: string;
-}
-
-/** The last journal steps, newest last: the plan as it actually ran. */
-function recentSteps(events: readonly SessionEvent[]): StepRow[] {
-  const rows: StepRow[] = [];
-  for (const event of events) {
-    if (event.kind !== "agent_step" && event.kind !== "stage") continue;
-    const payload = event.payload ?? {};
-    const tool = typeof payload.tool === "string" ? payload.tool : "";
-    const node = typeof payload.node === "string" ? payload.node : "";
-    const outcome = typeof payload.outcome === "string" ? payload.outcome : "";
-    rows.push({
-      seq: event.seq,
-      label: tool || node || event.kind,
-      tone: outcome === "error" ? "err" : outcome === "ok" ? "ok" : "run",
-    });
-  }
-  return rows.slice(-14);
-}
-
-/** The status a screen reader must hear: the dot alone carries no meaning. */
-const PLAN_STATUS_WORD: Record<string, string> = {
-  done: "готово",
-  error: "ошибка",
-  running: "идёт",
-  skipped: "пропущен",
-  idle: "не запускался",
-};
-
-/** Node status of a compiled plan step -> the tone the dot understands. */
-function planTone(status: string): string {
-  if (status === "done") return "ok";
-  if (status === "error") return "err";
-  if (status === "running") return "run";
-  // A skipped step is not "never started": it gets its own muted tone.
-  if (status === "skipped") return "skip";
-  return "idle";
-}
-
-function PlanTab({ fold, events }: { fold: FoldResult; events: readonly SessionEvent[] }) {
-  const steps = recentSteps(events);
-  const percent = fold.chain?.percent ?? fold.progress ?? null;
-  return (
-    <div className="inspector-section">
-      {fold.chain ? (
-        <div className="inspector-plan">
-          <div className="inspector-plan-head">
-            <span className="inspector-plan-label">План</span>
-            <span className="inspector-plan-meta mono">
-              {fold.chain.completed ?? 0}/{fold.chain.total ?? "?"}
-            </span>
-          </div>
-          <div
-            className="inspector-plan-bar"
-            role="progressbar"
-            aria-label="Прогресс плана"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={percent ?? undefined}
-            aria-valuetext={percent == null ? "прогресс неизвестен" : `${percent}%`}
-          >
-            <span style={{ width: percent == null ? "100%" : `${percent}%` }} />
-          </div>
-          {fold.chain.step ? <p className="inspector-plan-step">{fold.chain.step}</p> : null}
-        </div>
-      ) : null}
-      {fold.plan && fold.plan.length > 0 ? (
-        <div className="inspector-plan-macro">
-          <p className="inspector-plan-label">План · {fold.plan.length} шагов</p>
-          <ul className="inspector-steps">
-            {fold.plan.map((step) => (
-              <li
-                className="inspector-step"
-                key={step.id}
-                data-tone={planTone(step.status)}
-                // The dependency list is the one field a row cannot show:
-                // it is what explains why a step is still idle.
-                title={step.needs.length > 0 ? `зависит от: ${step.needs.join(", ")}` : undefined}
-              >
-                <span className="status-dot" aria-hidden="true" />
-                <span className="inspector-step-label">{step.pipeline || step.id}</span>
-                <span className="sr-only">{PLAN_STATUS_WORD[step.status] ?? step.status}</span>
-                <span className="inspector-step-meta mono">{step.id}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
-      {steps.length === 0 ? (
-        fold.plan && fold.plan.length > 0 ? null : (
-          <p className="inspector-empty">Шагов пока нет.</p>
-        )
-      ) : (
-        <>
-          {fold.plan && fold.plan.length > 0 ? (
-            <p className="inspector-plan-label">Агент · последние шаги</p>
-          ) : null}
-          <ul className="inspector-steps">
-            {steps.map((step) => (
-              <li className="inspector-step" key={step.seq} data-tone={step.tone}>
-                <span className="status-dot" aria-hidden="true" />
-                <span className="inspector-step-label">{step.label}</span>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-    </div>
-  );
-}
 
 /**
  * Three significant digits, shared by the value and its threshold.
@@ -463,7 +347,7 @@ function FilesTab({
 }
 
 /**
- * The session inspector: the plan, the artifacts, the metrics and the report
+ * The session inspector: the files, the artifacts, the metrics and the report
  * one click away, next to the transcript rather than replacing it.
  */
 export function InspectorPanel({
@@ -475,7 +359,7 @@ export function InspectorPanel({
   fold: FoldResult;
   onOpenReport: () => void;
 }) {
-  const [tab, setTab] = useState<InspectorTab>("plan");
+  const [tab, setTab] = useState<InspectorTab>("files");
   // Below 1100px the inspector used to be display:none, which silently took
   // the artifacts (RO-Crate, trace, report) away from the researcher. It is a
   // drawer there instead: reachable, closable, and never a dead end.
@@ -501,7 +385,7 @@ export function InspectorPanel({
   // A conversation has no report: the tab would be a dead end (the header
   // drops the same tab for the same reason).
   const tabs = fold.analysis === false ? TABS.filter((item) => item.key !== "report") : TABS;
-  const activeTab = tabs.some((item) => item.key === tab) ? tab : "plan";
+  const activeTab = tabs.some((item) => item.key === tab) ? tab : "files";
 
   // The drawer covers the page: the keyboard must move into it, or Tab walks
   // the content hidden behind the backdrop.
@@ -586,7 +470,6 @@ export function InspectorPanel({
           id="inspector-panel"
           aria-labelledby={`inspector-tab-${activeTab}`}
         >
-          {activeTab === "plan" ? <PlanTab fold={fold} events={state.events} /> : null}
           {activeTab === "files" ? (
             <FilesTab sessionId={state.currentId} artifacts={state.artifacts} />
           ) : null}

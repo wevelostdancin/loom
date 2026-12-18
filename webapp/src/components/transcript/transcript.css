@@ -1251,6 +1251,42 @@
   line-height: 16px;
 }
 
+/* A session-wide grant outlives this gate, so it gets its own explicit
+ * confirmation block with the consequences spelled out. */
+.tx-hitl-confirm {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--loom-border-3);
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l2);
+}
+
+.tx-hitl-confirm h3 {
+  margin: 0;
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-ui);
+  line-height: var(--loom-lh-ui);
+}
+
+.tx-hitl-confirm p {
+  margin: 0;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+}
+
+.tx-hitl-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tx-hitl-confirm-actions .tx-btn {
+  min-height: var(--loom-touch);
+}
+
 /* ---------------------------------------------------- process card */
 
 .tx-proc {
@@ -2105,6 +2141,99 @@
   font-family: var(--loom-font-code);
   font-size: var(--loom-fs-micro);
   line-height: var(--loom-lh-micro);
+}
+
+/* ---- a delegated run ------------------------------------------------
+ * A subagent is a card, not a tool slug (R2-B2): the envelope it ran in, the
+ * task from its beginning, the child's step count, a partial stop and the id a
+ * continuation names. The answer itself stays below, as the step's outcome. */
+
+.tx-delegate {
+  display: grid;
+  gap: 4px;
+  margin: 2px 0;
+  padding: 6px 8px;
+  border: var(--loom-hairline) solid var(--loom-border-2);
+  border-radius: var(--loom-r-sm);
+  background: var(--loom-bg-l1);
+}
+
+.tx-delegate[data-tone="error"] {
+  border-color: var(--loom-error);
+}
+
+.tx-delegate-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  min-height: 20px;
+}
+
+.tx-delegate-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--loom-label-3);
+}
+
+.tx-delegate-title {
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-ui);
+  font-weight: 500;
+}
+
+.tx-delegate-steps {
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-micro);
+}
+
+.tx-delegate-chip {
+  padding: 1px 6px;
+  border-radius: var(--loom-r-xs);
+  background: var(--loom-warn-weak);
+  color: var(--loom-warn-text);
+  font-size: var(--loom-fs-micro);
+  white-space: nowrap;
+}
+
+.tx-delegate-chip[data-tone="error"] {
+  background: var(--loom-error-weak);
+  color: var(--loom-error-text);
+}
+
+/* The head of the task is what the child was asked; the clamp cuts the tail. */
+.tx-delegate-task {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-caption);
+  line-height: var(--loom-lh-caption);
+  overflow-wrap: anywhere;
+}
+
+.tx-delegate-id {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  min-width: 0;
+  margin: 0;
+  color: var(--loom-label-3);
+  font-size: var(--loom-fs-micro);
+}
+
+.tx-delegate-id-label {
+  flex: none;
+}
+
+.tx-delegate-id-code {
+  overflow: hidden;
+  color: var(--loom-label-2);
+  font-family: var(--loom-font-code);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ------------------------------------------------------- speaking */

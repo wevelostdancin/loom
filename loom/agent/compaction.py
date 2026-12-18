@@ -24,6 +24,7 @@ from typing import Any
 
 from loom.agent.output import PINNED_TOOLS, json_preview, text_preview
 from loom.agent.transcript import ASSISTANT, TOOL, USER, TranscriptEntry
+from loom.llm.cost import estimate_text_tokens
 
 __all__ = [
     "COMPACTION_PREFIX",
@@ -44,14 +45,6 @@ COMPACTION_PREFIX = "[[compaction]] "
 #: Deliberately distinct from COMPACTION_PREFIX: parse_marker must never mistake
 #: a summary turn for a marker row.
 SUMMARY_PREFIX = "[[compaction-summary]] "
-#: Characters per token for Latin text. The cost accounting in loom.llm.cost
-#: still uses a flat chars/4, so the two estimates disagree on non-Latin text:
-#: compaction is the conservative one (it fires earlier, never later).
-CHARS_PER_TOKEN = 4
-#: Characters per token for non-Latin text. Cyrillic and CJK tokenize far denser
-#: than English, so a flat /4 under-counts the prompt by roughly 2x: compaction
-#: then fires only after the window is already full.
-CHARS_PER_TOKEN_NON_LATIN = 2
 #: Messages kept verbatim at the start of the view (system prompt + task + the
 #: first assistant turn).
 HEAD_MESSAGES = 3
@@ -248,27 +241,13 @@ def provider_view(
     return view
 
 
-def _text_tokens(text: str) -> float:
-    """Rough token count that does not under-count non-Latin scripts.
-
-    A flat chars/4 assumes English-like BPE. Cyrillic and CJK sit closer to
-    two characters per token, so the non-ASCII share is priced at the denser
-    rate instead of being folded into the Latin estimate.
-    """
-    if not text:
-        return 0.0
-    non_ascii = sum(1 for char in text if ord(char) > 127)
-    latin = len(text) - non_ascii
-    return latin / CHARS_PER_TOKEN + non_ascii / CHARS_PER_TOKEN_NON_LATIN
-
-
 def estimate_tokens(entries: Sequence[TranscriptEntry]) -> int:
     """Rough token estimate: characters / 4 for Latin, / 2 for the rest."""
     total = 0.0
     for entry in entries:
-        total += _text_tokens(entry.content)
+        total += estimate_text_tokens(entry.content)
         for call in entry.tool_calls:
-            total += _text_tokens(json.dumps(call, ensure_ascii=False, default=str))
+            total += estimate_text_tokens(json.dumps(call, ensure_ascii=False, default=str))
     return max(1, int(total))
 
 

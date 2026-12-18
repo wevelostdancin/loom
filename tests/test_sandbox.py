@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from loom.core import sandbox_worker
 from loom.core.execution import ExecutionContext, execute, run_python_repl
 from loom.core.sandbox import (
     SandboxedPython,
@@ -22,6 +23,9 @@ def _context(tmp_path: Path, *, read_root: Path | None = None) -> ExecutionConte
             workspace=tmp_path / "workspace",
         )
     )
+
+
+pytestmark = pytest.mark.slow
 
 
 def test_read_outside_allowed_roots_is_denied(tmp_path: Path) -> None:
@@ -59,6 +63,70 @@ def test_secret_files_are_never_readable(tmp_path: Path) -> None:
     assert result.exit_code == 1
     assert "secret path" in result.error
     assert "LOOM_API_TOKEN" not in result.output
+
+
+def test_auth_file_and_database_are_never_readable_even_with_a_broad_read_root(
+    tmp_path: Path,
+) -> None:
+    """S15: a wide data root must not expose auth.json or *.db, whatever its name."""
+    home = tmp_path / "home"
+    home.mkdir()
+    auth = home / "auth.json"
+    auth.write_text('{"hash": "AUTHS3CRET"}', encoding="utf-8")
+    db = home / "loom.db"
+    db.write_bytes(b"DBS3CRET")
+    context = _context(tmp_path, read_root=home)
+
+    for secret, canary in ((auth, "AUTHS3CRET"), (db, "DBS3CRET")):
+        result = execute(f"print(open({str(secret)!r}, 'rb').read())", context=context)
+        assert result.exit_code == 1
+        assert "secret path" in (result.error or "")
+        assert canary not in result.output
+
+
+def test_secret_directories_are_denied_even_under_a_read_root(tmp_path: Path) -> None:
+    """S15: $HOME-style key directories stay unreadable through a broad root."""
+    home = tmp_path / "home"
+    home.mkdir()
+    relatives = (".ssh/id_ed25519", ".gnupg/pubring.kbx", ".aws/credentials")
+    for relative in relatives:
+        target = home / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("KEYSECRET", encoding="utf-8")
+
+    policy = sandbox_worker._Policy(
+        {"workspace": str(tmp_path / "workspace"), "read_roots": [str(home)], "write_roots": []}
+    )
+    for relative in relatives:
+        with pytest.raises(PermissionError, match="secret path"):
+            policy.check_path(str(home / relative), write=False)
+
+
+def test_home_directory_is_never_a_sandbox_read_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S15: $HOME itself is not silently promoted to a data read root."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    policy = SandboxPolicy(read_roots=(home,), workspace=tmp_path / "workspace")
+
+    assert home.resolve() not in policy.resolved_read_roots()
+
+
+def test_native_on_without_an_os_boundary_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S17: the unsafe operator escape hatch must be loud, not silent."""
+    monkeypatch.delenv("LOOM_SANDBOX_NATIVE", raising=False)
+    monkeypatch.delenv("LOOM_SANDBOX_OS_WRAPPER", raising=False)
+
+    with pytest.warns(UserWarning, match="LOOM_SANDBOX_NATIVE=on"):
+        # The real operator path is the config spelling via sandbox_policy_for.
+        policy = sandbox_policy_for(native="on", workspace=tmp_path / "workspace")
+
+    # Documented opt-in: the behaviour stays the operator's decision.
+    assert policy.native_isolated is True
 
 
 def test_write_outside_workspace_is_denied(tmp_path: Path) -> None:
@@ -186,3 +254,17 @@ def test_container_backend_without_docker_fails_closed(
     assert result.exit_code == 1
     assert "SANDBOX_UNAVAILABLE" in (result.error or "")
     assert "must-not-run" not in result.output
+
+
+# -- the sandbox is unconditional (Task #plan-19) ------------------------------
+
+
+def test_sandbox_policy_has_no_enabled_switch(tmp_path: Path) -> None:
+    policy = SandboxPolicy(workspace=tmp_path)
+
+    assert not hasattr(policy, "enabled")
+
+
+def test_sandbox_policy_for_has_no_enabled_parameter(tmp_path: Path) -> None:
+    with pytest.raises(TypeError, match="enabled"):
+        sandbox_policy_for(workspace=tmp_path / "workspace", enabled=False)

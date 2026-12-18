@@ -1,7 +1,7 @@
 """Shared FASTQ helpers for the local pipelines (python3 stdlib only).
 
 Both local pipelines run inside the platform image with no containers and no
-network: plain gzip + text parsing is enough for the synthetic demo and for
+network: plain gzip + text parsing is enough for the synthetic fixture and for
 any modest FASTQ folder.
 """
 

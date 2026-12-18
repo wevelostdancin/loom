@@ -8,17 +8,16 @@ threading and connection model is documented on SessionStore.
 from __future__ import annotations
 
 import contextlib
-import functools
 import json
 import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Concatenate, ParamSpec, TypeVar
+from typing import Any
 
 from loom.store.audit import (
     GENESIS_HASH,
@@ -40,12 +39,9 @@ from loom.store.schema import (
     _SCHEMA,
     _SEQUENCE_TABLES,
     _WAL_ATTEMPTS,
-    AGENT_MODES,
     COMPUTE_PROVIDER,
     FACT_KINDS,
-    HITL_PROFILE_FACT,
     MEMORY_KINDS,
-    MODE_HITL_PROFILES,
     NOTIFICATION_KINDS,
     SCHEMA_VERSION,
     SESSION_RUNTIMES,
@@ -57,41 +53,28 @@ from loom.store.schema import (
     _now,
 )
 
-__all__ = ["SessionStore"]
+__all__ = ["ALLOWED_TRANSITIONS", "TERMINAL_STATUSES", "SessionStore"]
 
 logger = logging.getLogger(__name__)
 
-_P = ParamSpec("_P")
-_R = TypeVar("_R")
+#: Lifecycle statuses a session never leaves: a cancel must not regress one of
+#: them (the conditional UPDATE in SessionStore.cancel_if_active), and recovery
+#: never re-drives one. One set, so the cancel paths, the queue and recovery
+#: cannot drift apart: refused used to be missing here while gc and recovery
+#: already treated it as terminal.
+TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled", "refused"})
 
-
-def _rollback_on_error(
-    method: Callable[Concatenate[SessionStore, _P], _R],
-) -> Callable[Concatenate[SessionStore, _P], _R]:
-    """Roll back a legacy write that raises, so the shared connection stays clean.
-
-    Legacy methods execute and commit without an explicit transaction. Without
-    this guard a caught IntegrityError/SQLITE_BUSY leaves an implicit
-    transaction open on the shared connection; the next write_transaction would
-    otherwise join it and never commit (a durability hole). The outer lock is
-    reentrant, so it is still held when the body unwinds and the rollback runs
-    without a window for another thread's transaction to be rolled back.
-    """
-
-    @functools.wraps(method)
-    def wrapper(self: SessionStore, *args: _P.args, **kwargs: _P.kwargs) -> _R:
-        with self._lock:
-            savepoint = self._enter_legacy_savepoint()
-            try:
-                result = method(self, *args, **kwargs)
-            except BaseException:
-                self._exit_legacy_savepoint(savepoint, rollback=True)
-                raise
-            else:
-                self._exit_legacy_savepoint(savepoint, rollback=False)
-                return result
-
-    return wrapper
+#: Legal outgoing transitions of a *live* session. A terminal status has no
+#: outgoing edge here: ``update_status`` never writes over one (B1/B6), and a
+#: follow-up/restart goes through ``restart_status`` instead so that an approve
+#: racing a cancel cannot revive the row. ``pending`` is deliberately open —
+#: callers (queue worker, tests, direct control) seed it into any live state.
+ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "pending": frozenset(SESSION_STATUSES),
+    "running": frozenset({"waiting_hitl", "paused", "done", "failed", "cancelled", "refused"}),
+    "waiting_hitl": frozenset({"running", "paused", "done", "failed", "cancelled", "refused"}),
+    "paused": frozenset({"running", "waiting_hitl", "done", "failed", "cancelled", "refused"}),
+}
 
 
 class SessionStore:
@@ -135,16 +118,17 @@ class SessionStore:
         # connection queued behind the lock.
         self._readers = threading.local()
         self._reader_pool: list[sqlite3.Connection] = []
+        #: Connections the pool no longer owns but a thread may still cache.
+        #: Their owner closes them on the next reader() call: sqlite3 objects
+        #: are thread-affine, so an evictor cannot do it safely.
+        self._retired: set[sqlite3.Connection] = set()
         self._reader_lock = threading.Lock()
         # Reentrant: dependent stores (PlanStore/RunLedger) compose their writes
         # through write_transaction/locked, which re-enter the same lock.
         self._lock = threading.RLock()
-        # Number of our own nested write_transaction blocks; 0 means any open
-        # implicit transaction belongs to a legacy writer and is not ours.
+        # Nesting depth of our own write_transaction blocks; 0 means no store
+        # transaction is open.
         self._tx_depth = 0
-        # Savepoints opened around legacy writes composed inside a transaction.
-        self._savepoints: list[str] = []
-        self._savepoint_seq = 0
         with self._lock:
             # WAL for file databases; silently a no-op ("memory") for :memory:.
             self._enable_wal()
@@ -206,14 +190,29 @@ class SessionStore:
         """
         existing = getattr(self._readers, "conn", None)
         if existing is not None:
-            return existing
+            with self._reader_lock:
+                dropped = existing in self._retired
+                self._retired.discard(existing)
+            if not dropped:
+                return existing
+            # The pool no longer owns this connection (evicted for a newer
+            # thread, or closed at shutdown). sqlite3 objects are thread-affine
+            # and closing one under a running query is not safe either, so the
+            # owner closes it here and opens a fresh one.
+            self._readers.conn = None
+            with suppress(sqlite3.Error):
+                existing.close()
         if self._path == ":memory:" or not self._wal:
             # Without WAL a reader takes the same lock the writer holds, so it
             # buys nothing and only adds a connection.
             return None
         try:
             uri = f"{Path(self._path).as_uri()}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+            # check_same_thread=False: close_readers() releases connections
+            # from the shutting-down thread. Only the owning thread uses it
+            # (the cache above is thread-local), and sqlite3 itself is built
+            # serialized, so the shared close is the only cross-thread call.
+            conn = sqlite3.connect(uri, uri=True, timeout=30.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only = ON")
         except (OSError, sqlite3.Error, ValueError):
@@ -224,9 +223,10 @@ class SessionStore:
             # Threads come and go (a StreamingResponse may run on a pooled
             # one): keep the newest few instead of one fd per thread ever seen.
             while len(self._reader_pool) > _MAX_READERS:
-                stale = self._reader_pool.pop(0)
-                with suppress(sqlite3.Error):
-                    stale.close()
+                # Retired, not closed: the evictor is another thread, and its
+                # close() would raise ProgrammingError while the owner keeps
+                # using (or caching) the connection.
+                self._retired.add(self._reader_pool.pop(0))
         return conn
 
     def close_readers(self) -> None:
@@ -236,7 +236,11 @@ class SessionStore:
         self._readers.conn = None
         with self._reader_lock:
             readers, self._reader_pool = self._reader_pool, []
-        for conn in readers:
+            # Retired rather than forgotten: another thread still caches its
+            # connection and must reopen instead of using the closed one.
+            self._retired.update(readers)
+            doomed = list(self._retired)
+        for conn in doomed:
             with suppress(sqlite3.Error):
                 conn.close()
 
@@ -303,10 +307,10 @@ class SessionStore:
         be rolled back and caught without discarding already-applied outer
         work; Task 4 composes freeze/verify/finish this way.
 
-        If the connection carries an implicit transaction this store did not
-        open (a legacy writer failed after an execute and its exception was
-        caught), that transaction is rolled back first: it must never be
-        committed by an unrelated later write.
+        A transaction left open by raw SQL on the shared connection is rolled
+        back first: callers outside this class (tests, migrations, operators)
+        still execute SQL directly, and committing their unowned work would be
+        a durability hole. No store write method can create such a transaction.
         """
         with self._lock:
             if self._tx_depth > 0:
@@ -341,60 +345,6 @@ class SessionStore:
             finally:
                 self._tx_depth = 0
 
-    def _commit(self) -> None:
-        """Commit a legacy write unless an enclosing write_transaction owns it.
-
-        Legacy writers keep their execute+commit shape, but composing one inside
-        write_transaction must not commit the outer block early.
-        """
-        if self._tx_depth > 0:
-            return
-        self._conn.commit()
-
-    def _rollback(self) -> None:
-        """Roll back the current unit of work, depth-aware.
-
-        Outside write_transaction this is a full transaction rollback. Inside
-        one it rolls back to the savepoint opened for the legacy call, so
-        earlier outer writes survive a caught legacy failure.
-        """
-        if self._tx_depth > 0:
-            if self._savepoints:
-                savepoint = self._savepoints[-1]
-                with contextlib.suppress(sqlite3.Error):
-                    self._conn.execute(f"ROLLBACK TO {savepoint}")
-            return
-        self._conn.rollback()
-
-    def _enter_legacy_savepoint(self) -> str | None:
-        """Open a savepoint for a legacy write composed inside a transaction."""
-        if self._tx_depth == 0:
-            return None
-        self._savepoint_seq += 1
-        savepoint = f"loom_legacy_sp_{self._savepoint_seq}"
-        self._conn.execute(f"SAVEPOINT {savepoint}")
-        self._savepoints.append(savepoint)
-        return savepoint
-
-    def _exit_legacy_savepoint(self, savepoint: str | None, *, rollback: bool) -> None:
-        """Release (or roll back and release) a legacy savepoint.
-
-        The body may already have rolled back to it via _rollback(); all
-        cleanup is idempotent and never touches an outer transaction.
-        """
-        if savepoint is None:
-            if self._tx_depth == 0 and self._conn.in_transaction:
-                self._conn.rollback()
-            return
-        with contextlib.suppress(sqlite3.Error):
-            if rollback:
-                self._conn.execute(f"ROLLBACK TO {savepoint}")
-            self._conn.execute(f"RELEASE {savepoint}")
-        if self._savepoints and self._savepoints[-1] == savepoint:
-            self._savepoints.pop()
-        elif savepoint in self._savepoints:
-            self._savepoints.remove(savepoint)
-
     def next_session_seq(self, session_id: str, table: SequenceTable) -> int:
         """Allocate the next per-session seq for an allowlisted journal table.
 
@@ -423,7 +373,6 @@ class SessionStore:
 
     # -- sessions -------------------------------------------------------------
 
-    @_rollback_on_error
     def create_session(
         self,
         session_id: str,
@@ -437,15 +386,13 @@ class SessionStore:
         data_dir: str | None = None,
         actor: str | None = None,
         pipeline_name: str | None = None,
-        agent_mode: str = "auto",
         runtime: str | None = "agent",
     ) -> None:
         """Insert a new session row with ``status='pending'``.
 
         ``mode`` is the pilot's trust contract: ``reproduce`` runs an explicit
         manifest and may carry an authoritative verdict; ``explore`` runs are
-        explicitly non-authoritative. ``agent_mode`` is the run mode the operator
-        picked (docs/agent-auto.md §4); it stays fixed for the session's life.
+        explicitly non-authoritative.
         ``runtime`` is written with the row, so recovery routes on the recorded
         marker instead of guessing (spec §4.2). None records "the creator did not
         declare one": the drive then stops for a human instead of choosing a path.
@@ -454,14 +401,13 @@ class SessionStore:
             raise ValueError(
                 f"invalid runtime {runtime!r}: expected one of {sorted(SESSION_RUNTIMES)}"
             )
-        run_mode = str(agent_mode or "").strip().lower()
         now = _now()
-        with self._lock:
-            self._conn.execute(
+        with self.write_transaction() as conn:
+            conn.execute(
                 "INSERT INTO sessions (session_id, batch_id, source, task_text,"
                 " analysis_yaml, manifest_dir, status, created_at, updated_at,"
-                " mode, data_dir, actor, pipeline_name, agent_mode, runtime)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " mode, data_dir, actor, pipeline_name, runtime)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     session_id,
                     batch_id,
@@ -476,11 +422,9 @@ class SessionStore:
                     data_dir,
                     actor,
                     pipeline_name,
-                    run_mode,
                     runtime,
                 ),
             )
-            self._commit()
 
     def get_session(self, session_id: str) -> dict | None:
         """Return the session row as a dict, or ``None`` if unknown."""
@@ -490,7 +434,6 @@ class SessionStore:
             ).fetchone()
         return dict(row) if row is not None else None
 
-    @_rollback_on_error
     def update_task(
         self, session_id: str, task_text: str | None = None, analysis_yaml: str | None = None
     ) -> None:
@@ -502,18 +445,16 @@ class SessionStore:
             ValueError: Unknown session.
 
         """
-        with self._lock:
-            cursor = self._conn.execute(
+        with self.write_transaction() as conn:
+            cursor = conn.execute(
                 "UPDATE sessions SET task_text = COALESCE(?, task_text),"
                 " analysis_yaml = COALESCE(?, analysis_yaml), updated_at = ?"
                 " WHERE session_id = ?",
                 (task_text, analysis_yaml, _now(), session_id),
             )
-            self._commit()
         if cursor.rowcount == 0:
             raise ValueError(f"unknown session: {session_id}")
 
-    @_rollback_on_error
     def claim_task_and_enqueue(
         self,
         session_id: str,
@@ -550,26 +491,23 @@ class SessionStore:
             ``False`` when it is unknown or was already dispatched.
 
         """
-        with self._lock:
-            cursor = self._conn.execute(
+        with self.write_transaction() as conn:
+            cursor = conn.execute(
                 "UPDATE sessions SET task_text = COALESCE(?, task_text),"
                 " analysis_yaml = COALESCE(?, analysis_yaml), updated_at = ?"
                 " WHERE session_id = ? AND status = 'pending'",
                 (task_text, analysis_yaml, _now(), session_id),
             )
             if cursor.rowcount == 0:
-                self._rollback()
                 return False
-            self._conn.execute(
+            conn.execute(
                 "INSERT INTO queue (session_id, priority, enqueued_at) VALUES (?, ?, ?)"
                 " ON CONFLICT(session_id) DO UPDATE SET priority = excluded.priority,"
                 " enqueued_at = excluded.enqueued_at",
                 (session_id, priority, _now()),
             )
-            self._commit()
         return True
 
-    @_rollback_on_error
     def create_batch_sessions(
         self,
         entries: list[tuple[str, str]],
@@ -587,66 +525,132 @@ class SessionStore:
         records the one runtime there is, exactly like create_session.
         """
         now = _now()
-        with self._lock:
-            try:
-                for index, (session_id, analysis_yaml) in enumerate(entries):
-                    self._conn.execute(
-                        "INSERT INTO sessions (session_id, batch_id, source, task_text,"
-                        " analysis_yaml, status, created_at, updated_at, mode, actor,"
-                        " pipeline_name, runtime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            session_id,
-                            batch_id,
-                            "batch",
-                            None,
-                            analysis_yaml,
-                            "pending",
-                            now,
-                            now,
-                            (modes[index] if modes else "explore"),
-                            actor,
-                            pipelines[index] if pipelines else None,
-                            "agent",
-                        ),
-                    )
-                    self._conn.execute(
-                        "INSERT INTO queue (session_id, priority, enqueued_at) VALUES (?, ?, ?)",
-                        (session_id, priority, now),
-                    )
-                self._commit()
-            except Exception:
-                self._rollback()
-                raise
+        with self.write_transaction() as conn:
+            for index, (session_id, analysis_yaml) in enumerate(entries):
+                conn.execute(
+                    "INSERT INTO sessions (session_id, batch_id, source, task_text,"
+                    " analysis_yaml, status, created_at, updated_at, mode, actor,"
+                    " pipeline_name, runtime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        session_id,
+                        batch_id,
+                        "batch",
+                        None,
+                        analysis_yaml,
+                        "pending",
+                        now,
+                        now,
+                        (modes[index] if modes else "explore"),
+                        actor,
+                        pipelines[index] if pipelines else None,
+                        "agent",
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO queue (session_id, priority, enqueued_at) VALUES (?, ?, ?)",
+                    (session_id, priority, now),
+                )
 
-    @_rollback_on_error
     def update_status(self, session_id: str, status: str) -> None:
-        """Set ``sessions.status`` (one of SESSION_STATUSES) and bump updated_at.
+        """Move ``sessions.status`` along :data:`ALLOWED_TRANSITIONS` (B1/B6).
+
+        The write is a CAS on the status read under the store lock: a terminal
+        status is sticky (it has no outgoing edge), an illegal transition is
+        ignored, and a concurrent writer that changed the row in between wins.
+        Silently ignoring a refused transition is deliberate — every caller
+        (finish, fail, approve…) is one branch of a race and must not turn
+        "another writer won" into an exception on its own thread. An explicit
+        follow-up uses :meth:`restart_status` instead.
 
         Raises:
             ValueError: If ``status`` is not an allowed lifecycle status.
+                Also for an unknown session, as before.
 
         """
         if status not in SESSION_STATUSES:
             raise ValueError(
                 f"invalid status {status!r}: expected one of {sorted(SESSION_STATUSES)}"
             )
-        with self._lock:
-            cursor = self._conn.execute(
-                "UPDATE sessions SET status = ?, updated_at = ? WHERE session_id = ?",
-                (status, _now(), session_id),
+        with self.write_transaction() as conn:
+            row = conn.execute(
+                "SELECT status FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"unknown session: {session_id}")
+            current = str(row["status"])
+            if current == status:
+                return
+            if current in TERMINAL_STATUSES or status not in ALLOWED_TRANSITIONS.get(
+                current, frozenset()
+            ):
+                logger.info("session %s: ignored transition %s -> %s", session_id, current, status)
+                return
+            conn.execute(
+                "UPDATE sessions SET status = ?, updated_at = ?"
+                " WHERE session_id = ? AND status = ?",
+                (status, _now(), session_id, current),
             )
-            self._commit()
-        if cursor.rowcount == 0:
-            raise ValueError(f"unknown session: {session_id}")
 
-    @_rollback_on_error
+    def transition_status(self, session_id: str, status: str, *, expected: str) -> bool:
+        """Compare-and-set ``expected -> status``; True only when this call won.
+
+        This is the durable claim the control plane needs: approve/cancel/finish
+        can read a status, do slow work, and only then try to move it. A second
+        caller that raced the transition gets ``False`` and must not drive.
+        Unlike :meth:`update_status` this does not consult the transition table
+        (the caller names both ends explicitly), but it still refuses to write
+        an invalid status and still uses the ``WHERE status = ?`` guard.
+        """
+        if status not in SESSION_STATUSES:
+            raise ValueError(
+                f"invalid status {status!r}: expected one of {sorted(SESSION_STATUSES)}"
+            )
+        with self.write_transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE sessions SET status = ?, updated_at = ?"
+                " WHERE session_id = ? AND status = ?",
+                (status, _now(), session_id, expected),
+            )
+        return cursor.rowcount > 0
+
+    def restart_status(self, session_id: str) -> str:
+        """CAS a terminal session back to ``running`` for an explicit follow-up.
+
+        ``update_status`` keeps terminal statuses sticky (B1/B6); a rewind or a
+        user follow-up is a *new turn*, not a transition of the old one, so it
+        goes through this method. It still fails against a concurrent writer:
+        the ``WHERE status = ?`` predicate is the same CAS as everywhere else.
+
+        Returns:
+            ``"running"`` when applied, or the status that won the race.
+
+        Raises:
+            ValueError: Unknown session.
+
+        """
+        with self.write_transaction() as conn:
+            row = conn.execute(
+                "SELECT status FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"unknown session: {session_id}")
+            current = str(row["status"])
+            if current not in TERMINAL_STATUSES:
+                return current
+            cursor = conn.execute(
+                "UPDATE sessions SET status = 'running', updated_at = ?"
+                " WHERE session_id = ? AND status = ?",
+                (_now(), session_id, current),
+            )
+        return "running" if cursor.rowcount > 0 else current
+
     def cancel_if_active(self, session_id: str) -> str:
         """Move a session to ``cancelled`` unless it is already terminal.
 
-        The conditional UPDATE is the claim: a session that reached
-        ``done``/``failed``/``cancelled`` between the caller's status read and
-        this write keeps its terminal status instead of being regressed to
-        ``cancelled`` by a cancel that raced the finish.
+        The conditional UPDATE is the claim: a session that reached a terminal
+        status (TERMINAL_STATUSES: ``done``/``failed``/``cancelled``/``refused``) between the caller's status
+        read and this write keeps it instead of being regressed to ``cancelled`` by
+        a cancel that raced the finish.
 
         Returns:
             The resulting status: ``cancelled`` when applied, or the terminal
@@ -656,14 +660,14 @@ class SessionStore:
             ValueError: Unknown session.
 
         """
-        with self._lock:
-            self._conn.execute(
+        with self.write_transaction() as conn:
+            placeholders = ", ".join("?" for _ in TERMINAL_STATUSES)
+            conn.execute(
                 "UPDATE sessions SET status = 'cancelled', updated_at = ?"
-                " WHERE session_id = ? AND status NOT IN ('done', 'failed', 'cancelled')",
-                (_now(), session_id),
+                f" WHERE session_id = ? AND status NOT IN ({placeholders})",
+                (_now(), session_id, *TERMINAL_STATUSES),
             )
-            self._commit()
-            row = self._conn.execute(
+            row = conn.execute(
                 "SELECT status FROM sessions WHERE session_id = ?", (session_id,)
             ).fetchone()
         if row is None:
@@ -682,98 +686,8 @@ class SessionStore:
             rows = self._conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
-    # -- scheduled tasks (Task 6a, spec §2.4) ---------------------------------
-
-    @_rollback_on_error
-    def create_schedule(
-        self,
-        schedule_id: str,
-        *,
-        kind: str,
-        task_text: str,
-        next_run_at: str,
-        at: str | None = None,
-        every_minutes: int | None = None,
-    ) -> None:
-        """Insert one scheduled task row (body validation is the scheduler's)."""
-        with self._lock:
-            self._conn.execute(
-                "INSERT INTO scheduled_tasks (id, kind, at, every_minutes, task_text,"
-                " next_run_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (schedule_id, kind, at, every_minutes, task_text, next_run_at, _now()),
-            )
-            self._commit()
-
-    def list_schedules(self) -> list[dict]:
-        """Every scheduled task, soonest fire first."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM scheduled_tasks ORDER BY next_run_at, id"
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    def get_schedule(self, schedule_id: str) -> dict | None:
-        """One scheduled task row, or None when unknown/deleted."""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM scheduled_tasks WHERE id = ?", (schedule_id,)
-            ).fetchone()
-        return dict(row) if row is not None else None
-
-    @_rollback_on_error
-    def delete_schedule(self, schedule_id: str) -> bool:
-        """Remove one scheduled task; False when it was already gone."""
-        with self._lock:
-            cursor = self._conn.execute("DELETE FROM scheduled_tasks WHERE id = ?", (schedule_id,))
-            self._commit()
-        return cursor.rowcount > 0
-
-    @_rollback_on_error
-    def reschedule(self, schedule_id: str, next_run_at: str) -> bool:
-        """Move the next fire of a recurring task; False when unknown."""
-        with self._lock:
-            cursor = self._conn.execute(
-                "UPDATE scheduled_tasks SET next_run_at = ? WHERE id = ?",
-                (next_run_at, schedule_id),
-            )
-            self._commit()
-        return cursor.rowcount > 0
-
-    @_rollback_on_error
-    def claim_schedule_fire(
-        self, schedule_id: str, expected_next_run_at: str, advance_to: str | None
-    ) -> bool:
-        """Atomically claim one due fire of a scheduled task (CAS on its row).
-
-        The conditional UPDATE/DELETE applies only while the row still carries
-        the ``next_run_at`` the tick read, so a second tick (or a parallel
-        DELETE) either wins the fire or observes the winner's result — never
-        both. ``advance_to=None`` consumes a one-shot ``at`` row.
-
-        Composable: called inside :meth:`write_transaction` the claim commits
-        together with the session the fire creates.
-
-        Returns:
-            True when the claim applied; False when the row moved or is gone.
-
-        """
-        with self._lock:
-            if advance_to is None:
-                cursor = self._conn.execute(
-                    "DELETE FROM scheduled_tasks WHERE id = ? AND next_run_at = ?",
-                    (schedule_id, expected_next_run_at),
-                )
-            else:
-                cursor = self._conn.execute(
-                    "UPDATE scheduled_tasks SET next_run_at = ? WHERE id = ? AND next_run_at = ?",
-                    (advance_to, schedule_id, expected_next_run_at),
-                )
-            self._commit()
-        return cursor.rowcount > 0
-
     # -- explore facts / validations (docs/pilot.md §5) -----------------------
 
-    @_rollback_on_error
     def set_fact(self, session_id: str, kind: str, payload: Mapping[str, object] | str) -> int:
         """Append a new revision of one explore fact; return its revision.
 
@@ -796,14 +710,13 @@ class SessionStore:
             if isinstance(payload, str)
             else json.dumps(payload, ensure_ascii=False, sort_keys=True)
         )
-        with self._lock:
-            cursor = self._conn.execute(
+        with self.write_transaction() as conn:
+            cursor = conn.execute(
                 "INSERT INTO session_facts (session_id, kind, revision, payload, created_at)"
                 " VALUES (?, ?, (SELECT COALESCE(MAX(revision), 0) + 1"
                 "                 FROM session_facts WHERE session_id = ? AND kind = ?), ?, ?)",
                 (session_id, kind, session_id, kind, text, _now()),
             )
-            self._commit()
             return int(cursor.lastrowid or 0)
 
     def get_fact(self, session_id: str, kind: str) -> dict | None:
@@ -949,7 +862,6 @@ class SessionStore:
         )
         return [dict(row) for row in rows]
 
-    @_rollback_on_error
     def prune_memories(self, kind: str, keep: int) -> int:
         """Keep only the newest ``keep`` memories of one kind; return the count.
 
@@ -959,13 +871,12 @@ class SessionStore:
         """
         if keep < 1:
             raise ValueError("keep must be at least 1")
-        with self._lock:
-            cursor = self._conn.execute(
+        with self.write_transaction() as conn:
+            cursor = conn.execute(
                 "DELETE FROM memories WHERE kind = ? AND id NOT IN ("
                 " SELECT id FROM memories WHERE kind = ? ORDER BY id DESC LIMIT ?)",
                 (kind, kind, int(keep)),
             )
-            self._commit()
             return int(cursor.rowcount or 0)
 
     def search_sessions(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
@@ -1135,7 +1046,6 @@ class SessionStore:
             "by_skill": by_skill,
         }
 
-    @_rollback_on_error
     def upsert_validation(self, validation: Any) -> None:
         """Seed a (pipeline, pack, data kind) validation row — tests only.
 
@@ -1155,8 +1065,8 @@ class SessionStore:
         status = str(validation.status)
         if status not in {"experimental", "validated"}:
             raise ValueError(f"invalid validation status {status!r}")
-        with self._lock:
-            self._conn.execute(
+        with self.write_transaction() as conn:
+            conn.execute(
                 "INSERT INTO pipeline_validations"
                 " (pipeline, organism_pack, data_kind, status, evidence_session_id, actor, created_at)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?)"
@@ -1175,7 +1085,6 @@ class SessionStore:
                     _now(),
                 ),
             )
-            self._commit()
 
     def get_validation(self, pipeline: str, organism_pack: str, data_kind: str) -> dict | None:
         """One validation row, or None if the combination was never tested."""
@@ -1259,63 +1168,34 @@ class SessionStore:
 
     # -- pilot: modes, sharing, audit -------------------------------------------
 
-    @_rollback_on_error
     def set_manifest_dir(self, session_id: str, manifest_dir: str | None) -> None:
         """Persist the anchor for relative analysis paths (selected data folder)."""
-        with self._lock:
-            cursor = self._conn.execute(
+        with self.write_transaction() as conn:
+            cursor = conn.execute(
                 "UPDATE sessions SET manifest_dir = ?, updated_at = ? WHERE session_id = ?",
                 (manifest_dir, _now(), session_id),
             )
-            self._commit()
         if cursor.rowcount == 0:
             raise ValueError(f"unknown session: {session_id}")
 
-    @_rollback_on_error
     def set_data_dir(self, session_id: str, data_dir: str | None) -> None:
         """Persist the folder picked from a configured data root."""
-        with self._lock:
-            cursor = self._conn.execute(
+        with self.write_transaction() as conn:
+            cursor = conn.execute(
                 "UPDATE sessions SET data_dir = ?, updated_at = ? WHERE session_id = ?",
                 (data_dir, _now(), session_id),
             )
-            self._commit()
         if cursor.rowcount == 0:
             raise ValueError(f"unknown session: {session_id}")
 
-    @_rollback_on_error
-    def set_agent_mode(self, session_id: str, agent_mode: str) -> None:
-        """Fix the run mode of a still-pending session (docs/agent-auto.md §4).
-
-        An explicit mode also refreshes the preset fact, so re-picking Auto
-        after a manual run does not leave the per-step pause behind.
-        """
-        requested = str(agent_mode or "").strip().lower()
-        if requested not in AGENT_MODES:
-            raise ValueError(
-                f"invalid agent mode {agent_mode!r}: expected one of {sorted(AGENT_MODES)}"
-            )
-        with self._lock:
-            cursor = self._conn.execute(
-                "UPDATE sessions SET agent_mode = ?, updated_at = ? WHERE session_id = ?",
-                (requested, _now(), session_id),
-            )
-            self._commit()
-        if cursor.rowcount == 0:
-            raise ValueError(f"unknown session: {session_id}")
-        self.set_fact(session_id, HITL_PROFILE_FACT, {"profile": MODE_HITL_PROFILES[requested]})
-
-    @_rollback_on_error
     def set_pipeline_name(self, session_id: str, pipeline_name: str) -> None:
         """Remember the pipeline a session runs (used by the estimate endpoint)."""
-        with self._lock:
-            self._conn.execute(
+        with self.write_transaction() as conn:
+            conn.execute(
                 "UPDATE sessions SET pipeline_name = ?, updated_at = ? WHERE session_id = ?",
                 (pipeline_name, _now(), session_id),
             )
-            self._commit()
 
-    @_rollback_on_error
     def add_notification(
         self, session_id: str, kind: str, payload: Mapping[str, object] | str
     ) -> int:
@@ -1335,14 +1215,61 @@ class SessionStore:
             if isinstance(payload, str)
             else json.dumps(payload, ensure_ascii=False, sort_keys=True)
         )
-        with self._lock:
-            cursor = self._conn.execute(
+        with self.write_transaction() as conn:
+            cursor = conn.execute(
                 "INSERT INTO notifications (session_id, kind, content, created_at)"
                 " VALUES (?, ?, ?, ?)",
                 (session_id, kind, text, _now()),
             )
-            self._commit()
             return int(cursor.lastrowid or 0)
+
+    def dismiss_notification(self, notification_id: int) -> str | None:
+        """Remove one Inbox notice; return its session id, None when absent.
+
+        The session id is what the audit row needs: a dismissal is attributed
+        to the run whose notice it removed, not to no run at all. Read and
+        delete share one lock, so the row cannot change in between.
+        """
+        with self.write_transaction() as conn:
+            row = conn.execute(
+                "SELECT session_id FROM notifications WHERE id = ?", (int(notification_id),)
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute("DELETE FROM notifications WHERE id = ?", (int(notification_id),))
+        return str(row["session_id"])
+
+    def clear_notifications(self, session_id: str | None = None) -> int:
+        """Drop every Inbox notice (or one session's); returns the row count."""
+        with self.write_transaction() as conn:
+            if session_id is None:
+                cursor = conn.execute("DELETE FROM notifications")
+            else:
+                cursor = conn.execute(
+                    "DELETE FROM notifications WHERE session_id = ?", (session_id,)
+                )
+        return int(cursor.rowcount or 0)
+
+    def max_notification_id(self) -> int:
+        """Highest Inbox-notice id (the global stream's notice cursor)."""
+        with self._lock:
+            row = self._conn.execute("SELECT MAX(id) AS last FROM notifications").fetchone()
+        last = row["last"] if row is not None else None
+        return int(last or 0)
+
+    def notifications_after(self, notification_id: int, *, limit: int = 64) -> list[dict]:
+        """Inbox notices inserted after ``notification_id``, oldest first.
+
+        A notice is a row in its own table, not a journal event, so the global
+        SSE stream needs this separate cursor to wake the badge when a job
+        finishes in another process.
+        """
+        rows = self._query(
+            "SELECT id, session_id, kind, created_at FROM notifications"
+            " WHERE id > ? ORDER BY id ASC LIMIT ?",
+            (int(notification_id), int(limit)),
+        )
+        return [dict(row) for row in rows]
 
     def list_hitl_inbox(self) -> list[dict]:
         """Every run waiting for a human, oldest first (pilot HITL inbox).
@@ -1351,9 +1278,9 @@ class SessionStore:
         are appended after the waiting runs so they light up the same Inbox.
         A notification row carries waiting_since=None on purpose: it is not a
         decision that ages, so it never escalates and the HITL auto-cancel
-        sweep (which keys on the age) never touches it. Notifications
-        accumulate (ponytail: no dismiss surface yet; a pruning/dismiss
-        endpoint comes with the UI that needs one).
+        sweep (which keys on the age) never touches it. Notices are dismissed
+        explicitly (:meth:`dismiss_notification`, :meth:`clear_notifications`):
+        opening the session or the Inbox's clear action is the acknowledgement.
 
         Returns:
             Session rows decorated with pending_type, pending_content
@@ -1369,7 +1296,7 @@ class SessionStore:
             ).fetchall()
             notices = self._conn.execute(
                 "SELECT s.session_id, s.status, s.mode, s.task_text, s.actor,"
-                " n.kind AS pending_type, n.content AS pending_content,"
+                " n.id AS notification_id, n.kind AS pending_type, n.content AS pending_content,"
                 " NULL AS waiting_since"
                 " FROM notifications n JOIN sessions s ON s.session_id = n.session_id"
                 " ORDER BY n.created_at ASC, n.id ASC"
@@ -1393,48 +1320,6 @@ class SessionStore:
             ).fetchall()
         return [float(row["seconds"]) for row in rows]
 
-    @_rollback_on_error
-    def create_share_link(
-        self, session_id: str, token_hash: str, expires_at: str, actor: str | None
-    ) -> None:
-        """Persist a read-only share link (the token itself is never stored)."""
-        with self._lock:
-            self._conn.execute(
-                "INSERT INTO share_links (token_hash, session_id, actor, created_at, expires_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (token_hash, session_id, actor, _now(), expires_at),
-            )
-            self._commit()
-
-    def find_share_link(self, token_hash: str, *, now_iso: str) -> dict | None:
-        """Active (unexpired) share link by token hash, or None."""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM share_links WHERE token_hash = ? AND expires_at > ?",
-                (token_hash, now_iso),
-            ).fetchone()
-        return dict(row) if row is not None else None
-
-    def list_share_links(self, session_id: str) -> list[dict]:
-        """Share links of one session, newest first."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM share_links WHERE session_id = ? ORDER BY created_at DESC",
-                (session_id,),
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    @_rollback_on_error
-    def revoke_share_links(self, session_id: str) -> int:
-        """Drop every share link of a session; returns the deleted row count."""
-        with self._lock:
-            cursor = self._conn.execute(
-                "DELETE FROM share_links WHERE session_id = ?", (session_id,)
-            )
-            self._commit()
-        return int(cursor.rowcount)
-
-    @_rollback_on_error
     def add_audit(
         self,
         actor: str,
@@ -1483,12 +1368,24 @@ class SessionStore:
         """
         key, key_problem = self._audit_key_without_creating()
         if key is None:
+            # A journal with no rows has nothing to attest and no key yet (the
+            # first audited write creates it). That is a fresh install, not a
+            # broken chain, so it is reported as such -- still ok=False: an
+            # empty journal is not evidence of integrity either (a stripped
+            # journal looks identical, which is why the answer never says
+            # "clean").
+            empty = int(self._query("SELECT COUNT(*) AS n FROM audit")[0]["n"]) == 0
             return AuditChainStatus(
                 ok=False,
                 checked=0,
                 broken_at=None,
-                reason=key_problem or "the audit key is not available",
+                reason=(
+                    "the audit journal is empty; the key is created by the first audited write"
+                    if empty
+                    else (key_problem or "the audit key is not available")
+                ),
                 key_present=False,
+                empty=empty,
             )
         rows = self._query(
             "SELECT id, actor, action, session_id, detail, created_at, prev_hash, row_hash"
@@ -1535,12 +1432,33 @@ class SessionStore:
             previous = str(stored)
             checked += 1
         if not rows:
+            if self._audit_key_path is None:
+                # In-memory store: the ephemeral key exists from construction,
+                # so an empty journal is the normal state, not a wipe.
+                return AuditChainStatus(
+                    ok=True,
+                    checked=0,
+                    broken_at=None,
+                    reason="the in-memory audit journal is empty",
+                    key_present=True,
+                    empty=True,
+                )
+            # File-backed store: the key is created by the FIRST audited write,
+            # so a key without rows means the rows were removed (or that write
+            # failed after the key landed). Reporting this as clean would
+            # launder a wiped journal -- exactly what the chain exists to make
+            # visible (review of the fixes, 2026-11-12).
             return AuditChainStatus(
-                ok=True,
+                ok=False,
                 checked=0,
                 broken_at=None,
-                reason="the audit journal is empty",
+                reason=(
+                    "the audit journal is empty while its key exists: the rows were"
+                    " removed (or the first write failed); remove the key file only"
+                    " for a genuinely fresh install"
+                ),
                 key_present=True,
+                empty=True,
             )
         return AuditChainStatus(
             ok=True,
@@ -1637,69 +1555,34 @@ class SessionStore:
         ).fetchone()
         return int(row["total"]), int(row["hashed"])
 
-    @_rollback_on_error
-    def add_assistant_output(
-        self,
-        output_id: str,
-        kind: str,
-        content_json: str,
-        actor: str | None,
-        session_id: str | None = None,
-    ) -> None:
-        """Persist an on-demand design/biological-interpretation result."""
-        with self._lock:
-            self._conn.execute(
-                "INSERT INTO assistant_outputs (id, session_id, kind, content, actor, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (output_id, session_id, kind, content_json, actor, _now()),
-            )
-            self._commit()
-
-    def get_assistant_output(self, output_id: str) -> dict | None:
-        """One assistant result by id."""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM assistant_outputs WHERE id = ?", (output_id,)
-            ).fetchone()
-        return dict(row) if row is not None else None
-
-    def list_assistant_outputs(
+    def list_audit(
         self,
         *,
+        limit: int = 100,
         session_id: str | None = None,
-        kind: str | None = None,
-        limit: int = 20,
+        before_id: int | None = None,
     ) -> list[dict]:
-        """Newest assistant results, optionally filtered by session/kind."""
-        clauses: list[str] = []
-        params: list[object] = []
-        if session_id is not None:
-            clauses.append("session_id = ?")
-            params.append(session_id)
-        if kind is not None:
-            clauses.append("kind = ?")
-            params.append(kind)
-        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
-            rows = self._conn.execute(
-                f"SELECT * FROM assistant_outputs{where} ORDER BY created_at DESC LIMIT ?",
-                (*params, limit),
-            ).fetchall()
-        return [dict(row) for row in rows]
+        """Newest audit rows, optionally for one session.
 
-    def list_audit(self, *, limit: int = 100, session_id: str | None = None) -> list[dict]:
-        """Newest audit rows, optionally for one session."""
+        ``before_id`` pages backwards through the journal: pass the ``id`` of
+        the last row of the previous page.
+        """
         query = "SELECT * FROM audit"
         params: tuple = ()
+        clauses: list[str] = []
         if session_id is not None:
-            query += " WHERE session_id = ?"
-            params = (session_id,)
+            clauses.append("session_id = ?")
+            params += (session_id,)
+        if before_id is not None:
+            clauses.append("id < ?")
+            params += (int(before_id),)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY id DESC LIMIT ?"
         with self._lock:
             rows = self._conn.execute(query, (*params, limit)).fetchall()
         return [dict(row) for row in rows]
 
-    @_rollback_on_error
     def delete_session(self, session_id: str, *, force: bool = False) -> bool:
         """Delete every row of a session (artifacts are removed by the caller).
 
@@ -1711,34 +1594,30 @@ class SessionStore:
         running side effect. force=True is the explicit override for an
         operator who has already stopped/cancelled the work.
         """
-        with self._lock:
-            try:
-                if not force:
-                    self._assert_deletable(session_id)
-                for table in (
-                    "queue",
-                    "hitl_pending",
-                    "verdicts",
-                    "artifacts",
-                    "costs",
-                    "events",
-                    "decisions",
-                    "share_links",
-                    "assistant_outputs",
-                    "session_facts",
-                    "agent_messages",
-                    "runs",
-                    "plans",
-                    "execution_leases",
-                ):
-                    self._conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
-                cursor = self._conn.execute(
-                    "DELETE FROM sessions WHERE session_id = ?", (session_id,)
-                )
-                self._commit()
-            except Exception:
-                self._rollback()
-                raise
+        with self.write_transaction() as conn:
+            if not force:
+                self._assert_deletable(session_id)
+            for table in (
+                "queue",
+                "hitl_pending",
+                "verdicts",
+                "artifacts",
+                "costs",
+                "events",
+                "decisions",
+                # Legacy tables are kept in the cascade for old data even
+                # though the store no longer exposes methods for them.
+                "share_links",
+                "assistant_outputs",
+                "session_facts",
+                "agent_messages",
+                "runs",
+                "plans",
+                "execution_leases",
+                "notifications",
+            ):
+                conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
+            cursor = conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
         return cursor.rowcount > 0
 
     def deletion_blockers(self, session_id: str) -> list[str]:
@@ -1805,6 +1684,30 @@ class SessionStore:
                 " ORDER BY session_id",
                 (*_OPEN_RUN_STATE_VALUES, owner, boot_id),
             ).fetchall()
+        return [str(row["session_id"]) for row in rows]
+
+    def sessions_with_lapsed_lease(self) -> list[str]:
+        """Sessions still ``running`` whose execution lease is gone or expired.
+
+        The periodic recovery sweep asks this. A process that dies between the
+        lease claim and the terminal status leaves the session ``running`` with a
+        lease that outlives it (EXECUTION_LEASE_TTL_S); the startup recovery runs
+        once, while that lease is still live, so it cannot adopt the session and
+        nothing would ever try again. A live lease of ANY owner is excluded here:
+        the sweep must never steal a session somebody is still driving.
+
+        Returns:
+            Session ids, oldest first.
+
+        """
+        rows = self._query(
+            "SELECT s.session_id FROM sessions AS s"
+            " LEFT JOIN execution_leases AS l ON l.session_id = s.session_id"
+            " WHERE s.status = 'running'"
+            "   AND (l.session_id IS NULL OR l.expires_at <= ?)"
+            " ORDER BY s.created_at ASC, s.session_id ASC",
+            (_now(),),
+        )
         return [str(row["session_id"]) for row in rows]
 
     def claim_execution(
@@ -1913,15 +1816,13 @@ class SessionStore:
 
     # -- queue ----------------------------------------------------------------
 
-    @_rollback_on_error
     def enqueue(self, session_id: str, priority: int) -> None:
         """Add a session to the queue (0 = interactive, 10 = batch)."""
-        with self._lock:
-            self._conn.execute(
+        with self.write_transaction() as conn:
+            conn.execute(
                 "INSERT INTO queue (session_id, priority, enqueued_at) VALUES (?, ?, ?)",
                 (session_id, priority, _now()),
             )
-            self._commit()
 
     def list_queue(self) -> list[dict]:
         """Queued sessions in dispatch order (priority, then FIFO).
@@ -1936,7 +1837,6 @@ class SessionStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    @_rollback_on_error
     def dequeue(self) -> str | None:
         """Atomically claim the next session: pop it and mark it ``running``.
 
@@ -1957,45 +1857,32 @@ class SessionStore:
             process claimed the same row first.
 
         """
-        with self._lock:
-            try:
-                row = self._conn.execute(
-                    "SELECT session_id FROM queue ORDER BY priority ASC, enqueued_at ASC LIMIT 1"
-                ).fetchone()
-                if row is None:
-                    return None
-                session_id = str(row["session_id"])
-                cursor = self._conn.execute("DELETE FROM queue WHERE session_id = ?", (session_id,))
-                if cursor.rowcount == 0:
-                    # A second process (e.g. the compose api+worker split)
-                    # claimed the row between our SELECT and DELETE — nothing
-                    # to claim.
-                    self._rollback()
-                    return None
-                self._conn.execute(
-                    "UPDATE sessions SET status = 'running', updated_at = ?"
-                    " WHERE session_id = ? AND status = 'pending'",
-                    (_now(), session_id),
-                )
-                self._commit()
-            except Exception:
-                # SQLITE_BUSY or any other failure: never leave a half-open
-                # transaction on the process-wide connection (the next
-                # unrelated commit would silently ride on it).
-                self._rollback()
-                raise
+        with self.write_transaction() as conn:
+            row = conn.execute(
+                "SELECT session_id FROM queue ORDER BY priority ASC, enqueued_at ASC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            session_id = str(row["session_id"])
+            cursor = conn.execute("DELETE FROM queue WHERE session_id = ?", (session_id,))
+            if cursor.rowcount == 0:
+                # A second process (e.g. the compose api+worker split) claimed
+                # the row between our SELECT and DELETE — nothing to claim.
+                return None
+            conn.execute(
+                "UPDATE sessions SET status = 'running', updated_at = ?"
+                " WHERE session_id = ? AND status = 'pending'",
+                (_now(), session_id),
+            )
         return session_id
 
-    @_rollback_on_error
     def remove(self, session_id: str) -> None:
         """Remove a session from the queue (no-op if not queued)."""
-        with self._lock:
-            self._conn.execute("DELETE FROM queue WHERE session_id = ?", (session_id,))
-            self._commit()
+        with self.write_transaction() as conn:
+            conn.execute("DELETE FROM queue WHERE session_id = ?", (session_id,))
 
     # -- hitl_pending -----------------------------------------------------------
 
-    @_rollback_on_error
     def set_pending(self, session_id: str, type: str, content_json: str) -> None:
         """Record the pending HITL point, replacing any previous one.
 
@@ -2006,14 +1893,13 @@ class SessionStore:
             content_json: JSON-encoded content of what is being approved.
 
         """
-        with self._lock:
-            self._conn.execute("DELETE FROM hitl_pending WHERE session_id = ?", (session_id,))
-            self._conn.execute(
+        with self.write_transaction() as conn:
+            conn.execute("DELETE FROM hitl_pending WHERE session_id = ?", (session_id,))
+            conn.execute(
                 "INSERT INTO hitl_pending (session_id, type, content, created_at)"
                 " VALUES (?, ?, ?, ?)",
                 (session_id, type, content_json, _now()),
             )
-            self._commit()
 
     def get_pending(self, session_id: str) -> dict | None:
         """Return ``{session_id, type, content, created_at}`` or ``None``."""
@@ -2023,16 +1909,35 @@ class SessionStore:
             ).fetchone()
         return dict(row) if row is not None else None
 
-    @_rollback_on_error
     def clear_pending(self, session_id: str) -> None:
         """Delete the pending HITL point (no-op if none)."""
-        with self._lock:
-            self._conn.execute("DELETE FROM hitl_pending WHERE session_id = ?", (session_id,))
-            self._commit()
+        with self.write_transaction() as conn:
+            conn.execute("DELETE FROM hitl_pending WHERE session_id = ?", (session_id,))
+
+    def take_pending(self, session_id: str) -> dict | None:
+        """Remove and return the pending HITL point in one transaction.
+
+        ``get_pending`` followed by ``clear_pending`` is two transactions: a
+        gate created in between would be deleted by the clear while the caller
+        announced a decision for the gate it read. One write transaction means
+        the row a caller announces is exactly the row it removed.
+
+        Returns:
+            ``{session_id, type, content, created_at}``, or ``None`` when
+            nothing was pending.
+
+        """
+        with self.write_transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM hitl_pending WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute("DELETE FROM hitl_pending WHERE session_id = ?", (session_id,))
+        return dict(row)
 
     # -- verdicts ----------------------------------------------------------------
 
-    @_rollback_on_error
     def save_verdict(
         self,
         session_id: str,
@@ -2048,8 +1953,8 @@ class SessionStore:
         It is optional so a caller without calibration data writes no fake
         evidence: the inspector then shows the verdict without charts.
         """
-        with self._lock:
-            self._conn.execute(
+        with self.write_transaction() as conn:
+            conn.execute(
                 "INSERT INTO verdicts (session_id, verdict, thresholds,"
                 " interventions_count, category, metrics, created_at)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -2063,7 +1968,6 @@ class SessionStore:
                     _now(),
                 ),
             )
-            self._commit()
 
     def get_latest_verdict(self, session_id: str) -> dict | None:
         """Return the most recent verdict row for a session, or ``None``.
@@ -2080,15 +1984,13 @@ class SessionStore:
 
     # -- artifacts ----------------------------------------------------------------
 
-    @_rollback_on_error
     def add_artifact(self, session_id: str, kind: str, minio_key: str) -> None:
         """Register an artifact reference (``kind``: report|ro_crate|trace|outputs)."""
-        with self._lock:
-            self._conn.execute(
+        with self.write_transaction() as conn:
+            conn.execute(
                 "INSERT INTO artifacts (session_id, kind, minio_key) VALUES (?, ?, ?)",
                 (session_id, kind, minio_key),
             )
-            self._commit()
 
     def get_artifacts(self, session_id: str) -> list[dict]:
         """List artifact references for a session."""
@@ -2100,7 +2002,6 @@ class SessionStore:
 
     # -- costs ---------------------------------------------------------------------
 
-    @_rollback_on_error
     def add_cost(
         self,
         session_id: str,
@@ -2112,15 +2013,18 @@ class SessionStore:
         """Append a token-usage accounting row (§11).
 
         Only tokens and compute time are stored — no USD is computed for any
-        provider.
+        provider. Negative usage from a provider is clamped to zero so a bad
+        report cannot poison the session's aggregates.
         """
-        with self._lock:
-            self._conn.execute(
+        input_tokens = max(0, int(input_tokens))
+        output_tokens = max(0, int(output_tokens))
+        compute_seconds = max(0.0, float(compute_seconds))
+        with self.write_transaction() as conn:
+            conn.execute(
                 "INSERT INTO costs (session_id, llm_provider, input_tokens,"
                 " output_tokens, compute_seconds) VALUES (?, ?, ?, ?, ?)",
                 (session_id, llm_provider, input_tokens, output_tokens, compute_seconds),
             )
-            self._commit()
 
     def get_costs(self, session_id: str) -> list[dict]:
         """List cost rows for a session."""
@@ -2219,6 +2123,74 @@ class SessionStore:
         )
         return [dict(row) for row in rows]
 
+    def events_of_kinds(self, session_id: str, kinds: Sequence[str]) -> list[dict]:
+        """List session events of the given kinds in ascending seq order.
+
+        Finalisation and provenance need one or two kinds out of a journal that
+        can hold thousands of rows. Filtering in SQL keeps the payloads of
+        unrelated events out of Python; the (session_id, seq) primary key still
+        narrows the scan to one session.
+
+        Args:
+            session_id: Session identifier.
+            kinds: Event kinds to return; an empty sequence returns nothing.
+
+        Returns:
+            Event rows as dicts (session_id, seq, kind, payload, created_at).
+
+        """
+        if not kinds:
+            return []
+        placeholders = ",".join("?" for _ in kinds)
+        rows = self._query(
+            f"SELECT * FROM events WHERE session_id = ? AND kind IN ({placeholders})"
+            " ORDER BY seq ASC",
+            (session_id, *kinds),
+        )
+        return [dict(row) for row in rows]
+
+    def max_event_rowid(self) -> int:
+        """Highest insertion rowid of the events table (the global cursor).
+
+        ``seq`` is per session, so the inbox stream needs a cross-session
+        cursor; SQLite's implicit rowid is that cursor and survives restarts.
+        A DELETE rewinds it (SQLite reuses the highest rowid), so the stream
+        keeps :meth:`event_row_identity` next to it to notice the rewind.
+        """
+        with self._lock:
+            row = self._conn.execute("SELECT MAX(rowid) AS last FROM events").fetchone()
+        last = row["last"] if row is not None else None
+        return int(last or 0)
+
+    def event_row_identity(self, rowid: int) -> tuple[str, int] | None:
+        """The event a cursor rowid points at, or None when that row is gone.
+
+        ``(session_id, seq)`` identifies the row across a rowid reuse: after a
+        tail delete the next insert takes the deleted rowid, and the cursor is
+        stale even though ``rowid = ?`` still matches a row.
+        """
+        rows = self._query("SELECT session_id, seq FROM events WHERE rowid = ?", (int(rowid),))
+        if not rows:
+            return None
+        return str(rows[0]["session_id"]), int(rows[0]["seq"])
+
+    def events_after_rowid(self, rowid: int, *, limit: int = 256) -> list[dict]:
+        """One bounded page of events inserted after ``rowid``, oldest first.
+
+        The global SSE stream used to be in-process only, so an event published
+        by the worker never woke the API's badge. This query is the shared
+        cursor both processes see. The page is deliberately NOT filtered by
+        kind: ``kind IN (...)`` over a rowid range has no index and rescans
+        the whole tail on every poll, while the unfiltered page walks the rowid
+        index and lets the caller's cursor advance past rows it ignores.
+        """
+        rows = self._query(
+            "SELECT rowid AS event_rowid, session_id, seq, kind, payload, created_at"
+            " FROM events WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+            (int(rowid), int(limit)),
+        )
+        return [dict(row) for row in rows]
+
     def earliest_event_seq(self, session_id: str) -> int | None:
         """Lowest seq still stored for a session (None when there are none).
 
@@ -2234,6 +2206,21 @@ class SessionStore:
             ).fetchone()
         first = row["first_seq"] if row is not None else None
         return None if first is None else int(first)
+
+    def max_event_seq(self, session_id: str) -> int:
+        """Highest stored seq for a session (0 when it has no events).
+
+        An ephemeral live frame (``answer_delta``) has no stored row of its
+        own, so it reuses this seq as its SSE ``id:``: the client's cursor then
+        never advances past an event a reload cannot replay.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(seq) AS last FROM events WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        last = row["last"] if row is not None else None
+        return int(last or 0)
 
     def get_events_page(
         self, session_id: str, *, after_seq: int = 0, limit: int = 500

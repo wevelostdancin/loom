@@ -266,8 +266,50 @@ def approve_pipeline(registry_path: str | Path, name: str, *, actor: str = "pilo
     return spec
 
 
-def promote_pipeline(registry_path: str | Path, name: str, *, actor: str = "pilot") -> PipelineSpec:
-    """Add an approved optional pipeline to the curated core."""
+def promotion_readiness(spec: PipelineSpec) -> list[str]:
+    """Unmet conditions behind the "core is production-ready" promise (§7).
+
+    ``tier=core`` is what the selector uses to put a pipeline in front of the
+    agent, so promoting is the moment the platform claims the pipeline is
+    calibrated. Before the 2026-11-12 audit the route checked only
+    ``status == approved``: an empty draft (no thresholds, a glob placeholder
+    for its outputs) became selector-visible in two requests. These are the
+    conditions the code can actually verify; a known-good run and a pinned
+    reference are checked by the run itself and by the reference registry.
+
+    Returns:
+        Human-readable problems; empty when the manifest is promotable.
+
+    """
+    from loom.provenance.verdict import metrics_for
+
+    problems: list[str] = []
+    if not spec.thresholds and metrics_for(spec.analysis_type):
+        problems.append("thresholds are empty, so no verdict can be computed")
+    placeholders = sorted(
+        {entry.path for entry in spec.expected_outputs if "*" in entry.path or "?" in entry.path}
+    )
+    if placeholders:
+        problems.append("expected_outputs are still placeholders: " + ", ".join(placeholders))
+    return problems
+
+
+def promote_pipeline(
+    registry_path: str | Path,
+    name: str,
+    *,
+    actor: str = "pilot",
+    acknowledge_unverified: bool = False,
+) -> PipelineSpec:
+    """Add an approved optional pipeline to the curated core.
+
+    Raises:
+        PipelineStateError: Not approved, or not production-ready and the
+            caller did not explicitly acknowledge it (an operator may promote
+            a knowingly unverified pipeline; the acknowledgement is recorded
+            by the API in the audit journal).
+
+    """
     path, slug = _manifest_path(registry_path, name)
     if not path.is_file():
         raise FileNotFoundError(f"pipeline '{slug}' was not found in {Path(registry_path)}")
@@ -277,15 +319,21 @@ def promote_pipeline(registry_path: str | Path, name: str, *, actor: str = "pilo
         raise ValueError(f"{path}: name must stay '{slug}'")
     if spec.status != "approved":
         raise PipelineStateError(f"pipeline '{slug}' must be approved before it can be promoted")
+    problems = promotion_readiness(spec)
+    if problems and not acknowledge_unverified:
+        raise PipelineStateError(
+            f"pipeline '{slug}' is not production-ready: "
+            + "; ".join(problems)
+            + "; fix the manifest or acknowledge it explicitly"
+        )
     spec = spec.model_copy(update={"tier": "core"})
-    _write_spec(
-        path,
-        spec,
-        [
-            f"pipelines/{slug}/pipeline.yaml - curated core pipeline.",
-            f"Promoted by {actor}; the agent can now choose it.",
-        ],
-    )
+    notes = [
+        f"pipelines/{slug}/pipeline.yaml - curated core pipeline.",
+        f"Promoted by {actor}; the agent can now choose it.",
+    ]
+    if problems:
+        notes.append("Promoted unverified (acknowledged): " + "; ".join(problems) + ".")
+    _write_spec(path, spec, notes)
     return spec
 
 
@@ -294,6 +342,7 @@ __all__ = [
     "PipelineStateError",
     "approve_pipeline",
     "promote_pipeline",
+    "promotion_readiness",
     "request_pipeline",
     "validate_revision",
 ]

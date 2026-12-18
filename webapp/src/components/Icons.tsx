@@ -37,7 +37,8 @@ export type IconName =
   | "inbox"
   | "share"
   | "folder"
-  | "archive";
+  | "archive"
+  | "subagent";
 
 const PATHS: Record<Exclude<IconName, "logo">, string> = {
   sessions: "M3 4.5h10A2.5 2.5 0 0 1 15.5 7v3.5A2.5 2.5 0 0 1 13 13H7l-4 2.5V4.5Z",
@@ -79,6 +80,9 @@ const PATHS: Record<Exclude<IconName, "logo">, string> = {
     "M6 8.2 10 6M6 9.8l4 2.2M12 4.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6ZM4 7.4a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Zm8 5.6a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z",
   folder: "M2.4 4.2h4l1.2 1.4h5.8v7.2H2.4V4.2Z",
   archive: "M2.4 3.4h11.2v3H2.4v-3Zm1 3h9.2v7.2H3.4V6.4Zm3 2h3.2",
+  // A delegated child: one call branching into a bounded run of its own.
+  subagent:
+    "M3 8h2.4M5.4 4.4v7.2M5.4 4.4h2.2M5.4 11.6h2.2M12 3.4a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2ZM12 9.4a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2Z",
 };
 
 export function Icon({

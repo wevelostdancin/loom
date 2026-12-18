@@ -54,7 +54,7 @@ def _resolve_local_script(source: str, registry_root: str | Path) -> Path:
 
     Most registries sit at the repository root (./pipelines), so the script
     path is repo-relative and resolves from the registry's parent. A nested
-    registry (the synthetic demo lives at examples/<name>/registry) keeps the
+    registry (the synthetic fixture lives at examples/<name>/registry) keeps the
     same repo-relative manifest, so the same path must also resolve from a
     higher ancestor. Candidate bases are tried nearest-first and the resolved
     script must stay inside the base it was found under.

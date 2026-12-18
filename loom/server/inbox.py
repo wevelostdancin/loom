@@ -52,6 +52,9 @@ def inbox_items(store: SessionStore) -> list[dict]:
                 "task_text": row.get("task_text"),
                 "actor": row.get("actor"),
                 "pending_type": row.get("pending_type"),
+                # A notice is a fact, not a decision: it can be dismissed and
+                # never counts as "waiting for me".
+                "notification_id": row.get("notification_id"),
                 "interaction_type": interaction_type_of(
                     str(row.get("pending_type") or ""), content
                 ).value,

@@ -12,6 +12,7 @@ const TONE: Record<string, string> = {
   stage: "run",
   pipeline_progress: "run",
   hitl_pending: "wait",
+  hitl_resolved: "ok",
   intervention: "warn",
   error: "err",
   done: "ok",
@@ -27,6 +28,7 @@ const LABEL: Record<string, string> = {
   stage: "этап",
   pipeline_progress: "процесс",
   hitl_pending: "ждёт человека",
+  hitl_resolved: "решение принято",
   intervention: "вмешательство",
   error: "ошибка",
   done: "завершено",
@@ -35,6 +37,8 @@ const LABEL: Record<string, string> = {
   assistant: "ответ агента",
   user_message: "сообщение оператора",
   tool_started: "инструмент",
+  // A legacy journal row of the removed Explore layer stays readable.
+  corpus_summary: "итог сессии",
 };
 
 interface Point {

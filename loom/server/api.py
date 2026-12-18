@@ -21,13 +21,16 @@ Error policy: unknown session/batch → 404; invalid request body → 422
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import importlib.util
 import ipaddress
 import json
 import logging
 import os
+import statistics
 import subprocess
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -38,10 +41,12 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import httpx
 import yaml
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.gzip import GZipMiddleware
 
 from loom import __version__
@@ -49,18 +54,6 @@ from loom.agent import goals
 from loom.agent.skills_service import SkillError, SkillsService
 from loom.core.config import LoomConfig
 from loom.core.hitl import interaction_type_of
-from loom.corpus import topics as corpus_topics
-from loom.corpus.models import ENTITY_MODELS
-from loom.corpus.promote import (
-    PromoteError,
-    PromoteNotFound,
-    PromoteStateError,
-    approve_proposal,
-    get_proposal,
-    list_proposals,
-)
-from loom.corpus.service import list_entities
-from loom.corpus.store import SqliteCorpusStore
 from loom.events import format_sse
 from loom.explore.models import (
     DataProfile,
@@ -72,7 +65,7 @@ from loom.intake.roots import validate_analysis_inputs, validate_data_dir
 from loom.llm.cost import detect_provider
 from loom.llm.settings import LlmSettings, load_llm_settings, mask_key, save_llm_settings
 from loom.provenance.artifacts import ArtifactStore, LocalStore
-from loom.provenance.report_sections import render_explore_report, render_research_report
+from loom.provenance.report_sections import render_explore_report
 from loom.queue.batch import (
     batch_items as list_batch_items,
 )
@@ -90,18 +83,19 @@ from loom.registry.on_demand import (
     PipelineStateError,
     approve_pipeline,
     promote_pipeline,
+    promotion_readiness,
     request_pipeline,
 )
 from loom.runner.nextflow import check_nextflow
 from loom.server.auth import (
+    AuthState,
     RateLimiter,
     auth_configured,
-    load_auth,
     request_is_loopback,
     verify_login_cookie,
 )
 from loom.server.metrics import METRICS_CONTENT_TYPE, render_metrics
-from loom.server.runner_service import STEERABLE_STATUSES, SessionRunnerService, _agent_mode_of
+from loom.server.runner_service import STEERABLE_STATUSES, SessionRunnerService
 from loom.server.skill_models import (
     SkillCreateRequest,
     SkillDetail,
@@ -124,6 +118,7 @@ from loom.server.web_ui import (
     verify_cookie,
 )
 from loom.store import AuditJournalError, SessionStore
+from loom.update.state import read_state
 
 __all__ = ["create_app", "is_loopback_host", "require_secure_bind"]
 
@@ -200,6 +195,19 @@ def require_secure_bind(host: str, config: LoomConfig) -> None:
     # Spec §3.2: a password session satisfies the gate, so a bearer token is
     # no longer mandatory for a network bind.
     if auth_configured(config.auth_file):
+        return
+    # First-run setup (``LOOM_SETUP=1``) is the Docker Desktop path: the browser
+    # creates the account, so a non-loopback bind must be possible before one
+    # exists. The port is unauthenticated until that happens (the auth
+    # dependency answers 401 to credential-less network callers in this mode),
+    # and completing the setup window is the operator's responsibility.
+    if config.setup_allowed:
+        logger.warning(
+            "serving the API on non-loopback host %r with first-run setup enabled: "
+            "the port is unauthenticated until the first account is created; "
+            "open the web UI and finish the setup before exposing it",
+            host,
+        )
         return
     if config.allow_insecure_bind:
         logger.warning(
@@ -329,13 +337,54 @@ class DrainResponse(BaseModel):
     active_sessions: int
 
 
+class UpdateCheckResponse(BaseModel):
+    """``GET /system/update``: can this deployment update, and is there news.
+
+    ``supported`` is false for a native checkout (the host runs ``loom
+    update``) and when no updater service is configured; ``available`` is
+    null when the probe itself failed (unknown is never reported as "no").
+    """
+
+    supported: bool
+    available: bool | None = None
+    image: str | None = None
+    current_digest: str | None = None
+    latest_digest: str | None = None
+    checked_at: str | None = None
+    reason: str | None = None
+    detail: str | None = None
+
+
+class UpdateStartResponse(BaseModel):
+    """``POST /system/update``: maintenance is on and the updater accepted."""
+
+    started: bool
+    draining: bool
+    active_sessions: int
+    detail: str | None = None
+
+
+class UpdateStatusResponse(BaseModel):
+    """``GET /system/update/status``: the updater's shared state file."""
+
+    state: Literal[
+        "idle", "pulling", "restarting", "verifying", "done", "failed", "rolled_back"
+    ] = "idle"
+    started_at: str | None = None
+    finished_at: str | None = None
+    updated_at: str | None = None
+    detail: str | None = None
+    target_digest: str | None = None
+    previous_digest: str | None = None
+
+
 class PipelineListResponse(BaseModel):
     """Registry listing: all valid pipelines + collected loader errors.
 
     The pipeline list is exposed under ``entries`` (checklist gate 4) — the
     same name as :meth:`loom.registry.index.RegistryIndex.entries`, so the
     response mirrors the registry API instead of inventing a parallel key.
-    Unlike the selector-facing ``entries()``, this listing includes optional
+    Unlike the registry's ``entries()``, this listing includes optional
     and draft manifests so the UI can manage them.
     """
 
@@ -384,6 +433,35 @@ class PipelineRequestResponse(BaseModel):
     warnings: list[str]
 
 
+class PipelinePromoteRequest(BaseModel):
+    """Optional body of POST /pipelines/{name}/promote."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: Promote a manifest the readiness check flags (no thresholds, glob
+    #: outputs). Recorded in the audit journal; never the default.
+    acknowledge_unverified: bool = False
+
+
+class PipelineEstimateResponse(BaseModel):
+    """Historical runtime range for one pipeline (GET /pipelines/{name}/estimate)."""
+
+    pipeline: str
+    #: False when no finished run has recorded compute time yet (a clean
+    #: install, or a pipeline that never ran).
+    available: bool
+    samples: int
+    seconds_min: float | None = None
+    seconds_max: float | None = None
+    seconds_median: float | None = None
+    #: Where the numbers come from; a future estimator adds its own value.
+    source: str
+    note: str
+    version: str
+    #: The manifest's declared resources (cpus / memory_gb), or None.
+    resources: dict[str, int] | None = None
+
+
 class PipelineMutationResponse(BaseModel):
     """Updated registry entry after approve/promote."""
 
@@ -399,8 +477,8 @@ class TaskRequest(BaseModel):
 
     mode is the pilot trust contract, not a UI hint: reproduce requires an
     explicit pipeline in analysis.yaml and may carry an authoritative verdict;
-    explore is explicitly non-authoritative, and the selector pipeline is
-    confirmed by a human before compute is spent.
+    explore is explicitly non-authoritative; the agent's plan is recorded and
+    gated by the HITL preset.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -408,10 +486,6 @@ class TaskRequest(BaseModel):
     task_text: str | None = None
     analysis_yaml: str | None = None
     mode: Literal["reproduce", "explore"] = "explore"
-    #: How the agent runs the task (docs/agent-auto.md §4): auto runs to the
-    #: end, explore keeps the human in front of the pipeline choice. Omitted
-    #: keeps the deployment default.
-    agent_mode: Literal["auto", "explore"] | None = None
     #: Folder picked from a configured data root (never a free-form host path).
     data_dir: str | None = None
 
@@ -463,10 +537,9 @@ class HitlToggleRequest(BaseModel):
 
 
 class HitlToggleResponse(BaseModel):
-    """The session after the switch: the run mode plus its HITL preset."""
+    """The session after the switch: its HITL preset."""
 
     session_id: str
-    agent_mode: str
     hitl_profile: str
 
 
@@ -703,113 +776,6 @@ class BatchCancelResponse(BaseModel):
     cancelled: int
 
 
-class TopicCreateRequest(BaseModel):
-    """Create a research topic (spec §4.1): its title and the question it asks."""
-
-    title: str = Field(min_length=1, max_length=200)
-    question: str = ""
-
-
-class TopicView(BaseModel):
-    """One research topic."""
-
-    id: str
-    title: str
-    question: str
-    created_at: str
-
-
-class TopicCounts(BaseModel):
-    """Accumulated corpus of a topic by kind (spec §4.1 home counters)."""
-
-    papers: int = 0
-    claims: int = 0
-    algorithms: int = 0
-    hypotheses: int = 0
-
-
-class TopicSummary(TopicView):
-    """A topic with its counters, as the Explore home lists it."""
-
-    counts: TopicCounts
-
-
-class TopicListResponse(BaseModel):
-    """Every topic, oldest first."""
-
-    topics: list[TopicSummary]
-
-
-class SessionTopicRequest(BaseModel):
-    """Attach a session to a research topic."""
-
-    topic_id: str = Field(min_length=1)
-
-
-class SessionTopicView(BaseModel):
-    """The session→topic link that was stored."""
-
-    session_id: str
-    topic_id: str
-
-
-class CorpusEntityView(BaseModel):
-    """One corpus entity as the API returns it."""
-
-    id: str
-    kind: str
-    topic_id: str | None = None
-    session_id: str | None = None
-    created_at: str
-    payload: dict[str, Any]
-
-
-class TopicEntitiesResponse(BaseModel):
-    """The accumulated corpus of one topic."""
-
-    topic_id: str
-    entities: list[CorpusEntityView]
-
-
-class SessionEntitiesResponse(BaseModel):
-    """The corpus one session attached: the session panel's research memory."""
-
-    session_id: str
-    entities: list[CorpusEntityView]
-
-
-class PromotionView(BaseModel):
-    """One promotion proposal as the approval queue shows it."""
-
-    proposal_id: str
-    algorithm_id: str
-    session_id: str | None = None
-    target: str
-    status: str
-    name: str
-    target_path: str
-    created_at: str
-    approved_at: str | None = None
-    approved_by: str | None = None
-    payload: dict[str, Any] = Field(default_factory=dict)
-
-
-class PromotionListResponse(BaseModel):
-    """Pending promotions of one session (the human decision queue)."""
-
-    items: list[PromotionView]
-
-
-class PromoteApproveResponse(BaseModel):
-    """The file a human approval created, and the chain it certifies (spec §11)."""
-
-    proposal_id: str
-    status: str
-    target: str
-    target_path: str
-    provenance: dict[str, Any]
-
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -966,6 +932,41 @@ def _validated_reproduce_manifest(config: LoomConfig, text: str) -> AnalysisSpec
 # ---------------------------------------------------------------------------
 
 
+#: How often the API process retries a session whose execution lease lapsed.
+#:
+#: The startup recovery (``resume_running_sessions``) runs once, immediately —
+#: while the killed process's lease is still live (TTL 300 s) — so on its own it
+#: never picks a crashed session up. The queue worker retries every
+#: ``RECOVERY_SWEEP_INTERVAL_S``, but a ``--no-worker`` deployment (or a split
+#: one whose worker is down) has nothing to retry with: this task is that
+#: retry. It is safe next to a worker: the sweep only returns sessions with a
+#: lapsed or missing lease, and the claim is atomic, so a live drive is never
+#: taken over (2026-11-12 audit, P1-2).
+_RECOVERY_SWEEP_INTERVAL_S = 30.0
+
+
+async def _recovery_sweep_loop(service: Any) -> None:
+    """Re-drive stalled sessions until cancelled (one thread-pool call per tick)."""
+    while True:
+        await asyncio.sleep(_RECOVERY_SWEEP_INTERVAL_S)
+        sweep = getattr(service, "sweep_stalled_sessions", None)
+        if not callable(sweep):
+            continue
+        try:
+            resumed = await run_in_threadpool(sweep)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("recovery sweep failed — continuing")
+            continue
+        if resumed:
+            logger.info(
+                "recovery sweep re-drove %d stalled session(s): %s",
+                len(resumed),
+                resumed,
+            )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """FastAPI lifespan: resume interrupted sessions on startup, shut down on exit.
@@ -976,11 +977,180 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     (``SessionRunnerService.shutdown``, audit fix №8), then close the
     durable store connection (T10.9).
     """
+    sweep_task: asyncio.Task[None] | None = None
     if app.state.resume_on_start:
         app.state.service.resume_running_sessions()
-    yield
-    app.state.service.shutdown()
-    app.state.store.close()
+        # The startup pass above is a single attempt; a lease left by a killed
+        # process is still live for its TTL, so recovery has to retry (see
+        # _RECOVERY_SWEEP_INTERVAL_S). It runs only when this process owns
+        # recovery: LOOM_RESUME_ON_START=0 is the operator saying the worker
+        # process owns it, and a sweep here would quietly contradict that.
+        sweep_task = asyncio.create_task(_recovery_sweep_loop(app.state.service))
+    try:
+        yield
+    finally:
+        if sweep_task is not None:
+            sweep_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await sweep_task
+        app.state.service.shutdown()
+        app.state.store.close()
+
+
+#: How long a Nextflow probe result is reused by ``/ready`` (seconds).
+#:
+#: ``nextflow -version`` starts a JVM (1-3 s on a laptop, up to 60 s on a cold
+#: container), and ``/ready`` is unauthenticated: probing on every call made a
+#: single monitoring client freeze the whole event loop (measured: three
+#: concurrent probes -> 9 s each, ``/health`` blocked 8.5 s, SSE not accepted).
+#: The version of a binary cannot change under a running process often enough to
+#: justify that cost, so a short TTL keeps readiness honest and the loop free.
+_READY_PROBE_TTL_S = 30.0
+_ready_probe_cache: dict[str, tuple[float, str | None, str | None]] = {}
+_ready_probe_lock = threading.Lock()
+#: Serialises the probe itself: concurrent cold callers share one JVM.
+_ready_probe_inflight = threading.Lock()
+
+
+def _nextflow_version_cached(config: Any) -> str:
+    """Cached ``nextflow -version`` for ``/ready`` (thread-pool safe).
+
+    One probe at a time: three concurrent cold ``/ready`` calls used to start
+    three JVMs and occupy three pool threads (the review of the fixes caught
+    that the cache only helped warm callers). A failure is cached for the same
+    TTL, so a monitoring client cannot turn a missing binary into a probe
+    storm; a fixed install becomes ready within one TTL, no restart.
+
+    Raises:
+        RuntimeError: The probe failed (missing binary, non-zero exit, timeout),
+            re-raised from the cached message while the entry is fresh.
+
+    """
+    key = str(getattr(config, "nextflow_path", None) or "nextflow")
+    hit, version, error = _probe_cache_lookup(key)
+    if hit:
+        return _probe_result(version, error)
+    with _ready_probe_inflight:
+        # A second waiter re-reads: the probe it was queued behind may have
+        # just filled the cache.
+        hit, version, error = _probe_cache_lookup(key)
+        if hit:
+            return _probe_result(version, error)
+        expires = time.monotonic() + _READY_PROBE_TTL_S
+        try:
+            version = check_nextflow(config)
+        except RuntimeError as exc:
+            with _ready_probe_lock:
+                _ready_probe_cache[key] = (expires, None, str(exc))
+            raise
+        with _ready_probe_lock:
+            _ready_probe_cache[key] = (expires, version, None)
+        return version
+
+
+def _probe_cache_lookup(key: str) -> tuple[bool, str | None, str | None]:
+    """A fresh cache entry for ``key``: (hit, version, error)."""
+    now = time.monotonic()
+    with _ready_probe_lock:
+        entry = _ready_probe_cache.get(key)
+    if entry is None or entry[0] <= now:
+        return False, None, None
+    return True, entry[1], entry[2]
+
+
+def _probe_result(version: str | None, error: str | None) -> str:
+    """The cached answer: the version, or the cached failure re-raised."""
+    if error is not None:
+        raise RuntimeError(error)
+    return str(version)
+
+
+#: Host names a loopback caller may use (its own machine).
+_LOOPBACK_HOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _header_host_name(value: str | None) -> str:
+    """Host name of a Host header or an Origin netloc, lowercased, no port."""
+    raw = (value or "").strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):  # [::1]:8000
+        end = raw.find("]")
+        name = raw[: end + 1] if end != -1 else raw
+    else:
+        # One colon is a port separator; more means a bare IPv6 literal.
+        name = raw.rsplit(":", 1)[0] if raw.count(":") == 1 else raw
+    # "localhost." is the absolute form of the same name: a browser can send
+    # it, and rejecting it was a false 403.
+    return name[:-1] if name.endswith(".") else name
+
+
+def _is_loopback_host(name: str) -> bool:
+    """Whether a host name is the local machine (localhost / a loopback IP)."""
+    if not name:
+        return False
+    if name in _LOOPBACK_HOST_NAMES:
+        return True
+    try:
+        return ipaddress.ip_address(name.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def _enforce_loopback_origin(request: Request, allowed_hosts: list[str]) -> None:
+    """Refuse a loopback request whose Host/Origin names a foreign site.
+
+    A loopback peer is unauthenticated by design (spec §3.2), so the request's
+    own origin is the only thing telling the operator's browser apart from a
+    page it happens to have open. DNS rebinding keeps the peer loopback while
+    the headers name the attacker's domain, which handed that page the whole
+    API (read /export/all and /settings/llm, create sessions) even with a
+    password set. Safe methods are exempt from the Origin rule (a plain GET
+    cannot change state) but not from the Host rule.
+
+    Raises:
+        HTTPException: 403 when the Host is not a loopback name (and not in
+            ``LOOM_ALLOWED_HOSTS``), or when an unsafe method arrives from a
+            cross-site context.
+
+    """
+    host = _header_host_name(request.headers.get("host"))
+    trusted = {item.strip().lower().rstrip(".") for item in allowed_hosts if item.strip()}
+    if host and not _is_loopback_host(host) and host not in trusted:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"untrusted Host header {host!r} for a loopback caller; "
+                "add it to LOOM_ALLOWED_HOSTS if this is a same-host proxy"
+            ),
+        )
+    if request.method in _SAFE_METHODS:
+        return
+    site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    # same-site is the operator's own machine on another port (the Vite dev
+    # server, a notebook): still local, and the Origin rule below decides.
+    if site and site not in {"same-origin", "none", "same-site"}:
+        raise HTTPException(status_code=403, detail="cross-site request rejected")
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin:
+        return
+    if origin == "null":
+        raise HTTPException(status_code=403, detail="cross-site request rejected")
+    origin_host = _header_host_name(urlsplit(origin).netloc)
+    # The request Host is what the browser typed, which a same-host proxy may
+    # rewrite to an internal name; LOOM_ALLOWED_HOSTS is the operator's list of
+    # trusted names for this install, so an Origin naming one of them is the
+    # same deployment talking to itself.
+    if _is_loopback_host(origin_host) or origin_host == host or origin_host in trusted:
+        return
+    raise HTTPException(status_code=403, detail="cross-site request rejected")
+
+
+def _reset_ready_probe_cache() -> None:
+    """Forget cached probes (tests and an explicit operator refresh)."""
+    with _ready_probe_lock:
+        _ready_probe_cache.clear()
 
 
 def _resume_on_start_default() -> bool:
@@ -1022,8 +1192,14 @@ def _drain(service: Any, timeout_s: float, *, poll_s: float = 0.1) -> int:
         time.sleep(min(poll_s, remaining))
 
 
+def _image_commit() -> str | None:
+    """Commit baked into the image at build time (the container has no .git)."""
+    value = os.getenv("LOOM_GIT_SHA", "").strip()
+    return value or None
+
+
 def _git_head() -> str | None:
-    """Full SHA of the checked-out commit; None outside a git checkout."""
+    """Full SHA of the checked-out commit; the image label outside a checkout."""
     try:
         completed = subprocess.run(
             ["git", "rev-parse", "HEAD"],
@@ -1033,10 +1209,55 @@ def _git_head() -> str | None:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return None
+        return _image_commit()
     if completed.returncode != 0:
-        return None
-    return completed.stdout.strip() or None
+        return _image_commit()
+    return completed.stdout.strip() or _image_commit()
+
+
+#: How often the update watchdog re-reads the updater state file (seconds).
+_UPDATE_WATCH_S = 3.0
+
+
+def _update_headers(token: str) -> dict[str, str]:
+    """Bearer header for the updater; an empty token keeps the internal call open."""
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def _lift_update_maintenance(app: FastAPI, reason: str) -> None:
+    """Undo maintenance after a failed update, so the server keeps serving.
+
+    A successful update recreates this process, so only the failure paths reach
+    here: the updater reported ``failed`` before touching the stack, or it never
+    finished. Lifting twice is harmless.
+    """
+    if not app.state.draining and not app.state.updating:
+        return
+    app.state.draining = False
+    app.state.updating = False
+    logger.warning("update maintenance lifted: %s", reason)
+
+
+def _watch_update(app: FastAPI, requested_at: str) -> None:
+    """Lift maintenance when the updater fails before the restart (or hangs).
+
+    Runs in a daemon thread: the request must answer 202 before the API is
+    recreated under it. The state file is the only channel — the updater never
+    calls back into a process it is about to replace.
+    """
+    timeout_s = max(app.state.config.update_timeout_s, 0)
+
+    def watch() -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            time.sleep(_UPDATE_WATCH_S)
+            state = read_state(app.state.config.update_state)
+            if state.get("state") == "failed" and (state.get("updated_at") or "") >= requested_at:
+                _lift_update_maintenance(app, "the updater reported a failed update")
+                return
+        _lift_update_maintenance(app, f"the updater did not finish in {timeout_s} s")
+
+    threading.Thread(target=watch, name="loom-update-watch", daemon=True).start()
 
 
 def create_app(
@@ -1062,9 +1283,10 @@ def create_app(
 
     """
     app_config = config or LoomConfig()
-    # The interactive docs are registered outside the auth dependency, so an
-    # unauthenticated deployment would publish the whole API schema.
-    docs_enabled = not app_config.api_token
+    # The interactive docs are registered outside the auth dependency, so a
+    # password-only deployment would publish the whole API schema: a password
+    # is a credential just like the bearer token (audit S6).
+    docs_enabled = not app_config.api_token and not auth_configured(app_config.auth_file)
     app = FastAPI(
         title="Loom",
         version=__version__,
@@ -1093,6 +1315,12 @@ def create_app(
     app.state.git_head = _git_head
     # Managed drain (spec §2.2.3): maintenance flag for POST /system/drain.
     app.state.draining = False
+    # Docker self-update (spec §2.2, 2026-11-13): this process only asks the
+    # updater sibling, which owns the Docker socket and pulls the new image.
+    # The client is shared (httpx is thread-safe) and replaceable in tests.
+    app.state.updating = False
+    app.state.update_http = httpx.Client(timeout=20.0)
+    app.state.update_lock = threading.Lock()
 
     @app.exception_handler(AuditJournalError)
     async def audit_journal_unavailable(_request: Request, exc: AuditJournalError) -> JSONResponse:
@@ -1109,10 +1337,15 @@ def create_app(
     # When set, every route except ``/health`` and ``/ready`` requires
     # ``Authorization: Bearer <token>``; when unset → open local dev mode.
     api_token = app.state.config.api_token
-    # Single-user password login (spec §3): read once at startup. A corrupt
-    # file raises here instead of silently degrading to open mode.
-    auth_record = load_auth(app.state.config.auth_file)
-    app.state.auth_record = auth_record
+    # Single-user password login (spec §3): the record is read once at startup,
+    # but through a live holder so the first-run setup and a later password
+    # change take effect without a restart. A corrupt file raises here instead
+    # of silently degrading to open mode.
+    auth_state = AuthState.load(app.state.config.auth_file)
+    app.state.auth = auth_state
+    # Kept for callers that read the record off the app; it is a startup
+    # snapshot, the live value is app.state.auth.record.
+    app.state.auth_record = auth_state.record
     app.state.login_limiter = RateLimiter()
 
     def verify_token(request: Request, authorization: str | None = Header(default=None)) -> None:
@@ -1127,17 +1360,32 @@ def create_app(
         require a same-origin fetch context (``SameSite`` is the first line of
         defence, this is the second).
         """
-        if not api_token and auth_record is None:
-            # No credential configured at all: the old open dev mode, which a
-            # non-loopback bind cannot reach (``require_secure_bind``).
+        record = auth_state.record
+        # A loopback caller is unauthenticated by design, so its own origin is
+        # the only thing separating the operator's browser from a page it has
+        # open (DNS rebinding). This runs FIRST: the credential-less branch
+        # below returns early, and that branch is the DEFAULT `loom serve`
+        # install -- exactly where the check must not be skipped (review of
+        # the fixes, 2026-11-12: it was, and the P1 was still open).
+        if request_is_loopback(request):
+            _enforce_loopback_origin(
+                request, list(getattr(app.state.config, "allowed_hosts", []) or [])
+            )
+        if not api_token and record is None:
+            # No credential configured at all. Loopback stays open (spec §3.2).
+            # Setup mode is the only state where a credential-less non-loopback
+            # caller is reachable by design — ``require_secure_bind`` refuses
+            # that bind otherwise — so there the answer is "not set up yet",
+            # never open. The insecure-bind opt-out keeps its documented open
+            # contract, which is why this is not unconditional.
+            if app.state.config.setup_allowed and not request_is_loopback(request):
+                raise HTTPException(status_code=401, detail="authentication is not configured yet")
             return
         if request_is_loopback(request):
             return
         if api_token and authorization and tokens_equal(authorization, f"Bearer {api_token}"):
             return
-        cookie_authenticated = verify_login_cookie(
-            auth_record, request.cookies.get(LOGIN_COOKIE)
-        ) or (
+        cookie_authenticated = verify_login_cookie(record, request.cookies.get(LOGIN_COOKIE)) or (
             api_token is not None and verify_cookie(api_token, request.cookies.get(SESSION_COOKIE))
         )
         if cookie_authenticated:
@@ -1220,7 +1468,7 @@ def create_app(
 
     # Browser surface (WP11): login/logout, the session browser the SPA reads,
     # and the SPA itself. All additive — the bearer API above is unchanged.
-    app.include_router(build_public_router(app.state.config, auth_record))
+    app.include_router(build_public_router(app.state.config, auth_state))
 
     app.include_router(
         build_private_router(
@@ -1231,7 +1479,7 @@ def create_app(
             service=app.state.service,
         )
     )
-    # Pilot surface (modes, data roots, inbox, export, audit, demo).
+    # Pilot surface (modes, data roots, inbox, export, audit).
     app.include_router(
         build_system_router(
             app.state.config,
@@ -1283,7 +1531,11 @@ def create_app(
         llm_status = _llm_config_status(app.state.config)
         sqlite_status = _sqlite_status(app.state.config)
         try:
-            version = check_nextflow(app.state.config.nextflow)
+            # Off the event loop: nextflow -version starts a JVM (1-60 s). A
+            # sync call here froze every HTTP and SSE response for its whole
+            # duration, and this route needs no credential (measured in the
+            # 2026-11-12 audit: three probes -> 9 s each, /health blocked 8.5 s).
+            version = await run_in_threadpool(_nextflow_version_cached, app.state.config.nextflow)
         except RuntimeError as exc:
             # §2.5 fail-fast: report before the first session, not at call time.
             raise HTTPException(
@@ -1351,6 +1603,138 @@ def create_app(
                 ),
             ) from exc
         return DrainResponse(draining=True, active_sessions=cancelled)
+
+    # -- system: Docker self-update (spec §2.2, 2026-11-13) --------------------
+
+    @app.get("/system/update", response_model=UpdateCheckResponse, dependencies=secure)
+    def system_update_check(refresh: bool = Query(default=False)) -> UpdateCheckResponse:
+        """Whether the registry serves a newer image than this deployment runs.
+
+        The updater sibling owns the Docker socket and the host registry
+        credentials, so it performs the probe (``docker manifest inspect``);
+        this authenticated route is the proxy the SPA calls. A native checkout
+        has no image to track and says so instead of guessing.
+        """
+        if app_config.deploy_kind != "docker":
+            return UpdateCheckResponse(
+                supported=False,
+                reason="native",
+                detail="native deployment: run 'loom update' on the host",
+            )
+        if not app_config.updater_url:
+            return UpdateCheckResponse(
+                supported=False,
+                reason="not-configured",
+                detail="no updater service is configured (LOOM_UPDATER_URL)",
+            )
+        try:
+            response = app.state.update_http.get(
+                f"{app_config.updater_url}/check",
+                params={"refresh": "1" if refresh else "0"},
+                headers=_update_headers(app_config.updater_token),
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            return UpdateCheckResponse(
+                supported=True,
+                image=app_config.update_image or None,
+                available=None,
+                detail=f"updater unavailable: {exc}",
+            )
+        return UpdateCheckResponse(
+            supported=True,
+            available=payload.get("available"),
+            image=payload.get("image") or app_config.update_image or None,
+            current_digest=payload.get("current_digest"),
+            latest_digest=payload.get("latest_digest"),
+            checked_at=payload.get("checked_at"),
+            reason=payload.get("reason"),
+            detail=payload.get("detail"),
+        )
+
+    @app.post(
+        "/system/update",
+        response_model=UpdateStartResponse,
+        status_code=202,
+        dependencies=secure,
+    )
+    def system_update() -> UpdateStartResponse:
+        """Drain, then let the updater pull and recreate the containers.
+
+        The response leaves before the recreate: the SPA polls
+        ``/system/update/status`` and ``/system/version`` while the API
+        disappears. Maintenance is lifted again when the updater reports a
+        pre-restart failure (or the timeout passes), so a failed pull cannot
+        leave the server refusing sessions until the next restart.
+        """
+        if app_config.deploy_kind != "docker":
+            raise HTTPException(
+                status_code=409,
+                detail="this is a native deployment: run 'loom update' on the host",
+            )
+        if not app_config.updater_url:
+            raise HTTPException(
+                status_code=503,
+                detail="no updater service is configured (LOOM_UPDATER_URL)",
+            )
+        with app.state.update_lock:
+            if app.state.updating:
+                raise HTTPException(status_code=409, detail="an update is already running")
+            app.state.updating = True
+        app.state.draining = True
+        try:
+            cancelled = _drain(app.state.service, app_config.drain_timeout_s)
+        except Exception as exc:
+            app.state.draining = False
+            app.state.updating = False
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"the drain failed: {exc}; maintenance was lifted and the server keeps serving"
+                ),
+            ) from exc
+        # The intent is attested before anything is touched: an audited action
+        # that cannot be recorded must not start a restart. The global handler
+        # turns the error into a 503; maintenance is lifted here so the server
+        # keeps serving instead of refusing sessions until the next boot.
+        try:
+            app.state.store.add_audit(
+                app_config.actor, "system.update", None, f"image={app_config.update_image}"
+            )
+        except AuditJournalError:
+            app.state.draining = False
+            app.state.updating = False
+            raise
+        # Stamped before the updater is asked: a failure can land before this
+        # request finishes, and the watchdog compares the state file against
+        # this instant to tell a stale "failed" from the run it started.
+        requested_at = datetime.now(UTC).isoformat()
+        try:
+            response = app.state.update_http.post(
+                f"{app_config.updater_url}/apply",
+                json={"image": app_config.update_image},
+                headers=_update_headers(app_config.updater_token),
+            )
+            response.raise_for_status()
+        except (httpx.HTTPError, ValueError) as exc:
+            app.state.draining = False
+            app.state.updating = False
+            raise HTTPException(
+                status_code=503,
+                detail=f"updater unavailable: {exc}; maintenance was lifted",
+            ) from exc
+        _watch_update(app, requested_at)
+        return UpdateStartResponse(started=True, draining=True, active_sessions=cancelled)
+
+    @app.get(
+        "/system/update/status",
+        response_model=UpdateStatusResponse,
+        dependencies=secure,
+    )
+    def system_update_status() -> UpdateStatusResponse:
+        """The updater's last/current phase, read from the shared state file."""
+        return UpdateStatusResponse(**read_state(app_config.update_state))
 
     # -- registry ------------------------------------------------------------
 
@@ -1466,11 +1850,24 @@ def create_app(
         response_model=PipelineMutationResponse,
         dependencies=secure,
     )
-    async def promote_pipeline_route(name: str) -> PipelineMutationResponse:
-        """Add an approved optional pipeline to the curated selector core."""
+    async def promote_pipeline_route(
+        name: str, body: PipelinePromoteRequest | None = None
+    ) -> PipelineMutationResponse:
+        """Add an approved optional pipeline to the curated selector core.
+
+        ``tier=core`` is the selector gate, so the route refuses a pipeline whose
+        manifest still has no calibrated thresholds or only glob placeholders
+        for its outputs (2026-11-12 audit: an empty draft became selector-visible
+        in two requests). An operator who accepts that risk sends
+        ``{"acknowledge_unverified": true}``; the acknowledgement is audited.
+        """
+        acknowledge = bool(body and body.acknowledge_unverified)
         try:
             spec = promote_pipeline(
-                app.state.config.registry_path, name, actor=app.state.config.actor
+                app.state.config.registry_path,
+                name,
+                actor=app.state.config.actor,
+                acknowledge_unverified=acknowledge,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1485,7 +1882,62 @@ def create_app(
         app.state.store.add_audit(
             app.state.config.actor, "pipeline.promote", None, f"name={spec.name}"
         )
+        if acknowledge:
+            # A second row: the promotion itself keeps its stable detail, and
+            # the acknowledgement is never silent (core is a promise).
+            app.state.store.add_audit(
+                app.state.config.actor,
+                "pipeline.promote.acknowledged",
+                None,
+                f"name={spec.name} unverified={promotion_readiness(spec)}",
+            )
         return PipelineMutationResponse(entry=_pipeline_entry(spec))
+
+    @app.get(
+        "/pipelines/{name}/estimate",
+        response_model=PipelineEstimateResponse,
+        dependencies=secure,
+    )
+    async def pipeline_estimate(name: str) -> PipelineEstimateResponse:
+        """Historical wall-clock range of finished runs plus manifest resources.
+
+        The SPA has always called this route (webapp/src/api/client.ts) and the
+        server never had it: the promise silently degraded to "Нет истории"
+        even with a long run history (2026-11-12 audit). The numbers come from
+        the same rows the cost view aggregates, so both views agree.
+        """
+        registry = _get_registry(app)
+        spec = next((item for item in registry.all_specs() if item.name == name), None)
+        if spec is None:
+            raise HTTPException(status_code=404, detail=f"unknown pipeline: {name}")
+        resources = (
+            {"cpus": spec.resources.cpus, "memory_gb": spec.resources.memory_gb}
+            if spec.resources is not None
+            else None
+        )
+        samples = app.state.store.estimate_for_pipeline(spec.name)
+        if not samples:
+            return PipelineEstimateResponse(
+                pipeline=spec.name,
+                available=False,
+                samples=0,
+                source="runs",
+                note="no finished run with recorded compute time yet",
+                version=spec.version,
+                resources=resources,
+            )
+        return PipelineEstimateResponse(
+            pipeline=spec.name,
+            available=True,
+            samples=len(samples),
+            seconds_min=min(samples),
+            seconds_max=max(samples),
+            seconds_median=float(statistics.median(samples)),
+            source="runs",
+            note="wall-clock seconds of finished runs (costs.compute_seconds)",
+            version=spec.version,
+            resources=resources,
+        )
 
     # -- skills (docs/agent-auto.md §7; the management UI) --------------------
 
@@ -1624,7 +2076,6 @@ def create_app(
             data_dir=data_dir,
             actor=app.state.config.actor,
             pipeline_name=pipeline_name,
-            agent_mode=request.agent_mode or app.state.config.agent_mode,
         )
         app.state.store.add_audit(
             app.state.config.actor,
@@ -1648,10 +2099,6 @@ def create_app(
         # The mode is fixed at creation: a client cannot turn a reproduce run
         # into an exploratory one (or vice versa) after the fact.
         session_mode = session.get("mode") or "explore"
-        if request.agent_mode is not None:
-            # The SPA creates and submits in one round trip; the run mode it
-            # names applies while the session has not started yet.
-            app.state.store.set_agent_mode(session_id, request.agent_mode)
         selected_dir: str | None = None
         if request.data_dir is not None:
             selected_dir = _validated_data_dir(app.state.config, request.data_dir)
@@ -1758,11 +2205,6 @@ def create_app(
                 app.state.service.queue_message(session_id, request.task_text)
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
-            # The operator's turn is on screen now, not only after the drive
-            # drains the queue at its next step boundary.
-            app.state.service.events.publish(
-                session_id, "user_message", {"text": request.task_text}
-            )
             app.state.store.add_audit(
                 app.state.config.actor,
                 "session.steer",
@@ -1771,10 +2213,11 @@ def create_app(
             )
             return TaskAccepted(status="queued")
         try:
+            # The service publishes the user turn before it starts the drive:
+            # publishing here would race a fast `done` and lose the message.
             app.state.service.continue_session(session_id, request.task_text)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        app.state.service.events.publish(session_id, "user_message", {"text": request.task_text})
         app.state.store.add_audit(
             app.state.config.actor,
             "session.message",
@@ -1837,7 +2280,6 @@ def create_app(
             app.state.service.queue_message(session_id, request.text)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        app.state.service.events.publish(session_id, "user_message", {"text": request.text})
         app.state.store.add_audit(
             app.state.config.actor,
             "session.steer",
@@ -1877,23 +2319,12 @@ def create_app(
         dependencies=secure,
     )
     async def set_hitl_profile(session_id: str, request: HitlToggleRequest) -> HitlToggleResponse:
-        """Switch the HITL preset of an Auto session (spec §3.2).
+        """Switch the HITL preset of a session (spec §3.2).
 
         The fact is written immediately and a running drive reads it at every
-        step boundary, so the switch applies from the next step. Explore runs
-        the free preset by definition: there is nothing to toggle, so the call
-        is refused instead of silently ignored.
+        step boundary, so the switch applies from the next step.
         """
-        session = _get_session(app, session_id)
-        agent_mode = _agent_mode_of(session)
-        if agent_mode == "explore":
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "explore sessions run the free HITL profile; "
-                    "the toggle applies to Auto sessions"
-                ),
-            )
+        _get_session(app, session_id)
         app.state.store.set_fact(session_id, "hitl_profile", {"profile": request.profile})
         app.state.store.add_audit(
             app.state.config.actor,
@@ -1903,7 +2334,6 @@ def create_app(
         )
         return HitlToggleResponse(
             session_id=session_id,
-            agent_mode=agent_mode,
             hitl_profile=request.profile,
         )
 
@@ -1996,10 +2426,12 @@ def create_app(
         """SSE stream of inbox-worthy events across every session.
 
         The inbox badge used to poll every 20 seconds, so an operator learned
-        about a paused gate up to 20 s late. This stream is live only: it
-        carries the kinds that change the badge (hitl_pending, hitl_resolved,
-        done, error, verdict), and a client that missed a frame simply refetches
-        the inbox instead of replaying a journal it never opened.
+        about a paused gate up to 20 s late. The stream never replays a journal
+        it never opened: it carries the kinds that change the badge
+        (hitl_pending, hitl_resolved, done, error, verdict) from this process's
+        live queue AND from a poll of the shared store, so a gate opened by the
+        worker process arrives within one poll interval. A client that missed a
+        frame simply refetches the inbox.
         """
         bus = app.state.service.events
 
@@ -2377,38 +2809,6 @@ def create_app(
         )
         return Response(content=text, media_type="text/markdown")
 
-    @app.get("/sessions/{session_id}/report/research", dependencies=secure)
-    async def get_research_report(session_id: str) -> Response:
-        """Render the Explore research report from the session's corpus (§10).
-
-        Every statement comes from a typed corpus entity, so the report cites
-        only what the session attached. 404 until at least one entity exists:
-        an empty report would look like a finished literature review.
-        """
-        session = _get_session(app, session_id)
-        corpus = SqliteCorpusStore(app.state.store).by_session(session_id)
-        if not corpus:
-            raise HTTPException(
-                status_code=404,
-                detail="this session has no corpus entities yet",
-            )
-        artifacts = [
-            {
-                "path": entity.payload.get("artifact_path"),
-                "sha256": entity.payload.get("sha256"),
-            }
-            for entity in corpus
-            if entity.kind == "algorithm"
-        ]
-        text = render_research_report(
-            session_id=session_id,
-            question=str(session.get("task_text") or ""),
-            corpus=corpus,
-            artifacts=artifacts,
-            journal_steps=app.state.store.decisions(session_id),
-        )
-        return Response(content=text, media_type="text/markdown")
-
     @app.get("/support/matrix", dependencies=secure)
     async def get_support_matrix(status: str | None = None) -> dict[str, Any]:
         """Validated/experimental (pipeline, organism pack, data kind) rows.
@@ -2422,178 +2822,6 @@ def create_app(
                 status_code=422, detail="status must be 'experimental' or 'validated'"
             )
         return {"items": app.state.store.list_validations(status=status)}
-
-    # -- research topics (spec §4.1) -----------------------------------------
-
-    @app.post("/corpus/topics", response_model=TopicView, status_code=201, dependencies=secure)
-    async def create_research_topic(request: TopicCreateRequest) -> TopicView:
-        """Create a research topic: the shell around a series of sessions."""
-        try:
-            topic = corpus_topics.create_topic(app.state.store, request.title, request.question)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return TopicView(
-            id=topic.id,
-            title=topic.title,
-            question=topic.question,
-            created_at=topic.created_at,
-        )
-
-    @app.get("/corpus/topics", response_model=TopicListResponse, dependencies=secure)
-    async def list_research_topics() -> TopicListResponse:
-        """Topics with the accumulated corpus counters the Explore home shows."""
-        return TopicListResponse(
-            topics=[
-                TopicSummary.model_validate(item)
-                for item in corpus_topics.list_topics(app.state.store)
-            ]
-        )
-
-    @app.get(
-        "/corpus/topics/{topic_id}/entities",
-        response_model=TopicEntitiesResponse,
-        dependencies=secure,
-    )
-    async def list_topic_entities(topic_id: str, kind: str | None = None) -> TopicEntitiesResponse:
-        """Union of the corpora of the topic's sessions and its own attachments."""
-        store = app.state.store
-        if corpus_topics.get_topic(store, topic_id) is None:
-            raise HTTPException(status_code=404, detail=f"unknown topic: {topic_id}")
-        if kind is not None and kind not in ENTITY_MODELS:
-            raise HTTPException(status_code=422, detail=f"unknown corpus kind: {kind}")
-        entities = corpus_topics.topic_corpus(SqliteCorpusStore(store), store, topic_id)
-        return TopicEntitiesResponse(
-            topic_id=topic_id,
-            entities=[
-                CorpusEntityView(
-                    id=entity.id,
-                    kind=entity.kind,
-                    topic_id=entity.topic_id,
-                    session_id=entity.session_id,
-                    created_at=entity.created_at,
-                    payload=entity.payload,
-                )
-                for entity in entities
-                if kind is None or entity.kind == kind
-            ],
-        )
-
-    @app.get(
-        "/sessions/{session_id}/corpus",
-        response_model=SessionEntitiesResponse,
-        dependencies=secure,
-    )
-    async def list_session_corpus(
-        session_id: str, kind: str | None = None
-    ) -> SessionEntitiesResponse:
-        """The research memory of one session: what it already attached, newest last.
-
-        The Explore panel renders this instead of the topic union: a session's
-        own corpus is what its report cites (§8.1), and a kind filter is the
-        same one the topic view accepts.
-        """
-        _get_session(app, session_id)
-        if kind is not None and kind not in ENTITY_MODELS:
-            raise HTTPException(status_code=422, detail=f"unknown corpus kind: {kind}")
-        entities = list_entities(app.state.store, session_id=session_id, kind=kind)
-        return SessionEntitiesResponse(
-            session_id=session_id,
-            entities=[
-                CorpusEntityView(
-                    id=entity["id"],
-                    kind=entity["kind"],
-                    topic_id=entity["topic_id"],
-                    session_id=entity["session_id"],
-                    created_at=entity["created_at"],
-                    payload=entity["payload"],
-                )
-                for entity in entities
-            ],
-        )
-
-    @app.post(
-        "/sessions/{session_id}/topic",
-        response_model=SessionTopicView,
-        dependencies=secure,
-    )
-    async def attach_session_topic(
-        session_id: str, request: SessionTopicRequest
-    ) -> SessionTopicView:
-        """Point a session at a research topic (an append-only session fact)."""
-        _get_session(app, session_id)
-        try:
-            corpus_topics.set_session_topic(app.state.store, session_id, request.topic_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return SessionTopicView(session_id=session_id, topic_id=request.topic_id)
-
-    # -- promotion: the one mandatory human decision of the loop (§11) --------
-
-    @app.get(
-        "/corpus/promotions",
-        response_model=PromotionListResponse,
-        dependencies=secure,
-    )
-    async def list_corpus_promotions(
-        session_id: str | None = None,
-        status: str | None = "pending",
-    ) -> PromotionListResponse:
-        """The promotions waiting for a human, for one session by default.
-
-        The agent's promote tool only proposes; this is the queue the session
-        panel renders so the human decides from the research screen instead of
-        calling the approval endpoint by hand.
-        """
-        rows = list_proposals(app.state.store, session_id=session_id, status=status or None)
-        return PromotionListResponse(items=[PromotionView(**row.as_dict()) for row in rows])
-
-    @app.post(
-        "/corpus/promote/{proposal_id}/approve",
-        response_model=PromoteApproveResponse,
-        dependencies=secure,
-    )
-    async def approve_corpus_promotion(proposal_id: str) -> PromoteApproveResponse:
-        """Approve a pending promotion: write the skill/manifest and its provenance.
-
-        The agent's ``promote`` tool only proposes. This endpoint is the human
-        gate: it writes the target file and one ``promote.approve`` audit event
-        naming the algorithm, its sha256, the experiment notes it produced, the
-        session/step and who approved it when. An unapproved algorithm is never
-        removed from the corpus.
-        """
-        # The promoted code may live in the artifact store or in the session's
-        # workspace; the approval may read those two roots and nothing else.
-        promotion = get_proposal(app.state.store, proposal_id)
-        workspace = (
-            Path(app.state.config.artifact_root) / promotion.session_id / "workspace"
-            if promotion is not None and promotion.session_id
-            else None
-        )
-        artifact_roots: tuple[str | Path, ...] = (
-            (app.state.config.artifact_root,)
-            if workspace is None
-            else (app.state.config.artifact_root, workspace)
-        )
-        try:
-            result = approve_proposal(
-                app.state.store,
-                proposal_id,
-                actor=app.state.config.actor,
-                skills_root=app.state.config.skills_path,
-                registry_root=app.state.config.registry_path,
-                artifact_roots=artifact_roots,
-            )
-        except PromoteNotFound as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except PromoteStateError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except PromoteError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except OSError as exc:
-            raise HTTPException(
-                status_code=503, detail=f"promotion target is not writable: {exc}"
-            ) from exc
-        return PromoteApproveResponse(**result)
 
     # Registered last: the SPA fallback must only see paths the API did not
     # claim, otherwise an unknown /sessions/... would answer HTML.

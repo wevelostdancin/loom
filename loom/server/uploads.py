@@ -316,7 +316,15 @@ async def receive_chunk(
         raise UploadError(413, f"upload is larger than {config.upload_max_mb} MB")
     written = 0
     try:
-        descriptor = os.open(part, os.O_RDWR | os.O_CREAT, 0o644)
+        # A partial file must never be world-readable, including one left by an
+        # older version: fchmod fixes inherited modes as well as fresh creates.
+        descriptor = os.open(part, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+            raise
     except OSError as exc:
         raise UploadError(503, f"cannot store the upload: {exc}") from exc
     try:

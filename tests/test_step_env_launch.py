@@ -16,6 +16,8 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from loom.core.config import NextflowConfig
 from loom.execution.executor import CancellationToken
 from loom.execution.models import OutputContract, PlanStep
@@ -74,12 +76,13 @@ def config(tmp_path: Path) -> NextflowConfig:
 def fake_launch(seen: list[dict[str, object]]):
     """A run_pipeline look-alike: records the config and the environment it sees."""
 
-    def launch(request, cfg, *, run_id: str, work_dir, resume: bool) -> RunHandle:
+    def launch(request, cfg, *, run_id: str, work_dir, resume: bool, env=None) -> RunHandle:
         seen.append(
             {
                 "profile": cfg.profile,
-                "path": os.environ.get("PATH", ""),
-                "conda_prefix": os.environ.get("CONDA_PREFIX"),
+                "path": (env or {}).get("PATH", ""),
+                "conda_prefix": (env or {}).get("CONDA_PREFIX"),
+                "env": env,
             }
         )
         log = (Path(work_dir) / "runner.log").open("w", encoding="utf-8")
@@ -164,6 +167,7 @@ def test_a_step_runs_in_the_environment_it_named(tmp_path: Path, monkeypatch) ->
     assert "CONDA_PREFIX" not in os.environ
 
 
+@pytest.mark.slow
 def test_the_launched_process_inherits_the_environment(tmp_path: Path, monkeypatch) -> None:
     """The real launcher path: the child sees the prefix, not just the parent."""
     env_root = tmp_path / "envs"
@@ -182,6 +186,8 @@ def test_the_launched_process_inherits_the_environment(tmp_path: Path, monkeypat
     )
     binary.chmod(0o755)
     monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    monkeypatch.setenv("AUDIT_SECRET_TOKEN", "child-canary")
+    monkeypatch.setenv("OPENAI_API_KEY", "child-key-canary")
     runner = NextflowStepRunner(
         FakeRegistry(),
         NextflowConfig(
@@ -205,6 +211,8 @@ def test_the_launched_process_inherits_the_environment(tmp_path: Path, monkeypat
     )
     assert child["PATH"].startswith(f"{env_dir / 'bin'}{os.pathsep}")
     assert child["CONDA_PREFIX"] == str(env_dir)
+    assert "AUDIT_SECRET_TOKEN" not in child
+    assert "OPENAI_API_KEY" not in child
 
 
 def test_an_unknown_environment_is_a_prelaunch_failure(tmp_path: Path, monkeypatch) -> None:
@@ -274,3 +282,28 @@ def test_a_registry_pipeline_step_keeps_the_deployment_profile(tmp_path: Path, m
 
     assert result.state.value == "succeeded", result.error
     assert seen[0]["profile"] == "docker"
+
+
+def test_the_launch_env_is_explicit_and_secret_free(tmp_path: Path, monkeypatch) -> None:
+    """The launcher receives an env mapping; no secret and no global patch."""
+    env_root = tmp_path / "envs"
+    env_dir = _environment(env_root)
+    seen: list[dict[str, object]] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen))
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    monkeypatch.setenv("AUDIT_SECRET_TOKEN", "launch-canary")
+    monkeypatch.setenv("LOOM_API_TOKEN", "launch-token")
+    runner = NextflowStepRunner(
+        FakeRegistry(), config(tmp_path), session_id="s1", env_root=env_root
+    )
+
+    result = run_step(runner, tmp_path / "run", make_step(env="bio-tools"))
+
+    assert result.state.value == "succeeded", result.error
+    env = seen[0]["env"]
+    assert isinstance(env, dict), "run_pipeline received no explicit env mapping"
+    assert "AUDIT_SECRET_TOKEN" not in env
+    assert "LOOM_API_TOKEN" not in env
+    assert env["CONDA_PREFIX"] == str(env_dir)
+    assert env["PATH"].startswith(f"{env_dir / 'bin'}{os.pathsep}")
+    assert "CONDA_PREFIX" not in os.environ

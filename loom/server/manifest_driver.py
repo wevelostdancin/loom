@@ -254,7 +254,9 @@ class ManifestMixin(_RunnerBase):
                 "error": "the operator confirmed the process is gone; the outcome is unknown",
             },
         )
-        self.store.clear_pending(session_id)
+        # Take the gate atomically and announce exactly it: clear_pending +
+        # publish would announce a gate a concurrent path already resolved.
+        self._resolve_gate(session_id, "approve")
         self.store.update_status(session_id, "running")
         self._submit(session_id, _MODE_RESUME, approve_content={"interrupted_run": run_id})
 
@@ -280,7 +282,9 @@ class ManifestMixin(_RunnerBase):
         """The cancel route of an open-run pause: stop it, then cancel the session."""
         run_id = self._hitl_run_id(pending, None)
         self.cancel_run(session_id, run_id, actor=self.config.actor, resolve_pause=False)
-        self.store.clear_pending(session_id)
+        # Same contract as approve: the gate is taken and announced as one row,
+        # never cleared blindly and then announced.
+        self._resolve_gate(session_id, "cancel")
         self.store.remove(session_id)
         self.events.publish(
             session_id,
@@ -332,7 +336,7 @@ class ManifestMixin(_RunnerBase):
         analysis = _resolve_manifest_inputs(analysis, manifest_dir)
         registry_path = self.config.registry_path
         if manifest_dir:
-            # A self-contained bundle may carry its own registry (the demo
+            # A self-contained bundle may carry its own registry (the test
             # fixture does); the global registry remains the fallback.
             local_registry = Path(manifest_dir) / "registry"
             if local_registry.is_dir():
@@ -367,7 +371,7 @@ class ManifestMixin(_RunnerBase):
         """The reference registry this session resolves against.
 
         A manifest bundle that ships references.yaml next to its registry wins
-        over the deployment-wide file: the synthetic demo and a paper bundle
+        over the deployment-wide file: the synthetic fixture and a paper bundle
         carry their own identities, and a selector must not resolve to a
         different entry that happens to share organism/assembly.
         """
@@ -383,7 +387,7 @@ class ManifestMixin(_RunnerBase):
     ) -> ReferenceEntry | None:
         """Resolve the reference, preferring a references.yaml next to the manifest.
 
-        A self-contained manifest directory (the synthetic demo, a paper
+        A self-contained manifest directory (the synthetic fixture, a paper
         bundle) ships its own reference registry; the global one remains the
         fallback, so existing deployments are unchanged.
         """
@@ -423,6 +427,7 @@ class ManifestMixin(_RunnerBase):
             nextflow=dataclasses.replace(
                 self.config.nextflow,
                 run_timeout_s=self.config.run_timeout_seconds,
+                pre_command_timeout_s=self.config.pre_command_timeout_s,
             ),
         )
 
@@ -453,7 +458,7 @@ class ManifestMixin(_RunnerBase):
             str(root)
             for root in (
                 data_dir,
-                # A manifest (paper/demo) resolves its inputs and reference
+                # A manifest (paper/fixture) resolves its inputs and reference
                 # under its own directory; those files are legitimate plan
                 # inputs even when the session has no data_dir.
                 session.get("manifest_dir"),
@@ -1157,7 +1162,6 @@ class ManifestMixin(_RunnerBase):
             allow_shell=self.config.sandbox_allow_shell,
             memory_mb=self.config.sandbox_memory_mb,
             packages=self.config.sandbox_packages,
-            enabled=self.config.sandbox_enabled,
             native=self.config.sandbox_native,
         )
 

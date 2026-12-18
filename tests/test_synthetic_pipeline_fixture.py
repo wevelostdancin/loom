@@ -98,7 +98,7 @@ def test_paper_analysis_and_preflight_are_ready() -> None:
 
 
 def test_pipeline_hash_resolves_the_repo_relative_script_from_a_nested_registry() -> None:
-    """The demo registry is nested under the repo root, not at it.
+    """The fixture registry is nested under the repo root, not at it.
 
     The manifest pins a repo-relative script; a registry at
     examples/synthetic-rnaseq/registry must resolve it from the repository root

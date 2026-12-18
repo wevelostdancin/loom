@@ -1,0 +1,54 @@
+.export-note {
+  margin: 12px 0 0;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-caption);
+}
+
+.export-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 0;
+  color: var(--loom-error-text);
+  font-size: var(--loom-fs-caption);
+}
+
+.export-list {
+  display: grid;
+  gap: 8px;
+  margin: 18px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.export-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: var(--loom-hairline) solid var(--loom-border-1);
+  border-radius: var(--loom-r-md);
+  background: var(--loom-bg-l1);
+}
+
+.export-main {
+  min-width: 0;
+}
+
+.export-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 550;
+}
+
+.export-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  color: var(--loom-label-caption);
+  font-size: var(--loom-fs-caption);
+}

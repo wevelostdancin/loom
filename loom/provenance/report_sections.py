@@ -1,23 +1,14 @@
 """Five deterministic sections of an explore report (docs/pilot.md D8).
 
 Every number rendered here comes from a typed model (DataProfile, Decision,
-ReferenceChoice, ChainSpec, Verification). The LLM never produces them; a
-reader can trace each line to a fact stored on the session.
-
-``render_research_report`` is the Explore research report (spec §10): it reads
-only typed corpus entities, so each synthesis statement maps to a claim marker,
-a paper, a locator and the quote, and each number maps to the artifact that
-produced it and the journal step that recorded the run.
+ReferenceChoice, Verification). The LLM never produces them; a reader can trace
+each line to a fact stored on the session.
 """
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
 
-from loom.corpus.models import CorpusEntity
 from loom.explore.models import (
     DataProfile,
     Decision,
@@ -27,7 +18,7 @@ from loom.explore.models import (
     VerificationStatus,
 )
 
-__all__ = ["render_explore_report", "render_research_report"]
+__all__ = ["render_explore_report"]
 
 _TRUST_LABEL = {
     VerificationStatus.PASS: "execution completed · required checks passed",
@@ -221,216 +212,5 @@ def render_explore_report(
     lines.extend(_verification_section(verification))
     lines.append("")
     lines.extend(_limits_section(profile, decision, reference, verification))
-    lines.append("")
-    return "\n".join(lines)
-
-
-def _identifiers(payload: Mapping[str, Any]) -> list[str]:
-    """The publication identifiers a paper carries, in a stable order."""
-    identifiers: list[str] = []
-    for key, label in (("pmid", "PMID"), ("pmcid", "PMCID"), ("doi", "DOI")):
-        value = payload.get(key)
-        if value:
-            identifiers.append(f"{label} {value}")
-    return identifiers
-
-
-def _paper_citation(payload: Mapping[str, Any]) -> str:
-    """``Paper "Title" (PMID 123456)`` — the citable form of one paper."""
-    title = str(payload.get("title") or "(untitled)")
-    identifiers = "; ".join(_identifiers(payload)) or "no identifier"
-    return f'Paper "{title}" ({identifiers})'
-
-
-def _authors(payload: Mapping[str, Any]) -> str:
-    raw = payload.get("authors") or ()
-    authors = [str(author) for author in raw]
-    if not authors:
-        return ""
-    listed = ", ".join(authors[:3])
-    return f"{listed} et al." if len(authors) > 3 else listed
-
-
-def _read_paper_line(paper: CorpusEntity) -> str:
-    payload = paper.payload
-    title = str(payload.get("title") or "(untitled)")
-    year = payload.get("year")
-    line = f'- "{title}"' + (f" ({year})" if year else "")
-    identifiers = "; ".join(_identifiers(payload)) or "no identifier"
-    authors = _authors(payload)
-    return f"{line} — {identifiers}" + (f" — {authors}" if authors else "")
-
-
-def _artifact_digests(
-    corpus: Sequence[CorpusEntity], artifacts: Sequence[Mapping[str, Any]]
-) -> dict[str, str]:
-    """Artifact path → sha256, from the corpus algorithms and the caller's list."""
-    digests: dict[str, str] = {}
-    for entity in corpus:
-        if entity.kind != "algorithm":
-            continue
-        path, sha = entity.payload.get("artifact_path"), entity.payload.get("sha256")
-        if path and sha:
-            digests.setdefault(str(path), str(sha))
-    for entry in artifacts:
-        path, sha = entry.get("path"), entry.get("sha256")
-        if path and sha:
-            digests[str(path)] = str(sha)
-    return digests
-
-
-def _journal_steps(journal_steps: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-    """Artifact path → the first journal step that recorded it."""
-    steps: dict[str, int] = {}
-    for row in journal_steps:
-        seq = row.get("seq")
-        if seq is None:
-            continue
-        recorded = row.get("artifacts") or ()
-        if isinstance(recorded, str):
-            try:
-                recorded = json.loads(recorded)
-            except json.JSONDecodeError:
-                recorded = ()
-        for path in recorded:
-            steps.setdefault(str(path), int(seq))
-    return steps
-
-
-def _number_reference(
-    payload: Mapping[str, Any],
-    digests: Mapping[str, str],
-    steps: Mapping[str, int],
-) -> str:
-    """The run + artifact + sha256 + journal step a note's numbers came from.
-
-    A note may be attached with a run id alone (``corpus.service`` accepts it):
-    that run is the provenance of its numbers, so the reference never reports
-    it as unrecorded.
-    """
-    raw_run = payload.get("run_id")
-    run = str(raw_run) if raw_run else ""
-    raw_path = payload.get("artifact_path")
-    path = str(raw_path) if raw_path else ""
-    sha = digests.get(path) if path else ""
-    step = steps.get(path) if path else None
-    parts = [f"run {run}"] if run else []
-    if path:
-        parts.append(f"artifact {path} sha256 {sha or 'not recorded'}")
-        parts.append(f"journal step {step if step is not None else 'not recorded'}")
-    if not parts:
-        return "[run not recorded; artifact not recorded; journal step not recorded]"
-    return "[" + "; ".join(parts) + "]"
-
-
-def _algorithm_line(payload: Mapping[str, Any], digests: Mapping[str, str]) -> str:
-    name = str(payload.get("name") or "(unnamed)")
-    description = str(payload.get("description") or "")
-    raw_path = payload.get("artifact_path")
-    path = str(raw_path) if raw_path else ""
-    sha = payload.get("sha256") or (digests.get(path) if path else "")
-    line = f"- {name}"
-    if description:
-        line += f": {description}"
-    return f"{line} (artifact {path or 'not recorded'}; sha256 {sha or 'not recorded'})"
-
-
-def render_research_report(
-    *,
-    session_id: str,
-    question: str,
-    corpus: Sequence[CorpusEntity],
-    artifacts: Sequence[Mapping[str, Any]] = (),
-    journal_steps: Sequence[Mapping[str, Any]] = (),
-) -> str:
-    """Render the seven Explore research report sections as Markdown (spec §10).
-
-    Args:
-        session_id: Session the report belongs to.
-        question: The research question the session pursued.
-        corpus: Typed corpus entities attached by the session, in insertion
-            order — the report never invents an entity that is not here.
-        artifacts: Artifact records (``path`` + ``sha256``) a number can point
-            at; corpus algorithms are a fallback digest source.
-        journal_steps: Session journal rows (``seq`` + ``artifacts``) that map
-            an artifact to the step that produced it.
-
-    Returns:
-        Markdown text; a claim that is not in the corpus is never cited, and a
-        number whose artifact or step is unknown says so instead of guessing.
-
-    """
-    papers = [entity for entity in corpus if entity.kind == "paper"]
-    claims = [entity for entity in corpus if entity.kind == "claim"]
-    hypotheses = [entity for entity in corpus if entity.kind == "hypothesis"]
-    experiments = [entity for entity in corpus if entity.kind == "experiment_note"]
-    algorithms = [entity for entity in corpus if entity.kind == "algorithm"]
-    papers_by_id = {entity.id: entity for entity in papers}
-    digests = _artifact_digests(corpus, artifacts)
-    steps = _journal_steps(journal_steps)
-
-    lines = [
-        "# Loom research report",
-        "",
-        f"- session: {session_id}",
-        "- trust label: research notes only · not a reproducibility verdict",
-        "",
-        "## Вопрос",
-        "",
-        question.strip() or "No question was recorded for this session.",
-        "",
-        "## Что прочитано",
-        "",
-    ]
-    if papers:
-        lines.extend(_read_paper_line(paper) for paper in papers)
-    else:
-        lines.append("No papers were read in this session.")
-    lines.extend(["", "## Синтез", ""])
-    if claims:
-        lines.extend(
-            f"- [C{index}] {entity.payload.get('text') or '(no claim text)'}"
-            for index, entity in enumerate(claims, start=1)
-        )
-    else:
-        lines.append("No claims are attached to this session yet.")
-    lines.extend(["", "## Гипотезы", ""])
-    if hypotheses:
-        lines.extend(
-            f"- [{entity.payload.get('status') or 'open'}]"
-            f" {entity.payload.get('text') or '(no hypothesis text)'}"
-            for entity in hypotheses
-        )
-    else:
-        lines.append("No hypotheses were recorded.")
-    lines.extend(["", "## Эксперименты", ""])
-    if experiments:
-        lines.extend(
-            f"- {entity.payload.get('text') or '(no observation text)'}"
-            f" {_number_reference(entity.payload, digests, steps)}"
-            for entity in experiments
-        )
-    else:
-        lines.append("No experiments were run.")
-    lines.extend(["", "## Алгоритмы", ""])
-    if algorithms:
-        lines.extend(_algorithm_line(entity.payload, digests) for entity in algorithms)
-    else:
-        lines.append("No algorithms were written.")
-    lines.extend(["", "## Источники", ""])
-    if claims:
-        for index, claim in enumerate(claims, start=1):
-            payload = claim.payload
-            paper = papers_by_id.get(str(payload.get("paper_id") or ""))
-            source = (
-                _paper_citation(paper.payload)
-                if paper is not None
-                else f"Paper {payload.get('paper_id') or '(no paper id)'} (not in this corpus)"
-            )
-            locator = payload.get("locator") or "no locator"
-            quote = payload.get("quote") or ""
-            lines.append(f'- C{index} → {source} + locator "{locator}" + quote "{quote}"')
-    else:
-        lines.append("No claims to cite.")
     lines.append("")
     return "\n".join(lines)

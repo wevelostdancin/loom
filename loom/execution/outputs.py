@@ -32,6 +32,7 @@ __all__ = [
     "MISSING_REQUIRED_OUTPUT",
     "OUTPUT_CHANGED",
     "OUTPUT_ESCAPED",
+    "RESERVED_OUTPUT",
     "UNREADABLE_OUTPUT",
     "OutputVerification",
     "verify_frozen",
@@ -48,8 +49,27 @@ UNREADABLE_OUTPUT = "unreadable_output"
 OUTPUT_CHANGED = "output_changed"
 #: A matched path resolves outside the attempt work dir (planted symlink).
 OUTPUT_ESCAPED = "output_escaped"
+#: A contract names the runner's own bookkeeping file: it proves nothing.
+RESERVED_OUTPUT = "reserved_output"
 
 _CHUNK_SIZE = 1024 * 1024
+
+#: Bookkeeping the runner writes at the attempt work-dir root before any
+#: pipeline output. They always exist, so a contract naming one would certify
+#: itself: the step would "succeed" with no analytical result. Only the root is
+#: reserved -- a pipeline may legitimately produce results/trace.txt.
+_RESERVED_RUN_FILES = frozenset(
+    {
+        "runner.log",
+        "trace.txt",
+        "params.yaml",
+        ".nextflow.log",
+        "launch.json",
+        "launch.lock",
+        "pre_commands.log",
+        "pre_commands.done",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -264,6 +284,17 @@ def _verify_contract(
             MISSING_REQUIRED_OUTPUT,
             f"required output {contract.name!r} not found: {contract.glob}",
         )
+    for match in matches:
+        # Case-insensitive: the filesystems this runs on (macOS APFS, Windows)
+        # are, so RUNNER.LOG names the same bookkeeping file and used to pass
+        # the check (review of the fixes, 2026-11-12).
+        reserved = _relative(match, root).lower()
+        if reserved in _RESERVED_RUN_FILES:
+            raise _ContractError(
+                RESERVED_OUTPUT,
+                f"output {contract.name!r} names the runner's own bookkeeping file"
+                f" {reserved!r}; declare a file the analysis produced",
+            )
     if contract.kind == "dir":
         return _verify_directories(contract, matches, root)
     return _verify_files(contract, matches, root)

@@ -2,8 +2,8 @@
 
 **Reproducible agro/biotech analysis platform with a built-in audit trail.**
 
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue.svg)](pyproject.toml)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](pyproject.toml)
 
 Loom turns a natural-language analysis request — or an explicit `analysis.yaml` — into a
 **reproducible, audited pipeline run**: it selects a curated Nextflow pipeline, validates the
@@ -13,9 +13,9 @@ Markdown report) that can be handed to a reviewer or attached to a paper.
 The design principle is *"one core, many pipelines, the agent is the selector"*: adding a pipeline
 means adding a registry entry, not rewriting the core.
 
-![Loom web UI: a run in progress with pipeline progress, a human approval card and the session transcript](web/design/preview.png)
+![Loom web UI: a completed analysis with pipeline progress, verdict and the session inspector](web/design/preview.png)
 
-*The browser client: live run progress, a human-in-the-loop gate, and the session transcript.*
+*The browser client: an analysis transcript with pipeline progress, verdict, and the session inspector.*
 
 > **Project status:** MVP `0.1.0`. The platform is functional end-to-end with a curated five-pipeline
 > core (QC, data retrieval, RNA-seq, variant calling, 16S) plus a deterministic synthetic fixture used
@@ -23,8 +23,9 @@ means adding a registry entry, not rewriting the core.
 > [Pipelines and references](#pipelines-and-references) and [Known limitations](#known-limitations).
 
 > **Attribution:** the agent core is based on [Biomni](https://github.com/snap-stanford/biomni)
-> (snap-stanford), Apache-2.0. This repository is Apache-2.0 as well; see [`LICENSE`](LICENSE) and
-> [`NOTICE`](NOTICE).
+> (snap-stanford), Apache-2.0. Loom itself is source-available under the
+> [PolyForm Noncommercial License 1.0.0](LICENSE); commercial use requires a separate license.
+> See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 
 ---
 
@@ -34,13 +35,15 @@ means adding a registry entry, not rewriting the core.
 - [How it works](#how-it-works)
 - [Features](#features)
 - [Requirements](#requirements)
-- [Quick start (Docker)](#quick-start-docker)
+- [Quick start (Docker Desktop)](#quick-start-docker-desktop)
   - [1. Prerequisites](#1-prerequisites)
-  - [2. Configure the environment](#2-configure-the-environment)
+  - [2. Get the code](#2-get-the-code)
   - [3. Start the stack](#3-start-the-stack)
-  - [4. Open the web UI](#4-open-the-web-ui)
+  - [4. Create your account (first visit only)](#4-create-your-account-first-visit-only)
   - [5. Verify the stack](#5-verify-the-stack)
-  - [6. Run the built-in demo](#6-run-the-built-in-demo)
+  - [6. First run on your data](#6-first-run-on-your-data)
+  - [7. Everyday use](#7-everyday-use)
+  - [8. Updating after a GitHub push](#8-updating-after-a-github-push)
 - [Native deployment](#native-deployment)
   - [Install and start](#install-and-start)
   - [Password login](#password-login)
@@ -54,7 +57,6 @@ means adding a registry entry, not rewriting the core.
 - [Using the platform](#using-the-platform)
   - [Web UI](#web-ui)
   - [Run modes](#run-modes)
-  - [Loom Explore](#loom-explore)
   - [Pipeline registry](#pipeline-registry)
   - [CLI](#cli)
   - [HTTP API](#http-api)
@@ -95,8 +97,9 @@ time. One request produces one recorded run:
    schema.
 3. **Run** — the pipeline executes through Nextflow (shell-free `subprocess` with an argument list and
    a YAML params file), either locally or through the container profile.
-4. **Heal** — common failures (out of memory, missing index, version mismatch) are retried
-   automatically, followed by one agent retry and, if needed, a manual-review gate.
+4. **Heal** — an out-of-memory kill is retried automatically with doubled memory (up to 64 GB);
+   every other failure is classified and handed to the agent, followed by one agent retry and, if
+   needed, a manual-review gate.
 5. **Prove** — the run ends with a verdict, an RO-Crate 1.1 provenance record and a Markdown report
    with metrics vs thresholds, interventions and cost.
 
@@ -105,7 +108,7 @@ Two contracts keep the evidence honest:
 | Mode | Input | Guarantee |
 |---|---|---|
 | **Reproduce** | `analysis.yaml` with an explicit pipeline | authoritative verdict, RO-Crate and audit trail |
-| **Explore** | natural-language task (or a manifest) | no reproducibility verdict; the agent's plan is confirmed by a human before compute |
+| **Explore** | natural-language task (or a manifest) | no reproducibility verdict; the agent picks the pipeline and runs it under the HITL preset |
 
 Colleagues who do not need an account receive a portable export zip.
 
@@ -141,7 +144,7 @@ was started.
 | Component | Responsibility |
 |---|---|
 | **Agent core** (`loom/agent`, `loom/core`) | Tool-calling loop, deterministic plan driver, context and observations, sandboxed code execution |
-| **Explore** (`loom/explore`, `loom/intake`) | data profile, research state, corpus contracts, data roots and input validation |
+| **Explore** (`loom/explore`, `loom/intake`) | data-first layer: data profile, data roots and input validation |
 | **Plan** (`loom/execution`) | immutable ExecutionPlan, the one compiler (agent proposal or explicit pipeline), plan store, ledger, host capability detection |
 | **Registry** (`loom/registry`) | pipeline and paper manifests, lifecycle tiers, reference registry, reference packs, discovery catalog |
 | **Runner** (`loom/runner`) | shell-free Nextflow invocation, parameter validation, trace streaming |
@@ -158,7 +161,7 @@ was started.
 **Analysis and orchestration**
 
 - One runtime per session: the agent loop for conversations, a deterministic PlanService driver
-  for explicit manifests and chains — with HITL gates and a reject-and-retry flow.
+  for explicit manifests and chains — with typed HITL pauses and restart recovery.
 - One durable execution core: the agent plan, explicit chains, single pipelines, QC preflight,
   healing and reproduce all compile to a typed plan and run through one write-ahead executor
   (`run_plan` / `read_run`), with restart recovery, a durable transcript and a facts-first report.
@@ -166,22 +169,17 @@ was started.
 - Shell-free Nextflow runner with pydantic parameter validation.
 - Durable SQLite store (WAL), queue worker and batch API.
 - SSE progress streaming with replay (`Last-Event-ID` / `?after=`) and keep-alive.
-- Self-healing v0: memory doubling up to 64 GB, missing index and version-mismatch strategies.
+- Self-healing v0: one deterministic strategy — OOM memory doubling capped at 64 GB; every other
+  failure is classified, remembered as a failure pattern and handed to the agent.
 - Paged file tools (`read_file` offset/limit, `edit_file`) and a read-only research subagent
-  (`delegate(mode="research")`) that keeps raw literature and database traffic out of the main context.
+  (`delegate(mode="research")`) that keeps raw database traffic out of the main context.
 - A text-only session can run a reference-required pipeline: a plan step names the reference by
   identity (`reference {organism, assembly}`), resolved against the live registry, so
   `pin_reference` followed by `run_plan` works without an `analysis.yaml`. A manifest session
   keeps its pinned reference: a pipeline choice cannot silently replace the human's choice.
-- The research loop closes in the corpus: `corpus_update_hypothesis` moves a hypothesis to
-  `supported`/`refuted` only with evidence (an experiment note, a claim, an algorithm or a run id of the
-  session), and `corpus_list` shows the inventory the agent plans from. Pending promotions are listed in
-  the session panel (`GET /corpus/promotions`) and approved there with one click.
 - Experiment design on the agent's own surface: `profile_data` measures a folder before compute, and
-  the agent drafts groups, depth, confounders and risks itself from that profile and the literature it
+  the agent drafts groups, depth, confounders and risks itself from that profile and the sources it
   read — there is no one-shot design or interpretation tool to call.
-- `literature action=fulltext` reads the Europe PMC JATS and returns METHODS/RESULTS, so a design
-  can cite sequencing depth and library preparation instead of an abstract.
 - Cross-session memory with FTS5 search; `domain_insight` / `dataset_lesson` memories keep the
   session and run that produced them.
 - `pin_reference` pins a PLACEHOLDER reference from a local file or the registry locator as one
@@ -202,7 +200,8 @@ was started.
 **User interface and operations**
 
 - React SPA served by `loom serve` at `/`, with a three-panel workbench (transcript, session
-  inspector, composer), HITL cards, report, cost, batches, pipelines, history, inbox and data picker.
+  inspector, composer), HITL cards, report and token tabs, batches, pipelines, skills, inbox and
+  data picker.
 - Skills catalog: search, category chips and per-skill switches; pin (default-on) and require
   (cannot be turned off) policies at the deployment level, plus per-session toggles in the inspector —
   the agent sees the effective set of that session.
@@ -218,14 +217,14 @@ was started.
   an overview timeline.
 - Projection of historical runtime ranges per pipeline.
 - JSON logging, request ids and a Prometheus `/metrics` endpoint.
-- One-click synthetic demo that proves the whole path without external data.
 
 **Safety**
 
 - Process-level sandbox for agent-generated Python: private workspace, resource limits and an audit
   hook that denies network, process creation and out-of-root file access.
 - Shell/R execution off by default and fail-closed without a platform sandbox.
-- Bearer-token API auth with a fail-closed non-loopback bind check.
+- Password login with a first-run setup in the browser (no tokens to copy), a fail-closed
+  non-loopback bind check, and an optional bearer token for scripts.
 - Optional pre-flight `qc-fastq` gate before the main pipeline.
 
 **Packaging**
@@ -241,7 +240,7 @@ was started.
 | Requirement | Needed for | Notes |
 |---|---|---|
 | **Docker Engine + Compose v2** | the recommended path | `docker compose ...`; no host JVM, Nextflow or Node required |
-| **Python ≥ 3.11** + `pip` or [`uv`](https://docs.astral.sh/uv/) | native development | the image uses Python 3.12; CI also tests 3.11 |
+| **Python ≥ 3.11** + `pip` or [`uv`](https://docs.astral.sh/uv/) | native development | the image uses Python 3.12; CI tests 3.11, 3.12 and 3.13 |
 | **JVM + Nextflow** | native non-Docker runs | the container image already includes both |
 | **An LLM provider key** | planning, selection, interpretation | Anthropic, OpenAI, Azure OpenAI, Gemini, Groq, Bedrock, Ollama or any OpenAI-compatible endpoint |
 | **≈ 4 GB RAM** | a real pipeline run | reference-based nf-core runs are heavier; see the [runbook](docs/nf-core-runbook.md) |
@@ -262,38 +261,46 @@ Supported providers and their credentials:
 
 ---
 
-## Quick start (Docker)
+## Quick start (Docker Desktop)
 
 The image ships a headless JVM, Nextflow 24.10.0 and the built SPA, so the host needs nothing but
-Docker. The pilot is a **single trusted operator**: the API token authenticates that operator, it is
-not a user-management system.
+Docker. One person uses one install: you create a username and password on the first visit — there is
+no token to copy and no generated password to dig out of the logs.
+
+The steps are the same on Windows (Docker Desktop with the WSL2 backend, the default), macOS and Linux.
 
 ### 1. Prerequisites
 
 ```bash
-docker --version            # Engine 24+ recommended
-docker compose version      # Compose v2
+docker --version            # Docker Desktop, Engine 24+ recommended
+docker compose version      # Compose v2, bundled with Docker Desktop
 ```
 
-### 2. Configure the environment
+### 2. Get the code
 
-```bash
+```powershell
 git clone <your-repo-url> loom
 cd loom
-
-make init                   # creates .env with a random LOOM_API_TOKEN and ./data
 ```
 
-Edit the generated `.env` and set, at minimum, the model and its provider key:
+No git on the machine? Download **Code → Download ZIP** from the repository page and unpack it — the
+image build ignores `.git`, so a ZIP folder builds exactly like a clone. Updates then mean downloading
+the new ZIP over the old folder (see [§8](#8-updating-after-a-github-push)).
+
+`.env` is optional: create one only to set the model and its provider key.
+
+```bash
+cp .env.example .env        # then edit:
+```
 
 ```dotenv
 LOOM_LLM_MODEL=claude-sonnet-4-6
 ANTHROPIC_API_KEY=<your-key>          # or OPENAI_API_KEY / GEMINI_API_KEY / ...
 ```
 
-`make init` never overwrites an existing `.env`. `.env` is gitignored — never commit real keys. The
-full variable reference is in [Configuration](#configuration) and
-[`.env.example`](.env.example).
+`.env` is gitignored — never commit real keys. The full variable reference is in
+[Configuration](#configuration) and [`.env.example`](.env.example). `LOOM_API_TOKEN` is **not** needed
+for this flow; it stays an optional machine path for scripts.
 
 What compose injects on its own (and therefore does **not** need to be in `.env`):
 
@@ -306,14 +313,16 @@ What compose injects on its own (and therefore does **not** need to be in `.env`
 | `LOOM_UPLOAD_ROOT` | `/data/uploads` | browser uploads live here, one directory per session |
 | `LOOM_UPLOAD_MAX_MB` | `2048` | a larger upload is refused with 413 |
 | `LOOM_RESUME_ON_START` | `0` | recovery belongs to the worker, not the API |
+| `LOOM_AUTH_FILE` | `/data/auth.json` | the account lives on the volume, so a rebuilt container keeps it |
+| `LOOM_SETUP` | `1` | the first visit may create the account without a credential |
 
-Compose also refuses to start unless `LOOM_API_TOKEN` is set (the container binds `0.0.0.0` and the
-agent executes generated code, so an unauthenticated bind is not allowed).
+The port is published on the host loopback (`127.0.0.1:8000`): the setup page is reachable without a
+credential, so it must not be exposed to the network before the account exists.
 
 ### 3. Start the stack
 
 ```bash
-make up                     # docker compose up -d --build
+docker compose up -d --build        # or: make up
 ```
 
 The first build takes a few minutes (node stage + Python dependencies + Nextflow). It starts two
@@ -321,32 +330,32 @@ services:
 
 | Service | What it runs | Port |
 |---|---|---|
-| `api` | `loom serve --host 0.0.0.0 --port 8000 --no-worker` — SPA + JSON API + SSE | `8000` |
+| `api` | `loom serve --host 0.0.0.0 --port 8000 --no-worker` — SPA + JSON API + SSE | `8000` (host loopback) |
 | `worker` | `loom worker` — drains the durable queue and executes runs | none (health via `pgrep`) |
 
 `worker` waits for the API healthcheck, so a `docker compose ps` showing `worker` as *starting* for a
 few seconds is normal.
 
-### 4. Open the web UI
+### 4. Create your account (first visit only)
 
-```bash
-make open                   # prints http://localhost:8000/#token=<your-token>
-```
+Open <http://localhost:8000>. The page asks for a username and a password (at least 8 characters) —
+that is the whole setup. The account is written to `/data/auth.json` on the `loom-data` volume (scrypt
+hash, mode `0600`), so it survives restarts and rebuilds.
 
-Open that URL **once**. The SPA reads the token from the URL fragment (it never reaches the server or
-its logs), exchanges it for an `HttpOnly`, `SameSite=Strict` cookie via `POST /auth/session`, and
-clears the fragment from the address bar. Browsers cannot attach an `Authorization` header to an SSE
-request, which is exactly why the cookie exists.
+Later:
 
-Without the launch link the SPA shows the username/password form. The container generates a one-time
-password when no password file exists and prints it once
-(`docker compose logs api | grep password`); log in as the `LOOM_ACTOR` user (`pilot` by default). The
-file lives inside the container, so a re-created container gets a fresh password — the launch link
-(7-day cookie) stays the stable way in. The token in the launch link keeps working: it is the machine
-path, and the login form no longer accepts a pasted token.
+- **Change the password** — Settings (шестерёнка) → **Пароль**. The current password is required, and
+  every other browser session is signed out.
+- **Forgot it** — reset it from the host, then reload the page:
 
-Without `LOOM_API_TOKEN` the UI would open in *open mode* — allowed only on loopback and not used by
-compose.
+  ```bash
+  docker compose exec api loom set-password
+  ```
+
+  Or delete the account and go through setup again:
+  `docker compose exec api rm /data/auth.json`.
+- **Machine access** — the optional bearer token still works for scripts
+  (`Authorization: Bearer $LOOM_API_TOKEN`); the browser never needs it.
 
 ### 5. Verify the stack
 
@@ -367,18 +376,64 @@ docker compose logs -f api worker              # structured JSON logs
 docker compose exec api loom pipelines         # registry inside the container
 ```
 
-### 6. Run the built-in demo
+### 6. First run on your data
 
-On the Welcome screen press **Загрузить демо** (or call `make demo`). This creates
-one authoritative run from `examples/synthetic-rnaseq` — deterministic reads, a pinned mini reference
-and known expected DE genes — and exercises:
+Put your reads under a directory mounted into the API container (`LOOM_DATA_ROOTS`,
+`/data` inside the compose stack) and open the UI. In the composer, attach the folder
+(or pick it in the data picker), describe the goal and send. The agent profiles the
+inputs, proposes a pipeline and runs it under the current HITL preset.
 
-1. registry → planning → Nextflow execution (real Nextflow, local executor, no Docker socket needed);
-2. QC/verdict computation against the fixture's expected results;
-3. the report, the RO-Crate and the artifact list;
-4. the export zip.
+`make check` confirms that the API and the worker are healthy; a real run then writes
+its report, RO-Crate and export zip under the deployment's artifact root.
 
-A successful demo is the fastest end-to-end proof that the deployment is healthy.
+### 7. Everyday use
+
+- **Start.** Docker Desktop starts the containers on its own (`restart: unless-stopped`); just open the
+  bookmark. If they were stopped: `docker compose start` (or `docker compose up -d`).
+- **Stay signed in.** The session cookie lives for 7 days, or 30 with **Запомнить меня**.
+- **Leave the UI.** Close the tab — the server keeps running. **Выйти** in the account menu drops the
+  cookie on this browser.
+- **Stop the platform.** `docker compose stop` (containers and data stay), or quit Docker Desktop
+  (everything stops, the volume survives).
+- **Remove it.** `docker compose down`; add `-v` to delete the `loom-data` volume (database, artifacts,
+  account) — that cannot be undone.
+
+### 8. Updating after a GitHub push
+
+The deployment updates itself from the browser: **Settings → Обновление → Проверить обновления**
+compares the running image with the `main` image CI publishes to GHCR, and **Обновить** drains the
+queue, pulls it and recreates `api`/`worker`. The previous image is parked as `loom-rollback:previous`
+and restored automatically if the new one does not answer `/health`; the `loom-data` volume (database,
+artifacts, pipeline drafts, account) is untouched, and the durable queue resumes a running session
+after the restart.
+
+Every merge to `main` publishes `ghcr.io/wevelostdancin/loom:main` (linux/amd64 + linux/arm64) after
+the quality, webapp and image jobs pass. A private GHCR package needs its own token for the updater
+container, because the host `docker login` is not visible inside it. Add both lines to the
+project-root `.env` (gitignored) once:
+
+```bash
+LOOM_GHCR_USER=<github-user>
+LOOM_GHCR_TOKEN=<fine-grained PAT with read:packages>
+```
+
+The manual fallback still works from the host, and it is the only option when the updater cannot
+reach the registry. A stack created before the `updater` service existed needs one manual update
+first (`docker compose up -d` after pulling this version); from then on the button takes over:
+
+```bash
+git pull                         # or: unpack the new ZIP over this folder
+docker compose build
+docker compose up -d
+```
+
+`docker compose build --pull` also refreshes the base image; check the result with
+`curl http://localhost:8000/system/version`. Take a backup first if the update matters: stop the
+writers, copy the volume ([Backups](#backups)), start them again.
+
+The updater sidecar itself keeps running the build it was started from until the next full
+`docker compose up -d`; the check/apply protocol is stable across releases, so that never blocks a
+later update. If a release ever changes it, recreate the stack once from the host.
 
 ---
 
@@ -432,18 +487,29 @@ after pulling if `loom` on `PATH` is the copy.
 
 ### Password login
 
-The laptop itself needs no login: a loopback request is authenticated without a password. A colleague
-on another machine signs in with a username and password, and a non-loopback bind can then be served
-with a password instead of `LOOM_API_TOKEN`:
+The laptop itself needs no login: a loopback request is authenticated without a password. From another
+machine the SPA asks for a username and password; the same account works for a Docker deployment,
+where the first visit creates it (see [Quick start](#quick-start-docker-desktop)).
+
+Two ways to create or reset the account:
 
 ```bash
 loom set-password        # prompts twice without echo, writes ~/.loom/auth.json (mode 0600)
 ```
 
-`loom serve` generates a one-time password and prints it once when that file is absent; change it with
-`loom set-password`. Set it **before** the first non-loopback start: the bind check runs before a
-password is generated, so `loom serve --host 0.0.0.0` on a machine with no credential exits with an
-instruction instead of opening a password-less server. The login form has a "Запомнить меня" checkbox:
+or, from the browser, Settings → **Пароль** (change) — and on a fresh install the SPA shows a
+"Создать аккаунт" card instead of the login form. The endpoint behind it refuses once an account
+exists, so it cannot be used to take over a running install.
+
+```bash
+loom set-password        # prompts twice without echo, writes ~/.loom/auth.json (mode 0600)
+```
+
+Set the account **before** the first non-loopback start on a native install: the bind check runs
+before anything is created, so `loom serve --host 0.0.0.0` on a machine with no credential exits with
+an instruction instead of opening a password-less server. (Compose is the exception: it sets
+`LOOM_SETUP=1`, serves the setup page on host loopback and lets the browser create the account.) The
+login form has a "Запомнить меня" checkbox:
 the cookie lives 30 days and survives a browser restart (and a server restart — it is signed with a key
 derived from the stored hash). Five failed attempts per source address in a minute are throttled: the
 endpoint answers `429` with a growing `Retry-After`, and a wrong password and an unknown user get the
@@ -455,9 +521,11 @@ token-only deployment. Full contract: [`docs/api.md`](docs/api.md#authentication
 
 ### Updates: CLI
 
-Updates are a host-side operation, never an HTTP one: there is no update button and the server does
-not update itself. `loom update` is a thin wrapper over `scripts/update.sh`, which runs from the
-checkout the CLI belongs to and prints every step:
+In a native install updates are a host-side operation: `loom update` is a thin wrapper over
+`scripts/update.sh`, which runs from the checkout the CLI belongs to and prints every step. A Docker
+deployment has no `loom update` (there is no checkout to pull into); it updates through the compose
+`updater` sidecar from **Settings → Обновление**, or manually from the host — see
+[Quick start §8](#8-updating-after-a-github-push). The pipeline below is the native one:
 
 1. **preflight** — the checkout has an `origin`, `HEAD` is on a branch, the working tree is clean and
    the branch can fast-forward;
@@ -508,11 +576,13 @@ WantedBy=default.target
 
 A dirty working tree or a branch that has diverged from `origin/main` is refused with an instruction
 to update manually: nothing is merged, pulled or backed up in that case, and the server keeps serving.
-Updates never run on their own — only `loom update` (or `scripts/update.sh`) starts one.
+Updates never run on their own: a native install starts one with `loom update` (or `scripts/update.sh`), a Docker deployment with the confirmed Settings button.
 
-Container deployments do not update themselves: the shipped image sets `LOOM_DEPLOY=docker` (so does
+Container deployments take a different path: the shipped image sets `LOOM_DEPLOY=docker` (so does
 `docker-compose.yml`, for every service) and ships no `scripts/update.sh`, so `loom update` refuses
-with the host command instead — `docker compose build --pull && docker compose up -d`.
+with the host command instead. The SPA's update button talks to the `updater` sidecar, which pulls
+the published image and recreates `api`/`worker` (see [Quick start §8](#8-updating-after-a-github-push));
+`docker compose build --pull && docker compose up -d` remains the manual fallback.
 
 ### Windows
 
@@ -521,7 +591,7 @@ and `loom doctor` print the instruction and exit `1`. Use one of:
 
 - **WSL2** — in an elevated PowerShell run `wsl --install`, open the Ubuntu shell, clone the repository
   there and run `loom` (or `uv tool install .`);
-- **Docker Desktop** — the compose stack from [Quick start (Docker)](#quick-start-docker).
+- **Docker Desktop** — the compose stack from [Quick start (Docker Desktop)](#quick-start-docker-desktop).
 
 The refusal exists because the platform sandbox (`sandbox-exec`/`bwrap`), the agent's bash tools and
 process groups with timeouts have no native Windows equivalent.
@@ -538,15 +608,17 @@ All commands run from the repository root.
 | Follow logs | `make logs` / `docker compose logs -f api worker` |
 | Restart without rebuilding | `docker compose restart api worker` |
 | Stop, keep data | `make down` / `docker compose down` |
-| Rebuild after `git pull` | `git pull && docker compose build --pull && docker compose up -d` |
+| Update from the UI | Settings → Обновление → Проверить обновления → Обновить: pulls the GHCR image, recreates api/worker, rolls back on a failed health check |
+| Rebuild locally (development) | `git pull && docker compose build --pull && docker compose up -d` (bypasses the updater) |
 | Open a shell in the API container | `docker compose exec api bash` |
 | Run any CLI command in the container | `docker compose exec api loom <command>` |
-| Re-run the synthetic demo | `make demo` |
+| Reset the web account | `docker compose exec api loom set-password`, or `docker compose exec api rm /data/auth.json` and reload the page (setup again) |
 | Destroy all local state | `docker compose down -v` ⚠️ deletes the database, run artifacts and registry drafts |
 
 **Upgrades.** The SQLite schema and artifact layout are local to the deployment; back up the
-`loom-data` volume before a version jump (see [Backups](#backups)). Rebuild the image rather than
-patching it in place.
+`loom-data` volume before a version jump (see [Backups](#backups)). Use the UI update (or rebuild the
+image) rather than patching a container in place; the updater keeps the previous image under
+`loom-rollback:previous` and restores it when the new api fails its health check.
 
 **Resetting a broken deployment.** `docker compose down -v && make up` recreates the database and the
 writable pipeline registry. Data on bind mounts is never touched by this command; named volumes are.
@@ -580,10 +652,11 @@ both sides.
 
 ```yaml
 services:
-  api:      # loom serve --host 0.0.0.0 --port 8000 --no-worker, published on :8000
+  api:      # loom serve --host 0.0.0.0 --port 8000 --no-worker, published on 127.0.0.1:8000
   worker:   # loom worker, waits for api to become healthy, no published port
+  updater:  # loom update-agent on :8099 (internal only): pulls the tracked image and recreates api/worker
 volumes:
-  loom-data:       # /data: sqlite db, artifacts (runs/), Nextflow work dir
+  loom-data:       # /data: sqlite db, artifacts (runs/), Nextflow work dir, the account (auth.json)
   loom-pipelines:  # /app/pipelines: writable registry (drafts, approvals, promotions)
 ```
 
@@ -594,7 +667,9 @@ volumes:
 | Restart policy | `unless-stopped` for all services |
 | Registry volume | shared by API and worker so an approval survives a restart and the worker sees it |
 | Artifacts | `loom-data` volume, mounted at `/data` |
-| Docker socket | deliberately **not** mounted in the default stack; only the reproduce overlay adds it |
+| Account | `/data/auth.json` on the `loom-data` volume; created on the first visit, survives restarts and rebuilds |
+| Docker socket | mounted in the default stack, because nf-core pipelines pull their tools as containers and Nextflow needs the host daemon for that. It hands the containers the daemon's root access, so run this stack only on a machine you trust; remove the mount if your pipelines run from pre-pulled images |
+| Updater | same image as api/worker, `loom update-agent` on the internal port 8099 (never published); state in `/data/update-state.json`; the only service that recreates api/worker |
 
 The runtime image runs as UID `10001` (`loom`), not root. When you bind-mount host directories instead
 of using named volumes, make sure that user can read them.
@@ -643,16 +718,15 @@ Native runs use the same layout with `LOOM_DB_PATH=./loom.db`, `LOOM_ARTIFACT_RO
 | `LLM config not ready` | set the provider key for the configured model (`ANTHROPIC_API_KEY`, …) and restart the API |
 | `sqlite not ready` | the volume is not mounted or not writable; check `docker compose logs api` |
 
-**Compose refuses to start with `set LOOM_API_TOKEN in .env`.** Run `make init`, or add a long random
-token to `.env`. This is the fail-closed bind check, not a bug.
+**The setup page does not appear.** It is shown only while no account exists. If `/auth/me` reports
+`"setup_required": false` and the login form asks for a password, an account already exists — reset it
+with `docker compose exec api loom set-password`. A deployment that was started before the account
+existed keeps the old behaviour until it restarts.
 
 **`/` returns 503 but the API works.** The SPA bundle is missing (`webapp/dist`). In the image it is
 built in; for a native deployment run `npm --prefix webapp ci && npm --prefix webapp run build`.
 
 **Address already in use.** Change the published port in `docker-compose.yml` (e.g. `"8080:8000"`).
-
-**`POST /demo` returns 503.** The fixture is missing or `LOOM_DEMO_PATH` points elsewhere; restore
-`examples/synthetic-rnaseq` or set the variable to its absolute path.
 
 **A pipeline run stops with `reference is not pinned`.** Fill in a real `sha256` in
 `references/registry.yaml`; see [Pipelines and references](#pipelines-and-references).
@@ -677,9 +751,22 @@ throttled; wait for the number of seconds in `Retry-After` (it doubles per extra
 stack in WSL2 or Docker Desktop, see [Windows](#windows).
 
 **`loom update` refuses with a `docker compose build --pull` hint.** The deployment reports
-`LOOM_DEPLOY=docker` — the shipped image sets it and compose passes it to every service — and the
-image ships no `scripts/update.sh`, so it cannot rebuild itself; update from the host. A container
-started from a differently built image has to set `LOOM_DEPLOY=docker` itself.
+`LOOM_DEPLOY=docker` — the shipped image sets it and compose passes it to every service — so the CLI
+will not pull into a container. Use Settings → Обновление or the host fallback; a container started
+from a differently built image has to set `LOOM_DEPLOY=docker` itself.
+
+**The update check says «updater unavailable» or «not configured».** The API could not reach the
+`updater` service (`docker compose ps updater`, then `docker compose logs updater`). `not configured`
+means `LOOM_UPDATER_URL` is empty — the stack predates the updater or runs outside compose.
+
+**The check fails with `401`/`unauthorized` on a private GHCR package.** The updater container cannot
+see the host `docker login`; set `LOOM_GHCR_USER` and `LOOM_GHCR_TOKEN` (a fine-grained PAT with
+`read:packages`) in `.env` and `docker compose up -d updater`.
+
+**The update says `rolled_back`.** The new image started but did not answer `/health` in time (or
+compose refused to recreate the services); the previous image is running again. Read
+`docker compose logs api` and the detail in the status line, then retry or fix the image. The state
+file is `/data/update-state.json` on the `loom-data` volume.
 
 ---
 
@@ -704,8 +791,9 @@ list is in [`loom/core/config.py`](loom/core/config.py).
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `LOOM_API_TOKEN` | bearer token for machines; a non-loopback bind needs it **or** a password file | — |
-| `LOOM_AUTH_FILE` | single-user password file (scrypt hash, written by `loom set-password`) | `~/.loom/auth.json` |
+| `LOOM_AUTH_FILE` | single-user password file (scrypt hash, written by the first-run setup, `loom set-password` or Settings → Пароль) | `~/.loom/auth.json` |
+| `LOOM_SETUP` | allow the first visit to create the account without a credential; compose sets it. The endpoint refuses once an account exists | `false` |
+| `LOOM_API_TOKEN` | optional bearer token for machines (CLI, scripts); not needed for the browser flow | — |
 | `LOOM_OPEN_BROWSER` | open the web UI on start (`1/true/yes/on`); `0` is the server-deployment opt-out | unset (only the bare `loom` launcher opens) |
 | `LOOM_ALLOW_INSECURE_BIND` | opt out of the fail-closed bind check (`1/true/yes/on`); a warning is logged | `false` |
 
@@ -713,10 +801,17 @@ list is in [`loom/core/config.py`](loom/core/config.py).
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `LOOM_DEPLOY` | deployment shape reported by `/system/version`: `native` (a git checkout `loom update` can update) or `docker` (`loom update` refuses and asks for a host rebuild); the image and compose set `docker` | `native` |
-| `LOOM_DRAIN_TIMEOUT_S` | how long `POST /system/drain` waits for active runs before cancelling them through the normal path | `300` |
+| `LOOM_DEPLOY` | deployment shape reported by `/system/version`: `native` (a git checkout `loom update` can update) or `docker` (the updater sidecar applies image updates); the image and compose set `docker` | `native` |
+| `LOOM_DRAIN_TIMEOUT_S` | how long `POST /system/drain` (and the update button) waits for active runs before cancelling them through the normal path | `300` |
 | `LOOM_BACKUPS_DIR` | where `scripts/update.sh` keeps SQLite snapshots before a pull | `<artifact_root>/backups` |
 | `LOOM_PYTHON` | interpreter the update script uses for its inline preflight/backup helpers (read by the script, not by `LoomConfig`) | the checkout's `.venv`, else `python3` |
+| `LOOM_IMAGE` | compose image tag for api/worker/updater; the updater pulls this tag on request | `ghcr.io/wevelostdancin/loom:main` |
+| `LOOM_UPDATE_IMAGE` | image the API reports and the updater tracks (compose sets it from `LOOM_IMAGE`) | empty (native) |
+| `LOOM_UPDATER_URL` | internal URL of the updater sidecar; empty hides the UI update button | empty |
+| `LOOM_UPDATER_TOKEN` | optional shared bearer secret between the API and the updater | empty |
+| `LOOM_UPDATE_STATE` | updater phase file on the shared data volume | `<artifact_root>/update-state.json` |
+| `LOOM_UPDATE_TIMEOUT_S` | how long the API waits for the updater before it lifts maintenance again | `900` |
+| `LOOM_GHCR_USER`, `LOOM_GHCR_TOKEN` | registry credentials the updater writes into its own docker config (a private GHCR package; `read:packages`) | empty (public image) |
 
 ### Paths and runtime
 
@@ -738,8 +833,8 @@ list is in [`loom/core/config.py`](loom/core/config.py).
 | `LOOM_WEBAPP_DIST` | override the served SPA directory | `webapp/dist` |
 | `LOOM_TIMEOUT_SECONDS` | code-execution timeout | `600` |
 | `LOOM_RUN_TIMEOUT_SECONDS` | wall-clock cap for one Nextflow run | no limit |
+| `LOOM_PRE_COMMAND_TIMEOUT_S` | wall-clock cap for one preparation command (index build etc.) | `3600` |
 | `LOOM_MAX_CONCURRENT_RUNS` | pipeline runs in flight per worker (see below) | `2` |
-| `LOOM_AGENT_FALLBACK` | allow the agent-only answer path when no pipeline fits | `true` |
 
 Parallel runs per worker are controlled by `nextflow.max_concurrent_runs` in `LoomConfig` (default `2`)
 or by `LOOM_MAX_CONCURRENT_RUNS`. Nextflow runs are wall-clock bound, so this is the throughput lever
@@ -754,14 +849,12 @@ little memory, it cannot make a host run more at once than it has resources for)
 | `LOOM_DATA_ROOTS` | comma-separated roots the browser may browse | empty (picker disabled) |
 | `LOOM_UPLOAD_ROOT` | where browser uploads land, one directory per session | first data root + `/uploads`, else `~/.loom/uploads` |
 | `LOOM_UPLOAD_MAX_MB` | cap of one uploaded file (413 above it) | `2048` |
-| `LOOM_EXPLORE_REQUIRE_APPROVAL` | explore mode always confirms the plan before compute | `true` |
-| `LOOM_DEMO_PATH` | synthetic demo fixture | `./examples/synthetic-rnaseq` |
+| `LOOM_AGENT_APPROVAL_TIMEOUT_MIN` | minutes before an unanswered effect approval or agent question is declined and the drive resumes; `0` disables the sweep | `30` |
 
 ### Sandbox and QC
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `LOOM_SANDBOX` | run agent Python in an isolated worker (`0` is an unsafe local escape hatch) | `true` |
 | `LOOM_SANDBOX_ALLOW_SHELL` | permit bash/R behind the platform sandbox (fail-closed if unavailable) | `false` |
 | `LOOM_SANDBOX_MEMORY_MB` | address-space limit for the code worker | `4096` |
 | `LOOM_PREFLIGHT_QC` | run `qc-fastq` before the main pipeline and gate poor-quality data | `false` |
@@ -773,9 +866,6 @@ Example `.env` (all values are placeholders):
 LOOM_LLM_MODEL=claude-sonnet-4-6
 ANTHROPIC_API_KEY=<your-key>
 
-# --- API ---
-LOOM_API_TOKEN=<long-random-string>
-
 # --- pilot ---
 LOOM_ACTOR=pilot
 # LOOM_DATA_ROOTS=./data        # compose sets /data itself
@@ -786,7 +876,8 @@ LOOM_ACTOR=pilot
 # LOOM_CUSTOM_API_KEY=<your-key>
 ```
 
-`make init` produces this file with a random token; fill in the provider section and start.
+`make init` copies this file to `.env`; fill in the provider section and start. The browser account is
+created on the first visit — there is no token to put here.
 
 ---
 
@@ -798,23 +889,26 @@ LOOM_ACTOR=pilot
 
 | Screen | Purpose |
 |---|---|
-| **Сессии** | session list and transcript with live SSE, HITL cards, composer with reproduce/explore modes and the mounted-root data picker |
-| **Ждут меня** | HITL inbox: every waiting run, oldest first, with its age |
-| **Граф** | live node statuses derived from the event journal |
-| **Отчёт** | Markdown report, verdict, export zip |
-| **Токены** | token and compute spend |
+| **Анализы** | session list and the active analysis: **Ход** (live SSE transcript, pipeline progress, HITL cards, goal/checklist context), **Отчёт** (Markdown report, verdict, artifacts) and **Токены** (token and compute spend); the inspector adds **Файлы**, **Скиллы**, **Метрики** and **Отчёт** |
+| **Ждут меня** | HITL inbox: every waiting run, oldest first, with its age; finished-job notices are facts and can be dismissed |
 | **Партии** | create/list batches, cancel, drill down into items |
+| **Экспорт** | one zip per session, or one zip with every session: report, artifacts, workspace files (plots, logs, notebooks) and the journal |
 | **Пайплайны** | registry with loader errors, tiers, statuses and historical runtime ranges |
-| **История** | finished runs |
+| **Скиллы** | skills catalog: search, category chips, per-skill switches and deployment-level pin/require policy |
 
-The Welcome screen carries the first-run checklist and the one-click synthetic demo. The SPA does not
-update the deployment: updates run from the host (`loom update`, see [Updates: CLI](#updates-cli)).
+The Welcome screen carries the composer and a system-readiness line; an active session adds the
+context dock with the agent's checklist, goal and background jobs. In a Docker deployment the SPA
+updates it from **Settings → Обновление** (check, then a confirmed install; see
+[Quick start §8](#8-updating-after-a-github-push)); a native checkout still updates from the host
+(`loom update`, see [Updates: CLI](#updates-cli)).
 
 Auth: the laptop (loopback) needs no login. From another machine the SPA shows the username/password
-form ("Запомнить меня" keeps the session for 30 days); the password is set with `loom set-password`. A
-token-only deployment can still open `/#token=<token>` once — the fragment is exchanged for an
-`HttpOnly` cookie and removed from the address bar. `/auth/me` reports `open_mode: true` for loopback
-requests and `auth_required: true` for an unauthenticated network client.
+form ("Запомнить меня" keeps the session for 30 days). On a fresh install it shows **Создать аккаунт**
+instead — that is the first-run setup, and it works the same in Docker and natively; the password can be
+changed later in Settings → **Пароль**. A token-only deployment can still open `/#token=<token>` once —
+the fragment is exchanged for an `HttpOnly` cookie and removed from the address bar. `/auth/me`
+reports `open_mode` (loopback), `auth_required` (network client without a session), `setup_required`
+(no account yet) and `password_login` (an account exists).
 
 ### Run modes
 
@@ -823,51 +917,15 @@ The run contract is fixed at session creation:
 - **Reproduce** — the request carries an `analysis.yaml` with an explicit pipeline. Loom does not
   choose anything; the verdict is authoritative.
 - **Explore** — the request is a natural-language task (optionally with a manifest). The agent picks
-  a pipeline, a human confirms the plan before compute, and no reproducibility verdict is issued.
+  a pipeline and runs it under the HITL preset; no reproducibility verdict is issued.
 
 A report always starts with a trust banner; the verdict event carries `authoritative: true|false`.
-The UI names the two contracts by what they guarantee — «Авторитетно» and «Без вердикта» — and the
-word «Explore» is reserved for the research ecosystem below.
+The UI names the two contracts by what they guarantee — «Авторитетно» and «Без вердикта».
 Runs created before modes existed are treated as `explore`.
 
-### Loom Explore
-
-The welcome screen offers two entry points: **Auto** (a chat session where the agent carries the task
-out on its own) and **Loom Explore** (the research ecosystem). Both use the same execution core,
-workspace and budgets; data stays read-only.
-
-Explore is built around a **topic** — a durable thread over a series of sessions:
-
-- **Corpus** — typed knowledge with provenance: papers, claims (each with the paper and the locator it
-  was read at), datasets, methods, algorithms (each with its artifact and `sha256`), hypotheses and
-  experiment notes. Nothing enters the corpus without the evidence it came from; a number in a note
-  always points at the run or artifact that produced it.
-- **Deep reading** — `literature read` returns one citable chunk of a full text with a stable locator
-  (`section:Methods#p3`); fetched text is fenced as source data, never as instructions.
-- **Notebooks as the lab journal** — `notebook_create/edit/run/read` executes cells in the same sandbox
-  as `run_python` (no network, no subprocesses, magics disabled) and writes code, stdout and figures
-  back into a standard `.ipynb` that opens in JupyterLab.
-- **Research tools** — `run_tool` starts an allowlisted bioinformatics binary (blast+, samtools,
-  bcftools, seqkit, minimap2, fastqc, …) with bounded timeout/memory/disk; `env_info` reports the real
-  versions and lists the environments already built. `ensure_environment` builds an isolated
-  pixi/conda environment and `env_lock` records its lock file with a `sha256` in provenance; `run_tool`
-  and `bash` then take `env=<name>` to run inside that environment instead of the base one.
-- **Autonomy profile `free`** — no per-action approvals inside the session: containment comes from the
-  sandbox, the budgets and the hardline floors (`rm -rf /`, deny-globs and read-only data stay
-  impossible in every profile). The no-question shell needs that sandbox: on a host without
-  `sandbox-exec`/`bwrap` (and without the container backend) `bash` and `run_tool` fall back to the
-  operator's approval instead of running unwrapped — fail-closed, never a silent host process. Set
-  `LOOM_EXPLORE_REQUIRE_APPROVAL=true` to put the `run_plan` gate back. The session gets a doubled
-  step budget and a disk counter over the corpus plus downloads.
-- **Report with citations** — the research report renders Вопрос → Что прочитано → Синтез → Гипотезы →
-  Эксперименты → Алгоритмы → Источники; synthesis statements carry `[C12]` markers that resolve to a
-  paper, a locator and the quote. `bibtex_export` turns the topic's papers into a `.bib`.
-- **Promote** — turning an algorithm into a skill, pipeline or chain step is the one human decision of
-  the loop: the proposal waits for approval, and an unapproved algorithm simply stays in the corpus.
-
-In Auto, the HITL toggle under the composer chooses how the agent works: **Сам** (`smart`, the
-default — it asks only when genuinely blocked) or **По шагам** (`manual` — it stops after every step).
-The toggle can be switched mid-session and is stored as a session fact.
+In the agent contour the HITL toggle under the composer chooses how the agent works: **Сам**
+(`smart`, the default — it asks only when genuinely blocked) or **По шагам** (`manual` — it stops
+after every step). The toggle can be switched mid-session and is stored as a session fact.
 
 ### Pipeline registry
 
@@ -893,8 +951,8 @@ deliberately small:
 | `sarek` | variant calling | execution-only entry |
 | `ampliseq-16s-soil` | 16S soil amplicon metagenomics | requires a pinned reference |
 
-`synthetic-rnaseq` is a separate test registry used by the demo and the CI smoke test; it is never
-shown in the production registry.
+`synthetic-rnaseq` is a separate test registry used by the CI smoke test and the test suite; it is
+never shown in the production registry.
 
 **Adding a pipeline.** Request it in **Пайплайны → Запросить пайплайн** or via
 `POST /pipelines/requests` with a pinned semver tag or commit SHA. Loom writes
@@ -923,9 +981,10 @@ release and whether one is installed, and never selects one automatically.
 | `loom provenance verify <path> [--json]` | check an exported RO-Crate: descriptor, root dataset, every declared part |
 | `loom audit verify` | verify the HMAC chain of the audit journal; non-zero exit on a break or a missing key |
 | `loom audit seal` | accept a journal written before the chain existed (one-time upgrade); refuses when a sealed prefix does not verify |
-| `loom gc [--days N] [--apply] [--json]` | reclaim disk: deletes only the Nextflow work directories of finished runs older than `--days` (default 7); dry run unless `--apply`; the session, report, RO-Crate, corpus, notebooks and transcript are never touched |
+| `loom gc [--days N] [--apply] [--json]` | reclaim disk: deletes only the Nextflow work directories of finished runs older than `--days` (default 7); dry run unless `--apply`; the session, report, RO-Crate, notebooks and transcript are never touched |
 | `loom serve [--host] [--port] [--registry-path P] [--no-worker] [--open/--no-open]` | FastAPI + queue worker |
 | `loom update [--skip-drain]` | back up, drain, pull, sync and rebuild the web UI of this checkout via `scripts/update.sh`; the restart is separate (see [Updates: CLI](#updates-cli)) |
+| `loom update-agent [--port]` | internal updater service of a Docker deployment: `/check`, `/apply`, `/status` on :8099; started by the compose `updater` service, not by hand |
 | `loom set-password [--username]` | set the single-user web password (`~/.loom/auth.json`) |
 | `loom worker [--interval-s 1.0]` | queue worker loop without the HTTP API |
 
@@ -952,9 +1011,12 @@ or pipeline failure.
 
 ### HTTP API
 
-`loom serve` exposes a JSON API on the same origin as the SPA. Except for `GET /health` and
-`GET /ready`, a credential is required when one is configured — and a loopback request counts as
-authenticated, so the operator's own machine needs none. Network clients send the bearer header:
+`loom serve` exposes a JSON API on the same origin as the SPA. When a credential is configured it is
+required for every API route except the liveness/readiness probes (`GET /health`, `GET /ready`), the
+login surface itself (`GET /`, the SPA fallback, `/auth/*`) and — when `LOOM_API_TOKEN` is unset — the
+interactive docs (`/docs`, `/redoc`, `/openapi.json`). The route inventory with its open/secure column
+is in [`docs/api-index.md`](docs/api-index.md). A loopback request counts as authenticated, so the
+operator's own machine needs none. Network clients send the bearer header:
 
 ```bash
 -H "Authorization: Bearer <token>"
@@ -985,10 +1047,10 @@ The curated endpoint reference, auth/cookie flow, SSE semantics and error codes 
 ### analysis.yaml
 
 The schema is `AnalysisSpec` in [`loom/registry/loader.py`](loom/registry/loader.py). Required keys are
-`schema_version`, `session` and `inputs`; `pipeline`, `reference`, `parameters`, `ground_truth`, `hitl`
-and `follow_up` are optional (unknown keys are rejected by validation). The agent path is driven by
-`pipeline: null` **plus** a task string (`--task` on the CLI, `task_text` in the API) — the task is not
-a YAML field.
+`schema_version`, `session` and `inputs`; `pipeline`, `reference`, `parameters`, `ground_truth`,
+`expected_results` and `follow_up` are optional (unknown keys are rejected by validation). The agent
+path is driven by `pipeline: null` **plus** a task string (`--task` on the CLI, `task_text` in the
+API) — the task is not a YAML field.
 
 Explicit pipeline:
 
@@ -1009,10 +1071,6 @@ parameters:
   contrast: stress_vs_control
   min_quality: 20
   paired_end: true
-hitl:
-  approve_plan: true
-  approve_params: true
-  approve_conclusion: false
 follow_up: null                   # pipeline chaining is future work; must be null in the MVP
 ```
 
@@ -1033,8 +1091,10 @@ follow_up: null
 loom run analysis-agent.yaml --task "Differential expression for rice stress RNA-seq"
 ```
 
-A ground-truth block (`ground_truth`) is optional; without it no verdict is computed and the report
-omits it.
+There is no `hitl` key in `analysis.yaml`: an explicit manifest has no plan, parameter or conclusion
+gates. Agent sessions use the `smart`/`manual` preset, and `LOOM_PREFLIGHT_QC` enables the optional
+`qc_gate`. A `ground_truth` block or file-backed `expected_results` is optional; without either
+(outside QC) no reproducibility verdict is computed and the report omits it.
 
 ### Data input
 
@@ -1047,22 +1107,30 @@ omits it.
 
 ### Human-in-the-loop
 
-The graph can stop at four gates (all off by default, or as configured in `hitl`):
+A session that needs a human pauses as `waiting_hitl` and exposes a typed pending point. The
+`smart`/`manual` preset controls how often the agent stops; an explicit manifest has no design gates
+and pauses only for the operational cases below.
 
-| Gate | When |
+| Pause | When |
 |---|---|
-| `approve_pipeline_choice` | the human picks a pipeline from the top-3 keyword shortlist |
-| `approve_plan` | after the plan is produced |
-| `approve_params` | after parameter validation |
-| `approve_conclusion` | after metrics are compared with thresholds |
+| `agent_step` | the `manual` HITL preset stopped after an agent step |
+| `effect_approval` | an agent tool would perform a gated side effect (shell, network, write) |
+| `agent_question` | the agent needs a decision or a missing fact |
+| `qc_gate` | pre-flight QC (`LOOM_PREFLIGHT_QC=true`) did not pass; the operator can still continue |
+| `manual_review` | a manifest run needs an operator decision: an unpinned reference, an interrupted run, or a failed run that still has interventions |
+| `interrupted_run` | a run may still be live after a restart; cancel, or continue only once the process is confirmed dead |
+| `verified_without_exit_code` | the outputs verify but the exit code is unknown; accept the unverified exit or cancel |
 
-A rejected gate returns the flow to the previous stage with the reviewer's comment. A paused run cannot
-be forgotten: **Ждут меня** lists every `waiting_hitl` run oldest-first with its age (`GET /inbox`
-answers the same list). There is no timer-driven escalation and no auto-cancel: a waiting run stays
-waiting until a human decides. Every approve/reject/cancel is attributed in the audit trail.
+A paused run cannot be forgotten: **Ждут меня** lists every `waiting_hitl` run oldest-first with its
+age; `GET /inbox` answers the same waiting list plus finished-job notices, and only decisions count
+toward `waiting` (`notices` are reported separately and can be dismissed). An unanswered
+`effect_approval` or `agent_question` is **declined automatically** after
+`LOOM_AGENT_APPROVAL_TIMEOUT_MIN` (default 30 minutes; `0` disables the sweep), with a `warning`
+event (`approval_timeout`) and an audit row, so the drive resumes instead of parking forever. The
+other pauses do not expire. Every approve/reject/cancel is attributed in the audit trail.
 
-An open run has its own two pauses (not graph gates). The same decisions are also explicit
-operator routes — `POST /sessions/{id}/runs/{run_id}/cancel` and `.../accept`, both audited:
+The open-run pauses also have explicit operator routes — `POST /sessions/{id}/runs/{run_id}/cancel`
+and `.../accept`, both audited:
 
 | Pause | What the operator decides |
 |---|---|
@@ -1077,8 +1145,11 @@ With the default `LOOM_ARTIFACT_ROOT=./runs`, a session writes to `runs/runs/<se
 - `ro-crate-metadata.json` — RO-Crate 1.1 provenance (plus `interventions.jsonld` and
   `verdict.jsonld` when applicable).
 
-Nextflow work directories live under `./loom_work/` (`trace.txt`, `params.yaml`, `nextflow.pid`,
-`runner.log`). Artifacts are also registered in the SQLite `artifacts` table with kinds
+Nextflow work directories live under `./loom_work/` (`trace.txt`, `params.yaml`, `runner.log`,
+and the durable `launch.json`/`launch.lock` pair). `launch.json` is the only liveness record:
+a legacy work dir that still has `nextflow.pid` but no `launch.json` is refused as
+`interrupted_run` until an operator reconciles it. Artifacts are also registered in the
+SQLite `artifacts` table with kinds
 `report | ro_crate | trace | outputs`. Object storage (MinIO/S3) is not implemented.
 
 ### Export
@@ -1089,8 +1160,12 @@ Nextflow work directories live under `./loom_work/` (`trace.txt`, `params.yaml`,
   to someone who has no account.
 - **Disk** is reclaimed by `loom gc [--days N] [--apply]` — a dry run unless `--apply`
   (`--days` defaults to 7). It deletes only the Nextflow work directories of finished runs and records
-  the fact as `workdir_pruned`; the session, its report, the RO-Crate, the corpus, the notebooks and
+  the fact as `workdir_pruned`; the session, its report, the RO-Crate, the notebooks and
   the transcript are never touched.
+- **Environment package cache** is not reclaimed by `loom gc`: micromamba keeps every downloaded
+  package under `MAMBA_ROOT_PREFIX` (`/data/mamba` in the image), which grows to gigabytes. Clean it
+  with `docker compose exec api micromamba clean --all --yes`; the built environments under
+  `<artifact_root>/envs` are separate and `loom gc --envs` removes the ones no session references.
 
 ### Code sandbox and QC
 
@@ -1103,8 +1178,14 @@ The generate/execute loop does not run generated code in the API process:
 - Bash/R are **disabled by default**. If enabled explicitly, `bash` runs under macOS
   `sandbox-exec` or Linux `bwrap` when the host supports it (`LOOM_SHELL_SANDBOX=auto`, the
   default); `require` fails closed without a wrapper, and `off` is the explicit escape hatch.
-  A sandboxed command gets a private `HOME` and `TMPDIR` inside the session workspace. R execution
-  is not implemented.
+  A sandboxed command gets a private `HOME` and `TMPDIR` inside the session workspace. R code
+  follows the same gate and the same wrapper: a `#!R` block runs `Rscript` under the sandbox
+  policy, so it is off by default and fails closed without a wrapper.
+- `LOOM_SANDBOX_NATIVE=on` is an explicit operator escape hatch, **not** an OS boundary: with the
+  process backend it removes the `subprocess`/`ctypes` audit blocks without a working wrapper, so
+  generated code can reach the host shell. It emits a `UserWarning`; prefer
+  `LOOM_SANDBOX_BACKEND=container` or a working `LOOM_SANDBOX_OS_WRAPPER=1`. The default `auto`
+  stays blocked unless that wrapper probe actually passes.
 - This is a process sandbox, not a hypervisor or a container per run; the worker still shares the
   kernel.
 
@@ -1204,7 +1285,7 @@ In Docker, papers go through the overlay described in
 |---|---|
 | `GET /health` | liveness: process and event loop are up; always `200`, open |
 | `GET /ready` | readiness: Nextflow version, LLM credential and SQLite writability; `503` on failure, open |
-| `GET /metrics` | Prometheus text exposition; protected by the API token |
+| `GET /metrics` | Prometheus text exposition; protected by the browser session or the API token |
 
 Compose probes `/health` only, so a missing LLM key cannot flap the container. Verify readiness
 explicitly with `make check`.
@@ -1239,7 +1320,10 @@ directory called `loom` it is `loom_loom-data`. Restore into the same volume, th
 Nextflow work directories are large and reproducible — back them up only if a resumed run matters.
 They are also the part that grows without bound: `loom gc` reclaims the work dirs of finished runs
 (dry run by default, `--apply` to delete, `--days` to change the 7-day floor) without touching the
-session, its report, the RO-Crate, the corpus, the notebooks or the transcript.
+session, its report, the RO-Crate, the notebooks or the transcript.
+The tarball also contains the environment manager's package cache (`/data/mamba`), which can be
+several gigabytes: run `micromamba clean --all --yes` before the backup, or exclude it with
+`--exclude='./mamba'` when only the evidence matters.
 
 **Native updates snapshot automatically.** Before every pull `scripts/update.sh` writes a consistent
 SQLite copy (SQLite backup API, safe while the server is writing) plus a `.meta` file carrying its
@@ -1255,9 +1339,9 @@ key verifies as `key missing`, not as clean.
 
 ### Security model
 
-- **Two credentials** — `LOOM_API_TOKEN` stays the machine path (CLI, scripts, integrations) and the
-  single-user password (`~/.loom/auth.json`) is the browser path. A missing or wrong credential returns
-  `401`.
+- **Two credentials** — the single-user password (`~/.loom/auth.json`, or `/data/auth.json` in
+  Docker) is the browser path, and an optional `LOOM_API_TOKEN` stays the machine path (CLI, scripts,
+  integrations). A missing or wrong credential returns `401`.
 - **Loopback is open** — a request from `127.0.0.1`/`::1` needs no credential, so the operator's laptop
   works with no login at all. Only network clients authenticate. The check uses the client address
   uvicorn reports, and uvicorn trusts `X-Forwarded-For` from a loopback peer: a same-host reverse proxy
@@ -1267,12 +1351,16 @@ key verifies as `key missing`, not as clean.
   address or authenticates the caller itself.
 - **Fail-closed binds** — `loom serve` refuses a non-loopback bind unless a bearer token or a password
   file exists, because an unauthenticated API exposes code execution and Nextflow launches.
-  `LOOM_ALLOW_INSECURE_BIND=1` is a throwaway-local escape hatch that logs a warning. Compose passes
-  the token with a `:?` guard, so `docker compose up` fails fast when it is missing.
-- **Browser auth** — the SPA signs in with a username and password; the server sets an `HttpOnly`,
-  `SameSite=Lax` cookie (30 days with "Запомнить меня", otherwise session-only), signed with a key
-  derived from the stored hash, so changing the password invalidates every outstanding cookie. A
-  token-only deployment keeps the launch link (`/#token=…` → `POST /auth/session`, `SameSite=Strict`);
+  `LOOM_ALLOW_INSECURE_BIND=1` is a throwaway-local escape hatch that logs a warning. The one
+  deliberate exception is `LOOM_SETUP=1` (compose): the bind is allowed so the first visit can create
+  the account, the port is published on host loopback only, and every data route answers `401` to a
+  network caller until the account exists.
+- **Browser auth** — the SPA creates the account on the first visit (username + password, at least
+  8 characters) and signs in with it afterwards; the server sets an `HttpOnly`, `SameSite=Lax` cookie
+  (30 days with "Запомнить меня", otherwise session-only), signed with a key derived from the stored
+  hash, so changing the password invalidates every outstanding cookie. The setup endpoint refuses once
+  an account exists, so it cannot be used to take over an install. A token-only deployment keeps the
+  launch link (`/#token=…` → `POST /auth/session`, `SameSite=Strict`);
   cross-site state-changing requests on a cookie path receive `403`. Login attempts are throttled per
   source address (5/min, then an exponentially growing `Retry-After`), and a wrong password and an
   unknown user are indistinguishable.
@@ -1292,9 +1380,12 @@ key verifies as `key missing`, not as clean.
 - **Sandbox** — generated code runs in a separate process with resource and filesystem limits, but it
   shares the kernel. Keep the API behind a credential and on a trusted network until a
   container-per-run executor exists.
-- **Updates are explicit** — nothing updates on its own; `loom update` (a host-side wrapper over
-  `scripts/update.sh`) runs a fail-closed pipeline that refuses a dirty tree or a diverged branch,
-  snapshots the database first and never merges. The server never updates itself over HTTP.
+- **Updates are explicit** — nothing updates on its own. A native checkout runs `loom update` (a
+  host-side wrapper over `scripts/update.sh`) with its fail-closed preflight; a Docker deployment
+  offers the update in Settings and applies it only after a confirmed click. The updater drains first,
+  pulls the published image, keeps the previous one for rollback and restores it when the new api
+  fails `/health`. The compose updater port is never published and sits behind the same authenticated
+  API route as every other browser action.
 - **Never commit secrets** — `.env` is gitignored; `.env.example` contains placeholders only.
 
 ---
@@ -1326,7 +1417,11 @@ reproduces the exact CI environment and `uv lock --check` fails when it drifts f
 ### Tests and lint
 
 ```bash
-uv run pytest                       # offline; no API keys needed
+uv lock --check
+uv run pytest                       # full offline suite; no API keys needed
+uv run pytest -m "not slow"         # fast PR subset (~2.5 min)
+uv run pytest -m slow               # sandbox/kernel/process tests (~5 min)
+uv run pytest evals -q              # the eval-agent CI job
 uv run ruff check loom tests ci benchmarks examples
 uv run ruff format --check loom tests ci benchmarks examples
 uv run mypy loom
@@ -1341,6 +1436,9 @@ branch coverage with an 82% CI gate, ruff and mypy. The mypy hook runs at `pre-p
 package is too slow for every commit) with the same command as CI: `uv run --frozen mypy loom`. Tests
 that need optional dependencies skip themselves via `importorskip`; [`tests/conftest.py`](tests/conftest.py)
 injects a scripted `FakeLLM` and strips ambient environment variables, so runs are hermetic and offline.
+Tests that start real sandbox workers, notebook kernels or detached processes carry the `slow`
+marker; `make test-fast` / `make test-slow` are the two halves, and `make test` is the full suite
+with the coverage gate.
 
 The synthetic fixture is the fastest real Nextflow test:
 
@@ -1368,9 +1466,8 @@ npm --prefix webapp run check:contrast
 ```
 
 The visual system (tokens, hairlines, elevation, composer) is documented in
-[`web/design/tokens.css`](web/design/tokens.css) and previewed in
-[`web/design/preview.html`](web/design/preview.html). The SPA imports a generated copy of the tokens;
-the sync check fails on drift.
+[`web/design/tokens.css`](web/design/tokens.css); [`web/design/preview.png`](web/design/preview.png)
+shows the current SPA. The SPA imports a generated copy of the tokens; the sync check fails on drift.
 
 ### Continuous integration
 
@@ -1379,7 +1476,9 @@ the sync check fails on drift.
 
 | Job | Checks |
 |---|---|
-| `quality` | Python 3.11 and 3.12: `uv lock --check`, frozen sync, ruff check + format, mypy, pytest with an 82% coverage gate |
+| `quality` | Python 3.11, 3.12 and 3.13: `uv lock --check`, frozen sync, ruff check + format, mypy, fast pytest subset (`-m "not slow"`) |
+| `full` | Python 3.11: complete pytest with the 82% coverage gate and diff-cover 80% on changed lines |
+| `nightly-full` | Python 3.11, 3.12 and 3.13: complete pytest, only on `schedule`/`workflow_dispatch` |
 | `webapp` | token sync, biome format, `tsc --noEmit`, vitest, WCAG-AA token contrast, production build |
 | `webapp-visual` | Playwright smoke with axe WCAG A/AA assertions (snapshots ignored on Linux) |
 | `guards` | forbidden dependencies/imports (`biomni`, `nest_asyncio`), `pip-audit` over the locked dependency set, and the generated API index (`docs/api-index.md`) is in sync with the routes |
@@ -1396,11 +1495,10 @@ locally: `python ci/check_forbidden_deps.py`; the API index is regenerated with
 
 ```text
 loom/                       # Python package
-  agent/                    # auto-mode agent: loop, tools, memory, policy, skills
+  agent/                    # agent loop, tools, memory, policy, skills
   app/                      # application layer shared by CLI, HTTP and worker
   cli/                      # Typer entry point (loom/cli/main.py)
   core/                     # execution core, context, prompts, sandbox, config
-  corpus/                   # typed research corpus: entities, links, topics, promotion
   execution/                # immutable ExecutionPlan, compilers, ledger, plan store, recovery
   explore/                  # data-first explore layer (docs/pilot.md)
   healing/                  # self-healing strategies and failure classification
@@ -1417,7 +1515,7 @@ loom/                       # Python package
   events.py                 # the event bus behind SSE (durable store + live fan-out)
   gc.py                     # disk reclamation for finished runs (loom gc)
 webapp/                     # React SPA served by loom serve
-web/design/                 # design-token source (tokens.css, preview.html)
+web/design/                 # design-token source and README UI screenshot
 pipelines/                  # curated pipeline registry entries
 references/                 # reference registry (registry.yaml)
 examples/                   # synthetic RNA-seq fixture + minimal nf-core dataset
@@ -1430,7 +1528,7 @@ tests/                      # pytest suite
 Dockerfile                  # multi-stage image: SPA build, JVM + Nextflow, Python runtime
 docker-compose.yml          # api + worker
 docker-compose.reproduce.yml# overlay for paper reproduction (Docker socket, path parity)
-Makefile                    # init / up / down / logs / check / open / demo / test / lint
+Makefile                    # init / up / down / logs / check / open / test / lint
 ```
 
 ---
@@ -1441,10 +1539,11 @@ Makefile                    # init / up / down / logs / check / open / demo / te
   ([docs/references-pinning.md](docs/references-pinning.md)); until an operator pins them, runs that
   require a reference are blocked. The agent can pin one from a session with `pin_reference`.
 - **No object storage** — only the local artifact store; MinIO/S3 is not implemented.
-- **SQLite, one shared connection** — [`loom/store/`](loom/store/) holds one
-  `sqlite3.connect` handle guarded by a process-local lock. WAL lets the compose `api` + `worker` pair
-  share the file, but this does not scale to many processes; a production deployment needs a real
-  DBMS.
+- **SQLite, one writer plus a reader pool** — [`loom/store/`](loom/store/) keeps one write
+  connection guarded by a process-local re-entrant lock, plus a bounded pool of per-thread
+  read-only connections (WAL lets readers run without waiting on the writer). WAL lets the compose
+  `api` + `worker` pair share the file, but this does not scale to many processes; a production
+  deployment needs a real DBMS.
 - **WAL with `synchronous=NORMAL`** — the store commits once per event/append, so it runs WAL with
   `synchronous=NORMAL` instead of SQLite's `FULL`: a power loss or hard reboot can lose the last
   committed transactions while the database itself stays consistent. Artifact files on disk are
@@ -1458,7 +1557,12 @@ Makefile                    # init / up / down / logs / check / open / demo / te
   rotated key makes the existing rows unverifiable. The chain cannot see the newest rows being
   deleted, and an attacker holding both files can recompute it.
 - **No outbound notifications** — the in-app inbox and badge are the contract; email/Slack/webhooks are
-  not implemented. Auto-cancel on timeout is opt-in and off by default.
+  not implemented. Auto-cancel of a *run* on its wall-clock timeout is opt-in and off by default
+  (`LOOM_RUN_TIMEOUT_SECONDS`, unset means no limit).
+- **Two agent pauses expire** — an unanswered effect approval or agent question is declined after
+  `LOOM_AGENT_APPROVAL_TIMEOUT_MIN` (default 30 minutes, `0` disables the sweep) and the drive
+  resumes with the denial. The other HITL pauses (agent step, QC, manual review, interrupted run,
+  unknown exit code) never expire.
 - **Uploads are pipeline inputs only through promotion** — `POST /uploads/promote` moves the session's
   uploads into `<upload_root>/<session>/data` and sets it as `data_dir`; that works without a
   `LOOM_DATA_ROOTS` mount because the path is app-owned and containment-checked. A directory picked
@@ -1468,10 +1572,15 @@ Makefile                    # init / up / down / logs / check / open / demo / te
   operator approval per command, `on` allows non-hardline commands); provably read-only commands
   (`ls`, `grep`, `samtools flagstat`, `seqkit stats`, `bcftools stats`, ...) run without asking, and
   "allow for the session" grants a scope (a database, the workspace) rather than one exact call.
-  Every executed command is journaled into the run record and the RO-Crate. R execution is not
-  implemented.
+  Every executed command is journaled into the run record and the RO-Crate. R code follows the same
+  gate: a `#!R` block runs `Rscript` under the sandbox policy, off by default and fail-closed without
+  a wrapper.
 - **One execution path** — there is no runtime switch: interactive sessions run the agent loop and
   an explicit manifest or chain runs the deterministic PlanService driver.
+- **Pilot self-checks are not wired** — `loom/provenance/verify/` (structural checks, MultiQC
+  metric extraction, range rules) is written and tested but imported by no production module, so no
+  run publishes its `pass|warn|review` bundle yet. The pilot spec
+  ([`docs/pilot.md`](docs/pilot.md)) marks the related artifacts as plan.
 - **Not implemented** — pipeline chaining (`follow_up` must be `null`), a real-paper tool-defaults
   registry, an embedding-retrieval selector, OAuth, DOI minting, diagnostic reports, threshold
   calibration, an R SDK, Postgres-backed workflows, and cloud executors
@@ -1527,7 +1636,10 @@ Makefile                    # init / up / down / logs / check / open / demo / te
 
 ## License and attribution
 
-Apache License 2.0 — see [`LICENSE`](LICENSE). The agent core is derived from
-[Biomni](https://github.com/snap-stanford/biomni); see [`NOTICE`](NOTICE) for the attribution details.
+PolyForm Noncommercial License 1.0.0 — see [`LICENSE`](LICENSE). Loom is source-available and not
+OSI-approved open source: noncommercial use is permitted, while commercial use requires a separate
+written license. The agent core is derived from
+[Biomni](https://github.com/snap-stanford/biomni), licensed under Apache-2.0; see [`NOTICE`](NOTICE)
+for the attribution details.
 
 Copyright 2026 Loom contributors.

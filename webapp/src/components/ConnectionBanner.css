@@ -1,0 +1,44 @@
+/* SSE recovery banner — new file so shared shell.css stays untouched. */
+
+.conn-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--loom-bg-l2);
+  border-bottom: 1px solid var(--loom-label-3);
+  color: var(--loom-label-1);
+  font-size: var(--loom-fs-ui);
+}
+
+.conn-banner-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--loom-label-3);
+}
+
+.conn-banner-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.conn-banner-text strong {
+  font-weight: 600;
+}
+
+.conn-banner-stale {
+  color: var(--loom-label-2);
+}
+
+@media (max-width: 719.98px) {
+  .conn-banner-text {
+    flex-basis: 100%;
+  }
+}

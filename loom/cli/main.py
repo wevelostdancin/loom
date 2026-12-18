@@ -646,6 +646,66 @@ def update(
     typer.echo("update complete: restart the server (scripts/loom-serve.sh or systemd)")
 
 
+@app.command("update-agent")
+def update_agent(
+    host: str = typer.Option("0.0.0.0", help="Bind host (internal compose network)."),
+    port: int = typer.Option(8099, help="Bind port."),
+    image: str = typer.Option("", help="Image to track (default LOOM_UPDATE_IMAGE)."),
+    compose_project: str = typer.Option(
+        "", help="Compose project (default LOOM_COMPOSE_PROJECT or loom)."
+    ),
+    compose_file: Path | None = typer.Option(
+        None, help="Fallback compose file (default LOOM_COMPOSE_FILE)."
+    ),
+    repo_dir: Path | None = typer.Option(
+        None, help="Project directory that holds .env (default LOOM_REPO_DIR)."
+    ),
+    state_file: Path | None = typer.Option(
+        None, help="State JSON path (default LOOM_UPDATE_STATE)."
+    ),
+    api_url: str = typer.Option("", help="API base URL for health probes (LOOM_API_URL)."),
+    token: str = typer.Option("", help="Shared secret (default LOOM_UPDATER_TOKEN)."),
+    health_timeout_s: float = typer.Option(
+        180.0, help="How long a recreated api may take to answer /health."
+    ),
+) -> None:
+    """Run the internal updater service used by a Docker deployment.
+
+    The service is a compose sibling of api and worker: it owns the Docker
+    socket and the host checkout (read-only, for .env), pulls the image the CI
+    publishes and recreates api/worker with docker compose up -d --no-deps.
+    The browser button only reaches it through POST /system/update; it never
+    listens on a published port.
+    """
+    resolved_image = (image or os.getenv("LOOM_UPDATE_IMAGE", "")).strip()
+    if not resolved_image:
+        typer.echo(
+            "LOOM_UPDATE_IMAGE is not set: the updater has no image to track",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    from loom.update.agent import AgentConfig
+    from loom.update.server import run_agent
+
+    resolved_project = (compose_project or os.getenv("LOOM_COMPOSE_PROJECT", "loom")).strip()
+    config = AgentConfig(
+        image=resolved_image,
+        compose_project=resolved_project or "loom",
+        compose_file=compose_file
+        or Path(os.getenv("LOOM_COMPOSE_FILE", "/app/docker-compose.yml")),
+        repo_dir=repo_dir or Path(os.getenv("LOOM_REPO_DIR", "/repo")),
+        state_file=state_file or Path(os.getenv("LOOM_UPDATE_STATE", "/data/update-state.json")),
+        api_url=(api_url or os.getenv("LOOM_API_URL", "http://api:8000")).rstrip("/"),
+        token=token or os.getenv("LOOM_UPDATER_TOKEN", ""),
+        # A private GHCR package needs its own credentials: the updater runs
+        # in a container and cannot see the host docker login or keychain.
+        registry_user=os.getenv("LOOM_GHCR_USER", ""),
+        registry_token=os.getenv("LOOM_GHCR_TOKEN", ""),
+        health_timeout_s=health_timeout_s,
+    )
+    run_agent(config, host=host, port=port)
+
+
 @app.command()
 def serve(
     host: str = typer.Option(_DEFAULT_HOST, help="Bind host."),
@@ -706,12 +766,22 @@ def serve(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     if not has_password:
-        generated = secrets.token_urlsafe(12)
-        save_auth(Path(config.auth_file), make_record(config.actor or "loom", generated))
-        typer.echo(
-            f"web UI password for {config.actor!r} (shown once; change it: "
-            f"`loom set-password`): {generated}"
-        )
+        if config.setup_allowed:
+            # First-run setup (``LOOM_SETUP=1``, the Docker Desktop path): the
+            # browser creates the account, so nothing is generated, written or
+            # printed here — a generated secret in the logs is exactly what the
+            # setup screen replaces.
+            typer.echo(
+                f"first run: open {_browser_url(host, port)} and create the account "
+                "(no password was generated)"
+            )
+        else:
+            generated = secrets.token_urlsafe(12)
+            save_auth(Path(config.auth_file), make_record(config.actor or "loom", generated))
+            typer.echo(
+                f"web UI password for {config.actor!r} (shown once; change it: "
+                f"`loom set-password`): {generated}"
+            )
     application = create_app(config)
 
     worker_thread = None
@@ -902,8 +972,8 @@ def gc(
     """Reclaim finished-run work dirs or unused environments (dry run unless --apply).
 
     By default it deletes only the Nextflow work directories of terminal
-    sessions: the session, its report, its RO-Crate, the corpus, the notebooks
-    and the transcript are never touched. Every pruned run is recorded, so a
+    sessions: the session, its report, its RO-Crate, the notebooks and the
+    transcript are never touched. Every pruned run is recorded, so a
     later projection reports the recorded outcome instead of invalidating a
     success whose bytes were archived on purpose.
 

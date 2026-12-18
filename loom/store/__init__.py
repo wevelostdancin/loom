@@ -23,33 +23,28 @@ from loom.store.audit import (
 )
 from loom.store.schema import _OPEN_RUN_STATE_VALUES as _OPEN_RUN_STATE_VALUES
 from loom.store.schema import (
-    AGENT_MODE_ALIASES,
-    AGENT_MODES,
     COMPUTE_PROVIDER,
     FACT_KINDS,
     HITL_PROFILE_FACT,
     MEMORY_KINDS,
-    MODE_HITL_PROFILES,
     NOTIFICATION_KINDS,
     SCHEMA_VERSION,
     SESSION_RUNTIMES,
     SESSION_STATUSES,
     SequenceTable,
 )
-from loom.store.store import SessionStore
+from loom.store.store import TERMINAL_STATUSES, SessionStore
 
 __all__ = [
-    "AGENT_MODES",
-    "AGENT_MODE_ALIASES",
     "COMPUTE_PROVIDER",
     "FACT_KINDS",
     "HITL_PROFILE_FACT",
     "MEMORY_KINDS",
-    "MODE_HITL_PROFILES",
     "NOTIFICATION_KINDS",
     "SCHEMA_VERSION",
     "SESSION_RUNTIMES",
     "SESSION_STATUSES",
+    "TERMINAL_STATUSES",
     "AuditChainError",
     "AuditChainStatus",
     "AuditJournalError",
