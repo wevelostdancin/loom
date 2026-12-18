@@ -36,9 +36,10 @@ test("reader keeps the 68ch measure without a permanent artifacts column", async
   const width = await page
     .locator(".report-md")
     .evaluate((element) => element.getBoundingClientRect().width);
-  // 68ch of Newsreader 17px is ~643px; the old split squeezed it to ~480px.
-  expect(width).toBeGreaterThan(620);
-  expect(width).toBeLessThan(700);
+  // 68ch of Newsreader 17px is ~643px on macOS and ~578px with the Linux
+  // fallback fonts; the old split squeezed it to ~480px.
+  expect(width).toBeGreaterThan(540);
+  expect(width).toBeLessThan(720);
 });
 
 test("a trigger in the report opens the drawer and Escape restores focus", async ({ page }) => {

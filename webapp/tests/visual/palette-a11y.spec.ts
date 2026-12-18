@@ -19,8 +19,14 @@ type InertState = {
 
 function inertState(page: Page): Promise<InertState> {
   return page.evaluate(() => {
-    const flag = (selector: string) =>
-      document.querySelector(selector)?.hasAttribute("inert") ?? null;
+    // Read the IDL property, not the attribute: React can leave
+    // inert="false" on an element after a modal closes, which is semantically
+    // not inert. The attribute check made the initial and restored states
+    // depend on whether the first render had run yet.
+    const flag = (selector: string) => {
+      const element = document.querySelector(selector) as HTMLElement | null;
+      return element ? element.inert : null;
+    };
     return {
       rail: flag(".rail"),
       sidebar: flag(".sidebar"),
