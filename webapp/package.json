@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "description": "Loom web client — a thin SPA over the Loom HTTP API",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

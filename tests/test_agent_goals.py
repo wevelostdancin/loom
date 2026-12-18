@@ -120,6 +120,7 @@ def test_take_round_never_continues_a_closed_goal(tmp_path: Path) -> None:
     assert goals.take_round(store, "s1") is None
 
 
+@pytest.mark.slow
 def test_an_active_goal_keeps_driving_the_session_until_its_round_limit(
     tmp_path: Path, monkeypatch
 ) -> None:

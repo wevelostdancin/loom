@@ -2,7 +2,7 @@
 
 **Reproducible agro/biotech analysis platform with a built-in audit trail.**
 
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](pyproject.toml)
 
 Loom turns a natural-language analysis request — or an explicit `analysis.yaml` — into a
@@ -23,8 +23,9 @@ means adding a registry entry, not rewriting the core.
 > [Pipelines and references](#pipelines-and-references) and [Known limitations](#known-limitations).
 
 > **Attribution:** the agent core is based on [Biomni](https://github.com/snap-stanford/biomni)
-> (snap-stanford), Apache-2.0. This repository is Apache-2.0 as well; see [`LICENSE`](LICENSE) and
-> [`NOTICE`](NOTICE).
+> (snap-stanford), Apache-2.0. Loom itself is source-available under the
+> [PolyForm Noncommercial License 1.0.0](LICENSE); commercial use requires a separate license.
+> See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 
 ---
 
@@ -854,7 +855,6 @@ little memory, it cannot make a host run more at once than it has resources for)
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `LOOM_SANDBOX` | run agent Python in an isolated worker (`0` is an unsafe local escape hatch) | `true` |
 | `LOOM_SANDBOX_ALLOW_SHELL` | permit bash/R behind the platform sandbox (fail-closed if unavailable) | `false` |
 | `LOOM_SANDBOX_MEMORY_MB` | address-space limit for the code worker | `4096` |
 | `LOOM_PREFLIGHT_QC` | run `qc-fastq` before the main pipeline and gate poor-quality data | `false` |
@@ -1145,8 +1145,11 @@ With the default `LOOM_ARTIFACT_ROOT=./runs`, a session writes to `runs/runs/<se
 - `ro-crate-metadata.json` — RO-Crate 1.1 provenance (plus `interventions.jsonld` and
   `verdict.jsonld` when applicable).
 
-Nextflow work directories live under `./loom_work/` (`trace.txt`, `params.yaml`, `nextflow.pid`,
-`runner.log`). Artifacts are also registered in the SQLite `artifacts` table with kinds
+Nextflow work directories live under `./loom_work/` (`trace.txt`, `params.yaml`, `runner.log`,
+and the durable `launch.json`/`launch.lock` pair). `launch.json` is the only liveness record:
+a legacy work dir that still has `nextflow.pid` but no `launch.json` is refused as
+`interrupted_run` until an operator reconciles it. Artifacts are also registered in the
+SQLite `artifacts` table with kinds
 `report | ro_crate | trace | outputs`. Object storage (MinIO/S3) is not implemented.
 
 ### Export
@@ -1178,6 +1181,11 @@ The generate/execute loop does not run generated code in the API process:
   A sandboxed command gets a private `HOME` and `TMPDIR` inside the session workspace. R code
   follows the same gate and the same wrapper: a `#!R` block runs `Rscript` under the sandbox
   policy, so it is off by default and fails closed without a wrapper.
+- `LOOM_SANDBOX_NATIVE=on` is an explicit operator escape hatch, **not** an OS boundary: with the
+  process backend it removes the `subprocess`/`ctypes` audit blocks without a working wrapper, so
+  generated code can reach the host shell. It emits a `UserWarning`; prefer
+  `LOOM_SANDBOX_BACKEND=container` or a working `LOOM_SANDBOX_OS_WRAPPER=1`. The default `auto`
+  stays blocked unless that wrapper probe actually passes.
 - This is a process sandbox, not a hypervisor or a container per run; the worker still shares the
   kernel.
 
@@ -1410,7 +1418,9 @@ reproduces the exact CI environment and `uv lock --check` fails when it drifts f
 
 ```bash
 uv lock --check
-uv run pytest                       # offline; no API keys needed
+uv run pytest                       # full offline suite; no API keys needed
+uv run pytest -m "not slow"         # fast PR subset (~2.5 min)
+uv run pytest -m slow               # sandbox/kernel/process tests (~5 min)
 uv run pytest evals -q              # the eval-agent CI job
 uv run ruff check loom tests ci benchmarks examples
 uv run ruff format --check loom tests ci benchmarks examples
@@ -1426,6 +1436,9 @@ branch coverage with an 82% CI gate, ruff and mypy. The mypy hook runs at `pre-p
 package is too slow for every commit) with the same command as CI: `uv run --frozen mypy loom`. Tests
 that need optional dependencies skip themselves via `importorskip`; [`tests/conftest.py`](tests/conftest.py)
 injects a scripted `FakeLLM` and strips ambient environment variables, so runs are hermetic and offline.
+Tests that start real sandbox workers, notebook kernels or detached processes carry the `slow`
+marker; `make test-fast` / `make test-slow` are the two halves, and `make test` is the full suite
+with the coverage gate.
 
 The synthetic fixture is the fastest real Nextflow test:
 
@@ -1463,7 +1476,9 @@ shows the current SPA. The SPA imports a generated copy of the tokens; the sync 
 
 | Job | Checks |
 |---|---|
-| `quality` | Python 3.11, 3.12 and 3.13: `uv lock --check`, frozen sync, ruff check + format, mypy, pytest with an 82% coverage gate |
+| `quality` | Python 3.11, 3.12 and 3.13: `uv lock --check`, frozen sync, ruff check + format, mypy, fast pytest subset (`-m "not slow"`) |
+| `full` | Python 3.11: complete pytest with the 82% coverage gate and diff-cover 80% on changed lines |
+| `nightly-full` | Python 3.11, 3.12 and 3.13: complete pytest, only on `schedule`/`workflow_dispatch` |
 | `webapp` | token sync, biome format, `tsc --noEmit`, vitest, WCAG-AA token contrast, production build |
 | `webapp-visual` | Playwright smoke with axe WCAG A/AA assertions (snapshots ignored on Linux) |
 | `guards` | forbidden dependencies/imports (`biomni`, `nest_asyncio`), `pip-audit` over the locked dependency set, and the generated API index (`docs/api-index.md`) is in sync with the routes |
@@ -1621,7 +1636,10 @@ Makefile                    # init / up / down / logs / check / open / test / li
 
 ## License and attribution
 
-Apache License 2.0 — see [`LICENSE`](LICENSE). The agent core is derived from
-[Biomni](https://github.com/snap-stanford/biomni); see [`NOTICE`](NOTICE) for the attribution details.
+PolyForm Noncommercial License 1.0.0 — see [`LICENSE`](LICENSE). Loom is source-available and not
+OSI-approved open source: noncommercial use is permitted, while commercial use requires a separate
+written license. The agent core is derived from
+[Biomni](https://github.com/snap-stanford/biomni), licensed under Apache-2.0; see [`NOTICE`](NOTICE)
+for the attribution details.
 
 Copyright 2026 Loom contributors.

@@ -91,11 +91,8 @@ def write_launch(
     start_time: str | None = None,
     cmdline: str | None = None,
     run_id: str = "run-1",
-    legacy_pid: bool = False,
 ) -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
-    if legacy_pid:
-        (work_dir / "nextflow.pid").write_text(str(pid), encoding="utf-8")
     payload = {
         "run_id": run_id,
         "pid": pid,
@@ -108,10 +105,10 @@ def write_launch(
     (work_dir / "launch.lock").write_text("", encoding="utf-8")
 
 
-def test_cancel_works_from_launch_json_without_the_legacy_pid(tmp_path: Path, attributed) -> None:
+def test_cancel_works_from_launch_json_alone(tmp_path: Path, attributed) -> None:
     pid = spawn_detached(SLEEP)
     work_dir = tmp_path / "work"
-    write_launch(work_dir, pid)  # no nextflow.pid: the durable record is enough
+    write_launch(work_dir, pid)  # the durable record is the only liveness source
 
     assert cancel_work_dir(work_dir, grace_s=0.2) is True
     assert wait_dead(pid)

@@ -66,3 +66,42 @@ describe("needsArming", () => {
     expect(html).toContain("2 нажатия");
   });
 });
+
+describe("HitlCard irreversible pointer guards", () => {
+  const gate = {
+    type: "effect_approval",
+    interaction_type: "approval",
+    content: { tool: "bash", arguments: { command: "rm -rf runs/x" }, risk: "high" },
+  };
+
+  it("marks the approve button as arming so a click must be confirmed", () => {
+    const html = render(gate);
+    expect(html).toContain('data-arming="true"');
+    // The keyboard hint stays intact — the same armed state serves both paths.
+    expect(html).toContain("2 нажатия");
+    expect(html).toContain('aria-keyshortcuts="Y"');
+  });
+
+  it("keeps a reversible gate's approve single-shot", () => {
+    const html = render({ type: "manual_review", content: {} });
+    expect(html).not.toContain('data-arming="true"');
+    expect(html).not.toContain("2 нажатия");
+  });
+
+  it("puts the session-wide grant behind an explicit confirmation dialog", () => {
+    const html = render(gate);
+    expect(html).toContain("На сессию");
+    expect(html).toContain('aria-haspopup="dialog"');
+    expect(html).toContain('aria-expanded="false"');
+    // Closed on first paint: the operator must ask for it explicitly.
+    expect(html).not.toContain('role="alertdialog"');
+  });
+
+  it("does not offer a session grant where the server cannot accept one", () => {
+    const html = render({
+      type: "effect_approval",
+      content: { tool: "bash", choices: ["once", "deny"] },
+    });
+    expect(html).not.toContain("На сессию");
+  });
+});

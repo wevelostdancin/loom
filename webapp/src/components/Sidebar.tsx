@@ -4,6 +4,9 @@ import type { SessionStatus, SessionSummary } from "../api/types";
 import { STATUS_LABEL, STATUS_TONE, formatRelative, taskTitle } from "../lib/format";
 import { MODE_LABEL, modeOf } from "../lib/mode";
 import { useAppSelector } from "../store/appStore";
+import { AsyncState } from "../ui/AsyncState";
+import { Button } from "../ui/Button";
+import { IconButton } from "../ui/IconButton";
 import { Icon } from "./Icons";
 
 const FILTERS: { value: SessionStatus | undefined; label: string }[] = [
@@ -74,6 +77,7 @@ export const Sidebar = memo(function Sidebar({
   onClose,
   onLoadMore,
   onClearFilters,
+  onRetrySessions,
   inert = false,
 }: {
   onOpen: (id: string) => void;
@@ -83,6 +87,7 @@ export const Sidebar = memo(function Sidebar({
   onClose: () => void;
   onLoadMore: () => void;
   onClearFilters: () => void;
+  onRetrySessions: () => void;
   inert?: boolean;
 }) {
   // Slices, not the whole snapshot: a streamed answer re-renders the
@@ -92,6 +97,7 @@ export const Sidebar = memo(function Sidebar({
   const sessionsOffset = useAppSelector((snapshot) => snapshot.sessionsOffset);
   const sessionsLoading = useAppSelector((snapshot) => snapshot.sessionsLoading);
   const sessionsLoadingMore = useAppSelector((snapshot) => snapshot.sessionsLoadingMore);
+  const sessionsError = useAppSelector((snapshot) => snapshot.sessionsError);
   const filterQuery = useAppSelector((snapshot) => snapshot.filter.q);
   const filterStatus = useAppSelector((snapshot) => snapshot.filter.status);
   const currentId = useAppSelector((snapshot) => snapshot.currentId);
@@ -135,25 +141,14 @@ export const Sidebar = memo(function Sidebar({
     >
       <div className="sidebar-head">
         <span className="sidebar-title">Анализы</span>
-        <button
-          type="button"
-          className="icon-btn sidebar-close"
-          title="Закрыть панель"
-          aria-label="Закрыть панель"
-          onClick={onClose}
-        >
+        <IconButton className="sidebar-close" label="Закрыть панель" onClick={onClose}>
           <Icon name="close" />
-        </button>
+        </IconButton>
       </div>
       <div className="sidebar-actions">
-        <button
-          type="button"
-          className="btn btn-primary btn-sm"
-          onClick={onNew}
-          title="Новый анализ (N)"
-        >
+        <Button variant="primary" size="sm" onClick={onNew} title="Новый анализ (N)">
           <Icon name="plus" size={14} /> Новый анализ
-        </button>
+        </Button>
       </div>
       <div className="sidebar-search">
         <form
@@ -180,17 +175,16 @@ export const Sidebar = memo(function Sidebar({
             }}
           />
           {draft ? (
-            <button
-              type="button"
-              className="icon-btn"
-              aria-label="Очистить поиск"
+            <IconButton
+              size="sm"
+              label="Очистить поиск"
               onClick={() => {
                 changeQuery("");
                 onQuery("");
               }}
             >
               <Icon name="close" size={13} />
-            </button>
+            </IconButton>
           ) : null}
         </form>
       </div>
@@ -212,14 +206,23 @@ export const Sidebar = memo(function Sidebar({
         {sessionsLoading && sessions.length === 0 ? (
           <div className="empty-hint">Загружаю анализы…</div>
         ) : null}
-        {!sessionsLoading && sessions.length === 0 ? (
+        {!sessionsLoading && sessionsError ? (
+          <AsyncState
+            phase="error"
+            compact
+            title={sessionsError}
+            description="Список анализов не был получен."
+            onRetry={onRetrySessions}
+          />
+        ) : null}
+        {!sessionsLoading && !sessionsError && sessions.length === 0 ? (
           <div className="empty-hint">
             {filtered ? (
               <>
                 <div>Ничего не найдено.</div>
-                <button type="button" className="btn btn-sm" onClick={onClearFilters}>
+                <Button size="sm" onClick={onClearFilters}>
                   Сбросить фильтры
-                </button>
+                </Button>
               </>
             ) : (
               <>
@@ -244,14 +247,15 @@ export const Sidebar = memo(function Sidebar({
         ))}
         {hasMore ? (
           <div className="sidebar-foot">
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm btn-block"
+            <Button
+              variant="ghost"
+              size="sm"
+              className="btn-block"
               disabled={sessionsLoadingMore}
               onClick={onLoadMore}
             >
               {sessionsLoadingMore ? "Загружаю…" : "Показать ещё"}
-            </button>
+            </Button>
           </div>
         ) : null}
       </div>

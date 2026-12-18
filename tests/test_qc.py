@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 from langchain_core.messages import AIMessage
 
@@ -235,6 +236,7 @@ def _preflight_session(tmp_path: Path, metrics: dict, *, calls: list | None = No
     return config, store, service, analysis, calls
 
 
+@pytest.mark.slow
 def test_preflight_qc_passes_without_a_gate(tmp_path: Path) -> None:
     metrics = {
         "reads_total": 5000,
@@ -254,6 +256,7 @@ def test_preflight_qc_passes_without_a_gate(tmp_path: Path) -> None:
     assert "qc_preflight" in kinds
 
 
+@pytest.mark.slow
 def test_preflight_qc_pauses_for_bad_data_and_human_override_skips(tmp_path: Path) -> None:
     metrics = {
         "reads_total": 5000,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 from langchain_core.messages import AIMessageChunk, ToolMessage
 
 from loom.agent.model import ChatModelDecider
@@ -185,6 +186,47 @@ def test_usage_reaches_the_accounting_sink() -> None:
     decider.decide([])
 
     assert seen == [{"input_tokens": 10, "output_tokens": 5}]
+
+
+def _usage_response(shape: str):
+    """One answer whose usage lives outside the LangChain usage_metadata slot."""
+    reply = response("готово")
+    reply.usage_metadata = None
+    if shape == "usage_attr":
+        reply.usage = SimpleNamespace(input_tokens=1200, output_tokens=300)
+    elif shape == "response_metadata":
+        reply.response_metadata = {"usage": {"input_tokens": 1200, "output_tokens": 300}}
+    elif shape == "additional_kwargs":
+        reply.additional_kwargs = {"usage": {"prompt_tokens": 1200, "completion_tokens": 300}}
+    elif shape == "openai_keys":
+        reply.usage_metadata = {"prompt_tokens": 1200, "completion_tokens": 300}
+    return reply
+
+
+@pytest.mark.parametrize(
+    "shape", ["usage_attr", "response_metadata", "additional_kwargs", "openai_keys"]
+)
+def test_every_usage_shape_reaches_both_accounting_sinks(shape: str) -> None:
+    """B21/B22: the decider must call extract_usage, not read one attribute."""
+    seen: list[object] = []
+    priced: list[object] = []
+
+    def cost_of(usage) -> float:
+        priced.append(usage)
+        return 1.5
+
+    decider = ChatModelDecider(
+        FakeModel([_usage_response(shape)]),
+        task="t",
+        cost_of=cost_of,
+        on_usage=seen.append,
+    )
+
+    decision = decider.decide([])
+
+    assert seen == [{"input_tokens": 1200, "output_tokens": 300}]
+    assert priced == [{"input_tokens": 1200, "output_tokens": 300}]
+    assert decision.cost_usd == 1.5
 
 
 def test_a_resumed_decider_rebuilds_the_provider_history_from_the_transcript() -> None:

@@ -103,6 +103,7 @@ class _FakeProcess:
         self.returncode = -9
 
 
+@pytest.mark.slow
 def test_run_timeout_kills_the_container(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     started: dict[str, _FakeProcess] = {}
     runs: list[list[str]] = []

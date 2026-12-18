@@ -39,6 +39,7 @@ from loom.agent.transcript import (
     pending_calls,
     validate,
 )
+from loom.llm.cost import extract_usage
 
 __all__ = ["ChatModelDecider"]
 
@@ -343,7 +344,10 @@ class ChatModelDecider:
                 for entry in self._with_system(view)
             ]
         )
-        usage = getattr(response, "usage_metadata", None)
+        # One usage reader for every provider shape (usage_metadata, .usage,
+        # response_metadata, additional_kwargs) — B21/B22.
+        record = extract_usage(response)
+        usage = record.as_mapping() if record is not None else None
         cost = self._cost_of(usage)
         # Token accounting lives with the caller: the loop only needs the price.
         self._on_usage(usage)

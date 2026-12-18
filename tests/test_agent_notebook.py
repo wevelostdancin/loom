@@ -93,6 +93,9 @@ def notebook_path(tmp_path: Path) -> Path:
     return tmp_path / "workspace" / "lab.ipynb"
 
 
+pytestmark = pytest.mark.slow
+
+
 def test_create_and_read_notebook_is_valid_ipynb(tmp_path: Path) -> None:
     tools = make_tools(tmp_path)
 

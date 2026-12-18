@@ -1809,3 +1809,250 @@ describe("legacy explore deep links", () => {
     expect(getState().tab).toBe("transcript");
   });
 });
+
+/** #plan-9 + #plan-10: the URL is state, and a failed request never says "empty". */
+describe("shell routes and honest errors (#plan-9/#plan-10)", () => {
+  let location: { hash: string; pathname: string; search: string };
+  let pushed: string[];
+  let replaced: string[];
+  let handlers: Map<string, Array<() => void>>;
+
+  const fail = (status: number, detail = "Internal Server Error"): Response =>
+    new Response(JSON.stringify({ detail }), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+
+  const okFetch = (): unknown =>
+    vi.fn(async (input: string) => {
+      const url = String(input);
+      const id = /\/sessions\/([^/]+)$/.exec(url)?.[1];
+      if (url === "/auth/me") {
+        return json({
+          ok: true,
+          authenticated: true,
+          open_mode: false,
+          auth_required: false,
+          username: "operator",
+        });
+      }
+      if (url === "/auth/session") return json({ ok: true, open_mode: false });
+      if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+      if (url.includes("/state")) return json({ status: "done", pending: null, last_seq: 0 });
+      if (url.endsWith("/goal")) return json(null);
+      if (url.endsWith("/todos")) return json({ items: [] });
+      if (id) return json(detail(id));
+      if (url.startsWith("/ready")) return json({ status: "ready", nextflow: "25.10", llm: "ok" });
+      if (url.startsWith("/pilot")) return json({ data_roots: [] });
+      if (url.endsWith("/sessions")) return json({ items: [], total: 0, limit: 60, offset: 0 });
+      if (url.endsWith("/inbox")) return json({ items: [], waiting: 0 });
+      return json({ ok: true });
+    });
+
+  beforeEach(async () => {
+    vi.resetModules();
+    pushed = [];
+    replaced = [];
+    handlers = new Map();
+    location = { hash: "", pathname: "/", search: "" };
+    vi.stubGlobal("window", {
+      location,
+      history: {
+        pushState: (_data: unknown, _title: string, url: string) => {
+          const next = String(url);
+          location.hash = next.startsWith("#") ? next : "";
+          pushed.push(next);
+        },
+        replaceState: (_data: unknown, _title: string, url: string) => {
+          const next = String(url);
+          location.hash = next.startsWith("#") ? next : "";
+          replaced.push(next);
+        },
+      },
+      addEventListener: (type: string, handler: () => void) => {
+        const list = handlers.get(type) ?? [];
+        list.push(handler);
+        handlers.set(type, list);
+      },
+    });
+    vi.stubGlobal("fetch", okFetch());
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  const fire = (type: string): void => {
+    for (const handler of handlers.get(type) ?? []) handler();
+  };
+
+  it("pushState on rail navigation and restores the view on hashchange", async () => {
+    const { actions, getState } = await import("./appStore");
+    await actions.boot();
+    actions.navigateView("batch");
+    expect(getState().view).toBe("batch");
+    expect(pushed.at(-1)).toBe("#/batch");
+
+    location.hash = "#/skills";
+    fire("hashchange");
+    await vi.waitFor(() => expect(getState().view).toBe("skills"));
+    expect(pushed.at(-1)).toBe("#/batch");
+  });
+
+  it("popstate restores the deep-linked session and tab without new history", async () => {
+    const { getState } = await import("./appStore");
+    await (await import("./appStore")).actions.boot();
+    location.hash = "#/s/EX/report";
+    fire("popstate");
+    await vi.waitFor(() => expect(getState().currentId).toBe("EX"));
+    expect(getState().tab).toBe("report");
+    expect(pushed).toEqual([]);
+  });
+
+  it("setTab pushes a session route and resetSession clears the hash", async () => {
+    const { actions, getState } = await import("./appStore");
+    await actions.openSession("S1");
+    expect(getState().currentId).toBe("S1");
+    await actions.setTab("cost");
+    expect(pushed.at(-1)).toBe("#/s/S1/cost");
+    actions.resetSession();
+    expect(location.hash).toBe("");
+    expect(getState().view).toBe("sessions");
+    expect(getState().currentId).toBeNull();
+  });
+
+  it("ignores a tab switch when no session is open", async () => {
+    const { actions, getState } = await import("./appStore");
+    await actions.boot();
+    actions.navigateView("inbox");
+    const pushedBefore = pushed.length;
+    await actions.setTab("report");
+    expect(getState().view).toBe("inbox");
+    expect(getState().tab).toBe("transcript");
+    expect(pushed.length).toBe(pushedBefore);
+  });
+
+  it("keeps the #token= bootstrap intact and navigates afterwards", async () => {
+    location.hash = "#token=launch-token";
+    const { actions, getState } = await import("./appStore");
+    await actions.boot();
+    expect(location.hash).toBe("");
+    expect(getState().booted).toBe(true);
+    actions.navigateView("inbox");
+    expect(pushed.at(-1)).toBe("#/inbox");
+  });
+
+  it("records a failed sessions refresh instead of leaving a false empty list", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (String(input).endsWith("/sessions")) return fail(500);
+        return json({ ok: true });
+      }),
+    );
+    const { actions, getState } = await import("./appStore");
+    await actions.refreshSessions();
+    expect(getState().sessionsError).toBe("Не удалось загрузить анализы");
+    expect(getState().sessions).toEqual([]);
+  });
+
+  it("records a failed session detail without opening a draft session", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (/\/sessions\/S1$/.test(url)) return fail(500);
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        return json({ ok: true });
+      }),
+    );
+    const { actions, getState } = await import("./appStore");
+    await actions.openSession("S1");
+    expect(getState().currentId).toBe("S1");
+    expect(getState().current).toBeNull();
+    expect(getState().detailError).toBe("Не удалось загрузить сессию");
+    expect(getState().loadingSession).toBe(false);
+  });
+
+  it("distinguishes a 404 report, an empty report and a 500 report", async () => {
+    let reportStatus = 404;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.endsWith("/report")) {
+          if (reportStatus === 500) return fail(500);
+          if (reportStatus === 404) return fail(404);
+          return new Response("", { status: 200, headers: { "content-type": "text/markdown" } });
+        }
+        const id = /\/sessions\/([^/]+)$/.exec(url)?.[1];
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (id) {
+          const item = detail(id);
+          return json({ ...item, session: { ...item.session, has_report: true } });
+        }
+        return json({ ok: true });
+      }),
+    );
+    const { actions, getState } = await import("./appStore");
+    await actions.openSession("S1");
+
+    await actions.loadReport();
+    expect(getState().report).toBeNull();
+    expect(getState().reportError).toBeNull();
+
+    reportStatus = 200;
+    await actions.loadReport();
+    expect(getState().report).toBe("");
+    expect(getState().reportError).toBeNull();
+
+    reportStatus = 500;
+    await actions.loadReport();
+    expect(getState().reportError).toBe("Не удалось загрузить отчёт");
+  });
+
+  it("records a failed pilot probe instead of claiming no data roots", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (String(input).endsWith("/pilot")) return fail(500);
+        return json({ ok: true });
+      }),
+    );
+    const { actions, getState } = await import("./appStore");
+    await actions.refreshPilot();
+    expect(getState().pilot).toBeNull();
+    expect(getState().pilotError).toBe("Не удалось прочитать каталоги");
+  });
+
+  it("counts SSE reconnect attempts and clears them on a manual retry", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events?")) throw new Error("network down");
+        if (url.includes("/state")) return json({ status: "running", pending: null });
+        const id = /\/sessions\/([^/]+)$/.exec(url)?.[1];
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (id) return json(detail(id, "running"));
+        if (url.endsWith("/sessions")) return json({ items: [], total: 0, limit: 60, offset: 0 });
+        if (url.endsWith("/inbox")) return json({ items: [], waiting: 0 });
+        return json({ ok: true });
+      }),
+    );
+    const { actions, getState } = await import("./appStore");
+    await actions.openSession("S1");
+    await sleep(30);
+    expect(getState().streamAttempt).toBeGreaterThan(0);
+    expect(getState().connected).toBe(false);
+
+    actions.retryConnection();
+    expect(getState().streamAttempt).toBe(0);
+    actions.resetSession();
+  });
+});

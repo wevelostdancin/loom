@@ -156,9 +156,13 @@ def environment_process_env(
     A conda prefix is not usable by activation alone when the caller is not a
     shell: bin/ on PATH is what makes samtools resolve, and CONDA_PREFIX is
     what lets the packaged scripts find their own libraries.
+
+    ``base=None`` is an empty environment, never ``os.environ``: agent tools
+    pass the sandbox allowlist explicitly, and implicit inheritance would
+    reintroduce the server's keys and tokens into an agent process (S1).
     """
     prefix = environment_prefix(env_dir)
-    values = dict(base if base is not None else os.environ)
+    values = dict(base) if base is not None else {}
     current = values.get("PATH", "")
     bin_dir = str(prefix / "bin")
     values["PATH"] = f"{bin_dir}{os.pathsep}{current}" if current else bin_dir

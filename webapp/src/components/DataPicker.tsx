@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 
 import { api } from "../api/client";
 import type { DataListing, DataRoot } from "../api/types";
+import { Button } from "../ui/Button";
+import { IconButton } from "../ui/IconButton";
 import { Icon } from "./Icons";
 
 /** Pick a folder from the configured mounted roots; never a free-form path. */
@@ -115,9 +117,9 @@ export function DataPicker({
       >
         <div className="dialog-head">
           Данные на сервере
-          <button type="button" className="icon-btn ml-auto" onClick={onClose} aria-label="Закрыть">
+          <IconButton className="ml-auto" label="Закрыть" onClick={onClose}>
             <Icon name="close" />
-          </button>
+          </IconButton>
         </div>
         <div className="dialog-body">
           {loading ? <div className="empty-hint">Читаю смонтированные каталоги…</div> : null}
@@ -188,12 +190,12 @@ export function DataPicker({
                 </div>
               ) : null}
               <div className="dialog-actions">
-                <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
+                <Button variant="ghost" size="sm" onClick={onClose}>
                   Отмена
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
                   disabled={!listing}
                   onClick={() => {
                     if (listing) {
@@ -203,7 +205,7 @@ export function DataPicker({
                   }}
                 >
                   Выбрать этот каталог
-                </button>
+                </Button>
               </div>
             </>
           ) : null}

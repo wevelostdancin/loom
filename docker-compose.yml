@@ -89,7 +89,6 @@ services:
       # tool loop in auto mode; the API process needs the same flags as the
       # worker because either may dispatch the session. The defaults in code
       # stay OFF (tests depend on it).
-      - LOOM_AGENT_LOOP=1
       - LOOM_AGENT_PROFILING=1
       # A conversation turn is not a single analysis: allow a longer research
       # loop and a larger per-turn budget than the conservative code default.
@@ -151,7 +150,6 @@ services:
       - LOOM_DATA_ROOTS=/data
       - LOOM_ACTOR=${LOOM_ACTOR:-pilot}
       # Agent runtime: the worker drives the sessions (see the api service).
-      - LOOM_AGENT_LOOP=1
       - LOOM_AGENT_PROFILING=1
       - LOOM_AGENT_MAX_STEPS=80
       - LOOM_AGENT_MAX_USD=5

@@ -93,7 +93,7 @@ def fake_launch(
 ):
     """A run_pipeline look-alike: asserts the lock, starts a real subprocess."""
 
-    def launch(request, cfg, *, run_id: str, work_dir, resume: bool) -> RunHandle:
+    def launch(request, cfg, *, run_id: str, work_dir, resume: bool, env=None) -> RunHandle:
         work_dir = Path(work_dir)
         if seen is not None:
             record = {
@@ -105,6 +105,7 @@ def fake_launch(
                 "inputs": dict(request.inputs),
                 "reference": request.reference,
                 "metadata": dict(request.metadata),
+                "launch_env": env,
                 "lock_exists": (work_dir / "launch.lock").exists(),
                 "launch_json": (
                     json.loads((work_dir / "launch.json").read_text(encoding="utf-8"))
@@ -340,7 +341,7 @@ def test_launch_json_is_durable_while_the_run_is_live(tmp_path: Path, monkeypatc
 
 
 def test_a_prelaunch_failure_removes_the_lock(tmp_path: Path, monkeypatch) -> None:
-    def explode(request, cfg, *, run_id, work_dir, resume):
+    def explode(request, cfg, *, run_id, work_dir, resume, env=None):
         raise ValueError("input validation failed: bad fastq")
 
     monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", explode)
@@ -357,7 +358,7 @@ def test_a_prelaunch_failure_removes_the_lock(tmp_path: Path, monkeypatch) -> No
 
 
 def test_a_missing_pipeline_is_a_prelaunch_failure(tmp_path: Path, monkeypatch) -> None:
-    def explode(request, cfg, *, run_id, work_dir, resume):
+    def explode(request, cfg, *, run_id, work_dir, resume, env=None):
         raise AssertionError("must not launch an unknown pipeline")
 
     class UnknownRegistry:
@@ -390,36 +391,54 @@ def test_a_lock_without_a_pid_is_interrupted_not_relaunched(tmp_path: Path, monk
     assert (work_dir / "launch.lock").exists()
 
 
-def test_a_live_run_is_not_launched_twice(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("resume", [False, True])
+def test_a_legacy_pid_marker_is_hitl_without_a_launch(
+    tmp_path: Path, monkeypatch, resume: bool
+) -> None:
+    """A work dir with nextflow.pid but no launch.json predates the durable record.
+
+    There is no modern liveness evidence for such a dir. Relaunching into it
+    risks a duplicate Nextflow process, so the step is interrupted for an
+    operator even when a resume was explicitly requested.
+    """
     seen: list[dict] = []
     monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait(timeout=10)
     work_dir = tmp_path / "work"
     work_dir.mkdir()
-    process = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)", "nextflow-fake"],
-        start_new_session=True,
+    (work_dir / "nextflow.pid").write_text(str(gone.pid), encoding="utf-8")
+    runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
+
+    result = runner.run(
+        make_step(),
+        {"in": "/data/s.fastq"},
+        CancellationToken(),
+        run_id="run-1",
+        work_dir=work_dir,
+        resume=resume,
     )
-    try:
-        (work_dir / "nextflow.pid").write_text(str(process.pid), encoding="utf-8")
-        runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
 
-        result = run_step(runner, work_dir)
-
-        assert result.state is RunState.INTERRUPTED
-        assert result.error_code == "open_run"
-        assert seen == []
-    finally:
-        process.kill()
-        process.wait(timeout=10)
+    assert result.state is RunState.INTERRUPTED
+    assert result.error_code == "open_run"
+    assert "nextflow.pid" in (result.error or "")
+    assert seen == []
+    assert not (work_dir / "launch.json").exists()
+    assert not (work_dir / "launch.lock").exists()
 
 
 def test_a_finished_run_is_not_launched_twice(tmp_path: Path, monkeypatch) -> None:
+    """A dead launch.json record is still an existing_run, not a fresh launch."""
     seen: list[dict] = []
     monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    monkeypatch.setattr("loom.execution.nextflow_runner._pid_alive", lambda pid: False)
     work_dir = tmp_path / "work"
     work_dir.mkdir()
-    (work_dir / "nextflow.pid").write_text("999999", encoding="utf-8")
-    (work_dir / ".nextflow.log").write_text("done", encoding="utf-8")
+    (work_dir / "launch.json").write_text(
+        json.dumps({"run_id": "run-0", "pid": 424242, "start_time": "gone", "cmdline": ""}),
+        encoding="utf-8",
+    )
+    # No launch.lock: the dead record alone must still refuse a fresh launch.
     runner = NextflowStepRunner(FakeRegistry(), config(tmp_path), session_id="s1")
 
     result = run_step(runner, work_dir)
@@ -567,6 +586,7 @@ def test_a_run_that_exceeds_the_wall_clock_cap_fails_as_timeout(
         os.kill(result.pid, 0)
 
 
+@pytest.mark.slow
 def test_a_timeout_that_cannot_reap_the_process_keeps_its_launch_record(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -581,7 +601,9 @@ def test_a_timeout_that_cannot_reap_the_process_keeps_its_launch_record(
     """
     processes: list[subprocess.Popen] = []
 
-    def unkillable_launch(request, cfg, *, run_id: str, work_dir, resume: bool) -> RunHandle:
+    def unkillable_launch(
+        request, cfg, *, run_id: str, work_dir, resume: bool, env=None
+    ) -> RunHandle:
         work_dir = Path(work_dir)
         log = (work_dir / "runner.log").open("w", encoding="utf-8")
         try:
@@ -874,3 +896,53 @@ def test_a_pre_command_that_hangs_is_a_bounded_failure(tmp_path: Path, monkeypat
     assert result.error_code == "pre_command_failed"
     assert "timed out" in (result.error or "")
     assert seen == []
+
+
+# --- #plan-31: the step's children get the allowlist, not the server env -------
+
+
+def test_a_step_pre_command_uses_the_same_secret_free_env_as_nextflow(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A REPAIR pre-command gets the allowlist plus the step env, no secrets."""
+    record = tmp_path / "pre-env.txt"
+    dump_env = (
+        "import os, pathlib; "
+        f"pathlib.Path({str(record)!r}).write_text("
+        "'\\n'.join(f'{k}={v}' for k, v in sorted(os.environ.items())))"
+    )
+    env_root = tmp_path / "envs"
+    env_dir = env_root / "bio-tools"
+    (env_dir / "bin").mkdir(parents=True)
+    seen: list[dict] = []
+    monkeypatch.setattr("loom.execution.nextflow_runner.run_pipeline", fake_launch(seen=seen))
+    monkeypatch.setenv("AUDIT_SECRET_TOKEN", "pre-canary")
+    monkeypatch.setenv("OPENAI_API_KEY", "pre-key-canary")
+    monkeypatch.setenv("NXF_PRE_FLAG", "pre-kept")
+    runner = NextflowStepRunner(
+        FakeRegistry(), config(tmp_path), session_id="s1", env_root=env_root
+    )
+    step = make_step(
+        kind="repair",
+        parent_run_id="run-parent",
+        env="bio-tools",
+        pre_commands=((sys.executable, "-c", dump_env),),
+    )
+
+    result = run_step(runner, tmp_path / "work", step=step)
+
+    assert result.state is RunState.SUCCEEDED, result.error
+    child = dict(
+        line.split("=", 1)
+        for line in record.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    for name in ("AUDIT_SECRET_TOKEN", "OPENAI_API_KEY"):
+        assert name not in child, f"{name} leaked into the pre-command env"
+    assert child["NXF_PRE_FLAG"] == "pre-kept"
+    assert child["PATH"].startswith(f"{env_dir / 'bin'}{os.pathsep}")
+    assert child["CONDA_PREFIX"] == str(env_dir)
+    launch_env = seen[0]["launch_env"]
+    assert isinstance(launch_env, dict), "run_pipeline received no explicit env mapping"
+    assert "AUDIT_SECRET_TOKEN" not in launch_env
+    assert launch_env["CONDA_PREFIX"] == str(env_dir)

@@ -2,6 +2,7 @@ import type { InboxItem } from "../api/types";
 import { Icon } from "../components/Icons";
 import { INTERACTION_LABEL, formatRelative, taskTitle } from "../lib/format";
 import { MODE_FULL_LABEL, modeOf } from "../lib/mode";
+import { AsyncState } from "../ui/AsyncState";
 
 const PENDING_LABEL: Record<string, string> = {
   plan: "План",
@@ -18,6 +19,7 @@ const PENDING_LABEL: Record<string, string> = {
 export function InboxView({
   items,
   loading,
+  error,
   onOpen,
   onRefresh,
   onDismiss,
@@ -26,6 +28,7 @@ export function InboxView({
 }: {
   items: InboxItem[];
   loading: boolean;
+  error?: string | null;
   onOpen: (id: string) => void;
   onRefresh: () => void;
   onDismiss: (notificationId: number) => void;
@@ -70,7 +73,15 @@ export function InboxView({
         </div>
       </div>
 
-      {items.length === 0 ? (
+      {error ? (
+        <AsyncState
+          phase="error"
+          compact
+          title={error}
+          description="Список ожидающих решений не был получен."
+          onRetry={onRefresh}
+        />
+      ) : items.length === 0 ? (
         <div className="empty-state inbox-empty">
           <Icon name="inbox" size={24} />
           <div>

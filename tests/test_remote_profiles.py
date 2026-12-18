@@ -44,6 +44,11 @@ _SAMPLE_INPUT = str(Path(__file__).resolve())
 @pytest.fixture
 def fake_nextflow(tmp_path, monkeypatch):
     """Create the fake nextflow script; return its path."""
+    # The fake binary's control channel is env-based; with the production
+    # allowlist in place it must be named explicitly as a test-only prefix.
+    monkeypatch.setattr(
+        "loom.runner.nextflow._RUN_ENV_PREFIXES", ("NXF_", "JAVA_", "FAKE_NEXTFLOW_")
+    )
     script = tmp_path / "nextflow"
     script.write_text(FAKE_SCRIPT, encoding="utf-8")
     script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)

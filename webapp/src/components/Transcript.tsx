@@ -18,7 +18,9 @@ import { formatVerdict, plural } from "../lib/format";
 import {
   activeStage,
   buildTranscript,
+  defaultExpanded,
   jumpTarget,
+  sessionFinished,
   type AgentItem,
   type AssistantItem,
   type StageGroupItem,
@@ -122,6 +124,7 @@ export function Transcript({
   jumpRef,
 }: TranscriptProps) {
   const session = state.current?.session ?? null;
+  const finished = sessionFinished(session);
   const items = useMemo(
     () => buildTranscript(state.events, fold, session),
     [state.events, fold, session],
@@ -151,9 +154,8 @@ export function Transcript({
 
   const isExpanded = useCallback(
     (item: StageGroupItem | AgentItem): boolean =>
-      overrides.get(item.id) ??
-      (item.type === "agent" || item.active || item.status === "error" || item.id === lastStageId),
-    [lastStageId, overrides],
+      overrides.get(item.id) ?? defaultExpanded(item, lastStageId, finished),
+    [finished, lastStageId, overrides],
   );
 
   const expandedIds = useMemo(() => {

@@ -1,7 +1,7 @@
 # Loom pilot: one-time init, then up. No manual Nextflow/JVM setup.
 SHELL := /bin/bash
 
-.PHONY: init up down logs check open test lint eval hooks
+.PHONY: init up down logs check open test test-fast test-slow lint eval hooks
 
 init:
 	@if [ ! -f .env ]; then \
@@ -39,7 +39,13 @@ open:
 	@echo "(first visit: create your account on that page; later: Settings -> Пароль)"
 
 test:
-	uv run --frozen pytest tests/ -q --cov=loom
+	uv run --frozen pytest tests/ -q --cov=loom --cov-report=term-missing --cov-report=xml
+
+test-fast:
+	uv run --frozen pytest tests/ -q -m "not slow" --no-cov
+
+test-slow:
+	uv run --frozen pytest tests/ -q -m "slow" --no-cov
 
 eval:
 	uv run --frozen pytest evals -q

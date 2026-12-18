@@ -43,6 +43,7 @@ def test_process_local_jobs_are_documented() -> None:
     assert "process-local" in jobs_module.__doc__
 
 
+@pytest.mark.slow
 def test_running_for_session_returns_only_live_jobs_of_that_session(tmp_path: Path) -> None:
     """A session's in-flight jobs: never another session's, never a finished one."""
     jobs = JobRegistry()

@@ -475,4 +475,25 @@
   .report-actions {
     width: 100%;
   }
+
+  /* Keep markdown tables as tables (semantics matter), but let them reflow to
+     the column instead of hiding 150px behind a non-focusable scroll region. */
+  .report-table-wrap {
+    overflow-x: visible;
+  }
+
+  .md table {
+    min-width: 0;
+    table-layout: fixed;
+  }
+
+  .md th {
+    white-space: normal;
+  }
+
+  .md th,
+  .md td {
+    padding: 6px;
+    overflow-wrap: anywhere;
+  }
 }

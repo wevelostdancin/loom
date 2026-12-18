@@ -3,7 +3,7 @@ name = "loom"
 version = "0.1.0"
 description = "Reproducible agro/biotech analysis platform with audit"
 requires-python = ">=3.11"
-license = "Apache-2.0"
+license = "PolyForm-Noncommercial-1.0.0"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
@@ -51,8 +51,10 @@ dev = [
     "pytest-cov>=5,<8",
     "mypy>=1.11,<2",
     "pre-commit>=3.7,<5",
-    "types-PyYAML",
+    "types-PyYAML>=6,<7",
     "ruff>=0.6,<1",
+    "hypothesis>=6.177.0",
+    "diff-cover>=12.0.0",
 ]
 
 [project.scripts]
@@ -94,6 +96,7 @@ known-first-party = ["loom", "tests"]
 # stubs that mypy refuses to parse below 3.12. Runtime support stays 3.11+
 # (requires-python) and ruff's target-version enforces 3.11-compatible syntax.
 python_version = "3.12"
+strict = true
 # The dependency surface (langchain/rocrate) ships partial or no
 # annotations; their calls are checked loosely, our own modules are not.
 ignore_missing_imports = true
@@ -110,6 +113,51 @@ exclude = ["^\\.venv/", "^loom_work/", "^runs/"]
 module = ["tests.*"]
 disallow_untyped_defs = false
 
+# Strict ratchet: these modules predate strict. New modules stay strict by
+# default; remove a module from this list when its legacy errors are fixed.
+[[tool.mypy.overrides]]
+module = [
+    "loom.agent.goals",
+    "loom.agent.jobs",
+    "loom.agent.loop",
+    "loom.agent.tools.network",
+    "loom.agent.tools.notebook",
+    "loom.agent.tools.pipeline",
+    "loom.core.config",
+    "loom.core.execution",
+    "loom.execution.ledger",
+    "loom.execution.service",
+    "loom.healing.interventions",
+    "loom.healing.strategies",
+    "loom.intake.roots",
+    "loom.llm.factory",
+    "loom.provenance.export",
+    "loom.queue.batch",
+    "loom.registry.reference_local",
+    "loom.reproduce.run",
+    "loom.server.agent_driver",
+    "loom.server.api",
+    "loom.server.auth",
+    "loom.server.inbox",
+    "loom.server.manifest_driver",
+    "loom.server.orchestration",
+    "loom.server.runner_common",
+    "loom.server.runner_service",
+    "loom.server.skills_api",
+    "loom.server.system",
+    "loom.server.uploads_api",
+    "loom.server.web_ui",
+    "loom.store.schema",
+    "loom.store.store",
+    "loom.update.server",
+]
+disallow_any_generics = false
+warn_return_any = false
+disallow_untyped_calls = false
+disallow_untyped_decorators = false
+no_implicit_reexport = false
+extra_checks = false
+
 # Scientific/numeric stacks ship PEP 695 stub syntax (numpy) that mypy refuses to
 # parse under python_version="3.11"; loom imports them lazily, never in its own
 # type-checked signatures, so their stubs are skipped rather than followed.
@@ -119,6 +167,10 @@ follow_imports = "skip"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: sandbox/kernel/pipeline tests that take seconds (use -m 'not slow' for the fast suite)",
+]
+addopts = "--strict-markers"
 # A hung test must fail the job instead of stalling CI (post-review, P1-7).
 timeout = 180
 asyncio_mode = "auto"

@@ -2,8 +2,7 @@
 
 Ported from Biomni's utils.py (partial extract, tech-spec §2.3 step 3):
 execution helpers only — subprocess runners for R/Bash (with sanitized
-environment and real subprocess timeouts), the thread-based timeout runner,
-and code-marker detection/cleanup.
+environment and real subprocess timeouts), and code-marker detection/cleanup.
 """
 
 import logging
@@ -11,9 +10,7 @@ import os
 import signal
 import subprocess
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
 
 from loom.core.sandbox import SandboxPolicy, sandbox_available, sandboxed_command
 
@@ -77,7 +74,7 @@ def _run_subprocess(
     group so a timeout also kills grandchildren: a shell that started a
     long-lived child cannot outlive the request.
     """
-    if policy is not None and policy.enabled:
+    if policy is not None:
         # Fail closed when the wrapper exists but cannot actually run a trivial
         # command (e.g. macOS 27 deprecates sandbox-exec): otherwise the script
         # is handed to a broken wrapper and dies with a signal instead of a
@@ -143,7 +140,7 @@ def run_r_code(
     Returns:
         Output of the R code, or an Error ... message on failure/timeout.
     """
-    if policy is not None and policy.enabled and not policy.allow_shell:
+    if policy is not None and not policy.allow_shell:
         return (
             "Error running R code: execution is disabled by the sandbox policy "
             "(set LOOM_SANDBOX_ALLOW_SHELL=1 only on a trusted host)"
@@ -188,7 +185,7 @@ def run_bash_script(
         policy: Sandbox policy. When enabled, shell must be explicitly allowed
             and the process runs inside the platform sandbox.
     """
-    if policy is not None and policy.enabled and not policy.allow_shell:
+    if policy is not None and not policy.allow_shell:
         return (
             "Error running Bash script: execution is disabled by the sandbox "
             "policy (set LOOM_SANDBOX_ALLOW_SHELL=1 only on a trusted host)"
@@ -223,80 +220,6 @@ def run_bash_script(
         return f"Error running Bash script: {exc!s}"
     finally:
         _cleanup_temp_file(temp_file)
-
-
-def run_with_timeout(
-    func: Callable[..., Any],
-    args: Sequence[Any] | None = None,
-    kwargs: Mapping[str, Any] | None = None,
-    timeout: float = 600,
-) -> Any:
-    """Run a function in a daemon thread with a timeout.
-
-    On timeout the worker thread is NOT terminated: there is no safe way to
-    kill a thread in Python (the previous ``PyThreadState_SetAsyncExc`` hack
-    was unreliable and could corrupt the interpreter), so the thread is left
-    running in the background as a daemon and its result is discarded.
-    Timed-out Python code therefore keeps executing until it finishes or the
-    process exits; full isolation requires a process-based executor (v1.0).
-
-    Args:
-        func: Function to run.
-        args: Positional arguments for ``func``.
-        kwargs: Keyword arguments for ``func``.
-        timeout: Timeout in seconds.
-
-    Returns:
-        The function result, or an ``ERROR: ... timed out ...`` message.
-
-    """
-    if args is None:
-        args = ()
-    if kwargs is None:
-        kwargs = {}
-
-    import queue
-    import threading
-
-    result_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
-
-    def thread_func(
-        func: Callable[..., Any],
-        args: Sequence[Any],
-        kwargs: Mapping[str, Any],
-        result_queue: queue.Queue[tuple[str, Any]],
-    ) -> None:
-        """Function to run in a separate thread."""
-        try:
-            result = func(*args, **kwargs)
-            result_queue.put(("success", result))
-        except Exception as e:
-            result_queue.put(("error", str(e)))
-
-    # Start a separate daemon thread — it dies with the main process.
-    thread = threading.Thread(target=thread_func, args=(func, args, kwargs, result_queue))
-    thread.daemon = True
-    thread.start()
-
-    # Wait for the specified timeout
-    thread.join(timeout)
-
-    # Check if the thread is still running after timeout
-    if thread.is_alive():
-        # No thread-termination hack: timed-out code keeps running in the
-        # background (daemon thread); full isolation is process-based (v1.0).
-        logger.warning(
-            "code execution timed out after %s seconds; the worker thread is left running in the background",
-            timeout,
-        )
-        return f"ERROR: Code execution timed out after {timeout} seconds. Please try with simpler inputs or break your task into smaller steps."
-
-    # Get the result from the queue if available
-    try:
-        status, result = result_queue.get(block=False)
-        return result if status == "success" else f"Error in execution: {result}"
-    except queue.Empty:
-        return "Error: Execution completed but no result was returned"
 
 
 def detect_code_language_and_tool(code_content: str) -> tuple[str, str]:
