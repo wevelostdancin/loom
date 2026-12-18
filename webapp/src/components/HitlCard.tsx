@@ -158,6 +158,28 @@ export interface HitlCardProps {
 }
 
 /**
+ * Gates whose approve is irreversible: a tool runs with a side effect, a run
+ * is accepted without an exit code, or a possibly-live process is continued.
+ *
+ * The Y shortcut is a single unmodified letter that works while the card is on
+ * screen — even scrolled out of view — so for these the first press only arms
+ * the decision and the second one sends it.
+ */
+const ARMING_TYPES: ReadonlySet<string> = new Set([
+  "effect_approval",
+  "verified_without_exit_code",
+  "interrupted_run",
+]);
+
+/** Whether this gate's keyboard approve needs a second, confirming press. */
+export function needsArming(pending: Pending): boolean {
+  return ARMING_TYPES.has(pending.type);
+}
+
+/** How long an armed decision waits for its confirmation. */
+const ARM_WINDOW_MS = 4000;
+
+/**
  * Whether the gate offers its approve action at all.
  *
  * An interrupted run may only be continued once its process is confirmed
@@ -307,6 +329,8 @@ export function HitlCard({
   const descriptionId = useId();
   const commentId = useId();
   const commentHintId = useId();
+  const sessionTitleId = useId();
+  const sessionDescId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
   const commentRef = useRef<HTMLTextAreaElement>(null);
 
@@ -328,8 +352,16 @@ export function HitlCard({
   const [comment, setComment] = useState("");
   const [rejecting, setRejecting] = useState(false);
   const [locked, setLocked] = useState(false);
+  // A keyboard approve of an irreversible gate waits for a second press.
+  const [armed, setArmed] = useState(false);
+  // A session-wide grant outlives this gate: ask for it in its own dialog.
+  const [sessionConfirm, setSessionConfirm] = useState(false);
   const submittedRef = useRef(false);
   const timerRef = useRef<number | null>(null);
+  const armTimerRef = useRef<number | null>(null);
+  const sessionButtonRef = useRef<HTMLButtonElement>(null);
+  const sessionConfirmRef = useRef<HTMLButtonElement>(null);
+  const sessionConfirmBoxRef = useRef<HTMLDivElement>(null);
 
   const contentRecord =
     pending.content && typeof pending.content === "object" && !Array.isArray(pending.content)
@@ -356,6 +388,7 @@ export function HitlCard({
   const rejectLabel = actions?.reject ?? "Отклонить";
   const rejectSubmitLabel = actions?.reject ?? "Отправить отклонение";
   const canApprove = approveAvailable(pending);
+  const arming = needsArming(pending);
 
   // A new gate is a new decision: drop the previous lock and comment.
   useEffect(() => {
@@ -366,7 +399,11 @@ export function HitlCard({
     setQuestionIndex(0);
     setComment("");
     setRejecting(false);
+    setArmed(false);
+    setSessionConfirm(false);
     if (timerRef.current != null) window.clearTimeout(timerRef.current);
+    if (armTimerRef.current != null) window.clearTimeout(armTimerRef.current);
+    armTimerRef.current = null;
   }, [pending]);
 
   // Focus only when the user is not already busy elsewhere: a gate arriving
@@ -399,6 +436,16 @@ export function HitlCard({
     if (rejecting) commentRef.current?.focus({ preventScroll: true });
   }, [rejecting]);
 
+  // The confirmation owns focus while open and hands it back to its trigger.
+  useEffect(() => {
+    if (sessionConfirm) sessionConfirmRef.current?.focus();
+  }, [sessionConfirm]);
+
+  const closeSessionConfirm = useCallback(() => {
+    setSessionConfirm(false);
+    sessionButtonRef.current?.focus({ preventScroll: true });
+  }, []);
+
   const guard = useCallback((): boolean => {
     if (submittedRef.current) return false;
     submittedRef.current = true;
@@ -411,6 +458,29 @@ export function HitlCard({
   }, []);
 
   const disabled = busy || locked;
+
+  /**
+   * The keyboard approve of a gate that cannot be undone.
+   *
+   * Returns true when the press was consumed to arm the decision: the operator
+   * sees the hint change and presses again. A pointer click never arms — a
+   * click on the button is already deliberate.
+   */
+  const armOrApprove = useCallback((): boolean => {
+    if (!needsArming(pending) || armed) {
+      if (armTimerRef.current != null) window.clearTimeout(armTimerRef.current);
+      armTimerRef.current = null;
+      setArmed(false);
+      return false;
+    }
+    setArmed(true);
+    if (armTimerRef.current != null) window.clearTimeout(armTimerRef.current);
+    armTimerRef.current = window.setTimeout(() => {
+      armTimerRef.current = null;
+      setArmed(false);
+    }, ARM_WINDOW_MS);
+    return true;
+  }, [armed, pending]);
 
   const approve = useCallback(() => {
     if (disabled || !canApprove) return;
@@ -432,6 +502,24 @@ export function HitlCard({
     onReject(trimmed);
   }, [comment, commentRequired, disabled, guard, onReject]);
 
+  /**
+   * The pointer twin of the Y shortcut. A click is deliberate, but an
+   * irreversible decision still needs the same second gesture as the keyboard:
+   * the shared `armed` state means Y and the button can confirm each other.
+   */
+  const approveClick = useCallback(() => {
+    if (disabled) return;
+    if (armOrApprove()) return;
+    approve();
+  }, [approve, armOrApprove, disabled]);
+
+  /** The session-wide grant is sent only from its own confirmation dialog. */
+  const confirmSession = useCallback(() => {
+    if (disabled || !guard()) return;
+    setSessionConfirm(false);
+    onApprove(undefined, { ...(approveContent(pending) ?? {}), grant: "session" });
+  }, [disabled, guard, onApprove, pending]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (
@@ -448,6 +536,9 @@ export function HitlCard({
       const key = event.key.toLowerCase();
       if (key === "y" || key === "н") {
         event.preventDefault();
+        // A single letter must not fire an irreversible decision: the first
+        // press arms it, the second one sends it.
+        if (armOrApprove()) return;
         approve();
       } else if (key === "n" || key === "т") {
         event.preventDefault();
@@ -457,7 +548,7 @@ export function HitlCard({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [approve, disabled, reject, rejecting]);
+  }, [approve, armOrApprove, disabled, reject, rejecting]);
 
   // The wizard shows one question at a time; every draft stays in `answers`,
   // so moving back and forth never loses what was typed or selected.
@@ -720,25 +811,26 @@ export function HitlCard({
               <button
                 type="button"
                 className="tx-btn tx-btn-primary"
+                data-arming={arming ? "true" : undefined}
+                data-armed={armed ? "true" : undefined}
+                aria-pressed={arming ? armed : undefined}
                 disabled={disabled || (pending.type === "agent_question" && !questionsComplete)}
-                onClick={approve}
+                onClick={approveClick}
                 aria-keyshortcuts="Y"
               >
-                <Icon name="check" size={14} /> {approveLabel}
+                <Icon name="check" size={14} /> {arming && armed ? "Подтвердить: " : ""}
+                {approveLabel}
               </button>
             ) : null}
             {pending.type === "effect_approval" && canGrantSession ? (
               <button
                 type="button"
                 className="tx-btn"
+                ref={sessionButtonRef}
                 disabled={disabled}
-                onClick={() => {
-                  if (!guard()) return;
-                  onApprove(undefined, {
-                    ...(approveContent(pending) ?? {}),
-                    grant: "session",
-                  });
-                }}
+                aria-haspopup="dialog"
+                aria-expanded={sessionConfirm}
+                onClick={() => setSessionConfirm(true)}
                 title="Разрешить этот же вызов до конца сессии"
               >
                 На сессию
@@ -753,13 +845,76 @@ export function HitlCard({
             >
               {rejectLabel}…
             </button>
-            <span className="tx-hitl-keys">
-              {canApprove ? `Y — ${approveLabel.toLowerCase()} · ` : ""}
+            <span className="tx-hitl-keys" aria-live="polite">
+              {canApprove
+                ? armed
+                  ? `Y ещё раз — ${approveLabel.toLowerCase()} (или нажмите кнопку ещё раз) · `
+                  : `Y — ${approveLabel.toLowerCase()}${arming ? " (2 нажатия)" : ""} · `
+                : ""}
               {`N — ${rejectLabel.toLowerCase()}`}
             </span>
           </>
         )}
       </div>
+
+      {sessionConfirm ? (
+        <div
+          ref={sessionConfirmBoxRef}
+          className="tx-hitl-confirm"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby={sessionTitleId}
+          aria-describedby={sessionDescId}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              closeSessionConfirm();
+              return;
+            }
+            if (event.key !== "Tab" || !sessionConfirmBoxRef.current) return;
+            const focusable = Array.from(
+              sessionConfirmBoxRef.current.querySelectorAll<HTMLElement>(
+                'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+              ),
+            ).filter((element) => element.offsetParent !== null);
+            const first = focusable[0];
+            const last = focusable[focusable.length - 1];
+            if (!first || !last) return;
+            const active = document.activeElement as HTMLElement | null;
+            if (!active || !sessionConfirmBoxRef.current.contains(active)) {
+              event.preventDefault();
+              first.focus();
+            } else if (event.shiftKey && active === first) {
+              event.preventDefault();
+              last.focus();
+            } else if (!event.shiftKey && active === last) {
+              event.preventDefault();
+              first.focus();
+            }
+          }}
+        >
+          <h3 id={sessionTitleId}>Разрешить на всю сессию?</h3>
+          <p id={sessionDescId}>
+            Этот же вызов инструмента будет разрешён до конца сессии без повторного запроса.
+            Побочные действия станут автоматическими, включая повторно опасные команды. Отозвать
+            разрешение можно только в настройках сессии.
+          </p>
+          <div className="tx-hitl-confirm-actions">
+            <button
+              type="button"
+              className="tx-btn tx-btn-primary"
+              ref={sessionConfirmRef}
+              disabled={disabled}
+              onClick={confirmSession}
+            >
+              Подтвердить: на сессию
+            </button>
+            <button type="button" className="tx-btn" onClick={closeSessionConfirm}>
+              Отмена
+            </button>
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }

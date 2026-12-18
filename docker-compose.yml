@@ -1,5 +1,6 @@
-# Loom deployment: API + browser SPA on :8000 and a queue worker. Paper
-# reproduction uses the overlay in docker-compose.reproduce.yml.
+# Loom deployment: API + browser SPA on :8000, a queue worker, and an
+# `updater` sidecar that applies image updates on request. Paper reproduction
+# uses the overlay in docker-compose.reproduce.yml.
 #
 # `docker compose up` requires the project-root `.env` (see `make init` and
 # `.env.example`). It is gitignored and never committed. Every service loads it
@@ -15,22 +16,53 @@
 # work dirs. Note the single-connection-per-process sqlite limitation (README
 # "Known limitations"): WAL mode allows the processes to share the file, but
 # scale beyond a couple of processes is not supported.
+# The project name is load-bearing: the `updater` service recreates api/worker
+# with `docker compose -p loom`, so a different name here would create a second
+# stack (duplicate containers, port clash) instead of replacing this one.
+name: loom
+
 services:
   api:
-    build: .
+    # The tag the updater tracks (LOOM_UPDATE_IMAGE) and pulls on request; the
+    # local build keeps working without it. `build` stays so a checkout builds
+    # its own image, and GIT_SHA makes that image report its commit.
+    image: ${LOOM_IMAGE:-ghcr.io/wevelostdancin/loom:main}
+    build:
+      context: .
+      args:
+        GIT_SHA: ${LOOM_GIT_SHA:-unknown}
     ports:
-      # Browser SPA + JSON API on the same origin. With LOOM_API_TOKEN set,
-      # open http://localhost:8000/#token=<token> once to get the session cookie.
-      - "8000:8000"
+      # Host loopback only. The first visit creates the account without a
+      # credential (LOOM_SETUP), so publishing on 0.0.0.0 would let the first
+      # network caller claim the install. To serve a LAN, create the account
+      # first, then change this to "8000:8000" and read the Security model
+      # (a same-host proxy that does not forward the client address makes every
+      # caller look local).
+      - "127.0.0.1:8000:8000"
     command: [ "loom", "serve", "--host", "0.0.0.0", "--port", "8000", "--no-worker" ]
-    env_file: .env
+    # Optional: the quick start needs no .env at all. Create one only to set the
+    # model and its provider key (see .env.example).
+    env_file:
+      - path: .env
+        required: false
     environment:
       - LOOM_ARTIFACT_ROOT=/data/runs
-      # The container cannot rebuild itself (the image ships no
-      # scripts/update.sh): /system/version reports "docker" and `loom update`
-      # refuses with the host `docker compose build` command. This block wins
-      # over `.env`, where a stale LOOM_DEPLOY=native would claim otherwise.
+      # The image ships no scripts/update.sh, so /system/version reports
+      # "docker" and `loom update` points at the host command. The SPA's
+      # update button goes through the `updater` sidecar instead: it pulls the
+      # tracked image, recreates api/worker and rolls back on a failed /health.
+      # This block wins over `.env`, where a stale LOOM_DEPLOY=native would
+      # claim otherwise.
       - LOOM_DEPLOY=docker
+      # Self-update (see the `updater` service): the image this deployment
+      # tracks, the sidecar's internal URL, and the state file on the shared
+      # volume so /system/update/status survives a restart. The token is
+      # optional: empty means the sidecar is reachable without a bearer.
+      - LOOM_UPDATE_IMAGE=${LOOM_IMAGE:-ghcr.io/wevelostdancin/loom:main}
+      - LOOM_UPDATER_URL=http://updater:8099
+      - LOOM_UPDATER_TOKEN=${LOOM_UPDATER_TOKEN:-}
+      - LOOM_UPDATE_STATE=/data/update-state.json
+      - LOOM_UPDATE_TIMEOUT_S=900
       # Nextflow intermediates on the shared volume: a container restart must
       # find the run markers and attach via -resume instead of starting over.
       - LOOM_NEXTFLOW_WORK_DIR=/data/loom_work
@@ -42,29 +74,32 @@ services:
       # launch a second Nextflow on the same work dir. Enable it only for a
       # single-process deployment (no separate worker).
       - LOOM_RESUME_ON_START=0
-      # A non-loopback bind requires a bearer token (fail-closed). The `:?`
-      # form makes compose itself refuse to start with a clear message.
-      - LOOM_API_TOKEN=${LOOM_API_TOKEN:?set LOOM_API_TOKEN in .env — the API binds 0.0.0.0 and the agent executes generated code}
+      # First-run setup: while no account exists the bind is allowed and the SPA
+      # asks for a username and password on the first visit. Once the account
+      # exists the setup endpoint refuses (409), and the password file is the
+      # credential for every later boot — no token to copy, ever.
+      - LOOM_SETUP=1
+      # The account lives on the shared volume, so a rebuilt container keeps it
+      # instead of asking for a new password.
+      - LOOM_AUTH_FILE=/data/auth.json
       # Pilot: the browser may browse only mounted roots; never a host path.
       - LOOM_DATA_ROOTS=/data
       - LOOM_ACTOR=${LOOM_ACTOR:-pilot}
-      # Agent runtime (docs/agent-auto.md §4): the paste-a-task demo runs the
+      # Agent runtime (docs/agent-auto.md §4): the paste-a-task flow runs the
       # tool loop in auto mode; the API process needs the same flags as the
       # worker because either may dispatch the session. The defaults in code
       # stay OFF (tests depend on it).
-      - LOOM_AGENT_LOOP=1
-      - LOOM_AGENT_MODE=auto
       - LOOM_AGENT_PROFILING=1
       # A conversation turn is not a single analysis: allow a longer research
       # loop and a larger per-turn budget than the conservative code default.
       - LOOM_AGENT_MAX_STEPS=80
       - LOOM_AGENT_MAX_USD=5
       - LOOM_AGENT_MAX_MINUTES=240
+      # conda/bioconda prefixes built by ensure_environment live on the
+      # shared volume: a rebuilt container must not re-solve them.
+      - MAMBA_ROOT_PREFIX=/data/mamba
     volumes:
       - loom-data:/data
-      # Read-only synthetic FASTQ of the live demo (LOOM_DATA_ROOTS=/data makes
-      # it selectable in the UI; the agent may read it but never write it).
-      - ./examples/synthetic-fastq:/data/synthetic-fastq:ro
       # On-demand drafts are written into the registry: keep it on a shared
       # volume so the operator's approval survives a container restart and the
       # separate worker can execute a pipeline the API just approved.
@@ -92,9 +127,17 @@ services:
     restart: unless-stopped
 
   worker:
-    build: .
+    # Same image/build as the api service (see above).
+    image: ${LOOM_IMAGE:-ghcr.io/wevelostdancin/loom:main}
+    build:
+      context: .
+      args:
+        GIT_SHA: ${LOOM_GIT_SHA:-unknown}
     command: [ "loom", "worker" ]
-    env_file: .env
+    # Optional, exactly like the api service: the quick start needs no .env.
+    env_file:
+      - path: .env
+        required: false
     environment:
       - LOOM_ARTIFACT_ROOT=/data/runs
       - LOOM_DEPLOY=docker  # the same container truth as the api service
@@ -107,16 +150,13 @@ services:
       - LOOM_DATA_ROOTS=/data
       - LOOM_ACTOR=${LOOM_ACTOR:-pilot}
       # Agent runtime: the worker drives the sessions (see the api service).
-      - LOOM_AGENT_LOOP=1
-      - LOOM_AGENT_MODE=auto
       - LOOM_AGENT_PROFILING=1
       - LOOM_AGENT_MAX_STEPS=80
       - LOOM_AGENT_MAX_USD=5
       - LOOM_AGENT_MAX_MINUTES=240
+      - MAMBA_ROOT_PREFIX=/data/mamba
     volumes:
       - loom-data:/data
-      # Read-only synthetic FASTQ of the live demo (see the api service).
-      - ./examples/synthetic-fastq:/data/synthetic-fastq:ro
       - loom-pipelines:/app/pipelines
       - /var/run/docker.sock:/var/run/docker.sock  # dev host only, see api
     group_add: [ "0" ]  # the socket is root:root 0660 inside the container, see api
@@ -133,6 +173,61 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
+    restart: unless-stopped
+
+  # Pull-based self-update (see loom/update/agent.py): the same image running
+  # `loom update-agent` on :8099. It is the only service that may recreate
+  # api/worker, because it owns the docker socket and knows the project name.
+  # The API never talks to the daemon; it POSTs to this sidecar. The port is
+  # deliberately NOT published: the sidecar is reachable only on the compose
+  # network (and the API proxies it behind `secure`).
+  updater:
+    image: ${LOOM_IMAGE:-ghcr.io/wevelostdancin/loom:main}
+    build:
+      context: .
+      args:
+        GIT_SHA: ${LOOM_GIT_SHA:-unknown}
+    command: [ "loom", "update-agent" ]
+    # Optional, exactly like the api service: the quick start needs no .env.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - LOOM_DEPLOY=docker
+      # The image to pull and the compose invocation that replaces the
+      # containers. LOOM_COMPOSE_FILE is the copy baked into the image, so a
+      # new image always brings the compose definition that matches it; the
+      # host checkout is mounted read-only only to read its .env.
+      - LOOM_UPDATE_IMAGE=${LOOM_IMAGE:-ghcr.io/wevelostdancin/loom:main}
+      - LOOM_COMPOSE_PROJECT=loom
+      - LOOM_COMPOSE_FILE=/app/docker-compose.yml
+      - LOOM_REPO_DIR=/repo
+      - LOOM_UPDATE_STATE=/data/update-state.json
+      # The API's own health is the post-restart probe (rollback trigger).
+      - LOOM_API_URL=http://api:8000
+      - LOOM_UPDATER_TOKEN=${LOOM_UPDATER_TOKEN:-}
+      - LOOM_UPDATE_TIMEOUT_S=900
+      # A private GHCR package: the updater container cannot see the host
+      # `docker login` (Docker Desktop keeps it behind a credential helper),
+      # so it writes these into its own docker config before the probe/pull.
+      - LOOM_GHCR_USER=${LOOM_GHCR_USER:-}
+      - LOOM_GHCR_TOKEN=${LOOM_GHCR_TOKEN:-}
+    volumes:
+      # The sidecar recreates containers, so it needs the daemon. Like the
+      # other services this hands over root access to the daemon: keep the
+      # deployment single-tenant and never mount this on a shared host.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Read-only checkout: the updater reads `.env` (secrets stay on the
+      # host) and never writes the source tree.
+      - ./:/repo:ro
+      - loom-data:/data
+    group_add: [ "0" ]  # the socket is root:root 0660 inside the container, see api
+    healthcheck:
+      test: [ "CMD-SHELL", "curl -fsS http://localhost:8099/health >/dev/null || exit 1" ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     restart: unless-stopped
 
 volumes:

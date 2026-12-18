@@ -1,5 +1,7 @@
 import { useEffect, useRef } from "react";
 
+import { Button } from "../ui/Button";
+import { IconButton } from "../ui/IconButton";
 import { Icon } from "./Icons";
 
 /** Small two-action confirmation used before destructive session actions. */
@@ -71,30 +73,21 @@ export function ConfirmDialog({
       >
         <div className="dialog-head">
           <span id="confirm-title">{title}</span>
-          <button
-            type="button"
-            className="icon-btn ml-auto"
-            onClick={onCancel}
-            aria-label="Закрыть"
-          >
+          <IconButton className="ml-auto" label="Закрыть" onClick={onCancel}>
             <Icon name="close" />
-          </button>
+          </IconButton>
         </div>
         <div className="dialog-body">
           <p className="dialog-text" id="confirm-body">
             {body}
           </p>
           <div className="dialog-actions">
-            <button ref={cancelRef} type="button" className="btn" onClick={onCancel}>
+            <Button ref={cancelRef} onClick={onCancel}>
               Отмена
-            </button>
-            <button
-              type="button"
-              className={danger ? "btn btn-danger" : "btn btn-primary"}
-              onClick={onConfirm}
-            >
+            </Button>
+            <Button variant={danger ? "danger" : "primary"} onClick={onConfirm}>
               {confirmLabel}
-            </button>
+            </Button>
           </div>
         </div>
       </div>

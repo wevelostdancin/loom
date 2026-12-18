@@ -2,9 +2,13 @@ import { useEffect, useRef, useState } from "react";
 
 import { api } from "../api/client";
 import type { LlmSettingsView } from "../api/types";
+import { MIN_PASSWORD_LENGTH, passwordLengthError, passwordMismatchError } from "../lib/password";
 import type { AppState } from "../store/appStore";
 import { actions } from "../store/appStore";
+import { Button } from "../ui/Button";
+import { IconButton } from "../ui/IconButton";
 import { Icon } from "./Icons";
+import { UpdateSettings } from "./UpdateSettings";
 
 export function SettingsDialog({
   state,
@@ -23,6 +27,19 @@ export function SettingsDialog({
   const [batchStatus, setBatchStatus] = useState<string | null>(null);
   const [version, setVersion] = useState<string | null>(null);
 
+  // Password of the account behind the browser session (first-run setup and
+  // later rotation both live here). `password_login` false means no account
+  // exists yet — open mode or a token-only deployment — so the section offers
+  // to create one instead of asking for a current password.
+  const hasPassword = state.auth?.password_login === true;
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [repeatPassword, setRepeatPassword] = useState("");
+  const [setupUsername, setSetupUsername] = useState(state.auth?.username ?? "");
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordSaved, setPasswordSaved] = useState<string | null>(null);
+
   // Provider override (docs/agent-auto.md §4): saved server-side, applied to
   // the next run without a restart. The key is write-only.
   const [llm, setLlm] = useState<LlmSettingsView | null>(null);
@@ -38,6 +55,9 @@ export function SettingsDialog({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  // The update confirm is its own modal (portal): while it is open, Escape and
+  // Tab belong to it, not to this dialog.
+  const confirmingRef = useRef(false);
 
   useEffect(() => {
     let alive = true;
@@ -105,11 +125,51 @@ export function SettingsDialog({
     }
   };
 
+  const submitPassword = async () => {
+    setPasswordError(null);
+    setPasswordSaved(null);
+    const invalid =
+      (hasPassword
+        ? currentPassword
+          ? null
+          : "Введите текущий пароль."
+        : setupUsername.trim()
+          ? null
+          : "Введите имя пользователя.") ??
+      passwordLengthError(newPassword) ??
+      passwordMismatchError(newPassword, repeatPassword);
+    if (invalid) {
+      setPasswordError(invalid);
+      return;
+    }
+    setPasswordBusy(true);
+    const error = hasPassword
+      ? await actions.changePassword({
+          current_password: currentPassword,
+          new_password: newPassword,
+        })
+      : await actions.setup({ username: setupUsername.trim(), password: newPassword });
+    setPasswordBusy(false);
+    if (error) {
+      setPasswordError(error);
+      return;
+    }
+    setCurrentPassword("");
+    setNewPassword("");
+    setRepeatPassword("");
+    setPasswordSaved(
+      hasPassword
+        ? "Пароль изменён — сессия остаётся активной"
+        : "Пароль задан — вход по паролю включён",
+    );
+  };
+
   useEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     panelRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing) return;
+      if (confirmingRef.current) return;
       if (event.key === "Escape") {
         event.stopPropagation();
         closeRef.current();
@@ -159,9 +219,9 @@ export function SettingsDialog({
       >
         <div className="dialog-head">
           Настройки
-          <button type="button" className="icon-btn ml-auto" onClick={onClose} aria-label="Закрыть">
+          <IconButton className="ml-auto" label="Закрыть" onClick={onClose}>
             <Icon name="close" />
-          </button>
+          </IconButton>
         </div>
         <div className="dialog-body">
           <section className="settings-section">
@@ -227,9 +287,8 @@ export function SettingsDialog({
               ) : null}
             </dl>
             <div className="settings-row">
-              <button
-                type="button"
-                className="btn btn-sm"
+              <Button
+                size="sm"
                 onClick={async () => {
                   try {
                     const response = await fetch("/health");
@@ -241,8 +300,108 @@ export function SettingsDialog({
                 }}
               >
                 Проверить подключение
-              </button>
+              </Button>
             </div>
+          </section>
+
+          <UpdateSettings
+            onConfirmingChange={(open) => {
+              confirmingRef.current = open;
+            }}
+          />
+
+          <section className="settings-section">
+            <div className="settings-label">Пароль</div>
+            {hasPassword ? (
+              <>
+                <p className="settings-help">
+                  Смена пароля входа. Текущая сессия останется активной, другие устройства сохранят
+                  свои сессии до истечения срока.
+                </p>
+                <div className="field">
+                  <label htmlFor="password-current">Текущий пароль</label>
+                  <input
+                    id="password-current"
+                    type="password"
+                    autoComplete="current-password"
+                    value={currentPassword}
+                    onChange={(event) => {
+                      setCurrentPassword(event.target.value);
+                      if (passwordError) setPasswordError(null);
+                    }}
+                    placeholder="••••••••"
+                  />
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="settings-help">
+                  Пароля пока нет: доступ открыт без входа. Задайте имя и пароль, чтобы закрыть
+                  доступ с других компьютеров.
+                </p>
+                <div className="field">
+                  <label htmlFor="password-username">Имя пользователя</label>
+                  <input
+                    id="password-username"
+                    type="text"
+                    autoComplete="username"
+                    value={setupUsername}
+                    onChange={(event) => {
+                      setSetupUsername(event.target.value);
+                      if (passwordError) setPasswordError(null);
+                    }}
+                    placeholder="operator"
+                  />
+                </div>
+              </>
+            )}
+            <div className="field">
+              <label htmlFor="password-new">Новый пароль</label>
+              <input
+                id="password-new"
+                type="password"
+                autoComplete="new-password"
+                aria-describedby="password-new-hint"
+                value={newPassword}
+                onChange={(event) => {
+                  setNewPassword(event.target.value);
+                  if (passwordError) setPasswordError(null);
+                }}
+                placeholder={`не короче ${MIN_PASSWORD_LENGTH} символов`}
+              />
+              <span className="settings-text" id="password-new-hint">
+                Не короче {MIN_PASSWORD_LENGTH} символов.
+              </span>
+            </div>
+            <div className="field">
+              <label htmlFor="password-repeat">Повторите новый пароль</label>
+              <input
+                id="password-repeat"
+                type="password"
+                autoComplete="new-password"
+                value={repeatPassword}
+                onChange={(event) => {
+                  setRepeatPassword(event.target.value);
+                  if (passwordError) setPasswordError(null);
+                }}
+                placeholder="••••••••"
+              />
+            </div>
+            <div className="settings-row">
+              <Button size="sm" disabled={passwordBusy} onClick={() => void submitPassword()}>
+                {passwordBusy ? "Сохраняю…" : hasPassword ? "Сменить пароль" : "Задать пароль"}
+              </Button>
+            </div>
+            {passwordError ? (
+              <p className="form-error" role="alert">
+                {passwordError}
+              </p>
+            ) : null}
+            {passwordSaved ? (
+              <div className="settings-text" role="status">
+                {passwordSaved}
+              </div>
+            ) : null}
           </section>
 
           <section className="settings-section">
@@ -312,22 +471,17 @@ export function SettingsDialog({
                 sticks to the bottom of the scrollport while the section is in
                 view, so the action is never below the fold. */}
             <div className="settings-row settings-save-row">
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={llmBusy || !llm}
-                onClick={() => void saveLlm()}
-              >
+              <Button size="sm" disabled={llmBusy || !llm} onClick={() => void saveLlm()}>
                 {llmAction === "save" ? "Сохраняю…" : "Сохранить"}
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
                 disabled={llmBusy || !llm}
                 onClick={() => void testLlm()}
               >
                 {llmAction === "test" ? "Проверяю…" : "Проверить"}
-              </button>
+              </Button>
             </div>
             {llmError ? (
               <p className="form-error" role="alert">
@@ -347,9 +501,8 @@ export function SettingsDialog({
             <div className="settings-label">Партии</div>
             <p className="settings-help">Служебная сводка о последней партии.</p>
             <div className="settings-row">
-              <button
-                type="button"
-                className="btn btn-sm"
+              <Button
+                size="sm"
                 disabled={batching}
                 onClick={async () => {
                   setBatching(true);
@@ -368,10 +521,10 @@ export function SettingsDialog({
                 }}
               >
                 {batching ? "Проверяю…" : "Показать последнюю партию"}
-              </button>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={onShortcuts}>
+              </Button>
+              <Button variant="ghost" size="sm" onClick={onShortcuts}>
                 <Icon name="keyboard" size={14} /> Клавиши
-              </button>
+              </Button>
             </div>
             {batchStatus ? <div className="settings-text">{batchStatus}</div> : null}
           </section>
@@ -380,13 +533,9 @@ export function SettingsDialog({
             <div className="settings-label">Сессия</div>
             <p className="settings-help">Выйти из Loom на этом устройстве.</p>
             <div className="settings-row">
-              <button
-                type="button"
-                className="btn btn-danger"
-                onClick={() => void actions.logout()}
-              >
+              <Button variant="danger" onClick={() => void actions.logout()}>
                 Выйти из сессии
-              </button>
+              </Button>
             </div>
           </section>
         </div>

@@ -19,6 +19,12 @@ export const Turn = memo(function Turn({ item }: { item: UserTurnItem }) {
   );
 });
 
+/** Memoised by the settled prefix: a delta inside the unfinished tail must not
+ * re-parse the whole answer on every token. */
+const SettledMarkdown = memo(function SettledMarkdown({ text }: { text: string }) {
+  return <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>;
+});
+
 /** The in-flight answer (UI brief §5): an ephemeral «говорит…» block with the
  * growing text — no card, no frame, the final message's colours. It lives only
  * while the stream does; the settled message replaces it.
@@ -39,7 +45,7 @@ export const Speaking = memo(function Speaking({ text }: { text: string }) {
       </p>
       {settled ? (
         <div className="tx-assistant-body">
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{settled}</ReactMarkdown>
+          <SettledMarkdown text={settled} />
         </div>
       ) : null}
       {tail ? <div className="tx-assistant-body tx-speaking-text">{tail}</div> : null}

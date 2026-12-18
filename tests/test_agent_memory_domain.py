@@ -26,6 +26,8 @@ def test_extraction_keeps_domain_insights_with_evidence(tmp_path) -> None:
         )
         stored = extract_memories(store, llm, "conversation", session_id="s1", run_id="run-1")
         assert stored == 1
+        fact = store.get_fact("s1", "domain_insight")
+        assert fact is not None and "bakta" in fact["text"]
         row = store.search_memories("bakta light db")[0]
         assert row["kind"] == "domain_insight"
         assert row["session_id"] == "s1"

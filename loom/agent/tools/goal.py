@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from pydantic import Field
@@ -65,18 +65,9 @@ class GoalTools:
     runner builds every tool the same way, and tests bind a throwaway store.
     """
 
-    def __init__(
-        self,
-        store: Any,
-        session_id: str,
-        require_critic: Callable[[], str | None] | None = None,
-    ) -> None:
+    def __init__(self, store: Any, session_id: str) -> None:
         self._store = store
         self._session_id = session_id
-        #: Called before action="complete": returns a refusal message when the
-        #: investigation has not faced an independent critic yet. None means
-        #: this deployment does not gate completion (tests, delivery presets).
-        self._require_critic = require_critic
 
     def register(self, registry: ToolRegistry) -> None:
         registry.register(
@@ -94,8 +85,8 @@ class GoalTools:
                     "redo finished work. "
                     "action='status' returns the goal, its criteria, the rounds "
                     "already spent and every checkpoint. "
-                    "action='complete' when every hypothesis is closed and the "
-                    "criteria are met; the driver stops. "
+                    "action='complete' when every criterion is met; the driver "
+                    "stops. "
                     "action='blocked' when only a human can decide (a credential, "
                     "a scientific choice, a risky action): the driver stops and "
                     "the reason is shown to the operator. "
@@ -146,13 +137,6 @@ class GoalTools:
                     data={"checkpoints": entries},
                 )
             if action == "complete":
-                refusal = self._require_critic() if self._require_critic is not None else None
-                if refusal:
-                    return ToolResult(
-                        ok=False,
-                        error_code="critic_required",
-                        error=f"manage_goal: {refusal}",
-                    )
                 goal = goals.close(self._store, self._session_id)
                 return ToolResult(
                     ok=True,

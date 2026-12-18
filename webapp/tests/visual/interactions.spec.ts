@@ -6,7 +6,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 
-import { CHAT_ID, DONE_ID, EXPLORE_ID, EXPLORE_NO_TOPIC_ID, WAIT_ID, stubApi } from "./support/api";
+import { CHAT_ID, DONE_ID, WAIT_ID, stubApi } from "./support/api";
 
 const HASH = `/#/s/${DONE_ID}/transcript`;
 
@@ -196,7 +196,7 @@ test("placeholders meet AA in both themes", async ({ page }) => {
       const luminance = (color: { r: number; g: number; b: number }) => {
         const channel = (value: number) => {
           const v = value / 255;
-          return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+          return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
         };
         return 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
       };
@@ -288,6 +288,29 @@ test("pipeline type identifier stays on one line", async ({ page }) => {
   expect(metrics.title).toBe(metrics.text);
 });
 
+test("a link shaped like a legacy .btn does not underline on hover", async ({ page }) => {
+  await page.goto(HASH);
+  await page.locator(".tx").waitFor();
+
+  // `.btn` is the older recipe; an anchor using it must read as a button, not
+  // as a link with a second affordance under the cursor.
+  const link = page.locator("#probe-btn-link");
+  await page.evaluate(() => {
+    const anchor = document.createElement("a");
+    anchor.id = "probe-btn-link";
+    anchor.className = "btn btn-ghost btn-sm";
+    anchor.href = "#";
+    anchor.textContent = "Экспорт";
+    Object.assign(anchor.style, { position: "fixed", top: "8px", left: "8px", zIndex: "9999" });
+    document.body.append(anchor);
+  });
+  await link.hover();
+
+  expect(await link.evaluate((element) => getComputedStyle(element).textDecorationLine)).toBe(
+    "none",
+  );
+});
+
 test("HITL heading does not render as a text field", async ({ page }) => {
   await page.goto(`/#/s/${WAIT_ID}/transcript`);
   const title = page.locator(".tx-hitl-title");
@@ -316,7 +339,25 @@ test("settings describe connection state in operator language", async ({ page })
   const dialog = page.getByRole("dialog", { name: "Настройки" });
   await expect(dialog.getByRole("button", { name: "Проверить подключение" })).toBeVisible();
   await expect(dialog.getByText("/health", { exact: false })).toHaveCount(0);
-  await expect(dialog.locator("dl.settings-facts")).toBeVisible();
+  // The first facts list is the server one; "Обновление" adds its own below.
+  await expect(dialog.locator("dl.settings-facts").first()).toBeVisible();
+});
+
+test("settings explain an updater that is not configured", async ({ page }) => {
+  await page.goto(HASH);
+  await page.locator(".tx").waitFor();
+  await page.getByRole("button", { name: "Настройки" }).click();
+  const dialog = page.getByRole("dialog", { name: "Настройки" });
+  const section = dialog.locator("section", { hasText: "Обновление" });
+
+  // The running build is read on open; the fixtures report a docker deployment.
+  await expect(section.getByText("Развёртывание")).toBeVisible();
+  await expect(section.getByText("Docker-контейнер")).toBeVisible();
+
+  await section.getByRole("button", { name: "Проверить обновления" }).click();
+  await expect(section.getByText("Обновление не настроено на сервере.")).toBeVisible();
+  // An unsupported server explains the manual path instead of offering a button.
+  await expect(section.getByRole("button", { name: "Обновить" })).toHaveCount(0);
 });
 
 test("the settings dialog keeps the provider save action in view", async ({ page }) => {
@@ -347,10 +388,57 @@ test("the settings dialog keeps the provider save action in view", async ({ page
 });
 
 test("the welcome status dot follows the data-roots warning", async ({ page }) => {
+  // The pilot status is the source of the root count (App.tsx), and the stub
+  // reports none: the warning must come from that answer, not from a 404.
+  await stubApi(page, { dataRoots: 0 });
   await page.goto("/");
   const status = page.locator(".welcome-status");
   await expect(status).toContainText("каталоги данных не заданы");
   await expect(status.locator(".status-dot")).toHaveAttribute("data-tone", "wait");
+});
+
+test("the welcome status dot turns green once a data root is configured", async ({ page }) => {
+  // The other half of the same branch: a ready system with a root must not
+  // show the warning, and the dot must say the same thing as the sentence.
+  await stubApi(page, { dataRoots: 1 });
+  await page.goto("/");
+  const status = page.locator(".welcome-status");
+  await expect(status).toContainText("Система готова: можно начинать");
+  await expect(status).not.toContainText("каталоги данных не заданы");
+  await expect(status.locator(".status-dot")).toHaveAttribute("data-tone", "run");
+  await expect(status.getByText("данные доступны")).toBeVisible();
+});
+
+test("the inspector lists the session uploads from the API", async ({ page }) => {
+  // `GET /uploads` used to escape the stub (it was not in API_PATH) and 404 on
+  // the dev server: the files tab rendered an error and the screenshot froze
+  // that state. The fixtures are the contract now.
+  await page.goto(HASH);
+  await page.locator(".tx").waitFor();
+  const files = page.locator("ul.files-list");
+  await expect(files.getByText("counts.csv")).toBeVisible();
+  await expect(files.getByText("variants.vcf")).toBeVisible();
+});
+
+test("the axe gate is not vacuous: an injected violation is reported", async ({ page }) => {
+  // The suite asserts "no violations" inline; if the axe wiring silently broke
+  // (wrong tags, a stubbed analyze), every screen would pass. One element that
+  // is certainly below AA keeps the gate honest.
+  await page.goto("/");
+  await page.locator(".main-head").waitFor();
+  await page.evaluate(() => {
+    // A self-contained probe: #777 on #888 is ~1.2:1, far below AA, and it does
+    // not depend on the app's own markup or palette.
+    const probe = document.createElement("p");
+    probe.textContent = "low-contrast probe";
+    probe.style.cssText =
+      "color:#777777;background:#888888;font-size:16px;position:fixed;top:0;left:0;z-index:9999";
+    document.body.appendChild(probe);
+  });
+  const results = await new AxeBuilder({ page })
+    .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+    .analyze();
+  expect(results.violations.map((item) => item.id)).toContain("color-contrast");
 });
 
 test("welcome explains the outcome without pipeline jargon", async ({ page }) => {
@@ -491,6 +579,151 @@ test("a loopback server that already trusts the request skips the card", async (
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
 
+test("the first-run card creates the account and opens the shell", async ({ page }) => {
+  const { unhandled } = await stubApi(page, { authenticated: false, setupRequired: true });
+  const posted: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/auth/setup") {
+      posted.push(request.postDataJSON());
+    }
+  });
+
+  await page.goto("/");
+  await expect(page.locator(".login-card")).toContainText("Создать аккаунт");
+  await page.getByLabel("Имя пользователя").fill("operator");
+  await page.getByLabel("Пароль", { exact: true }).fill("s3cret-pass");
+  await page.getByLabel("Повторите пароль").fill("s3cret-pass");
+  await page.getByRole("button", { name: "Создать аккаунт" }).click();
+
+  // No reload: the store marks the session authenticated and loads the shell.
+  await expect(page.locator(".welcome")).toBeVisible();
+  expect(posted).toEqual([{ username: "operator", password: "s3cret-pass" }]);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("the first-run card refuses a short or mismatched password locally", async ({ page }) => {
+  const { unhandled } = await stubApi(page, { authenticated: false, setupRequired: true });
+  let posts = 0;
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/auth/setup")
+      posts += 1;
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Имя пользователя").fill("operator");
+  await page.getByLabel("Пароль", { exact: true }).fill("short");
+  await page.getByLabel("Повторите пароль").fill("short");
+  await page.getByRole("button", { name: "Создать аккаунт" }).click();
+  await expect(page.locator('[role="alert"]')).toContainText("не короче 8 символов");
+
+  await page.getByLabel("Пароль", { exact: true }).fill("s3cret-pass");
+  await page.getByLabel("Повторите пароль").fill("s3cret-pas");
+  await page.getByRole("button", { name: "Создать аккаунт" }).click();
+  await expect(page.locator('[role="alert"]')).toContainText("Пароли не совпадают");
+
+  // The form reports both before the round trip: nothing was created.
+  expect(posts).toBe(0);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("open mode sets the first password from the settings dialog", async ({ page }) => {
+  const { unhandled } = await stubApi(page, { authenticated: false, openMode: true });
+  const posted: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/auth/setup") {
+      posted.push(request.postDataJSON());
+    }
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Продолжить" }).click();
+  await expect(page.locator(".welcome")).toBeVisible();
+
+  await page.getByRole("button", { name: "Настройки" }).click();
+  const dialog = page.getByRole("dialog", { name: "Настройки" });
+  await dialog.getByLabel("Имя пользователя").fill("operator");
+  await dialog.getByLabel("Новый пароль", { exact: true }).fill("s3cret-pass");
+  await dialog.getByLabel("Повторите новый пароль").fill("s3cret-pass");
+  await dialog.getByRole("button", { name: "Задать пароль" }).click();
+
+  await expect(dialog.getByText("Пароль задан", { exact: false })).toBeVisible();
+  // The account exists now, so the same section becomes the change form (the
+  // store re-probed /auth/me after the setup call).
+  await expect(dialog.getByLabel("Текущий пароль")).toBeVisible();
+  expect(posted).toEqual([{ username: "operator", password: "s3cret-pass" }]);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("the data picker is a real modal: focus moves in, Tab stays, Escape restores", async ({
+  page,
+}) => {
+  // The dialog declared aria-modal but never moved the focus: the keyboard
+  // walked the background the screen reader had been told was inert.
+  await stubApi(page, { dataRoots: 1 });
+  await page.goto("/");
+  const trigger = page.locator(".composer").getByRole("button", { name: "Данные", exact: true });
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "Выбор данных" });
+  await dialog.waitFor();
+
+  const inside = () =>
+    page.evaluate(() => document.activeElement?.closest('[role="dialog"]') !== null);
+  expect(await inside(), "focus moves into the dialog on open").toBe(true);
+
+  for (let step = 1; step <= 10; step += 1) {
+    await page.keyboard.press("Tab");
+    expect(await inside(), `Tab ${step} stays inside the modal`).toBe(true);
+  }
+
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+});
+
+test("an irreversible gate needs a second Y press", async ({ page }) => {
+  // One unmodified letter used to approve a tool that deletes run artifacts:
+  // the first press now arms the decision, the second one sends it.
+  const { unhandled } = await stubApi(page, { effectApproval: true });
+  const approvals: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/approve")) {
+      approvals.push(request.postDataJSON());
+    }
+  });
+
+  await page.goto(`/#/s/${WAIT_ID}/transcript`);
+  const card = page.locator(".tx-hitl");
+  await card.waitFor();
+  await expect(card.getByText("Подтвердить действие инструмента")).toBeVisible();
+  await expect(card.locator(".tx-hitl-keys")).toContainText("(2 нажатия)");
+
+  await page.keyboard.press("y");
+  await expect(card.locator(".tx-hitl-keys")).toContainText("Y ещё раз");
+  expect(approvals, "one press must not approve").toEqual([]);
+
+  await page.keyboard.press("y");
+  await expect.poll(() => approvals.length).toBe(1);
+  expect(unhandled, "every API call must be stubbed").toEqual([]);
+});
+
+test("a reversible gate still approves with one Y press", async ({ page }) => {
+  // The confirmation is reserved for irreversible gates: a manual review must
+  // not get slower for the operator.
+  await stubApi(page);
+  const approvals: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/approve")) {
+      approvals.push(request.postDataJSON());
+    }
+  });
+  await page.goto(`/#/s/${WAIT_ID}/transcript`);
+  const card = page.locator(".tx-hitl");
+  await card.waitFor();
+  await expect(card.locator(".tx-hitl-keys")).not.toContainText("2 нажатия");
+  await page.keyboard.press("y");
+  await expect.poll(() => approvals.length).toBe(1);
+});
+
 test("the hitl toggle patches the open session and stays a touch target", async ({ page }) => {
   const { unhandled } = await stubApi(page);
   const patched: unknown[] = [];
@@ -525,189 +758,15 @@ test("the hitl toggle patches the open session and stays a touch target", async 
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });
 
-test("the welcome composer starts in Auto and the Explore link opens the ecosystem", async ({
-  page,
-}) => {
+test("the welcome composer has no run-mode switch after Explore was removed", async ({ page }) => {
   const { unhandled } = await stubApi(page);
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Что проанализируем?" })).toBeVisible();
 
   // Typing works with zero extra clicks: the composer is already on screen.
   await expect(page.getByRole("textbox", { name: "Текст задачи" })).toBeVisible();
-  const modes = page.getByRole("group", { name: "Режим запуска" });
-  await expect(modes.getByRole("button", { name: "Auto" })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("group", { name: "Режим запуска" })).toHaveCount(0);
   await expect(page.getByRole("group", { name: "Подтверждение шагов" })).toBeVisible();
 
-  await page.locator(".welcome-explore-link").click();
-  await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
-  expect(unhandled, "every API call must be stubbed").toEqual([]);
-});
-
-test("choosing Explore in the composer sends an explore session with its topic", async ({
-  page,
-}) => {
-  const { unhandled } = await stubApi(page);
-  const posted: { url: string; body: unknown }[] = [];
-  page.on("request", (request) => {
-    if (request.method() !== "POST") return;
-    const url = new URL(request.url()).pathname;
-    if (url === "/sessions" || url.endsWith("/topic")) {
-      posted.push({ url, body: request.postDataJSON() });
-    }
-  });
-  await page.goto("/");
-
-  // The mode is chosen in the composer bar; Explore swaps the HITL toggle for
-  // the topic select (spec §3.1, §4.1).
-  const modes = page.getByRole("group", { name: "Режим запуска" });
-  await modes.getByRole("button", { name: "Explore" }).click();
-  await expect(page.getByRole("group", { name: "Подтверждение шагов" })).toHaveCount(0);
-  await page.getByRole("combobox", { name: "Тема исследования" }).selectOption("topic-1");
-  await page.getByRole("textbox", { name: "Текст задачи" }).fill("Найти статьи о солевом стрессе");
-  await page.getByRole("button", { name: "Запустить" }).click();
-
-  await expect.poll(() => posted.length, { message: "session + topic" }).toBe(2);
-  expect(posted[0]?.body).toMatchObject({
-    task_text: "Найти статьи о солевом стрессе",
-    agent_mode: "explore",
-  });
-  expect(posted[1]).toEqual({ url: `/sessions/${DONE_ID}/topic`, body: { topic_id: "topic-1" } });
-  expect(unhandled, "every API call must be stubbed").toEqual([]);
-});
-
-test("an explore session opens the research panes", async ({ page }) => {
-  const { unhandled } = await stubApi(page, { explore: true });
-  await page.goto(`/#/s/${EXPLORE_ID}/transcript`);
-  await page.locator(".tx").waitFor();
-
-  for (const name of ["Корпус", "Гипотезы", "Артефакты", "Журнал", "Отчёт"]) {
-    await expect(page.getByRole("tab", { name })).toBeVisible();
-  }
-  // The run panes belong to an Auto session; the research report replaces them.
-  await expect(page.getByRole("tab", { name: "Токены" })).toHaveCount(0);
-
-  await page.getByRole("tab", { name: "Корпус" }).click();
-  const pane = page.locator(".esp");
-  await expect(pane).toContainText("PMID 37123456");
-  await expect(pane).toContainText("section:Results#p2");
-  await expect(pane).toContainText("runs/demo-explore-0006/scripts/deseq_salt.py");
-
-  // Split research workbench (spec §4.2): the transcript and the composer stay
-  // mounted on the left for every pane; the pane is the right column.
-  await expect(page.locator(".workbench-research")).toBeVisible();
-  await expect(page.locator(".workbench-main .tx")).toBeVisible();
-  await expect(page.locator(".workbench-main .composer textarea")).toBeVisible();
-
-  await page.getByRole("tab", { name: "Гипотезы" }).click();
-  await expect(pane).toContainText("подтверждена");
-  await expect(pane).toContainText("открыта");
-  // The audit trail of a claim is on its card, and the critic badge comes from
-  // the session fact (`critic_review.reviewed`).
-  await expect(pane).toContainText("test=Welch t-test");
-  await expect(pane).toContainText("padj=0.004");
-  await expect(pane).toContainText("Конфаундеры: партия, время сбора");
-  await expect(pane).toContainText("Негативный контроль");
-  await expect(pane).toContainText("проверено критиком");
-  await expect(pane).toContainText("c-claim-1");
-
-  // The research cards and the split layout must be axe-clean, not just the
-  // Auto screens the screenshot suite covers.
-  const axe = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag22aa"]).analyze();
-  expect(axe.violations).toEqual([]);
-
-  // The journal speaks operator language, never the raw SSE kind.
-  await page.getByRole("tab", { name: "Журнал" }).click();
-  await expect(pane).toContainText("Инструмент · corpus_add");
-  await expect(pane).not.toContainText("agent_step");
-
-  await page.getByRole("tab", { name: "Отчёт" }).click();
-  await expect(page.locator(".esp-report")).toContainText("Синтез");
-  await expect(page.locator(".esp-report")).toContainText("PMID 37123456");
-  expect(unhandled, "every API call must be stubbed").toEqual([]);
-});
-
-test("an explore session without a topic reads its own corpus", async ({ page }) => {
-  const { unhandled } = await stubApi(page, { exploreNoTopic: true });
-  await page.goto(`/#/s/${EXPLORE_NO_TOPIC_ID}/corpus`);
-  const pane = page.locator(".esp");
-  await expect(pane).toBeVisible();
-
-  // No blocking "not linked to a topic" state: the session's own corpus is
-  // shown with a quiet note (spec §4.2).
-  await expect(pane).toContainText("Сессия без темы · показан корпус текущей сессии");
-  await expect(pane).toContainText("Собственный корпус сессии без темы");
-  await expect(pane).not.toContainText("не привязана к теме");
-  await expect(page.locator(".workbench-main .tx")).toBeVisible();
-  expect(unhandled, "every API call must be stubbed").toEqual([]);
-});
-
-test("an explore session opened on the tokens view shows the chat, not a blank panel", async ({
-  page,
-}) => {
-  const { unhandled } = await stubApi(page, { explore: true });
-  await page.goto(`/#/s/${EXPLORE_ID}/cost`);
-
-  // The cost view is an Auto-session pane (spec §4.2): a deep link or a tab
-  // carried over from an analysis must fall back to the transcript instead of
-  // leaving the content column empty with no active chip.
-  await expect(page.locator(".tx")).toBeVisible();
-  await expect(page.getByRole("tab", { name: "Ход" })).toHaveAttribute("aria-selected", "true");
-  await expect(page.getByRole("tab", { name: "Токены" })).toHaveCount(0);
-  expect(unhandled, "every API call must be stubbed").toEqual([]);
-});
-
-test("the explore home creates a topic", async ({ page }) => {
-  const { unhandled } = await stubApi(page);
-  const posted: unknown[] = [];
-  page.on("request", (request) => {
-    if (request.method() === "POST" && request.url().endsWith("/corpus/topics")) {
-      posted.push(request.postDataJSON());
-    }
-  });
-  await page.goto("/");
-  await page.locator(".welcome-explore-link").click();
-  await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
-  await expect(page.locator(".eh")).toContainText("Соль и рис");
-
-  await page.getByRole("button", { name: "Новая тема" }).click();
-  const dialog = page.getByRole("dialog", { name: "Новая тема" });
-  await expect(dialog).toBeVisible();
-  await page.getByLabel("Название").fill("Засуха и рис");
-  await page.getByLabel("Вопрос").fill("Что меняется в корне при засухе?");
-  await page.getByRole("button", { name: "Создать тему" }).click();
-
-  await expect.poll(() => posted.length, { message: "one POST" }).toBe(1);
-  expect(posted[0]).toEqual({
-    title: "Засуха и рис",
-    question: "Что меняется в корне при засухе?",
-  });
-  await expect(dialog).toHaveCount(0);
-  expect(unhandled, "every API call must be stubbed").toEqual([]);
-});
-
-test("the explore quick start starts a session inside the topic", async ({ page }) => {
-  const { unhandled } = await stubApi(page);
-  const posted: { url: string; body: unknown }[] = [];
-  page.on("request", (request) => {
-    if (request.method() !== "POST") return;
-    const url = new URL(request.url()).pathname;
-    if (url === "/sessions" || url.endsWith("/topic")) {
-      posted.push({ url, body: request.postDataJSON() });
-    }
-  });
-  await page.goto("/");
-  await page.locator(".welcome-explore-link").click();
-  await expect(page.getByRole("heading", { name: "Loom Explore" })).toBeVisible();
-
-  await page.getByLabel("Запрос").fill("Найти статьи о солевом стрессе риса");
-  await page.getByLabel("Тема").selectOption("topic-1");
-  await page.getByRole("button", { name: "Начать сессию" }).click();
-
-  await expect.poll(() => posted.length, { message: "session + topic" }).toBe(2);
-  expect(posted[0]?.body).toMatchObject({
-    task_text: "Найти статьи о солевом стрессе риса",
-    agent_mode: "explore",
-  });
-  expect(posted[1]).toEqual({ url: `/sessions/${DONE_ID}/topic`, body: { topic_id: "topic-1" } });
   expect(unhandled, "every API call must be stubbed").toEqual([]);
 });

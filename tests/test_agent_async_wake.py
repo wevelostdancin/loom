@@ -64,7 +64,6 @@ def test_a_finished_job_wakes_an_idle_session(tmp_path: Path) -> None:
         source="test",
         task_text="запусти план",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     store.update_status("s1", "done")
@@ -90,7 +89,6 @@ def test_a_failed_job_wakes_with_the_failure(tmp_path: Path) -> None:
         source="test",
         task_text="запусти план",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     store.update_status("s1", "done")
@@ -114,7 +112,6 @@ def test_a_wake_arriving_mid_drive_is_parked_then_drained(tmp_path: Path) -> Non
         source="test",
         task_text="запусти план",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     store.update_status("s1", "running")
@@ -143,7 +140,6 @@ def test_a_cancelled_session_is_never_woken(tmp_path: Path) -> None:
         source="test",
         task_text="запусти план",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     store.update_status("s1", "cancelled")

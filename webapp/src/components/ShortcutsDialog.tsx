@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 
+import { IconButton } from "../ui/IconButton";
 import { Icon } from "./Icons";
 
 const GROUPS: { title: string; rows: { keys: string[]; label: string }[] }[] = [
@@ -83,9 +84,9 @@ export function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () 
       >
         <div className="dialog-head">
           Горячие клавиши
-          <button type="button" className="icon-btn ml-auto" onClick={onClose} aria-label="Закрыть">
+          <IconButton className="ml-auto" label="Закрыть" onClick={onClose}>
             <Icon name="close" />
-          </button>
+          </IconButton>
         </div>
         <div className="dialog-body shortcuts-columns">
           {GROUPS.map((group) => (

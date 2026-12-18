@@ -95,6 +95,7 @@ def test_run_tool_refuses_a_path_and_reports_a_missing_binary(cli: CliTools) -> 
     assert missing.error_code == "tool_not_found"
 
 
+@pytest.mark.slow
 def test_run_tool_respects_timeout_and_logs_full_command(
     workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -540,3 +541,32 @@ def test_env_info_cuts_a_pathological_version_banner_explicitly(
     assert f"version banner cut at {MAX_VERSION_CHARS} characters" in version
     assert "env_info" in version
     assert len(version) > MAX_VERSION_CHARS
+
+
+# -- S1: named environments must not reintroduce server secrets ---------------
+
+
+def test_run_tool_with_named_env_does_not_leak_canary_secrets(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S1: env=<name> merges the env bin onto the allowlist, never onto os.environ."""
+    env_root = tmp_path / "envs"
+    env_dir = env_root / "env-test"
+    fake_binary(
+        env_dir / "bin",
+        "envdump",
+        'printf "%s|%s|%s" "$OPENAI_API_KEY" "$LOOM_API_TOKEN" "$LOOM_TEST_API_KEY"',
+    )
+    for name, value in {
+        "OPENAI_API_KEY": "CANARY-S1-OPENAI",
+        "LOOM_API_TOKEN": "CANARY-S1-API-TOKEN",
+        "LOOM_TEST_API_KEY": "CANARY-S1-LOOM-TEST",
+        "LOOM_UPDATER_TOKEN": "CANARY-S1-UPDATER",
+    }.items():
+        monkeypatch.setenv(name, value)
+    cli = CliTools(workspace=workspace, env_root=env_root)
+
+    result = cli.run_tool({"tool": "envdump", "env": "env-test"})
+
+    assert result.ok, result.error
+    assert result.output == "||"

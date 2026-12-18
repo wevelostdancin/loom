@@ -87,6 +87,7 @@ def test_a_shell_command_reaches_the_durable_journal_and_the_report(tmp_path: Pa
     assert "look around" not in text
 
 
+@pytest.mark.slow
 def test_a_ptc_deny_from_the_sandbox_is_journaled_as_an_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

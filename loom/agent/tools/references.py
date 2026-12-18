@@ -17,15 +17,18 @@ import os
 import re
 import uuid
 from collections.abc import Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import Field, field_validator
 
 from loom.agent.tools.base import ToolArgs, ToolEffect, ToolRegistry, ToolResult, ToolSpec
+from loom.agent.tools.network import Resolver, resolve_public_url
 from loom.references.pin import entry_name, pin_entry
-from loom.registry.fetch import Fetcher
+from loom.registry.fetch import Fetcher, safe_download
 from loom.registry.references import PLACEHOLDER_SHA256, ReferenceEntry, load_references
 
 __all__ = ["PinReferenceArgs", "ReferenceTools"]
@@ -101,6 +104,7 @@ class ReferenceTools:
         read_roots: tuple[Path, ...] = (),
         workspace: str | Path | None = None,
         fetcher: Fetcher | None = None,
+        resolver: Resolver | None = None,
     ) -> None:
         self._registry_path = Path(registry_path)
         self._read_roots = tuple(Path(root).resolve() for root in read_roots)
@@ -109,7 +113,10 @@ class ReferenceTools:
         #: stay in the workspace, so a file the agent just wrote is exactly the
         #: reference it wants to pin.
         self._workspace = Path(workspace).resolve() if workspace is not None else None
-        self._fetcher = fetcher
+        self._resolver = resolver
+        self._fetcher: Fetcher = (
+            fetcher if fetcher is not None else partial(safe_download, resolver=resolver)
+        )
 
     def register(self, registry: ToolRegistry) -> None:
         registry.register(
@@ -208,6 +215,8 @@ class ReferenceTools:
                     ),
                 )
         entry = matches[0]
+        if file is None:
+            self._require_public_locator(entry.locator)
         params = _params(args)
         if entry.sha256 != PLACEHOLDER_SHA256 and not params:
             return ToolResult(
@@ -269,6 +278,8 @@ class ReferenceTools:
             )
         release_text = str(release).strip() if isinstance(release, str) else ""
         try:
+            if file is None:
+                self._require_public_locator(locator)
             entry = ReferenceEntry(
                 organism=organism,
                 assembly=assembly,
@@ -304,6 +315,21 @@ class ReferenceTools:
                 "params": dict(entry.params),
             },
         )
+
+    def _require_public_locator(self, locator: str | None) -> None:
+        """Refuse a private/internal http(s) locator before a write or a fetch.
+
+        ``file://`` and plain local paths are deliberately left alone: they are
+        the admin and in-workspace scenarios. Every http(s) locator is resolved
+        with the agent's SSRF floor, which checks every DNS answer before the
+        download is allowed to pin the connection.
+        """
+        if not locator or urlsplit(locator).scheme not in {"http", "https"}:
+            return
+        try:
+            resolve_public_url(locator, resolver=self._resolver)
+        except ValueError as exc:
+            raise ValueError(f"refused locator {locator}: {exc}") from exc
 
     def _local_file(self, raw: object) -> tuple[Path | None, str | None]:
         """The local file a pin hashes, or the refusal that names why not.

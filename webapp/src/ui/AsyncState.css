@@ -1,0 +1,45 @@
+/* AsyncState — styling owned by #plan-10; does not touch shared app/shell CSS. */
+
+.ui-async {
+  min-width: 0;
+}
+
+.ui-async-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px;
+  color: var(--loom-label-2);
+}
+
+.ui-async-spinner {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border: 2px solid var(--loom-label-3);
+  border-top-color: var(--loom-focus);
+  border-radius: 50%;
+  animation: ui-async-spin 0.8s linear infinite;
+}
+
+@keyframes ui-async-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ui-async-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ui-async-partial {
+  display: block;
+}
+
+.ui-async-note {
+  margin: 8px 0 0;
+  color: var(--loom-label-2);
+  font-size: var(--loom-fs-ui);
+}

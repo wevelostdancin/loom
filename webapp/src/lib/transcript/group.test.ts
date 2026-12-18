@@ -5,9 +5,11 @@ import { foldEvents } from "../events";
 import {
   activeStage,
   buildTranscript,
+  defaultExpanded,
   formatSeconds,
   jumpTarget,
   stepsLabel,
+  type AgentItem,
   type StageGroupItem,
   type TranscriptItem,
 } from "./group";
@@ -193,17 +195,80 @@ describe("buildTranscript — gates", () => {
     expect(items[1]).toMatchObject({ type: "hitl", id: "hitl-2", gateType: "params" });
   });
 
+  it("keeps the live gate when the snapshot predates the journal", () => {
+    const events = [ev(1, "hitl_pending", { type: "params", content: {} }, T0)];
+    // The detail snapshot was read before the gate was journaled (last_seq 0).
+    const items = buildTranscript(events, foldEvents(events, null, 0), {
+      status: "waiting_hitl",
+    });
+    expect(types(items)).toEqual(["hitl"]);
+  });
+
   it("keeps a resolved gate as a chronological row instead of a dead card", () => {
     const events = [ev(1, "hitl_pending", { type: "params", content: {} }, T0)];
     const items = buildTranscript(events, foldEvents(events, null), { status: "running" });
     expect(types(items)).toEqual(["stage"]);
-    expect(group(items).statusLabel).toBe("ожидает решения");
+    expect(group(items).statusLabel).toBe("готово");
     expect(group(items).steps[0]?.kind).toBe("hitl_pending");
+  });
+
+  it("marks a gate that was answered as a settled row, not a waiting card", () => {
+    const events = [
+      ev(1, "hitl_pending", { type: "effect_approval", content: { tool: "download" } }, T0),
+      ev(2, "hitl_resolved", { decision: "approve" }, T1),
+    ];
+    const items = buildTranscript(events, foldEvents(events, null), { status: "running" });
+
+    expect(types(items)).toEqual(["stage"]);
+    expect(group(items).statusLabel).toBe("готово");
+    expect(group(items).steps.map((step) => step.kind)).toEqual(["hitl_pending", "hitl_resolved"]);
   });
 
   it("appends a gate that only exists in the server snapshot", () => {
     const items = buildTranscript([], foldEvents([], pending), { status: "waiting_hitl" });
     expect(types(items)).toEqual(["hitl"]);
+  });
+
+  it("does not revive an answered gate when the live one is outside the window", () => {
+    // The replay window is bounded (ten pages of 500 events): the gate the
+    // snapshot names (seq 900) was never loaded, while an older gate of the
+    // same type sits in the window and was answered. Matching by type alone
+    // rendered that old row as the live card and dropped the snapshot card.
+    const events = [
+      ev(1, "stage", { node: "prepare_params" }, T0),
+      ev(3, "hitl_pending", { type: "params", content: { threads: 2 } }, T0),
+      ev(4, "hitl_resolved", { decision: "approve" }, T0),
+    ];
+    const live: Pending = { type: "params", content: { threads: 8 }, created_at: T2 };
+    const items = buildTranscript(events, foldEvents(events, live, 1000), {
+      status: "waiting_hitl",
+    });
+
+    expect(types(items)).toEqual(["stage", "stage", "hitl"]);
+    // The old gate stays a settled row, in its place.
+    expect(group(items, 1).statusLabel).toBe("готово");
+    expect(group(items, 1).steps.map((step) => step.kind)).toEqual([
+      "hitl_pending",
+      "hitl_resolved",
+    ]);
+    // The live gate is the snapshot card, appended at the end.
+    const last = items.at(-1);
+    expect(last).toMatchObject({ type: "hitl", id: "hitl-pending", gateType: "params" });
+    expect(last?.type === "hitl" ? last.pending : null).toEqual(live);
+  });
+
+  it("treats a same-type gate older than the snapshot as answered", () => {
+    // No hitl_resolved survived the window (a path cleared the row without
+    // publishing one): the snapshot row is newer than the event, so it is a
+    // different gate and the journal row is history.
+    const events = [ev(2, "hitl_pending", { type: "params", content: {} }, T0)];
+    const live: Pending = { type: "params", content: { threads: 8 }, created_at: T2 };
+    const items = buildTranscript(events, foldEvents(events, live, 1000), {
+      status: "waiting_hitl",
+    });
+
+    expect(types(items)).toEqual(["stage", "hitl"]);
+    expect(items.at(-1)).toMatchObject({ type: "hitl", id: "hitl-pending", gateType: "params" });
   });
 });
 
@@ -557,34 +622,6 @@ describe("buildTranscript — warnings and recovery", () => {
   });
 });
 
-describe("buildTranscript — the closing attachment summary (§8.4)", () => {
-  it("renders what the session attached as its own informational block", () => {
-    const text = "Итог сессии: зафиксировано вложений — 1 (algorithm: 1).";
-    const events = [
-      ev(1, "agent_step", { tool: "read_file", action: "read_file", observation: "ok" }, T0),
-      ev(2, "done", { status: "done", analysis: false }, T1),
-      ev(3, "corpus_summary", { text, entities: [{ id: "e1", kind: "algorithm" }] }, T2),
-    ];
-    const items = buildTranscript(events, foldEvents(events), { status: "done" });
-
-    const summary = group(items, items.length - 1);
-    expect(summary.label).toBe("Итог сессии");
-    expect(summary.status).toBe("info");
-    expect(summary.statusLabel).toBe("сведения");
-    expect(summary.steps.map((step) => step.kind)).toEqual(["corpus_summary"]);
-    expect(summary.steps[0]?.label).toBe(text);
-  });
-
-  it("keeps the explicit failure line visible instead of dropping the event", () => {
-    const text = "не удалось зафиксировать: сводка вложений недоступна (corpus unavailable)";
-    const events = [ev(1, "corpus_summary", { text, entities: [] }, T0)];
-    const items = buildTranscript(events, foldEvents(events), { status: "failed" });
-
-    expect(types(items)).toEqual(["stage"]);
-    expect(group(items, 0).steps[0]?.label).toBe(text);
-  });
-});
-
 describe("buildTranscript — live conversation", () => {
   it("renders an assistant commentary event as a chat message", () => {
     const events = [ev(1, "assistant", { text: "Сначала посмотрю данные" }, T0)];
@@ -626,6 +663,20 @@ describe("buildTranscript — live conversation", () => {
       task,
       "и ещё прочитай отчёт",
     ]);
+  });
+
+  it("keeps a later operator message that repeats the task text", () => {
+    const task = "продолжай";
+    const events = [
+      ev(1, "user_message", { text: task }, T0),
+      ev(2, "user_message", { text: task, source: "operator" }, T1),
+    ];
+    const items = buildTranscript(events, foldEvents(events), {
+      status: "running",
+      task_text: task,
+    });
+
+    expect(types(items)).toEqual(["user", "user"]);
   });
 });
 
@@ -767,7 +818,7 @@ describe("buildTranscript — tool_started and its result", () => {
 });
 
 describe("jumpTarget", () => {
-  it("points at the live agent chain when there is no stage ledger (Explore)", () => {
+  it("points at the live agent chain when there is no stage ledger", () => {
     const events = [
       ev(1, "user_message", { text: "привет" }, T0),
       ev(2, "tool_started", { call_id: "c1", tool: "list_dir" }, T1),
@@ -828,5 +879,210 @@ describe("buildTranscript — conversation", () => {
 
     expect(types(items)).toEqual(["user", "agent", "assistant", "completion"]);
     expect(fold.analysis).toBe(true);
+  });
+});
+
+describe("buildTranscript — delegated runs", () => {
+  const task =
+    "Собери по литературе, какие гены дифференциально экспрессируются при холодовом стрессе у пшеницы, и укажи источники";
+
+  function chainStep(items: TranscriptItem[]) {
+    const agent = items[0];
+    if (agent?.type !== "agent") throw new Error("expected an agent chain");
+    return agent.steps[0];
+  }
+
+  it("reads the subagent facts a delegated step reports", () => {
+    const events = [
+      ev(
+        1,
+        "tool_started",
+        { call_id: "c1", tool: "delegate", arguments: { task, mode: "research" } },
+        T0,
+      ),
+      ev(
+        2,
+        "agent_step",
+        {
+          call_id: "c1",
+          tool: "delegate",
+          outcome: "ok",
+          arguments: { task, mode: "research" },
+          delegate: {
+            delegate_id: "research-1a2b3c4d5e6f",
+            mode: "research",
+            steps: 4,
+            resumable: true,
+            partial: false,
+            stop: "final",
+          },
+        },
+        T1,
+      ),
+    ];
+    const step = chainStep(buildTranscript(events, foldEvents(events), { status: "running" }));
+
+    expect(step?.tool).toBe("delegate");
+    expect(step?.delegate).toEqual({
+      delegateId: "research-1a2b3c4d5e6f",
+      mode: "research",
+      steps: 4,
+      resumable: true,
+      partial: false,
+      stop: "final",
+    });
+    // The card shows the task from its beginning, so the whole text survives.
+    expect(step?.arguments?.task).toBe(task);
+  });
+
+  it("keeps the mode while the child runs and settles the partial stop", () => {
+    const started = [
+      ev(
+        1,
+        "tool_started",
+        { call_id: "c1", tool: "delegate", arguments: { task, mode: "recon" } },
+        T0,
+      ),
+    ];
+    const running = chainStep(buildTranscript(started, foldEvents(started), { status: "running" }));
+    expect(running?.delegate).toBeNull();
+    expect(running?.arguments?.mode).toBe("recon");
+    expect(running?.status).toBe("running");
+
+    const settled = [
+      ...started,
+      ev(
+        2,
+        "agent_step",
+        {
+          call_id: "c1",
+          tool: "delegate",
+          outcome: "error",
+          arguments: { task, mode: "recon" },
+          delegate: { partial: true, steps: 2, stop: "budget", mode: "recon" },
+        },
+        T1,
+      ),
+    ];
+    const step = chainStep(buildTranscript(settled, foldEvents(settled), { status: "running" }));
+    expect(step?.status).toBe("error");
+    expect(step?.delegate).toMatchObject({ partial: true, steps: 2, stop: "budget" });
+  });
+
+  it("leaves an ordinary tool call without subagent facts", () => {
+    const events = [ev(1, "agent_step", { tool: "read_file", outcome: "ok" }, T0)];
+    const step = chainStep(buildTranscript(events, foldEvents(events), { status: "running" }));
+    expect(step?.delegate).toBeNull();
+  });
+});
+
+describe("buildTranscript — authoritative status wins over a done frame", () => {
+  const journal = () => [
+    ev(1, "stage", { node: "plan" }, T0),
+    ev(2, "verdict", { verdict: "supported" }, T1),
+    ev(3, "done", { status: "done", analysis: true }, T2),
+  ];
+
+  it("does not render a completion or verdict for a running session with a done frame", () => {
+    const events = journal();
+    const items = buildTranscript(events, foldEvents(events), { status: "running" });
+    expect(types(items)).toEqual(["stage"]);
+    expect(items.some((item) => item.type === "completion")).toBe(false);
+    expect(items.some((item) => item.type === "verdict")).toBe(false);
+    // The last ledger row is still the live one — status did not flip to done.
+    expect(group(items).active).toBe(true);
+    expect(group(items).status).toBe("running");
+  });
+
+  it("does not finish a paused session from a done frame", () => {
+    const events = [ev(1, "stage", { node: "plan" }, T0), ev(2, "done", { status: "done" }, T1)];
+    const items = buildTranscript(events, foldEvents(events), { status: "paused" });
+    expect(types(items)).toEqual(["stage"]);
+    expect(group(items).active).toBe(true);
+    expect(group(items).statusLabel).toBe("выполняется");
+  });
+
+  it("keeps the completion and verdict of a genuinely terminal session", () => {
+    const events = journal();
+    const items = buildTranscript(events, foldEvents(events), {
+      status: "done",
+      created_at: T0,
+      updated_at: T2,
+    });
+    expect(types(items)).toEqual(["stage", "verdict", "completion"]);
+    expect(group(items).active).toBe(false);
+    expect(items.at(-1)).toMatchObject({
+      type: "completion",
+      status: "done",
+      verdict: "supported",
+    });
+  });
+
+  it("still trusts a terminal verdict carried by a frame when the summary lags", () => {
+    for (const status of ["cancelled", "refused", "failed"] as const) {
+      const events = [ev(1, "done", { status, analysis: true }, T1)];
+      const items = buildTranscript(events, foldEvents(events), { status: "running" });
+      expect(items[0], status).toMatchObject({ type: "completion", status });
+    }
+  });
+});
+
+describe("defaultExpanded", () => {
+  function stage(overrides: Partial<StageGroupItem> = {}): StageGroupItem {
+    return {
+      type: "stage",
+      id: "stage-1",
+      key: "stage:plan",
+      label: "План",
+      node: "plan",
+      status: "done",
+      statusLabel: "готово",
+      durationSeconds: null,
+      durationLabel: null,
+      stepCount: 1,
+      stepsLabel: "1 шаг",
+      steps: [],
+      active: false,
+      ...overrides,
+    };
+  }
+
+  function agent(overrides: Partial<AgentItem> = {}): AgentItem {
+    return {
+      type: "agent",
+      id: "agent-1",
+      label: "Агент",
+      status: "done",
+      statusLabel: "готово",
+      durationSeconds: null,
+      durationLabel: null,
+      stepCount: 2,
+      stepsLabel: "2 шага",
+      steps: [],
+      active: false,
+      ...overrides,
+    };
+  }
+
+  it("collapses a finished agent chain even when it is the last chain", () => {
+    expect(defaultExpanded(agent(), "agent-1", true)).toBe(false);
+  });
+
+  it("collapses the last completed stage of a finished session", () => {
+    expect(defaultExpanded(stage(), "stage-1", true)).toBe(false);
+  });
+
+  it("keeps an active chain and an errored chain open", () => {
+    expect(defaultExpanded(agent({ active: true }), "other", true)).toBe(true);
+    expect(defaultExpanded(stage({ status: "error" }), "other", true)).toBe(true);
+  });
+
+  it("opens the last chain or stage while the session still runs", () => {
+    expect(defaultExpanded(agent(), "agent-1", false)).toBe(true);
+    expect(defaultExpanded(stage(), "stage-1", false)).toBe(true);
+  });
+
+  it("keeps an earlier finished chain collapsed while the session runs", () => {
+    expect(defaultExpanded(agent(), "agent-2", false)).toBe(false);
   });
 });

@@ -108,6 +108,10 @@ class AuditChainStatus:
     broken_at: int | None
     reason: str
     key_present: bool
+    #: True when the journal has no rows at all: a fresh install has nothing
+    #: to verify and no key yet (the first audited write creates it), which is
+    #: a different state from "this journal cannot be verified".
+    empty: bool = False
 
 
 def default_key_path(db_path: str | Path) -> Path:

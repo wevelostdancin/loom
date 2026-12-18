@@ -148,3 +148,26 @@ def test_expected_outputs_are_addressable(manifest: Path):
         assert output.path and not output.path.startswith("/"), (
             f"{spec.name}/{output.name}: expected output paths are relative to the run dir"
         )
+
+
+def test_shared_threshold_keys_carry_one_value_per_analysis_type():
+    """A metric key means one thing: the same data must not flip its verdict.
+
+    ``q30_fraction_min`` was 0.8 in qc-fastq and 0.85 in fastq-qc-local, both
+    ``qc_assessment``: the same FASTQ passed on one pipeline and warned on the
+    other (2026-11-12 audit). The verdict is evidence, so the key is the unit
+    of consistency -- a deliberately stricter gate needs its own key.
+    """
+    seen: dict[tuple[str, str], tuple[float, str]] = {}
+    for manifest in MANIFESTS:
+        spec = load_pipeline(manifest)
+        for key, value in spec.thresholds.items():
+            scope = (str(spec.analysis_type), key)
+            previous = seen.get(scope)
+            if previous is not None:
+                assert previous[0] == value, (
+                    f"threshold {key!r} of {spec.analysis_type}: "
+                    f"{previous[1]} declares {previous[0]}, {spec.name} declares {value}"
+                )
+            else:
+                seen[scope] = (value, spec.name)

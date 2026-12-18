@@ -191,7 +191,8 @@ def test_criterion_2_login_remember_loopback_and_bearer(
     assert restarted_me["username"] == "alice"
 
     # The laptop itself needs no login at all (spec §3.2).
-    laptop = TestClient(app, client=LOCAL)
+    # The Host is the browser's: a loopback caller must name a loopback host.
+    laptop = TestClient(app, client=LOCAL, base_url="http://localhost:8000")
     assert laptop.get("/sessions").status_code == 200
     laptop_me = laptop.get("/auth/me").json()
     assert laptop_me["open_mode"] is True

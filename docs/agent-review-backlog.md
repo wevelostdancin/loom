@@ -3,7 +3,7 @@
 Три независимых ревьюера прошли по `git diff b814d58..HEAD` (рантайм агента,
 инструменты, профилирование, проводка в сессию, тесты). Ниже — что закрыто и что
 сознательно отложено. Второй проход — durable execution foundation
-(Tasks 1-9, план `docs/superpowers/plans/2026-11-05-agent-foundation.md`):
+(Tasks 1–9, спека `docs/superpowers/specs/2026-11-05-agent-foundation-design.md`):
 его итоги в отдельной таблице ниже, а пункты «Отложено», которые он закрыл,
 помечены в списке.
 
@@ -84,8 +84,7 @@
     `pipeline_progress` от шага PlanRun несёт `completed_steps`/`total_steps`/
     `percent`, skipped и failed считаются завершёнными шагами. Остаток пункта:
     процент *внутри* одного Nextflow-пайплайна по-прежнему не считается —
-    Nextflow не публикует план задач до конца запуска. Разбор:
-    `docs/superpowers/plans/2026-11-04-agent-s5-progress.md`.
+    Nextflow не публикует план задач до конца запуска.
 
 ## Отложено: P1 после P0 gate
 

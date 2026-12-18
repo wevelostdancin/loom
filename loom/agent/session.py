@@ -7,7 +7,7 @@ session (journal, SSE): the loop itself knows nothing about sqlite.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +52,19 @@ _AUDITED_EFFECTS = frozenset({ToolEffect.WRITE, ToolEffect.SHELL})
 #: Keep the prefix in sync with loom.provenance.report, which renders these
 #: lines in the Journal section.
 _JOURNAL_COMMAND_PREFIX = "command: "
+
+#: The structured facts a delegated run reports in ToolResult.data. The live
+#: chain draws the subagent card (mode, step count, partial stop, the id a
+#: continuation names) from them; anything else in data stays a journal fact.
+_DELEGATE_FIELDS = ("delegate_id", "mode", "steps", "resumable", "partial", "stop")
+
+
+def _delegate_facts(data: object) -> dict[str, Any] | None:
+    """The subagent card's facts, or None for an ordinary tool call."""
+    if not isinstance(data, Mapping):
+        return None
+    facts = {key: data[key] for key in _DELEGATE_FIELDS if key in data}
+    return facts or None
 
 
 def _clip(text: str) -> str:
@@ -156,6 +169,11 @@ def run_agent_session(
                 # The decisions table stays unchanged; durable execution facts
                 # belong to the RunLedger.
                 "summary": row.get("summary") or "",
+                # A delegated run's structured result: the chain renders a
+                # subagent card (mode, steps, partial stop, continuation id)
+                # instead of a slug row with a clipped task. Bounded on purpose:
+                # no other tool's data can bloat the stream.
+                "delegate": _delegate_facts(row.get("data")),
                 "run_id": row.get("run_id"),
                 "error_code": row.get("error_code"),
                 "full_output": row.get("full_output"),

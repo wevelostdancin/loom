@@ -310,6 +310,7 @@ def test_the_legacy_execution_modules_are_deleted(relative: str) -> None:
     assert not (ROOT / relative).exists(), f"{relative} is dead production code"
 
 
+@pytest.mark.slow
 def test_the_legacy_dag_chain_api_has_no_definition_and_no_reference() -> None:
     """run_dag/run_chain/resolve_outputs must not come back."""
     for name in sorted(LEGACY_CHAIN_API):
@@ -355,6 +356,63 @@ def test_run_plan_takes_only_a_plan_proposal() -> None:
     result = ToolDispatcher().run(spec, {"pipeline": "qc-fastq", "params": {}})
     assert result.ok is False
     assert result.error_code == "invalid_arguments"
+
+
+#: subprocess entry points that start a process (the argv is the first argument).
+_SUBPROCESS_LAUNCHERS = frozenset({"run", "Popen", "call", "check_call", "check_output"})
+
+
+def _literal_mentions_nextflow(node: ast.AST) -> bool:
+    """Whether an argument expression literally names the nextflow binary."""
+    return any(
+        isinstance(child, ast.Constant)
+        and isinstance(child.value, str)
+        and "nextflow" in child.value.lower()
+        for child in ast.walk(node)
+    )
+
+
+def process_launch_violations(root: Path = ROOT) -> list[str]:
+    """A module that starts Nextflow itself instead of going through the layer.
+
+    The import and symbol rules above only catch code that names the launcher
+    API. A module that reaches for the binary directly
+    (``subprocess.run(["nextflow", "run", ...])`` or ``os.system("nextflow")``)
+    starts a pipeline with no plan, no ledger and no output verification, and
+    used to pass every guard (2026-11-12 audit). The argv is a literal, so a
+    static scan reads it exactly; a computed argv is out of a static guard's
+    reach and is not guessed at.
+    """
+    violations: list[str] = []
+    for path in production_modules(root):
+        importer = module_name(path, root)
+        if importer in ALLOWED_IMPORTERS:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        aliases = _bound_names(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            target = _call_target(node, aliases)
+            if target is None:
+                continue
+            module, _, symbol = target.rpartition(".")
+            launches = (
+                (module == "subprocess" and symbol in _SUBPROCESS_LAUNCHERS)
+                or (
+                    module == "os"
+                    and symbol in {"system", "popen", "execv", "execve", "execvp", "execvpe"}
+                )
+                or (
+                    module == "asyncio"
+                    and symbol in {"create_subprocess_exec", "create_subprocess_shell"}
+                )
+            )
+            if not launches or not node.args:
+                continue
+            if _literal_mentions_nextflow(node.args[0]):
+                violations.append(f"{importer}:{node.lineno}: launches nextflow through {target}")
+    return violations
 
 
 # --- the guard itself: a synthetic module must not slip through --------------
@@ -424,3 +482,53 @@ def test_an_ordinary_module_has_no_violations(tmp_path: Path) -> None:
 def test_a_call_through_the_package_reexport_is_a_violation(tmp_path: Path, source: str) -> None:
     """loom.runner re-exports run_pipeline: a package attribute call must fail."""
     assert call_violations(_probe_tree(tmp_path, source)) != []
+
+
+# --- the behavioural rule: no direct subprocess launch of Nextflow ----------
+
+
+def test_no_production_module_launches_nextflow_outside_the_execution_layer() -> None:
+    """The one launch site is a behaviour, not a symbol name.
+
+    The import/symbol guards above catch a module that names run_pipeline. They
+    do not catch ``subprocess.run(["nextflow", ...])``, which starts a pipeline
+    with no plan, no ledger and no verified outputs (2026-11-12 audit). This
+    scan closes that hole over the real checkout.
+    """
+    assert process_launch_violations() == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import subprocess\nsubprocess.run(['nextflow', 'run', 'main.nf'])\n",
+        "import subprocess as sp\nsp.Popen(['nextflow', 'run'])\n",
+        "from subprocess import run as spawn\nspawn(['/usr/bin/nextflow', '-version'])\n",
+        "import os\nos.system('nextflow run main.nf')\n",
+    ],
+)
+def test_a_direct_nextflow_launch_is_a_violation(tmp_path: Path, source: str) -> None:
+    """Every alias shape of a direct launch is a static fact the guard reads."""
+    assert process_launch_violations(_probe_tree(tmp_path, source)) != []
+
+
+def test_a_non_nextflow_subprocess_call_stays_allowed(tmp_path: Path) -> None:
+    """The rule is about Nextflow, not about subprocess itself."""
+    root = _probe_tree(
+        tmp_path,
+        "import subprocess\nsubprocess.run(['samtools', 'flagstat', 'in.bam'])\n",
+    )
+
+    assert process_launch_violations(root) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import os\nos.execv('/usr/bin/nextflow', ['nextflow', 'run'])\n",
+        "import asyncio\nasync def f():\n    await asyncio.create_subprocess_exec('nextflow', 'run')\n",
+    ],
+)
+def test_a_low_level_nextflow_launch_is_a_violation(tmp_path: Path, source: str) -> None:
+    """os.exec* and asyncio subprocess helpers are launch paths too."""
+    assert process_launch_violations(_probe_tree(tmp_path, source)) != []

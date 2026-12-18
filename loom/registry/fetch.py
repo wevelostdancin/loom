@@ -17,7 +17,12 @@ import zipfile
 from collections.abc import Callable
 from os import getenv
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 from urllib.request import urlopen
+
+if TYPE_CHECKING:
+    from loom.agent.tools.network import Resolver
 
 #: Archive extensions the reference data plane understands, longest first.
 ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".zip")
@@ -76,6 +81,48 @@ def download(url: str, dest: str | Path) -> Path:
     temp_path = Path(temp_name)
     try:
         with urlopen(url, timeout=DOWNLOAD_TIMEOUT_S) as response, temp_path.open("wb") as out:
+            written = 0
+            while True:
+                chunk = response.read(_CHUNK_SIZE)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_DOWNLOAD_BYTES:
+                    raise ValueError(
+                        f"reference download exceeds {MAX_DOWNLOAD_BYTES} bytes: {url} "
+                        "(raise LOOM_REFERENCE_MAX_BYTES if this is legitimate)"
+                    )
+                out.write(chunk)
+        temp_path.replace(target)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def safe_download(url: str, dest: str | Path, *, resolver: Resolver | None = None) -> Path:
+    """SSRF-safe counterpart of ``download`` for agent-supplied locators.
+
+    An http(s) URL is validated and its connection pinned to a public IP before
+    a single byte is read; ``file://`` and plain local paths keep the original
+    local/admin behaviour. The body is streamed under the same byte cap.
+    """
+    if urlsplit(url).scheme not in {"http", "https"}:
+        return download(url, dest)
+    # Imported here so the low-level data plane does not depend on the agent
+    # tool package at import time (the two modules otherwise stay independent).
+    from loom.agent.tools.network import open_public_url
+
+    target = Path(dest)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".part", dir=target.parent)
+    os.close(fd)
+    temp_path = Path(temp_name)
+    try:
+        with (
+            open_public_url(url, resolver=resolver, timeout_s=DOWNLOAD_TIMEOUT_S) as response,
+            temp_path.open("wb") as out,
+        ):
             written = 0
             while True:
                 chunk = response.read(_CHUNK_SIZE)
@@ -174,5 +221,6 @@ __all__ = [
     "archive_suffix",
     "download",
     "extract_archive",
+    "safe_download",
     "sha256_file",
 ]

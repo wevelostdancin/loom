@@ -1,10 +1,10 @@
 import type { CSSProperties } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { api } from "./api/client";
-import type { AgentMode, HitlProfile, TopicSummary } from "./api/types";
+import type { HitlProfile } from "./api/types";
 import type { Command } from "./components/CommandPalette";
 import { CommandPalette } from "./components/CommandPalette";
+import { ConnectionBanner } from "./components/ConnectionBanner";
 import { Composer, type ComposerInput } from "./components/Composer";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { Header, tabLabel } from "./components/Header";
@@ -17,35 +17,37 @@ import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { Toasts } from "./components/Toasts";
 import { Transcript } from "./components/Transcript";
+import { WelcomeExamples } from "./components/WelcomeExamples";
 import { ChainBar } from "./components/transcript/ChainBar";
 import { SessionTimeline } from "./components/transcript/SessionTimeline";
 import { activeNode, foldEvents } from "./lib/events";
 import { STATUS_LABEL, taskTitle } from "./lib/format";
-import { isExploreSession } from "./lib/mode";
 import { streamGlobal } from "./lib/sse";
 import { useHotkeys } from "./lib/useHotkeys";
 import { useMediaQuery } from "./lib/useMediaQuery";
 import { useResizable } from "./lib/useResizable";
 import { WELCOME_SUB, WELCOME_TITLE } from "./lib/welcome";
-import { actions, authMode, shellUnlocked, useAppState } from "./store/appStore";
-import { ArtifactsPanel } from "./views/ArtifactsPanel";
+import { actions, authMode, expireSession, shellUnlocked, useAppState } from "./store/appStore";
+import { AsyncState } from "./ui/AsyncState";
+import { Button } from "./ui/Button";
+import { ArtifactsDrawer } from "./views/ArtifactsDrawer";
 import { BatchView } from "./views/BatchView";
 import { CostView } from "./views/CostView";
-import { ExploreHome, type ExploreStart } from "./views/ExploreHome";
-import { ExploreSessionPanel } from "./views/ExploreSessionPanel";
+import { ExportView } from "./views/ExportView";
 import { InboxView } from "./views/InboxView";
 import { LoginView } from "./views/LoginView";
 import { PipelinesView } from "./views/PipelinesView";
-import { ReportView } from "./views/ReportView";
+import { artifactCountLabel, ReportView } from "./views/ReportView";
+import { SetupView } from "./views/SetupView";
 import { SkillsView } from "./views/SkillsView";
 
 type Theme = "dark" | "light";
 
 const VIEW_TITLE: Record<ShellView, string> = {
   sessions: "Loom",
-  explore: "Loom Explore",
   inbox: "Ждут меня",
   batch: "Партии",
+  export: "Экспорт",
   pipelines: "Пайплайны",
   skills: "Скиллы",
 };
@@ -75,10 +77,13 @@ function Welcome({
   seed,
   seedKey,
   ready,
+  pilotError,
   dataRoots,
   hitlProfile,
   onHitl,
-  onExplore,
+  onPickExample,
+  onRetryReady,
+  onRetryPilot,
 }: {
   /** Sends the input; resolves to an inline error message (or null on success). */
   onSend: (input: ComposerInput) => Promise<string | null>;
@@ -86,39 +91,14 @@ function Welcome({
   seed: string;
   seedKey: number;
   ready: { ok: boolean; detail: string } | null;
+  pilotError: string | null;
   dataRoots: number;
   hitlProfile: HitlProfile;
   onHitl: (profile: HitlProfile) => void;
-  /** Opens the Explore home: the research ecosystem has its own start screen. */
-  onExplore: () => void;
+  onPickExample: (text: string) => void;
+  onRetryReady: () => void;
+  onRetryPilot: () => void;
 }) {
-  // The composer is the entry point: typing works with zero extra clicks
-  // (spec §3.1). The mode is a segment in the composer bar; Auto/Explore stay
-  // as quick presets, and the Explore preset opens the research home.
-  const [agentMode, setAgentMode] = useState<AgentMode>("auto");
-  const [topics, setTopics] = useState<TopicSummary[]>([]);
-  const [topicId, setTopicId] = useState<string | null>(null);
-  // A ready system without data roots is a warning, not a green light: the dot
-  // must say what the sentence says (ui-brief §5: colour never lies alone).
-  const readyTone = ready?.ok && dataRoots > 0 ? "run" : "wait";
-
-  useEffect(() => {
-    let cancelled = false;
-    void api
-      .topics()
-      .then((response) => {
-        if (!cancelled) setTopics(response.topics ?? []);
-      })
-      .catch(() => {
-        // A failed topic list costs the select, not the composer: "Без темы"
-        // still starts an Explore session that keeps its own corpus.
-        if (!cancelled) setTopics([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
   return (
     <div className="content welcome">
       <div className="welcome-brand">loom</div>
@@ -132,32 +112,48 @@ function Welcome({
         busy={busy}
         initialValue={seed}
         autoFocus={Boolean(seed)}
-        hitlProfile={agentMode === "auto" ? hitlProfile : null}
-        onHitl={agentMode === "auto" ? onHitl : undefined}
-        agentMode={agentMode}
-        onAgentMode={(mode) => {
-          setAgentMode(mode);
-          if (mode === "auto") setTopicId(null);
-        }}
-        topics={topics}
-        topicId={topicId}
-        onTopicId={setTopicId}
+        hitlProfile={hitlProfile}
+        onHitl={onHitl}
       />
-      {/* The rail keeps the Explore section; this link is the one discoverable
-          way there from the start screen. The mode switch itself lives in the
-          composer bar, so there is exactly one control for it. */}
-      <button type="button" className="welcome-explore-link" onClick={onExplore}>
-        Перейти в исследовательский режим Loom Explore →
-      </button>
+      <WelcomeExamples onPick={onPickExample} />
       <div className="welcome-status" aria-live="polite">
-        <span className="status-dot" data-tone={readyTone} aria-hidden="true" />
-        {ready?.ok
-          ? dataRoots > 0
-            ? "Система готова: можно начинать"
-            : "Система готова, но каталоги данных не заданы"
-          : "Проверяю систему — LLM и Nextflow ещё не отвечают"}
-        {ready?.ok && dataRoots > 0 ? (
-          <span className="welcome-status-more">данные и демо доступны</span>
+        {ready === null ? (
+          <>
+            <span className="status-dot" data-tone="wait" aria-hidden="true" />
+            <span>Проверяю систему — LLM и Nextflow ещё не отвечают</span>
+          </>
+        ) : !ready.ok ? (
+          <>
+            <span className="status-dot" data-tone="error" aria-hidden="true" />
+            <span>Не удалось проверить систему: {ready.detail}</span>
+            <Button size="sm" variant="ghost" onClick={onRetryReady}>
+              Повторить проверку
+            </Button>
+          </>
+        ) : pilotError ? null : (
+          <>
+            {/* A ready system without data roots is a warning, not a green light. */}
+            <span
+              className="status-dot"
+              data-tone={dataRoots > 0 ? "run" : "wait"}
+              aria-hidden="true"
+            />
+            <span>
+              {dataRoots > 0
+                ? "Система готова: можно начинать"
+                : "Система готова, но каталоги данных не заданы"}
+            </span>
+            {dataRoots > 0 ? <span className="welcome-status-more">данные доступны</span> : null}
+          </>
+        )}
+        {pilotError ? (
+          <>
+            <span className="status-dot" data-tone="error" aria-hidden="true" />
+            <span>{pilotError}</span>
+            <Button size="sm" variant="ghost" onClick={onRetryPilot}>
+              Повторить
+            </Button>
+          </>
         ) : null}
       </div>
       <div className="welcome-foot">
@@ -180,7 +176,8 @@ function Welcome({
 export function App() {
   const state = useAppState();
   const [theme, setTheme] = useTheme();
-  const [view, setView] = useState<ShellView>("sessions");
+  // The rail destination lives in the store because it is a URL state.
+  const view = state.view;
   const [settings, setSettings] = useState(false);
   const [shortcuts, setShortcuts] = useState(false);
   const [sending, setSending] = useState(false);
@@ -194,6 +191,9 @@ export function App() {
   const [seedKey, setSeedKey] = useState(0);
   const [announcement, setAnnouncement] = useState("");
   const [confirmStop, setConfirmStop] = useState(false);
+  // The artifacts list is an overlay, never a permanent column next to the
+  // report. It stays closed when a different session is opened.
+  const [artifactsOpen, setArtifactsOpen] = useState(false);
   // Filled by Transcript while the log is mounted; the header chip calls it.
   const transcriptJump = useRef<(() => void) | null>(null);
 
@@ -203,6 +203,10 @@ export function App() {
   useEffect(() => {
     void actions.boot();
   }, []);
+
+  useEffect(() => {
+    setArtifactsOpen(false);
+  }, [state.currentId]);
 
   // The shell's background work runs behind a session and behind loopback
   // open mode; only the password card has nothing to refresh yet. Gating on
@@ -215,11 +219,26 @@ export function App() {
   // does not have /events/global yet.
   useEffect(() => {
     if (!unlocked) return;
-    const stop = streamGlobal(() => void actions.refreshInbox());
-    const timer = window.setInterval(() => void actions.refreshInbox(), 60_000);
+    // A burst of frames (a gate resolving across sessions) used to fire one
+    // inbox request per frame; throttle to one refresh per 500 ms and let the
+    // store's in-flight guard drop the duplicates.
+    let timer: number | null = null;
+    let last = 0;
+    const refresh = (): void => {
+      if (timer !== null) return;
+      const wait = Math.max(0, 500 - (Date.now() - last));
+      timer = window.setTimeout(() => {
+        timer = null;
+        last = Date.now();
+        void actions.refreshInbox();
+      }, wait);
+    };
+    const stop = streamGlobal(refresh, { onForbidden: expireSession });
+    const poll = window.setInterval(() => void actions.refreshInbox(), 60_000);
     return () => {
       stop();
-      window.clearInterval(timer);
+      window.clearInterval(poll);
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [unlocked]);
 
@@ -296,8 +315,8 @@ export function App() {
   }, [overlay, state.sidebarOpen]);
 
   const fold = useMemo(
-    () => state.fold ?? foldEvents(state.events, state.current?.pending),
-    [state.fold, state.events, state.current?.pending],
+    () => state.fold ?? foldEvents(state.events, state.current?.pending, state.current?.last_seq),
+    [state.fold, state.events, state.current?.pending, state.current?.last_seq],
   );
 
   // The mission strip's live phase phrase: stage + plan step count.
@@ -314,29 +333,13 @@ export function App() {
 
   const current = state.current;
   const status = current?.session.status ?? null;
-  const explore = isExploreSession(current?.session);
 
   // The open session's fact wins; the local toggle only seeds the next one.
-  // An Explore session runs its own `free` profile, so it has no toggle.
-  const activeHitl: HitlProfile | null = explore
-    ? null
-    : (current?.session.hitl_profile ?? hitlProfile);
+  const activeHitl: HitlProfile | null = current?.session.hitl_profile ?? hitlProfile;
 
   const changeHitl = (profile: HitlProfile) => {
     setHitlProfile(profile);
     if (state.currentId) void actions.setHitlProfile(profile);
-  };
-
-  // The Explore home starts research sessions: same store path, ecosystem mode.
-  const startExplore = async (input: ExploreStart): Promise<string | null> => {
-    const error = await actions.sendTask({
-      taskText: input.taskText,
-      dataDir: input.dataDir,
-      topicId: input.topicId,
-      agentMode: "explore",
-    });
-    if (!error) setView("sessions");
-    return error;
   };
 
   const resizer = useResizable({
@@ -347,8 +350,7 @@ export function App() {
   });
 
   const navigate = (next: ShellView) => {
-    setView(next);
-    actions.toggleSidebar(false);
+    actions.navigateView(next);
   };
 
   const send = async (input: ComposerInput): Promise<string | null> => {
@@ -367,7 +369,6 @@ export function App() {
           : await actions.sendTask(input);
       if (!error) {
         setSeed("");
-        setView("sessions");
       }
       return error;
     } finally {
@@ -465,6 +466,14 @@ export function App() {
         run: () => navigate("batch"),
       },
       {
+        id: "export",
+        group: "Перейти",
+        label: "Экспорт",
+        icon: "download",
+        hint: "G E",
+        run: () => navigate("export"),
+      },
+      {
         id: "pipelines",
         group: "Перейти",
         label: "Пайплайны",
@@ -486,7 +495,6 @@ export function App() {
         label: "Отчёт",
         icon: "report",
         run: () => {
-          setView("sessions");
           void actions.setTab("report");
         },
       },
@@ -496,7 +504,6 @@ export function App() {
         label: "Токены",
         icon: "cost",
         run: () => {
-          setView("sessions");
           void actions.setTab("cost");
         },
       },
@@ -534,13 +541,9 @@ export function App() {
     }
     // A conversation has no report: the command would open an empty inspector
     // (and ask the server for a 404). Tokens stay — they exist for a chat too.
-    // An Explore session always has its research report, so the command stays;
-    // it has no cost view (spec §4.2), so its tokens command would be a dead end.
-    const noReport = fold.analysis === false && !isExploreSession(state.current?.session);
-    return list.filter(
-      (command) => !(noReport && command.id === "report") && !(explore && command.id === "cost"),
-    );
-  }, [status, theme, fold.analysis, explore, navigate, stop, openSettings, openShortcuts]);
+    const noReport = fold.analysis === false;
+    return list.filter((command) => !(noReport && command.id === "report"));
+  }, [status, theme, fold.analysis, navigate, stop, openSettings, openShortcuts]);
 
   useHotkeys(
     {
@@ -558,6 +561,7 @@ export function App() {
       },
       "g b": () => navigate("batch"),
       "g p": () => navigate("pipelines"),
+      "g e": () => navigate("export"),
       "g k": () => navigate("skills"),
       "/": () => {
         navigate("sessions");
@@ -569,7 +573,7 @@ export function App() {
         void actions.refreshSessions();
       },
     },
-    !settings && !shortcuts && !state.paletteOpen && !confirmStop,
+    !settings && !shortcuts && !state.paletteOpen && !confirmStop && !artifactsOpen,
   );
 
   const title = current ? taskTitle(current.session.task_text, current.session.session_id) : null;
@@ -591,27 +595,30 @@ export function App() {
 
   // A conversation has the transcript and its token usage. A deep link or a
   // previous tab that points at a report of a chat moves back to the chat
-  // instead of showing an empty report. An Explore session has no run report
-  // either, but its "report" pane is the research report, so it stays.
+  // instead of showing an empty report.
   useEffect(() => {
     // Wait for the journal: an empty fold is "unknown", not "chat". A chat
     // with a deep-linked report tab is moved back once its events arrive.
     if (
       view === "sessions" &&
-      !explore &&
       fold.analysis === false &&
       state.events.length > 0 &&
       state.tab === "report"
     ) {
-      void actions.setTab("transcript");
+      void actions.setTab("transcript", { push: false });
     }
-  }, [explore, fold.analysis, state.events.length, state.tab, view]);
+  }, [fold.analysis, state.events.length, state.tab, view]);
 
   if (!state.booted) {
     return <div className="empty">Загружаю Loom…</div>;
   }
 
   const mode = authMode(state.auth);
+  // A fresh deployment has no account: the first card creates one instead of
+  // asking for a password nobody could have set yet.
+  if (mode === "setup") {
+    return <SetupView onSubmit={(input) => actions.setup(input)} />;
+  }
   if (mode !== "session") {
     return (
       <LoginView
@@ -623,10 +630,8 @@ export function App() {
     );
   }
 
-  // The composer stays mounted on every Explore pane too: the chat is the left
-  // column of the research workbench, never replaced by a pane.
   const composerVisible =
-    view === "sessions" && Boolean(state.currentId) && (state.tab === "transcript" || explore);
+    view === "sessions" && Boolean(state.currentId) && state.tab === "transcript";
 
   const composer = composerVisible ? (
     // A live drive (running/paused) mounts the Composer with its flow
@@ -650,25 +655,23 @@ export function App() {
         <InboxView
           items={state.inbox}
           loading={state.inboxLoading}
+          error={state.inboxError}
           onOpen={(id) => {
-            setView("sessions");
+            // Opening a session acknowledges every notice it produced: a
+            // session can have several finished jobs, and leaving N-1 rows
+            // behind is the accumulation this page exists to stop.
+            void actions.clearNotifications(id);
             void actions.openSession(id);
           }}
           onRefresh={() => void actions.refreshInbox()}
+          onDismiss={(notificationId) => void actions.dismissNotification(notificationId)}
+          onClearNotices={() => void actions.clearNotifications()}
+          onExport={() => navigate("export")}
         />
       );
     if (view === "batch")
       return <BatchView onOpen={(id) => (id ? void actions.openSession(id) : undefined)} />;
-    if (view === "explore")
-      return (
-        <ExploreHome
-          onStart={startExplore}
-          onOpenSession={(id) => {
-            setView("sessions");
-            void actions.openSession(id);
-          }}
-        />
-      );
+    if (view === "export") return <ExportView onRefresh={() => void actions.refreshSessions()} />;
     if (view === "pipelines") return <PipelinesView />;
     if (view === "skills") return <SkillsView />;
     if (!state.currentId)
@@ -679,12 +682,40 @@ export function App() {
           seed={seed}
           seedKey={seedKey}
           ready={state.ready}
+          pilotError={state.pilotError}
           dataRoots={state.pilot?.data_roots.length ?? 0}
           hitlProfile={hitlProfile}
           onHitl={changeHitl}
-          onExplore={() => navigate("explore")}
+          onPickExample={(text) => {
+            // Remount the composer with the example as its draft: it focuses
+            // the textarea, but nothing calls `send`.
+            setSeed(text);
+            setSeedKey((key) => key + 1);
+          }}
+          onRetryReady={() => void actions.refreshReady()}
+          onRetryPilot={() => void actions.refreshPilot()}
         />
       );
+    // A failed detail request must not turn into a blank draft session.
+    if (state.detailError && !current) {
+      return (
+        <div className="content">
+          <AsyncState
+            phase="error"
+            title={state.detailError}
+            description="Сессия не открылась. Повторите запрос или вернитесь к списку анализов."
+            onRetry={() => {
+              if (state.currentId) void actions.openSession(state.currentId);
+            }}
+            extraAction={
+              <Button variant="ghost" onClick={() => actions.resetSession()}>
+                Назад
+              </Button>
+            }
+          />
+        </div>
+      );
+    }
     if (state.loadingSession && !current) {
       return (
         <div className="content" aria-busy="true">
@@ -694,34 +725,34 @@ export function App() {
         </div>
       );
     }
-    if (explore)
-      return (
-        <div className="content">
-          <Transcript
-            state={state}
-            fold={fold}
-            busy={answering}
-            onApprove={(choice, content) => void answer("approve", { choice, content })}
-            onReject={(comment) => void answer("reject", { comment })}
-            onRetry={() => void actions.retrySession()}
-            onOpenReport={() => void actions.setTab("report")}
-            jumpRef={transcriptJump}
-          />
-        </div>
-      );
     switch (state.tab) {
       case "report":
         return (
-          <div className="content-wide split">
-            <ReportView state={state} onReload={() => void actions.loadReport()} />
-            <ArtifactsPanel sessionId={state.currentId} artifacts={state.artifacts} />
-          </div>
+          <ReportView
+            state={state}
+            onReload={() => void actions.loadReport()}
+            onOpenArtifacts={() => setArtifactsOpen(true)}
+          />
         );
       case "cost":
         return (
-          <div className="content-wide split">
+          <div className="content-wide">
+            <div className="artifacts-launch">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setArtifactsOpen(true)}
+                title="Открыть список артефактов сессии"
+              >
+                <Icon name="list" size={14} />
+                Артефакты{" "}
+                {artifactCountLabel(
+                  state.artifacts.filter((a) => a.exists).length,
+                  state.artifacts.length,
+                )}
+              </Button>
+            </div>
             <CostView cost={state.cost} />
-            <ArtifactsPanel sessionId={state.currentId} artifacts={state.artifacts} />
           </div>
         );
       default:
@@ -744,6 +775,7 @@ export function App() {
 
   return (
     <div className="app" style={{ "--loom-sidebar-w": `${state.sidebarWidth}px` } as CSSProperties}>
+      {/* biome-ignore lint/a11y/useValidAnchor: a skip link must be an anchor; the fragment is also the session route, so the click focuses the target instead of rewriting the hash. */}
       <a
         className="skip-link"
         href="#main-content"
@@ -766,7 +798,7 @@ export function App() {
         onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
         live={state.connected}
         onOpenSettings={openSettings}
-        inboxCount={state.inbox.length}
+        inboxCount={state.inbox.filter((item) => item.notification_id == null).length}
       />
       {overlay && state.sidebarOpen ? (
         <button
@@ -778,7 +810,6 @@ export function App() {
       ) : null}
       <Sidebar
         onOpen={(id) => {
-          setView("sessions");
           void actions.openSession(id);
         }}
         onNew={() => {
@@ -792,6 +823,7 @@ export function App() {
         onClose={() => actions.toggleSidebar(false)}
         onLoadMore={() => void actions.loadMoreSessions()}
         onClearFilters={() => actions.clearFilters()}
+        onRetrySessions={() => void actions.refreshSessions()}
         inert={overlay && !state.sidebarOpen}
       />
       {!overlay ? (
@@ -803,12 +835,20 @@ export function App() {
         />
       ) : null}
       <main className="main" id="main-content" tabIndex={-1}>
+        {state.streamAttempt > 0 && !state.connected && state.currentId ? (
+          <ConnectionBanner
+            attempt={state.streamAttempt}
+            stale={state.dataStale}
+            onRetry={() => actions.retryConnection()}
+          />
+        ) : null}
         <Header
           title={view === "sessions" ? title : null}
           status={view === "sessions" ? status : null}
           sessionId={view === "sessions" ? state.currentId : null}
           updatedAt={current?.session.updated_at ?? null}
           connected={state.connected}
+          streamAttempt={state.streamAttempt}
           tab={state.tab}
           onTab={(tab) => void actions.setTab(tab)}
           onToggleSidebar={() => actions.toggleSidebar()}
@@ -826,13 +866,12 @@ export function App() {
               : undefined
           }
           mode={current?.session.mode ?? null}
-          agentMode={current?.session.agent_mode ?? null}
           analysis={fold.analysis}
           cost={state.cost}
           phase={phase}
           pending={Boolean(fold.pending)}
         />
-        {fold.chain ? (
+        {view === "sessions" && fold.chain ? (
           <ChainBar
             label="План"
             meta={
@@ -843,21 +882,10 @@ export function App() {
             percent={fold.chain.percent}
           />
         ) : null}
-        {state.tab === "transcript" && state.currentId ? (
+        {view === "sessions" && state.tab === "transcript" && state.currentId ? (
           <SessionTimeline events={state.events} />
         ) : null}
-        {explore && state.currentId && state.tab !== "transcript" ? (
-          // Split research workbench (spec §4.2): the transcript and the
-          // composer stay on the left for every research pane; the pane is the
-          // right column. On narrow screens the pane stacks under the chat.
-          <div className="workbench workbench-research">
-            <div className="workbench-main">
-              <div className="main-body">{body()}</div>
-              {composer}
-            </div>
-            <ExploreSessionPanel state={state} tab={state.tab} />
-          </div>
-        ) : !explore && state.tab === "transcript" && state.currentId ? (
+        {view === "sessions" && state.tab === "transcript" && state.currentId ? (
           <div className="workbench">
             <div className="workbench-main">
               <div className="main-body">{body()}</div>
@@ -910,6 +938,12 @@ export function App() {
         />
       ) : null}
       <Toasts items={state.toasts} onDismiss={(id) => actions.dismissToast(id)} />
+      <ArtifactsDrawer
+        open={artifactsOpen}
+        onClose={() => setArtifactsOpen(false)}
+        sessionId={state.currentId}
+        artifacts={state.artifacts}
+      />
     </div>
   );
 }

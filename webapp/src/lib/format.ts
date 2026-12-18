@@ -2,6 +2,16 @@
 
 import type { InteractionType, SessionStatus } from "../api/types";
 
+// Intl formatters are expensive to construct and cheap to reuse; the transcript
+// calls these per row, so build them once at module load.
+const CLOCK = new Intl.DateTimeFormat("ru-RU", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+const TIME = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" });
+const DAY = new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "short" });
+
 export const STATUS_LABEL: Record<SessionStatus, string> = {
   pending: "в очереди",
   running: "выполняется",
@@ -59,22 +69,17 @@ export function formatRelative(iso: string | null | undefined, now = Date.now())
   if (delta < 60) return "сейчас";
   if (delta < 3600) return `${Math.floor(delta / 60)} мин`;
   if (delta < 86400) {
-    const date = new Date(time);
-    return date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+    return TIME.format(new Date(time));
   }
   if (delta < 7 * 86400) return `${Math.floor(delta / 86400)} дн`;
-  return new Date(time).toLocaleDateString("ru-RU", { day: "2-digit", month: "short" });
+  return DAY.format(new Date(time));
 }
 
 export function formatClock(iso: string | null | undefined): string {
   if (!iso) return "";
   const time = Date.parse(iso);
   if (Number.isNaN(time)) return "";
-  return new Date(time).toLocaleTimeString("ru-RU", {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+  return CLOCK.format(new Date(time));
 }
 
 export function formatDuration(seconds: number | null | undefined): string {

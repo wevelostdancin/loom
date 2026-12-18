@@ -1,7 +1,6 @@
 """Code execution for the Loom agent (tech-spec §2.3 step 4, §3).
 
-Ported from Biomni's agent/a1.py execute node and tool/support_tools.py
-(run_python_repl and its private matplotlib helpers — stdlib + matplotlib only).
+Ported from Biomni's agent/a1.py execute node.
 
 Markers: ``#!R`` → Rscript, ``#!BASH``/``#!CLI`` → bash, otherwise Python REPL.
 
@@ -11,16 +10,9 @@ Execution state (REPL namespace, captured plots) lives in per-session
 
 from __future__ import annotations
 
-import base64
-import io
-import threading
-import traceback
-from collections.abc import Callable
-from contextlib import redirect_stdout, suppress
+from contextlib import suppress
 from dataclasses import dataclass, field
-from io import StringIO
 from pathlib import Path
-from typing import Any
 
 from loom.core.sandbox import (
     SandboxedPython,
@@ -40,31 +32,10 @@ from loom.core.utils import (
 #: (never silent); the provider budget still decides what the model sees.
 MAX_OUTPUT_CHARS = 1_000_000
 
-#: Buffer slightly above the bound so the truncation note is never itself cut.
-#: An endless print loop must not grow the process until the OOM killer fires.
-_STDOUT_CAP_CHARS = MAX_OUTPUT_CHARS + 1_000
-
 _TOO_LONG_PREFIX = (
     f"The output is too long to be added to context. Here are the first "
     f"{MAX_OUTPUT_CHARS:,} characters; the source wrote more...\n"
 )
-
-#: Global lock serializing Python REPL executions (audit №2).
-#:
-#: stdout capture via ``redirect_stdout`` is process-global, so concurrent
-#: Python executions must be serialized. MVP compromise: Python executions
-#: from all sessions run one at a time; full stdout isolation requires a
-#: process-based executor (v1.0). The lock is acquired with a timeout so a
-#: hung timed-out execution never blocks the caller forever.
-_EXEC_LOCK = threading.Lock()
-
-#: Max seconds to wait for :data:`_EXEC_LOCK` before failing fast.
-_EXEC_LOCK_TIMEOUT_S = 30.0
-
-#: Context of the currently running Python execution. Safe as a module
-#: global because Python executions are serialized by :data:`_EXEC_LOCK`
-#: (matplotlib capture helpers route plots through it).
-_current_context: ExecutionContext | None = None
 
 
 class ExecutionContext:
@@ -150,12 +121,6 @@ class ExecutionContext:
                 "would lose every variable it holds, so nothing was restarted. Start a new "
                 "session for that environment, or run its python through bash with env=<name>"
             )
-        if not self.sandbox_policy.enabled:
-            return (
-                "the sandbox is disabled (LOOM_SANDBOX=0), so code runs in this process and "
-                f"cannot use the interpreter of {requested}; enable the sandbox, or run that "
-                "environment through bash with env=<name>"
-            )
         if target is not None and self.sandbox_policy.backend != "process":
             return (
                 f"the {self.sandbox_policy.backend} sandbox backend runs code in its own image, "
@@ -209,22 +174,6 @@ class ExecutionResult:
     error: str | None = None
 
 
-class _CappedStdout(StringIO):
-    """StringIO that silently drops output past a hard cap (OOM guard)."""
-
-    truncated = False
-
-    def write(self, text: str) -> int:
-        remaining = _STDOUT_CAP_CHARS - self.tell()
-        if remaining <= 0:
-            self.truncated = True
-            return len(text)
-        if len(text) > remaining:
-            self.truncated = True
-            text = text[:remaining]
-        return super().write(text)
-
-
 def run_python_repl(
     command: str, context: ExecutionContext | None = None, timeout_s: int = 600
 ) -> str:
@@ -234,10 +183,9 @@ def run_python_repl(
     executions within the same :class:`ExecutionContext`. Without a
     ``context`` a fresh one-shot context is used.
 
-    With the sandbox enabled (the default) the namespace lives in an isolated
-    child process; a timeout kills the worker and its process group. The legacy
-    in-process path is used only when ``LOOM_SANDBOX=0`` (explicit local
-    escape hatch); that path is serialized by a module-level lock.
+    The namespace always lives in an isolated child process (or the container
+    backend's image); a timeout kills the worker and its process group. There
+    is no in-process fallback.
 
     Args:
         command: Python source code to execute.
@@ -253,113 +201,17 @@ def run_python_repl(
         context = ExecutionContext()
     command = command.strip("`").strip()
 
-    if context.sandbox_policy.enabled:
-        try:
-            response = context.sandbox().run(command, timeout_s=timeout_s)
-        except SandboxStartError as exc:
-            return f"Error: sandbox unavailable: {exc}"
-        if response.timed_out:
-            context.poisoned = True
-        if response.plots:
-            for plot in response.plots:
-                if plot not in context.plots:
-                    context.plots.append(plot)
-        return response.output
-
-    if not _EXEC_LOCK.acquire(timeout=_EXEC_LOCK_TIMEOUT_S):
-        return (
-            "Error: another Python execution is still running "
-            "(a previous execution timed out or is in progress)"
-        )
     try:
-        mystdout = _CappedStdout()
-        global _current_context
-        _current_context = context
-        try:
-            with redirect_stdout(mystdout):
-                # Apply matplotlib monkey patches before execution
-                _apply_matplotlib_patches()
-                exec(command, context.namespace)
-            output = mystdout.getvalue()
-        except Exception as e:
-            # Keep what was printed before the failure and add a traceback:
-            # the self-correction loop is the product, and a bare error string
-            # leaves the model guessing.
-            output = f"Error: {e!r}\n{traceback.format_exc(limit=5)}\n{mystdout.getvalue()}"
-        finally:
-            _current_context = None
-    finally:
-        _EXEC_LOCK.release()
-    if mystdout.truncated:
-        output += "\n[stdout truncated: the execution produced too much output]"
-    return output
-
-
-def _capture_matplotlib_plots() -> None:
-    """Capture any matplotlib plots generated during execution as base64 PNG.
-
-    Plots land in the context of the running execution
-    (:data:`_current_context` — valid because Python executions are
-    serialized by :data:`_EXEC_LOCK`).
-    """
-    context = _current_context
-    if context is None:
-        return
-    try:
-        import matplotlib.pyplot as plt
-
-        if plt.get_fignums():
-            for fig_num in plt.get_fignums():
-                fig = plt.figure(fig_num)
-
-                buffer = io.BytesIO()
-                fig.savefig(buffer, format="png", dpi=150, bbox_inches="tight")
-                buffer.seek(0)
-
-                image_data = base64.b64encode(buffer.getvalue()).decode("utf-8")
-                plot_data = f"data:image/png;base64,{image_data}"
-
-                if plot_data not in context.plots:
-                    context.plots.append(plot_data)
-
-                plt.close(fig)
-    except ImportError:
-        # matplotlib not available
-        pass
-    except Exception as e:
-        print(f"Warning: Could not capture matplotlib plots: {e}")
-
-
-def _apply_matplotlib_patches() -> None:
-    """Monkey-patch matplotlib show/savefig to automatically capture plots."""
-    try:
-        import matplotlib.pyplot as plt
-
-        if hasattr(plt, "_loom_patched"):
-            return
-
-        original_show = plt.show
-        original_savefig = plt.savefig
-
-        def show_with_capture(*args: Any, **kwargs: Any) -> Any:
-            _capture_matplotlib_plots()
-            print("Plot generated and displayed")
-            return original_show(*args, **kwargs)
-
-        def savefig_with_capture(*args: Any, **kwargs: Any) -> Any:
-            filename = args[0] if args else kwargs.get("fname", "unknown")
-            result = original_savefig(*args, **kwargs)
-            _capture_matplotlib_plots()
-            print(f"Plot saved to: {filename}")
-            return result
-
-        plt.show = show_with_capture
-        plt.savefig = savefig_with_capture
-        plt._loom_patched = True
-    except ImportError:
-        pass
-    except Exception as e:
-        print(f"Warning: Could not apply matplotlib patches: {e}")
+        response = context.sandbox().run(command, timeout_s=timeout_s)
+    except SandboxStartError as exc:
+        return f"Error: sandbox unavailable: {exc}"
+    if response.timed_out:
+        context.poisoned = True
+    if response.plots:
+        for plot in response.plots:
+            if plot not in context.plots:
+                context.plots.append(plot)
+    return response.output
 
 
 def _is_error(result: str) -> bool:
@@ -378,9 +230,8 @@ def execute(
     Args:
         code: Source code, optionally prefixed with a language marker.
         timeout_s: Execution timeout in seconds. For bash/R this is a real
-            subprocess timeout (the process is killed); for Python it bounds
-            the wait, while the timed-out thread keeps running in the
-            background (see :func:`run_with_timeout`).
+            subprocess timeout (the process is killed); for Python the worker
+            and its process group are killed on timeout.
         context: Python execution context (namespace + plots); ``None`` → a
             new one-shot context. Bash/R executions are subprocess-based and
             ignore the context.
@@ -402,7 +253,7 @@ def execute(
         result = run_r_code(
             r_code,
             timeout_s=timeout_s,
-            policy=context.sandbox_policy if context is not None else None,
+            policy=context.sandbox_policy,
         )
         plots: list[str] = []
     elif language == "bash":
@@ -410,13 +261,11 @@ def execute(
         result = run_bash_script(
             bash_code,
             timeout_s=timeout_s,
-            policy=context.sandbox_policy if context is not None else None,
+            policy=context.sandbox_policy,
         )
         plots = []
     else:
-        if context is None:
-            context = ExecutionContext()
-        elif context.poisoned:
+        if context.poisoned:
             # A previous execution in this context timed out; its thread may
             # still be mutating the namespace — start clean (audit №2).
             context.reset()
@@ -441,41 +290,3 @@ def execute(
         # persistent context is owned by the caller and closed explicitly.
         context.close()
     return ExecutionResult(output=output, plots=plots, exit_code=exit_code, error=error)
-
-
-def make_execute_fn(
-    session_id: str,
-    contexts: dict[str, ExecutionContext] | None = None,
-    *,
-    sandbox_policy: SandboxPolicy | None = None,
-) -> Callable[[str, int], ExecutionResult]:
-    """Build a per-session ``execute_fn`` with an isolated execution context.
-
-    The returned callable keeps the graph signature ``(code, timeout_s) ->
-    ExecutionResult`` while every session gets its own
-    :class:`ExecutionContext` (namespace + plots), stored in ``contexts``
-    under ``session_id`` when provided (audit №2: no cross-session leaks).
-
-    Args:
-        session_id: Session identifier (key in ``contexts``).
-        contexts: Optional shared ``session_id → ExecutionContext`` registry
-            owned by the caller (e.g. ``SessionRunnerService``), which can
-            drop entries on terminal session status.
-
-    Returns:
-        An ``(code, timeout_s) -> ExecutionResult`` callable.
-
-    """
-
-    def _execute(code: str, timeout_s: int = 600) -> ExecutionResult:
-        if contexts is None:
-            context = ExecutionContext(sandbox_policy=sandbox_policy)
-        else:
-            context = contexts.setdefault(
-                session_id, ExecutionContext(sandbox_policy=sandbox_policy)
-            )
-            if sandbox_policy is not None:
-                context.set_sandbox_policy(sandbox_policy)
-        return execute(code, timeout_s=timeout_s, context=context)
-
-    return _execute

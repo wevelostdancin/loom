@@ -251,7 +251,6 @@ def test_explicit_run_refuses_a_draft_at_the_runner_boundary(tmp_path: Path) -> 
     config = LoomConfig(
         db_path=str(tmp_path / "loom.db"),
         registry_path=str(tmp_path),
-        explore_requires_pipeline_approval=False,
     )
     store = SessionStore(config.db_path)
     try:
@@ -274,7 +273,6 @@ def test_runner_reloads_the_registry_on_each_context_load(tmp_path: Path) -> Non
     config = LoomConfig(
         db_path=str(tmp_path / "loom.db"),
         registry_path=str(tmp_path),
-        explore_requires_pipeline_approval=False,
     )
     store = SessionStore(config.db_path)
     try:
@@ -288,7 +286,7 @@ def test_runner_reloads_the_registry_on_each_context_load(tmp_path: Path) -> Non
         _, before, _, _ = service._load_context("reload-session", analysis)
         assert before is not None and before.selector_visible is False
 
-        promote_pipeline(tmp_path, "fastqc")
+        promote_pipeline(tmp_path, "fastqc", acknowledge_unverified=True)
 
         _, after, _, registry = service._load_context("reload-session", analysis)
         assert after is not None and after.selector_visible is True
@@ -305,7 +303,9 @@ def test_promote_is_the_only_step_that_puts_a_pipeline_in_front_of_the_selector(
         promote_pipeline(tmp_path, "rnaseq")
 
     approve_pipeline(tmp_path, "rnaseq")
-    spec = promote_pipeline(tmp_path, "rnaseq")
+    with pytest.raises(ValueError, match="not production-ready"):
+        promote_pipeline(tmp_path, "rnaseq")
+    spec = promote_pipeline(tmp_path, "rnaseq", acknowledge_unverified=True)
 
     assert spec.tier == "core"
     assert RegistryIndex(tmp_path).entries()[0].name == "rnaseq"

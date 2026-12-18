@@ -11,7 +11,7 @@ import dataclasses
 import json
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -68,6 +68,7 @@ from loom.server.runner_common import (
     _runtime_of,
     logger,
 )
+from loom.store.store import TERMINAL_STATUSES
 
 #: The gates an unanswered timeout may close. Only these two have a rejection
 #: the model can work around -- a denied effect, a declined question. Every
@@ -204,7 +205,14 @@ class OrchestrationMixin(_RunnerBase):
                     },
                 )
             self._resolve_gate(session_id, "approve")
-            self.store.update_status(session_id, "running")
+            # Durable claim (B4/B5): a cancel or a second concurrent approve
+            # may have moved the row since _require_waiting_hitl read it. Only
+            # the CAS winner is allowed to start a drive.
+            if not self.store.transition_status(session_id, "running", expected="waiting_hitl"):
+                raise ValueError(
+                    f"session {session_id} is no longer waiting_hitl: the gate was"
+                    " already resolved or the session was cancelled"
+                )
             payload = dict(content or {})
             # The deterministic driver records which gate the operator approved
             # in its own durable state; the agent loop ignores the marker.
@@ -225,7 +233,7 @@ class OrchestrationMixin(_RunnerBase):
             mode = _MODE_START if type in pre_drive else _MODE_RESUME
             self._submit(session_id, mode, approve_content=payload)
 
-    def continue_session(self, session_id: str, text: str) -> None:
+    def continue_session(self, session_id: str, text: str, *, operator: bool = True) -> None:
         """Append a user turn to a finished agent session and drive it again.
 
         The durable transcript is the conversation: a follow-up is one USER row,
@@ -277,8 +285,22 @@ class OrchestrationMixin(_RunnerBase):
             if stored.get("disk") is not None:
                 payload["disk"] = stored["disk"]
             self.store.set_fact(session_id, "agent_state", payload)
-            self.store.update_status(session_id, "running")
+            # A follow-up is a NEW turn on a finished session, not a transition
+            # of the old lifecycle: update_status keeps terminal statuses sticky
+            # (B1/B6), so the restart goes through the explicit CAS instead.
+            restarted = self.store.restart_status(session_id)
+            if restarted != "running":
+                raise ValueError(f"session {session_id} is {restarted!r}: it cannot be restarted")
             self._cancelled.discard(session_id)
+            # Publish BEFORE the drive starts: a fast drive can publish `done`
+            # in the same instant, and the client stops its stream on `done`.
+            # A user turn published after it would be invisible until reload.
+            # Internal continuations (goal rounds, job wakes) are not operator
+            # messages and must not render as one.
+            if operator:
+                self.events.publish(
+                    session_id, "user_message", {"text": message, "source": "operator"}
+                )
             self._submit(session_id, _MODE_RESUME)
 
     #: How long a tools.* call waits for a human. Deliberately below the default
@@ -293,8 +315,13 @@ class OrchestrationMixin(_RunnerBase):
         without this, a second tab keeps showing "waiting for me" until the
         session reaches done/error or the fallback poll fires.
         """
-        self.store.clear_pending(session_id)
-        self.events.publish(session_id, "hitl_resolved", {"decision": decision})
+        # The row is taken in one transaction: the event announces exactly the
+        # gate this call removed, never one a concurrent writer just created.
+        pending = self.store.take_pending(session_id)
+        # Rewind/cancel also call this helper when nothing was pending; an
+        # empty hitl_resolved would be journal noise, not a decision.
+        if pending is not None:
+            self.events.publish(session_id, "hitl_resolved", {"decision": decision})
 
     def reject(self, session_id: str, type: str, comment: str) -> None:
         """Reject the pending step: comment → HumanMessage → previous stage (§4).
@@ -324,7 +351,11 @@ class OrchestrationMixin(_RunnerBase):
                 stored.update({"decision": "reject", "comment": comment})
                 self.store.set_fact(session_id, "effect_approval", stored)
                 self._resolve_gate(session_id, "reject")
-                self.store.update_status(session_id, "running")
+                # Symmetric with approve (B4/B5): only the CAS winner drives;
+                # a cancel landing while the gate was being resolved must not
+                # leave a phantom drive on a cancelled session.
+                if not self.store.transition_status(session_id, "running", expected="waiting_hitl"):
+                    return
                 self._submit(session_id, _MODE_START)
                 return
             if type == "agent_question" and pending is not None:
@@ -344,11 +375,12 @@ class OrchestrationMixin(_RunnerBase):
                         "comment": comment,
                     },
                 )
-                self.store.clear_pending(session_id)
-                self.store.update_status(session_id, "running")
+                self._resolve_gate(session_id, "reject")
+                if not self.store.transition_status(session_id, "running", expected="waiting_hitl"):
+                    return
                 self._submit(session_id, _MODE_START)
                 return
-            self.store.clear_pending(session_id)
+            self._resolve_gate(session_id, "reject")
             if type == "agent_step":
                 # A pre-drive pause has no plan to resume: rejecting it is a
                 # refusal, not a trip through a removed runtime.
@@ -364,7 +396,8 @@ class OrchestrationMixin(_RunnerBase):
                     ),
                 )
                 return
-            self.store.update_status(session_id, "running")
+            if not self.store.transition_status(session_id, "running", expected="waiting_hitl"):
+                return
             self._submit(session_id, _MODE_REJECT, reject_comment=comment)
 
     def expire_stale_pending(self, now: float | None = None) -> list[tuple[str, str]]:
@@ -509,6 +542,10 @@ class OrchestrationMixin(_RunnerBase):
         status = str(session.get("status") or "")
         if status not in STEERABLE_STATUSES:
             raise ValueError(f"session {session_id} is {status!r}: it cannot take messages")
+        # Publish BEFORE the queue append, exactly like a follow-up turn: a
+        # drive that drains the message and finishes in the same instant must
+        # not publish `done` ahead of the operator's own turn.
+        self.events.publish(session_id, "user_message", {"text": message, "source": "operator"})
         # One serialized store transaction (C2): the read-modify-write of the
         # queue cannot lose a message to a concurrent append or drain — not
         # even across processes (a split api/worker deploy).
@@ -608,10 +645,14 @@ class OrchestrationMixin(_RunnerBase):
         if stored.get("disk") is not None:
             payload["disk"] = stored["disk"]
         self.store.set_fact(session_id, "agent_state", payload)
-        self.store.clear_pending(session_id)
-        self._cancelled.discard(session_id)
-        self.store.update_status(session_id, "running")
-        self._submit(session_id, _MODE_RESUME)
+        with self._session_lock(session_id):
+            self._resolve_gate(session_id, "rewind")
+            self._cancelled.discard(session_id)
+            if status in TERMINAL_STATUSES:
+                self.store.restart_status(session_id)
+            else:
+                self.store.update_status(session_id, "running")
+            self._submit(session_id, _MODE_RESUME)
         return "running"
 
     # -- open-run HITL routes (spec section 4.10) --------------------------------
@@ -626,15 +667,41 @@ class OrchestrationMixin(_RunnerBase):
             Session ids that were resumed.
 
         """
+        return self._redrive_running(
+            str(session["session_id"]) for session in self.store.list_sessions(status="running")
+        )
+
+    def sweep_stalled_sessions(self) -> list[str]:
+        """Re-drive ``running`` sessions whose execution lease lapsed (P1-2).
+
+        The startup recovery above runs once, immediately after a restart, and a
+        process that was killed leaves its lease live for EXECUTION_LEASE_TTL_S:
+        that single pass is refused and, without a retry, the session stays
+        ``running`` forever -- no terminal status, a permanently occupied
+        concurrency slot and a blocked delete. This is the retry: it only sees
+        sessions with no lease or an expired one, so a live foreign owner is never
+        touched (the store query excludes it before any claim is attempted).
+
+        Returns:
+            Session ids that were resumed.
+
+        """
+        return self._redrive_running(self.store.sessions_with_lapsed_lease())
+
+    def _redrive_running(self, session_ids: Iterable[str]) -> list[str]:
+        """Submit a resume drive for each id; shared by startup and the sweep.
+
+        A session this process is already driving is skipped: a second concurrent
+        drive of the same thread_id would race on the checkpoint (§13.1 resume is
+        for restarts only). A submit that cannot start fails the session, exactly
+        like the startup recovery always did.
+        """
         resumed: list[str] = []
-        for session in self.store.list_sessions(status="running"):
-            session_id = session["session_id"]
+        for session_id in session_ids:
             future = self._futures.get(session_id)
             if future is not None and not future.done():
                 # Already executing in THIS process (e.g. the FastAPI startup
-                # hook fires while a just-submitted run is still in flight) —
-                # a second concurrent drive of the same thread_id would race
-                # on the checkpoint (§13.1 resume is for restarts only).
+                # hook fires while a just-submitted run is still in flight).
                 continue
             try:
                 self._submit(session_id, _MODE_RESUME)
@@ -815,8 +882,11 @@ class OrchestrationMixin(_RunnerBase):
             stored = {}
         if not isinstance(stored, dict) or stored.get("run_id") != run_id:
             return
-        self.store.clear_pending(session_id)
-        self.store.update_status(session_id, "running")
+        self._resolve_gate(session_id, "resume")
+        # The run may have been cancelled between the status read above and
+        # here: do not revive it, and do not start a drive for a dead session.
+        if not self.store.transition_status(session_id, "running", expected="waiting_hitl"):
+            return
         self._submit(session_id, _MODE_RESUME)
 
     def cancel_session(self, session_id: str) -> str:
@@ -832,7 +902,7 @@ class OrchestrationMixin(_RunnerBase):
 
         Returns:
             The resulting status: ``"cancelled"``, or the already-terminal
-            status (``done``/``failed``/``cancelled``) — a no-op then.
+            status (TERMINAL_STATUSES: ``done``/``failed``/``cancelled``/``refused``) — a no-op then.
 
         Raises:
             ValueError: Unknown session.
@@ -842,7 +912,10 @@ class OrchestrationMixin(_RunnerBase):
         if session is None:
             raise ValueError(f"unknown session: {session_id}")
         status = session["status"]
-        if status in {"done", "failed", "cancelled"}:
+        if status in TERMINAL_STATUSES:
+            # done/failed/cancelled/refused: a late cancel never rewrites a
+            # terminal status (refused used to be missing from this set, so a
+            # refusal was silently relabelled "cancelled").
             return status
         run_id = self._active_run_ids.get(session_id)
         if run_id is not None:
@@ -876,7 +949,12 @@ class OrchestrationMixin(_RunnerBase):
         if future is not None and not future.done():
             self._cancelled.add(session_id)
         self.store.remove(session_id)  # no-op when not queued
-        self.store.clear_pending(session_id)
+        # No session lock here on purpose: the drive holds that lock for its
+        # whole run, and a cancel must not wait for the run to end (it would
+        # also lose the cancellation bookkeeping to the drain's _finish).
+        # take_pending and cancel_if_active are each atomic in the store, so
+        # the resolve stays correct against concurrent writers without it.
+        self._resolve_gate(session_id, "cancel")
         # The conditional update (M3): a session that finished while this
         # cancel ran keeps its terminal status instead of being regressed.
         return self.store.cancel_if_active(session_id)
@@ -980,13 +1058,7 @@ class OrchestrationMixin(_RunnerBase):
         self.store.set_fact(session_id, "agent_state", stored)
 
     def _stop_session(self, session_id: str, status: str) -> None:
-        """Record the §8.4 summary and write the status the drive stops at.
-
-        Every stop of a drive -- terminal (done/failed/cancelled/refused) or
-        parked for a human (waiting_hitl/paused) -- goes through here, so the
-        closing summary can never be kept by one path and lost by another.
-        """
-        self._record_attachment_summary(session_id)
+        """Write the status the drive stops at."""
         self.store.update_status(session_id, status)
 
     def _pause_for_runtime(self, session_id: str) -> None:
@@ -1204,7 +1276,7 @@ class OrchestrationMixin(_RunnerBase):
                 return
             message = _job_wake_message(job)
             if str(session.get("status") or "") in {"done", "failed", "refused"}:
-                self.continue_session(session_id, message)
+                self.continue_session(session_id, message, operator=False)
                 return
             self._park_wake(session_id, message)
         except Exception:
@@ -1233,7 +1305,7 @@ class OrchestrationMixin(_RunnerBase):
         if not pending:
             return False
         self.store.set_fact(session_id, "job_wake", {"pending": pending[1:]})
-        self.continue_session(session_id, pending[0])
+        self.continue_session(session_id, pending[0], operator=False)
         return True
 
     def _maybe_drive_goal(self, session_id: str) -> None:
@@ -1264,7 +1336,7 @@ class OrchestrationMixin(_RunnerBase):
             goal = take_round(self.store, session_id)
             if goal is None:
                 return
-            self.continue_session(session_id, drive_message(goal))
+            self.continue_session(session_id, drive_message(goal), operator=False)
         except Exception:
             logger.debug("session %s: goal round was not continued", session_id, exc_info=True)
 
@@ -1330,9 +1402,10 @@ class OrchestrationMixin(_RunnerBase):
 
         The graph can also abort because the session was cancelled while it
         was still running LLM nodes: a cancel is a terminal status of its
-        own, never an "error".
+        own, never an "error". The check is durable (B2): a cancel issued by
+        another server/worker has no process-local ``_cancelled`` entry here.
         """
-        if session_id in self._cancelled:
+        if self._is_cancelled(session_id):
             self.events.publish(session_id, "done", {"status": "cancelled"})
             self._stop_session(session_id, "cancelled")
             self._cleanup_session(session_id)
@@ -1343,6 +1416,13 @@ class OrchestrationMixin(_RunnerBase):
             self._refuse(session_id, exc.decision)
             return
         logger.exception("session %s: session drive failed", session_id)
+        # Recheck immediately before the terminal write (B7): publishing the
+        # error and logging are slow enough for another process to cancel.
+        if self._is_cancelled(session_id):
+            self.events.publish(session_id, "done", {"status": "cancelled"})
+            self._stop_session(session_id, "cancelled")
+            self._cleanup_session(session_id)
+            return
         # Publish BEFORE the terminal status: the SSE stream stops on the
         # status, so the terminal event must already be in the store (§8).
         self.events.publish(session_id, "error", {"error": str(exc)})
@@ -1419,9 +1499,7 @@ class OrchestrationMixin(_RunnerBase):
     def _accepted_without_exit_code(self, session_id: str) -> list[tuple[str, str | None]]:
         """(run_id, actor) of every accepted run; the actor comes from its event."""
         actors: dict[str, str] = {}
-        for event in self.store.get_events(session_id):
-            if event["kind"] != "run_accepted_without_exit_code":
-                continue
+        for event in self.store.events_of_kinds(session_id, ("run_accepted_without_exit_code",)):
             try:
                 payload = json.loads(event["payload"])
             except (TypeError, json.JSONDecodeError):
@@ -1444,9 +1522,7 @@ class OrchestrationMixin(_RunnerBase):
         not duplicate it for the same run.
         """
         published: set[str] = set()
-        for event in self.store.get_events(session_id):
-            if event["kind"] != "warning":
-                continue
+        for event in self.store.events_of_kinds(session_id, ("warning",)):
             try:
                 payload = json.loads(event["payload"])
             except (TypeError, json.JSONDecodeError):
@@ -1487,13 +1563,27 @@ class OrchestrationMixin(_RunnerBase):
         exit code must be explicitly accepted, and both the crate and the
         report must exist.
         """
-        cancelled = session_id in self._cancelled
-        self._cleanup_session(session_id)
-        if cancelled:
-            # WP7 (§9.1): the session was cancelled while the drive was still
-            # draining — the terminal status stays cancelled (§11).
-            self.events.publish(session_id, "done", {"status": "cancelled"})
-            self.store.update_status(session_id, "cancelled")
+
+        def terminal(status: str, kind: str, payload: dict) -> None:
+            """Publish, CAS the terminal status, then release in-memory state.
+
+            The durable status is re-read at the terminal point (B2/B3/B7):
+            a cancel from another process need not touch our ``_cancelled``
+            set, and one that lands during provenance finalization would
+            otherwise be overwritten by a stale ``done``/``failed`` write.
+            Cleanup stays here, after finalization, so a cancel still sees a
+            live future and can record its intent.
+            """
+            if self._is_cancelled(session_id):
+                status, kind, payload = "cancelled", "done", {"status": "cancelled"}
+            self.events.publish(session_id, kind, payload)
+            self.store.update_status(session_id, status)
+            self._cleanup_session(session_id)
+
+        if self._is_cancelled(session_id):
+            # WP7 (§9.1): cancelled while the drive was still draining — keep
+            # that terminal status, never spend time finalizing a dead run.
+            terminal("cancelled", "done", {"status": "cancelled"})
             return
         selected_pipeline = values.get("pipeline")
         if selected_pipeline:
@@ -1511,8 +1601,7 @@ class OrchestrationMixin(_RunnerBase):
         provenance = self._finalize_provenance(session_id, values, context)
         if failed_run:
             # Publish BEFORE the terminal status (see _execute error path, §8).
-            self.events.publish(session_id, "error", {"exit_code": exit_code})
-            self.store.update_status(session_id, "failed")
+            terminal("failed", "error", {"exit_code": exit_code})
             return
         unverified = self._done_gate(session_id)
         if unverified is None:
@@ -1520,23 +1609,21 @@ class OrchestrationMixin(_RunnerBase):
         if unverified is not None:
             # Done needs proof: the ledger, not the graph text, decides whether
             # every analysis run is terminal, verified and has an exit code.
-            self.events.publish(
-                session_id,
+            terminal(
+                "failed",
                 "error",
                 {"code": "unverified_run", "error": unverified},
             )
-            self.store.update_status(session_id, "failed")
             return
         plan_status = run_result.get("plan_status")
         if plan_status in {"failed", "interrupted", "cancelled"}:
             # The ledger's own projection of the plan lineage. A failed optional
             # step projects as succeeded_with_warnings and is not blocked here.
-            self.events.publish(
-                session_id,
+            terminal(
+                "failed",
                 "error",
                 {"code": "plan_failed", "error": f"the plan is {plan_status}"},
             )
-            self.store.update_status(session_id, "failed")
             return
         # The ruled evidence contract applies to the planned path exactly like
         # the agent path: a verified success without its trace, or a plan
@@ -1552,39 +1639,35 @@ class OrchestrationMixin(_RunnerBase):
             )
         missing = facts.missing_evidence()
         if missing:
-            self.events.publish(
-                session_id,
+            terminal(
+                "failed",
                 "error",
                 {
                     "code": "provenance_failed",
                     "error": "incomplete analysis evidence: " + "; ".join(missing),
                 },
             )
-            self.store.update_status(session_id, "failed")
             return
         blocker = facts.done_blocker()
         if blocker is not None:
-            self.events.publish(
-                session_id,
+            terminal(
+                "failed",
                 "error",
                 {"code": "unverified_run", "error": blocker},
             )
-            self.store.update_status(session_id, "failed")
             return
         if not self._provenance_artifacts(provenance):
             # A successful pipeline without its audit trail is not a
             # verifiable success. Mark it failed rather than serving done
             # with a missing report.
-            self.events.publish(
-                session_id,
+            terminal(
+                "failed",
                 "error",
                 {
                     "code": "provenance_failed",
                     "error": "provenance finalization failed; report unavailable",
                 },
             )
-            self.store.update_status(session_id, "failed")
             return
         self._publish_accept_warnings(session_id)
-        self.events.publish(session_id, "done", {"status": "done"})
-        self.store.update_status(session_id, "done")
+        terminal("done", "done", {"status": "done"})

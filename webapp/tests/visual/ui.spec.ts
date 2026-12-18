@@ -9,16 +9,18 @@
  * Time is frozen before the app loads: relative labels ("3 дн") come from
  * `Date.now()` and would otherwise rotate the baselines on their own.
  *
- * Axe results are a baseline too — known violations are debt this suite keeps
- * visible, and any new rule, node count or target fails the run. After an
- * intended fix, `npm run test:visual:update` rewrites both baselines; review the
- * diff of the `a11y-*.txt` files in that change, not just the PNGs.
+ * The axe result is asserted inline (`toEqual("")`), not as a snapshot: CI
+ * runs this suite with `--ignore-snapshots` so platform-specific PNGs do not
+ * gate, and that flag would also turn an axe snapshot into a no-op. An intended
+ * fix therefore needs no baseline update for accessibility; a new violation
+ * fails the run in every mode. The per-scene violation list is still attached
+ * as `axe-<scene>.json` for review.
  */
 
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
 
-import { DONE_ID, EXPLORE_ID, WAIT_ID, stubApi } from "./support/api";
+import { DONE_ID, WAIT_ID, stubApi } from "./support/api";
 
 interface Scene {
   name: string;
@@ -29,8 +31,6 @@ interface Scene {
   click?: string; // rail button (by aria-label) opened on top of the shell
   theme?: "dark" | "light";
   authenticated?: boolean;
-  /** Adds the Explore session: its research panes are part of the screen. */
-  explore?: boolean;
 }
 
 /** Matches the fixtures: they are dated three days before this instant. */
@@ -58,18 +58,6 @@ const SCENES: Scene[] = [
   scene("batch", ".main-body", "batch-7f21", { nav: "Партии" }),
   scene("pipelines", ".main-body", "rnaseq-de", { nav: "Пайплайны" }),
   scene("skills", ".sv", "fastq-qc", { nav: "Скиллы" }),
-  // The Explore ecosystem (spec §4): its home and the research panes.
-  scene("explore-home", ".eh", "Какие гены отвечают за солевой стресс риса?", {
-    nav: "Исследования",
-  }),
-  scene("explore-corpus", ".esp", "PMID 37123456", {
-    hash: hash("corpus", EXPLORE_ID),
-    explore: true,
-  }),
-  scene("explore-report", ".esp-report", "Вопрос", {
-    hash: hash("report", EXPLORE_ID),
-    explore: true,
-  }),
   scene("settings", '[role="dialog"]', "Внешний вид", {
     hash: hash("transcript"),
     click: "Настройки",
@@ -104,7 +92,6 @@ for (const item of SCENES) {
     await page.clock.setFixedTime(FROZEN_NOW);
     const { unhandled } = await stubApi(page, {
       authenticated: item.authenticated ?? true,
-      explore: item.explore,
     });
     if (item.theme) {
       await page.addInitScript(
@@ -131,7 +118,11 @@ for (const item of SCENES) {
     await expect(pane.getByText(item.marker, { exact: false }).first()).toBeVisible();
     expect((await pane.innerText()).length, `${item.scope} rendered content`).toBeGreaterThan(60);
     expect(await page.locator(".toasts").count(), "no toasts on screen").toBe(0);
-    expect(await audit(page, item.name)).toMatchSnapshot(`a11y-${item.name}.txt`);
+    // Inline, never a snapshot: CI runs this suite with `--ignore-snapshots`
+    // (the PNG baselines are platform-specific), and that flag turns every
+    // `toMatchSnapshot` into a no-op — an axe baseline would silently stop
+    // gating. `audit()` returns one line per violation, so "" means clean.
+    expect(await audit(page, item.name), `axe violations on ${item.name}`).toEqual("");
     await expect(page).toHaveScreenshot(`${item.name}.png`, { fullPage: true });
   });
 }

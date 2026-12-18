@@ -16,7 +16,6 @@ new route cannot silently go undocumented.
 - [Authentication endpoints](#authentication-endpoints)
 - [Pipeline registry](#pipeline-registry)
 - [Sessions](#sessions)
-- [Research corpus and topics](#research-corpus-and-topics)
 - [Session evidence](#session-evidence)
 - [Batches](#batches)
 - [Pilot operations](#pilot-operations)
@@ -35,9 +34,10 @@ Three transports are accepted, with identical permissions:
 | Password session | `loom_login=<expires>.<signature>` (HttpOnly, SameSite=Lax) | the browser SPA after a username/password login |
 | Launch-link session | `loom_session=<opaque>` (HttpOnly, SameSite=Strict) | a `/#token=…` launch link, exchanged once via `POST /auth/session` |
 
-`GET /health` and `GET /ready` are always open, and so are the login routes (`/auth/me`,
-`/auth/login`, `/auth/session`, `/auth/logout`) and — in a password-only deployment, i.e. without
-`LOOM_API_TOKEN` — the interactive docs (`/docs`, `/redoc`, `/openapi.json`). Every other API route
+`GET /health` and `GET /ready` are always open, and so are the authentication routes (`/auth/me`,
+`/auth/login`, `/auth/setup`, `/auth/password`, `/auth/session`, `/auth/logout`) and — in a
+password-only deployment, i.e. without `LOOM_API_TOKEN` — the interactive docs (`/docs`, `/redoc`,
+`/openapi.json`). Every other API route
 requires one of the transports when a credential is configured
 (`LOOM_API_TOKEN` and/or `~/.loom/auth.json`); a missing or wrong credential returns `401` — unless the
 caller is loopback, which never needs one (next paragraph). The static shell of the web UI is served
@@ -54,9 +54,13 @@ requirement, but one that does not — a bare TLS/TCP forwarder, or nginx withou
 get open mode and skip the credential check. Do not deploy Loom behind such a proxy unless it forwards
 the client address or authenticates the caller itself.
 
-**Password login.** Set the password once with `loom set-password` (it writes `~/.loom/auth.json`, an
-scrypt hash, mode 0600). `loom serve` generates a one-time password and prints it once when that file
-is absent:
+**Password login.** The account is created in the browser on the first visit when the deployment runs
+with `LOOM_SETUP=1` (`POST /auth/setup`, next paragraphs), or from a terminal with `loom set-password`
+(it writes `~/.loom/auth.json`, a scrypt hash, mode 0600). `loom serve` generates a one-time password
+and prints it once only when that file is absent and setup mode is off. The file is authoritative at
+runtime: the server compares its mtime/size on every request and reloads, so a
+`docker compose exec api loom set-password` reset takes effect immediately, without a restart, and the
+old password stops working at once.
 
 ```bash
 curl -s -X POST http://localhost:8000/auth/login \
@@ -85,7 +89,11 @@ with `403`.
 
 **Open mode.** Without any credential, every endpoint is open. `loom serve` only allows that on a
 loopback bind; a non-loopback bind fails at startup unless a bearer token or a password file exists, or
-`LOOM_ALLOW_INSECURE_BIND=1` is set (logged as a warning).
+`LOOM_SETUP=1` (setup mode) or `LOOM_ALLOW_INSECURE_BIND=1` is set (both log a warning). Setup mode is
+the one case where a credential-less network caller is reachable by design: there a data route answers
+`401 {"detail":"authentication is not configured yet"}` and `/auth/me` reports `setup_required: true`,
+while loopback stays open (next paragraph). The insecure-bind opt-out keeps its documented open
+contract instead — it is the operator saying "no authentication here, I know".
 
 ---
 
@@ -143,6 +151,9 @@ curl -s $BASE/sessions/$SID/export -H "$A" -o loom-$SID.zip
 | GET | `/metrics` | Prometheus text exposition computed from the durable store |
 | GET | `/system/version` | `{version, commit, started_at, deploy}`: what this process runs |
 | POST | `/system/drain` | `{draining, active_sessions}`: maintenance on, wait for active runs |
+| GET | `/system/update` | update check: `{supported, available, image, current_digest, latest_digest, checked_at, reason, detail}` |
+| POST | `/system/update` | drain, then start a container update; `202` or `409`/`503`/`500` with the reason |
+| GET | `/system/update/status` | updater phase: `{state, started_at, finished_at, detail, target_digest, previous_digest}` |
 
 `/ready` returns `{"status":"ok","nextflow":"24.10.0","llm":"ok","sqlite":"ok"}` on success. A `503`
 names the failing dependency in `detail`.
@@ -158,17 +169,36 @@ loom_session_errors_total
 
 ### Version and updates
 
-`GET /system/version` reports the running version, the checkout's commit (`null` outside a git
-checkout), the process start time and the deployment shape (`native`, or `docker` when
-`LOOM_DEPLOY=docker`). No secrets are included. It is the only system endpoint about updates: there is
-no update-check route and no HTTP update route, because the server never updates itself.
+`GET /system/version` reports the running version, the commit (the checkout's HEAD, or the image's
+`LOOM_GIT_SHA` build label in a container), the process start time and the deployment shape
+(`native`, or `docker` when `LOOM_DEPLOY=docker`). No secrets are included.
 
-Updating is a host-side operation: `loom update` (a thin wrapper) or `bash scripts/update.sh`. It
-drains through `POST /system/drain`, snapshots the SQLite database (rotation keeps five), runs
+**Native deployments** update on the host: `loom update` (a thin wrapper) or `bash scripts/update.sh`.
+It drains through `POST /system/drain`, snapshots the SQLite database (rotation keeps five), runs
 `git pull --ff-only` and `uv sync --frozen`, then `npm ci` + `npm run build` for the SPA (reported as
 `::step webapp` and `::step webapp-dist`). The restart is a separate step — `scripts/loom-serve.sh` or
-systemd — and the `commit` above changes only after it. In a `docker` deployment `loom update` refuses
-and asks for `docker compose build && docker compose up -d` on the host.
+systemd — and the `commit` above changes only after it.
+
+**Docker deployments** update through the compose `updater` sidecar (the same image, running
+`loom update-agent`), which owns the Docker socket and is reachable only on the compose network:
+
+- `GET /system/update?refresh=1` asks the sidecar to compare the running image id with the
+  `linux/<arch>` manifest on the registry (`docker manifest inspect`). `supported` is false for a
+  native checkout (`reason: "native"`) or when no updater is configured (`reason: "not-configured"`);
+  `available` is `null` when the probe itself failed — unknown is never reported as "up to date".
+- `POST /system/update` drains exactly like `/system/drain`, then asks the sidecar to pull the image
+  and recreate `api`/`worker` with `docker compose -p loom ... up -d --no-deps`; it answers `202`
+  before the containers restart. A failed drain or an unreachable sidecar lifts maintenance again
+  (`500`/`503` with the reason). The updater parks the previous image as `loom-rollback:previous` and
+  restores it when the new api does not answer `/health` in time.
+- `GET /system/update/status` reads the sidecar's state file from the shared data volume: `idle`,
+  `pulling`, `restarting`, `verifying`, `done`, `failed` or `rolled_back`, with `started_at`,
+  `finished_at`, `updated_at`, `detail`, `target_digest` and `previous_digest`.
+
+The SPA's Settings → «Обновление» section drives this flow and is the only update entry point;
+applying is always a confirmed click, never automatic. A private GHCR package needs
+`LOOM_GHCR_USER`/`LOOM_GHCR_TOKEN` (a token with `read:packages`) for the updater container: the
+host's `docker login` is not visible inside it.
 
 `POST /system/drain` turns maintenance on (new sessions get `503` until the process restarts) and waits
 up to `LOOM_DRAIN_TIMEOUT_S` (default 300 s) for active runs; runs still going at the deadline are
@@ -181,21 +211,44 @@ re-drives them after the restart. The flag stays on: the caller is expected to u
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/auth/me` | `{ok, authenticated, open_mode, auth_required, username, cookie, mode, actor}` |
+| GET | `/auth/me` | `{ok, authenticated, open_mode, auth_required, setup_required, password_login, username, cookie, mode, actor}` |
+| POST | `/auth/setup` | first-run account: `{"username","password"}` → `201` + HttpOnly cookie (`409` once configured) |
+| POST | `/auth/password` | change the password: `{"current_password","new_password"}` → `200` + fresh cookie (`401` wrong current) |
 | POST | `/auth/login` | password login: `{"username","password","remember"}` → `200` + HttpOnly cookie |
 | POST | `/auth/session` | exchange the launch token for the session cookie (`{"token": "..."}`) |
 | POST | `/auth/logout` | drop both cookies (idempotent) |
 
-`/auth/me` reports `open_mode: true` when the request comes from loopback (or no credential is
-configured at all) — then `authenticated` is `true` and no login is needed. `auth_required` is `true`
-for a network client without a valid session. `username` is filled only for a valid password cookie.
-`mode: "pilot_single_user"` states the pilot has one trusted operator and no RBAC roles.
+`/auth/me` reports `open_mode: true` when the request comes from loopback, and for every caller while
+no credential is configured at all — then `authenticated` is `true` and no login is needed. In setup
+mode a network caller without a credential is the exception: `open_mode: false`, `setup_required: true`,
+`authenticated: false`. `setup_required` is true only while no password account and no `LOOM_API_TOKEN`
+exist and the caller is not in open mode, so the SPA shows the first-run screen exactly once.
+`password_login` is true once a password account exists, which is what makes the settings dialog offer
+"change password". `auth_required` is `true` for a network client without a valid session. `username` is
+filled only for a valid password cookie. `mode: "pilot_single_user"` states the pilot has one trusted
+operator and no RBAC roles.
 
 `/auth/login` answers `401 {"detail":"invalid credentials"}` for both an unknown user and a wrong
 password (identical status, body and headers), and `429 {"detail":"too many attempts"}` with a
 `Retry-After` header once the per-source limit is exceeded. The password and its hash never appear in
 any response. `/auth/session` remains the launch-link path for token-only deployments and is
 unnecessary for password logins.
+
+**First-run setup.** `POST /auth/setup` is the only unauthenticated write: it creates the one account
+from the first-run screen and signs the caller in. It is impossible once configured — a password account
+or `LOOM_API_TOKEN` answers `409 {"detail":"authentication is already configured"}`, and the file itself
+is created exclusively, so a race cannot overwrite an account — and it validates before writing (`400`
+for an empty username or a password shorter than 8 characters). It shares the per-source throttle
+(`429`). The setup window is the operator's responsibility: until the first account exists the port is
+unauthenticated, which is why the compose file publishes it on host loopback only and `loom serve` warns
+about it.
+
+**Changing the password.** `POST /auth/password` takes `{"current_password","new_password"}`, verifies
+the current one (`401 {"detail":"invalid current password"}` when wrong), requires at least 8 characters
+for the new one (`400`), and answers `409 {"detail":"password login is not configured"}` in a token-only
+or open-mode deployment with no account. A success writes a freshly salted scrypt record and sets a new
+login cookie; the previous cookies are signed with the stored hash, so they stop verifying immediately
+while the caller stays signed in. Both routes use the same per-source throttle as `/auth/login`.
 
 ---
 
@@ -222,7 +275,7 @@ never makes it selectable automatically; approval and promotion are two separate
 | POST | `/sessions` | create a session → `{"session_id"}` (`201`) |
 | POST | `/sessions/{id}/task` | submit `task_text` or `analysis_yaml`; enqueues the session |
 | POST | `/sessions/{id}/messages` | follow-up turn of a finished agent session: `{"task_text": "..."}` |
-| PATCH | `/sessions/{id}/hitl` | HITL toggle mid-session: `{"profile": "smart"\|"manual"}`; `400` for an Explore session (its profile is `free`) |
+| PATCH | `/sessions/{id}/hitl` | HITL toggle mid-session: `{"profile": "smart"\|"manual"}` |
 | GET | `/sessions` | session browser: `status`, `q`, `limit`, `offset` → `items` + `total` |
 | GET | `/sessions/{id}` | session header in one call: pending, verdict, cost, artifacts, `last_seq` |
 | GET | `/sessions/{id}/state` | cheap status + `last_seq` poll (reconnect cursor) |
@@ -265,62 +318,15 @@ exactly one of:
 The agent path is driven by `pipeline: null` in the manifest **plus** `task_text`; the task is not a
 YAML field. Invalid manifests are rejected synchronously with `422`.
 
-### Agent run mode and the HITL preset
+### HITL preset
 
-`agent_mode` is the run mode: `auto` (the agent works on its own) or `explore` (the research path).
-The deprecated `agent_mode: "manual"` input is removed: the manual preset is a `hitl_profile` of Auto,
-switched with `PATCH /sessions/{id}/hitl`.
-
-`PATCH /sessions/{id}/hitl` switches the preset of an Auto session while it runs: the fact is written
-immediately and a drive reads it at every step boundary, so the change applies from the next step.
-`smart` (the default) asks only when the agent is genuinely blocked; `manual` stops after every step.
-Explore sessions run the `free` preset (no forced questions inside the workspace) and the route
-answers `400` for them.
+Session payloads expose the current preset as `hitl_profile` (`smart` by default, `manual` after the
+operator turns the toggle on). `PATCH /sessions/{id}/hitl` with `{"profile": "smart"|"manual"}`
+switches the preset while the session runs: the fact is written immediately and a drive reads it at
+every step boundary, so the change applies from the next step. `smart` asks only when the agent is
+genuinely blocked; `manual` stops after every step.
 
 Session statuses: `pending`, `running`, `waiting_hitl`, `done`, `failed`, `cancelled`.
-
-### Run mode and the HITL toggle
-
-`POST /sessions` and `POST /sessions/{id}/task` take `agent_mode`:
-
-| Value | Meaning |
-|---|---|
-| `auto` | the agent works on its own; the HITL toggle says how much it asks |
-| `explore` | a Loom Explore research session (autonomy profile `free`) |
-
-`manual` is a preset of Auto, not a mode: send `agent_mode: "auto"` and toggle the profile instead.
-Session payloads expose the current preset as `hitl_profile` (`smart` by default, `manual` after the
-operator turns the toggle on); `PATCH /sessions/{id}/hitl` writes the new preset as a session fact,
-effective from the next step. An Explore session runs the `free` profile and refuses the toggle with
-`400`.
-
----
-
-## Research corpus and topics
-
-The research corpus is the durable knowledge layer of Loom Explore: typed entities (papers, claims,
-datasets, methods, algorithms, hypotheses, experiment notes) with the provenance each kind requires. A
-claim names the paper it came from and the locator it was read at; an algorithm names the artifact and
-its `sha256`. A topic is the stable thread over a series of sessions; its corpus is the union of its
-sessions' corpora plus the entities attached to the topic directly.
-
-| Method | Path | Description |
-|---|---|---|
-| POST | `/corpus/topics` | create a topic: `{"title": "...", "question": "..."}` (`201`) |
-| GET | `/corpus/topics` | topics with counters `counts.{papers,claims,algorithms,hypotheses}` |
-| GET | `/corpus/topics/{id}/entities` | the topic corpus, optionally filtered by `kind` |
-| POST | `/sessions/{id}/topic` | link a session to a topic: `{"topic_id": "..."}` |
-| GET | `/sessions/{id}/report/research` | the research report (Markdown; `404` without corpus entities) |
-| GET | `/corpus/promotions` | the approval queue: proposals of one session (`session_id`, `status=pending` by default) |
-| POST | `/corpus/promote/{proposal_id}/approve` | approve a `promote` proposal: the algorithm becomes a skill, pipeline or chain step; a pipeline promotion also copies the script next to the manifest after verifying its `sha256` |
-
-The research report is a projection of the corpus and the ledger, never of the model's text: sections
-are Вопрос → Что прочитано → Синтез → Гипотезы → Эксперименты → Алгоритмы → Источники, synthesis
-statements carry `[C12]` markers and the Источники section maps each marker to its paper, locator and
-quote. Promotion is the one mandatory human decision of the loop: an unapproved proposal changes
-nothing and the algorithm stays in the corpus. A `pipeline` promotion refuses before a human is asked
-when the recorded artifact is unreadable or its `sha256` no longer matches, and on approval writes the
-manifest plus the script itself beside it in the registry.
 
 ---
 
@@ -331,9 +337,9 @@ manifest plus the script itself beside it in the registry.
 | GET | `/sessions/{id}/report` | Markdown provenance report (`404` until generated) |
 | GET | `/sessions/{id}/verdict` | structured verdict (`404` until computed) |
 | GET | `/sessions/{id}/cost` | token counts per provider + `compute_seconds` |
-| GET | `/sessions/{id}/artifacts` | artifact references with size and on-disk presence |
-| GET | `/sessions/{id}/artifacts/{key}` | download one artifact; keys are restricted to `runs/{id}/…` |
-| GET | `/sessions/{id}/export` | portable zip: report, verdict, session, analysis, audit, RO-Crate, trace, README, SHA-256 manifest |
+| GET | `/sessions/{id}/artifacts` | artifact references with size and on-disk presence: the registered artifacts (`kind` = `report`, `ro_crate`, …) plus the run workspace files (`kind` = `workspace`, keys relative to the workspace, at most 500 items in total) |
+| GET | `/sessions/{id}/artifacts/{key}` | download one registered artifact; keys are restricted to `runs/{id}/…`. A `workspace` key is served by `/sessions/{id}/workspace/{key}` and answers `404` here |
+| GET | `/sessions/{id}/export` | portable zip: report, verdict, session, analysis, audit, RO-Crate, trace, workspace (plots/logs/outputs), journal, README, SHA-256 manifest; streamed from a temp file |
 
 Artifacts are written under `LOOM_ARTIFACT_ROOT` with keys `runs/<session_id>/<name>`:
 `report.md`, `ro-crate-metadata.json`, `verdict.jsonld`, `interventions.jsonld`, Nextflow trace and
@@ -383,16 +389,14 @@ Batch items run at lower priority than interactive sessions in the queue worker.
 | Method | Path | Description |
 |---|---|---|
 | GET | `/pilot` | pilot contract: actor, mode, data roots, sandbox and preflight-QC settings |
-| GET | `/inbox` | runs waiting for a human, oldest first, with their age |
+| GET | `/inbox` | runs waiting for a human (oldest first, with age) plus finished-job notices; `waiting` counts decisions only |
+| POST | `/inbox/notifications/{id}/dismiss` | dismiss one notice (job done, schedule fired); `404` when already gone |
+| POST | `/inbox/clear?session_id=` | dismiss every notice, or only one session's notices |
+| GET | `/export/all` | one zip with every session's package and an index; built from temp files, not RAM |
 | GET | `/audit` | attributed human actions, newest first (`session_id`, `limit`) |
 | GET | `/audit/verify` | verify the HMAC chain of the audit journal: `ok`, `checked`, `broken_at`, `reason`, `key_present` |
 | GET | `/data/roots` | configured mounted roots and their contents |
 | GET | `/data/browse?root=&path=` | directory listing inside a configured root (containment enforced) |
-| POST | `/demo` | create the bundled synthetic reproduce run (`201`) |
-
-`POST /demo` reads `LOOM_DEMO_PATH` (default `examples/synthetic-rnaseq`) and enqueues one authoritative
-reproduce run. It returns `503` if the fixture is missing or invalid.
-
 The audit journal is tamper-evident. Every row carries an HMAC-SHA256 over its own fields and the
 previous row's hash, keyed by a 32-byte secret created on the first audit write at
 `<LOOM_DB_PATH>.audit-key` (mode `0600`; the key is never stored in the database). `GET /audit/verify`
@@ -412,8 +416,10 @@ a run to someone else.
 
 Disk is reclaimed by `loom gc [--days N] [--apply] [--envs]` (a dry run by default): it deletes only
 the Nextflow work directories of finished runs, or with `--envs` the environments no session
-references, and never touches the session, its report, the RO-Crate, the corpus, the notebooks or the
-transcript.
+references, and never touches the session, its report, the RO-Crate, the notebooks or the
+transcript. The environment manager's own package cache (`MAMBA_ROOT_PREFIX`, `/data/mamba` in the
+image) is not part of `loom gc`: it keeps every downloaded package and grows to gigabytes, so
+reclaim it with `micromamba clean --all --yes` (or `--packages --tarballs`).
 
 ---
 
@@ -433,9 +439,14 @@ data: {"stage":"plan","status":"done"}
 - a keep-alive comment is sent while the run is idle.
 
 Event kinds: `stage`, `agent_step`, `pipeline_progress`, `plan_compiled`, `intervention`,
-`hitl_pending`, `profile_report`, `verdict`, `error`, `warning`, `done`, `recovery_started`,
-`recovery_adopted`, `recovery_resumed`, `recovery_hitl`. The `verdict` payload carries
-`authoritative: true|false`, matching the run mode.
+`hitl_pending`, `hitl_resolved`, `profile_report`, `verdict`, `error`, `warning`, `done`,
+`recovery_started`, `recovery_adopted`, `recovery_resumed`, `recovery_hitl`, `answer_delta`,
+`assistant`, `user_message`, `tool_started`. The `verdict` payload carries
+`authoritative: true|false`, matching the run mode. `hitl_resolved` carries `{"decision": …}`
+(`approve`, `reject`, `rewind`, `resume` or `cancel`) and only means the badge can be
+refreshed; `user_message` is the operator's own turn, `assistant` the model's words before
+its tools, `tool_started` the call that is about to run, `answer_delta` one streamed chunk of
+the final answer.
 
 `plan_compiled` carries `{"plan_id", "revision", "steps": [{"id", "pipeline", "kind", "needs"}]}`
 and is published once per announced plan, before its first step runs (repair revisions of a
@@ -457,11 +468,13 @@ The SPA uses `GET /journal` for the initial replay and then the SSE stream for l
 
 | Code | Meaning |
 |---|---|
-| `401` | missing or invalid credential |
+| `400` | empty username or a password shorter than 8 characters on `/auth/setup` and `/auth/password` |
+| `401` | missing or invalid credential; a credential-less network caller in setup mode; a wrong current password |
 | `403` | cross-site request on the cookie auth path |
-| `404` | unknown session, artifact or corpus entity |
-| `409` | HITL mismatch, nothing pending, batch/pipeline state conflict, promotion state conflict |
+| `404` | unknown session or artifact |
+| `409` | HITL mismatch, nothing pending, batch/pipeline state conflict, promotion state conflict; setup already configured, no password account to change |
 | `422` | invalid body, unknown status filter or invalid manifest |
+| `429` | too many credential attempts from one source address (`Retry-After` header) |
 | `503` | registry unavailable, Nextflow/LLM/SQLite not ready, fixture missing, or an audited action that cannot be recorded (missing/corrupt audit key, unsealed journal — run `loom audit verify`) |
 
 Every response includes `X-Request-ID`; include it when reporting a problem.

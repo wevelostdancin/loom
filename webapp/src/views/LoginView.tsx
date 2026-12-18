@@ -49,9 +49,8 @@ export function LoginView({
           </div>
           <p className="login-hint">
             Pilot single-user режим: доступ открыт, вход не требуется. Пароль нужен только при
-            доступе с другого компьютера — его задаёт оператор командой{" "}
-            <code>loom set-password</code>. Коллегам передавайте экспортированный пакет или ссылку с
-            сроком действия.
+            доступе с другого компьютера — его можно задать в настройках. Коллегам передавайте
+            экспортированный пакет или ссылку с ограниченным сроком действия.
           </p>
           <button type="button" className="btn btn-primary" onClick={onContinue}>
             Продолжить
@@ -84,8 +83,8 @@ export function LoginView({
           <h1 className="login-title">Loom</h1>
         </div>
         <p className="login-hint">
-          Pilot single-user режим: один доверенный пользователь, без ролей и RBAC. Пароль задаёт
-          оператор развёртывания командой <code>loom set-password</code>.
+          Pilot single-user режим: один доверенный пользователь, без ролей и RBAC. Пароль создан при
+          первом запуске в браузере и меняется в настройках.
         </p>
         <div className="field">
           <label htmlFor="username">Имя пользователя</label>

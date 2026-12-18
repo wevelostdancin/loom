@@ -68,78 +68,6 @@
   gap: 10px;
 }
 
-.inspector-plan-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-}
-
-.inspector-plan-label {
-  font-size: var(--loom-fs-caption);
-  color: var(--loom-label-2);
-}
-
-.inspector-plan-meta {
-  font-size: var(--loom-fs-micro);
-  color: var(--loom-label-caption);
-}
-
-.inspector-plan-bar {
-  height: 6px;
-  overflow: hidden;
-  border-radius: var(--loom-r-pill);
-  background: var(--loom-bg-l1);
-  box-shadow: var(--loom-elev-stroke);
-}
-
-.inspector-plan-bar > span {
-  display: block;
-  height: 100%;
-  background: var(--loom-accent);
-}
-
-.inspector-plan-step {
-  margin: 0;
-  font-size: var(--loom-fs-caption);
-  color: var(--loom-label-2);
-}
-
-.inspector-steps {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.inspector-step {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 24px;
-  font-size: var(--loom-fs-caption);
-  color: var(--loom-label-2);
-}
-
-.inspector-step[data-tone="ok"] .status-dot {
-  background: var(--loom-success-text);
-}
-
-.inspector-step[data-tone="err"] .status-dot {
-  background: var(--loom-error-text);
-}
-
-.inspector-step[data-tone="run"] .status-dot {
-  background: var(--loom-accent);
-}
-
-.inspector-step-label {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
 .inspector-kv {
   display: flex;
   align-items: baseline;
@@ -224,6 +152,17 @@
     transform: none;
   }
 }
+
+/* On phones the fixed nav owns the bottom 56px of the viewport. The floating
+ * toggle must clear that bar (plus safe-area and a finger of breathing room)
+ * and paint above it, otherwise the only path to artifacts is untappable. */
+@media (max-width: 719.98px) {
+  .inspector-toggle {
+    bottom: calc(56px + env(safe-area-inset-bottom) + 8px);
+    z-index: 31;
+  }
+}
+
 /* ---- verdict metrics: one bullet chart per calibration row ------------ */
 
 .inspector-metrics {
@@ -320,31 +259,6 @@
   font-size: var(--loom-fs-micro);
   line-height: var(--loom-lh-micro);
   color: var(--loom-label-caption);
-}
-
-.inspector-plan-macro {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-/* The step id is the anchor a log line or a run id refers to: it stays
-   visible but muted, right-aligned so the pipelines scan as a column. */
-.inspector-step-meta {
-  margin-left: auto;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  font-size: var(--loom-fs-micro);
-  color: var(--loom-label-caption);
-}
-
-.inspector-step[data-tone="idle"] .status-dot {
-  background: var(--loom-idle);
-}
-
-.inspector-step[data-tone="skip"] .status-dot {
-  background: var(--loom-label-dimmed);
 }
 
 /* ---- uploads: the session's own files, above the run's artifacts ------ */

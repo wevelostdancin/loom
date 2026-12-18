@@ -28,7 +28,6 @@ from loom.store import SequenceTable, SessionStore
 
 __all__ = [
     "ASSISTANT",
-    "CORPUS_SUMMARY_PREFIX",
     "INVALID_TRANSCRIPT",
     "ROLES",
     "SYSTEM",
@@ -54,11 +53,6 @@ ROLES = frozenset({SYSTEM, USER, ASSISTANT, TOOL})
 
 #: Error code of a session that cannot continue without duplicating a side effect.
 INVALID_TRANSCRIPT = "transcript_invalid"
-
-#: Prefix of the synthetic user row carrying the closing attachment summary of
-#: a session (spec §8.4). It is a note, not a turn: like a compaction marker it
-#: is never a rewind boundary, so a rewind cuts at the operator's message.
-CORPUS_SUMMARY_PREFIX = "[[corpus-summary]] "
 
 #: Persist a group of entries atomically: one SQLite transaction per call.
 #: A single message is a group of one, so the sink has exactly one shape.
@@ -242,16 +236,16 @@ class TranscriptStore:
 def rewind_keep_seq(entries: Sequence[TranscriptEntry]) -> int:
     """The seq a rewind cuts after: the last REAL user turn (spec §1.2).
 
-    Synthetic user rows are not turn boundaries: a compaction marker, a loop
-    recovery prompt or the closing corpus summary is an appended row, and
-    rewinding to one would drop the operator's actual message. Their prefixes
+    Synthetic user rows are not turn boundaries: a compaction marker or a loop
+    recovery prompt is an appended row, and rewinding to one would drop the
+    operator's actual message. Their prefixes
     live in compaction and loop (both build on this module), so they are
     imported lazily.
     """
     from loom.agent.compaction import COMPACTION_PREFIX
     from loom.agent.loop import PROMPT_PREFIX
 
-    synthetic = (COMPACTION_PREFIX, PROMPT_PREFIX, CORPUS_SUMMARY_PREFIX)
+    synthetic = (COMPACTION_PREFIX, PROMPT_PREFIX)
     return max(
         (
             entry.seq

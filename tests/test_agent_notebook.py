@@ -11,9 +11,9 @@ from __future__ import annotations
 import hashlib
 import sys
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import nbformat
 import pytest
@@ -24,17 +24,7 @@ from loom.agent.tools.base import ToolRegistry
 from loom.agent.tools.notebook import MAX_READ_CHARS, NotebookTools
 from loom.core.execution import ExecutionContext
 from loom.core.sandbox import SandboxPolicy, SandboxResponse
-from loom.corpus.store import SqliteCorpusStore
 from loom.provenance.artifacts import LocalStore
-from loom.store import SessionStore
-
-
-@pytest.fixture()
-def store(tmp_path: Path) -> Generator[SessionStore, None, None]:
-    session_store = SessionStore(str(tmp_path / "loom.db"))
-    session_store.create_session("s1", source="interactive")
-    yield session_store
-    session_store.close()
 
 
 def make_env(
@@ -68,7 +58,6 @@ def make_env(
 def make_tools(
     tmp_path: Path,
     *,
-    store: SessionStore | None = None,
     timeout_s: float = 60,
     factory: Callable[[], ExecutionContext] | None = None,
     env_root: Path | None = None,
@@ -85,7 +74,6 @@ def make_tools(
         workspace=workspace,
         sandbox_factory=factory or default_factory,
         artifacts=LocalStore(tmp_path / "runs"),
-        corpus=store,
         session_id="s1",
         budget=Budget(max_wall_minutes=10),
         timeout_s=timeout_s,
@@ -105,8 +93,11 @@ def notebook_path(tmp_path: Path) -> Path:
     return tmp_path / "workspace" / "lab.ipynb"
 
 
-def test_create_and_read_notebook_is_valid_ipynb(tmp_path: Path, store: SessionStore) -> None:
-    tools = make_tools(tmp_path, store=store)
+pytestmark = pytest.mark.slow
+
+
+def test_create_and_read_notebook_is_valid_ipynb(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
 
     created = tools.create({"path": "lab.ipynb", "title": "Drought experiment"})
 
@@ -130,8 +121,8 @@ def test_create_and_read_notebook_is_valid_ipynb(tmp_path: Path, store: SessionS
     assert not tools.read({"path": "lab.ipynb", "cell": 5}).ok
 
 
-def test_edit_cell_operations(tmp_path: Path, store: SessionStore) -> None:
-    tools = make_tools(tmp_path, store=store)
+def test_edit_cell_operations(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
 
     added = tools.edit(
@@ -155,8 +146,8 @@ def test_edit_cell_operations(tmp_path: Path, store: SessionStore) -> None:
     assert not tools.edit({"path": "missing.ipynb", "op": "add", "source": "x"}).ok
 
 
-def test_paths_never_escape_the_workspace(tmp_path: Path, store: SessionStore) -> None:
-    tools = make_tools(tmp_path, store=store)
+def test_paths_never_escape_the_workspace(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
 
     escape = tools.create({"path": "../escape.ipynb"})
     absolute = tools.create({"path": str(tmp_path / "absolute.ipynb")})
@@ -167,9 +158,9 @@ def test_paths_never_escape_the_workspace(tmp_path: Path, store: SessionStore) -
     assert not (tmp_path / "absolute.ipynb").exists()
 
 
-def test_run_executes_cells_and_stores_outputs(tmp_path: Path, store: SessionStore) -> None:
+def test_run_executes_cells_and_stores_outputs(tmp_path: Path) -> None:
     artifacts = LocalStore(tmp_path / "runs")
-    tools = make_tools(tmp_path, store=store)
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "print('value', 2 + 2)"})
 
@@ -195,7 +186,7 @@ def test_run_executes_cells_and_stores_outputs(tmp_path: Path, store: SessionSto
     assert hashlib.sha256(stored).hexdigest() == result.data["sha256"]
 
 
-def test_run_timeout_kills_process_group(tmp_path: Path, store: SessionStore) -> None:
+def test_run_timeout_kills_process_group(tmp_path: Path) -> None:
     contexts: list[ExecutionContext] = []
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
@@ -205,7 +196,7 @@ def test_run_timeout_kills_process_group(tmp_path: Path, store: SessionStore) ->
         contexts.append(context)
         return context
 
-    tools = make_tools(tmp_path, store=store, timeout_s=1, factory=factory)
+    tools = make_tools(tmp_path, timeout_s=1, factory=factory)
     tools.create({"path": "lab.ipynb"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "import time\ntime.sleep(30)"})
 
@@ -221,32 +212,8 @@ def test_run_timeout_kills_process_group(tmp_path: Path, store: SessionStore) ->
     assert any(output.output_type == "error" for output in nb.cells[0].outputs)
 
 
-def test_run_attaches_algorithm_and_experiment_note(tmp_path: Path, store: SessionStore) -> None:
-    tools = make_tools(tmp_path, store=store)
-    tools.create({"path": "lab.ipynb"})
-    tools.edit({"path": "lab.ipynb", "op": "add", "source": "print('corr', 0.42)"})
-
-    result = tools.run_notebook({"path": "lab.ipynb"})
-
-    assert result.ok, result.error
-    corpus = SqliteCorpusStore(store)
-    entities = corpus.by_session("s1")
-    kinds = [entity.kind for entity in entities]
-    assert "algorithm" in kinds
-    assert "experiment_note" in kinds
-
-    algorithm = next(entity for entity in entities if entity.kind == "algorithm")
-    assert algorithm.payload["artifact_path"] == result.artifacts[0]
-    assert algorithm.payload["sha256"] == result.data["sha256"]
-    assert algorithm.payload["session_id"] == "s1"
-
-    note = next(entity for entity in entities if entity.kind == "experiment_note")
-    assert note.payload["run_id"] == result.run_id
-    assert note.payload["artifact_path"] == result.artifacts[0]
-
-
-def test_run_single_cell_keeps_the_namespace(tmp_path: Path, store: SessionStore) -> None:
-    tools = make_tools(tmp_path, store=store)
+def test_run_single_cell_keeps_the_namespace(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "value = 40"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "print(value + 2)"})
@@ -263,9 +230,9 @@ def test_run_single_cell_keeps_the_namespace(tmp_path: Path, store: SessionStore
     )
 
 
-def test_run_saves_figures_as_display_data(tmp_path: Path, store: SessionStore) -> None:
+def test_run_saves_figures_as_display_data(tmp_path: Path) -> None:
     pytest.importorskip("matplotlib")
-    tools = make_tools(tmp_path, store=store)
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
     tools.edit(
         {
@@ -304,8 +271,8 @@ def test_run_saves_figures_as_display_data(tmp_path: Path, store: SessionStore) 
     assert (image.width or 0) > 0 and (image.height or 0) > 0
 
 
-def test_magics_sh_and_pip_disabled(tmp_path: Path, store: SessionStore) -> None:
-    tools = make_tools(tmp_path, store=store)
+def test_magics_sh_and_pip_disabled(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "%pip install pandas"})
 
@@ -321,8 +288,8 @@ def test_magics_sh_and_pip_disabled(tmp_path: Path, store: SessionStore) -> None
     assert all(not cell.get("outputs") for cell in nb.cells)
 
 
-def test_read_caps_the_whole_answer(tmp_path: Path, store: SessionStore) -> None:
-    tools = make_tools(tmp_path, store=store)
+def test_read_caps_the_whole_answer(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
     source = "print('" + "x" * 1_500 + "')"
     for _ in range(20):
@@ -367,11 +334,9 @@ class _RecordingContext(ExecutionContext):
         return self._recording
 
 
-def test_run_deadline_is_shared_by_every_cell(tmp_path: Path, store: SessionStore) -> None:
+def test_run_deadline_is_shared_by_every_cell(tmp_path: Path) -> None:
     sandbox = _RecordingSandbox(delay=1.5)
-    tools = make_tools(
-        tmp_path, store=store, timeout_s=2, factory=lambda: _RecordingContext(sandbox)
-    )
+    tools = make_tools(tmp_path, timeout_s=2, factory=lambda: _RecordingContext(sandbox))
     tools.create({"path": "lab.ipynb"})
     for _ in range(3):
         assert tools.edit({"path": "lab.ipynb", "op": "add", "source": "print('tick')"}).ok
@@ -389,8 +354,8 @@ def test_run_deadline_is_shared_by_every_cell(tmp_path: Path, store: SessionStor
     assert any(output.output_type == "error" for output in nb.cells[2].outputs)
 
 
-def test_run_saves_execute_result(tmp_path: Path, store: SessionStore) -> None:
-    tools = make_tools(tmp_path, store=store)
+def test_run_saves_execute_result(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "{'answer': 42}"})
 
@@ -408,45 +373,9 @@ def test_run_saves_execute_result(tmp_path: Path, store: SessionStore) -> None:
     assert "1 cell result(s)" in result.output
     assert "42" in tools.read({"path": "lab.ipynb"}).output
 
-    # A run whose only output is the value still hangs the corpus record.
-    kinds = {entity.kind for entity in SqliteCorpusStore(store).by_session("s1")}
-    assert {"algorithm", "experiment_note"} <= kinds
 
-
-def test_corpus_attachment_failure_is_reported(tmp_path: Path, store: SessionStore) -> None:
-    workspace = tmp_path / "workspace"
-    workspace.mkdir(exist_ok=True)
-    tools = NotebookTools(
-        ToolRegistry(),
-        workspace=workspace,
-        sandbox_factory=lambda: ExecutionContext(
-            SandboxPolicy(read_roots=(tmp_path,), workspace=workspace)
-        ),
-        artifacts=LocalStore(tmp_path / "runs"),
-        corpus=cast(SessionStore, object()),
-        session_id="s1",
-        budget=Budget(max_wall_minutes=10),
-        timeout_s=60,
-    )
-    tools.create({"path": "lab.ipynb"})
-    tools.edit({"path": "lab.ipynb", "op": "add", "source": "print('kept', 1)"})
-
-    result = tools.run_notebook({"path": "lab.ipynb"})
-
-    # The run itself succeeded and its notebook is stored; what failed is the
-    # corpus link, and §8.4 says that is never silent.
-    assert result.ok, result.error
-    assert result.artifacts
-    assert "corpus attachment failed" in result.output
-    assert "corpus attachment failed" in result.summary
-    assert result.data["attach_error"]
-    assert result.data["attached"] == []
-
-
-def test_a_cell_value_and_stderr_land_in_separate_outputs(
-    tmp_path: Path, store: SessionStore
-) -> None:
-    tools = make_tools(tmp_path, store=store)
+def test_a_cell_value_and_stderr_land_in_separate_outputs(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
     tools.edit(
         {
@@ -483,10 +412,8 @@ def test_a_cell_value_and_stderr_land_in_separate_outputs(
     assert "W: a warning" in tools.read({"path": "lab.ipynb"}).output
 
 
-def test_a_value_that_mentions_a_timeout_is_not_an_error(
-    tmp_path: Path, store: SessionStore
-) -> None:
-    tools = make_tools(tmp_path, store=store)
+def test_a_value_that_mentions_a_timeout_is_not_an_error(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "{'status': 'the job timed out'}"})
 
@@ -517,8 +444,8 @@ def test_a_value_that_mentions_a_timeout_is_not_an_error(
     )
 
 
-def test_a_printed_timeout_phrase_keeps_the_namespace(tmp_path: Path, store: SessionStore) -> None:
-    tools = make_tools(tmp_path, store=store)
+def test_a_printed_timeout_phrase_keeps_the_namespace(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "value = 41"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "print('the job timed out')"})
@@ -537,8 +464,8 @@ def test_a_printed_timeout_phrase_keeps_the_namespace(tmp_path: Path, store: Ses
     assert "42" in kept.output
 
 
-def test_a_real_timeout_is_still_a_timeout(tmp_path: Path, store: SessionStore) -> None:
-    tools = make_tools(tmp_path, store=store, timeout_s=1)
+def test_a_real_timeout_is_still_a_timeout(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path, timeout_s=1)
     tools.create({"path": "lab.ipynb"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "import time\ntime.sleep(30)"})
 
@@ -554,10 +481,10 @@ def test_a_real_timeout_is_still_a_timeout(tmp_path: Path, store: SessionStore) 
 # -- env=<name>: the notebook kernel on an ensure_environment prefix ----------
 
 
-def test_run_env_uses_the_environment_python(tmp_path: Path, store: SessionStore) -> None:
+def test_run_env_uses_the_environment_python(tmp_path: Path) -> None:
     env_root = tmp_path / "envs"
     make_env(env_root, marker="env-test")
-    tools = make_tools(tmp_path, store=store, env_root=env_root)
+    tools = make_tools(tmp_path, env_root=env_root)
     tools.create({"path": "lab.ipynb"})
     tools.edit(
         {
@@ -573,11 +500,11 @@ def test_run_env_uses_the_environment_python(tmp_path: Path, store: SessionStore
     assert "env-test" in result.output
 
 
-def test_run_env_without_python_is_refused(tmp_path: Path, store: SessionStore) -> None:
+def test_run_env_without_python_is_refused(tmp_path: Path) -> None:
     """An environment without a python never silently runs on the base one."""
     env_root = tmp_path / "envs"
     make_env(env_root, "env-empty", python=False)
-    tools = make_tools(tmp_path, store=store, env_root=env_root)
+    tools = make_tools(tmp_path, env_root=env_root)
     tools.create({"path": "lab.ipynb"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "print('never')"})
 
@@ -591,8 +518,8 @@ def test_run_env_without_python_is_refused(tmp_path: Path, store: SessionStore) 
     assert all(not cell.get("outputs") for cell in nb.cells)
 
 
-def test_run_env_without_an_environment_root_says_so(tmp_path: Path, store: SessionStore) -> None:
-    tools = make_tools(tmp_path, store=store)
+def test_run_env_without_an_environment_root_says_so(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "print('never')"})
 
@@ -602,14 +529,12 @@ def test_run_env_without_an_environment_root_says_so(tmp_path: Path, store: Sess
     assert "no environment root" in (result.error or "")
 
 
-def test_a_second_environment_never_restarts_the_notebook_kernel(
-    tmp_path: Path, store: SessionStore
-) -> None:
+def test_a_second_environment_never_restarts_the_notebook_kernel(tmp_path: Path) -> None:
     """One kernel per notebook: env is chosen once, and the cells keep their names."""
     env_root = tmp_path / "envs"
     make_env(env_root, "env-a", marker="env-a")
     make_env(env_root, "env-b", marker="env-b")
-    tools = make_tools(tmp_path, store=store, env_root=env_root)
+    tools = make_tools(tmp_path, env_root=env_root)
     tools.create({"path": "lab.ipynb"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "kept = 41"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "print(kept + 1)"})
@@ -625,10 +550,8 @@ def test_a_second_environment_never_restarts_the_notebook_kernel(
     assert "42" in kept.output
 
 
-def test_a_failed_cell_leaves_no_helper_names_in_the_namespace(
-    tmp_path: Path, store: SessionStore
-) -> None:
-    tools = make_tools(tmp_path, store=store)
+def test_a_failed_cell_leaves_no_helper_names_in_the_namespace(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "value = 1\n1 / 0"})
 
@@ -658,9 +581,9 @@ def test_a_failed_cell_leaves_no_helper_names_in_the_namespace(
 
 
 def test_a_cell_output_over_the_old_cap_arrives_whole_and_the_budget_spills_it(
-    tmp_path: Path, store: SessionStore
+    tmp_path: Path,
 ) -> None:
-    tools = make_tools(tmp_path, store=store)
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
     block = "A" * 9_000
     for _ in range(2):
@@ -682,8 +605,8 @@ def test_a_cell_output_over_the_old_cap_arrives_whole_and_the_budget_spills_it(
     assert budgeted.full_output == "ref"
 
 
-def test_a_cell_source_over_the_old_cap_is_read_whole(tmp_path: Path, store: SessionStore) -> None:
-    tools = make_tools(tmp_path, store=store)
+def test_a_cell_source_over_the_old_cap_is_read_whole(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
     comment = "# " + "y" * 9_000
     assert tools.edit({"path": "lab.ipynb", "op": "add", "source": comment}).ok
@@ -694,11 +617,9 @@ def test_a_cell_source_over_the_old_cap_is_read_whole(tmp_path: Path, store: Ses
     assert "y" * 9_000 in read.output
 
 
-def test_a_pathological_cell_value_says_the_record_was_cut(
-    tmp_path: Path, store: SessionStore
-) -> None:
+def test_a_pathological_cell_value_says_the_record_was_cut(tmp_path: Path) -> None:
     """A value longer than the sandbox can carry is cut, and the record says so."""
-    tools = make_tools(tmp_path, store=store)
+    tools = make_tools(tmp_path)
     tools.create({"path": "lab.ipynb"})
     tools.edit({"path": "lab.ipynb", "op": "add", "source": "'x' * 9_000"})
     assert tools.run_notebook({"path": "lab.ipynb"}).ok

@@ -21,6 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from langchain_core.messages import AIMessage
 
 from loom.agent.loop import ModelDecision
@@ -58,6 +59,7 @@ def _expected_stats() -> tuple[float, float]:
     return statistics.mean(values), statistics.stdev(values)
 
 
+@pytest.mark.slow
 def test_csv_stats_end_to_end(tmp_path, monkeypatch):
     """Full loop: task → run_python (real sandbox) → final answer, no Biomed."""
     csv_path = _make_csv(tmp_path)

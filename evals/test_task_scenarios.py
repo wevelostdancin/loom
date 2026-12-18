@@ -340,7 +340,6 @@ def test_an_answer_only_session_is_never_dressed_up_as_an_analysis(
         db_path=str(tmp_path / "loom.db"),
         artifact_root=str(tmp_path / "runs"),
         agent_profiling=True,
-        agent_mode="auto",
         agent_max_steps=5,
     )
     store = SessionStore(config.db_path)
@@ -354,7 +353,6 @@ def test_an_answer_only_session_is_never_dressed_up_as_an_analysis(
         task_text="do these reads look clean?",
         data_dir=str(data),
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     service = SessionRunnerService(store, config)

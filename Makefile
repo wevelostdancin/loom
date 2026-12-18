@@ -1,20 +1,23 @@
 # Loom pilot: one-time init, then up. No manual Nextflow/JVM setup.
 SHELL := /bin/bash
 
-.PHONY: init up down logs check open demo test lint eval hooks
+.PHONY: init up down logs check open test test-fast test-slow lint eval hooks
 
 init:
 	@if [ ! -f .env ]; then \
-		token=$$(python3 -c 'import secrets; print(secrets.token_hex(32))'); \
-		sed "s|^LOOM_API_TOKEN=.*|LOOM_API_TOKEN=$$token|" .env.example > .env; \
-		printf '\n# Pilot defaults (make init)\nLOOM_ACTOR=pilot\nLOOM_DATA_ROOTS=./data\n' >> .env; \
-		echo "created .env with a random LOOM_API_TOKEN"; \
+		cp .env.example .env; \
+		printf '\n# Native pilot defaults (make init)\nLOOM_DATA_ROOTS=./data\n' >> .env; \
+		echo "created .env from .env.example"; \
 	else \
 		echo ".env already exists (left untouched)"; \
 	fi
 	@mkdir -p data
-	@echo "next: edit .env (LLM model/key), then run make up"
+	@echo "next: set your LLM model/key in .env, then run make up"
 
+# The image build arg: compose passes LOOM_GIT_SHA to the Dockerfile, so
+# /system/version reports the commit this local image was built from instead
+# of "unknown" (CI passes the same arg when it publishes the image).
+up: export LOOM_GIT_SHA := $(shell git rev-parse HEAD)
 up: init
 	docker compose up -d --build
 	@echo ""
@@ -32,24 +35,25 @@ check:
 	@curl -fsS http://localhost:8000/ready && echo
 
 open:
-	@token=$$(grep '^LOOM_API_TOKEN=' .env | cut -d= -f2-); \
-	echo "http://localhost:8000/#token=$$token"
-
-# Create the synthetic reproduce demo through the authenticated API.
-demo:
-	@token=$$(grep '^LOOM_API_TOKEN=' .env | cut -d= -f2-); \
-	curl -fsS -X POST -H "Authorization: Bearer $$token" http://localhost:8000/demo; \
-	echo ""
+	@echo "http://localhost:8000"
+	@echo "(first visit: create your account on that page; later: Settings -> Пароль)"
 
 test:
-	python3 -m pytest -q
+	uv run --frozen pytest tests/ -q --cov=loom --cov-report=term-missing --cov-report=xml
+
+test-fast:
+	uv run --frozen pytest tests/ -q -m "not slow" --no-cov
+
+test-slow:
+	uv run --frozen pytest tests/ -q -m "slow" --no-cov
 
 eval:
-	python3 -m pytest evals -q
+	uv run --frozen pytest evals -q
 
 lint:
-	python3 -m ruff check loom tests ci benchmarks examples
-	python3 -m ruff format --check loom tests ci benchmarks examples
+	uv run --frozen ruff check loom tests ci benchmarks examples
+	uv run --frozen ruff format --check loom tests ci benchmarks examples
+	uv run --frozen mypy loom
 	npm --prefix webapp run typecheck
 
 # Install the hooks once per clone: they run the same checks as CI (ruff,

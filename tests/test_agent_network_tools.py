@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import socket
+import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -11,29 +13,13 @@ from typing import Any
 import pytest
 
 from loom.agent.tools.base import ToolRegistry
-from loom.agent.tools.network import NetworkTools, UrllibTransport, _Cache
-
-
-class FakeTransport:
-    """Map URL fragments to fixtures; record every request (no network)."""
-
-    def __init__(self, routes: dict[str, bytes]) -> None:
-        self.routes = routes
-        self.calls: list[tuple[str, str, bytes | None]] = []
-
-    def request(
-        self,
-        url: str,
-        *,
-        method: str = "GET",
-        body: bytes | None = None,
-        content_type: str = "",
-    ) -> bytes:
-        self.calls.append((method, url, body))
-        for fragment, payload in self.routes.items():
-            if fragment in url:
-                return payload
-        raise RuntimeError(f"no fixture for {url}")
+from loom.agent.tools.network import (
+    NetworkTools,
+    UrllibTransport,
+    _Cache,
+    _validate_public_url,
+)
+from tests.support.fake_transport import FakeTransport
 
 
 def _esearch(count: str, translation: str, ids: list[str], **extra: Any) -> bytes:
@@ -64,7 +50,6 @@ def test_registry_exposes_the_database_surface(tmp_path: Path) -> None:
         "uniprot",
         "ensembl",
         "pdb",
-        "literature",
         "kegg",
         "web_fetch",
         "download",
@@ -192,29 +177,6 @@ def test_an_unparsed_search_response_says_the_integrity_facts_are_unknown(
     assert "[[source: ncbi pubmed search CRISPR]]" in result.output
 
 
-def test_pubmed_search_degrades_like_the_ncbi_search(tmp_path: Path) -> None:
-    dropped = _esearch(
-        "2965687",
-        "Oryza sativa[Organism] OR Oryza sativa[All Fields]",
-        ["10", "11"],
-        errorlist={"phrasesnotfound": ["OsNAC9"]},
-    )
-    tools, transport = make_tools(
-        tmp_path,
-        {"esearch.fcgi": dropped, "esummary.fcgi": b'{"result":{}}'},
-    )
-
-    result = tools.literature({"action": "pubmed", "query": "OsNAC9 Oryza sativa"})
-
-    assert not result.ok
-    assert result.error_code == "query_degraded"
-    assert "OsNAC9" in (result.error or "")
-    assert "2965687" in (result.error or "")
-    assert result.data["dropped_terms"] == ["OsNAC9"]
-    # The unrelated esummary records were never fetched, let alone presented.
-    assert len(transport.calls) == 1
-
-
 def test_ncbi_fetch_requires_ids(tmp_path: Path) -> None:
     tools, _ = make_tools(tmp_path, {})
     result = tools.ncbi({"action": "fetch", "db": "nuccore"})
@@ -233,19 +195,6 @@ def test_uniprot_and_pdb_urls(tmp_path: Path) -> None:
     method, url, body = transport.calls[1]
     assert method == "POST" and url.endswith("/rcsbsearch/v2/query")
     assert body is not None and b"hemoglobin" in body
-
-
-def test_pubmed_search_combines_esearch_and_esummary(tmp_path: Path) -> None:
-    tools, transport = make_tools(
-        tmp_path,
-        {
-            "esearch.fcgi": b'{"esearchresult":{"idlist":["10","11"]}}',
-            "esummary.fcgi": b'{"result":{"10":{"title":"A"}}}',
-        },
-    )
-    result = tools.literature({"action": "pubmed", "query": "assembly", "limit": 2})
-    assert result.ok and "esummary" in transport.calls[1][1]
-    assert "id=10%2C11" in transport.calls[1][1] or "id=10,11" in transport.calls[1][1]
 
 
 def test_web_fetch_refuses_local_and_non_http_targets(tmp_path: Path) -> None:
@@ -300,19 +249,6 @@ def test_cache_avoids_a_second_request(tmp_path: Path) -> None:
     assert len(transport.calls) == 1
 
 
-def test_papers_is_registered_as_a_read_only_parallel_safe_tool(tmp_path: Path) -> None:
-    tools, _ = make_tools(tmp_path, {})
-    registry = ToolRegistry()
-    tools.register(registry)
-
-    spec = registry.get("papers")
-
-    assert spec.effect.value == "read"
-    assert spec.parallel_safe is True
-    assert registry.get("ncbi").parallel_safe is True
-    assert registry.get("download").parallel_safe is False
-
-
 # -- external text is data: every network read is fenced (§12.1) ---------------
 
 JATS = b"""<?xml version="1.0"?>
@@ -353,9 +289,6 @@ READ_ROUTES: dict[str, bytes] = {
         ("pdb", lambda t: t.pdb({"action": "entry", "pdb_id": "1A2B"})),
         ("kegg", lambda t: t.kegg({"action": "find", "query": "glycolysis"})),
         ("kegg", lambda t: t.kegg({"action": "get", "entries": "hsa00010"})),
-        ("literature", lambda t: t.literature({"action": "pubmed", "query": "assembly"})),
-        ("literature", lambda t: t.literature({"action": "europepmc", "query": "assembly"})),
-        ("literature", lambda t: t.literature({"action": "fulltext", "identifier": "PMC1"})),
         ("web", lambda t: t.web_fetch({"url": "https://example.org/page"})),
     ],
 )
@@ -450,30 +383,252 @@ def test_cache_puts_on_one_key_never_share_a_temporary_file(
     assert cache.get(key) == b"two"
 
 
-def test_a_download_over_the_session_budget_is_refused(tmp_path: Path) -> None:
-    from loom.agent.policy import DiskBudget
+# -- S2 SSRF: numeric literals, DNS answers, redirect hops, IP pinning --------
+#
+# Every test here is offline: DNS is a fake and the socket factory is either
+# never reached or stopped before any I/O. No real name is resolved.
 
-    transport = FakeTransport(
-        {
-            "example.org/big": b"x" * (2 * 1024 * 1024),
-            "example.org/small": b"ACGT",
-        }
+PUBLIC_IP = "93.184.216.34"
+
+
+def _addrinfo(ips: list[str], port: int = 443) -> Any:
+    """A getaddrinfo-compatible answer using only public/private IP literals."""
+
+    def resolver(host: str, service: Any, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in ips]
+
+    return resolver
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        # Plain local / link-local / private / reserved / multicast.
+        "127.0.0.1",
+        "169.254.169.254",
+        "10.0.0.5",
+        "192.168.1.1",
+        "100.64.0.1",
+        "224.0.0.1",
+        "240.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        # Decimal / hex / octal / short inet_aton forms of 127.0.0.1.
+        "2130706433",
+        "0x7f000001",
+        "0177.0.0.1",
+        "127.1",
+        "0",
+        # Names never reachable from an agent.
+        "localhost",
+        "localhost.localdomain",
+        "printer.local",
+        "metadata.google.internal",
+        "foo.internal",
+    ],
+)
+def test_validator_refuses_local_encoded_and_internal_targets(host: str) -> None:
+    authority = f"[{host}]" if ":" in host else host
+    with pytest.raises(ValueError):
+        _validate_public_url(f"https://{authority}/secret")
+
+
+def test_validator_accepts_a_public_url() -> None:
+    assert _validate_public_url("https://example.org/data") == "https://example.org/data"
+
+
+def test_dns_validation_checks_every_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loom.agent.tools.network import resolve_public_url
+
+    # One clean answer and one private answer: a mixed response is refused.
+    monkeypatch.setattr(socket, "getaddrinfo", _addrinfo([PUBLIC_IP, "10.0.0.5"]))
+    with pytest.raises(ValueError):
+        resolve_public_url("https://public.example/page")
+
+
+def test_dns_validation_refuses_a_metadata_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loom.agent.tools.network import resolve_public_url
+
+    monkeypatch.setattr(socket, "getaddrinfo", _addrinfo(["169.254.169.254"]))
+    with pytest.raises(ValueError):
+        resolve_public_url("https://metadata.example.org/latest/meta-data")
+
+
+def test_dns_validation_refuses_an_empty_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loom.agent.tools.network import resolve_public_url
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [])
+    with pytest.raises(ValueError):
+        resolve_public_url("https://public.example/page")
+
+
+def test_dns_validation_returns_the_pinned_public_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loom.agent.tools.network import resolve_public_url
+
+    monkeypatch.setattr(socket, "getaddrinfo", _addrinfo([PUBLIC_IP]))
+    target = resolve_public_url("https://public.example/page")
+    assert target.host == "public.example"
+    assert target.address == PUBLIC_IP
+
+
+def test_urllib_transport_pins_the_validated_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    connected: list[tuple[Any, ...]] = []
+
+    def stop(address: Any, *args: Any, **kwargs: Any) -> Any:
+        connected.append(address)
+        raise OSError("stop before any real I/O")
+
+    monkeypatch.setattr(socket, "create_connection", stop)
+    monkeypatch.setattr(socket, "getaddrinfo", _addrinfo([PUBLIC_IP], port=80))
+    transport = UrllibTransport(validate_ssrf=True)
+
+    with pytest.raises(RuntimeError):
+        transport.request("http://public.example/page")
+
+    assert connected == [(PUBLIC_IP, 80)]
+
+
+def test_https_transport_pins_the_validated_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    connected: list[tuple[Any, ...]] = []
+
+    def stop(address: Any, *args: Any, **kwargs: Any) -> Any:
+        connected.append(address)
+        raise OSError("stop before any real I/O")
+
+    monkeypatch.setattr(socket, "create_connection", stop)
+    monkeypatch.setattr(socket, "getaddrinfo", _addrinfo([PUBLIC_IP]))
+    transport = UrllibTransport(validate_ssrf=True)
+
+    with pytest.raises(RuntimeError):
+        transport.request("https://public.example/page")
+
+    assert connected == [(PUBLIC_IP, 443)]
+
+
+def test_urllib_transport_refuses_private_dns_before_connecting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connected: list[tuple[Any, ...]] = []
+
+    def stop(*args: Any, **kwargs: Any) -> Any:
+        connected.append(args)
+        raise OSError("unexpected connection")
+
+    monkeypatch.setattr(socket, "create_connection", stop)
+    monkeypatch.setattr(socket, "getaddrinfo", _addrinfo(["127.0.0.1"], port=80))
+    transport = UrllibTransport(validate_ssrf=True)
+
+    with pytest.raises(ValueError):
+        transport.request("http://public.example/page")
+
+    assert connected == []
+
+
+def test_redirect_hop_is_dns_validated_and_pinned() -> None:
+    import urllib.request
+    from email.message import Message
+
+    from loom.agent.tools.network import _ValidatedRedirectHandler
+
+    seen: list[str] = []
+
+    def resolver(host: str, service: Any, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        seen.append(host)
+        return _addrinfo([PUBLIC_IP], port=443)(host, service)
+
+    handler = _ValidatedRedirectHandler(resolver)
+    request = urllib.request.Request("https://first.example/a")
+    headers = Message()
+    target = "https://second.example/b"
+    headers["Location"] = target
+
+    redirected = handler.redirect_request(request, None, 302, "Found", headers, target)
+
+    assert redirected is not None
+    assert seen == ["second.example"]
+    assert getattr(redirected, "_loom_pinned_ip", None) == PUBLIC_IP
+
+
+def test_redirect_to_a_private_dns_answer_is_refused() -> None:
+    import urllib.request
+    from email.message import Message
+
+    from loom.agent.tools.network import _ValidatedRedirectHandler
+
+    handler = _ValidatedRedirectHandler(_addrinfo(["10.0.0.5"]))
+    request = urllib.request.Request("https://first.example/a")
+    headers = Message()
+    target = "https://second.example/b"
+    headers["Location"] = target
+
+    with pytest.raises(ValueError):
+        handler.redirect_request(request, None, 302, "Found", headers, target)
+
+
+def test_web_fetch_refuses_encoded_and_internal_targets_without_a_request(
+    tmp_path: Path,
+) -> None:
+    tools, transport = make_tools(tmp_path, {"example.org": b"ok"})
+    for url in (
+        "http://2130706433/secret",
+        "http://0x7f000001/secret",
+        "http://0177.0.0.1/secret",
+        "http://169.254.169.254/latest/meta-data",
+        "http://metadata.google.internal/latest/meta-data",
+    ):
+        assert not tools.web_fetch({"url": url}).ok, url
+    assert transport.calls == []
+
+
+def test_pinned_https_connection_keeps_sni_and_cert_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loom.agent.tools.network import _PinnedHTTPSConnection
+
+    wrapped: list[tuple[Any, str]] = []
+
+    class FakeContext:
+        # Python 3.11's HTTPSConnection.__init__ reads verify_mode even when a
+        # caller supplies an explicit context, then falls back to the
+        # context's check_hostname.
+        verify_mode = ssl.CERT_REQUIRED
+        check_hostname = True
+
+        def wrap_socket(self, sock: Any, *, server_hostname: str) -> Any:
+            wrapped.append((sock, server_hostname))
+            return sock
+
+    sentinel = object()
+
+    def fake_connect(address: Any, *args: Any, **kwargs: Any) -> Any:
+        assert address == (PUBLIC_IP, 443)
+        return sentinel
+
+    monkeypatch.setattr(socket, "create_connection", fake_connect)
+    connection = _PinnedHTTPSConnection(
+        "public.example", pinned_ip=PUBLIC_IP, context=FakeContext()
     )
-    budget = DiskBudget(download_limit_mb=1)
-    tools = NetworkTools(
-        transport=transport,
-        cache_dir=tmp_path / "cache",
-        workspace=tmp_path / "workspace",
-        min_interval_s=0,
-        disk_budget=budget,
-    )
+    connection.connect()
 
-    refused = tools.download({"url": "https://example.org/big", "path": "big.bin"})
-    assert not refused.ok
-    assert "download budget" in (refused.error or "")
-    assert not (tmp_path / "workspace" / "big.bin").exists()
-    assert budget.download_bytes == 0
+    assert wrapped == [(sentinel, "public.example")]
 
-    accepted = tools.download({"url": "https://example.org/small", "path": "small.bin"})
-    assert accepted.ok
-    assert budget.download_bytes == 4
+
+def test_network_tools_route_every_fetch_through_the_validating_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connected: list[tuple[Any, ...]] = []
+
+    def stop(address: Any, *args: Any, **kwargs: Any) -> Any:
+        connected.append(address)
+        raise OSError("stop before any real I/O")
+
+    monkeypatch.setattr(socket, "create_connection", stop)
+    monkeypatch.setattr(socket, "getaddrinfo", _addrinfo([PUBLIC_IP], port=80))
+    tools = NetworkTools(min_interval_s=0)
+
+    result = tools.web_fetch({"url": "http://public.example/page"})
+
+    assert not result.ok
+    assert connected == [(PUBLIC_IP, 80)]

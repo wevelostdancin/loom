@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 
 import { artifactPath } from "../../api/client";
 import { truncate } from "../../lib/format";
-import type { AgentItem, AgentStep } from "../../lib/transcript/group";
+import { stepsLabel, type AgentItem, type AgentStep } from "../../lib/transcript/group";
 import { reasoningPreview } from "../../lib/transcript/reasoningPreview";
 import { summarizeRun } from "../../lib/transcript/runSummary";
 import { Icon, type IconName } from "../Icons";
@@ -46,7 +46,7 @@ const TOOL_ICON: Record<string, IconName> = {
   ensembl: "search",
   pdb: "search",
   kegg: "search",
-  delegate: "search",
+  delegate: "subagent",
   skill: "list",
   memory_search: "archive",
   memory_add: "archive",
@@ -58,8 +58,6 @@ const TOOL_ICON: Record<string, IconName> = {
   notebook_run: "terminal",
   notebook_verify: "check",
   manage_goal: "list",
-  corpus_add: "archive",
-  corpus_update_hypothesis: "archive",
   data_sources: "search",
   enrichment: "pipelines",
 };
@@ -69,7 +67,7 @@ function ToolDetail({ step }: { step: AgentStep }) {
   const args = step.arguments ?? {};
   if (step.tool === "bash" && typeof args.command === "string") {
     return (
-      <pre className="tx-tool-cmd" aria-label="Команда">
+      <pre className="tx-tool-cmd" role="group" aria-label="Команда">
         <span className="tx-tool-prompt" aria-hidden="true">
           $
         </span>{" "}
@@ -81,7 +79,7 @@ function ToolDetail({ step }: { step: AgentStep }) {
     const lines = args.code.split("\n");
     const shown = lines.slice(0, 12).join("\n");
     return (
-      <pre className="tx-tool-code" aria-label="Код">
+      <pre className="tx-tool-code" role="group" aria-label="Код">
         {shown}
         {lines.length > 12 ? "\n…" : ""}
       </pre>
@@ -92,13 +90,99 @@ function ToolDetail({ step }: { step: AgentStep }) {
     const lines = args.source.split("\n");
     const shown = lines.slice(0, 12).join("\n");
     return (
-      <pre className="tx-tool-code" aria-label="Код ячейки">
+      <pre className="tx-tool-code" role="group" aria-label="Код ячейки">
         {shown}
         {lines.length > 12 ? "\n…" : ""}
       </pre>
     );
   }
   return null;
+}
+
+/** Why a delegated child stopped, in the operator's words (never a bare enum). */
+const STOP_LABEL: Record<string, string> = {
+  budget: "бюджет исчерпан",
+  loop: "повторы",
+  no_progress: "нет прогресса",
+  error: "ошибка",
+  cancelled: "отменён",
+  paused: "пауза",
+};
+
+/**
+ * A delegated run is a card, not a slug row (R2-B2).
+ *
+ * The row used to read "delegate" with a tail-clipped argument dump: no mode, no
+ * step count, no way to continue. The card names the envelope, shows the task
+ * from its beginning, how many steps the child took, whether the answer is
+ * partial, and the id a `continue_id` names. While the child still runs only
+ * the call arguments are known; the event settles the rest.
+ */
+function DelegateCard({ step, state }: { step: AgentStep; state: "done" | "now" }) {
+  const facts = step.delegate;
+  const args = step.arguments ?? {};
+  const mode = facts?.mode ?? (typeof args.mode === "string" ? args.mode : null);
+  const task = typeof args.task === "string" ? args.task.trim() : "";
+  const steps = facts?.steps ?? null;
+  const stop = facts?.stop ? (STOP_LABEL[facts.stop] ?? facts.stop) : "";
+  const partial = facts?.partial === true;
+  // A recon run keeps no transcript and a lost save cannot be resumed: an id
+  // the tool would refuse must not be offered as a continuation.
+  const continuable = facts?.resumable !== false && mode !== "recon";
+  const hint = continuable
+    ? "продолжить: delegate(continue_id=…)"
+    : mode === "recon"
+      ? "recon-запуск не сохраняет транскрипт: продолжить нельзя"
+      : "продолжение недоступно: транскрипт не сохранён";
+
+  return (
+    <div className="tx-delegate" data-tone={step.status}>
+      <div className="tx-delegate-head">
+        <span className="tx-delegate-icon" aria-hidden="true">
+          <Icon name="subagent" size={12} />
+        </span>
+        <span className="tx-delegate-title">Подагент{mode ? ` · ${mode}` : ""}</span>
+        <span className="tx-sr-only">{step.statusLabel}</span>
+        {state === "now" ? (
+          <span className="tx-agent-now">
+            <span className="tx-agent-now-dot" aria-hidden="true" />
+            сейчас
+          </span>
+        ) : null}
+        {steps != null ? <span className="tx-delegate-steps">{stepsLabel(steps)}</span> : null}
+        {partial ? (
+          <span className="tx-delegate-chip" data-tone="warn">
+            частично{stop ? ` · ${stop}` : ""}
+          </span>
+        ) : stop && facts?.stop !== "final" ? (
+          <span className="tx-delegate-chip" data-tone={step.status === "error" ? "error" : "warn"}>
+            {stop}
+          </span>
+        ) : null}
+        {state === "done" && step.durationLabel ? (
+          <span className="tx-agent-dur">{step.durationLabel}</span>
+        ) : null}
+        {step.clock ? (
+          <span className="tx-agent-meta">
+            <time dateTime={step.at ?? undefined}>{step.clock}</time>
+          </span>
+        ) : null}
+      </div>
+      {task ? (
+        <p className="tx-delegate-task" title={task}>
+          {truncate(task, 240)}
+        </p>
+      ) : null}
+      {facts?.delegateId ? (
+        <p className="tx-delegate-id" title={hint}>
+          <span className="tx-delegate-id-label">
+            {continuable ? "continue_id" : "id подагента"}
+          </span>
+          <code className="tx-delegate-id-code">{facts.delegateId}</code>
+        </p>
+      ) : null}
+    </div>
+  );
 }
 
 /** The figures a step produced, as a lightbox instead of a download. */
@@ -122,14 +206,17 @@ function FigureLightbox({ src, alt, onClose }: { src: string; alt: string; onClo
   }, [onClose]);
 
   return (
-    <div className="tx-figure-backdrop" role="presentation" onClick={onClose}>
-      <div
-        className="tx-figure-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label="График шага"
-        onClick={(event) => event.stopPropagation()}
-      >
+    <div
+      className="tx-figure-backdrop"
+      role="presentation"
+      // A pointer-only dismissal: the same pattern the command palette uses.
+      // The dialog owns Escape and the focus trap, and a presentation element
+      // must not be focusable.
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="tx-figure-dialog" role="dialog" aria-modal="true" aria-label="График шага">
         <img className="tx-figure-image" src={src} alt={alt} />
         <button
           ref={closeRef}
@@ -233,29 +320,34 @@ function AgentStepRow({
           ) : null}
         </div>
       ) : null}
-      <div className="tx-agent-call">
-        <span className="tx-agent-mark" aria-hidden="true" />
-        <span className="tx-agent-icon" aria-hidden="true">
-          <Icon name={TOOL_ICON[step.tool] ?? "terminal"} size={12} />
-        </span>
-        <span className="tx-agent-tool">{step.label}</span>
-        <span className="tx-sr-only">{step.statusLabel}</span>
-        {step.args ? <span className="tx-agent-args">{step.args}</span> : null}
-        {state === "done" && step.durationLabel ? (
-          <span className="tx-agent-dur">{step.durationLabel}</span>
-        ) : null}
-        {state === "now" ? (
-          <span className="tx-agent-now">
-            <span className="tx-agent-now-dot" aria-hidden="true" />
-            сейчас
+      {step.tool === "delegate" ? (
+        // A delegation is a subagent card, not a slug row with a clipped task.
+        <DelegateCard step={step} state={state} />
+      ) : (
+        <div className="tx-agent-call">
+          <span className="tx-agent-mark" aria-hidden="true" />
+          <span className="tx-agent-icon" aria-hidden="true">
+            <Icon name={TOOL_ICON[step.tool] ?? "terminal"} size={12} />
           </span>
-        ) : null}
-        {step.clock ? (
-          <span className="tx-agent-meta">
-            <time dateTime={step.at ?? undefined}>{step.clock}</time>
-          </span>
-        ) : null}
-      </div>
+          <span className="tx-agent-tool">{step.label}</span>
+          <span className="tx-sr-only">{step.statusLabel}</span>
+          {step.args ? <span className="tx-agent-args">{step.args}</span> : null}
+          {state === "done" && step.durationLabel ? (
+            <span className="tx-agent-dur">{step.durationLabel}</span>
+          ) : null}
+          {state === "now" ? (
+            <span className="tx-agent-now">
+              <span className="tx-agent-now-dot" aria-hidden="true" />
+              сейчас
+            </span>
+          ) : null}
+          {step.clock ? (
+            <span className="tx-agent-meta">
+              <time dateTime={step.at ?? undefined}>{step.clock}</time>
+            </span>
+          ) : null}
+        </div>
+      )}
       <ToolDetail step={step} />
       {/* A plot is the observation of a plotting call: show it inline, with a
           click for the full size instead of a trip to the artifacts list. */}

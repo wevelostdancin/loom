@@ -152,9 +152,7 @@ def _last_error(store: SessionStore, session_id: str) -> str | None:
     missing audit trail): the terminal status alone does not say why, the
     published event does.
     """
-    for event in reversed(store.get_events(session_id)):
-        if event["kind"] != "error":
-            continue
+    for event in reversed(store.events_of_kinds(session_id, ("error",))):
         try:
             payload = json.loads(event["payload"])
         except (TypeError, json.JSONDecodeError):
