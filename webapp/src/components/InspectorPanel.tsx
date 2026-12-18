@@ -425,7 +425,7 @@ export function InspectorPanel({
         id="inspector-shell"
         aria-label="Инспектор сессии"
         data-open={open}
-        {...(overlay && !open ? { inert: "" } : {})}
+        {...(overlay && !open ? { inert: true } : {})}
       >
         <div
           className="inspector-tabs"

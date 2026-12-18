@@ -402,13 +402,7 @@ function stepStatus(event: SessionEvent): ToolStatus {
 }
 
 type BlockItem =
-  | UserTurnItem
-  | StageGroupItem
-  | AgentItem
-  | HitlItem
-  | VerdictItem
-  | ProfileItem
-  | AssistantItem;
+  UserTurnItem | StageGroupItem | AgentItem | HitlItem | VerdictItem | ProfileItem | AssistantItem;
 
 interface StepPoint {
   time: number | null;

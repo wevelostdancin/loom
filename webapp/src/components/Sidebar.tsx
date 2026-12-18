@@ -137,7 +137,7 @@ export const Sidebar = memo(function Sidebar({
       id="session-sidebar"
       data-open={sidebarOpen}
       aria-label="Список анализов"
-      {...(inert ? { inert: "" } : {})}
+      {...(inert ? { inert: true } : {})}
     >
       <div className="sidebar-head">
         <span className="sidebar-title">Анализы</span>
