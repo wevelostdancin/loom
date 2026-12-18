@@ -8,9 +8,12 @@ clock so ordering assertions never race (or sleep).
 
 from __future__ import annotations
 
+import io
 import itertools
 import json
+import os
 import re
+import zipfile
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -479,6 +482,22 @@ def test_artifacts_list_metadata_and_download(client: TestClient) -> None:
     assert download.headers["content-type"].startswith("text/markdown")
 
 
+def test_artifact_download_is_a_sandboxed_attachment(client: TestClient) -> None:
+    """Agent-authored files must not render as documents on the app origin (S19)."""
+    session_id = _create(client, "artifact headers")
+    artifacts = client.app.state.artifacts
+    key = artifacts.put_bytes(session_id, "page.html", b"<script>alert('xss')</script>")
+    client.app.state.store.add_artifact(session_id, "report", key)
+
+    download = client.get(f"/sessions/{session_id}/artifacts/{key}")
+
+    assert download.status_code == 200
+    assert download.headers["content-type"].startswith("text/html")
+    assert download.headers["x-content-type-options"] == "nosniff"
+    assert download.headers["content-security-policy"] == "sandbox"
+    assert download.headers["content-disposition"].startswith("attachment;")
+
+
 def test_artifact_download_rejects_traversal(client: TestClient) -> None:
     """A crafted ../ key cannot escape runs/{session_id}/ (400/404, never 200)."""
     session_id = _create(client, "traversal target")
@@ -519,8 +538,25 @@ def test_artifact_of_another_session_is_hidden(client: TestClient) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_workspace_image_serves_a_plot_and_refuses_other_files(client: TestClient) -> None:
-    """The transcript asks for plots/plot-1.png from the session workspace."""
+def test_artifacts_list_includes_workspace_files(client: TestClient) -> None:
+    """The panel must show the plots/logs a run wrote, not only the report."""
+    session_id = _create(client, "artifacts")
+    plots = Path(client.app.state.config.artifact_root) / session_id / "workspace" / "plots"
+    plots.mkdir(parents=True)
+    (plots / "plot-1.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    items = client.get(f"/sessions/{session_id}/artifacts").json()["items"]
+
+    workspace = [item for item in items if item["kind"] == "workspace"]
+    assert [item["key"] for item in workspace] == ["plots/plot-1.png"]
+    assert workspace[0]["exists"] is True
+    assert workspace[0]["size"] == 8
+
+
+def test_workspace_serves_plots_inline_and_other_files_as_attachments(
+    client: TestClient,
+) -> None:
+    """The transcript asks for plots/plot-1.png; logs are downloads, not pages."""
     session_id = _create(client, "plot me")
     plots = Path(client.app.state.config.artifact_root) / session_id / "workspace" / "plots"
     plots.mkdir(parents=True)
@@ -534,8 +570,72 @@ def test_workspace_image_serves_a_plot_and_refuses_other_files(client: TestClien
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.content == b"\x89PNG\r\n\x1a\n"
-    # Only pictures: a text file is not served through this route.
-    assert client.get(f"/sessions/{session_id}/workspace/plots/notes.txt").status_code == 404
+    # A log or notebook is a result too: it downloads, but never renders on the
+    # app origin as an HTML/SVG document.
+    notes = client.get(f"/sessions/{session_id}/workspace/plots/notes.txt")
+    assert notes.status_code == 200
+    assert notes.headers["content-type"].startswith("text/plain")
+    assert "attachment" in notes.headers["content-disposition"]
+    assert notes.text == "not an image"
+
+
+def test_workspace_root_symlink_is_refused_by_the_route_and_export(
+    client: TestClient, tmp_path: Path
+) -> None:
+    """A symlinked workspace root must not turn the whole server into a file read."""
+    session_id = _create(client, "symlink root")
+    session_root = Path(client.app.state.config.artifact_root) / session_id
+    session_root.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("TOP SECRET", encoding="utf-8")
+    (session_root / "workspace").symlink_to(outside, target_is_directory=True)
+
+    response = client.get(f"/sessions/{session_id}/workspace/secret.txt")
+
+    assert response.status_code == 404
+    export = client.get(f"/sessions/{session_id}/export")
+    assert export.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(export.content)) as archive:
+        assert not any(name.startswith("workspace/") for name in archive.namelist())
+
+
+def test_workspace_attachment_filename_is_utf8_safe(client: TestClient) -> None:
+    """A Cyrillic filename must not crash header encoding (HTTP 500)."""
+    session_id = _create(client, "unicode name")
+    workspace = Path(client.app.state.config.artifact_root) / session_id / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "график.txt").write_text("ok", encoding="utf-8")
+
+    response = client.get(f"/sessions/{session_id}/workspace/{quote('график.txt', safe='')}")
+
+    assert response.status_code == 200
+    disposition = response.headers["content-disposition"]
+    assert disposition.startswith("attachment;")
+    assert "filename*=UTF-8''" in disposition
+    assert quote("график.txt", safe="") in disposition
+    assert response.text == "ok"
+
+
+def test_workspace_scratch_and_svg_are_not_inline(client: TestClient) -> None:
+    """Sandbox caches are not results; SVG is an attachment, never inline script."""
+    session_id = _create(client, "scratch")
+    workspace = Path(client.app.state.config.artifact_root) / session_id / "workspace"
+    (workspace / ".mpl").mkdir(parents=True)
+    (workspace / ".mpl" / "font.txt").write_text("cache", encoding="utf-8")
+    (workspace / "tmp").mkdir()
+    (workspace / "tmp" / "scratch.txt").write_text("tmp", encoding="utf-8")
+    (workspace / "plot.svg").write_text("<svg/>", encoding="utf-8")
+
+    items = client.get(f"/sessions/{session_id}/artifacts").json()["items"]
+    workspace_keys = [item["key"] for item in items if item["kind"] == "workspace"]
+    assert workspace_keys == ["plot.svg"]
+
+    svg = client.get(f"/sessions/{session_id}/workspace/plot.svg")
+    assert svg.status_code == 200
+    assert svg.headers["content-type"] == "image/svg+xml"
+    assert svg.headers["content-disposition"].startswith("attachment;")
+    assert svg.headers["content-security-policy"] == "sandbox"
 
 
 def test_workspace_image_rejects_traversal_and_symlink_escapes(client: TestClient) -> None:
@@ -795,3 +895,34 @@ def test_cancel_cookie_post_cross_site_is_403(make_app: Callable[..., FastAPI]) 
     assert by_origin.status_code == 403
     assert by_origin.json()["detail"] == "cross-site request rejected"
     assert client.app.state.store.get_session(session_id)["status"] == "pending"
+
+
+def test_workspace_route_refuses_a_symlink_swapped_in_at_open_time(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check and read are one descriptor: a swap cannot redirect the read."""
+    session_id = _create(client, "toctou")
+    workspace = Path(client.app.state.config.artifact_root) / session_id / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "plot.png").write_bytes(b"original")
+    outside = tmp_path / "secret.png"
+    outside.write_bytes(b"TOP SECRET")
+    real_open = os.open
+    swapped = {"done": False}
+
+    def swap_then_open(path, flags, *args, **kwargs):
+        # The agent replaces the checked file with a symlink in the window
+        # between the route checks and the read.
+        if path == "plot.png" and not swapped["done"]:
+            swapped["done"] = True
+            target = workspace / "plot.png"
+            target.unlink()
+            target.symlink_to(outside)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap_then_open)
+
+    response = client.get(f"/sessions/{session_id}/workspace/plot.png")
+
+    assert swapped["done"] is True
+    assert response.status_code == 404

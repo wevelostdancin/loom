@@ -1,20 +1,36 @@
 """Tests for loom.llm.factory.get_llm() error paths.
 
-No real API calls are made: only validation/auto-detection errors and
-missing-extra ImportErrors are exercised.
+No real API calls are made: provider classes are replaced with fakes and
+missing extras are simulated, so even the positive branches run offline.
 """
+
+import sys
+import types
+from typing import Any
 
 import httpx
 import pytest
 
 from loom.llm.factory import ALLOWED_SOURCES, get_llm
 
-try:
-    import langchain_anthropic  # noqa: F401
 
-    HAS_LANGCHAIN_ANTHROPIC = True
-except ImportError:
-    HAS_LANGCHAIN_ANTHROPIC = False
+def _fake_anthropic_module(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Route the factory's lazy ``langchain_anthropic`` import to a fake class.
+
+    Returns the list recording every ``ChatAnthropic(...)`` construction, so a
+    test can prove the positive ``get_llm`` branch really ran — with no network
+    and regardless of whether the extra is installed (no "skip on success").
+    """
+    calls: list[dict[str, Any]] = []
+
+    class FakeChatAnthropic:
+        def __init__(self, **kwargs: Any) -> None:
+            calls.append(kwargs)
+
+    module = types.ModuleType("langchain_anthropic")
+    module.ChatAnthropic = FakeChatAnthropic  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "langchain_anthropic", module)
+    return calls
 
 
 class TestUnknownSource:
@@ -56,21 +72,14 @@ class TestAutoDetection:
             get_llm(model="gpt-oss-20b")
 
     def test_env_source_used_when_valid(self, monkeypatch):
-        """LLM_SOURCE env var drives source selection without hitting the network
-        only if the provider package is installed; otherwise ImportError is raised
-        with the extra hint. We assert the env var is accepted by checking that we
-        do NOT get the 'Unable to determine' error."""
+        """LLM_SOURCE drives selection: the fake provider proves the branch ran."""
+        calls = _fake_anthropic_module(monkeypatch)
         monkeypatch.setenv("LLM_SOURCE", "Anthropic")
-        try:
-            get_llm(model="totally-unknown-model-xyz")
-        except ImportError as e:
-            assert "loom[llm-anthropic]" in str(e)
-        except Exception as e:
-            pytest.fail(f"Unexpected error (env source should be accepted): {e}")
-        else:
-            pytest.skip(
-                "langchain-anthropic installed; construction succeeded without network call"
-            )
+
+        get_llm(model="totally-unknown-model-xyz")
+
+        assert len(calls) == 1
+        assert calls[0]["model_name"] == "totally-unknown-model-xyz"
 
     def test_allowed_sources_contains_providers(self):
         assert {
@@ -103,18 +112,15 @@ class TestCustomSource:
 
 
 class TestMissingExtras:
-    @pytest.mark.skipif(HAS_LANGCHAIN_ANTHROPIC, reason="langchain-anthropic is installed")
-    def test_anthropic_missing_extra_message(self):
+    def test_anthropic_missing_extra_message(self, monkeypatch):
+        """Force the import to fail even when the extra is installed in CI."""
+        monkeypatch.setitem(sys.modules, "langchain_anthropic", None)
         with pytest.raises(ImportError, match=r"loom\[llm-anthropic\]"):
             get_llm(model="claude-3-5-sonnet-20241022")
 
-    def test_openai_missing_extra_message(self):
-        try:
-            import langchain_openai  # noqa: F401
-
-            pytest.skip("langchain-openai is installed")
-        except ImportError:
-            pass
+    def test_openai_missing_extra_message(self, monkeypatch):
+        """Force the import to fail even when the extra is installed in CI."""
+        monkeypatch.setitem(sys.modules, "langchain_openai", None)
         with pytest.raises(ImportError, match=r"loom\[llm-openai\]"):
             get_llm(model="gpt-4o")
 
@@ -131,22 +137,18 @@ class TestMissingExtras:
 
 class TestConfigIntegration:
     def test_config_supplies_model_and_source(self, monkeypatch):
-        """Config values fill unspecified parameters; source from config avoids
-        auto-detection. If the provider extra is missing we still must get the
-        extra-hint ImportError, not an auto-detect failure."""
+        """Config fills model/source and reaches the real provider branch."""
         from loom.core.config import LoomConfig
 
+        calls = _fake_anthropic_module(monkeypatch)
+        # A saved settings override must not shadow the config under test.
+        monkeypatch.setattr("loom.llm.settings.load_llm_settings", lambda config: None)
         config = LoomConfig(llm="claude-3-5-sonnet-20241022", source="Anthropic")
-        try:
-            get_llm(config=config)
-        except ImportError as e:
-            assert "loom[llm-anthropic]" in str(e)
-        except Exception as e:
-            pytest.fail(f"Unexpected error: {e}")
-        else:
-            pytest.skip(
-                "langchain-anthropic installed; construction succeeded without network call"
-            )
+
+        get_llm(config=config)
+
+        assert len(calls) == 1
+        assert calls[0]["model_name"] == "claude-3-5-sonnet-20241022"
 
 
 class TestGpt5ResponsesApi:

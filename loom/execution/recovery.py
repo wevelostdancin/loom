@@ -57,7 +57,7 @@ from loom.execution.nextflow_runner import (
 from loom.execution.outputs import OutputVerification, verify_frozen, verify_outputs
 from loom.execution.plan_store import PlanNotFound, PlanStore
 from loom.execution.service import PlanService
-from loom.store import SESSION_RUNTIMES, SessionStore
+from loom.store import SESSION_RUNTIMES, TERMINAL_STATUSES, SessionStore
 
 logger = logging.getLogger(__name__)
 
@@ -83,8 +83,10 @@ VERIFIED_WITHOUT_EXIT_CODE = "verified_without_exit_code"
 #: The generic "a human must look" pause (also used for an unconfirmed owner).
 MANUAL_REVIEW = "manual_review"
 
-#: Statuses that are over: a terminal session is never re-driven.
-_TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled", "refused"})
+#: Statuses that are over: a terminal session is never re-driven. The set is
+#: owned by the store (SessionStore.cancel_if_active reads the same one), so a
+#: new terminal status cannot drift between the cancel paths and recovery.
+_TERMINAL_STATUSES = TERMINAL_STATUSES
 
 #: Launch-file names that prove a launch happened (or was attempted).
 _LAUNCH_ARTIFACTS = ("trace.txt", ".nextflow.log", "runner.log")

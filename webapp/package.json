@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "description": "Loom web client — a thin SPA over the Loom HTTP API",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
@@ -16,6 +17,7 @@
     "sync-tokens:check": "node scripts/sync-tokens.mjs --check",
     "format": "biome format --write .",
     "format:check": "biome format .",
+    "lint": "biome lint src tests scripts",
     "check:contrast": "node scripts/check-contrast.mjs"
   },
   "dependencies": {

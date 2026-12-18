@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 
-import { api } from "../api/client";
+import { ApiError, api } from "../api/client";
 import { PipelineRequestDialog } from "../components/PipelineRequestDialog";
 import type { PipelineEstimate, PipelineListResponse, PipelineSummary } from "../api/types";
 import { Icon } from "../components/Icons";
@@ -200,7 +200,21 @@ export function PipelinesView() {
     setActionError(null);
     try {
       if (action === "approve") await api.approvePipeline(name);
-      else await api.promotePipeline(name);
+      else {
+        try {
+          await api.promotePipeline(name);
+        } catch (cause) {
+          // A 409 means the manifest is not production-ready (no calibrated
+          // thresholds / placeholder outputs). The operator may still accept
+          // the risk, but only by saying so: core is what the selector uses.
+          if (!(cause instanceof ApiError) || cause.status !== 409) throw cause;
+          const confirmed = window.confirm(
+            `${name}: ${cause.message}\n\nВсё равно добавить в Core? Пайплайн станет кандидатом селектора, вердикт по нему считаться не будет.`,
+          );
+          if (!confirmed) return;
+          await api.promotePipeline(name, true);
+        }
+      }
       setReloadKey((key) => key + 1);
     } catch (cause) {
       setActionError(errorMessage(cause));

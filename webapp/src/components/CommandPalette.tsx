@@ -42,11 +42,69 @@ export function CommandPalette({
     setQuery("");
     setActive(0);
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // The rest of the shell must be unreachable while the dialog is modal.
+    // Snapshot the current flags: on overlay layouts the sidebar may already
+    // own the inert state, and closing the palette must give it back.
+    const background = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        ".skip-link, .rail, .sidebar, .sidebar-resizer, .scrim, .main, .mobile-nav",
+      ),
+    );
+    const wasInert = background.map((element) => element.hasAttribute("inert"));
+    background.forEach((element) => {
+      element.setAttribute("inert", "");
+    });
     const timer = window.setTimeout(() => inputRef.current?.focus(), 0);
     return () => {
       window.clearTimeout(timer);
+      background.forEach((element, index) => {
+        if (wasInert[index]) element.setAttribute("inert", "");
+        else element.removeAttribute("inert");
+      });
       previous?.focus();
     };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        // The palette owns Escape while modal. Re-enabling the app hotkeys
+        // synchronously would otherwise let the same event reach window and
+        // close an already-open sidebar drawer.
+        event.stopPropagation();
+        closeRef.current();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      // Options carry tabIndex=-1 and are moved with arrows; only the input
+      // (and any real control) may hold Tab focus.
+      const items = Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((element) => element.offsetParent !== null);
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (!first || !last) return;
+      const active = document.activeElement as HTMLElement | null;
+      if (!active || !dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      } else if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
   }, [open]);
 
   useEffect(() => {
@@ -69,11 +127,6 @@ export function CommandPalette({
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.nativeEvent.isComposing) return;
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closeRef.current();
-      return;
-    }
     if (event.key === "ArrowDown") {
       event.preventDefault();
       setActive((index) => (index + 1) % Math.max(1, filtered.length));
@@ -88,22 +141,6 @@ export function CommandPalette({
       event.preventDefault();
       run(filtered[active]);
       return;
-    }
-    if (event.key === "Tab" && dialogRef.current) {
-      const focusable = dialogRef.current.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
-      );
-      if (focusable.length === 0) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (!first || !last) return;
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
     }
   };
 

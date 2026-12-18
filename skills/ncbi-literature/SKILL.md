@@ -18,7 +18,7 @@ version: 1
 - `ncbi` action=`summary` db=`pubmed` ids=`...` — названия и авторы;
 - `ncbi` action=`fetch` db=`nuccore` ids=`...` rettype=`fasta` — последовательность;
 - `ncbi` action=`search` db=`taxon` term=`Escherichia coli` — таксономия;
-- `literature` action=`europepmc` query=`...` — аннотации Europe PMC.
+- `web_fetch` url=`https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=...&format=json` — аннотации Europe PMC.
 
 # Правила
 

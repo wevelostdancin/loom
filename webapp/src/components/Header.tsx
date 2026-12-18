@@ -1,4 +1,4 @@
-import type { AgentMode, CostSummary, RunMode, SessionStatus, TabKey } from "../api/types";
+import type { CostSummary, RunMode, SessionStatus, TabKey } from "../api/types";
 import {
   STATUS_LABEL,
   STATUS_TONE,
@@ -7,7 +7,9 @@ import {
   formatTokens,
   taskTitle,
 } from "../lib/format";
-import { MODE_HINT, MODE_LABEL, agentModeOf, modeOf } from "../lib/mode";
+import { MODE_HINT, MODE_LABEL, modeOf } from "../lib/mode";
+import { Button } from "../ui/Button";
+import { IconButton } from "../ui/IconButton";
 import { Icon } from "./Icons";
 
 export const TABS: { key: TabKey; label: string }[] = [
@@ -16,22 +18,9 @@ export const TABS: { key: TabKey; label: string }[] = [
   { key: "cost", label: "Токены" },
 ];
 
-/**
- * An Explore session's panes (spec §4.2): the same chat, plus the research
- * views — corpus, hypotheses, artifacts, journal — and the research report.
- */
-export const EXPLORE_TABS: { key: TabKey; label: string }[] = [
-  { key: "transcript", label: "Ход" },
-  { key: "corpus", label: "Корпус" },
-  { key: "hypotheses", label: "Гипотезы" },
-  { key: "artifacts", label: "Артефакты" },
-  { key: "journal", label: "Журнал" },
-  { key: "report", label: "Отчёт" },
-];
-
 /** The label of any pane, for the screen-reader announcement. */
 export function tabLabel(tab: TabKey): string {
-  return [...TABS, ...EXPLORE_TABS].find((item) => item.key === tab)?.label ?? "Ход";
+  return TABS.find((item) => item.key === tab)?.label ?? "Ход";
 }
 
 export function Header({
@@ -40,6 +29,7 @@ export function Header({
   sessionId,
   updatedAt,
   connected,
+  streamAttempt = 0,
   tab,
   onTab,
   onToggleSidebar,
@@ -53,7 +43,6 @@ export function Header({
   busy,
   onJumpToNow,
   mode,
-  agentMode,
   analysis,
   cost = null,
   phase = null,
@@ -63,11 +52,12 @@ export function Header({
   status: SessionStatus | null;
   sessionId: string | null;
   mode?: RunMode | null;
-  agentMode?: AgentMode | null;
   /** False for a conversation: the report tab is hidden. */
   analysis?: boolean | null;
   updatedAt: string | null;
   connected: boolean;
+  /** Failed SSE reconnects; shown as "повтор N" instead of a silent dot. */
+  streamAttempt?: number;
   tab: TabKey;
   onTab: (tab: TabKey) => void;
   onToggleSidebar: () => void;
@@ -98,31 +88,26 @@ export function Header({
   // An open gate makes the human the blocker: the chip says so, plainly.
   const chipText = pending ? "ждёт вас" : status ? STATUS_LABEL[status] : "";
   const phaseText = canStop && phase ? phase : null;
-  // A conversation has no report. Tokens are real for any
-  // session (the strip above shows the live count), so an Auto session keeps
-  // the cost view in the header instead of it being a palette dead end.
-  // An Explore session owns the research panes instead: its token count stays
-  // in the strip, and its run panes give way to the research report.
-  const explore = agentModeOf(agentMode) === "explore";
-  const tabs = explore
-    ? EXPLORE_TABS
-    : analysis === false
+  // A conversation has no report. Tokens are real for any session (the strip
+  // above shows the live count), so a chat keeps the cost view in the header
+  // instead of it being a palette dead end.
+  const tabs =
+    analysis === false
       ? TABS.filter((item) => item.key === "transcript" || item.key === "cost")
       : TABS;
   return (
     <header className="main-head">
-      <button
-        type="button"
+      <IconButton
         id="sidebar-toggle"
-        className="icon-btn sidebar-toggle"
-        aria-label="Открыть список анализов"
+        className="sidebar-toggle"
+        label="Открыть список анализов"
         aria-expanded={sidebarOpen}
         aria-controls="session-sidebar"
         title="Список анализов (⌘B)"
         onClick={onToggleSidebar}
       >
         <Icon name="menu" />
-      </button>
+      </IconButton>
       <div className="main-title-wrap">
         {sessionId && tab === "transcript" ? (
           <h1 className="main-title" title={title ?? "Loom"}>
@@ -170,9 +155,7 @@ export function Header({
                 )
               ) : null}
               {/* The trust chip names the contract of the run in trust terms
-                  (spec §3.3): authoritative, or explicitly without a verdict.
-                  The ecosystem has no chip here: "Explore" names the research
-                  home and the rail, never the run header. */}
+                  (spec §3.3): authoritative, or explicitly without a verdict. */}
               {mode ? (
                 <span
                   className="chip chip-mode"
@@ -195,10 +178,25 @@ export function Header({
               ) : null}
               <span
                 className="conn"
-                title={connected ? "Поток событий подключён" : "Поток событий отключён"}
+                title={
+                  connected
+                    ? "Поток событий подключён"
+                    : streamAttempt > 0
+                      ? `Поток событий отключён — повтор ${streamAttempt}`
+                      : "Поток событий отключён"
+                }
               >
-                <span className="status-dot" data-tone={connected ? "run" : "idle"} />
-                <span className="hide-sm">{connected ? "на связи" : "нет связи"}</span>
+                <span
+                  className="status-dot"
+                  data-tone={connected ? "run" : streamAttempt > 0 ? "wait" : "idle"}
+                />
+                <span>
+                  {connected
+                    ? "на связи"
+                    : streamAttempt > 0
+                      ? `повтор ${streamAttempt}`
+                      : "нет связи"}
+                </span>
               </span>
             </>
           ) : (
@@ -238,41 +236,35 @@ export function Header({
       ) : null}
       <div className="header-actions">
         {sessionId && canStop && onStop ? (
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm stop-btn"
+          <Button
+            variant="ghost"
+            size="sm"
+            className="stop-btn"
             onClick={onStop}
-            disabled={stopping}
+            loading={stopping}
             title="Остановить запуск"
           >
             <Icon name="stop" size={14} />
             <span className="btn-label">{stopping ? "Останавливаю…" : "Остановить"}</span>
-          </button>
+          </Button>
         ) : null}
         {stopError ? (
           <span className="form-error header-stop-error" role="alert">
             {stopError}
           </span>
         ) : null}
-        <button
-          type="button"
-          className="icon-btn"
-          title="Команды (⌘K)"
-          aria-label="Команды"
-          onClick={onPalette}
-        >
+        <IconButton label="Команды" title="Команды (⌘K)" onClick={onPalette}>
           <Icon name="search" size={16} />
-        </button>
-        <button
-          type="button"
-          className={refreshing ? "icon-btn is-spinning" : "icon-btn"}
+        </IconButton>
+        <IconButton
+          label="Обновить"
           title="Обновить (R)"
-          aria-label="Обновить"
+          spinning={refreshing}
           onClick={onRefresh}
           disabled={busy || refreshing}
         >
           <Icon name="refresh" size={15} />
-        </button>
+        </IconButton>
       </div>
     </header>
   );

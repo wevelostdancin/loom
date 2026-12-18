@@ -326,7 +326,6 @@ def healing_session(
         artifact_root=str(tmp_path / "runs"),
         data_roots=[str(data)],
         nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
-        explore_requires_pipeline_approval=False,
     )
     store = SessionStore(config.db_path)
     service = SessionRunnerService(
@@ -414,6 +413,7 @@ class TestFailureObservation:
         assert payload["raw_log_path"] == str(tmp_path / "runner.log")
         assert json.loads(build_failure_observation(failure, tmp_path, [])) == payload
 
+    @pytest.mark.slow
     def test_the_review_carries_the_json_failure_without_log_text(self, tmp_path: Path) -> None:
         """Integration: the manual-review content carries the JSON observation only."""
         runner = FakeHealingStepRunner()  # always fails with OOM
@@ -438,6 +438,7 @@ class TestFailureObservation:
 
 
 class TestRunState:
+    @pytest.mark.slow
     def test_the_drive_accumulates_interventions(self, tmp_path: Path) -> None:
         runner = FakeHealingStepRunner()  # always fails with OOM
         _config, store, service, session_id = healing_session(
@@ -471,6 +472,7 @@ class TestRunState:
         records = ledger_records(store, session_id)
         assert [record.exit_code for record in records] == [0]
 
+    @pytest.mark.slow
     def test_the_failure_observation_lands_once(self, tmp_path: Path) -> None:
         """T11.3: the failure text lands once, however many attempts failed.
 
@@ -488,6 +490,7 @@ class TestRunState:
         assert "failure" in pending_content(store, session_id)
         assert len(runner.calls) == 3
 
+    @pytest.mark.slow
     def test_successful_heal_leaves_no_failure_state(self, tmp_path: Path) -> None:
         """A healed run ends done: no pending gate, no error frame."""
         runner = FakeHealingStepRunner(fail_times=1)
@@ -499,6 +502,7 @@ class TestRunState:
         assert store.get_pending(session_id) is None
         assert [event for event in service.events.replay(session_id) if event.kind == "error"] == []
 
+    @pytest.mark.slow
     def test_a_still_failing_run_keeps_the_failure_visible(self, tmp_path: Path) -> None:
         """A run that never healed is not reported as done."""
         runner = FakeHealingStepRunner()  # always fails with OOM
@@ -516,6 +520,7 @@ class TestRunState:
 class TestAppliedOOMDelta:
     """A repair revision carries the strategy delta, not just an intention."""
 
+    @pytest.mark.slow
     def test_an_oom_repair_carries_the_raised_memory(self, tmp_path: Path) -> None:
         runner = FakeHealingStepRunner(fail_times=1)  # OOM once, then succeeds
         _config, store, service, session_id = healing_session(
@@ -570,7 +575,6 @@ class TestHealingSession:
             artifact_root=str(tmp_path / "runs"),
             data_roots=[str(data)],
             nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
-            explore_requires_pipeline_approval=False,
         )
         store = SessionStore(config.db_path)
         llm = FakeLLM([AIMessage(content="<solution>done</solution>")])
@@ -578,6 +582,7 @@ class TestHealingSession:
         analysis = AnalysisSpec.model_validate(yaml.safe_load(HEAL_ANALYSIS))
         return config, store, service, analysis, data
 
+    @pytest.mark.slow
     def test_intervention_limit_then_waiting_hitl_manual_review(self, tmp_path) -> None:
         """2 repair revisions exhausted → waiting_hitl (manual_review)."""
         runner = FakeHealingStepRunner()  # always fails with OOM
@@ -611,6 +616,7 @@ class TestHealingSession:
         assert first["before"]["resources"]["memory_gb"] == 32
         assert first["after"]["resources"]["memory_gb"] == 64
 
+    @pytest.mark.slow
     def test_healed_run_completes_with_intervention_log(self, tmp_path) -> None:
         """OOM heals on the first repair → done, one intervention logged."""
         runner = FakeHealingStepRunner(fail_times=1)
@@ -630,6 +636,7 @@ class TestHealingSession:
         assert len(intervention_events) == 1
         assert store.get_pending(session_id) is None
 
+    @pytest.mark.slow
     def test_intervention_event_in_sse_stream(self, monkeypatch, tmp_path) -> None:
         """The intervention record is visible in the SSE stream (§8, §2.6).
 

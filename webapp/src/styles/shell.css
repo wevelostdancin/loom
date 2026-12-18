@@ -539,6 +539,19 @@ body[data-resizing="true"] {
   line-height: var(--loom-lh-meta);
 }
 
+/* The update check result: quiet by default, louder only when it is news. */
+.settings-text[data-tone="ok"] {
+  color: var(--loom-success-text);
+}
+
+.settings-text[data-tone="warn"] {
+  color: var(--loom-warn-text);
+}
+
+.settings-text[data-tone="error"] {
+  color: var(--loom-error-text);
+}
+
 .settings-help {
   margin: -2px 0 0;
   color: var(--loom-label-caption);
@@ -583,6 +596,14 @@ body[data-resizing="true"] {
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
+}
+
+/* On a phone the update buttons are the section's only actions: give them the
+   full 44px touch target instead of the compact desktop box. */
+@media (max-width: 719.98px) {
+  .settings-update-actions .btn {
+    min-height: var(--loom-touch);
+  }
 }
 
 .shortcut-grid {
@@ -675,29 +696,6 @@ body[data-resizing="true"] {
   color: var(--loom-label-3);
   font-size: var(--loom-fs-body);
   line-height: var(--loom-lh-body);
-}
-
-/* The one secondary way into the research ecosystem: the mode switch itself
-   lives in the composer bar, so the start screen must not repeat it. */
-.welcome-explore-link {
-  align-self: flex-start;
-  min-height: var(--loom-touch);
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--loom-accent-text);
-  font: inherit;
-  font-size: var(--loom-fs-caption);
-  cursor: pointer;
-}
-
-.welcome-explore-link:hover {
-  text-decoration: underline;
-}
-
-.welcome-explore-link:focus-visible {
-  outline: 2px solid var(--loom-focus);
-  outline-offset: 2px;
 }
 
 .welcome .composer-wrap {
@@ -890,7 +888,7 @@ body[data-resizing="true"] {
     bottom: 0;
     z-index: 30;
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(7, 1fr);
     height: calc(56px + env(safe-area-inset-bottom));
     padding-bottom: env(safe-area-inset-bottom);
     border-top: var(--loom-hairline) solid var(--loom-border-2);
@@ -903,6 +901,9 @@ body[data-resizing="true"] {
     align-items: center;
     justify-content: center;
     gap: 2px;
+    /* The grid gives each destination an equal column: UA button padding would
+       add ~12px per cell and push the seven-column bar past the viewport. */
+    padding: 0;
     min-height: var(--loom-touch);
     border: 0;
     background: transparent;
@@ -1228,4 +1229,49 @@ body[data-resizing="true"] {
 
 .tx-reasoning-head::after {
   inset: -10px 0;
+}
+
+/* ---------------------------------------------------------- short viewports
+ * 844×390 landscape: the timeline, the context dock and the tall welcome hero
+ * used to push the composer below the fold (send at y=432 in a 390px window).
+ * Compact chrome keeps the input on screen without covering the reading area.
+ */
+@media (max-height: 520px) and (max-width: 900px) {
+  .session-timeline {
+    display: none;
+  }
+
+  .composer-wrap > .context-dock {
+    display: none;
+  }
+
+  .welcome {
+    min-height: 0;
+    padding-block: 8px;
+  }
+
+  .welcome-brand {
+    font-size: clamp(28px, 7vh, 44px);
+  }
+
+  .welcome-head {
+    margin-top: 6px;
+  }
+
+  .welcome .composer-wrap {
+    margin-top: 10px;
+  }
+
+  .welcome-status {
+    margin: 8px 0 0;
+  }
+
+  .welcome-foot {
+    margin-top: 8px;
+    padding-top: 6px;
+  }
+
+  .composer textarea {
+    min-height: 32px;
+  }
 }

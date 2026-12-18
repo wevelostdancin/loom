@@ -86,6 +86,7 @@ def test_bare_loom_starts_serve_and_opens_browser(
     assert opened == ["http://127.0.0.1:8000/"]
 
 
+@pytest.mark.slow
 def test_no_open_flag_and_env_disable_browser(
     fake_uvicorn: _FakeUvicorn, opened: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -106,6 +107,7 @@ def test_no_open_flag_and_env_disable_browser(
     assert opened == []
 
 
+@pytest.mark.slow
 def test_serve_open_flag_and_env_enable_browser(
     fake_uvicorn: _FakeUvicorn, opened: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -148,6 +150,7 @@ def test_serve_help_still_lists_subcommands() -> None:
         assert command in result.output
 
 
+@pytest.mark.slow
 def test_doctor_reports_missing_spa_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LOOM_WEBAPP_DIST", str(tmp_path / "missing-dist"))
 

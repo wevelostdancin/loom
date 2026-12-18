@@ -10,7 +10,8 @@ Two pieces:
   counts come from the response usage block when available (LangChain
   ``usage_metadata``, Anthropic-style ``.usage``, OpenAI-style
   ``usage.prompt_tokens``/``usage.completion_tokens``); otherwise they are
-  estimated from the text length (``chars / 4``) and marked ``estimated``.
+   estimated from the text length (chars/4 for Latin, /2 for non-Latin) and
+   marked ``estimated``. Inlined image blocks get a fixed token allowance.
 - :func:`render_usage_summary` — the tokens-only Markdown section body for
   the WP5 report (no USD is computed for any provider).
 
@@ -20,6 +21,7 @@ whatever model the factory (or a test) produced.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -29,6 +31,7 @@ __all__ = [
     "UsageCallback",
     "UsageRecord",
     "detect_provider",
+    "estimate_text_tokens",
     "estimate_tokens",
     "extract_usage",
     "render_usage_summary",
@@ -40,6 +43,11 @@ UsageCallback = Callable[[str, int, int], None]
 
 #: Average characters per token for the length-based estimate (WP6: chars/4).
 _CHARS_PER_TOKEN = 4
+#: Cyrillic and CJK tokenize about twice as dense as Latin text (B19).
+_CHARS_PER_TOKEN_NON_LATIN = 2
+#: Fixed token allowance for one inlined image block (B23): base64 payloads
+#: must not be flattened to zero tokens when no provider usage is available.
+_IMAGE_TOKENS = 1_000
 
 
 @dataclass
@@ -58,10 +66,28 @@ class UsageRecord:
     output_tokens: int
     estimated: bool
 
+    def as_mapping(self) -> dict[str, int]:
+        """The token mapping the agent's price/usage sinks expect."""
+        return {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens}
+
+
+def estimate_text_tokens(text: str) -> float:
+    """Rough token count: chars/4 for ASCII, chars/2 for non-ASCII (B19).
+
+    Shared with :mod:`loom.agent.compaction` so the cost estimate and the
+    compaction trigger disagree only about the view they are given, not about
+    how dense a script is.
+    """
+    if not text:
+        return 0.0
+    non_ascii = sum(1 for char in text if ord(char) > 127)
+    latin = len(text) - non_ascii
+    return latin / _CHARS_PER_TOKEN + non_ascii / _CHARS_PER_TOKEN_NON_LATIN
+
 
 def estimate_tokens(text: str) -> int:
-    """Estimate the token count of a text as ``len(text) // 4`` (WP6)."""
-    return len(text) // _CHARS_PER_TOKEN
+    """Estimate the token count of a text, non-ASCII aware (WP6, B19)."""
+    return int(estimate_text_tokens(text))
 
 
 def _content_text(content: Any) -> str:
@@ -85,6 +111,43 @@ def _messages_text(messages: Any) -> str:
     return "".join(parts)
 
 
+def _image_blocks(content: Any) -> int:
+    """Count image blocks in one content value, nested lists included (B23)."""
+    if isinstance(content, Mapping):
+        return int(
+            content.get("type") in ("image", "image_url")
+            or "image" in content
+            or "image_url" in content
+        )
+    if isinstance(content, Sequence) and not isinstance(content, str):
+        return sum(_image_blocks(block) for block in content)
+    return 0
+
+
+def _content_tokens(content: Any) -> int:
+    """Estimated tokens of one message content, images included (B23)."""
+    return estimate_tokens(_content_text(content)) + _IMAGE_TOKENS * _image_blocks(content)
+
+
+def _messages_tokens(messages: Any) -> int:
+    """Estimated prompt tokens across all messages (B19/B23)."""
+    if isinstance(messages, str):
+        return estimate_tokens(messages)
+    return sum(
+        _content_tokens(getattr(message, "content", str(message))) for message in messages or []
+    )
+
+
+def _response_tokens(response: Any) -> int:
+    """Estimated output tokens: answer text plus tool-call args (B24)."""
+    tokens = _content_tokens(getattr(response, "content", ""))
+    for call in getattr(response, "tool_calls", None) or []:
+        args = call.get("args") if isinstance(call, Mapping) else getattr(call, "args", None)
+        if args is not None:
+            tokens += estimate_tokens(json.dumps(args, ensure_ascii=False, default=str))
+    return tokens
+
+
 def extract_usage(response: Any) -> UsageRecord | None:
     """Extract token usage from an LLM response (WP6).
 
@@ -104,8 +167,8 @@ def extract_usage(response: Any) -> UsageRecord | None:
     """
     meta = getattr(response, "usage_metadata", None)
     if isinstance(meta, Mapping):
-        input_tokens = meta.get("input_tokens")
-        output_tokens = meta.get("output_tokens")
+        input_tokens = meta.get("input_tokens", meta.get("prompt_tokens"))
+        output_tokens = meta.get("output_tokens", meta.get("completion_tokens"))
         if input_tokens is not None and output_tokens is not None:
             return UsageRecord(int(input_tokens), int(output_tokens), estimated=False)
 
@@ -211,15 +274,16 @@ class CostTrackingLLM:
         """Call the wrapped model and report this call's token usage (WP6).
 
         Exact usage from the response when available; otherwise a
-        length-based estimate (``chars / 4``) marked ``estimated`` — works
-        with test fakes whose responses carry no usage block.
+        length-based estimate (chars/4 for Latin, /2 for non-Latin, plus a
+        fixed allowance per image block) marked ``estimated`` — works with
+        test fakes whose responses carry no usage block.
         """
         response = self._inner.invoke(messages, **kwargs)
         record = extract_usage(response)
         if record is None:
             record = UsageRecord(
-                input_tokens=estimate_tokens(_messages_text(messages)),
-                output_tokens=estimate_tokens(_content_text(getattr(response, "content", ""))),
+                input_tokens=_messages_tokens(messages),
+                output_tokens=_response_tokens(response),
                 estimated=True,
             )
         self.last_record = record

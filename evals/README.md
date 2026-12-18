@@ -20,7 +20,6 @@ Scenarios:
 | test_agent_scenarios.py::test_a_crash_reports_the_run_from_the_ledger_without_re_executing | A crash between the write-ahead record and the answer is reconciled from the ledger, never re-executed. |
 | test_agent_scenarios.py::test_cost_reservation_refuses_the_call_before_it_is_made | The USD guard reserves before the call and refuses the over-budget call. |
 | test_agent_scenarios.py::test_a_pending_call_is_answered_before_a_new_model_call | The provider history never ends with an unanswered tool call. |
-| test_explore_scenario.py::test_a_research_thread_ends_in_a_report_citing_every_source | A Loom Explore thread reads five sources, runs a notebook experiment and ends in a research report whose citations resolve to locators — with no forced approval (spec §14 criterion 1). |
 
 Task-level probes on the deterministic synthetic fixture
 (examples/synthetic-rnaseq) — the platform must bring a bio task to an honest

@@ -15,27 +15,37 @@ free, and no extra secret has to be stored. ``SameSite=Strict`` plus the
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
 import mimetypes
+import os
+import stat
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from loom.core.config import LoomConfig
 from loom.core.hitl import interaction_type_of
 from loom.provenance.artifacts import LocalStore
+from loom.provenance.export import workspace_files
 from loom.server.auth import (
     REMEMBER_COOKIE_MAX_AGE_S,
     SESSION_LOGIN_MAX_AGE_S,
+    AuthAlreadyConfigured,
+    AuthPasswordRejected,
     AuthRecord,
+    AuthState,
+    AuthValidationError,
     RateLimiter,
     login_cookie_value,
     request_is_loopback,
@@ -43,7 +53,7 @@ from loom.server.auth import (
     verify_password,
 )
 from loom.server.runner_service import SessionRunnerService, hitl_profile_name
-from loom.store import AGENT_MODE_ALIASES, SESSION_STATUSES, SessionStore
+from loom.store import SESSION_STATUSES, SessionStore
 
 __all__ = [
     "LOGIN_COOKIE",
@@ -65,11 +75,10 @@ LOGIN_COOKIE = "loom_login"
 #: Largest integer SQLite can bind (``INTEGER`` is signed 64-bit).
 MAX_SEQ = 9_223_372_036_854_775_807
 
-#: Media types the workspace route serves inline: pictures a tool drew. Anything
-#: else is a 404, so the route never becomes a generic workspace file read.
-_WORKSPACE_IMAGE_TYPES = frozenset(
-    {"image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml"}
-)
+#: Media types the workspace route serves inline: raster pictures a tool drew.
+#: SVG is deliberately excluded: it can carry script, and an agent-authored
+#: file must not execute on the app origin. Everything else is an attachment.
+_WORKSPACE_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 
 #: Cookie lifetime (7 days). The launch token itself never reaches the browser.
 SESSION_COOKIE_MAX_AGE_S = 7 * 24 * 3600
@@ -83,6 +92,8 @@ _API_PREFIXES = (
     "sessions",
     "batch",
     "batches",
+    # No /corpus route exists any more, but the prefix stays so an old client
+    # gets a JSON 404 instead of the SPA shell.
     "corpus",
     "pipelines",
     "health",
@@ -92,14 +103,74 @@ _API_PREFIXES = (
     "redoc",
     "openapi.json",
     "inbox",
+    "export",
     "data",
     "audit",
-    "demo",
     "pilot",
     "share",
     "assistant",
     "system",
 )
+
+
+def _attachment_disposition(name: str) -> str:
+    """A safe Content-Disposition for an agent-controlled filename.
+
+    Starlette encodes headers as latin-1, so a Cyrillic name in the legacy
+    quoted form raised UnicodeEncodeError (HTTP 500). The ASCII fallback keeps
+    old clients working; RFC 5987 carries the real UTF-8 name.
+    """
+    ascii_name = name.encode("ascii", "ignore").decode("ascii") or "download"
+    ascii_name = "".join(ch for ch in ascii_name if ch not in '"\\\r\n') or "download"
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def _open_workspace_file(root: Path, key: str) -> tuple[int, os.stat_result]:
+    """Open one regular file below ``root`` without following a symlink.
+
+    Checking a path and then opening it by name lets an agent swap the checked
+    file for a symlink in between (TOCTOU). Walking the key one component at a
+    time with ``O_NOFOLLOW`` and returning the descriptor makes the check and
+    the read the same object: a symlink below the root is refused, and the
+    route serves exactly the inode it validated.
+
+    Raises:
+        OSError: The key is missing, is a symlink, or is not a regular file.
+
+    """
+    parts = Path(key).parts
+    dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"not a regular file: {key!r}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, info
+
+
+def _close_fd(fd: int) -> None:
+    """Close a descriptor once; a double close must not fail the response."""
+    with contextlib.suppress(OSError):
+        os.close(fd)
+
+
+def _file_chunks(fd: int, size: int = 64 * 1024) -> Iterator[bytes]:
+    """Stream an open descriptor in bounded chunks (closed when it ends)."""
+    try:
+        while chunk := os.read(fd, size):
+            yield chunk
+    finally:
+        _close_fd(fd)
 
 
 def _signature(secret: str, expires_at: int) -> str:
@@ -169,6 +240,20 @@ class PasswordLoginRequest(BaseModel):
     remember: bool = False
 
 
+class SetupRequest(BaseModel):
+    """Body of ``POST /auth/setup`` (the first-run account)."""
+
+    username: str = ""
+    password: str = ""
+
+
+class PasswordChangeRequest(BaseModel):
+    """Body of ``POST /auth/password`` (the settings dialog)."""
+
+    current_password: str = ""
+    new_password: str = ""
+
+
 class SessionSummary(BaseModel):
     """One row of the session browser (``GET /sessions``)."""
 
@@ -183,10 +268,7 @@ class SessionSummary(BaseModel):
     has_report: bool = False
     #: Pilot trust contract: reproduce (authoritative) or explore.
     mode: str | None = None
-    #: Run mode of the agent: auto or explore. A legacy ``manual`` row reads as
-    #: auto, with the manual preset carried by ``hitl_profile`` (spec §3.2).
-    agent_mode: str | None = None
-    #: HITL preset of the run: free (Explore), smart (Auto default) or manual.
+    #: HITL preset of the run: smart (default) or manual.
     hitl_profile: str | None = None
     actor: str | None = None
     pipeline_name: str | None = None
@@ -340,15 +422,8 @@ def _decode_json(raw: Any) -> Any:
 
 
 def _session_row(store: SessionStore, row: dict[str, Any]) -> dict[str, Any]:
-    """A row with the legacy mode alias and the HITL preset resolved.
-
-    ``manual`` is no longer a run mode: a stored legacy row reports auto plus
-    the manual preset (spec §3.2), so a client never has to know the alias.
-    """
+    """A row with the HITL preset resolved (a legacy manual row reads manual)."""
     enriched = dict(row)
-    enriched["agent_mode"] = AGENT_MODE_ALIASES.get(
-        str(row.get("agent_mode") or "").strip().lower(), row.get("agent_mode")
-    )
     enriched["hitl_profile"] = hitl_profile_name(store, row["session_id"], row)
     return enriched
 
@@ -366,7 +441,6 @@ def _summary(row: dict[str, Any]) -> SessionSummary:
         pending_type=row.get("pending_type"),
         has_report=bool(row.get("has_report")),
         mode=row.get("mode"),
-        agent_mode=row.get("agent_mode"),
         hitl_profile=row.get("hitl_profile"),
         actor=row.get("actor"),
         pipeline_name=row.get("pipeline_name"),
@@ -409,7 +483,13 @@ def _cost_summary(store: SessionStore, session_id: str) -> dict[str, Any]:
 def _artifact_rows(
     store: SessionStore, artifacts: LocalStore, session_id: str
 ) -> list[ArtifactItem]:
-    """Artifact references decorated with existence and size."""
+    """Artifact references decorated with existence and size.
+
+    The table only holds the files the platform registered (report, trace,
+    crate). The run's plots, notebooks and logs live in its workspace and are
+    listed too: "Артефакты" used to show a report while every figure the agent
+    drew was invisible without a terminal.
+    """
     items: list[ArtifactItem] = []
     for row in store.get_artifacts(session_id):
         key = str(row["minio_key"])
@@ -423,6 +503,23 @@ def _artifact_rows(
                 except OSError:
                     size = None
         items.append(ArtifactItem(kind=str(row["kind"]), key=key, exists=exists, size=size))
+    session_root = artifacts.local_path(session_id)
+    workspace = artifacts.local_path(f"{session_id}/workspace")
+    if workspace is not None and not workspace.is_symlink():
+        # The walk is a generator sorted per directory: a session that wrote
+        # thousands of files does not materialise the whole tree first.
+        seen = {item.key for item in items}
+        for relative, resolved in workspace_files(workspace, session_root=session_root):
+            if len(items) >= 500:
+                break
+            if relative in seen:
+                continue
+            seen.add(relative)
+            try:
+                size = resolved.stat().st_size
+            except OSError:
+                continue
+            items.append(ArtifactItem(kind="workspace", key=relative, exists=True, size=size))
     return items
 
 
@@ -431,29 +528,74 @@ def _artifact_rows(
 # ---------------------------------------------------------------------------
 
 
-def build_public_router(config: LoomConfig, auth_record: AuthRecord | None = None) -> APIRouter:
-    """Routes reachable without an established session (login/state probe).
+def build_public_router(config: LoomConfig, auth: AuthState) -> APIRouter:
+    """Routes reachable without an established session (login, setup, state probe).
 
     Args:
-        config: Application config; ``api_token`` decides open vs token mode.
-        auth_record: Password record read from ``config.auth_file``; None means
-            no password is configured (loopback open mode and bearer only).
+        config: Application config; ``api_token`` decides open vs token mode and
+            ``setup_allowed`` scopes the first-run setup mode.
+        auth: Live holder of the password record. Reading it per request is what
+            makes a runtime setup or password change take effect without a
+            restart (the factory used to freeze the record at create_app time).
 
     Returns:
-        Router with ``GET /auth/me``, ``POST /auth/login``, ``POST /auth/session``,
-        ``POST /auth/logout``.
+        Router with ``GET /auth/me``, ``POST /auth/login``, ``POST /auth/setup``,
+        ``POST /auth/password``, ``POST /auth/session`` and ``POST /auth/logout``.
 
     """
     router = APIRouter(tags=["web"])
 
+    def _throttle(request: Request) -> tuple[RateLimiter, str]:
+        """Count one credential attempt for its source address.
+
+        Returns the limiter and the key so a success can reset the window; an
+        over-limit attempt is a 429 with the growing ``Retry-After``.
+        """
+        limiter: RateLimiter = request.app.state.login_limiter
+        source = request.client.host if request.client is not None else "unknown"
+        retry_after = limiter.retry_after(source)
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=429,
+                detail="too many attempts",
+                headers={"Retry-After": str(retry_after)},
+            )
+        return limiter, source
+
+    def _issue_login_cookie(
+        request: Request, response: Response, record: AuthRecord, *, remember: bool
+    ) -> None:
+        """Set the signed HttpOnly login cookie for ``record``.
+
+        A session cookie (no Max-Age) dies with the browser; "remember me" keeps
+        it for 30 days (spec §3.1). Setup and a password change always use the
+        session form: the caller is at the keyboard right now.
+        """
+        max_age = REMEMBER_COOKIE_MAX_AGE_S if remember else SESSION_LOGIN_MAX_AGE_S
+        response.set_cookie(
+            LOGIN_COOKIE,
+            login_cookie_value(record, int(time.time()) + max_age),
+            max_age=max_age if remember else None,
+            httponly=True,
+            samesite="lax",
+            secure=request.url.scheme == "https",
+            path="/",
+        )
+
     @router.get("/auth/me")
     def auth_me(request: Request) -> dict[str, Any]:
         """Report whether the caller is authenticated and whether a login is needed."""
-        # Spec §3.2: the laptop itself (loopback) never needs a password; a
-        # deployment with no credential at all is the old open dev mode.
+        record = auth.record
+        # Spec §3.2: the laptop itself (loopback) never needs a password. A
+        # deployment with no credential at all used to be open to every caller,
+        # which only the bind gate made safe. Setup mode is the one state where
+        # a credential-less non-loopback caller is reachable by design, so only
+        # there does it read as "not set up yet" instead of open; the
+        # LOOM_ALLOW_INSECURE_BIND opt-out keeps its documented open contract.
         loopback = request_is_loopback(request)
-        open_mode = loopback or (config.api_token is None and auth_record is None)
-        login_ok = verify_login_cookie(auth_record, request.cookies.get(LOGIN_COOKIE))
+        no_credential = config.api_token is None and record is None
+        open_mode = loopback or (no_credential and not config.setup_allowed)
+        login_ok = verify_login_cookie(record, request.cookies.get(LOGIN_COOKIE))
         token_ok = config.api_token is not None and verify_cookie(
             config.api_token, request.cookies.get(SESSION_COOKIE)
         )
@@ -463,7 +605,11 @@ def build_public_router(config: LoomConfig, auth_record: AuthRecord | None = Non
             "authenticated": authenticated,
             "open_mode": open_mode,
             "auth_required": not open_mode and not authenticated,
-            "username": auth_record.username if login_ok and auth_record is not None else None,
+            # The SPA offers the first-run screen while this is true and the
+            # "change password" dialog while ``password_login`` is true.
+            "setup_required": no_credential and not open_mode,
+            "password_login": record is not None,
+            "username": record.username if login_ok and record is not None else None,
             "cookie": SESSION_COOKIE,
             # Explicit pilot contract: one trusted user, not an admin role.
             "mode": "pilot_single_user",
@@ -480,36 +626,77 @@ def build_public_router(config: LoomConfig, auth_record: AuthRecord | None = Non
         (status, body and headers), and an unknown user still pays for one
         scrypt run, so the response does not reveal whether the account exists.
         """
-        limiter: RateLimiter = request.app.state.login_limiter
-        source = request.client.host if request.client is not None else "unknown"
-        retry_after = limiter.retry_after(source)
-        if retry_after is not None:
-            raise HTTPException(
-                status_code=429,
-                detail="too many attempts",
-                headers={"Retry-After": str(retry_after)},
-            )
+        limiter, source = _throttle(request)
         username = payload.username if payload is not None else ""
         password = payload.password if payload is not None else ""
-        record = auth_record
+        record = auth.record
         known = record is not None and tokens_equal(record.username, username)
         if not verify_password(record if known else None, password) or record is None:
             raise HTTPException(status_code=401, detail="invalid credentials")
         limiter.reset(source)
         remember = payload is not None and payload.remember
-        max_age = REMEMBER_COOKIE_MAX_AGE_S if remember else SESSION_LOGIN_MAX_AGE_S
-        response.set_cookie(
-            LOGIN_COOKIE,
-            login_cookie_value(record, int(time.time()) + max_age),
-            # A session cookie (no Max-Age) dies with the browser; "remember
-            # me" keeps it for 30 days (spec §3.1).
-            max_age=max_age if remember else None,
-            httponly=True,
-            samesite="lax",
-            secure=request.url.scheme == "https",
-            path="/",
-        )
+        _issue_login_cookie(request, response, record, remember=remember)
         return {"ok": True, "open_mode": False}
+
+    @router.post("/auth/setup", status_code=201)
+    def auth_setup(
+        request: Request, response: Response, payload: SetupRequest | None = None
+    ) -> dict[str, Any]:
+        """Create the one password account from the first-run screen.
+
+        This route is reachable without a credential by design — the very first
+        visit has none — so it must be impossible once configured: a password
+        account or an API token answers 409, and the file itself is created
+        exclusively, so a race between two callers cannot overwrite an account
+        either. The setup window is the operator's responsibility: a port
+        published before the first account exists is unauthenticated, which is
+        why compose publishes it on host loopback only.
+        """
+        limiter, source = _throttle(request)
+        if config.api_token is not None or auth.record is not None:
+            raise HTTPException(status_code=409, detail="authentication is already configured")
+        username = payload.username if payload is not None else ""
+        password = payload.password if payload is not None else ""
+        try:
+            record = auth.configure(username, password)
+        except AuthValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except AuthAlreadyConfigured as exc:
+            raise HTTPException(
+                status_code=409, detail="authentication is already configured"
+            ) from exc
+        limiter.reset(source)
+        _issue_login_cookie(request, response, record, remember=False)
+        return {"ok": True, "username": record.username}
+
+    @router.post("/auth/password")
+    def auth_change_password(
+        request: Request,
+        response: Response,
+        payload: PasswordChangeRequest | None = None,
+    ) -> dict[str, Any]:
+        """Change the password; a fresh cookie replaces the now-dead session.
+
+        The login cookie is signed with the stored hash, so every cookie issued
+        before the change stops verifying for free; the caller gets a new one so
+        the browser that made the change stays signed in.
+        """
+        limiter, source = _throttle(request)
+        if auth.record is None:
+            raise HTTPException(status_code=409, detail="password login is not configured")
+        current = payload.current_password if payload is not None else ""
+        new = payload.new_password if payload is not None else ""
+        try:
+            record = auth.change_password(current, new)
+        except AuthValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except AuthAlreadyConfigured as exc:
+            raise HTTPException(status_code=409, detail="password login is not configured") from exc
+        except AuthPasswordRejected as exc:
+            raise HTTPException(status_code=401, detail="invalid current password") from exc
+        limiter.reset(source)
+        _issue_login_cookie(request, response, record, remember=False)
+        return {"ok": True}
 
     @router.post("/auth/session")
     def auth_login(
@@ -717,35 +904,60 @@ def build_private_router(
         return FileResponse(
             resolved,
             media_type=media_type,
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                # An artifact is agent-authored: never let HTML/SVG from a run
+                # execute on the app origin (stored XSS next to the login cookie).
+                "Content-Security-Policy": "sandbox",
+                "Content-Disposition": _attachment_disposition(Path(key).name),
+            },
         )
 
     @router.get("/sessions/{session_id}/workspace/{key:path}")
     def workspace_image(session_id: str, key: str) -> Response:
-        """Serve one image from the session workspace (a plot a tool wrote).
+        """Serve one file from the session workspace (a plot, log or output).
 
         Plots land in <artifact_root>/<session_id>/workspace/plots/plot-N.png and
         the journal names them workspace-relative (plots/plot-1.png), so the
-        transcript asks for exactly that key. Only image types are served: an
-        absolute key, a ".." segment, a symlink that resolves outside the
-        workspace or any non-image is a 404, never a file read.
+        transcript asks for exactly that key. Images render inline; every other
+        type is an attachment. An absolute key, a ".." segment or a symlink below
+        the workspace root is a 404: the file is opened once with O_NOFOLLOW and
+        served from that descriptor, never read by name after the checks.
         """
         _get_session(store, session_id)
         if not key or Path(key).is_absolute() or ".." in Path(key).parts:
             raise HTTPException(status_code=404, detail="unknown workspace file")
-        workspace = (Path(config.artifact_root) / session_id / "workspace").resolve()
+        session_root = (Path(config.artifact_root) / session_id).resolve()
+        workspace = session_root / "workspace"
+        # A symlinked workspace root would make every file look "inside" it;
+        # reject the root itself before resolving anything under it.
+        if workspace.is_symlink():
+            raise HTTPException(status_code=404, detail="workspace file is not available")
         try:
-            resolved = (workspace / key).resolve(strict=True)
-            resolved.relative_to(workspace)
+            workspace_root = workspace.resolve(strict=True)
+            workspace_root.relative_to(session_root)
+            fd, info = _open_workspace_file(workspace_root, key)
         except (OSError, ValueError):
             raise HTTPException(status_code=404, detail="workspace file is not available") from None
-        media_type = mimetypes.guess_type(str(resolved))[0]
-        if media_type not in _WORKSPACE_IMAGE_TYPES or not resolved.is_file():
-            raise HTTPException(status_code=404, detail="workspace file is not an image")
-        return FileResponse(
-            resolved,
+        name = Path(key).name
+        media_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        headers = {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            # Even a direct navigation to an agent-written document is sandboxed.
+            "Content-Security-Policy": "sandbox",
+            "Content-Length": str(info.st_size),
+        }
+        if media_type not in _WORKSPACE_IMAGE_TYPES:
+            # A log, notebook, SVG or table is a download, not an inline
+            # document: never let agent-authored markup run on the app origin.
+            headers["Content-Disposition"] = _attachment_disposition(name)
+        return StreamingResponse(
+            _file_chunks(fd),
             media_type=media_type,
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            headers=headers,
+            background=BackgroundTask(_close_fd, fd),
         )
 
     @router.get("/batches", response_model=BatchListResponse)

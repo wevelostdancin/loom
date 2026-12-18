@@ -45,6 +45,7 @@ from loom.core.sandbox import (
     sandbox_available,
     sandboxed_command,
 )
+from loom.core.sandbox import sandbox_env as _core_sandbox_env
 from loom.core.sandbox_container import DockerExecutor
 
 __all__ = [
@@ -90,18 +91,14 @@ def resolve_sandbox_mode(raw: str | None = None) -> str:
 
 
 def sandbox_env(workspace: Path) -> dict[str, str]:
-    """Environment of a sandboxed command: private HOME and temp inside the workspace."""
+    """Environment of a sandboxed command: private HOME and temp inside the workspace.
+
+    The allowlist lives in :mod:`loom.core.sandbox` so bash and run_tool share
+    one definition (S1: no server secrets in the agent's environment).
+    """
     tmp = workspace / "tmp"
     tmp.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    env.update(
-        {
-            "HOME": str(workspace),
-            "TMPDIR": str(tmp),
-            "MPLCONFIGDIR": str(workspace / ".mpl"),
-        }
-    )
-    return env
+    return _core_sandbox_env(workspace)
 
 
 def sandbox_launch(
@@ -122,7 +119,7 @@ def sandbox_launch(
     here, so `bash` and `run_tool` share one boundary.
     """
     if policy is None or sandbox_mode == "off":
-        return argv, None, False, None
+        return argv, sandbox_env(workspace), False, None
     wrapped = sandboxed_command(argv, policy)
     if wrapped is not None and sandbox_available(policy):
         return wrapped, sandbox_env(workspace), True, None
@@ -138,7 +135,7 @@ def sandbox_launch(
             ),
         )
     logger.warning("%s: platform sandbox unavailable; the effect policy is the only gate", label)
-    return argv, None, False, None
+    return argv, sandbox_env(workspace), False, None
 
 
 class BashArgs(ToolArgs):

@@ -78,6 +78,23 @@ def test_chunks_assemble_and_complete_writes_the_file(client: TestClient, tmp_pa
     assert (tmp_path / "uploads" / "s1" / "reads.fastq").read_bytes() == BODY
 
 
+def test_chunked_upload_part_and_final_file_are_private(client: TestClient, tmp_path: Path) -> None:
+    """A resumable upload must not leave a world-readable part or result (S20)."""
+    inbox = tmp_path / "uploads" / "s1"
+
+    _chunk(client, "reads.fastq", 0, BODY[:10])
+    part = inbox / ".reads.fastq.part"
+    assert part.is_file()
+    assert part.stat().st_mode & 0o777 == 0o600
+
+    _chunk(client, "reads.fastq", 10, BODY[10:])
+    completed = client.post("/uploads/complete", params={"session_id": "s1", "name": "reads.fastq"})
+    assert completed.status_code == 200, completed.text
+
+    final = inbox / "reads.fastq"
+    assert final.stat().st_mode & 0o777 == 0o600
+
+
 def test_an_interrupted_upload_resumes_from_the_reported_offset(
     client: TestClient, tmp_path: Path
 ) -> None:

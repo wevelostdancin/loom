@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { EVENT_KINDS, type SessionEvent } from "../api/types";
-import { appendEvents, foldEvents, GATE_NODES, settlesDraft, type AnswerDelta } from "./events";
+import { foldEvents, GATE_NODES, settlesDraft, type AnswerDelta } from "./events";
 
 function event(seq: number, kind: string, payload: Record<string, unknown> = {}): SessionEvent {
   return { seq, kind, payload, created_at: null };
@@ -108,12 +108,47 @@ describe("foldEvents", () => {
     expect(fold.pending?.content).toEqual(content);
   });
 
+  it("demotes a gate node when the authoritative snapshot has no gate", () => {
+    const fold = foldEvents([event(1, "hitl_pending", { type: "qc_gate" })], null);
+
+    expect(fold.pending).toBeNull();
+    expect(fold.graph.nodes.every((node) => node.status !== "waiting_hitl")).toBe(true);
+  });
+
+  it("clears the gate and the graph when the gate is resolved", () => {
+    const fold = foldEvents([
+      event(1, "hitl_pending", { type: "effect_approval", content: { tool: "download" } }),
+      event(2, "hitl_resolved", { decision: "approve" }),
+    ]);
+
+    expect(fold.pending).toBeNull();
+    expect(fold.graph.nodes.every((node) => node.status !== "waiting_hitl")).toBe(true);
+  });
+
   it("prefers the authoritative pending gate over a stale event", () => {
     const fold = foldEvents([event(3, "hitl_pending", { type: "manual_review" })], {
       type: "interrupted_run",
       content: null,
     });
     expect(fold.pending?.type).toBe("interrupted_run");
+  });
+
+  it("keeps a live gate when the snapshot is older than the journal", () => {
+    const events = [event(1, "hitl_pending", { type: "qc_gate", content: {} })];
+    // The detail was fetched at seq 0; the gate event landed after it. The
+    // empty snapshot must not demote the gate the journal already shows.
+    const fold = foldEvents(events, null, 0);
+    expect(fold.pending?.type).toBe("qc_gate");
+    expect(fold.graph.nodes.find((node) => node.id === GATE_NODES.qc_gate)?.status).toBe(
+      "waiting_hitl",
+    );
+  });
+
+  it("lets a snapshot at least as new as the journal settle the gate", () => {
+    const events = [event(1, "hitl_pending", { type: "qc_gate", content: {} })];
+    const fold = foldEvents(events, null, 1);
+    expect(fold.pending).toBeNull();
+    expect(fold.graph.nodes.every((node) => node.status !== "waiting_hitl")).toBe(true);
   });
 
   it("adds Nextflow processes as subprocess nodes and deduplicates them", () => {
@@ -200,15 +235,6 @@ describe("foldEvents", () => {
   });
 });
 
-describe("appendEvents", () => {
-  it("is equivalent to folding the concatenation", () => {
-    const first = [event(1, "stage", { node: "select_pipeline" })];
-    const second = [event(2, "hitl_pending", { type: "manual_review" })];
-    const appended = appendEvents(first, second);
-    expect(appended).toEqual(foldEvents([...first, ...second]));
-  });
-});
-
 describe("foldEvents — durable execution contract", () => {
   it("reads the pinned PlanRun progress payload (all five fields)", () => {
     const fold = foldEvents([
@@ -238,6 +264,20 @@ describe("foldEvents — durable execution contract", () => {
     expect(fold.log[1]?.text).toContain("100%");
     // A skipped step is not a success claim.
     expect(fold.log[1]?.tone).toBe("neutral");
+  });
+
+  it("does not paint a rejected gate as success", () => {
+    const fold = foldEvents([
+      event(1, "hitl_pending", { type: "manual_review" }),
+      event(2, "hitl_resolved", { decision: "reject" }),
+    ]);
+    expect(fold.log.find((entry) => entry.kind === "hitl_resolved")?.tone).toBe("warn");
+
+    const approved = foldEvents([
+      event(1, "hitl_pending", { type: "manual_review" }),
+      event(2, "hitl_resolved", { decision: "approve" }),
+    ]);
+    expect(approved.log.find((entry) => entry.kind === "hitl_resolved")?.tone).toBe("success");
   });
 
   it("keeps a warning distinct from success and from error", () => {
@@ -473,5 +513,14 @@ describe("foldEvents — background jobs (Task 6)", () => {
       }),
     ]);
     expect(fold.jobs).toEqual([]);
+  });
+});
+
+describe("legacy journal rows", () => {
+  it("labels a removed Explore corpus_summary row instead of its raw kind", () => {
+    const fold = foldEvents([
+      event(1, "corpus_summary", { text: "Итог сессии: зафиксировано вложений — 1." }),
+    ]);
+    expect(fold.log.some((entry) => entry.text.includes("итог сессии"))).toBe(true);
   });
 });

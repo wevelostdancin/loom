@@ -788,3 +788,32 @@ def test_an_unsealed_journal_turns_an_audited_action_into_503(tmp_path: Path) ->
         assert "audit seal" in detail
     finally:
         store.close()
+
+
+def test_a_wiped_file_journal_is_not_reported_as_clean(tmp_path: Path) -> None:
+    """Rows removed while the key stays must not verify: that is the whole point.
+
+    The key is created by the first audited write, so a file-backed store whose
+    key exists but whose journal has no rows had rows deleted (or the first
+    write failed after the key landed). Reporting ok=True there laundered a
+    wiped journal (review of the fixes, 2026-11-12).
+    """
+    db_path = tmp_path / "loom.db"
+    store = SessionStore(str(db_path))
+    try:
+        store.add_audit("pilot", "test.action", None, "detail")
+        assert store.verify_audit_chain().ok is True
+    finally:
+        store.close()
+
+    _raw(db_path, "DELETE FROM audit")
+
+    reopened = SessionStore(str(db_path))
+    try:
+        status = reopened.verify_audit_chain()
+        assert status.ok is False
+        assert status.empty is True
+        assert status.key_present is True
+        assert "key exists" in status.reason
+    finally:
+        reopened.close()

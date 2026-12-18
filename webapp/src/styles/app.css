@@ -44,6 +44,15 @@ a:hover {
   text-decoration: underline;
 }
 
+/* Link-shaped buttons are buttons: the underline would read as a second
+   affordance on the same control (CompletionCard, ArtifactsPanel, ExportView).
+   `.btn` is the legacy recipe and needs the same reset. */
+a.btn:hover,
+a.ui-btn:hover,
+a.tx-btn:hover {
+  text-decoration: none;
+}
+
 code,
 pre,
 .mono {
@@ -551,35 +560,6 @@ textarea::placeholder {
   inset: -9px 0;
 }
 
-/* The run-mode toggle of a new session (spec §3.1): same recipe, same hit zone. */
-.composer-mode button {
-  position: relative;
-}
-
-.composer-mode button::after {
-  content: "";
-  position: absolute;
-  inset: -9px 0;
-}
-
-.composer-topic select {
-  height: 26px;
-  max-width: 240px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: var(--loom-r-sm);
-  background: var(--loom-bg-l1);
-  color: var(--loom-label-2);
-  font-size: var(--loom-fs-micro);
-  box-shadow: var(--loom-elev-stroke);
-  cursor: pointer;
-}
-
-.composer-topic select:focus-visible {
-  outline: 2px solid var(--loom-focus);
-  outline-offset: 2px;
-}
-
 /* ------------------------------------------------------------- status */
 
 .conn {
@@ -970,50 +950,6 @@ textarea::placeholder {
   position: relative;
 }
 
-.mode-switch {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-
-.mode-option {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 10px 12px;
-  border: var(--loom-hairline) solid var(--loom-border-1);
-  border-radius: var(--loom-r-md);
-  background: var(--loom-bg-l1);
-  color: var(--loom-label-2);
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background var(--loom-t-fast) var(--loom-ease),
-    border-color var(--loom-t-fast) var(--loom-ease);
-}
-
-.mode-option:hover {
-  background: var(--loom-hover);
-}
-
-.mode-option[data-active="true"] {
-  border-color: var(--loom-accent-text);
-  background: var(--loom-accent-weak);
-  color: var(--loom-label-1);
-}
-
-.mode-option-title {
-  font-size: var(--loom-fs-ui);
-  font-weight: 600;
-}
-
-.mode-option-hint {
-  font-size: var(--loom-fs-caption);
-  color: var(--loom-label-caption);
-  line-height: 1.35;
-}
-
 .chip[data-mode="reproduce"] {
   color: var(--loom-success-text);
   background: var(--loom-success-weak);
@@ -1031,8 +967,12 @@ textarea::placeholder {
 .composer-tools-left {
   display: inline-flex;
   align-items: center;
+  /* A phone cannot fit the segmented switch, the data picker and the upload
+     button on one line: wrap the group instead of widening main-body. */
+  flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .composer-data {
@@ -1049,37 +989,6 @@ textarea::placeholder {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.welcome-demo {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  margin-top: 14px;
-  padding: 14px 16px;
-  border: var(--loom-hairline) solid var(--loom-border-1);
-  border-radius: var(--loom-r-md);
-  background: var(--loom-bg-l1);
-}
-
-.welcome-demo-title {
-  font-size: var(--loom-fs-ui);
-  font-weight: 600;
-  color: var(--loom-label-1);
-}
-
-.welcome-demo .btn {
-  flex: none;
-  white-space: nowrap;
-}
-
-.welcome-demo-text {
-  margin: 3px 0 0;
-  max-width: 56ch;
-  color: var(--loom-label-caption);
-  font-size: var(--loom-fs-caption);
-  line-height: 1.45;
 }
 
 .welcome-checks {
@@ -1200,7 +1109,8 @@ textarea::placeholder {
   font-family: var(--loom-font-code);
 }
 
-.inbox-page {
+.inbox-page,
+.export-page {
   padding-top: 18px;
 }
 
@@ -1210,6 +1120,15 @@ textarea::placeholder {
   justify-content: space-between;
   gap: 16px;
   margin-bottom: 18px;
+}
+
+/* Same fold as .ui-page-header (ui.css): the head stacks instead of squeezing
+   its title and actions side by side on a phone. */
+@media (max-width: 720px) {
+  .page-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
 }
 
 .page-title {
@@ -1232,6 +1151,33 @@ textarea::placeholder {
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.inbox-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The inbox's compact buttons keep their 24px box; the hit zone reaches the
+   44px touch target vertically, inside the row's own 12px padding. */
+.inbox-actions .btn-sm,
+.inbox-row-actions .btn-sm {
+  position: relative;
+}
+
+.inbox-actions .btn-sm::after,
+.inbox-row-actions .btn-sm::after {
+  content: "";
+  position: absolute;
+  inset: -10px 0;
+}
+
+.inbox-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .inbox-row {
@@ -1325,24 +1271,12 @@ textarea::placeholder {
     grid-template-columns: 1fr;
   }
 
-  .welcome-demo {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-
   .inbox-row {
     flex-wrap: wrap;
   }
 }
 
 /* ------------------------------------------------- assistant */
-
-.welcome-demo-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  justify-content: flex-end;
-}
 
 .dialog-assistant {
   width: min(860px, calc(100vw - 32px));
@@ -1431,12 +1365,6 @@ textarea::placeholder {
   font-family: var(--loom-font-code);
   font-size: var(--loom-fs-code);
   overflow: auto;
-}
-
-@media (max-width: 719.98px) {
-  .welcome-demo-actions {
-    justify-content: flex-start;
-  }
 }
 
 /* Welcome: one quiet status line instead of four competing chips. */

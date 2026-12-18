@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from loom.agent.tools.base import ToolResult
-from loom.agent.tools.sources.base import SOURCE_CLOSE
+from loom.agent.tools.fence import SOURCE_CLOSE
 
 __all__ = [
     "CHARS_PER_TOKEN",

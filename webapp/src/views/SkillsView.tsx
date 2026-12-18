@@ -144,13 +144,20 @@ function SkillEditor({
   };
 
   return (
-    <div className="sv-modal-scrim" role="presentation" onClick={onClose}>
+    // Pointer-only dismissal, as in the command palette: the modal handles
+    // Escape and a presentation scrim must not take focus.
+    <div
+      className="sv-modal-scrim"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
       <div
         className="sv-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="skill-editor-title"
-        onClick={(event) => event.stopPropagation()}
       >
         <header className="sv-modal-head">
           <h2 id="skill-editor-title">{skill ? "Редактировать скилл" : "Новый скилл"}</h2>
@@ -241,13 +248,20 @@ export function SkillPreviewDialog({
   onDelete: (skill: SkillDetail) => void;
 }) {
   return (
-    <div className="sv-modal-scrim" role="presentation" onClick={onClose}>
+    // Pointer-only dismissal, as in the command palette: the modal handles
+    // Escape and a presentation scrim must not take focus.
+    <div
+      className="sv-modal-scrim"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
       <div
         className="sv-modal sv-preview"
         role="dialog"
         aria-modal="true"
         aria-labelledby="skill-preview-title"
-        onClick={(event) => event.stopPropagation()}
       >
         <header className="sv-modal-head">
           <h2 id="skill-preview-title" className="mono">

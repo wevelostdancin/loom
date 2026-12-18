@@ -8,6 +8,15 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+#: Extra drive workers beyond the compute concurrency: a conversation must
+#: still start while every pipeline slot is busy.
+#:
+#: It lives in the config module, not in the server package, because the
+#: queue worker needs it to decide whether to dispatch and must not import
+#: ``loom.server`` to do it (2026-11-12 audit: queue -> server was the one
+#: layer inversion in the package graph).
+DIALOG_HEADROOM = 2
+
 #: Modules the sandbox preloads before the audit hook is installed (spec §7.2).
 #: C extensions legitimately call ``ctypes.dlopen``, so importing them inside
 #: the sandbox would be indistinguishable from an escape. The set is
@@ -53,6 +62,9 @@ class NextflowConfig:
     #: Wall-clock cap for one Nextflow run (seconds). None waits forever;
     #: the runner service fills it from LoomConfig.timeout_seconds.
     run_timeout_s: float | None = None
+    #: Wall-clock cap for one preparation command (seconds). LOOM_PRE_COMMAND_TIMEOUT_S
+    #: fills it; the runner service copies the deployment value here.
+    pre_command_timeout_s: float = 3600.0
 
 
 @dataclass
@@ -83,6 +95,10 @@ class LoomConfig:
     #: hours, so this is opt-in. A hung run otherwise owns its queue slot.
     run_timeout_seconds: float | None = None
 
+    #: Wall-clock cap for one preparation command (an index build is minutes
+    #: long). LOOM_PRE_COMMAND_TIMEOUT_S overrides the one-hour default.
+    pre_command_timeout_s: float = 3600.0
+
     # LLM settings (API keys still from environment)
     llm: str = "claude-sonnet-4-6"
     temperature: float = 0.7
@@ -99,16 +115,6 @@ class LoomConfig:
     # ``context_max_observation_chars`` (no LLM summarization call).
     context_recent_turns: int = 3
     context_max_observation_chars: int = 800
-
-    # Agent-only answer path (temporary TRUST/SAFETY escape hatch, §7): when
-    # the selector concludes that NO pipeline fits the task (an explicit
-    # ``{"pipeline": null}`` answer), route the session to the plain
-    # generate/execute agent loop and answer directly instead of pausing for a
-    # human pipeline choice. This deliberately lets the agent answer tasks
-    # outside the pipeline/bioinformatics contour; it is intended to be
-    # RESTRICTED once the product decides the agent must stay inside the
-    # pipeline contour (set ``LOOM_AGENT_FALLBACK=0`` or default False).
-    agent_fallback_enabled: bool = True
 
     # Pipeline registry and references
     registry_path: str = "./pipelines"
@@ -160,6 +166,27 @@ class LoomConfig:
     # execution by design — opt in deliberately (``LOOM_ALLOW_INSECURE_BIND=1``).
     allow_insecure_bind: bool = False
 
+    # First-run setup (``LOOM_SETUP=1``): the browser creates the account, so a
+    # non-loopback bind is allowed before any credential exists. The port is
+    # then unauthenticated until that account is created, and completing the
+    # setup window is the operator's responsibility. Off by default: without
+    # it a non-loopback bind still needs a token or a password file.
+    setup_allowed: bool = False
+
+    #: Extra ``Host`` names accepted from a loopback peer
+    #: (``LOOM_ALLOWED_HOSTS=loom.lab.example,box.lan``, comma-separated).
+    #:
+    #: Why the default is empty: a loopback caller is unauthenticated by design,
+    #: so the only thing that separates "the operator's own browser" from "a
+    #: page the operator happens to have open" is the request's origin. A DNS
+    #: rebinding attack resolves the attacker's name to 127.0.0.1, which makes
+    #: the peer loopback while the ``Host``/``Origin`` headers still name the
+    #: attacker; the API therefore accepts only loopback names (``localhost``,
+    #: ``127.0.0.1``, ``[::1]``, ``::1``) from a loopback peer and asks the
+    #: operator to list anything else (a same-host reverse proxy, a lab DNS
+    #: name). Non-loopback peers are unaffected: they authenticate anyway.
+    allowed_hosts: list[str] = field(default_factory=list)
+
     # LLM source (auto-detected if None)
     source: str | None = None
 
@@ -182,23 +209,9 @@ class LoomConfig:
     #: Hard cap of one uploaded file, in megabytes; a larger body is a 413.
     upload_max_mb: int = 2048
 
-    #: Explore's opt-in gate for ``run_plan`` (spec §5.2): off by default, so
-    #: the free profile runs a plan without a forced question; ``true`` restores
-    #: the operator gate for conservative deployments.
-    explore_requires_pipeline_approval: bool = False
-
-    #: Session disk caps of the free (Explore) profile: the corpus plus
-    #: downloads together, and downloads alone. 0 disables a cap.
-    disk_budget_mb: int = 2048
-    download_limit_mb: int = 500
-
     #: Agent profiling (docs/agent-auto.md §3.1): measure the input folder and
     #: publish a report before the drive. Off by default.
     agent_profiling: bool = False
-    #: How the agent reports: "auto" runs to the end and reports once,
-    #: "manual" pauses after the profile and after every step, "explore"
-    #: researches first and gates run_plan behind an approval.
-    agent_mode: str = "auto"
     #: Caps of the tool-calling loop; 0 = unlimited (cost is a report, not a
     #: gate). The anti-loop guards (repeats, no-progress) always stay on.
     agent_max_steps: int = 0
@@ -273,13 +286,7 @@ class LoomConfig:
     #: are marked unverified. TOFU never auto-runs: the decision gate asks.
     reference_policy: str = "curated"
 
-    #: Synthetic demo fixture root for the one-click first-run demo.
-    demo_path: str = "./examples/synthetic-rnaseq"
-
     # -- Sandbox (agent-generated code) --------------------------------------
-    #: Run Python code in an isolated child process with an audit hook and
-    #: resource limits. Disabling this is a deliberate local-only escape hatch.
-    sandbox_enabled: bool = True
     #: Shell/R execution stays off unless explicitly allowed; it then runs
     #: through the platform sandbox (sandbox-exec/bwrap) or fails closed.
     sandbox_allow_shell: bool = False
@@ -310,6 +317,21 @@ class LoomConfig:
     #: Where the update pipeline keeps SQLite snapshots (spec §2.2.2); empty
     #: means ``<artifact_root>/backups``.
     backups_dir: str = ""
+    #: Container image whose newer digest the UI offers to install; empty means
+    #: this deployment does not track one (the native `loom update` path).
+    update_image: str = ""
+    #: Internal URL of the updater service (`loom update-agent`); empty means
+    #: no updater is deployed and the UI shows the manual host command.
+    updater_url: str = ""
+    #: Optional shared secret between the API and the updater service.
+    updater_token: str = ""
+    #: Where the updater records its phase; empty means
+    #: `<artifact_root>/update-state.json`.
+    update_state: str = ""
+    #: How long `POST /system/update` waits for the updater before it lifts
+    #: maintenance again (a failed pull must not leave the server refusing
+    #: sessions until the next restart).
+    update_timeout_s: int = 900
 
     def __post_init__(self) -> None:
         """Load any environment variable overrides if they exist."""
@@ -323,6 +345,9 @@ class LoomConfig:
         env_run_timeout = os.getenv("LOOM_RUN_TIMEOUT_SECONDS")
         if env_run_timeout:
             self.run_timeout_seconds = float(env_run_timeout)
+        env_pre_command_timeout = os.getenv("LOOM_PRE_COMMAND_TIMEOUT_S")
+        if env_pre_command_timeout:
+            self.pre_command_timeout_s = float(env_pre_command_timeout)
         env_llm = os.getenv("LOOM_LLM") or os.getenv("LOOM_LLM_MODEL")
         if env_llm:
             self.llm = env_llm
@@ -350,16 +375,6 @@ class LoomConfig:
         env_source = os.getenv("LOOM_SOURCE")
         if env_source:
             self.source = env_source
-        # Agent-only answer fallback (temporary, see the field doc): accept
-        # the usual truthy spellings; anything else disables it.
-        env_agent_fallback = os.getenv("LOOM_AGENT_FALLBACK")
-        if env_agent_fallback is not None:
-            self.agent_fallback_enabled = env_agent_fallback.strip().lower() in {
-                "1",
-                "true",
-                "yes",
-                "on",
-            }
         env_artifact_root = os.getenv("LOOM_ARTIFACT_ROOT")
         if env_artifact_root:
             self.artifact_root = env_artifact_root
@@ -377,6 +392,13 @@ class LoomConfig:
         env_auth_file = os.getenv("LOOM_AUTH_FILE")
         if env_auth_file:
             self.auth_file = env_auth_file
+        env_allowed_hosts = os.getenv("LOOM_ALLOWED_HOSTS")
+        if env_allowed_hosts:
+            # Comma-separated names for a loopback peer (a same-host reverse
+            # proxy or a lab DNS name). Empty keeps the built-in loopback set.
+            self.allowed_hosts = [
+                item.strip().lower() for item in env_allowed_hosts.split(",") if item.strip()
+            ]
         env_ref_cache = os.getenv("LOOM_REFERENCE_CACHE")
         if env_ref_cache:
             self.reference_cache_dir = env_ref_cache
@@ -420,6 +442,15 @@ class LoomConfig:
                 "on",
             }
 
+        env_setup = os.getenv("LOOM_SETUP")
+        if env_setup is not None:
+            self.setup_allowed = env_setup.strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+
         # -- pilot policy ------------------------------------------------------
         # Actor is attribution, not authentication: the pilot is one trusted
         # user, and the audit trail still needs a name.
@@ -447,20 +478,6 @@ class LoomConfig:
             self.upload_root = (
                 str(Path(self.data_roots[0]) / "uploads") if self.data_roots else "~/.loom/uploads"
             )
-        env_explore_approval = os.getenv("LOOM_EXPLORE_REQUIRE_APPROVAL")
-        if env_explore_approval is not None:
-            self.explore_requires_pipeline_approval = env_explore_approval.strip().lower() in {
-                "1",
-                "true",
-                "yes",
-                "on",
-            }
-        env_disk_budget = os.getenv("LOOM_AGENT_DISK_BUDGET_MB")
-        if env_disk_budget:
-            self.disk_budget_mb = max(0, int(env_disk_budget))
-        env_download_limit = os.getenv("LOOM_AGENT_DOWNLOAD_LIMIT_MB")
-        if env_download_limit:
-            self.download_limit_mb = max(0, int(env_download_limit))
         env_reference_policy = os.getenv("LOOM_REFERENCE_POLICY")
         if env_reference_policy:
             policy = env_reference_policy.strip().lower()
@@ -546,20 +563,6 @@ class LoomConfig:
                 "no",
                 "off",
             }
-        env_agent_mode = os.getenv("LOOM_AGENT_MODE")
-        if env_agent_mode:
-            agent_mode = env_agent_mode.strip().lower()
-            if agent_mode not in {"auto", "manual", "explore"}:
-                raise ValueError(
-                    f"LOOM_AGENT_MODE must be 'auto', 'manual' or 'explore', got {env_agent_mode!r}"
-                )
-            self.agent_mode = agent_mode
-        env_demo = os.getenv("LOOM_DEMO_PATH")
-        if env_demo:
-            self.demo_path = env_demo
-        env_sandbox = os.getenv("LOOM_SANDBOX")
-        if env_sandbox is not None:
-            self.sandbox_enabled = env_sandbox.strip().lower() not in {"0", "false", "no", "off"}
         env_shell = os.getenv("LOOM_SANDBOX_ALLOW_SHELL")
         if env_shell is not None:
             self.sandbox_allow_shell = env_shell.strip().lower() in {
@@ -610,6 +613,26 @@ class LoomConfig:
         # the artifact root itself may have come from the environment above.
         if not self.backups_dir:
             self.backups_dir = str(Path(self.artifact_root) / "backups")
+        # Docker self-update (spec §2.2, 2026-11-13): the image to track, the
+        # internal updater service and its shared secret. Empty values keep the
+        # host-side workflow and make the UI explain it instead of guessing.
+        env_update_image = os.getenv("LOOM_UPDATE_IMAGE")
+        if env_update_image:
+            self.update_image = env_update_image.strip()
+        env_updater_url = os.getenv("LOOM_UPDATER_URL")
+        if env_updater_url:
+            self.updater_url = env_updater_url.strip().rstrip("/")
+        env_updater_token = os.getenv("LOOM_UPDATER_TOKEN")
+        if env_updater_token:
+            self.updater_token = env_updater_token.strip()
+        env_update_state = os.getenv("LOOM_UPDATE_STATE")
+        if env_update_state:
+            self.update_state = env_update_state.strip()
+        env_update_timeout = os.getenv("LOOM_UPDATE_TIMEOUT_S")
+        if env_update_timeout:
+            self.update_timeout_s = int(env_update_timeout)
+        if not self.update_state:
+            self.update_state = str(Path(self.artifact_root) / "update-state.json")
         # Fail at config load, not mid-session: a typo in the effect list would
         # otherwise turn every agent session into a startup error.
         effects = {"read", "write", "compute", "network", "shell"}
@@ -647,19 +670,18 @@ class LoomConfig:
                 "max_concurrent_runs": self.nextflow.max_concurrent_runs,
             },
             "base_url": self.base_url,
-            "api_key": self.api_key,
+            # Never emit the secret itself, only whether one is configured.
+            "api_key_set": bool(self.api_key),
             # T11.1: the raw api_token secret is never emitted — only whether
             # one is configured.
             "api_token_set": self.api_token is not None,
             "allow_insecure_bind": self.allow_insecure_bind,
+            "setup_allowed": self.setup_allowed,
             "source": self.source,
             "actor": self.actor,
             "data_roots": list(self.data_roots),
             "upload_root": self.upload_root,
             "upload_max_mb": self.upload_max_mb,
-            "explore_requires_pipeline_approval": self.explore_requires_pipeline_approval,
-            "disk_budget_mb": self.disk_budget_mb,
-            "download_limit_mb": self.download_limit_mb,
             "agent_profiling": self.agent_profiling,
             "agent_max_steps": self.agent_max_steps,
             "agent_max_usd": self.agent_max_usd,
@@ -676,12 +698,17 @@ class LoomConfig:
             "agent_approval_timeout_minutes": self.agent_approval_timeout_minutes,
             "agent_deny_globs": self.agent_deny_globs,
             "agent_allow_globs": self.agent_allow_globs,
-            "agent_mode": self.agent_mode,
             "reference_policy": self.reference_policy,
-            "sandbox_enabled": self.sandbox_enabled,
             "sandbox_allow_shell": self.sandbox_allow_shell,
             "sandbox_memory_mb": self.sandbox_memory_mb,
             "sandbox_packages": list(self.sandbox_packages),
             "sandbox_native": self.sandbox_native,
             "preflight_qc": self.preflight_qc,
+            "deploy_kind": self.deploy_kind,
+            "update_image": self.update_image,
+            "updater_url": self.updater_url,
+            # Never emit the secret itself, only whether one is configured.
+            "updater_token_set": bool(self.updater_token),
+            "update_state": self.update_state,
+            "update_timeout_s": self.update_timeout_s,
         }

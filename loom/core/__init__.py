@@ -4,7 +4,6 @@ from loom.core.utils import (
     detect_code_language_and_tool,
     run_bash_script,
     run_r_code,
-    run_with_timeout,
 )
 
 __all__ = [
@@ -14,5 +13,4 @@ __all__ = [
     "detect_code_language_and_tool",
     "run_bash_script",
     "run_r_code",
-    "run_with_timeout",
 ]

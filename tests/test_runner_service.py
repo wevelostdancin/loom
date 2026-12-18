@@ -75,7 +75,7 @@ class FakeRunner(FakeStepRunner):
 def test_plan_service_treats_manifest_dir_as_a_read_root(tmp_path) -> None:
     """A manifest's data/reference files are readable plan inputs.
 
-    The synthetic demo lives outside the session data dir, so its reference and
+    The synthetic fixture lives outside the session data dir, so its reference and
     samplesheet are absolute paths under the manifest directory. Compiling such
     a plan must not reject them as "outside the workspace and read roots".
     """
@@ -127,7 +127,7 @@ def make_service(
 ):
     """Build (store, service, fake runner, fake llm, analysis) on a tmp db."""
     make_data_dir(tmp_path)
-    config = graph_config(tmp_path, explore_requires_pipeline_approval=False)
+    config = graph_config(tmp_path)
     store = SessionStore(config.db_path)
     runner = FakeRunner(exit_code=exit_code, block=block)
     llm = FakeLLM([AIMessage(content="<solution>done</solution>")])
@@ -315,7 +315,6 @@ class TestEndToEnd:
         config = graph_config(
             tmp_path,
             registry_path=str(tmp_path / "pipelines"),
-            explore_requires_pipeline_approval=False,
         )
         store = SessionStore(config.db_path)
         service = SessionRunnerService(store, config, llm=FakeLLM([AIMessage(content="ok")]))
@@ -358,6 +357,7 @@ class TestEndToEnd:
         )
         assert second.status_code == 409
 
+    @pytest.mark.slow
     def test_provenance_finalization_reuses_loaded_context(self, tmp_path) -> None:
         """T11.5: the provenance finalizer must not re-call _load_context."""
         _config, store, service, _runner, _llm, analysis = make_service(tmp_path)
@@ -521,6 +521,7 @@ class TestHitlApproveReject:
         store.update_status(session_id, "waiting_hitl")
         store.set_pending(session_id, hitl_type, json.dumps({"reason": "run_interrupted"}))
 
+    @pytest.mark.slow
     def test_a_manifest_without_design_gates_never_pauses(self, tmp_path) -> None:
         config, store, service, runner, _llm, _analysis = make_service(tmp_path)
         app = create_app(config, service=service)
@@ -657,6 +658,7 @@ class TestHitlConcurrency:
 class TestSessionConcurrency:
     """T5.9: graph execution serializes per session, not globally."""
 
+    @pytest.mark.slow
     def test_two_sessions_run_concurrently(self, tmp_path) -> None:
         _config, store, service, runner, _llm, analysis = make_service(tmp_path, block=True)
         store.create_session(
@@ -688,6 +690,7 @@ class TestSessionConcurrency:
         wait_for_status(store, "sess-a", {"done"})
         wait_for_status(store, "sess-b", {"done"})
 
+    @pytest.mark.slow
     def test_same_session_operations_serialize(self, tmp_path) -> None:
         _config, store, service, runner, _llm, analysis = make_service(tmp_path, block=True)
         store.create_session(
@@ -1027,3 +1030,71 @@ class TestResourceCleanup:
         assert session_id not in service._futures
         assert session_id not in service._step_log
         service.shutdown()
+
+
+class TestStalledSessionSweep:
+    """P1-2: a crash-restart must recover a session, not leave it running forever.
+
+    The startup recovery runs once, immediately after the restart: the execution
+    lease of the process that just died is still live (EXECUTION_LEASE_TTL_S), so
+    that single pass cannot claim the session and nothing used to try again. The
+    periodic sweep is the retry; a live foreign lease stays untouched.
+    """
+
+    @staticmethod
+    def _stalled_session(store: SessionStore, session_id: str, ttl: float) -> None:
+        """A session left running by a dead boot holding a lease of ttl seconds.
+
+        runtime=None makes the re-driven session stop deterministically for a human
+        (no model, no Nextflow): the test only has to prove the drive ran.
+        """
+        store.create_session(session_id, source="interactive", task_text="stalled", runtime=None)
+        store.update_status(session_id, "running")
+        assert store.claim_execution(session_id, "deadhost:111", "bootDEAD", ttl) is True
+
+    def test_sweep_redrives_a_session_whose_lease_expired(self, tmp_path) -> None:
+        _config, store, service, _runner, _llm, _analysis = make_service(tmp_path)
+        self._stalled_session(store, "stalled", ttl=0.01)
+        time.sleep(0.05)
+
+        # The startup pass is exactly what used to give up: the lease is live
+        # for the first 300 s, so a restart cannot adopt the session.
+        assert service.sweep_stalled_sessions() == ["stalled"]
+        # The drive claimed the session and recovered it to a human gate.
+        assert wait_for_status(store, "stalled", {"waiting_hitl"}, timeout=10.0) == "waiting_hitl"
+        assert store.get_pending("stalled") is not None
+        service.shutdown()
+
+    def test_sweep_never_touches_a_live_foreign_lease(self, tmp_path) -> None:
+        _config, store, service, runner, _llm, _analysis = make_service(tmp_path)
+        self._stalled_session(store, "busy", ttl=300.0)
+
+        assert service.sweep_stalled_sessions() == []
+        assert store.get_session("busy")["status"] == "running"
+        # The foreign owner keeps its lease: the sweep did not even try to claim.
+        assert store.claim_execution("busy", "deadhost:111", "bootDEAD", 300.0) is True
+        assert store.claim_execution("busy", "other:222", "bootOTHER", 300.0) is False
+        assert runner.calls == []
+        service.shutdown()
+
+    def test_resume_running_sessions_twice_is_idempotent(self, tmp_path) -> None:
+        _config, store, service, _runner, _llm, _analysis = make_service(tmp_path)
+        self._stalled_session(store, "once", ttl=0.01)
+        time.sleep(0.05)
+
+        assert service.resume_running_sessions() == ["once"]
+        # The second call either sees the drive in flight or the session no
+        # longer running; it must never submit a second drive.
+        assert service.resume_running_sessions() == []
+        service.shutdown()
+
+
+def test_cancel_session_keeps_a_refused_session_terminal(tmp_path) -> None:
+    """A refusal is a terminal status: a late cancel must not rewrite it."""
+    _config, store, service, _runner, _llm, _analysis = make_service(tmp_path)
+    store.create_session("refused", source="interactive", task_text="refused at admission")
+    store.update_status("refused", "refused")
+
+    assert service.cancel_session("refused") == "refused"
+    assert store.get_session("refused")["status"] == "refused"
+    service.shutdown()

@@ -16,13 +16,10 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 
 __all__ = [
-    "AGENT_MODES",
-    "AGENT_MODE_ALIASES",
     "COMPUTE_PROVIDER",
     "FACT_KINDS",
     "HITL_PROFILE_FACT",
     "MEMORY_KINDS",
-    "MODE_HITL_PROFILES",
     "NOTIFICATION_KINDS",
     "SCHEMA_VERSION",
     "SESSION_RUNTIMES",
@@ -96,22 +93,9 @@ AUDIT_CHAIN_VERSION = 7
 #: Upper bound on read-only connections kept open (one per thread that reads).
 _MAX_READERS = 8
 
-#: Run modes the operator can pick for a session (docs/agent-auto.md §4, §10):
-#: auto walks the whole task, explore is the research path. The old "manual"
-#: mode is no longer a mode: it is Auto plus the manual HITL preset (spec §3.2).
-AGENT_MODES = frozenset({"auto", "explore"})
-
-#: Legacy mode values and the mode they now read as. A row that still carries
-#: one is never rewritten: reading it through :func:`_agent_mode_of` aliases it.
-AGENT_MODE_ALIASES = {"manual": "auto"}
-
 #: Session fact kind carrying the HITL preset of a run (spec §3.2, §5.4). The
 #: operator's toggle writes it mid-session; a drive reads it at every step.
 HITL_PROFILE_FACT = "hitl_profile"
-
-#: The HITL preset each run mode selects (spec §5.4). ``auto`` is the smart
-#: default, ``manual`` the legacy per-step mode, ``explore`` runs free.
-MODE_HITL_PROFILES = {"auto": "smart", "manual": "manual", "explore": "free"}
 
 #: Memory kinds (spec §1.3 + scientific memory): what the agent keeps between sessions.
 MEMORY_KINDS = frozenset(
@@ -168,43 +152,26 @@ FACT_KINDS = frozenset(
         # A skill draft proposed at the end of a session that taught a lesson;
         # it is a suggestion, never a file written without a human/agent decision.
         "skill_suggestion",
-        # Task 1: one corpus attachment (claim/algorithm/experiment note) with
-        # its entity id and provenance, written in the same transaction.
-        "corpus_attach",
-        # Task 4: a durable research insight distilled at session end, and a
-        # reference to one corpus entity that session attached ({"entity_id",
-        # "kind"}), so the next session can follow an insight to its evidence.
-        "domain_insight",
-        "corpus_ref",
-        # Task 2: the research topic a session belongs to (spec §4.1). Append-
-        # only, so moving a session keeps the previous link readable.
-        "topic_id",
         # Task 9: the HITL preset of the run (spec §3.2). The old "manual" run
         # mode is stored here, so the mode column stays auto.
         "hitl_profile",
-        # The last attachment summary a session recorded (spec §8.4): a stop
-        # re-reads it to keep an unchanged summary from being written twice.
-        "corpus_summary",
         # Runs whose intermediate work dirs were archived by `loom gc`: the
         # frozen hashes stay the evidence, so a later projection reports the
         # recorded outcome instead of invalidating a deliberate cleanup.
         "workdir_pruned",
-        # A hypothesis moved to supported/refuted with the evidence that
-        # decided it (loom.corpus.service.update_hypothesis).
-        "corpus_hypothesis",
         # Wake turns parked by a background job that finished while the session
         # was still driving (loom.server.runner_service._on_job_finished).
         "job_wake",
-        # The research-state block injected into the prompt each turn, with the
-        # fingerprint that keeps the system prompt byte-identical while nothing
-        # scientific changed (loom.agent.research_state).
-        "research_state",
-        # The verdict of the last cold-context critic review (delegate mode
-        # "critic"); closing an investigation requires one.
-        "critic_review",
         # The per-session skill overrides ("on"/"off" names) written by the
         # project toggles in the skills catalog (docs/skills-uploads-spec.md §A).
         "skills_policy",
+        # The saved transcripts of delegated children (loom.agent.subagent),
+        # so delegate(continue_id=...) can resume one. Bounded in subagent.py:
+        # three transcripts, each capped by entry count and serialized size.
+        "delegate_histories",
+        # A durable insight distilled from a finished conversation
+        # (loom.agent.memory.extract_memories); it also lives in MEMORY_KINDS.
+        "domain_insight",
     }
 )
 
@@ -526,57 +493,6 @@ CREATE TABLE IF NOT EXISTS notifications (
   created_at TEXT NOT NULL
 );
 
--- Typed research corpus (spec §8.2): metadata rows only. The payload is a
--- small typed JSON body; bulk data (notebooks, PDFs, downloads) is an
--- artifact on disk and only its path + sha256 enters the corpus.
-CREATE TABLE IF NOT EXISTS corpus_entities (
-  id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL,
-  topic_id TEXT,
-  session_id TEXT,
-  step_id TEXT,
-  created_at TEXT NOT NULL,
-  payload TEXT NOT NULL         -- JSON, ≤ 4 KiB (loom.corpus.models)
-);
-CREATE INDEX IF NOT EXISTS idx_corpus_entities_topic ON corpus_entities (topic_id);
-CREATE INDEX IF NOT EXISTS idx_corpus_entities_session ON corpus_entities (session_id);
-CREATE INDEX IF NOT EXISTS idx_corpus_entities_kind ON corpus_entities (kind);
-
--- Directed relations between entities: claim→paper, hypothesis→claim, ...
-CREATE TABLE IF NOT EXISTS corpus_links (
-  src_id TEXT NOT NULL,
-  dst_id TEXT NOT NULL,
-  rel TEXT NOT NULL,
-  PRIMARY KEY (src_id, dst_id, rel)
-);
-
-CREATE TABLE IF NOT EXISTS corpus_topics (
-  id TEXT PRIMARY KEY,
-  title TEXT NOT NULL,
-  question TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  -- The last attachment summary of a session in this topic (spec §8.4): the
-  -- topic keeps what its sessions fixed instead of only their entity counts.
-  summary TEXT NOT NULL DEFAULT ''
-);
-
--- Promotion proposals (spec §11): the agent proposes an algorithm promotion,
--- a human approves it, and only then does the target file appear. A pending
--- row never touches the filesystem, and the algorithm stays in
--- corpus_entities either way (nothing is deleted by a promotion).
-CREATE TABLE IF NOT EXISTS corpus_promotions (
-  id TEXT PRIMARY KEY,
-  algorithm_id TEXT NOT NULL,
-  session_id TEXT,
-  target TEXT NOT NULL,           -- skill | pipeline
-  status TEXT NOT NULL,           -- pending | approved
-  slug TEXT NOT NULL,
-  payload TEXT NOT NULL,          -- JSON proposal (target_path, sha256, ...)
-  created_at TEXT NOT NULL,
-  approved_at TEXT,
-  approved_by TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_corpus_promotions_algorithm ON corpus_promotions (algorithm_id);
 """
 
 
@@ -616,10 +532,6 @@ _PILOT_COLUMNS: dict[str, str] = {
     "data_dir": "TEXT",
     "actor": "TEXT",
     "pipeline_name": "TEXT",
-    # docs/agent-auto.md §4: how the agent runs this session — auto (runs to
-    # the end), manual (pauses after every step) or explore (no agent loop:
-    # the human confirms the selector's pipeline before compute).
-    "agent_mode": "TEXT NOT NULL DEFAULT 'auto'",
 }
 
 
@@ -702,51 +614,6 @@ def _migrate_verdicts_add_metrics(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE verdicts ADD COLUMN metrics TEXT")
 
 
-def _migrate_corpus_topics_add_summary(conn: sqlite3.Connection) -> None:
-    """Add corpus_topics.summary (the closing attachment summary, spec §8.4)."""
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(corpus_topics)")}
-    if "summary" not in columns:
-        conn.execute("ALTER TABLE corpus_topics ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
-
-
-#: FTS5 index over the corpus payloads (spec §8.2). corpus_entities.id is a
-#: TEXT uuid, while an external-content FTS5 table keys on an INTEGER rowid:
-#: the index follows the implicit rowid of the table instead. The unicode61
-#: tokenizer folds case for every script, which SQLite lower() does not.
-_CORPUS_ENTITIES_FTS_DDL: tuple[str, ...] = (
-    """CREATE VIRTUAL TABLE IF NOT EXISTS corpus_entities_fts USING fts5(
-  payload,
-  content='corpus_entities',
-  content_rowid='rowid',
-  tokenize="unicode61 remove_diacritics 2"
-)""",
-    """CREATE TRIGGER IF NOT EXISTS corpus_entities_ai AFTER INSERT ON corpus_entities BEGIN
-  INSERT INTO corpus_entities_fts(rowid, payload) VALUES (new.rowid, new.payload);
-END""",
-    """CREATE TRIGGER IF NOT EXISTS corpus_entities_ad AFTER DELETE ON corpus_entities BEGIN
-  INSERT INTO corpus_entities_fts(corpus_entities_fts, rowid, payload)
-  VALUES('delete', old.rowid, old.payload);
-END""",
-    """CREATE TRIGGER IF NOT EXISTS corpus_entities_au AFTER UPDATE ON corpus_entities BEGIN
-  INSERT INTO corpus_entities_fts(corpus_entities_fts, rowid, payload)
-  VALUES('delete', old.rowid, old.payload);
-  INSERT INTO corpus_entities_fts(rowid, payload) VALUES (new.rowid, new.payload);
-END""",
-)
-
-
-def _migrate_corpus_entities_fts(conn: sqlite3.Connection) -> None:
-    """Add the corpus FTS5 index and index the rows already stored.
-
-    The index is external-content, so it starts empty on an older database:
-    the rebuild belongs to the upgrade, otherwise search would keep falling
-    back to the substring scan this index replaces.
-    """
-    for statement in _CORPUS_ENTITIES_FTS_DDL:
-        conn.execute(statement)
-    conn.execute("INSERT INTO corpus_entities_fts(corpus_entities_fts) VALUES('rebuild')")
-
-
 #: Columns of the tamper-evident audit chain (S2).
 _AUDIT_CHAIN_COLUMNS: dict[str, str] = {
     "prev_hash": "TEXT",
@@ -783,10 +650,6 @@ _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (2, _migrate_memories_add_run_id),
     # v4: per-metric verdict evidence, drawn as bullet charts in the inspector.
     (4, _migrate_verdicts_add_metrics),
-    # v5: the topic keeps the closing attachment summary of its sessions (§8.4).
-    (5, _migrate_corpus_topics_add_summary),
-    # v6: corpus search folds non-ASCII case and ranks by bm25 (FTS5 index).
-    (6, _migrate_corpus_entities_fts),
     # v7: the audit journal carries an HMAC chain (S2). The migration only adds
     # the columns; SessionStore seals the existing rows in the same transaction
     # (it is the only place that can create the key).

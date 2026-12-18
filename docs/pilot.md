@@ -10,6 +10,21 @@
 > ненормативно: оно не является обязательством пилота и не может использоваться
 > как критерий приёмки.
 
+> **Статус реализации на 2026-11-12.** Разделы 1–15 — нормативный контракт, но не всё
+> описанное в нём уже есть в дереве. Реализовано и используется: execution spine
+> (durable-очередь, Nextflow runner, HITL, provenance/verdict, RO-Crate 1.1,
+> Markdown-отчёт, журнал событий), intake-профилирование и data-first explore-слой.
+> Corpus/topics, литература и research-режим удалены 2026-12-15 (см.
+> docs/superpowers/specs/2026-12-15-remove-loom-explore-design.md). **Не реализовано** (описания ниже — план, а не текущее
+> поведение): JSON-артефакты `decision.json`, `verification.json`,
+> `data-profile.json`, `reference.json`, `attestation.json`, `claims.json`;
+> модули `loom/decision/`, `loom/chains/`, `loom/registry/harmonize.py`,
+> `loom/registry/attestation.py`, `loom/provenance/claim_evidence.py`, `loom/pilot/`;
+> публичные share-ссылки. Пакет `loom/provenance/verify/` написан и покрыт тестами,
+> но не подключён ни к одному продовому пути (см. README → Known limitations).
+> §13.1 — снимок расхождений на 2026-10-28 (часть пунктов с тех пор исправлена),
+> §13.2–13.4 — план.
+
 ## 1. Позиционирование
 
 Loom — **слой исполнения для биоинформатики с доказуемыми границами
@@ -74,8 +89,8 @@ Reproduce остаётся отдельным, более строгим про�
 | Самопроверка | Структурные проверки, проверки контрактов, три sanity-диапазона и sequence compatibility. Полнота аннотации явно не проверяется. |
 | Отчёт | Пять секций, детерминированные цифры, метки доверия и границы применимости. |
 | Отказ | Терминальный статус refused с объяснением и вариантами. |
-| Артефакты | RO-Crate + decision.json + verification.json + data-profile.json + reference.json + attestation.json + claims.json. |
-| Share / export | Включают новые артефакты и не раскрывают raw data, абсолютные пути и внутренние идентификаторы инфраструктуры. |
+| Артефакты | RO-Crate + decision.json + verification.json + data-profile.json + reference.json + attestation.json + claims.json. **Сейчас пишутся:** RO-Crate, verdict, Markdown-отчёт и журнал; JSON-артефакты — план (см. «Статус реализации»). |
+| Share / export | Включают новые артефакты и не раскрывают raw data, абсолютные пути и внутренние идентификаторы инфраструктуры. Публичных share-ссылок нет: экспорт — это zip (план — добавить артефакты). |
 | Приёмка | Сценарии A–G и adversarial-набор из раздела 9. |
 
 ### 3.2. Не входит
@@ -492,7 +507,8 @@ waiting_hitl используется для всех остановок пер�
 
 ### D11. Артефакты, share и export
 
-RO-Crate и share/export включают:
+План: RO-Crate и share/export включают (на 2026-11-12 эти JSON-артефакты ещё не пишутся —
+см. «Статус реализации»):
 
 - data-profile.json;
 - decision.json;
@@ -1033,14 +1049,20 @@ Production auto остаётся выключенным, пока одновре
 
 Конкретные места для исправления:
 
-- детерминированный маршрут явного манифеста/chain — [plan_driver.py](loom/app/plan_driver.py);
-- цепочка E. coli — [ecoli_wgs.yaml](pipelines/chains/ecoli_wgs.yaml#L3-L15);
-- несоответствие MLST — [main.nf](pipelines/mlst/main.nf#L17-L25) и [pipeline.yaml](pipelines/mlst/pipeline.yaml#L21-L24);
-- жёсткая метка self-verified — [report_sections.py](loom/provenance/report_sections.py#L174-L199);
-- ручной POST validated — [api.py](loom/server/api.py#L1394-L1407);
-- отсутствие refused во frontend — [types.ts](webapp/src/api/types.ts#L8-L15).
+- детерминированный маршрут явного манифеста/chain — [manifest_driver.py](../loom/server/manifest_driver.py);
+- цепочка E. coli — план: каталога `pipelines/chains/` в дереве нет;
+- несоответствие MLST — [main.nf](../pipelines/mlst/main.nf) и [pipeline.yaml](../pipelines/mlst/pipeline.yaml);
+- жёсткая метка self-verified — [report_sections.py](../loom/provenance/report_sections.py);
+- ручной POST validated — [api.py](../loom/server/api.py);
+- отсутствие refused во frontend — [types.ts](../webapp/src/api/types.ts) (исправлено: `refused` в типе есть).
 
-### 13.2. Новое
+### 13.2. Новое (план)
+
+> На 2026-11-12 в дереве есть: `loom/intake/snapshot.py`, `loom/intake/profiling.py`,
+> `loom/provenance/verify/{structural,rules,multiqc}.py`, `loom/provenance/report_sections.py`.
+> Отсутствуют: `loom/intake/compatibility.py`, `loom/decision/`, `loom/chains/`,
+> `loom/registry/harmonize.py`, `loom/registry/attestation.py`,
+> `loom/provenance/claim_evidence.py`, `loom/provenance/verify/digest.py`.
 
 - loom/intake/snapshot.py — DatasetSnapshot и manifest.
 - loom/intake/compatibility.py — sequence compatibility probe.
@@ -1057,7 +1079,8 @@ Production auto остаётся выключенным, пока одновре
 
 - loom/store/store.py — refused, append-only session_facts, latest projection.
 - loom/app/plan_driver.py — snapshot, compatibility, build_plan, decide,
-  run_chain, verify (детерминированный драйвер; интерактивные сессии — агент).
+  run_chain, verify (план; сейчас детерминированный драйвер — [manifest_driver.py](../loom/server/manifest_driver.py);
+  интерактивные сессии — агент).
 - loom/server/runner_service.py — референс разрешается после выбора
   пайплайна; snapshot проверяется перед запуском.
 - loom/provenance/finalize.py и report.py — verification, decision, trust

@@ -31,16 +31,12 @@ _ENV_VARS_TO_ISOLATE: tuple[str, ...] = (
     "LOOM_API_TOKEN",
     "LOOM_AUTH_FILE",
     "LOOM_OPEN_BROWSER",
+    "LOOM_SETUP",
+    "LOOM_ALLOWED_HOSTS",
     # Pilot policy (loom/core/config.py).
     "LOOM_ACTOR",
     "LOOM_DATA_ROOTS",
     "LOOM_RETENTION_DAYS",
-    "LOOM_EXPLORE_REQUIRE_APPROVAL",
-    "LOOM_AGENT_DISK_BUDGET_MB",
-    "LOOM_AGENT_DOWNLOAD_LIMIT_MB",
-    "LOOM_PILOT_ADMISSION",
-    "LOOM_DEMO_PATH",
-    "LOOM_SANDBOX",
     "LOOM_SANDBOX_ALLOW_SHELL",
     "LOOM_SANDBOX_MEMORY_MB",
     "LOOM_PREFLIGHT_QC",
@@ -81,6 +77,21 @@ def _isolate_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     for name in _ENV_VARS_TO_ISOLATE:
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _reset_ready_probe_cache() -> None:
+    """Forget the /ready Nextflow probe between tests.
+
+    The cache is module-global (one process serves one deployment), so a
+    version cached by one test would make the next test's 503 expectation
+    pass or fail depending on test order.
+    """
+    from loom.server import api as api_module
+
+    api_module._reset_ready_probe_cache()
+    yield
+    api_module._reset_ready_probe_cache()
 
 
 @pytest.fixture(autouse=True)

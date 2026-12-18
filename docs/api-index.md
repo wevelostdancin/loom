@@ -14,7 +14,7 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 
 **94 routes in 5 modules.**
 
-## `loom/server/api.py` — 59 routes
+## `loom/server/api.py` — 55 routes
 
 | Method | Path | Handler | Summary | Auth |
 | --- | --- | --- | --- | --- |
@@ -22,11 +22,6 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | GET | `/batch/{batch_id}` | `get_batch_status` | Batch aggregate: counts per lifecycle status (§9.1). | secure |
 | POST | `/batch/{batch_id}/cancel` | `post_batch_cancel` | Cancel the unfinished elements of a batch (§9.1). | secure |
 | GET | `/batch/{batch_id}/items` | `get_batch_items` | Batch elements with their session ids and statuses (§9.1). | secure |
-| POST | `/corpus/promote/{proposal_id}/approve` | `approve_corpus_promotion` | Approve a pending promotion: write the skill/manifest and its provenance. | secure |
-| GET | `/corpus/promotions` | `list_corpus_promotions` | The promotions waiting for a human, for one session by default. | secure |
-| GET | `/corpus/topics` | `list_research_topics` | Topics with the accumulated corpus counters the Explore home shows. | secure |
-| POST | `/corpus/topics` | `create_research_topic` | Create a research topic: the shell around a series of sessions. | secure |
-| GET | `/corpus/topics/{topic_id}/entities` | `list_topic_entities` | Union of the corpora of the topic's sessions and its own attachments. | secure |
 | GET | `/events/global` | `global_events` | SSE stream of inbox-worthy events across every session. | secure |
 | GET | `/health` | `health` | (no docstring) | open |
 | GET | `/metrics` | `metrics` | Prometheus text exposition (T15). | secure |
@@ -34,12 +29,12 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | GET | `/pipelines/catalog` | `pipeline_catalog` | Search the curated nf-core index; discovery never selects automatically. | secure |
 | POST | `/pipelines/requests` | `create_pipeline_request` | Create a non-selectable draft for an nf-core pipeline. | secure |
 | POST | `/pipelines/{name}/approve` | `approve_pipeline_route` | Approve a reviewed draft; it remains optional until promoted. | secure |
+| GET | `/pipelines/{name}/estimate` | `pipeline_estimate` | Historical wall-clock range of finished runs plus manifest resources. | secure |
 | POST | `/pipelines/{name}/promote` | `promote_pipeline_route` | Add an approved optional pipeline to the curated selector core. | secure |
 | GET | `/ready` | `ready` | (no docstring) | open |
 | POST | `/sessions` | `create_session` | (no docstring) | secure |
 | GET | `/sessions/search` | `search_sessions` | Past sessions whose task or transcript mentions the query. | secure |
 | POST | `/sessions/{session_id}/approve` | `approve` | (no docstring) | secure |
-| GET | `/sessions/{session_id}/corpus` | `list_session_corpus` | The research memory of one session: what it already attached, newest last. | secure |
 | GET | `/sessions/{session_id}/cost` | `cost` | Session token-usage aggregate (WP6, plan §2 WP6; §11 ``costs`` table). | secure |
 | GET | `/sessions/{session_id}/events` | `session_events` | SSE stream of session events (WP3, §8). | secure |
 | GET | `/sessions/{session_id}/facts` | `get_session_facts` | Every explore fact stored for a session (profile, decision, verification). | secure |
@@ -48,7 +43,7 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | POST | `/sessions/{session_id}/goal/close` | `close_goal` | Close the goal: the round-driver stops at the next terminal point. | secure |
 | POST | `/sessions/{session_id}/goal/pause` | `pause_goal` | Pause the goal: no new round starts, the drive stops at the boundary. | secure |
 | POST | `/sessions/{session_id}/goal/resume` | `resume_goal` | Re-arm a paused goal: the round-driver continues from the next round. | secure |
-| PATCH | `/sessions/{session_id}/hitl` | `set_hitl_profile` | Switch the HITL preset of an Auto session (spec §3.2). | secure |
+| PATCH | `/sessions/{session_id}/hitl` | `set_hitl_profile` | Switch the HITL preset of a session (spec §3.2). | secure |
 | POST | `/sessions/{session_id}/messages` | `continue_session` | Append a follow-up turn to a finished agent session (one dialogue). | secure |
 | GET | `/sessions/{session_id}/observations` | `observations` | Agent journal and aggregates for one session (docs/agent-auto.md §8). | secure |
 | POST | `/sessions/{session_id}/pause` | `pause_session` | Pause the drive at the next step boundary (the state is kept). | secure |
@@ -56,7 +51,6 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | POST | `/sessions/{session_id}/reject` | `reject` | (no docstring) | secure |
 | GET | `/sessions/{session_id}/report` | `report` | Markdown provenance report (WP5, §12/§14.2). | secure |
 | GET | `/sessions/{session_id}/report/explore` | `get_explore_report` | Render the five explore sections from the facts stored on the session. | secure |
-| GET | `/sessions/{session_id}/report/research` | `get_research_report` | Render the Explore research report from the session's corpus (§10). | secure |
 | POST | `/sessions/{session_id}/resume` | `resume_session` | Continue a paused drive from its kept LoopState. | secure |
 | POST | `/sessions/{session_id}/rewind` | `rewind` | Cut the transcript to the last user turn and restart the drive. | secure |
 | POST | `/sessions/{session_id}/runs/{run_id}/accept` | `accept_run` | Accept a verified run whose exit code was lost (terminal, with actor). | secure |
@@ -64,7 +58,6 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | POST | `/sessions/{session_id}/steer` | `steer` | Queue an operator message: a user turn at the next step boundary. | secure |
 | POST | `/sessions/{session_id}/task` | `submit_task` | (no docstring) | secure |
 | GET | `/sessions/{session_id}/todos` | `get_todos` | The todo list the agent keeps in the todo_state fact. | secure |
-| POST | `/sessions/{session_id}/topic` | `attach_session_topic` | Point a session at a research topic (an append-only session fact). | secure |
 | GET | `/settings/llm` | `get_llm_settings` | Effective provider of the next session; the key is masked. | secure |
 | PUT | `/settings/llm` | `put_llm_settings` | Persist the provider override; it applies without a restart. | secure |
 | POST | `/settings/llm/test` | `test_llm_settings` | One tiny call with the posted (or saved) settings; never saves. | secure |
@@ -76,6 +69,9 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | PUT | `/skills/{name}` | `update_skill` | (no docstring) | secure |
 | GET | `/support/matrix` | `get_support_matrix` | Validated/experimental (pipeline, organism pack, data kind) rows. | secure |
 | POST | `/system/drain` | `system_drain` | Enter maintenance and wait for active runs (spec §2.2.3). | secure |
+| GET | `/system/update` | `system_update_check` | Whether the registry serves a newer image than this deployment runs. | secure |
+| POST | `/system/update` | `system_update` | Drain, then let the updater pull and recreate the containers. | secure |
+| GET | `/system/update/status` | `system_update_status` | The updater's last/current phase, read from the shared state file. | secure |
 | GET | `/system/version` | `system_version` | Which build this process runs, and how it is deployed. | secure |
 
 ## `loom/server/skills_api.py` — 2 routes
@@ -85,7 +81,7 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | GET | `/sessions/{session_id}/skills` | `session_skills` | (no docstring) | secure |
 | PATCH | `/sessions/{session_id}/skills/{name}` | `toggle_session_skill` | (no docstring) | secure |
 
-## `loom/server/system.py` — 8 routes
+## `loom/server/system.py` — 10 routes
 
 | Method | Path | Handler | Summary | Auth |
 | --- | --- | --- | --- | --- |
@@ -93,10 +89,12 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | GET | `/audit/verify` | `verify_audit` | Verify the HMAC chain of the audit journal (tamper-evident, not proof). | secure |
 | GET | `/data/browse` | `data_browse` | List subdirectories below one configured root. | secure |
 | GET | `/data/roots` | `data_roots` | Configured mounted directories; empty means the picker is disabled. | secure |
-| POST | `/demo` | `start_demo` | Create one authoritative synthetic reproduction from the bundled fixture. | secure |
+| GET | `/export/all` | `export_all` | Download one zip with every session's package (the export page). | secure |
 | GET | `/inbox` | `inbox` | Runs waiting for a human, oldest first, with their age. | secure |
+| POST | `/inbox/clear` | `clear_notifications` | Dismiss every notice, or the notices of one session. | secure |
+| POST | `/inbox/notifications/{notification_id}/dismiss` | `dismiss_notification` | Dismiss one Inbox notice (job done, schedule fired). | secure |
 | GET | `/pilot` | `pilot_status` | Explicit pilot contract: single user, not an admin role. | secure |
-| GET | `/sessions/{session_id}/export` | `export_session` | Download a portable zip package (report, verdict, crate, audit, manifest). | secure |
+| GET | `/sessions/{session_id}/export` | `export_session` | Download a portable zip package (report, verdict, crate, workspace, journal). | secure |
 
 ## `loom/server/uploads_api.py` — 9 routes
 
@@ -112,7 +110,7 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | GET | `/uploads/{session_id}/{name}` | `download` | (no docstring) | secure |
 | GET | `/uploads/{session_id}/{name}/preview` | `preview` | (no docstring) | secure |
 
-## `loom/server/web_ui.py` — 16 routes
+## `loom/server/web_ui.py` — 18 routes
 
 | Method | Path | Handler | Summary | Auth |
 | --- | --- | --- | --- | --- |
@@ -120,7 +118,9 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | POST | `/auth/login` | `auth_password_login` | Password login: signed HttpOnly cookie, throttled per source address. | open |
 | POST | `/auth/logout` | `auth_logout` | Drop the session cookie (idempotent); both auth cookies are cleared. | open |
 | GET | `/auth/me` | `auth_me` | Report whether the caller is authenticated and whether a login is needed. | open |
+| POST | `/auth/password` | `auth_change_password` | Change the password; a fresh cookie replaces the now-dead session. | open |
 | POST | `/auth/session` | `auth_login` | Exchange the launch token for an HttpOnly cookie. | open |
+| POST | `/auth/setup` | `auth_setup` | Create the one password account from the first-run screen. | open |
 | GET | `/batches` | `list_batches` | Recent batches with per-status counts. | secure |
 | GET | `/sessions` | `list_sessions` | Session browser page with optional status and substring filters. | secure |
 | GET | `/sessions/{session_id}` | `session_detail` | Session header, pending gate, verdict, cost and artifacts in one call. | secure |
@@ -130,5 +130,5 @@ attached. The `/auth/*` routes are open on purpose: they establish the session.
 | GET | `/sessions/{session_id}/journal` | `session_journal` | Bounded event replay, oldest first (the SPA folds it into UI state). | secure |
 | GET | `/sessions/{session_id}/state` | `session_state` | Cheap status/last-seq poll for reconnecting clients. | secure |
 | GET | `/sessions/{session_id}/verdict` | `session_verdict` | Structured verdict or a 404 while the run has not produced one. | secure |
-| GET | `/sessions/{session_id}/workspace/{key:path}` | `workspace_image` | Serve one image from the session workspace (a plot a tool wrote). | secure |
+| GET | `/sessions/{session_id}/workspace/{key:path}` | `workspace_image` | Serve one file from the session workspace (a plot, log or output). | secure |
 | GET | `/{path:path}` | `spa_fallback` | Serve a real file when present, otherwise the SPA shell for GETs. | open |

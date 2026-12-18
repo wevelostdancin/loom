@@ -10,6 +10,15 @@ Live delivery uses per-subscriber ``queue.Queue`` objects fed by
 process restarted and only the store survived), the SSE generator falls
 back to polling the store — the hybrid design keeps the stream correct in
 both cases (§8).
+
+High-frequency stream chunks take the other channel:
+:meth:`EventBus.publish_ephemeral` fans a frame out to the live queues but
+never writes it to the store. Answer deltas therefore stay out of the journal
+and the export (the settled ``assistant`` message is the durable record), so
+a stream no longer grows the event table by ~20 rows a second and a reload
+replays messages instead of chunks. The trade is explicit: only the store is
+shared between processes, so a subscriber in another process does not see the
+ephemeral frames — the settled text still reaches it through the journal.
 """
 
 from __future__ import annotations
@@ -30,7 +39,9 @@ from loom.store import SessionStore
 __all__ = ["EventBus", "Replay", "format_sse"]
 
 #: Event kinds published on the bus (§8). ``verdict``/``report`` payloads are
-#: stubs until WP5/WP6 land; the kinds are reserved now.
+#: stubs until WP5/WP6 land; the kinds are reserved now. The synthetic
+#: ``notification`` kind is never stored: the global stream emits it for a
+#: notifications row so the badge wakes without a journal event.
 EVENT_KINDS = (
     "stage",
     "agent_step",
@@ -40,23 +51,24 @@ EVENT_KINDS = (
     "plan_compiled",
     "intervention",  # WP4 self-healing intervention record (§2.6)
     "hitl_pending",
+    # The gate was answered (operator, another tab, or the Auto preset): the
+    # badge and the transcript must stop showing a question nobody can answer.
+    "hitl_resolved",
     "profile_report",  # docs/agent-auto.md §3.2: the human-readable profile
     "verdict",
     "error",
     # A truthful warning (a run accepted without an exit code is not success).
     "warning",
     "done",
-    # Streaming answer chunks (spec §1.1): ephemeral in the UI, journal rows
-    # here so the stream survives an SSE drop; the final settles one message.
+    # Streaming answer chunks (spec §1.1): live-only, never journal rows
+    # (EventBus.publish_ephemeral); the settled assistant message is what a
+    # reload replays.
     "answer_delta",
     # Recovery narrative (spec section 4.6): what a restart found and settled.
     "recovery_started",
     "recovery_adopted",
     "recovery_resumed",
     "recovery_hitl",
-    # The closing attachment summary of an agent session (spec §8.4): what it
-    # fixed in the corpus, or the explicit "не удалось зафиксировать" line.
-    "corpus_summary",
     # The model's commentary for a turn that also calls tools: its words are a
     # chat message of their own, published before the first tool starts so the
     # streamed text does not vanish when a tool call begins.
@@ -91,6 +103,9 @@ class Event:
         kind: One of :data:`EVENT_KINDS`.
         payload: Decoded JSON payload.
         created_at: ISO-8601 UTC timestamp of the store write.
+        ephemeral: True for a live-only frame: the store holds no row for it,
+            and seq is the last durable seq of the session (the SSE cursor
+            must never move past an event the store cannot replay).
 
     """
 
@@ -99,6 +114,7 @@ class Event:
     kind: str
     payload: dict[str, Any]
     created_at: str
+    ephemeral: bool = False
 
 
 class Replay(list[Event]):
@@ -110,8 +126,6 @@ class Replay(list[Event]):
     Attributes:
         truncated: True when the store no longer holds the events right after
             the requested cursor — the client must refetch a snapshot.
-        snapshot_required: Alias of :attr:`truncated` for callers that think in
-            snapshot terms.
         earliest_seq: Earliest seq still stored for the session (None if the
             session has no events).
         epoch: Token of the bus that served the page; a changed epoch means
@@ -131,11 +145,6 @@ class Replay(list[Event]):
         self.truncated = truncated
         self.earliest_seq = earliest_seq
         self.epoch = epoch
-
-    @property
-    def snapshot_required(self) -> bool:
-        """True when the cursor is behind the store: refetch a snapshot."""
-        return self.truncated
 
 
 def format_sse(event: Event, epoch: str | None = None) -> str:
@@ -160,6 +169,15 @@ def format_sse(event: Event, epoch: str | None = None) -> str:
 #: Depth of a global subscriber queue. The badge needs the newest state, not
 #: a complete history: the client refetches the inbox on any frame.
 _GLOBAL_QUEUE_SIZE = 256
+
+#: Bound of one session subscriber's live queue.
+#:
+#: Durable frames are also replayed from the store, so dropping one here
+#: costs nothing: the stream's cursor re-reads it on the next poll. Ephemeral
+#: frames (answer deltas) are live-only and may be lost -- a wedged client
+#: must not grow the process or, worse, block the publisher (2026-11-12
+#: audit: the session queue was unbounded while the global one was not).
+_SESSION_QUEUE_SIZE = _GLOBAL_QUEUE_SIZE
 
 
 class EventBus:
@@ -206,11 +224,60 @@ class EventBus:
             payload=payload,
             created_at=created_at,
         )
+        self._fan_out(event)
+        return event
+
+    def publish_ephemeral(self, session_id: str, kind: str, payload: dict[str, Any]) -> Event:
+        """Fan one event out to live subscribers WITHOUT writing it to the store.
+
+        Streaming answer chunks arrive ~20 times a second per session; stored,
+        they grew the journal (and every export) until the client's event cap
+        was reached within minutes. An ephemeral frame is delivered to the live
+        queues exactly like a stored one, but it is never replayed: after a
+        reload the client renders the settled assistant message instead.
+
+        The frame keeps the SSE shape. Its seq is the last durable seq of the
+        session, so the id: field can never move the client's cursor past an
+        event the store does not hold. A subscriber in another process does not
+        see these frames — only the store is shared, and that is the trade.
+
+        Args:
+            session_id: Session identifier.
+            kind: Event kind (live-only kinds such as answer_delta).
+            payload: JSON-serializable event payload.
+
+        Returns:
+            The ephemeral Event (ephemeral=True).
+
+        """
+        created_at = datetime.now(UTC).isoformat()
+        event = Event(
+            session_id=session_id,
+            seq=self._store.max_event_seq(session_id),
+            kind=kind,
+            payload=payload,
+            created_at=created_at,
+            ephemeral=True,
+        )
+        self._fan_out(event)
+        return event
+
+    def _fan_out(self, event: Event) -> None:
+        """Deliver one event to the live session queues and the inbox queues."""
         with self._lock:
-            queues = list(self._subscribers.get(session_id, ()))
-            inbox_queues = list(self._global_subscribers) if kind in self.INBOX_KINDS else []
+            queues = list(self._subscribers.get(event.session_id, ()))
+            inbox_queues = list(self._global_subscribers) if event.kind in self.INBOX_KINDS else []
         for q in queues:
-            q.put(event)
+            try:
+                q.put_nowait(event)
+            except queue.Full:
+                # Drop the oldest, never block the publisher: a subscriber
+                # that stopped reading must not stall the run (durable frames
+                # come back through the store cursor on the next poll).
+                with suppress(queue.Empty):
+                    q.get_nowait()
+                with suppress(queue.Full):
+                    q.put_nowait(event)
         for q in inbox_queues:
             try:
                 q.put_nowait(event)
@@ -220,7 +287,6 @@ class EventBus:
                     q.get_nowait()
                 with suppress(queue.Full):
                     q.put_nowait(event)
-        return event
 
     #: Kinds a global subscriber needs: the inbox badge changes on exactly
     #: these, and the per-session stream is not open for other sessions.
@@ -247,26 +313,104 @@ class EventBus:
                 self._global_subscribers.remove(q)
 
     def stream_global(self, stop: Callable[[], bool] | None = None) -> Iterator[Event | None]:
-        """Live inbox events across sessions, with heartbeat ticks.
+        """Inbox events across sessions, from the live queue and the store.
 
-        Live only, by design: the badge is a "something changed" signal, and
-        a client that missed a frame refetches the inbox instead of replaying
-        a journal it never opened.
+        The queue only sees events published by THIS process. In the split
+        api/worker deployment a gate opened by the worker never reached the
+        API's badge, so the inbox stayed stale until its slow poll. The store
+        cursor (SQLite rowid) is shared by every process, so the stream polls
+        it next to the queue: live frames stay instant, cross-process frames
+        arrive within one poll interval.
         """
         should_stop = stop or (lambda: False)
+        # The cursors must be read BEFORE subscribing: an event written between
+        # the subscription and the cursor read is in neither the queue nor the
+        # cursor's future, so it would never be delivered.
+        last_rowid = self._store.max_event_rowid()
+        last_notification_id = self._store.max_notification_id()
+        last_cursor = self._store.event_row_identity(last_rowid) if last_rowid else None
         q = self.subscribe_all()
+        last_seq: dict[str, int] = {}
+        last_heartbeat = time.monotonic()
         try:
             while not should_stop():
+                delivered = False
+                # Same-process publish: deliver without waiting for the poll.
                 try:
-                    yield q.get(timeout=HEARTBEAT_INTERVAL_S)
+                    event = q.get(timeout=_POLL_INTERVAL_S)
                 except queue.Empty:
+                    pass
+                else:
+                    if event.seq > last_seq.get(event.session_id, 0):
+                        last_seq[event.session_id] = event.seq
+                        yield event
+                        delivered = True
+                # Other processes (worker) publish into the same store.
+                rows = self._store.events_after_rowid(last_rowid)
+                if (
+                    not rows
+                    and last_cursor is not None
+                    and self._store.event_row_identity(last_rowid) != last_cursor
+                ):
+                    # A deleted session rewinds the rowid and the next insert
+                    # reuses it: restart from the beginning and let the
+                    # per-session seq filter drop what was already delivered.
+                    last_rowid, last_cursor = 0, None
+                    rows = self._store.events_after_rowid(0)
+                for row in rows:
+                    # The page is unfiltered so the cursor moves past every row
+                    # read, including the ones the badge ignores (a kind filter
+                    # in SQL would rescan the tail on every poll). Skipping a
+                    # frame is harmless: the client refetches the inbox.
+                    last_rowid = int(row["event_rowid"])
+                    last_cursor = (str(row["session_id"]), int(row["seq"]))
+                    if str(row["kind"]) not in self.INBOX_KINDS:
+                        continue
+                    session_id = str(row["session_id"])
+                    seq = int(row["seq"])
+                    # A per-session seq is allocated at append and monotonic, so
+                    # an already-seen seq is a duplicate (a live frame the poll
+                    # re-read after a cursor reset), never a newer event.
+                    if seq <= last_seq.get(session_id, 0):
+                        continue
+                    last_seq[session_id] = seq
+                    yield Event(
+                        session_id=session_id,
+                        seq=seq,
+                        kind=str(row["kind"]),
+                        payload=json.loads(row["payload"]),
+                        created_at=str(row["created_at"]),
+                    )
+                    delivered = True
+                # A notice (job done, schedule fired) is a table row, not a
+                # journal event: the badge still has to wake for it.
+                for notice in self._store.notifications_after(last_notification_id):
+                    last_notification_id = max(last_notification_id, int(notice["id"]))
+                    yield Event(
+                        session_id=str(notice["session_id"]),
+                        seq=0,
+                        kind="notification",
+                        payload={
+                            "id": int(notice["id"]),
+                            "kind": str(notice["kind"]),
+                        },
+                        created_at=str(notice["created_at"]),
+                    )
+                    delivered = True
+                if not delivered and time.monotonic() - last_heartbeat >= HEARTBEAT_INTERVAL_S:
+                    last_heartbeat = time.monotonic()
                     yield None
         finally:
             self.unsubscribe_all(q)
 
     def subscribe(self, session_id: str) -> queue.Queue[Event]:
-        """Attach a live queue for ``session_id``; returns it (unsub via :meth:`unsubscribe`)."""
-        q: queue.Queue[Event] = queue.Queue()
+        """Attach a live queue for ``session_id``; returns it (unsub via :meth:`unsubscribe`).
+
+        Bounded, like the global queue: a client that stops reading loses the
+        oldest frames instead of growing the process (durable ones are replayed
+        from the store, so the stream recovers).
+        """
+        q: queue.Queue[Event] = queue.Queue(maxsize=_SESSION_QUEUE_SIZE)
         with self._lock:
             self._subscribers.setdefault(session_id, []).append(q)
         return q
@@ -283,7 +427,7 @@ class EventBus:
     def replay(self, session_id: str, after_seq: int = 0) -> Replay:
         """Return stored events with ``seq > after_seq`` plus continuity metadata (§8).
 
-        ``truncated`` (alias ``snapshot_required``) is true only when the
+        ``truncated`` flag is true only when the
         cursor is real but the store no longer holds the events right after it
         — ``earliest_seq > after_seq + 1``. An empty tail behind a contiguous
         cursor stays ``truncated=False``, so a client can tell a gap from
@@ -366,12 +510,16 @@ class EventBus:
                 last_seq = event.seq
                 yield event
             while not should_stop():
-                next_event = self._next_event(session_id, q, last_seq)
-                if next_event is None:
+                batch = self._next_events(session_id, q, last_seq)
+                if not batch:
                     yield None  # heartbeat tick
                     continue
-                last_seq = next_event.seq
-                yield next_event
+                for event in batch:
+                    # An ephemeral frame has no stored seq: it is delivered,
+                    # but the replay cursor stays on the last durable event.
+                    if not event.ephemeral:
+                        last_seq = event.seq
+                    yield event
             # Final drain: the terminal event is always published BEFORE the
             # terminal status (runner_service), so anything still undelivered
             # (e.g. stuck in the live queue) is flushed from the store here.
@@ -386,35 +534,39 @@ class EventBus:
             if q is not None:
                 self.unsubscribe(session_id, q)
 
-    def _next_event(
+    def _next_events(
         self,
         session_id: str,
         q: queue.Queue[Event] | None,
         last_seq: int,
-    ) -> Event | None:
-        """Wait for the next event; ``None`` on heartbeat timeout.
+    ) -> list[Event]:
+        """Wait for the next page of events; empty list on heartbeat timeout.
 
-        Live queue first (blocking up to the heartbeat interval); if nothing
-        arrives, poll the store — this covers events published without a
-        queue (other process / restart) and missed deliveries.
+        The store is polled first: events published by another process (the
+        split api/worker deployment) never reach this process's live queue,
+        and returning the whole page avoids re-reading and re-parsing the
+        same tail once per event. The live queue then covers ephemeral frames
+        (answer deltas), which are never stored.
         """
         deadline = time.monotonic() + HEARTBEAT_INTERVAL_S
         while time.monotonic() < deadline:
-            if q is not None:
-                try:
-                    event = q.get(timeout=_POLL_INTERVAL_S)
-                except queue.Empty:
-                    pass
-                else:
-                    if event.seq > last_seq:
-                        return event
-                    # T10.7: the live queue may re-deliver an event that was
-                    # already replayed from the store (published between the
-                    # replay and the subscribe). Drop the stale duplicate and
-                    # fall through to the store poll.
             stored = self.replay(session_id, after_seq=last_seq)
             if stored:
-                return stored[0]
+                return list(stored)
             if q is None:
                 time.sleep(_POLL_INTERVAL_S)
-        return None
+                continue
+            try:
+                event = q.get(timeout=_POLL_INTERVAL_S)
+            except queue.Empty:
+                continue
+            if event.ephemeral:
+                # Live-only frames carry no stored seq, so the cursor check
+                # below would drop them; deliver unconditionally.
+                return [event]
+            if event.seq > last_seq:
+                return [event]
+            # T10.7: the live queue may re-deliver an event that was already
+            # replayed from the store (published between the replay and the
+            # subscribe). Drop the stale duplicate and poll again.
+        return []

@@ -212,14 +212,12 @@ def test_eventbus_contiguous_tail_is_not_truncated(store: SessionStore) -> None:
     tail = bus.replay("s1", after_seq=2)
     assert [e.seq for e in tail] == [3]
     assert tail.truncated is False
-    assert tail.snapshot_required is False
     assert tail.earliest_seq == 1
     assert tail.epoch == bus.epoch
 
     silent = bus.replay("s1", after_seq=3)
     assert list(silent) == []
     assert silent.truncated is False
-    assert silent.snapshot_required is False
 
 
 def test_eventbus_cursor_before_earliest_is_truncated(store: SessionStore) -> None:
@@ -233,7 +231,6 @@ def test_eventbus_cursor_before_earliest_is_truncated(store: SessionStore) -> No
 
     page = bus.replay("s1", after_seq=1)
     assert page.truncated is True
-    assert page.snapshot_required is True
     assert page.earliest_seq == 3
     assert [e.seq for e in page] == [3]
 
@@ -253,6 +250,71 @@ def test_eventbus_live_subscription(store: SessionStore) -> None:
     bus.publish("s1", "done", {})
     with pytest.raises(queue.Empty):
         q.get(timeout=0.05)
+
+
+def test_publish_ephemeral_never_writes_the_store(store: SessionStore) -> None:
+    """R2-A1: a live chunk is delivered, not journaled, and reuses the durable tail."""
+    bus = EventBus(store)
+    bus.publish("s1", "stage", {"node": "plan"})
+
+    event = bus.publish_ephemeral("s1", "answer_delta", {"text_delta": "ток"})
+
+    assert event.ephemeral is True
+    # No seq of its own: the SSE id is the last durable seq, so a reload cursor
+    # can never move past an event the store cannot replay.
+    assert event.seq == 1
+    assert store.max_event_seq("s1") == 1
+    assert [row["kind"] for row in store.get_events("s1")] == ["stage"]
+    assert [replayed.kind for replayed in bus.replay("s1")] == ["stage"]
+
+
+def test_publish_ephemeral_reaches_live_subscribers(store: SessionStore) -> None:
+    """The chunk still lands in the live queue: the stream renders it as it arrives."""
+    bus = EventBus(store)
+    live = bus.subscribe("s1")
+
+    sent = bus.publish_ephemeral("s1", "answer_delta", {"text_delta": "ток"})
+
+    assert live.get(timeout=1.0) is sent
+
+
+def test_ephemeral_frames_are_not_dropped_by_the_replay_cursor(store: SessionStore) -> None:
+    """A chunk shares the last durable seq; a naive seq>cursor check would drop it."""
+    bus = EventBus(store)
+    bus.publish("s1", "stage", {"node": "plan"})
+
+    collected: list[Event] = []
+    done = threading.Event()
+
+    def consume() -> None:
+        for event in bus.stream("s1", after_seq=0, stop=done.is_set):
+            if event is not None:
+                collected.append(event)
+            if len(collected) >= 3:
+                done.set()
+
+    thread = threading.Thread(target=consume, daemon=True)
+    thread.start()
+    time.sleep(0.1)  # let the subscriber attach before publishing live
+    bus.publish_ephemeral("s1", "answer_delta", {"text_delta": "ток"})
+    bus.publish("s1", "done", {"status": "done"})
+    thread.join(timeout=5.0)
+
+    assert [event.kind for event in collected] == ["stage", "answer_delta", "done"]
+    assert collected[1].ephemeral is True
+    # The chunk did not advance the replay cursor: the durable tail is still "done".
+    assert [event.kind for event in bus.replay("s1", after_seq=1)] == ["done"]
+
+
+def test_an_ephemeral_frame_keeps_the_sse_shape(store: SessionStore) -> None:
+    """The client parses one frame format: an ephemeral chunk is not a new contract."""
+    bus = EventBus(store)
+
+    frame = format_sse(bus.publish_ephemeral("s1", "answer_delta", {"text_delta": "ток"}))
+
+    assert frame.startswith("id: 0\n")
+    assert "event: answer_delta\n" in frame
+    assert 'data: {"text_delta": "ток"}\n\n' in frame
 
 
 def test_eventbus_stream_replay_then_live(store: SessionStore) -> None:
@@ -297,6 +359,38 @@ def test_eventbus_stream_poll_fallback(store: SessionStore) -> None:
     thread.join(timeout=5.0)
     kinds = [getattr(e, "kind", None) for e in collected]
     assert kinds == ["stage"]
+
+
+def test_eventbus_stream_polls_a_burst_in_one_page(store: SessionStore) -> None:
+    """A burst from another process is delivered as one page, not one poll each.
+
+    The split api/worker deployment publishes into the store, not into this
+    process's queue. Returning a single event per poll re-read and re-parsed
+    the same tail every time (2 events/s at the 0.5 s poll interval).
+    """
+    bus = EventBus(store)
+    collected: list[object] = []
+    done = threading.Event()
+
+    def consume() -> None:
+        for event in bus.stream("s1", after_seq=0, stop=done.is_set, live=False):
+            if event is None:
+                continue
+            collected.append(event)
+            if len(collected) >= 20:
+                done.set()
+
+    thread = threading.Thread(target=consume, daemon=True)
+    thread.start()
+    time.sleep(0.1)  # let the consumer attach and start polling
+    for index in range(20):
+        bus.publish("s1", "stage", {"i": index})
+    started = time.monotonic()
+    thread.join(timeout=5.0)
+    elapsed = time.monotonic() - started
+
+    assert [getattr(event, "seq", None) for event in collected] == list(range(1, 21))
+    assert elapsed < 2.0, f"20 stored events took {elapsed:.1f}s"
 
 
 def test_eventbus_stream_skips_already_delivered_live_event(store: SessionStore) -> None:
@@ -692,6 +786,7 @@ def test_the_global_subscriber_sees_only_inbox_kinds(tmp_path: Path) -> None:
         store.close()
 
 
+@pytest.mark.slow
 def test_stream_global_yields_events_and_heartbeats(tmp_path: Path, monkeypatch) -> None:
     # The real heartbeat is 15 s: the test must not wait for it.
     monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
@@ -720,6 +815,192 @@ def test_stream_global_yields_events_and_heartbeats(tmp_path: Path, monkeypatch)
         store.close()
 
 
+@pytest.mark.slow
+def test_stream_global_sees_events_written_by_another_process(tmp_path: Path, monkeypatch) -> None:
+    """The split api/worker deployment publishes into the store, not the API queue."""
+    monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    try:
+        bus = EventBus(store)
+        calls = {"n": 0}
+
+        def stop() -> bool:
+            calls["n"] += 1
+            return calls["n"] > 6
+
+        stream = bus.stream_global(stop=stop)
+        assert next(stream) is None  # prime the generator
+        # Simulate the worker: write straight to the shared store, never
+        # through this process's bus.
+        store.append_event(
+            "worker-session", "hitl_pending", json.dumps({"type": "effect_approval"})
+        )
+
+        event = next(stream)
+        assert event is not None
+        assert event.kind == "hitl_pending"
+        assert event.session_id == "worker-session"
+    finally:
+        store.close()
+
+
+@pytest.mark.slow
+def test_stream_global_wakes_on_a_new_inbox_notice(tmp_path: Path, monkeypatch) -> None:
+    """A finished job is a notifications row, not a journal event: still wake."""
+    monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    try:
+        bus = EventBus(store)
+        calls = {"n": 0}
+
+        def stop() -> bool:
+            calls["n"] += 1
+            return calls["n"] > 6
+
+        stream = bus.stream_global(stop=stop)
+        assert next(stream) is None  # prime the generator
+        store.add_notification("worker-session", "job_done", {"job_id": "j1", "exit_code": 0})
+
+        event = next(stream)
+        assert event is not None
+        assert event.kind == "notification"
+        assert event.session_id == "worker-session"
+        assert event.payload["kind"] == "job_done"
+    finally:
+        store.close()
+
+
+@pytest.mark.slow
+def test_stream_global_recovers_when_a_delete_rewinds_the_rowid_cursor(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """delete_session rewinds MAX(rowid): the next event reused the cursor's rowid."""
+    monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    try:
+        store.create_session("old", source="test")
+        store.append_event("old", "done", json.dumps({"status": "done"}))
+        bus = EventBus(store)
+        calls = {"n": 0}
+
+        def stop() -> bool:
+            calls["n"] += 1
+            return calls["n"] > 40
+
+        stream = bus.stream_global(stop=stop)
+        assert next(stream) is None  # prime the generator: the cursor is the "done" row
+
+        assert store.delete_session("old") is True
+        store.append_event("new", "hitl_pending", json.dumps({"type": "effect_approval"}))
+
+        delivered: list[Event] = []
+        for _ in range(8):
+            event = next(stream)
+            if event is not None:
+                delivered.append(event)
+        assert [event.session_id for event in delivered] == ["new"]
+        assert delivered[0].kind == "hitl_pending"
+    finally:
+        store.close()
+
+
+def test_the_global_page_moves_the_cursor_past_ignored_kinds(store: SessionStore) -> None:
+    """A kind filter over a rowid range scans the whole tail (no index on kind).
+
+    The page is therefore read unfiltered and the cursor moves with every row
+    read, even when none of them is inbox-worthy.
+    """
+    for index in range(3):
+        store.append_event("busy", "pipeline_progress", json.dumps({"i": index}))
+
+    rows = store.events_after_rowid(0, limit=2)
+
+    assert [row["kind"] for row in rows] == ["pipeline_progress", "pipeline_progress"]
+    cursor = int(rows[-1]["event_rowid"])
+    assert cursor == 2
+    # The next poll continues from the last row read, not from the old cursor.
+    assert [row["event_rowid"] for row in store.events_after_rowid(cursor)] == [3]
+    assert store.events_after_rowid(3) == []
+
+
+def test_stream_global_advances_its_cursor_through_ignored_kinds(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Every poll used to rescan the whole tail because the cursor never moved."""
+    monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
+    monkeypatch.setattr("loom.events._POLL_INTERVAL_S", 0.01)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    try:
+        bus = EventBus(store)
+        cursors: list[int] = []
+        real = store.events_after_rowid
+
+        def spy(rowid: int, *, limit: int = 256) -> list[dict]:
+            cursors.append(rowid)
+            return real(rowid, limit=limit)
+
+        monkeypatch.setattr(store, "events_after_rowid", spy)
+        calls = {"n": 0}
+
+        def stop() -> bool:
+            calls["n"] += 1
+            return calls["n"] > 8
+
+        stream = bus.stream_global(stop=stop)
+        assert next(stream) is None  # prime the generator: the cursor is 0
+        # A busy session writes frames the badge ignores: the poll must not
+        # restart from the old cursor on every tick.
+        for index in range(300):
+            store.append_event("busy", "pipeline_progress", json.dumps({"i": index}))
+
+        for _ in range(3):
+            assert next(stream) is None
+
+        assert cursors[-1] == store.max_event_rowid()
+    finally:
+        store.close()
+
+
+def test_stream_global_takes_its_cursor_before_subscribing(tmp_path: Path, monkeypatch) -> None:
+    """An event written between subscribing and reading the cursor is in neither."""
+    monkeypatch.setattr("loom.events.HEARTBEAT_INTERVAL_S", 0.01)
+    store = SessionStore(str(tmp_path / "loom.db"))
+    try:
+        bus = EventBus(store)
+        original = bus.subscribe_all
+
+        def subscribe_after_the_worker_writes() -> queue.Queue[Event]:
+            # The worker writes into the shared store at the instant the
+            # subscriber attaches: only a cursor taken earlier sees it.
+            store.append_event("worker", "hitl_pending", json.dumps({"type": "effect_approval"}))
+            return original()
+
+        monkeypatch.setattr(bus, "subscribe_all", subscribe_after_the_worker_writes)
+        calls = {"n": 0}
+
+        def stop() -> bool:
+            calls["n"] += 1
+            return calls["n"] > 4
+
+        stream = bus.stream_global(stop=stop)
+        event = next(stream)
+        assert event is not None
+        assert event.session_id == "worker"
+        assert event.kind == "hitl_pending"
+    finally:
+        store.close()
+
+
+def test_notifications_after_does_not_read_the_notice_body(store: SessionStore) -> None:
+    """The badge stream needs id and kind only: the notice body is never streamed."""
+    store.add_notification("s1", "job_done", {"job_id": "j1"})
+
+    rows = store.notifications_after(0)
+
+    assert [row["kind"] for row in rows] == ["job_done"]
+    assert "content" not in rows[0]
+
+
 def test_a_global_queue_drops_the_oldest_frame_when_it_fills(tmp_path: Path) -> None:
     """A wedged client must not grow the process by every session's events."""
     store = SessionStore(str(tmp_path / "loom.db"))
@@ -737,3 +1018,28 @@ def test_a_global_queue_drops_the_oldest_frame_when_it_fills(tmp_path: Path) -> 
         assert kinds == [2, 3]
     finally:
         store.close()
+
+
+def test_a_session_subscriber_queue_is_bounded_and_never_blocks(store: SessionStore) -> None:
+    """A wedged SSE reader must not grow the process or stall the publisher.
+
+    The session queue used to be unbounded while the global one was capped; a
+    client that stopped reading therefore accumulated every frame forever
+    (2026-11-12 audit). Dropping the oldest is safe: durable frames are replayed
+    from the store by the stream cursor, so only live-only deltas can be lost.
+    """
+    from loom.events import _SESSION_QUEUE_SIZE
+
+    bus = EventBus(store)
+    q = bus.subscribe("s1")
+
+    total = _SESSION_QUEUE_SIZE + 25
+    for index in range(total):
+        bus.publish("s1", "agent_step", {"n": index})
+
+    assert q.qsize() == _SESSION_QUEUE_SIZE
+    # The newest frames survived, the oldest were dropped.
+    first = q.get_nowait()
+    assert first.payload["n"] == total - _SESSION_QUEUE_SIZE
+
+    bus.unsubscribe("s1", q)

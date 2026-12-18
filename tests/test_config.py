@@ -26,6 +26,14 @@ class TestLoomConfigDefaults:
         assert not hasattr(config, "protocols_io_access_token")
         assert not hasattr(config, "commercial_mode")
 
+    def test_no_sandbox_enable_switch(self, monkeypatch):
+        """LOOM_SANDBOX=0 is no longer an escape hatch: the sandbox is mandatory."""
+        monkeypatch.setenv("LOOM_SANDBOX", "0")
+        config = LoomConfig()
+
+        assert not hasattr(config, "sandbox_enabled")
+        assert "sandbox_enabled" not in config.to_dict()
+
     def test_wp2_fields(self):
         config = LoomConfig()
 
@@ -62,6 +70,21 @@ class TestLoomConfigDefaults:
 
         assert d["api_token_set"] is False
         assert d["hitl_defaults"] == {}
+
+    def test_to_dict_masks_api_key(self):
+        """#plan-16: to_dict() never emits the raw api_key, only a presence flag."""
+        config = LoomConfig(api_key="secret-key")
+        d = config.to_dict()
+
+        assert d["api_key_set"] is True
+        assert "api_key" not in d
+        assert "secret-key" not in str(d)
+
+    def test_to_dict_api_key_unset_flag(self):
+        """#plan-16: without a key the flag is False (not absent)."""
+        d = LoomConfig().to_dict()
+
+        assert d["api_key_set"] is False
 
 
 class TestLoomConfigEnvOverrides:
@@ -180,6 +203,22 @@ class TestLoomConfigEnvOverrides:
 
         with pytest.raises(ValueError, match="LOOM_REFERENCE_POLICY"):
             LoomConfig()
+
+    def test_setup_mode_is_off_by_default(self):
+        config = LoomConfig()
+
+        assert config.setup_allowed is False
+        assert config.to_dict()["setup_allowed"] is False
+
+    def test_setup_mode_reads_the_truthy_spellings(self, monkeypatch):
+        """``LOOM_SETUP`` follows the same truthy parse as the other flags."""
+        for raw in ("1", "true", "YES", " on "):
+            monkeypatch.setenv("LOOM_SETUP", raw)
+            assert LoomConfig().setup_allowed is True
+
+        for raw in ("0", "false", "no", "off", ""):
+            monkeypatch.setenv("LOOM_SETUP", raw)
+            assert LoomConfig().setup_allowed is False
 
 
 class TestAgentHardeningConfig:

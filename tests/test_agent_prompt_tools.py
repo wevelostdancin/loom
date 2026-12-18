@@ -4,10 +4,8 @@ The prompts are sent on every turn, so a stale name costs a step per attempt:
 the model calls a tool that does not exist and learns the real one from the
 error (the dead `notebook_append` was exactly that). These tests pin the
 prompt/tool contract: every tool a prompt mentions is a registered ToolSpec,
-the dead name stays gone, and the three rules a closing investigation depends
-on -- the statistics a hypothesis verdict requires, the critic review before
-`manage_goal(action="complete")`, and the three-level pipeline escalation --
-are present.
+the dead name stays gone, and the pipeline escalation protocol and the
+critic delegation are still documented.
 """
 
 from __future__ import annotations
@@ -19,15 +17,11 @@ from pathlib import Path
 
 from loom.server.runner_common import (
     _AGENT_SYSTEM_PROMPT,
-    _EXPLORE_ADDENDUM,
-    _EXPLORE_SYSTEM_PROMPT,
     _SUBAGENT_SYSTEM_PROMPT,
 )
 
 PROMPTS: dict[str, str] = {
     "_AGENT_SYSTEM_PROMPT": _AGENT_SYSTEM_PROMPT,
-    "_EXPLORE_ADDENDUM": _EXPLORE_ADDENDUM,
-    "_EXPLORE_SYSTEM_PROMPT": _EXPLORE_SYSTEM_PROMPT,
     "_SUBAGENT_SYSTEM_PROMPT": _SUBAGENT_SYSTEM_PROMPT,
 }
 
@@ -119,10 +113,9 @@ def test_notebook_tools_are_documented_as_edit_and_verify() -> None:
     for name in ("notebook_create", "notebook_edit", "notebook_run", "notebook_read"):
         assert name in _AGENT_SYSTEM_PROMPT, name
     assert "notebook_verify" in _AGENT_SYSTEM_PROMPT
-    assert "notebook_verify" in _EXPLORE_ADDENDUM
 
 
-def test_data_and_literature_tools_are_documented() -> None:
+def test_data_tools_are_documented() -> None:
     for marker in (
         "data_sources(",
         "geo_series",
@@ -131,35 +124,24 @@ def test_data_and_literature_tools_are_documented() -> None:
         "enrichment(",
         "enrichr",
         "string_network",
-        'action="supplementary"',
-        "workspace/suppl",
-        'action="references"',
     ):
         assert marker in _AGENT_SYSTEM_PROMPT, marker
 
 
-def test_a_hypothesis_verdict_requires_statistics() -> None:
-    required = (
-        "statistics",
-        "evidence_ids",
-        "test",
-        "n",
-        "effect_size",
-        "p_value",
-        "padj",
-        "confounders_checked",
-        "negative_control",
-    )
-    for field in required:
-        pattern = rf"(?<![a-z_]){re.escape(field)}(?![a-z_])"
-        assert re.search(pattern, _AGENT_SYSTEM_PROMPT), field
-
-
-def test_explore_requires_a_critic_review_before_complete() -> None:
+def test_critic_delegation_is_documented() -> None:
     assert 'mode="critic"' in _AGENT_SYSTEM_PROMPT
     assert "VERDICT" in _AGENT_SYSTEM_PROMPT
-    assert 'delegate(mode="critic"' in _EXPLORE_ADDENDUM
-    assert 'manage_goal action="complete"' in _EXPLORE_ADDENDUM
+
+
+def test_removed_tools_are_not_promised_in_the_prompt() -> None:
+    for name in (
+        "corpus_add",
+        "corpus_list",
+        "promote(",
+        "literature(",
+        "corpus_update_hypothesis",
+    ):
+        assert name not in _AGENT_SYSTEM_PROMPT, name
 
 
 def test_pipeline_escalation_protocol_is_present() -> None:
@@ -168,7 +150,6 @@ def test_pipeline_escalation_protocol_is_present() -> None:
         "пайплайн-эскалация",
         "(1)",
         "(2)",
-        "(3)",
         "pin_reference(organism, assembly",
         "run_plan(proposal=",
         "ensure_environment(packages=",
@@ -176,7 +157,5 @@ def test_pipeline_escalation_protocol_is_present() -> None:
         "outputs",
         "run_tool",
         "notebook_verify",
-        'corpus_add kind="algorithm"',
-        'promote(target="pipeline"',
     ):
         assert marker in rules, marker

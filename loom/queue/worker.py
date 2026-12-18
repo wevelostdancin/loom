@@ -35,13 +35,20 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from typing import TYPE_CHECKING
 
 import yaml
 from pydantic import ValidationError
 
-from loom.core.config import LoomConfig
+from loom.core.config import DIALOG_HEADROOM, LoomConfig
 from loom.registry.loader import AnalysisSpec
-from loom.server.runner_service import _DIALOG_HEADROOM, SessionRunnerService
+
+if TYPE_CHECKING:
+    # Annotation only: the queue must not import the server package (the
+    # worker drives whatever object the caller injects, and the only thing it
+    # reads is the injected instance). 2026-11-12 audit: queue -> server was
+    # the one layer inversion in the package graph.
+    from loom.server.runner_service import SessionRunnerService
 from loom.store import SessionStore
 
 __all__ = [
@@ -66,6 +73,13 @@ DEFAULT_INTERVAL_S = 1.0
 #: is one status query plus the expired rows, so a few seconds is plenty; the
 #: timeout it enforces is measured in minutes.
 APPROVAL_SWEEP_INTERVAL_S = 5.0
+
+#: How often the worker retries sessions left ``running`` by a dead process
+#: (seconds). The startup recovery runs once, while the dead process's execution
+#: lease is still live (EXECUTION_LEASE_TTL_S = 300), so it cannot adopt them;
+#: this tick is what makes the recovery happen at all. It only looks at
+#: sessions with no lease or an expired one, so a live drive is never touched.
+RECOVERY_SWEEP_INTERVAL_S = 30.0
 
 
 def _max_concurrent_runs(config: LoomConfig) -> int:
@@ -110,7 +124,7 @@ def run_once(store: SessionStore, service: SessionRunnerService, config: LoomCon
     """
     limit = _max_concurrent_runs(config)
     analysis_running, total_running = _running_sessions(store)
-    if analysis_running >= limit or total_running >= limit + _DIALOG_HEADROOM:
+    if analysis_running >= limit or total_running >= limit + DIALOG_HEADROOM:
         return False
     session_id = store.dequeue()
     if session_id is None:
@@ -213,6 +227,32 @@ def _expire_stale_pending(service: SessionRunnerService) -> None:
         logger.warning("queue worker: expired %d stale HITL gate(s): %s", len(expired), expired)
 
 
+def _sweep_stalled_sessions(service: SessionRunnerService) -> None:
+    """Re-drive sessions whose execution lease lapsed (P1-2, best-effort).
+
+    A process killed between its lease claim and the terminal status leaves the
+    session ``running`` with a lease that outlives it. The startup recovery runs
+    once, immediately -- while that lease is still live -- so without this retry
+    the session would stay ``running`` forever (no terminal status, a permanently
+    occupied concurrency slot, a blocked delete). A live lease of any owner is
+    never touched: the store query only returns lapsed ones.
+
+    A service without the hook (test doubles) is skipped and any failure is logged
+    and swallowed: a broken recovery must never stop the queue.
+    """
+    sweep = getattr(service, "sweep_stalled_sessions", None)
+    if not callable(sweep):
+        logger.debug("queue worker: service has no sweep_stalled_sessions hook — skipping")
+        return
+    try:
+        resumed = sweep()
+    except Exception:
+        logger.exception("queue worker: recovery sweep failed — continuing")
+        return
+    if resumed:
+        logger.info("queue worker: re-drove %d stalled session(s): %s", len(resumed), resumed)
+
+
 def worker_loop(
     store: SessionStore,
     service: SessionRunnerService,
@@ -236,6 +276,13 @@ def worker_loop(
     (crash after the atomic claim, before dispatch) are re-driven via the same
     recovery the API lifespan uses. Recovery never raises (log + continue).
 
+    That startup pass cannot adopt a session whose dead process still holds its
+    execution lease (the lease lives for EXECUTION_LEASE_TTL_S after the crash),
+    so the loop also retries every RECOVERY_SWEEP_INTERVAL_S. The first retry is
+    one interval after the startup pass, not immediately: both would submit a
+    drive for the same session and the later submit would replace the future of
+    the drive already running.
+
     Completion is handled by the runner service itself: it flips the session
     status to ``done``/``failed`` (or parks it in ``waiting_hitl``, §4), which
     frees a concurrency slot on the next poll. A dispatch error is logged and
@@ -249,10 +296,16 @@ def worker_loop(
     # The first iteration sweeps immediately (a restart must not leave a stale
     # gate behind for another interval), then at most every few seconds.
     next_sweep = 0.0
+    # The recovery retry starts one interval later: the startup pass above just
+    # ran, and a second submit for the same session would replace its future.
+    next_recovery = time.monotonic() + RECOVERY_SWEEP_INTERVAL_S
     while not stop.is_set():
         if time.monotonic() >= next_sweep:
             _expire_stale_pending(service)
             next_sweep = time.monotonic() + APPROVAL_SWEEP_INTERVAL_S
+        if time.monotonic() >= next_recovery:
+            _sweep_stalled_sessions(service)
+            next_recovery = time.monotonic() + RECOVERY_SWEEP_INTERVAL_S
         try:
             dispatched = run_once(store, service, config)
         except Exception:

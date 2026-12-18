@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import gzip
 import json
+import queue
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from langchain_core.messages import AIMessage
 
 from loom.agent.loop import ModelDecision
@@ -33,7 +35,6 @@ def write_pair(root: Path, sample: str = "S1", reads: int = 600) -> None:
 def make_service(
     tmp_path: Path,
     *,
-    agent_mode: str = "auto",
     step_runner=None,
     agent_max_steps: int = 5,
     registry_path: str | None = None,
@@ -43,7 +44,6 @@ def make_service(
         db_path=str(tmp_path / "loom.db"),
         artifact_root=str(tmp_path / "runs"),
         agent_profiling=True,
-        agent_mode=agent_mode,
         agent_max_steps=agent_max_steps,
         **({"registry_path": registry_path} if registry_path else {}),
         **overrides,
@@ -67,8 +67,9 @@ def seed(config: LoomConfig, store: SessionStore, tmp_path: Path, agent_mode: st
         task_text="профилируй и отчитайся",
         data_dir=str(data),
         mode="explore",
-        agent_mode=agent_mode,
     )
+    if agent_mode == "manual":
+        store.set_fact("s1", "hitl_profile", {"profile": "manual"})
     return str(data)
 
 
@@ -178,6 +179,98 @@ def test_auto_mode_runs_the_loop_and_finishes_the_session(tmp_path: Path, monkey
     kinds = [event["kind"] for event in store.get_events("s1")]
     assert "done" in kinds
     assert (Path(config.artifact_root) / "s1" / "workspace" / "report.md").exists()
+
+
+def test_streamed_answer_chunks_are_live_only_and_never_journaled(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """R2-A1: the journal keeps the settled answer; the chunks only reach the stream."""
+    from langchain_core.messages import AIMessageChunk
+
+    config, store, service = make_service(tmp_path)
+    seed(config, store, tmp_path)
+    live = service.events.subscribe("s1")
+
+    class _ChunkedModel:
+        """The stream surface of a provider that answers in pieces."""
+
+        def bind_tools(self, tools):
+            return self
+
+        def stream(self, messages):
+            yield AIMessageChunk(content="раз")
+            yield AIMessageChunk(content=" два")
+
+    monkeypatch.setattr("loom.llm.factory.get_llm", lambda **kwargs: _ChunkedModel())
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    frames = []
+    while True:
+        try:
+            frames.append(live.get_nowait())
+        except queue.Empty:
+            break
+    deltas = [frame for frame in frames if frame.kind == "answer_delta"]
+    assert "".join(frame.payload["text_delta"] for frame in deltas) == "раз два"
+    assert all(frame.ephemeral for frame in deltas)
+
+    kinds = [row["kind"] for row in store.get_events("s1")]
+    assert "answer_delta" not in kinds
+    assert "done" in kinds
+    # A reload reads the settled turn, not the tokens that produced it.
+    entries = TranscriptStore(store).load("s1")
+    assert [entry.content for entry in entries if entry.role == "assistant"] == ["раз два"]
+
+
+def test_the_answer_tail_is_published_before_the_settled_step(tmp_path: Path, monkeypatch) -> None:
+    """R2-B: every chunk is on the wire before the message that settles it.
+
+    All chunks of one answer carry the seq of the last durable event, so the
+    SPA accepts them only while their answer is still open. A tail flushed
+    after the settled step would paint a ghost answer over the message that
+    already replaced it; the flush therefore happens as the answer is written.
+    """
+    from langchain_core.messages import AIMessageChunk
+
+    config, store, service = make_service(tmp_path)
+    seed(config, store, tmp_path)
+    live = service.events.subscribe("s1")
+
+    class _ChunkedModel:
+        """Both chunks land inside one flush window: the tail waits for the flush."""
+
+        def bind_tools(self, tools):
+            return self
+
+        def stream(self, messages):
+            yield AIMessageChunk(content="раз")
+            yield AIMessageChunk(content=" два")
+
+    monkeypatch.setattr("loom.llm.factory.get_llm", lambda **kwargs: _ChunkedModel())
+    try:
+        service._execute_inner("s1", "start")
+    finally:
+        service.shutdown()
+
+    frames = []
+    while True:
+        try:
+            frames.append(live.get_nowait())
+        except queue.Empty:
+            break
+    kinds = [frame.kind for frame in frames]
+    settled = next(
+        index
+        for index, frame in enumerate(frames)
+        if frame.kind == "agent_step" and frame.payload.get("action") == "final"
+    )
+    deltas = [index for index, frame in enumerate(frames) if frame.kind == "answer_delta"]
+    assert deltas, f"the answer never streamed: {kinds}"
+    assert "".join(frames[index].payload["text_delta"] for index in deltas) == "раз два"
+    assert max(deltas) < settled, kinds
 
 
 class _ScriptedModel:
@@ -357,45 +450,6 @@ def test_manual_mode_pauses_after_each_agent_step(tmp_path: Path, monkeypatch) -
     actions = [row["action"] for row in store.decisions("s1")]
     assert actions.count("write_file") == 2
     assert actions[-1] == "final"
-
-
-def test_explore_mode_runs_the_agent_and_gates_run_plan(tmp_path: Path, monkeypatch) -> None:
-    """Explore is the agent's research mode, not the legacy graph: it reads and
-    asks, and run_plan stops for the operator before compute is spent.
-
-    Explore asks nothing by default (spec §5.2); the operator restores the
-    run_plan gate with LOOM_EXPLORE_REQUIRE_APPROVAL=true, which is what this
-    test pins.
-    """
-    config, store, service = make_service(tmp_path, explore_requires_pipeline_approval=True)
-    seed(config, store, tmp_path, agent_mode="explore")
-    decisions = iter(
-        [
-            ModelDecision(
-                thought="предложу план",
-                tool="run_plan",
-                arguments={"proposal": {"goal": "test", "steps": []}},
-                tool_call_id="call_plan",
-            )
-        ]
-    )
-    monkeypatch.setattr(
-        service,
-        "_build_decider",
-        lambda session_id, task, registry: lambda observations: next(decisions),
-    )
-    try:
-        service._execute_inner("s1", "start")
-    finally:
-        service.shutdown()
-
-    session = store.get_session("s1")
-    assert session is not None and session["status"] == "waiting_hitl"
-    pending = store.get_pending("s1")
-    assert pending is not None and pending["type"] == "effect_approval"
-    actions = [row["action"] for row in store.decisions("s1")]
-    assert actions[0] == "profile"
-    assert "final" not in actions
 
 
 def test_agent_calls_land_in_the_costs_table(tmp_path: Path, monkeypatch) -> None:
@@ -669,7 +723,6 @@ def test_a_manual_resume_reconciles_an_unanswered_plan_call_from_the_ledger(
         tmp_path,
         step_runner=runner,
         registry_path=str(registry.path),
-        agent_mode="manual",
     )
     seed(config, store, tmp_path, agent_mode="manual")
     proposal = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
@@ -903,6 +956,7 @@ def test_an_old_agent_state_with_observations_does_not_replay_them(
 # --- the lineage root of a resumed drive (fix round 1) ----------------------
 
 
+@pytest.mark.slow
 def test_a_resumed_session_after_two_plans_projects_the_ledger_truth(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -918,7 +972,7 @@ def test_a_resumed_session_after_two_plans_projects_the_ledger_truth(
     registry = write_registry(tmp_path / "pipelines")
     runner = FakeStepRunner(trace=True)
     config, store, service = make_service(
-        tmp_path, step_runner=runner, registry_path=str(registry.path), agent_mode="manual"
+        tmp_path, step_runner=runner, registry_path=str(registry.path)
     )
     seed(config, store, tmp_path, agent_mode="manual")
     first = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
@@ -954,6 +1008,7 @@ def test_a_resumed_session_after_two_plans_projects_the_ledger_truth(
     assert "done" in [event["kind"] for event in store.get_events("s1")]
 
 
+@pytest.mark.slow
 def test_a_resumed_session_after_a_repaired_plan_projects_the_ledger_truth(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -969,7 +1024,7 @@ def test_a_resumed_session_after_a_repaired_plan_projects_the_ledger_truth(
     registry = write_registry(tmp_path / "pipelines")
     runner = StepRunner(fail=frozenset({"step-a"}), fail_times=1, oom=True)
     config, store, service = make_service(
-        tmp_path, step_runner=runner, registry_path=str(registry.path), agent_mode="manual"
+        tmp_path, step_runner=runner, registry_path=str(registry.path)
     )
     seed(config, store, tmp_path, agent_mode="manual")
     proposal = {"goal": "QC", "steps": [{"id": "step-a", "pipeline": "step-a"}]}
@@ -1009,7 +1064,7 @@ def test_a_resumed_session_whose_only_plan_was_invalid_is_not_failed(
     registry = write_registry(tmp_path / "pipelines")
     runner = FakeStepRunner(trace=True)
     config, store, service = make_service(
-        tmp_path, step_runner=runner, registry_path=str(registry.path), agent_mode="manual"
+        tmp_path, step_runner=runner, registry_path=str(registry.path)
     )
     seed(config, store, tmp_path, agent_mode="manual")
     ghost = {"goal": "x", "steps": [{"id": "a", "pipeline": "ghost"}]}
@@ -1105,6 +1160,7 @@ class _PrelaunchFailRunner(FakeStepRunner):
         return super().run(step, inputs, token, run_id=run_id, work_dir=work_dir, resume=resume)
 
 
+@pytest.mark.slow
 def test_an_optional_step_failing_before_launch_does_not_block_done(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1200,7 +1256,6 @@ def test_a_session_without_data_is_a_conversation(tmp_path: Path, monkeypatch) -
         source="test",
         task_text="привет",
         mode="explore",
-        agent_mode="auto",
         runtime="agent",
     )
     monkeypatch.setattr(

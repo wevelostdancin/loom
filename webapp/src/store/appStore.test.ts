@@ -1,15 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { SessionDetail } from "../api/types";
-import { EXPLORE_TAB_KEYS } from "../lib/mode";
+import type { InboxItem, SessionDetail } from "../api/types";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function detail(
-  id: string,
-  status = "done",
-  agentMode: SessionDetail["session"]["agent_mode"] = "auto",
-): SessionDetail {
+function detail(id: string, status = "done"): SessionDetail {
   return {
     session: {
       session_id: id,
@@ -22,7 +17,6 @@ function detail(
       pending_type: null,
       has_report: false,
       mode: "explore",
-      agent_mode: agentMode,
       actor: "tester",
       pipeline_name: null,
       data_dir: null,
@@ -59,7 +53,18 @@ describe("nextPendingSeed", () => {
 
   it("clears a resolved gate when the graph moves on", async () => {
     const { nextPendingSeed } = await import("./appStore");
-    for (const kind of ["stage", "agent_step", "done", "error"]) {
+    // A settled message, a tool launch and a warning are progress too: a gate
+    // that was resolved elsewhere must not leave its card behind them.
+    for (const kind of [
+      "stage",
+      "agent_step",
+      "done",
+      "error",
+      "assistant",
+      "tool_started",
+      "warning",
+      "hitl_resolved",
+    ]) {
       expect(nextPendingSeed(gate, kind)).toBeNull();
     }
   });
@@ -904,6 +909,9 @@ describe("goal bar (появление / исчезновение)", () => {
           return json({ ...goal, rounds: goalCalls });
         }
         if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/state")) {
+          return json({ session_id: "A", status: "done", last_seq: 2, event_count: 1 });
+        }
         if (url.endsWith("/sessions/A")) {
           detailCalls += 1;
           return json(detail("A", detailCalls === 1 ? "running" : "done"));
@@ -1076,30 +1084,6 @@ describe("inline feedback instead of toasts (ui-brief §5)", () => {
     expect(getState().toasts).toEqual([]); // the status chip is the feedback
   });
 
-  it("startDemo opens the demo session without a toast", async () => {
-    const { actions, getState } = await import("./appStore");
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: string, init?: RequestInit) => {
-        const url = String(input);
-        const method = init?.method ?? "GET";
-        if (url === "/demo" && method === "POST") return json({ session_id: "A" });
-        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
-        if (url.endsWith("/goal")) return json(null);
-        if (url.endsWith("/todos")) return json({ items: [] });
-        if (url.endsWith("/sessions/A")) return json(detail("A"));
-        return json({ items: [], total: 0, limit: 60, offset: 0 });
-      }),
-    );
-    for (const item of getState().toasts) actions.dismissToast(item.id);
-
-    const error = await actions.startDemo();
-
-    expect(error).toBeNull();
-    expect(getState().toasts).toEqual([]);
-    expect(getState().currentId).toBe("A");
-  });
-
   it("batchCreate returns the created batch inline instead of a toast", async () => {
     const { actions, getState } = await import("./appStore");
     vi.stubGlobal(
@@ -1204,6 +1188,56 @@ describe("steer queue counter resets (M5)", () => {
     expect(getState().steerQueued).toBe(0);
     held.controller?.close();
   });
+
+  it("refetches the snapshot when the server announces a journal gap", async () => {
+    const { actions, getState } = await import("./appStore");
+    const encoder = new TextEncoder();
+    const held: { controller?: ReadableStreamDefaultController<Uint8Array> } = {};
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        held.controller = c;
+      },
+    });
+    let details = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events")) {
+          return new Response(body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/sessions/A")) {
+          details += 1;
+          return json(detail("A", "running"));
+        }
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+    await actions.openSession("A");
+    expect(details).toBe(1);
+    const toasts = getState().toasts.length;
+
+    // The synthetic frame carries the client's own cursor as its seq, so a
+    // dedupe by seq would swallow it: the gap must still be acted on.
+    held.controller?.enqueue(
+      encoder.encode(
+        'id: 0\nevent: replay_gap\ndata: {"from_seq":0,"earliest_seq":40,"epoch":"bus-b"}\n\n',
+      ),
+    );
+    await sleep(30);
+
+    expect(details, "the snapshot is refetched").toBe(2);
+    expect(getState().toasts.length, "the operator is told").toBe(toasts + 1);
+    // It is not a run frame: the status must not be rewritten by it.
+    expect(getState().current?.session.status).toBe("running");
+    held.controller?.close();
+  });
 });
 
 describe("answer draft retention (live turn)", () => {
@@ -1220,7 +1254,8 @@ describe("answer draft retention (live turn)", () => {
     vi.restoreAllMocks();
   });
 
-  it("keeps the draft through a tool call and ignores deltas after the answer", async () => {
+  /** A live session stream the test pushes frames into, plus the open store. */
+  async function liveSession(journal: unknown[] = []) {
     const { actions } = await import("./appStore");
     const { getDraft, resetDraft } = await import("../lib/draft");
     resetDraft();
@@ -1231,8 +1266,13 @@ describe("answer draft retention (live turn)", () => {
         held.controller = c;
       },
     });
-    const frame = (id: number, kind: string, data: Record<string, unknown>) =>
-      `id: ${id}\nevent: ${kind}\ndata: ${JSON.stringify(data)}\n\n`;
+    const send = (seq: number, kind: string, data: Record<string, unknown>): void =>
+      held.controller?.enqueue(
+        encoder.encode(
+          "id: " + seq + "\nevent: " + kind + "\ndata: " + JSON.stringify(data) + "\n\n",
+        ),
+      );
+    const lastSeq = journal.length > 0 ? (journal.at(-1) as { seq: number }).seq : 0;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: string) => {
@@ -1243,38 +1283,94 @@ describe("answer draft retention (live turn)", () => {
             headers: { "content-type": "text/event-stream" },
           });
         }
-        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.includes("/journal")) {
+          return json({ events: journal, last_seq: lastSeq, has_more: false });
+        }
         if (url.endsWith("/goal")) return json(null);
         if (url.endsWith("/todos")) return json({ items: [] });
         if (url.endsWith("/sessions/A")) return json(detail("A", "running"));
         return json({ items: [], total: 0, limit: 60, offset: 0 });
       }),
     );
-
     await actions.openSession("A");
-    held.controller?.enqueue(encoder.encode(frame(1, "answer_delta", { text_delta: "Сначала " })));
+    const close = (): void => {
+      held.controller?.close();
+      actions.resetSession();
+    };
+    return { actions, getDraft, send, close };
+  }
+
+  it("keeps the draft through a tool call and ignores deltas after the answer", async () => {
+    const { getDraft, send, close } = await liveSession();
+    send(1, "answer_delta", { text_delta: "Сначала " });
     await sleep(80);
     expect(getDraft()).toBe("Сначала ");
 
     // A tool call starting is not the end of the answer: the words stay.
-    held.controller?.enqueue(
-      encoder.encode(frame(2, "tool_started", { call_id: "c1", tool: "bash" })),
-    );
+    send(2, "tool_started", { call_id: "c1", tool: "bash" });
     await sleep(40);
     expect(getDraft()).toBe("Сначала ");
 
     // The settled assistant message replaces the draft.
-    held.controller?.enqueue(encoder.encode(frame(3, "assistant", { text: "Сначала посмотрю" })));
+    send(3, "assistant", { text: "Сначала посмотрю" });
     await sleep(40);
     expect(getDraft()).toBe("");
 
     // A late coalesced chunk of the settled turn (lower seq) is ignored.
-    held.controller?.enqueue(encoder.encode(frame(1, "answer_delta", { text_delta: "хвост" })));
+    send(1, "answer_delta", { text_delta: "хвост" });
     await sleep(80);
     expect(getDraft()).toBe("");
 
-    held.controller?.close();
-    actions.resetSession();
+    close();
+  });
+
+  it("renders every chunk of a burst that shares one seq", async () => {
+    // All chunks of one answer carry the seq of the last durable event: a
+    // "strictly newer" guard would show only the first and freeze the text.
+    const { getDraft, send, close } = await liveSession();
+    for (const text of ["Про", "филь ", "сработал"]) send(1, "answer_delta", { text_delta: text });
+    await sleep(80);
+    expect(getDraft()).toBe("Профиль сработал");
+    close();
+  });
+
+  it("starts the draft from the first chunk when the session opens mid-answer", async () => {
+    // The journal ends at the step before the answer: nothing streamed on
+    // this connection yet, and the first chunk has to open the draft.
+    const step = {
+      seq: 7,
+      kind: "agent_step",
+      payload: { node: "bash", tool: "bash", action: "bash", outcome: "ok" },
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    const { getDraft, send, close } = await liveSession([step]);
+    send(7, "answer_delta", { text_delta: "Смотрю " });
+    send(7, "answer_delta", { text_delta: "данные" });
+    await sleep(80);
+    expect(getDraft()).toBe("Смотрю данные");
+    close();
+  });
+
+  it("drops a tail that arrives after the answer settled and starts the next one", async () => {
+    const { getDraft, send, close } = await liveSession();
+    send(1, "answer_delta", { text_delta: "готово" });
+    await sleep(40);
+    send(2, "agent_step", { action: "final", final: "готово" });
+    await sleep(40);
+    expect(getDraft()).toBe("");
+
+    // The settle is the last durable event: a chunk with the same seq is the
+    // tail of the answer that just settled, never a ghost of it.
+    send(2, "answer_delta", { text_delta: " хвост" });
+    await sleep(80);
+    expect(getDraft()).toBe("");
+
+    // A durable frame moves the seq, so the next answer starts a new draft.
+    send(3, "user_message", { text: "ещё" });
+    send(3, "answer_delta", { text_delta: "второй ответ" });
+    await sleep(80);
+    expect(getDraft()).toBe("второй ответ");
+    close();
   });
 });
 
@@ -1300,7 +1396,7 @@ describe("hitl toggle (spec §3.2)", () => {
       calls.push({ method, url, body: String(init?.body ?? "") });
       if (url.endsWith(`/sessions/${id}/hitl`)) {
         const body = JSON.parse(String(init?.body ?? "{}")) as { profile: string };
-        return json({ agent_mode: "auto", hitl_profile: body.profile });
+        return json({ hitl_profile: body.profile });
       }
       if (url.includes(`/sessions/${id}/journal`)) {
         return json({ events: [], last_seq: 0, has_more: false });
@@ -1338,34 +1434,25 @@ describe("hitl toggle (spec §3.2)", () => {
 
     const created = calls.find((call) => call.method === "POST" && call.url === "/sessions");
     const submitted = calls.find((call) => call.url.endsWith("/sessions/H2/task"));
-    expect(JSON.parse(created?.body ?? "{}")).toMatchObject({ agent_mode: "auto" });
-    expect(JSON.parse(submitted?.body ?? "{}")).toMatchObject({ agent_mode: "auto" });
+    expect(JSON.parse(created?.body ?? "{}")).not.toHaveProperty("agent_mode");
+    expect(JSON.parse(submitted?.body ?? "{}")).not.toHaveProperty("agent_mode");
     const patch = calls.find((call) => call.method === "PATCH");
     expect(patch?.url).toBe("/sessions/H2/hitl");
     expect(JSON.parse(patch?.body ?? "{}")).toEqual({ profile: "manual" });
   });
 
-  it("keeps smart as plain auto and leaves an Explore session alone", async () => {
+  it("sends no PATCH for the smart default", async () => {
     const { actions } = await import("./appStore");
     const calls: { method: string; url: string; body: string }[] = [];
     vi.stubGlobal("fetch", sessionStubs("H3", calls));
 
     await actions.sendTask({ taskText: "посчитать", hitlProfile: "smart" });
-    const smart = calls.find((call) => call.method === "POST" && call.url === "/sessions");
-    expect(JSON.parse(smart?.body ?? "{}")).toMatchObject({ agent_mode: "auto" });
 
-    calls.length = 0;
-    await actions.sendTask({
-      taskText: "исследовать",
-      agentMode: "explore",
-      hitlProfile: "manual",
-    });
-    const explore = calls.find((call) => call.method === "POST" && call.url === "/sessions");
-    expect(JSON.parse(explore?.body ?? "{}")).toMatchObject({ agent_mode: "explore" });
+    expect(calls.find((call) => call.method === "PATCH")).toBeUndefined();
   });
 });
 
-describe("explore routing and topics (spec §4.1)", () => {
+describe("gate status and lifecycle (C1)", () => {
   beforeEach(() => {
     vi.stubGlobal("window", {
       location: { hash: "", pathname: "/", search: "" },
@@ -1379,14 +1466,322 @@ describe("explore routing and topics (spec §4.1)", () => {
     vi.restoreAllMocks();
   });
 
-  it("opens the corpus tab from a deep link", async () => {
+  /** An SSE body the test feeds frame by frame. */
+  function liveStream(): {
+    body: ReadableStream<Uint8Array>;
+    push: (id: number, kind: string, payload: Record<string, unknown>) => void;
+  } {
+    const encoder = new TextEncoder();
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const body = new ReadableStream<Uint8Array>({
+      start(next) {
+        controller = next;
+      },
+    });
+    return {
+      body,
+      push: (id, kind, payload) => {
+        controller?.enqueue(
+          encoder.encode(`id: ${id}\nevent: ${kind}\ndata: ${JSON.stringify(payload)}\n\n`),
+        );
+      },
+    };
+  }
+
+  async function until(predicate: () => boolean): Promise<void> {
+    const deadline = Date.now() + 1000;
+    while (!predicate() && Date.now() < deadline) await sleep(10);
+  }
+
+  it("keeps an explicit no-gate decision for every frame", async () => {
+    const { nextPendingSeed } = await import("./appStore");
+    for (const kind of [
+      "pipeline_progress",
+      "intervention",
+      "verdict",
+      "assistant",
+      "tool_started",
+      "warning",
+      "hitl_resolved",
+      "stage",
+      "agent_step",
+    ]) {
+      expect(nextPendingSeed(null, kind)).toBeNull();
+    }
+  });
+
+  it("returns the session to running after the gate is resolved", async () => {
     const { actions, getState } = await import("./appStore");
-    const location = { hash: "#/s/EX1/corpus", pathname: "/", search: "" };
+    const stream = liveStream();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events")) {
+          return new Response(stream.body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/state")) {
+          return json({ session_id: "A", status: "running", last_seq: 0, event_count: 0 });
+        }
+        if (url.endsWith("/sessions/A")) return json(detail("A", "running"));
+        return json({ items: [], total: 0, limit: 60, offset: 0 });
+      }),
+    );
+
+    await actions.openSession("A");
+    stream.push(1, "hitl_pending", { type: "manual_review" });
+    await until(() => getState().current?.session.status === "waiting_hitl");
+    expect(getState().fold?.pending?.type).toBe("manual_review");
+
+    stream.push(2, "hitl_resolved", { decision: "approve" });
+    await until(() => getState().current?.session.status === "running");
+    expect(getState().current?.session.status).toBe("running");
+    expect(getState().fold?.pending).toBeNull();
+
+    // A warning is progress too: it must not leave the card behind.
+    stream.push(3, "hitl_pending", { type: "qc_gate" });
+    await until(() => getState().fold?.pending?.type === "qc_gate");
+    stream.push(4, "warning", { code: "lost_exit_code" });
+    await until(() => getState().fold?.pending === null);
+    expect(getState().fold?.pending).toBeNull();
+    expect(getState().current?.session.status).toBe("running");
+    actions.resetSession();
+  });
+
+  it("takes the status from the state endpoint", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/state")) {
+          return json({
+            session_id: "A",
+            status: "running",
+            last_seq: 0,
+            event_count: 0,
+            pending: null,
+          });
+        }
+        return json(detail("A", "waiting_hitl"));
+      }),
+    );
+
+    await actions.openSession("A");
+    await actions.refreshState();
+
+    expect(getState().current?.session.status).toBe("running");
+    actions.resetSession();
+  });
+
+  it("follows a done session that has an active goal", async () => {
+    const { actions, getState } = await import("./appStore");
+    const stream = liveStream();
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.includes("/events")) {
+          return new Response(stream.body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) {
+          return json({ id: "g", objective: "цель", phase: "active", rounds: 1, max_rounds: 8 });
+        }
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/state")) {
+          return json({ session_id: "A", status: "done", last_seq: 0, event_count: 0 });
+        }
+        return json(detail("A", "done"));
+      }),
+    );
+
+    await actions.openSession("A");
+    await until(() => getState().connected);
+
+    expect(calls.some((url) => url.includes("/events"))).toBe(true);
+    actions.resetSession();
+  });
+
+  it("verifies a done snapshot against the state endpoint before going quiet", async () => {
+    const { actions, getState } = await import("./appStore");
+    const stream = liveStream();
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.includes("/events")) {
+          return new Response(stream.body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (url.endsWith("/state")) {
+          return json({ session_id: "A", status: "running", last_seq: 0, event_count: 0 });
+        }
+        return json(detail("A", "done"));
+      }),
+    );
+
+    await actions.openSession("A");
+    await until(() => getState().connected);
+
+    expect(getState().current?.session.status).toBe("running");
+    expect(calls.some((url) => url.includes("/events"))).toBe(true);
+    actions.resetSession();
+  });
+});
+
+describe("inbox refresh and optimistic dismiss (C1-7)", () => {
+  beforeEach(() => {
     vi.stubGlobal("window", {
-      location,
+      location: { hash: "", pathname: "/", search: "" },
       history: { replaceState: vi.fn() },
       addEventListener: vi.fn(),
     });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function notice(id: number, sessionId = `S${id}`): InboxItem {
+    return {
+      session_id: sessionId,
+      status: "done",
+      mode: "explore",
+      task_text: `task ${id}`,
+      actor: null,
+      pending_type: null,
+      notification_id: id,
+      interaction_type: null,
+      content: null,
+      waiting_since: null,
+      age_hours: 0,
+    };
+  }
+
+  const ids = (items: InboxItem[]) => items.map((item) => item.notification_id ?? item.session_id);
+
+  it("drops a stale inbox response that lands after a dismiss", async () => {
+    const { actions, getState } = await import("./appStore");
+    const pending: { release?: (response: Response) => void } = {};
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        if (url.endsWith("/inbox")) {
+          calls += 1;
+          if (calls === 1) {
+            return Promise.resolve(json({ items: [notice(1), notice(2)], waiting: 0 }));
+          }
+          if (calls === 2) {
+            // The slow, stale read: it started before the dismiss.
+            return new Promise<Response>((resolve) => {
+              pending.release = resolve;
+            });
+          }
+          return Promise.resolve(json({ items: [notice(2)], waiting: 0 }));
+        }
+        if (url.includes("/notifications/1/dismiss")) return Promise.resolve(json({ ok: true }));
+        return Promise.resolve(json({}));
+      }),
+    );
+
+    await actions.refreshInbox();
+    expect(ids(getState().inbox)).toEqual([1, 2]);
+
+    const stale = actions.refreshInbox();
+    await actions.dismissNotification(1);
+    expect(ids(getState().inbox)).toEqual([2]);
+
+    pending.release?.(json({ items: [notice(1), notice(2)], waiting: 0 }));
+    await stale;
+    await sleep(20);
+
+    // The older answer was discarded; the follow-up read is authoritative.
+    expect(ids(getState().inbox)).toEqual([2]);
+  });
+
+  it("coalesces concurrent refreshes into one request", async () => {
+    const { actions } = await import("./appStore");
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (String(input).endsWith("/inbox")) {
+          calls += 1;
+          await sleep(10);
+          return json({ items: [notice(1)], waiting: 0 });
+        }
+        return json({});
+      }),
+    );
+
+    await Promise.all([actions.refreshInbox(), actions.refreshInbox(), actions.refreshInbox()]);
+
+    expect(calls).toBe(1);
+  });
+
+  it("clears only the requested session's notices", async () => {
+    const { actions, getState } = await import("./appStore");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.endsWith("/inbox")) {
+          const decision: InboxItem = { ...notice(9, "S1"), notification_id: null };
+          return json({ items: [notice(1, "S1"), notice(2, "S2"), decision], waiting: 1 });
+        }
+        return json({ ok: true });
+      }),
+    );
+
+    await actions.refreshInbox();
+    await actions.clearNotifications("S1");
+
+    // The other session's notice and the decision row (no notification id) stay.
+    expect(ids(getState().inbox)).toEqual([2, "S1"]);
+  });
+});
+
+describe("legacy explore deep links", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", {
+      location: { hash: "#/s/EX/corpus", pathname: "/", search: "" },
+      history: { replaceState: vi.fn() },
+      addEventListener: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("opens the transcript for a removed research tab", async () => {
+    const { actions, getState } = await import("./appStore");
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: string) => {
@@ -1403,52 +1798,84 @@ describe("explore routing and topics (spec §4.1)", () => {
         if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
         if (url.endsWith("/goal")) return json(null);
         if (url.endsWith("/todos")) return json({ items: [] });
-        if (url.endsWith("/sessions/EX1")) return json(detail("EX1"));
+        if (url.endsWith("/sessions/EX")) return json(detail("EX"));
         return json({ items: [], total: 0, limit: 60, offset: 0 });
       }),
     );
 
     await actions.boot();
 
-    expect(getState().currentId).toBe("EX1");
-    expect(getState().tab).toBe("corpus");
-  });
-
-  it("attaches a new explore session to the chosen topic", async () => {
-    const { actions } = await import("./appStore");
-    const posted: { url: string; body: unknown }[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: string, init?: RequestInit) => {
-        const url = String(input);
-        if (init?.method === "POST") posted.push({ url, body: JSON.parse(String(init.body)) });
-        if (url.endsWith("/journal")) return json({ events: [], last_seq: 0, has_more: false });
-        if (url.endsWith("/goal")) return json(null);
-        if (url.endsWith("/todos")) return json({ items: [] });
-        if (url === "/sessions") return json({ session_id: "EX2" });
-        if (url.endsWith("/sessions/EX2")) return json(detail("EX2"));
-        return json({ items: [], total: 0, limit: 60, offset: 0 });
-      }),
-    );
-
-    await actions.sendTask({
-      taskText: "найти статьи",
-      agentMode: "explore",
-      topicId: "topic-1",
-    });
-
-    const attach = posted.find((call) => call.url === "/sessions/EX2/topic");
-    expect(attach?.body).toEqual({ topic_id: "topic-1" });
+    expect(getState().currentId).toBe("EX");
+    expect(getState().tab).toBe("transcript");
   });
 });
 
-describe("explore session panes (spec §4.2)", () => {
-  beforeEach(() => {
-    vi.stubGlobal("window", {
-      location: { hash: "", pathname: "/", search: "" },
-      history: { replaceState: vi.fn() },
-      addEventListener: vi.fn(),
+/** #plan-9 + #plan-10: the URL is state, and a failed request never says "empty". */
+describe("shell routes and honest errors (#plan-9/#plan-10)", () => {
+  let location: { hash: string; pathname: string; search: string };
+  let pushed: string[];
+  let replaced: string[];
+  let handlers: Map<string, Array<() => void>>;
+
+  const fail = (status: number, detail = "Internal Server Error"): Response =>
+    new Response(JSON.stringify({ detail }), {
+      status,
+      headers: { "content-type": "application/json" },
     });
+
+  const okFetch = (): unknown =>
+    vi.fn(async (input: string) => {
+      const url = String(input);
+      const id = /\/sessions\/([^/]+)$/.exec(url)?.[1];
+      if (url === "/auth/me") {
+        return json({
+          ok: true,
+          authenticated: true,
+          open_mode: false,
+          auth_required: false,
+          username: "operator",
+        });
+      }
+      if (url === "/auth/session") return json({ ok: true, open_mode: false });
+      if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+      if (url.includes("/state")) return json({ status: "done", pending: null, last_seq: 0 });
+      if (url.endsWith("/goal")) return json(null);
+      if (url.endsWith("/todos")) return json({ items: [] });
+      if (id) return json(detail(id));
+      if (url.startsWith("/ready")) return json({ status: "ready", nextflow: "25.10", llm: "ok" });
+      if (url.startsWith("/pilot")) return json({ data_roots: [] });
+      if (url.endsWith("/sessions")) return json({ items: [], total: 0, limit: 60, offset: 0 });
+      if (url.endsWith("/inbox")) return json({ items: [], waiting: 0 });
+      return json({ ok: true });
+    });
+
+  beforeEach(async () => {
+    vi.resetModules();
+    pushed = [];
+    replaced = [];
+    handlers = new Map();
+    location = { hash: "", pathname: "/", search: "" };
+    vi.stubGlobal("window", {
+      location,
+      history: {
+        pushState: (_data: unknown, _title: string, url: string) => {
+          const next = String(url);
+          location.hash = next.startsWith("#") ? next : "";
+          pushed.push(next);
+        },
+        replaceState: (_data: unknown, _title: string, url: string) => {
+          const next = String(url);
+          location.hash = next.startsWith("#") ? next : "";
+          replaced.push(next);
+        },
+      },
+      addEventListener: (type: string, handler: () => void) => {
+        const list = handlers.get(type) ?? [];
+        list.push(handler);
+        handlers.set(type, list);
+      },
+    });
+    vi.stubGlobal("fetch", okFetch());
   });
 
   afterEach(() => {
@@ -1456,70 +1883,176 @@ describe("explore session panes (spec §4.2)", () => {
     vi.restoreAllMocks();
   });
 
-  /** Answer everything openSession touches for one terminal Explore session. */
-  function exploreStubs(id: string) {
-    return vi.fn(async (input: string) => {
-      const url = String(input);
-      if (url.includes(`/sessions/${id}/journal`))
-        return json({ events: [], last_seq: 0, has_more: false });
-      if (url.endsWith(`/sessions/${id}/goal`)) return json(null);
-      if (url.endsWith(`/sessions/${id}/todos`)) return json({ items: [] });
-      if (url.endsWith(`/sessions/${id}`)) return json(detail(id, "done", "explore"));
-      return json({ items: [], total: 0, limit: 60, offset: 0 });
-    });
-  }
+  const fire = (type: string): void => {
+    for (const handler of handlers.get(type) ?? []) handler();
+  };
 
-  it("opens the transcript when the carried tab is not an Explore pane", async () => {
+  it("pushState on rail navigation and restores the view on hashchange", async () => {
     const { actions, getState } = await import("./appStore");
-    vi.stubGlobal("fetch", exploreStubs("EX10"));
-    // The user left an Auto analysis on its tokens view; an Explore session has
-    // no such pane, so the carried tab must not open an empty panel.
+    await actions.boot();
+    actions.navigateView("batch");
+    expect(getState().view).toBe("batch");
+    expect(pushed.at(-1)).toBe("#/batch");
+
+    location.hash = "#/skills";
+    fire("hashchange");
+    await vi.waitFor(() => expect(getState().view).toBe("skills"));
+    expect(pushed.at(-1)).toBe("#/batch");
+  });
+
+  it("popstate restores the deep-linked session and tab without new history", async () => {
+    const { getState } = await import("./appStore");
+    await (await import("./appStore")).actions.boot();
+    location.hash = "#/s/EX/report";
+    fire("popstate");
+    await vi.waitFor(() => expect(getState().currentId).toBe("EX"));
+    expect(getState().tab).toBe("report");
+    expect(pushed).toEqual([]);
+  });
+
+  it("setTab pushes a session route and resetSession clears the hash", async () => {
+    const { actions, getState } = await import("./appStore");
+    await actions.openSession("S1");
+    expect(getState().currentId).toBe("S1");
     await actions.setTab("cost");
-    expect(getState().tab).toBe("cost");
+    expect(pushed.at(-1)).toBe("#/s/S1/cost");
+    actions.resetSession();
+    expect(location.hash).toBe("");
+    expect(getState().view).toBe("sessions");
+    expect(getState().currentId).toBeNull();
+  });
 
-    await actions.openSession("EX10");
-
+  it("ignores a tab switch when no session is open", async () => {
+    const { actions, getState } = await import("./appStore");
+    await actions.boot();
+    actions.navigateView("inbox");
+    const pushedBefore = pushed.length;
+    await actions.setTab("report");
+    expect(getState().view).toBe("inbox");
     expect(getState().tab).toBe("transcript");
-    expect(getState().current?.session.agent_mode).toBe("explore");
+    expect(pushed.length).toBe(pushedBefore);
   });
 
-  it("keeps every pane the Explore session offers", async () => {
+  it("keeps the #token= bootstrap intact and navigates afterwards", async () => {
+    location.hash = "#token=launch-token";
     const { actions, getState } = await import("./appStore");
-    vi.stubGlobal("fetch", exploreStubs("EX11"));
-
-    for (const tab of EXPLORE_TAB_KEYS) {
-      await actions.openSession("EX11", { tab });
-      expect(getState().tab).toBe(tab);
-    }
+    await actions.boot();
+    expect(location.hash).toBe("");
+    expect(getState().booted).toBe(true);
+    actions.navigateView("inbox");
+    expect(pushed.at(-1)).toBe("#/inbox");
   });
 
-  it("keeps the tokens view for an Auto session", async () => {
+  it("records a failed sessions refresh instead of leaving a false empty list", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (String(input).endsWith("/sessions")) return fail(500);
+        return json({ ok: true });
+      }),
+    );
     const { actions, getState } = await import("./appStore");
+    await actions.refreshSessions();
+    expect(getState().sessionsError).toBe("Не удалось загрузить анализы");
+    expect(getState().sessions).toEqual([]);
+  });
+
+  it("records a failed session detail without opening a draft session", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: string) => {
         const url = String(input);
+        if (/\/sessions\/S1$/.test(url)) return fail(500);
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        return json({ ok: true });
+      }),
+    );
+    const { actions, getState } = await import("./appStore");
+    await actions.openSession("S1");
+    expect(getState().currentId).toBe("S1");
+    expect(getState().current).toBeNull();
+    expect(getState().detailError).toBe("Не удалось загрузить сессию");
+    expect(getState().loadingSession).toBe(false);
+  });
+
+  it("distinguishes a 404 report, an empty report and a 500 report", async () => {
+    let reportStatus = 404;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.endsWith("/report")) {
+          if (reportStatus === 500) return fail(500);
+          if (reportStatus === 404) return fail(404);
+          return new Response("", { status: 200, headers: { "content-type": "text/markdown" } });
+        }
+        const id = /\/sessions\/([^/]+)$/.exec(url)?.[1];
         if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
         if (url.endsWith("/goal")) return json(null);
         if (url.endsWith("/todos")) return json({ items: [] });
-        if (url.endsWith("/sessions/EX12")) return json(detail("EX12"));
-        return json({ items: [], total: 0, limit: 60, offset: 0 });
+        if (id) {
+          const item = detail(id);
+          return json({ ...item, session: { ...item.session, has_report: true } });
+        }
+        return json({ ok: true });
       }),
     );
+    const { actions, getState } = await import("./appStore");
+    await actions.openSession("S1");
 
-    await actions.openSession("EX12", { tab: "cost" });
+    await actions.loadReport();
+    expect(getState().report).toBeNull();
+    expect(getState().reportError).toBeNull();
 
-    expect(getState().tab).toBe("cost");
+    reportStatus = 200;
+    await actions.loadReport();
+    expect(getState().report).toBe("");
+    expect(getState().reportError).toBeNull();
+
+    reportStatus = 500;
+    await actions.loadReport();
+    expect(getState().reportError).toBe("Не удалось загрузить отчёт");
   });
 
-  it("maps a foreign tab requested while the Explore session is open", async () => {
+  it("records a failed pilot probe instead of claiming no data roots", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (String(input).endsWith("/pilot")) return fail(500);
+        return json({ ok: true });
+      }),
+    );
     const { actions, getState } = await import("./appStore");
-    vi.stubGlobal("fetch", exploreStubs("EX13"));
-    await actions.openSession("EX13", { tab: "corpus" });
+    await actions.refreshPilot();
+    expect(getState().pilot).toBeNull();
+    expect(getState().pilotError).toBe("Не удалось прочитать каталоги");
+  });
 
-    // The palette and a pasted hash can still ask for the Auto cost view.
-    await actions.setTab("cost");
+  it("counts SSE reconnect attempts and clears them on a manual retry", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes("/events?")) throw new Error("network down");
+        if (url.includes("/state")) return json({ status: "running", pending: null });
+        const id = /\/sessions\/([^/]+)$/.exec(url)?.[1];
+        if (url.includes("/journal")) return json({ events: [], last_seq: 0, has_more: false });
+        if (url.endsWith("/goal")) return json(null);
+        if (url.endsWith("/todos")) return json({ items: [] });
+        if (id) return json(detail(id, "running"));
+        if (url.endsWith("/sessions")) return json({ items: [], total: 0, limit: 60, offset: 0 });
+        if (url.endsWith("/inbox")) return json({ items: [], waiting: 0 });
+        return json({ ok: true });
+      }),
+    );
+    const { actions, getState } = await import("./appStore");
+    await actions.openSession("S1");
+    await sleep(30);
+    expect(getState().streamAttempt).toBeGreaterThan(0);
+    expect(getState().connected).toBe(false);
 
-    expect(getState().tab).toBe("transcript");
+    actions.retryConnection();
+    expect(getState().streamAttempt).toBe(0);
+    actions.resetSession();
   });
 });

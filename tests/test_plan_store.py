@@ -413,7 +413,7 @@ def test_concurrent_initialization_on_an_old_database_does_not_race_migrations(
     check.row_factory = sqlite3.Row
     try:
         columns = {row["name"] for row in check.execute("PRAGMA table_info(sessions)")}
-        assert {"manifest_dir", "agent_mode", "runtime", "active_plan_id"} <= columns
+        assert {"manifest_dir", "runtime", "active_plan_id"} <= columns
         assert {"active_plan_revision"} <= columns
         legacy = check.execute("SELECT runtime FROM sessions WHERE session_id='legacy'").fetchone()
         # A row from before the runtime column existed takes the column

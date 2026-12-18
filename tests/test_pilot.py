@@ -1,10 +1,9 @@
-"""Pilot-mode contracts: data roots, modes, inbox, export, demo."""
+"""Pilot-mode contracts: data roots, modes, inbox, export."""
 
 from __future__ import annotations
 
 import io
 import json
-import time
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,7 +16,6 @@ import loom.server.api as api_module
 from loom.core.config import LoomConfig, NextflowConfig
 from loom.intake.roots import browse, validate_analysis_inputs, validate_data_dir
 from loom.provenance.report import mode_notice
-from loom.queue.worker import run_once
 from loom.server.api import create_app
 from loom.server.runner_service import SessionRunnerService
 from tests.conftest import FakeLLM
@@ -26,7 +24,6 @@ from tests.support.fake_step_runner import (
     pinned_references,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
 ANALYSIS = """\
 schema_version: 1
 pipeline: rnaseq-de-rice
@@ -48,7 +45,6 @@ def pilot_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         artifact_root=str(tmp_path / "runs"),
         data_roots=[str(data_root)],
         actor="pilot-tester",
-        demo_path=str(ROOT / "examples" / "synthetic-rnaseq"),
         references_path=str(pinned_references(tmp_path)),
         nextflow=NextflowConfig(work_dir=str(tmp_path / "work")),
     )
@@ -199,9 +195,141 @@ def test_inbox_reports_the_waiting_age(pilot_app) -> None:
     inbox = client.get("/inbox").json()
     item = next(row for row in inbox["items"] if row["session_id"] == session_id)
     assert item["age_hours"] >= 29
-    assert inbox["waiting"] == len(inbox["items"])
+    assert inbox["waiting"] == sum(1 for row in inbox["items"] if row["notification_id"] is None)
     # No SLA timer: the run keeps waiting for a human.
     assert app.state.store.get_session(session_id)["status"] == "waiting_hitl"
+
+
+def test_inbox_notices_can_be_dismissed(pilot_app) -> None:
+    """A finished-job notice is a fact: it counts separately and can be cleared."""
+    app, _ = pilot_app
+    client = TestClient(app)
+    session_id = client.post("/sessions", json={"task_text": "notice"}).json()["session_id"]
+    app.state.store.update_status(session_id, "done")
+    app.state.store.add_notification(session_id, "job_done", {"job_id": "j1", "exit_code": 0})
+
+    inbox = client.get("/inbox").json()
+    assert inbox["notices"] == 1
+    assert inbox["waiting"] == 0
+    notice = next(item for item in inbox["items"] if item["notification_id"] is not None)
+
+    dismissed = client.post(f"/inbox/notifications/{notice['notification_id']}/dismiss")
+
+    assert dismissed.status_code == 200
+    assert client.get("/inbox").json()["items"] == []
+    assert client.post("/inbox/notifications/999999/dismiss").status_code == 404
+
+
+def test_inbox_clear_can_target_one_session(pilot_app) -> None:
+    app, _ = pilot_app
+    client = TestClient(app)
+    first = client.post("/sessions", json={"task_text": "first"}).json()["session_id"]
+    second = client.post("/sessions", json={"task_text": "second"}).json()["session_id"]
+    for session_id in (first, second):
+        app.state.store.update_status(session_id, "done")
+        app.state.store.add_notification(session_id, "job_done", {"job_id": session_id})
+
+    response = client.post(f"/inbox/clear?session_id={first}")
+
+    assert response.status_code == 200
+    remaining = client.get("/inbox").json()["items"]
+    assert [row["session_id"] for row in remaining] == [second]
+
+
+def test_inbox_dismiss_audits_the_notice_session(pilot_app) -> None:
+    """A dismissal belongs to the run whose notice it removed, not to no run."""
+    app, _ = pilot_app
+    client = TestClient(app)
+    session_id = client.post("/sessions", json={"task_text": "audit"}).json()["session_id"]
+    app.state.store.update_status(session_id, "done")
+    app.state.store.add_notification(session_id, "job_done", {"job_id": "j1"})
+    notice = next(
+        item for item in client.get("/inbox").json()["items"] if item["notification_id"] is not None
+    )
+
+    client.post(f"/inbox/notifications/{notice['notification_id']}/dismiss")
+
+    rows = [
+        row
+        for row in app.state.store.list_audit(session_id=session_id)
+        if row["action"] == "inbox.dismiss"
+    ]
+    assert [row["session_id"] for row in rows] == [session_id]
+
+
+def test_inbox_clear_of_nothing_writes_no_audit_row(pilot_app) -> None:
+    """An action that changed nothing is noise in the tamper-evident chain."""
+    app, _ = pilot_app
+    client = TestClient(app)
+    session_id = client.post("/sessions", json={"task_text": "empty inbox"}).json()["session_id"]
+
+    response = client.post(f"/inbox/clear?session_id={session_id}")
+
+    assert response.json() == {"dismissed": 0}
+    rows = [
+        row
+        for row in app.state.store.list_audit(session_id=session_id)
+        if row["action"] == "inbox.clear"
+    ]
+    assert rows == []
+
+
+def test_delete_session_drops_its_inbox_notices(pilot_app) -> None:
+    """A deleted run must not leave notices that wake the badge but are invisible."""
+    app, _ = pilot_app
+    client = TestClient(app)
+    session_id = client.post("/sessions", json={"task_text": "gone"}).json()["session_id"]
+    app.state.store.update_status(session_id, "done")
+    app.state.store.add_notification(session_id, "job_done", {"job_id": "j1"})
+    assert client.get("/inbox").json()["notices"] == 1
+
+    assert app.state.store.delete_session(session_id) is True
+
+    assert client.get("/inbox").json()["items"] == []
+    assert app.state.store.notifications_after(0) == []
+
+
+def test_inbox_clear_of_an_unknown_session_is_404(pilot_app) -> None:
+    """An unknown session is a 404 here too, like /audit: not a silent no-op."""
+    app, _ = pilot_app
+    client = TestClient(app)
+
+    response = client.post("/inbox/clear?session_id=nope")
+
+    assert response.status_code == 404
+
+
+def test_reject_publishes_hitl_resolved(pilot_app, monkeypatch) -> None:
+    """A rejection must wake the global inbox stream, not only clear the row."""
+    app, _ = pilot_app
+    client = TestClient(app)
+    session_id = client.post("/sessions", json={"task_text": "reject me"}).json()["session_id"]
+    app.state.store.set_pending(session_id, "plan", "{}")
+    app.state.store.update_status(session_id, "waiting_hitl")
+    monkeypatch.setattr(app.state.service, "_submit", lambda *args, **kwargs: None)
+
+    response = client.post(f"/sessions/{session_id}/reject", json={"type": "plan", "comment": "no"})
+
+    assert response.status_code == 200
+    kinds = [
+        event["kind"] for event in client.get(f"/sessions/{session_id}/journal").json()["events"]
+    ]
+    assert "hitl_resolved" in kinds
+
+
+def test_a_streamed_delta_never_appears_in_the_journal(pilot_app) -> None:
+    """R2-A1: a reload replays the journal, so answer chunks must not be in it."""
+    app, _ = pilot_app
+    client = TestClient(app)
+    session_id = client.post("/sessions", json={"task_text": "stream"}).json()["session_id"]
+    events = app.state.service.events
+    events.publish_ephemeral(session_id, "answer_delta", {"text_delta": "ток"})
+    events.publish(session_id, "stage", {"node": "plan"})
+
+    page = client.get(f"/sessions/{session_id}/journal").json()
+
+    assert [event["kind"] for event in page["events"]] == ["stage"]
+    assert page["events"][0]["seq"] == 1
 
 
 def test_export_package_contains_evidence(pilot_app) -> None:
@@ -211,6 +339,13 @@ def test_export_package_contains_evidence(pilot_app) -> None:
     key = app.state.artifacts.put_bytes(session_id, "report.md", b"# Report")
     app.state.store.add_artifact(session_id, "report", key)
     app.state.store.save_verdict(session_id, "reproduced", json.dumps({"x": 0.9}), 0)
+    # The run's actual results live in the workspace, not in the artifact table.
+    workspace = Path(app.state.config.artifact_root) / session_id / "workspace"
+    (workspace / "plots").mkdir(parents=True)
+    (workspace / "plots" / "plot-1.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (workspace / "logs").mkdir()
+    (workspace / "logs" / "run.log").write_text("done\n", encoding="utf-8")
+    app.state.store.append_event(session_id, "stage", json.dumps({"node": "plan"}))
 
     response = client.get(f"/sessions/{session_id}/export")
     assert response.status_code == 200
@@ -218,63 +353,29 @@ def test_export_package_contains_evidence(pilot_app) -> None:
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
         names = set(archive.namelist())
         assert {"report.md", "verdict.json", "session.json", "audit.json", "manifest.json"} <= names
+        assert {"workspace/plots/plot-1.png", "workspace/logs/run.log"} <= names
+        assert "journal/events.jsonl" in names
+        assert b"plan" in archive.read("journal/events.jsonl")
         manifest = json.loads(archive.read("manifest.json"))
         assert manifest["files"]["report.md"]["sha256"]
+        assert manifest["files"]["workspace/plots/plot-1.png"]["sha256"]
         readme = archive.read("README.txt").decode()
         assert "Exploratory run" in readme
 
 
-def test_demo_creates_reproduce_session(pilot_app) -> None:
+def test_export_all_packages_every_session(pilot_app) -> None:
     app, _ = pilot_app
     client = TestClient(app)
-    response = client.post("/demo")
-    assert response.status_code == 201
-    body = response.json()
-    assert body["mode"] == "reproduce"
-    detail = client.get(f"/sessions/{body['session_id']}").json()
-    assert detail["session"]["source"] == "demo"
-    assert detail["session"]["mode"] == "reproduce"
-    assert detail["session"]["actor"] == "pilot-tester"
-    assert any(
-        row["action"] == "demo.create"
-        for row in app.state.store.list_audit(session_id=body["session_id"])
-    )
-    # The demo bundle is self-contained: its local registry and reference
-    # registry are used instead of the deployment defaults.
-    _analysis, pipeline, reference, registry = app.state.service._load_context(body["session_id"])
-    assert pipeline is not None and pipeline.name == "synthetic-rnaseq"
-    assert reference is not None and reference.organism == "Synthetic_yeast"
-    assert "synthetic-rnaseq" in {entry.name for entry in registry.entries()}
+    first = client.post("/sessions", json={"task_text": "first"}).json()["session_id"]
+    second = client.post("/sessions", json={"task_text": "second"}).json()["session_id"]
 
+    response = client.get("/export/all")
 
-def test_the_demo_runs_to_done_with_its_report_and_crate(pilot_app) -> None:
-    """The one-click demo is a deterministic plan: report + crate, no graph."""
-    app, _ = pilot_app
-    client = TestClient(app)
-    created = client.post("/demo")
-    assert created.status_code == 201
-    session_id = created.json()["session_id"]
-    store = app.state.store
-    # A tracing runner: a verified success without its trace is not done.
-    service = SessionRunnerService(
-        store,
-        app.state.config,
-        llm=FakeLLM([AIMessage(content="<solution>unused</solution>")]),
-        step_runner=FakeStepRunner(trace=True),
-    )
-    try:
-        assert run_once(store, service, app.state.config) is True
-        deadline = time.time() + 20
-        while time.time() < deadline:
-            status = store.get_session(session_id)["status"]
-            if status in {"done", "failed"}:
-                break
-            time.sleep(0.05)
-        assert store.get_session(session_id)["status"] == "done"
-        kinds = {row["kind"] for row in store.get_artifacts(session_id)}
-        assert {"report", "ro_crate"} <= kinds
-        report = client.get(f"/sessions/{session_id}/report")
-        assert report.status_code == 200
-        assert "synthetic-rnaseq" in report.text
-    finally:
-        service.shutdown()
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        names = set(archive.namelist())
+        assert {"index.json", "README.txt"} <= names
+        assert {f"sessions/{first}.zip", f"sessions/{second}.zip"} <= names
+        index = json.loads(archive.read("index.json"))
+        assert index["count"] == 2

@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
 import loom.execution.nextflow_runner as step_runner_module
+import loom.queue.worker as worker_module
 import loom.server.api as api_module
 from loom.core.config import LoomConfig
 from loom.queue.batch import batch_summary, cancel_batch, create_batch
@@ -140,6 +141,7 @@ def test_interactive_preempts_batch_at_limit_1(store: SessionStore, config: Loom
     assert wait_for_status(store, interactive, {"done"}) == "done"
 
 
+@pytest.mark.slow
 def test_fifo_within_same_priority(store: SessionStore, config: LoomConfig) -> None:
     """§9.2: inside one priority class the queue is FIFO by enqueued_at."""
     config.nextflow.max_concurrent_runs = 1
@@ -211,6 +213,7 @@ def test_stale_queue_entry_is_not_double_launched(store: SessionStore, config: L
     assert len(runner.started) == 1
 
 
+@pytest.mark.slow
 def test_max_concurrent_runs_limit(store: SessionStore, config: LoomConfig) -> None:
     """§9.2: the second session waits while running_count == max_concurrent_runs."""
     config.nextflow.max_concurrent_runs = 1
@@ -367,6 +370,71 @@ def test_worker_startup_redrives_session_left_running(
     assert resumed == [session_id]
     assert wait_for_status(store, session_id, {"done", "failed"}, timeout=30.0) == "done"
     assert [call["pipeline"] for call in runner.calls] == ["rnaseq-de-rice"]
+
+
+@pytest.mark.slow
+def test_worker_sweeps_a_session_whose_lease_expired(
+    store: SessionStore, config: LoomConfig, monkeypatch
+) -> None:
+    """P1-2: a lease outlives the process, so the startup pass alone cannot recover.
+
+    The dead process's lease is still live when the new worker starts, so the
+    startup recovery is refused; only the periodic sweep can adopt the session
+    once the lease lapses.
+    """
+    config.nextflow.max_concurrent_runs = 1
+    runner = FakeStepRunner(trace=True)
+    service = make_service(store, config, runner)
+    session_id = uuid.uuid4().hex
+    store.create_session(session_id, source="interactive", analysis_yaml=analysis_yaml("lease"))
+    store.update_status(session_id, "running")  # claimed by the process that died
+    assert store.claim_execution(session_id, "deadhost:111", "bootDEAD", 0.4)
+
+    monkeypatch.setattr(worker_module, "RECOVERY_SWEEP_INTERVAL_S", 0.1)
+    thread, stop_event = start_worker_thread(store, service, config, interval_s=FAST_INTERVAL_S)
+    try:
+        assert wait_for_status(store, session_id, {"done", "failed"}, timeout=30.0) == "done"
+        assert [call["pipeline"] for call in runner.calls] == ["rnaseq-de-rice"]
+    finally:
+        stop_event.set()
+        thread.join(timeout=5.0)
+
+
+def test_worker_sweep_leaves_a_live_foreign_lease_alone(
+    store: SessionStore, config: LoomConfig, monkeypatch
+) -> None:
+    """The sweep must never steal a session somebody is still driving."""
+    runner = FakeStepRunner(trace=True)
+    service = make_service(store, config, runner)
+    session_id = uuid.uuid4().hex
+    store.create_session(session_id, source="interactive", analysis_yaml=analysis_yaml("busy"))
+    store.update_status(session_id, "running")
+    assert store.claim_execution(session_id, "otherhost:222", "bootOTHER", 300.0)
+
+    monkeypatch.setattr(worker_module, "RECOVERY_SWEEP_INTERVAL_S", 0.05)
+    thread, stop_event = start_worker_thread(store, service, config, interval_s=FAST_INTERVAL_S)
+    try:
+        time.sleep(0.4)  # several sweep ticks
+        assert store.get_session(session_id)["status"] == "running"
+        assert runner.calls == []
+    finally:
+        stop_event.set()
+        thread.join(timeout=5.0)
+
+
+def test_cancel_batch_leaves_a_refused_session_terminal(
+    store: SessionStore, config: LoomConfig
+) -> None:
+    """A refusal is terminal: a batch cancel neither rewrites nor counts it."""
+    service = make_service(store, config, FakeStepRunner(trace=True))
+    batch_id = uuid.uuid4().hex
+    entries = [(uuid.uuid4().hex, analysis_yaml("refused"))]
+    store.create_batch_sessions(entries, batch_id=batch_id, priority=10)
+    session_id = entries[0][0]
+    store.update_status(session_id, "refused")
+
+    assert cancel_batch(store, service, batch_id) == {"batch_id": batch_id, "cancelled": 0}
+    assert store.get_session(session_id)["status"] == "refused"
 
 
 def test_worker_startup_recovery_is_best_effort(
@@ -554,6 +622,7 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> TestClient:
     return TestClient(app)
 
 
+@pytest.mark.slow
 def test_batch_of_three_e2e(client: TestClient) -> None:
     """§17: a batch of 3 analysis.yaml runs to done through the queue worker."""
     app = client.app

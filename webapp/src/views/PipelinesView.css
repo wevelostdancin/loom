@@ -318,4 +318,29 @@
     grid-template-columns: minmax(0, 1fr);
     gap: 2px;
   }
+
+  /* The registry keeps its four identifying columns on a phone; type, inputs,
+     organisms and reference move to the row's detail panel. Dropping the
+     1024px floor removes the scroll-only view where 70% was invisible. */
+  .pv-table table {
+    min-width: 0;
+  }
+
+  .pv-table .pv-name-cell,
+  .pv-table .pv-col-tier,
+  .pv-table .pv-col-status,
+  .pv-table .pv-col-version {
+    width: auto;
+  }
+
+  .pv-table thead th:nth-child(n + 5),
+  .pv-table tbody td:nth-child(n + 5) {
+    display: none;
+  }
+
+  .pv-table .ui-table thead th,
+  .pv-table .ui-table tbody td,
+  .pv-table .ui-table tbody th {
+    padding-inline: 6px;
+  }
 }

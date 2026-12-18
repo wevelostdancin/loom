@@ -1,7 +1,6 @@
 /** Thin typed wrapper over the Loom HTTP API (same origin, cookie auth). */
 
 import type {
-  AgentMode,
   ArtifactItem,
   AuthMe,
   BatchItem,
@@ -15,21 +14,18 @@ import type {
   LlmSettingsInput,
   LlmSettingsView,
   LoginInput,
+  PasswordChangeInput,
   PipelineCatalogResponse,
   PipelineEstimate,
   PipelineListResponse,
   PipelineMutationResult,
   PipelineRequestInput,
-  PromotionListResponse,
   PipelineRequestResult,
   PilotStatus,
   PauseResult,
   RewindResult,
   SteerResult,
   SessionDetail,
-  SessionEntitiesResponse,
-  SessionFactsResponse,
-  SessionTopicView,
   DataListing,
   DataRoot,
   SessionListResponse,
@@ -39,21 +35,22 @@ import type {
   PreviewResponse,
   SessionSkillsResponse,
   SessionSkillView,
+  SetupInput,
   SkillDetail,
   SkillInput,
   SkillListResponse,
   SkillPolicyInput,
   SkillUpdateInput,
+  SystemVersion,
+  UpdateCheckResponse,
+  UpdateStartResponse,
+  UpdateStatusResponse,
   PromoteUploadsResult,
   UploadListResponse,
   UploadStatus,
   UploadResult,
   TaskAcceptance,
   TodosResponse,
-  TopicCreateInput,
-  TopicEntitiesResponse,
-  TopicListResponse,
-  TopicView,
   Verdict,
 } from "./types";
 
@@ -110,21 +107,51 @@ function query(params: Record<string, string | number | undefined>): string {
 /**
  * Encode a file key as a safe path.
  *
- * `runs/…` keys are journal artifacts (a report, a run's outputs); every other
- * key is a workspace file a step wrote (a plot, a notebook), served by the
- * workspace route. Both encode each segment, never the separators.
+ * The kind decides the route: a `workspace` row is a file a step wrote into the
+ * session workspace (a plot, a notebook) and the workspace route serves it;
+ * every other kind is a registered artifact under `runs/{session_id}/…`. Both
+ * encode each segment, never the separators.
+ *
+ * Without a kind the key itself decides: only this session's own run directory
+ * can hold artifacts. A workspace file the agent put in a `runs/` directory of
+ * its own is not an artifact key — the artifact route only serves the keys of
+ * the artifact table and answers 404 for it.
  */
-export function artifactPath(sessionId: string, key: string): string {
+export function artifactPath(sessionId: string, key: string, kind?: string): string {
   const encoded = key.split("/").map(encodeURIComponent).join("/");
-  const base = key.startsWith("runs/") ? "artifacts" : "workspace";
+  const artifactKey =
+    kind === undefined ? key.startsWith(`runs/${sessionId}/`) : kind !== "workspace";
+  const base = artifactKey ? "artifacts" : "workspace";
   return `/sessions/${encodeURIComponent(sessionId)}/${base}/${encoded}`;
 }
+
+/** One session's portable zip: report, verdict, artifacts, workspace, journal. */
+export function exportPath(sessionId: string): string {
+  return `/sessions/${encodeURIComponent(sessionId)}/export`;
+}
+
+/** Every session in one zip (the export page's "download all"). */
+export const EXPORT_ALL_PATH = "/export/all";
 
 export const api = {
   me: () => request<AuthMe>("/auth/me"),
 
   login: (input: LoginInput) =>
     request<{ ok: boolean; open_mode: boolean }>("/auth/login", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  /** First-run account creation: sets the session cookie like a sign-in. */
+  setup: (input: SetupInput) =>
+    request<{ ok: boolean; username: string }>("/auth/setup", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  /** Rotate the password of the signed-in account; the server refreshes the cookie. */
+  changePassword: (input: PasswordChangeInput) =>
+    request<{ ok: boolean }>("/auth/password", {
       method: "POST",
       body: JSON.stringify(input),
     }),
@@ -157,7 +184,6 @@ export const api = {
     task_text?: string;
     analysis_yaml?: string;
     mode?: "reproduce" | "explore";
-    agent_mode?: AgentMode;
     data_dir?: string;
   }) =>
     request<{ session_id: string }>("/sessions", {
@@ -171,7 +197,6 @@ export const api = {
       task_text?: string;
       analysis_yaml?: string;
       mode?: "reproduce" | "explore";
-      agent_mode?: AgentMode;
       data_dir?: string;
     },
   ) =>
@@ -224,7 +249,33 @@ export const api = {
 
   pilot: () => request<PilotStatus>("/pilot"),
 
+  // -- system: version and self-update (plan 2026-11-13) ------------------
+
+  systemVersion: () => request<SystemVersion>("/system/version"),
+
+  /** Read-only check; `refresh` bypasses the server's 300 s cache. */
+  updateCheck: (refresh = false) =>
+    request<UpdateCheckResponse>(`/system/update${query({ refresh: refresh ? "1" : undefined })}`),
+
+  /** Drain the running sessions, then ask the updater to pull and restart. */
+  startUpdate: () => request<UpdateStartResponse>("/system/update", { method: "POST" }),
+
+  updateStatus: () => request<UpdateStatusResponse>("/system/update/status"),
+
   inbox: () => request<InboxResponse>("/inbox"),
+
+  dismissNotification: (id: number) =>
+    request<{ dismissed: number }>(
+      `/inbox/notifications/${encodeURIComponent(String(id))}/dismiss`,
+      {
+        method: "POST",
+      },
+    ),
+
+  clearNotifications: (sessionId?: string) =>
+    request<{ dismissed: number }>(`/inbox/clear${query({ session_id: sessionId })}`, {
+      method: "POST",
+    }),
 
   dataRoots: () => request<{ roots: DataRoot[]; enabled: boolean }>("/data/roots"),
 
@@ -233,8 +284,6 @@ export const api = {
 
   estimate: (name: string) =>
     request<PipelineEstimate>("/pipelines/" + encodeURIComponent(name) + "/estimate"),
-
-  demo: () => request<{ session_id: string }>("/demo", { method: "POST" }),
 
   exportUrl: (id: string) => "/sessions/" + encodeURIComponent(id) + "/export",
 
@@ -276,9 +325,13 @@ export const api = {
       method: "POST",
     }),
 
-  promotePipeline: (name: string) =>
+  // `core` is a production-readiness promise: the server refuses a manifest
+  // with no calibrated thresholds or placeholder outputs unless the operator
+  // acknowledges the risk explicitly (409 otherwise).
+  promotePipeline: (name: string, acknowledgeUnverified = false) =>
     request<PipelineMutationResult>("/pipelines/" + encodeURIComponent(name) + "/promote", {
       method: "POST",
+      body: JSON.stringify({ acknowledge_unverified: acknowledgeUnverified }),
     }),
 
   batches: (limit = 20) => request<{ items: BatchSummary[] }>(`/batches${query({ limit })}`),
@@ -329,53 +382,6 @@ export const api = {
     request<{ deleted: string; trash: string }>("/skills/" + encodeURIComponent(name), {
       method: "DELETE",
     }),
-
-  // -- research corpus and topics (spec §4.1) -----------------------------
-
-  topics: () => request<TopicListResponse>("/corpus/topics"),
-
-  createTopic: (body: TopicCreateInput) =>
-    request<TopicView>("/corpus/topics", { method: "POST", body: JSON.stringify(body) }),
-
-  /** The accumulated corpus of a topic; `kind` narrows it to one entity kind. */
-  topicEntities: (id: string, kind?: string) =>
-    request<TopicEntitiesResponse>(
-      `/corpus/topics/${encodeURIComponent(id)}/entities${query({ kind })}`,
-    ),
-
-  /**
-   * The corpus a session wrote, for a session that has no topic: the Explore
-   * panes show it instead of an empty "not linked to a topic" state.
-   */
-  sessionEntities: (id: string, kind?: string) =>
-    request<SessionEntitiesResponse>(
-      `/sessions/${encodeURIComponent(id)}/corpus${query({ kind })}`,
-    ),
-
-  /** Point a session at a research topic (an append-only session fact). */
-  attachTopic: (id: string, topicId: string) =>
-    request<SessionTopicView>(`/sessions/${encodeURIComponent(id)}/topic`, {
-      method: "POST",
-      body: JSON.stringify({ topic_id: topicId }),
-    }),
-
-  sessionFacts: (id: string) =>
-    request<SessionFactsResponse>(`/sessions/${encodeURIComponent(id)}/facts`),
-
-  /** Promotions of one session waiting for a human decision. */
-  promotions: (sessionId: string, status = "pending") =>
-    request<PromotionListResponse>(`/corpus/promotions${query({ session_id: sessionId, status })}`),
-
-  /** Approve one promotion: writes the skill/manifest and its provenance. */
-  approvePromotion: (proposalId: string) =>
-    request<{ proposal_id: string; status: string; target: string; target_path: string }>(
-      `/corpus/promote/${encodeURIComponent(proposalId)}/approve`,
-      { method: "POST" },
-    ),
-
-  /** The rendered research report of an Explore session (markdown text). */
-  researchReport: (id: string) =>
-    request<string>(`/sessions/${encodeURIComponent(id)}/report/research`),
 
   // -- goal / todos (Task 6) ---------------------------------------------
 

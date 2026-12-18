@@ -58,6 +58,9 @@ def make_env(
     return env_dir
 
 
+pytestmark = pytest.mark.slow
+
+
 def test_run_python_returns_stdout(tmp_path: Path) -> None:
     tools = make_tools(tmp_path)
     try:
